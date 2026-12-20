@@ -1,10 +1,11 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
-import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
+import type { OrchestrationInput, OrchestrationPolicy, Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
 
+const policies = new Map<string, OrchestrationPolicy>();
 let arts: (Artifact & { contents: string[] })[] = [];
 const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, claude_cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
-const baseThread = { generation: 0, kind: "worker" as const, visual: false, cloud: false, cloud_env: null, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
+const baseThread = { generation: 0, kind: "worker" as const, visual: false, cloud: false, cloud_env: null, cloud_monitor: null, cloud_status: null, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
 const mockThreads: Thread[] = [
   { ...baseThread, id: "cloud", number: 3, title: "Cloud build", task: "Check the build", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "cloud_pending", cloud: true, session_id: "session_mock1234", worktree_path: null, branch: "claude/hw-t3-cloud-build", started_at: Date.now(), last_activity: "Check the web session", plan: null },
   { ...baseThread, issue: 5500, id: "t1", number: 1, title: "Fix login bug", task: "Fix the login bug in src/login.rs", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "waiting_for_you", worktree_path: "/w/1", branch: "claude/hw-t1-fix-login-bug", started_at: Date.now() - 340000, last_activity: "Waiting for you: Run the test suite", plan: [{ text: "Read login.rs", status: "completed" }, { text: "Fix the check", status: "in_progress" }, { text: "Run tests", status: "pending" }] },
@@ -195,6 +196,21 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: null, ready: "0.2.0", checked_at: Date.now(), error: null, installing: false };
       case "update_install": return null;
       case "app_info": return { version: "0.1.0-dev", data_dir: "~/.local/share/council", config_dir: "~/.config/council" };
+      case "orchestration_holds": return { total: 0, holds: [], next: null };
+      case "orchestration_hold_acknowledge": case "orchestration_subscription": throw new Error("Owner confirmation requires the local desktop");
+      case "optimization_snapshot": throw new Error("Optimization diagnostics require the local desktop");
+      case "orchestration_get":
+      case "orchestration_set":
+      case "orchestration_preview": {
+        const input = args.input as OrchestrationInput;
+        const key = JSON.stringify([input.scope, input.scope === "global" ? null : input.provider, input.scope === "agent" ? input.thread_id : input.scope === "project" ? input.project_id : null]);
+        const policy = input.policy ?? policies.get(key) ?? {};
+        if (cmd === "orchestration_preview") {
+          return { status: "blocked", provider: input.provider ?? null, model: null, effort: null, speed: null, reason: "No CLI in dev preview" };
+        }
+        if (cmd === "orchestration_set") policies.set(key, policy);
+        return { policy, models: [], usage: [], agents: [] };
+      }
       case "settings_get": return settings;
       case "settings_set": settings = args.settings as Settings; return settings;
       case "accounts_list": return accounts;
@@ -396,7 +412,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_stop": case "thread_interrupt":
         if (!mockThreads.some(t => t.id === args.id && t.kind === "worker")) throw new Error("Use the project seat controls for this thread");
         return null;
-      case "thread_resume": case "thread_mark_done": return null;
+      case "thread_cloud_recover": case "thread_resume": case "thread_mark_done": return null;
       case "ask_send": {
         let chat = chats.find((c) => c.id === args.chatId);
         if (!chat) {

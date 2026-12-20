@@ -63,7 +63,8 @@ pub struct Settings {
     pub gh_path: String,
     /// Workers allowed to run at once; extra spawns queue.
     pub max_workers: u32,
-    /// Shell command prefixes a worker may run under "Edit in worktree" (Claude `Bash(<x>:*)` rules).
+    /// Shell command prefixes a Claude worker that can edit may run without asking (`Bash(<x>:*)` rules).
+    /// Only the prefix is matched; what an allowed script or build does isn't checked.
     pub command_allowlist: Vec<String>,
     /// "system" (follow the OS between `theme_light` and `theme_dark`) or a
     /// theme id from src/lib/themes.ts. "light"/"dark" (older values) mean those two.
@@ -73,7 +74,8 @@ pub struct Settings {
     /// Dark theme used while following the system.
     pub theme_dark: String,
     pub github_enabled: bool,
-    /// Ask the user before the coordinator changes anything on GitHub.
+    /// Ask the user before the coordinator changes anything on GitHub. Per computer: never backed up or
+    /// synced (see backup::keep_local).
     pub github_confirm_writes: bool,
     pub notifications: bool,
     /// Branch name pattern per backend. `{ticket}` and `{slug}` are filled in.
@@ -89,7 +91,8 @@ pub struct Settings {
     /// Check GitHub Releases for a new Council (the app's only network call of its own).
     pub auto_update: bool,
     /// Websites workers may fetch without asking: `example.com` covers it and its subdomains;
-    /// `*.example.com` only the subdomains. Others still ask the user.
+    /// `*.example.com` only the subdomains. For others the CLI may raise a request (see
+    /// `auto_approve`) or refuse.
     pub allowed_sites: Vec<String>,
     /// Council Remote: serve Council to the user's own devices through `tailscale serve` (off by default).
     pub remote_enabled: bool,
@@ -148,9 +151,15 @@ pub struct Settings {
     pub coordinator_delegates: bool,
     /// The coordinator and read-only workers may search the web and read pages (the model's own web search).
     pub web_research: bool,
-    /// Worker requests Council approves by itself: "off", "reads" (read-only commands), "routine" (also
-    /// builds, tests, commits: what the coordinator may approve; never pushes, deletes, network or
-    /// secrets) or "all" (every worker request; the user's choice). See projects::routine::auto_decision.
+    /// Requests raised by a worker's CLI that Council approves by itself: "off", "reads" (commands that
+    /// look read-only, and routine input to a terminal already started), "routine" (also builds, tests,
+    /// commits: what the coordinator may approve) or "all" (every request, unchecked, including a
+    /// non-delegating coordinator's). "reads" and "routine" are best-effort checks of the command's text,
+    /// not a sandbox: they aim to leave pushes, deletes, network and privileges to the user, but can't see
+    /// what a script, build or test does, and "routine" doesn't look for secrets. What the CLI allows or
+    /// denies itself never comes here for approval. Visual sign-offs, questions and GitHub confirmations
+    /// (`github_confirm_writes`) stay with the user in every mode. See projects::routine::auto_decision.
+    /// Per computer: never backed up or synced (see backup::keep_local).
     pub auto_approve: String,
     /// Ask models to answer in short, skimmable chunks (headings, bullets, bold key points).
     pub chunked_replies: bool,
@@ -244,7 +253,8 @@ pub fn codex_site_pattern(site: &str) -> Option<String> {
     valid_site(site).then(|| if site.starts_with("*.") { site.to_string() } else { format!("**.{site}") })
 }
 
-/// Commands that must never be allow-listed, whatever the user types.
+/// Allowlist entries refused when they are, or start with, one of these. A prefix check only: it doesn't
+/// catch the same command written another way or run from an allowed script.
 const FORBIDDEN_PREFIXES: &[&str] = &["git push", "curl", "wget", "ssh", "scp", "nc", "sudo", "rm -rf /"];
 
 impl Settings {

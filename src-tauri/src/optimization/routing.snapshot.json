@@ -1,0 +1,50 @@
+{
+  "captured_at_ms": 1759999999900,
+  "freshness": "fresh",
+  "projects": [
+    {
+      "project_id": "project-7",
+      "project_name": "Project 7",
+      "running": null,
+      "queued": null,
+      "queue_reasons": null,
+      "bottlenecks": null,
+      "recent": null,
+      "cohort": null,
+      "evidence": null,
+      "recommendations": null
+    },
+    {
+      "project_id": "project-12",
+      "project_name": "Project 12",
+      "running": null,
+      "queued": null,
+      "queue_reasons": null,
+      "bottlenecks": null,
+      "recent": null,
+      "cohort": null,
+      "evidence": null,
+      "recommendations": null
+    }
+  ],
+  "devices": null,
+  "providers": [
+    {
+      "provider": "Codex",
+      "account": "Account 4",
+      "confirmed_model": "fixture-codex",
+      "observed_quota": {
+        "used_pct": 37.5,
+        "observed_at_ms": 1759999971000,
+        "freshness": "fresh"
+      }
+    },
+    {
+      "provider": "Claude",
+      "account": "Account 5",
+      "confirmed_model": null,
+      "observed_quota": null
+    }
+  ],
+  "provider_expires_at_ms": 1760000001001
+}

@@ -1,7 +1,9 @@
 //! Publication checks shared with the T12 permission implementation.
 use super::{check_repo, enabled, gh_program};
 use crate::state::AppState;
+use crate::store::Thread;
 use anyhow::{bail, ensure, Context, Result};
+use serde_json::Value;
 use std::path::Path;
 
 pub(crate) fn local_head(
@@ -59,8 +61,11 @@ pub struct Push {
     pub refspec: String,
 }
 
+/// `original` is the old name that a verified transfer proved for this worker. Its checkout
+/// may still use that name, but the push plan never does.
 pub(crate) fn prepare(
     repo: &str,
+    original: Option<&str>,
     branch: &str,
     approved: &str,
     mut git: impl FnMut(&[&str]) -> Result<String>,
@@ -77,8 +82,9 @@ pub(crate) fn prepare(
         &["remote", "get-url", "--all", "origin"][..],
         &["remote", "get-url", "--push", "--all", "origin"],
     ] {
+        let url = git(args)?;
         ensure!(
-            destination(repo, &git(args)?),
+            destination(repo, &url) || original.is_some_and(|old| destination(old, &url)),
             "The worker origin or push destination differs from the approved GitHub repository"
         );
     }
@@ -92,17 +98,135 @@ pub(crate) fn prepare(
     })
 }
 
-/// Look up the actual head repository and branch across *all* base branches.
-/// Two results suffice to prove ambiguity. Never silently turn create into update.
-pub(crate) async fn check_open_prs(
-    st: &AppState,
-    repo: &str,
-    branch: &str,
-    base: &str,
-    expected: Option<&str>,
-) -> Result<()> {
+/// The repository a publication is approved for: the configured name, the name GitHub
+/// uses for it now, and its immutable ID. Resolve it before asking the user, show it in
+/// the question, and recheck it immediately before each write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Destination {
+    configured: String,
+    canonical: String,
+    id: u64,
+    /// The worker's reserved name, if the project already uses the new one. Only a
+    /// verified transfer sets this.
+    original: Option<String>,
+}
+
+async fn lookup(st: &AppState, repo: &str) -> Result<(String, u64)> {
     enabled(st)?;
     check_repo(repo)?;
+    let args = super::a(&["api", &format!("repos/{repo}"), "--method", "GET"]);
+    let meta: Value = serde_json::from_str(&super::gh(st, &args).await?)
+        .context("Could not verify the GitHub repository")?;
+    let name = meta["full_name"].as_str().context("Missing canonical repository")?;
+    check_repo(name)?;
+    let owner = meta["owner"]["login"].as_str().context("Missing GitHub owner")?;
+    let id = meta["id"].as_u64().context("Missing GitHub repository ID")?;
+    ensure!(
+        id > 0 && !name.ends_with(".git")
+            && name.split('/').all(|s| !matches!(s, "." | "..") && !s.starts_with('-'))
+            && name.split('/').next() == Some(owner),
+        "Invalid canonical GitHub repository"
+    );
+    Ok((name.to_owned(), id))
+}
+
+impl Destination {
+    pub(crate) async fn resolve(st: &AppState, configured: &str) -> Result<Self> {
+        let (canonical, id) = lookup(st, configured).await?;
+        let found = Self { configured: configured.to_owned(), canonical, id, original: None };
+        if found.moved() {
+            // Writes use the new name, so it must lead to the same repository by itself.
+            ensure!(
+                lookup(st, &found.canonical).await? == (found.canonical.clone(), id),
+                "Could not verify that {configured} moved to {}", found.canonical
+            );
+        }
+        Ok(found)
+    }
+
+    /// The destination for one worker, with the old name its transfer proof covers, if any.
+    pub(crate) async fn for_worker(st: &AppState, t: &Thread, configured: &str) -> Result<Self> {
+        let mut found = Self::resolve(st, configured).await?;
+        found.original = t.proven_original(configured)?.map(str::to_owned);
+        found.check_worker(t)?;
+        Ok(found)
+    }
+
+    /// The transfer proof and this destination come from separate lookups. They must agree
+    /// on the repository ID. A proof never extends to a second, unproven move.
+    pub(crate) fn check_worker(&self, t: &Thread) -> Result<()> {
+        ensure!(
+            t.proven_original(&self.configured)? == self.original.as_deref()
+                && t.owner_rename.as_ref().is_none_or(|proof| proof.repository() == self.id && !self.moved()),
+            "The worker's verified transfer does not lead to {}", self.describe()
+        );
+        Ok(())
+    }
+
+    /// Fails if an approved name now leads to another repository or another name.
+    pub(crate) async fn recheck(&self, st: &AppState) -> Result<()> {
+        let now = Self::resolve(st, &self.configured).await?;
+        let same = match &self.original {
+            Some(old) => lookup(st, old).await? == (self.canonical.clone(), self.id),
+            None => true,
+        };
+        ensure!(
+            same && now.canonical == self.canonical && now.id == self.id,
+            "The GitHub repository behind {} changed after approval. Confirm the destination again.",
+            self.configured
+        );
+        Ok(())
+    }
+
+    pub(crate) fn configured(&self) -> &str {
+        &self.configured
+    }
+
+    pub(crate) fn canonical(&self) -> &str {
+        &self.canonical
+    }
+
+    fn moved(&self) -> bool {
+        !self.configured.eq_ignore_ascii_case(&self.canonical)
+    }
+
+    /// The old name, if GitHub redirects the configured one or this worker was reserved
+    /// before a verified transfer. Only an explicit answer to a question that shows both
+    /// names may then authorize a write.
+    pub(crate) fn former(&self) -> Option<&str> {
+        if self.moved() { Some(&self.configured) } else { self.original.as_deref() }
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        if let Some(old) = self.former() {
+            format!("{} (GitHub repository ID {}; {old} now redirects there)", self.canonical, self.id)
+        } else {
+            format!("{} (GitHub repository ID {})", self.canonical, self.id)
+        }
+    }
+
+    /// A saved draft may carry the name from before or after a transfer. Both lead to this
+    /// verified repository. Refuse every other name, and return the current URL.
+    pub(crate) fn draft_url(&self, saved: &str) -> Result<String> {
+        ensure!(
+            [Some(&self.canonical), Some(&self.configured), self.original.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|repo| super::check_pr_url(repo, saved).is_ok()),
+            "The saved pull request does not belong to the verified GitHub repository {}", self.canonical
+        );
+        let number: u64 = saved.rsplit('/').next().context("Missing pull request number")?.parse()?;
+        Ok(format!("https://github.com/{}/pull/{number}", self.canonical))
+    }
+}
+
+/// Look up the actual head repository and branch across *all* base branches.
+/// Two results suffice to prove ambiguity. Never silently turn create into update.
+/// A transfer redirects the API route, but GitHub still interprets the owner in
+/// head=owner:branch literally, so both must use the canonical name.
+async fn open_prs(st: &AppState, target: &Destination, branch: &str) -> Result<Vec<Value>> {
+    enabled(st)?;
+    let repo = target.canonical();
     let (owner, _) = repo.split_once('/').context("Invalid repository")?;
     let args = super::a(&[
         "api",
@@ -116,23 +240,103 @@ pub(crate) async fn check_open_prs(
         "-f",
         "per_page=2",
     ]);
-    let prs: Vec<serde_json::Value> = serde_json::from_str(&super::gh(st, &args).await?)
-        .context("Could not verify open pull requests for this branch")?;
+    serde_json::from_str(&super::gh(st, &args).await?)
+        .context("Could not verify open pull requests for this branch")
+}
+
+fn check_draft(pr: &Value, target: &Destination, branch: &str, base: &str, url: &str) -> Result<()> {
+    super::check_pr_url(target.canonical(), url)?;
+    let same_repo = |side: &str| {
+        let repo = &pr[side]["repo"];
+        repo["id"] == target.id
+            && repo["full_name"].as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(target.canonical()))
+    };
+    ensure!(
+        pr["html_url"] == url && pr["state"] == "open"
+            && same_repo("head") && same_repo("base")
+            && pr["head"]["ref"] == branch && pr["base"]["ref"] == base,
+        "The open pull request is not the approved destination"
+    );
+    Ok(())
+}
+
+pub(crate) async fn check_open_prs(
+    st: &AppState,
+    target: &Destination,
+    branch: &str,
+    base: &str,
+    expected: Option<&str>,
+) -> Result<()> {
+    let prs = open_prs(st, target, branch).await?;
     match (expected, prs.as_slice()) {
         (None, []) => Ok(()),
-        (Some(url), [pr]) => {
-            super::check_pr_url(repo, url)?;
-            let same_repo = |side: &str| pr[side]["repo"]["full_name"].as_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(repo));
-            ensure!(
-                pr["html_url"] == url && pr["state"] == "open"
-                && same_repo("head") && same_repo("base")
-                && pr["head"]["ref"] == branch && pr["base"]["ref"] == base,
-                "The open pull request is not the approved destination"
-            );
-            Ok(())
-        }
-        _ => bail!("Unexpected or ambiguous open pull requests for {repo} branch {branch}. Check GitHub before retrying."),
+        (Some(url), [pr]) => check_draft(pr, target, branch, base, url),
+        _ => bail!("Unexpected or ambiguous open pull requests for {} branch {branch}. Check GitHub before retrying.", target.canonical()),
+    }
+}
+
+/// Pin the viewer and the approved repository before create.
+pub(super) struct DraftTarget<'a> {
+    destination: &'a Destination,
+    branch: &'a str,
+    base: &'a str,
+    author_id: u64,
+}
+
+impl<'a> DraftTarget<'a> {
+    pub(super) async fn preflight(
+        st: &AppState,
+        destination: &'a Destination,
+        branch: &'a str,
+        base: &'a str,
+    ) -> Result<Self> {
+        ensure!(
+            open_prs(st, destination, branch).await?.is_empty(),
+            "An open pull request already exists for {} branch {branch}", destination.canonical()
+        );
+        let args = super::a(&["api", "user", "--method", "GET", "--jq", ".id"]);
+        let author_id: u64 = serde_json::from_str(&super::gh(st, &args).await?)?;
+        ensure!(author_id > 0, "Invalid GitHub user ID");
+        Ok(Self { destination, branch, base, author_id })
+    }
+
+    pub(super) async fn readback(
+        &self,
+        st: &AppState,
+        reviewed: &str,
+        receipt: &str,
+    ) -> Result<String> {
+        // If either name was reassigned during create, this or the repository IDs must fail.
+        self.destination.recheck(st).await?;
+        let prs = open_prs(st, self.destination, self.branch).await?;
+        let url = self.created_url(&prs, reviewed, receipt)?;
+        super::verify_pr(st, self.destination.canonical(), self.branch, self.base, &url, reviewed).await?;
+        Ok(url)
+    }
+
+    fn created_url(&self, prs: &[Value], reviewed: &str, receipt: &str) -> Result<String> {
+        let canonical = self.destination.canonical();
+        let [pr] = prs else {
+            bail!("Expected exactly one open pull request for {canonical} branch {}", self.branch);
+        };
+        let number = pr["number"].as_u64().context("Missing draft number")?;
+        let url = format!("https://github.com/{canonical}/pull/{number}");
+        check_draft(pr, self.destination, self.branch, self.base, &url)?;
+        // Council creates drafts and marks them ready only after verification, so a just-created PR
+        // that isn't a draft is not the one this create made.
+        ensure!(pr["draft"] == true, "The new pull request is not the draft Council created");
+        // A successful create must name this PR. It was sent to the canonical name.
+        // Never adopt an unrelated draft just because its branch matches.
+        ensure!(receipt.trim() == url, "Unexpected GitHub draft creation response");
+        let owner = canonical.split('/').next().context("Invalid repository")?;
+        ensure!(
+            pr["user"]["id"] == self.author_id && pr["head"]["sha"] == reviewed
+                && ["head", "base"].into_iter()
+                    .all(|side| pr[side]["repo"]["owner"]["login"] == owner),
+            "The draft repository, author or head differs from the reviewed publication"
+        );
+        Ok(url)
     }
 }
 
@@ -192,7 +396,7 @@ impl Tracking {
 
 pub(crate) async fn push_branch(
     st: &AppState,
-    repo: &str,
+    target: &Destination,
     worktree: &Path,
     branch: &str,
     base: &str,
@@ -201,7 +405,6 @@ pub(crate) async fn push_branch(
     check: impl Fn() -> Result<()>,
 ) -> Result<Tracking> {
     enabled(st)?;
-    check_repo(repo)?;
     if !worktree.is_absolute() {
         bail!("Publication requires a verified local worktree. Device pushes are unsupported.")
     }
@@ -255,9 +458,15 @@ pub(crate) async fn push_branch(
     {
         bail!("Could not isolate Git publication");
     }
-    // Last network read before push. Revalidate local state after that await.
-    check_open_prs(st, repo, branch, base, existing).await?;
-    let plan = prepare(repo, branch, approved, git)?;
+    // Last network reads before push. Revalidate local state after those awaits.
+    check_open_prs(st, target, branch, base, existing).await?;
+    target.recheck(st).await?;
+    // The worker's origin must still be the configured or proven original name. Redirects are
+    // disabled for the push, so send it to the canonical name that was just verified.
+    let plan = Push {
+        url: format!("https://github.com/{}.git", target.canonical()),
+        ..prepare(target.configured(), target.original.as_deref(), branch, approved, git)?
+    };
     let tracking = Tracking::capture(worktree, branch)?;
     check()?;
     let mut push = isolated();
@@ -299,4 +508,104 @@ pub(crate) async fn push_branch(
         bail!("Git refused to push the approved commit")
     }
     Ok(tracking)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn transferred_draft_requires_one_matching_receipt_and_readback() {
+        let destination = Destination {
+            configured: "Indenex/council".into(),
+            canonical: "Indenex-Studio/council".into(),
+            id: 123,
+            original: None,
+        };
+        let target = DraftTarget {
+            destination: &destination,
+            branch: "codex/task",
+            base: "main",
+            author_id: 42,
+        };
+        let sha = "a".repeat(40);
+        let url = "https://github.com/Indenex-Studio/council/pull/7";
+        let repo = json!({"id": 123, "full_name": "Indenex-Studio/council", "owner": {"login": "Indenex-Studio"}});
+        let pr = json!({
+            "number": 7, "html_url": url, "state": "open", "draft": true, "user": {"id": 42},
+            "head": {"repo": repo, "ref": target.branch, "sha": sha},
+            "base": {"repo": repo, "ref": target.base}
+        });
+        let check = |prs: &[Value], out: &str| target.created_url(prs, &sha, out);
+        let one = std::slice::from_ref(&pr);
+        assert_eq!(check(one, url).unwrap(), url);
+        assert_eq!(check(one, &format!("{url}\n")).unwrap(), url);
+        assert!(check(&[], url).is_err());
+        assert!(check(&[pr.clone(), pr.clone()], url).is_err());
+        for out in [
+            "",
+            // Create is sent to the canonical name, so the old one is not its receipt.
+            "https://github.com/Indenex/council/pull/7",
+            "https://github.com/other/council/pull/7",
+            "https://github.com/Indenex-Studio/council/pull/8",
+            "https://github.com/Indenex/council/pull/8\nhttps://github.com/Indenex-Studio/council/pull/7",
+        ] {
+            assert!(check(one, out).is_err(), "accepted {out:?}");
+        }
+        for (path, wrong) in [
+            ("/number", json!(8)),
+            ("/html_url", json!("https://github.com/other/council/pull/7")),
+            ("/state", json!("closed")),
+            ("/draft", json!(false)),
+            ("/user/id", json!(43)),
+            ("/head/ref", json!("codex/Task")),
+            ("/head/sha", json!("b".repeat(40))),
+            ("/base/ref", json!("release")),
+            ("/head/repo/full_name", json!("fork/council")),
+            ("/base/repo/full_name", json!("Indenex-Studio/other")),
+            ("/head/repo/id", json!(124)),
+            ("/base/repo/id", json!(124)),
+            ("/head/repo/owner/login", json!("fork")),
+            ("/base/repo/owner/login", json!("other")),
+        ] {
+            for value in [wrong, Value::Null] {
+                let mut changed = pr.clone();
+                *changed.pointer_mut(path).unwrap() = value;
+                assert!(check(&[changed], url).is_err(), "accepted invalid {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn saved_draft_urls_are_bound_to_the_verified_destination() {
+        let moved = Destination { configured: "org/demo".into(), canonical: "new-org/demo".into(), id: 123, original: None };
+        let url = "https://github.com/new-org/demo/pull/7";
+        for saved in [url, "https://github.com/org/demo/pull/7", "https://github.com/Org/Demo/pull/7"] {
+            assert_eq!(moved.draft_url(saved).unwrap(), url);
+        }
+        for saved in [
+            "",
+            "https://github.com/other/demo/pull/7",
+            "https://github.com/new-org/demo/pull/0",
+            "https://github.com/new-org/demo/pull/7/files",
+            "https://example.com/new-org/demo/pull/7",
+        ] {
+            assert!(moved.draft_url(saved).is_err(), "accepted {saved:?}");
+        }
+        assert!(moved.moved() && moved.describe().contains("new-org/demo") && moved.describe().contains("123"));
+        // The project uses the new name. Only a transfer proof admits the old one.
+        let current = Destination { configured: "new-org/demo".into(), ..moved.clone() };
+        let old = "https://github.com/org/demo/pull/7";
+        assert!(current.former().is_none() && current.draft_url(old).is_err());
+        let proven = Destination { original: Some("org/demo".into()), ..current };
+        assert_eq!(proven.draft_url(old).unwrap(), url);
+        assert_eq!(proven.former(), Some("org/demo"));
+        assert!(proven.describe().contains("new-org/demo (") && proven.describe().contains("; org/demo now"));
+        // Someone reused the old name. A draft saved under the new one isn't theirs.
+        let reused = Destination { configured: "org/demo".into(), canonical: "org/demo".into(), id: 999, original: None };
+        assert!(reused.former().is_none() && reused.draft_url(url).is_err());
+        // GitHub names are case-insensitive, so this is not a transfer.
+        assert!(!Destination { configured: "Org/Demo".into(), ..reused }.moved());
+    }
 }

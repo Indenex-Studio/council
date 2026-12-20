@@ -154,6 +154,9 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
             if spec.ephemeral {
                 a.push("--ephemeral".into());
             }
+            if let Some(e) = &spec.effort {
+                a.extend(["-c".into(), format!("model_reasoning_effort={}", toml_str(e))]);
+            }
             if let Some(m) = &spec.model {
                 a.extend(["-m".into(), m.clone()]);
             }
@@ -209,6 +212,9 @@ pub fn thread_start_params(spec: &LaunchSpec) -> Value {
     if !spec.writable_roots.is_empty() && sandbox(spec) == "workspace-write" {
         p["config"]["sandbox_workspace_write"]["writable_roots"] = json!(spec.writable_roots);
     }
+    if let Some(e) = &spec.effort {
+        p["config"]["model_reasoning_effort"] = json!(e);
+    }
     if let Some(m) = &spec.model {
         p["model"] = json!(m);
     }
@@ -253,6 +259,9 @@ fn with_sites(spec: &LaunchSpec) -> Value {
     });
     if !domains.is_empty() {
         p["config"]["features"] = json!({"network_proxy": true});
+    }
+    if let Some(e) = &spec.effort {
+        p["config"]["model_reasoning_effort"] = json!(e);
     }
     if let Some(m) = &spec.model {
         p["model"] = json!(m);
@@ -374,6 +383,18 @@ fn item_events(item: &Value, completed: bool) -> Vec<BackendEvent> {
     }
 }
 
+// Use the same evidence for live and retained cloud events. Neither a
+// busy rejection nor a transport diagnostic is a terminal turn failure.
+pub(crate) fn rejected_busy(message: &str) -> bool {
+    message.lines().any(|l| l.trim().trim_start_matches("Error: ").eq_ignore_ascii_case("remote thread already has an active turn"))
+}
+
+pub(crate) fn stream_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    ["stream ended", "stream disconnected", "reconnect", "connection reset", "timed out", "transport error"]
+        .iter().any(|s| lower.contains(s))
+}
+
 /// `codex exec --json` line.
 pub fn parse_exec_line(line: &str) -> Vec<BackendEvent> {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
@@ -457,6 +478,19 @@ pub fn parse_appserver(v: &Value) -> Vec<BackendEvent> {
 mod tests {
     use super::super::tests::spec;
     use super::*;
+
+    #[test]
+    fn orchestration_effort_on_exec_and_rpc_resume() {
+        let mut s = spec(BackendKind::Codex, None, Role::Worker, PermissionProfile::ReadOnly);
+        s.effort = Some("high".into());
+        s.model = Some("fake".into());
+        let params = thread_resume_params(&s, "session");
+        assert_eq!(params["config"]["model_reasoning_effort"], "high");
+        assert_eq!(params["model"], "fake");
+        s.input = InputMode::OneShot;
+        s.resume = Some("session".into());
+        assert!(plan(&s).args_str().windows(2).any(|w| w == ["-c", r#"model_reasoning_effort="high""#]));
+    }
 
     #[test]
     fn chat_seat_exec_exact_arguments() {

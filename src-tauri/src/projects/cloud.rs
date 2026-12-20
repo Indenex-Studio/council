@@ -16,10 +16,21 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+pub(super) const LAUNCHERS_DIR: &str = "cloud-launchers";
+
 pub fn launcher_dir(st: &AppState, project_id: &str, repo: &str, base: &str) -> PathBuf {
     // Retargeting a project must never reuse a clone from another origin or base.
     let key = Sha256::digest(format!("{repo}\0{base}").as_bytes());
-    st.paths.data.join("projects").join(project_id).join("cloud-launchers").join(format!("{key:x}"))
+    st.paths.data.join("projects").join(project_id).join(LAUNCHERS_DIR).join(format!("{key:x}"))
+}
+
+pub(super) fn check_launcher(dir: &std::path::Path, repo: &str) -> Result<()> {
+    let origin = super::git::git(dir, &["remote", "get-url", "origin"])
+        .map_err(|_| anyhow::anyhow!("Cannot verify cached Codex launcher origin"))?;
+    if origin.trim() != format!("https://github.com/{repo}.git") {
+        bail!("Cached Codex launcher has a different origin");
+    }
+    Ok(())
 }
 
 fn gh_helper(st: &AppState) -> Result<String> {
@@ -29,14 +40,16 @@ fn gh_helper(st: &AppState) -> Result<String> {
 
 /// A shallow clone of the project's GitHub repo on its base branch, up to date with GitHub.
 pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBuf> {
+    #[cfg(test)]
+    if st.selftest.as_deref() == Some("offline-cloud-queue") {
+        // Use the disposable fixture repository without cloning or fetching.
+        return Ok(PathBuf::from(project.repo_path.as_ref().context("Missing fake repo")?));
+    }
     let repo = project.github_repo.clone().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let dir = launcher_dir(st, &project.id, &repo, &base);
     if dir.join(".git").exists() {
-        let origin = super::git::git(&dir, &["remote", "get-url", "origin"])?;
-        if origin.trim() != format!("https://github.com/{repo}.git") {
-            bail!("Cached Codex launcher has a different origin");
-        }
+        check_launcher(&dir, &repo)?;
     }
     let helper = gh_helper(st)?;
     let run = |args: Vec<String>, cwd: Option<PathBuf>| async move {
@@ -95,6 +108,17 @@ pub fn brief(project: &Project, thread: &Thread, rules: &str) -> Result<String> 
     Ok(s)
 }
 
+pub(super) fn check_branch(st: &AppState, project: &Project, thread: &Thread) -> Result<()> {
+    let branch = thread.branch.as_deref().context("Missing cloud branch")?;
+    if thread.owner_rename.is_some() {
+        let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
+        thread.original_repo(repo).context("Cloud repository changed during recovery")?;
+        // Includes exclusive ownership under both names in a single snapshot.
+        return st.store.require_cloud_session(thread);
+    }
+    st.store.check_branch_owner(project, &thread.id, branch)
+}
+
 /// The branch's latest commit on GitHub (None if it isn't there yet).
 pub async fn remote_head(st: &AppState, project: &Project, thread: &Thread) -> Result<Option<String>> {
     if super::claude_cloud::applies(thread) {
@@ -103,7 +127,7 @@ pub async fn remote_head(st: &AppState, project: &Project, thread: &Thread) -> R
     let repo = project.github_repo.clone().context("No GitHub repo")?;
     let branch = thread.branch.clone().context("No branch")?;
     st.store.require_cloud_session(thread)?;
-    st.store.check_branch_owner(project, &thread.id, &branch)?;
+    check_branch(st, project, thread)?;
     crate::github::branch_head(st, &repo, &branch).await
 }
 

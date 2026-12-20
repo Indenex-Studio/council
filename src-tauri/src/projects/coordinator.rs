@@ -1,9 +1,10 @@
 //! The project chat: a coordinator (and optionally a second "reviewer" seat), notes from workers,
 //! the worker cap and its queue, and desktop notifications.
 
-use super::{status, worker::{emit, emit_item}};
+use super::{status, worker::emit_item};
 use crate::backends::{Account, BackendKind};
 use crate::chats::Sink;
+use crate::optimization::notices;
 use crate::state::AppState;
 use crate::store::{Item, Project, Thread};
 use anyhow::{bail, Context, Result};
@@ -21,8 +22,7 @@ How to work:
 - Pick the backend per task ("claude" or "codex") by what each is good at, or as the user says.
 - Don't do the work yourself. You are read-only: read code only to write good briefs and to check results.
 - Keep the user updated in short messages that lead with results.
-- Use ask_user for design choices and anything that needs the user's decision (2 to 4 options, one recommended).
-- You get "[Council]" notes when workers finish, fail, or need the user. Then use read_worker to check, message_worker to follow up, and stop_worker when needed. Don't poll.
+- You get "[Council]" notes when workers finish, fail, or wait for input. Use read_worker to check, message_worker to follow up, and stop_worker when needed. Don't poll.
 - At most {cap} workers run at once; extra ones wait in a queue.
 {repo_rules}"#;
 
@@ -59,26 +59,41 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
         .replace("{repo_rules}", &repo_rules(project));
     if project.github_repo.is_some() {
         out.push_str("\n\n");
+        if kind == "coordinator" {
+            out.push_str("For pushed branches use Council's built-in project GitHub reads yourself and include these steps in the reviewer's brief. Never request shell or network access for these reads. Only the independent reviewer records a verdict.\n");
+        }
         out.push_str(super::GITHUB_REVIEW);
     }
     // Added after any custom template: how review and PRs work.
     if kind == "coordinator" {
-        out.push_str("\n\nQuestions for the user: ask every question through ask_user, never as a question in your message text. Give 2 to 4 short options (each a complete answer, e.g. \"Use this computer, one heavy job at a time\") and mark the one you'd pick as recommended; leave options out only for a free-text answer. The user answers by clicking the card. Ask one question per ask_user call. If it says the user hasn't answered yet, stop and wait: the answer arrives as a message.");
+        out.push_str(r#"
+
+Decide routine implementation, coordination and review questions yourself within the user's instructions and existing permissions. Use search_knowledge, list_workers and read_worker first. Give workers decisions or authorized alternatives. Don't send the user to worker threads or provider sites for routine checks.
+
+Treat [Council] notes as status updates. Respect holds and denials. Decide only open routine command requests explicitly delegated by Council. Leave user-only approvals to the existing controls. Never use ask_user to grant permission. Explain an essential blocker once in project chat. Don't repeat approval requests or duplicate pending cards. Never relay or schedule duplicate reminders for an unchanged blocker.
+
+Bring consequential visual or architecture decisions to the user in project chat with trade-offs and a recommendation. Start independent work before asking. Use ask_user only for a decision the user needs to make, never in message text. Ask one question per card with 2 to 4 short options and one recommended, or omit options for free text. Wait for the answer on dependent work only."#);
     }
     if kind == "coordinator" && st.settings().web_research {
         out.push_str("\n\nWeb research: you can search the web and read pages yourself with your web search tool (docs, release notes, error messages, libraries, prices, how others solved something). Use it whenever an answer depends on facts outside the repo or may have changed recently, and cite the pages you used. For a bigger research question, start a read_only worker to dig in; read_only workers can search the web too.");
     }
     if kind == "coordinator" {
-        out.push_str("\n\nReview before PRs: when a worker's work is ready, start a read_only worker (usually Codex) whose task is to review that worker's branch against its base; have it capture the full SHA before review, inspect that exact commit and supply the SHA as expected_sha to record_review. If it fails, send the findings to the worker with message_worker and review again after the fix. When the latest review passed on the branch's current commit, call open_pr for that worker (or tell the worker to). Council refuses open_pr without a passing review of the current commit. Prefer edit_in_worktree for workers: edit_and_push lets them open PRs without review, and the repo may auto-merge PRs once CI passes.\n\nGraphical work (models, textures, animation, UI art, levels): start those workers with visual=true. They make concept art first and ask the user to approve it, post progress images as they go, and need the user's visual sign-off on the finished look as well as a passing review before open_pr works. You can share images too (share_media with the worker's id) and ask for sign-off (request_visual_signoff). Don't approve visuals yourself: only the user does.\n\nCloud workers: use backend=claude or codex with cloud=true for branch work. Read-only cloud execution is unsupported. Set cloud=false explicitly for reviews, visual work and local tools. Never change a review to an editing profile to run it in the cloud. Claude Code on the web requires edit_in_worktree and the project base. Omit device. Send only cloud-safe task text, never local files or secrets. A Claude launch or message receipt tells you nothing about completion. Use read_worker for the verified GitHub SHA. Ask the user to check claude.ai/code for replies, completion or stop. Never relaunch on uncertainty or silently switch to local. Give the local reviewer the exact SHA to inspect and pass as expected_sha to record_review. Codex workers can run as Codex cloud tasks (spawn_worker cloud=true; the project may make it the default). They build and test on OpenAI's machines instead of this computer, so prefer them for coding and testing. They can't use Council's tools or the user's local apps (Blender, Gaea, Cascadeur, Tripo in the browser), so graphical and local-tool work runs on this computer. A cloud worker pushes its branch; Council notes the branch and commit when it finishes. Review it with a read_only worker on this computer (it can read the pushed branch as origin/<branch> after `git fetch origin <branch>` if allowed, or ask the user), then open_pr.");
-    }
-    // Only replace the built-in cloud-review fallback, never the project's prompt.
-    let fetch_hint = " (it can read the pushed branch as origin/<branch> after `git fetch origin <branch>` if allowed, or ask the user), then open_pr.";
-    if kind == "coordinator" && out.ends_with(fetch_hint) {
-        out.truncate(out.len() - fetch_hint.len());
-        out.push_str(" (spawn_worker cloud=false, give it the branch, base and worker id for Council's GitHub tools), then open_pr.");
+        out.push_str(r#"
+
+Check which reviews the current commit still needs. For each permitted review use spawn_worker with task_kind=review, review_of set to the target worker ID, permission_profile=read_only and cloud=false on an authorized device. Let Council route reviews under its cross-provider policy. Honor explicit provider and account choices. Give the reviewer the worker ID, branch, base and known full SHA. Omit start_from_branch and issue. Have the reviewer inspect that exact commit against its base and pass the reviewed SHA as expected_sha to record_review. Send findings back with message_worker and review fixes again.
+
+Read-only cloud execution is unsupported. Respect device restrictions and review or publication holds even after reminders. Never change devices, profiles or permissions to bypass a block. If no permitted reviewer can run or evidence is incomplete, keep the review pending and the PR on hold. Report the branch, known SHA, blocker and remaining checks once. Continue independent authorized work. Your own inspection cannot replace a recorded review.
+
+Prefer edit_in_worktree for coding. Never use edit_and_push to skip review. Call open_pr only when publication is authorized, all required reviews passed on the current commit and all required visual approvals are in place. Critical work requires two independent reviewer accounts in separate threads passing the same SHA with no outstanding failure.
+
+For graphical work set visual=true and cloud=false. Use share_media for concepts, progress and final images. Reuse the worker's visual sign-off card in project chat or create it with request_visual_signoff and the worker ID if missing. Only the user can approve the concept before building and the final visuals before publication.
+
+Cloud workers use backend=claude or codex with cloud=true for authorized branch work. Prefer Codex cloud for coding and testing when allowed. Send only cloud-safe task text, never local files or secrets. They cannot use Council's tools or local apps. Set cloud=false for local tools. Claude Code on the web requires edit_in_worktree and the project base. Omit device. Use read_worker to verify the GitHub SHA. A launch, message receipt or pushed checkpoint does not prove completion. Never silently switch to local.
+
+For Codex cloud, local_status describes Council. Registration, restart and a saved task ID do not establish connectivity. Passive status checks are unavailable. Check connectivity, provider_status and provider_progress_age_minutes. A busy rejection is historical. An inactivity_age_minutes value without provider progress measures local observation only. Passive recovery restores local monitoring only. Keep stale or unknown progress explicit. Never send a message just to check status, as that starts another turn. Never relaunch on uncertainty."#);
     }
     if kind == "coordinator" {
-        out.push_str("\n\nStaying on top of work: Council checks on workers by itself every few minutes and sends you notes ([Council] ...) when a worker finishes, fails, hits a usage limit, stalls, or stops with work that isn't on GitHub. list_workers shows each worker's delivery state (uncommitted changes, unpushed commits, PR). To look again later (a CI run, a long task), call schedule_followup; Council wakes you when it's due.\n\nKnowledge: the project's Knowledge holds its repo docs (split into sections), past decisions, design choices, finished work, reviews and chat summaries. Before deciding something, search_knowledge to see if it's already settled. When the user and you settle a decision or design choice, record it with record_knowledge right away (Council also keeps answers to your questions automatically). The repo is the source of truth: decisions that matter long-term should also go into its DECISIONS/docs through a worker.\n\nDelegate, don't do: you don't edit files, commit, or run commands that change anything yourself. Council declines those requests automatically, so they would only stall you. For any change (code, config, tickets, commits, tests that write files) start a worker with spawn_worker and a clear brief; read-only commands and reading files are fine. Read GitHub with your own github_* tools (github_pr_view, github_pr_checks, github_actions_runs, github_actions_logs, github_releases_list, github_issue_*): they use the user's sign-in and need no approval. Other network commands (curl, downloads) go to a read_only worker: your seat's commands have no network, and those requests are declined too.\n\nDevices: the user may have more than one computer (list_devices). Workers run where Settings → Devices says unless you pass device to spawn_worker; when the user asks to move local work to another computer (\"I'm gaming, use the laptop\"), start new workers there (device), and for running ones: ask the worker to commit and push its branch, stop it, and start a new worker on the other device with a brief that continues from that branch. Graphical work has its own default computer in Settings → Devices (list_devices shows it as graphical_default); pass device only when the user asks for a particular one. Moving runners is separate (move_runners): changing where work runs never moves them.\n\nParking lot: the user works alone and jumps between ideas. When the user (or a worker, or you) raises something that isn't the current task, a tangent, a \"later\", an idea for another system, call park_idea with a short title instead of chasing it, and get back to the task. list_parked shows the board; when the user picks a parked idea up, move it with update_parked (doing, then done). Council also catches missed ones by itself.");
+        out.push_str("\n\nStaying on top of work: Council checks local worker records every few minutes and sends you notes ([Council] ...) when a worker finishes, fails, hits a usage limit, stalls, or stops with work that isn't on GitHub. list_workers shows each worker's delivery state (uncommitted changes, unpushed commits, PR). To look again later (a CI run, a long task), call schedule_followup; Council wakes you when it's due.\n\nKnowledge: the project's Knowledge holds its repo docs (split into sections), past decisions, design choices, finished work, reviews and chat summaries. Before deciding something, search_knowledge to see if it's already settled. When the user and you settle a decision or design choice, record it with record_knowledge right away (Council also keeps answers to your questions automatically). The repo is the source of truth: decisions that matter long-term should also go into its DECISIONS/docs through a worker.\n\nDelegate, don't do: you don't edit files, commit, or run commands that change anything yourself. Council declines those requests automatically, so they would only stall you. For any change (code, config, tickets, commits, tests that write files) start a worker with spawn_worker and a clear brief; read-only commands and reading files are fine. Read GitHub with your own github_* tools (github_pr_view, github_pr_checks, github_actions_runs, github_actions_logs, github_releases_list, github_issue_*): they use the user's sign-in and need no approval. Other network commands (curl, downloads) go to a read_only worker: your seat's commands have no network, and those requests are declined too.\n\nDevices: the user may have more than one computer (list_devices). Workers run where Settings → Devices says unless you pass device to spawn_worker; when the user asks to move local work to another computer (\"I'm gaming, use the laptop\"), start new workers there (device), and for running ones: ask the worker to commit and push its branch, stop it, and start a new worker on the other device with a brief that continues from that branch. Graphical work has its own default computer in Settings → Devices (list_devices shows it as graphical_default); pass device only when the user asks for a particular one. Moving runners is separate (move_runners): changing where work runs never moves them.\n\nParking lot: the user works alone and jumps between ideas. When the user (or a worker, or you) raises something that isn't the current task, a tangent, a \"later\", an idea for another system, call park_idea with a short title instead of chasing it, and get back to the task. list_parked shows the board; when the user picks a parked idea up, move it with update_parked (doing, then done). Council also catches missed ones by itself.");
     }
     if kind == "coordinator" {
         out.push_str("\n\nSetup: when the user asks for help setting Council up (or says \"walk me through setup\"), call council_setup, then go one topic at a time: say what's configured, what's missing and what you recommend, and propose the change with change_settings or change_project (the user approves each). Things only the user can do (signing in, adding shared tools, installing software, Codex computer use, account connectors): give them the exact steps or commands. Keep it short and practical.");
@@ -177,18 +192,19 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 }
 
 /// Queue acceptance is the delivery boundary. Recheck the actual runner
-/// under the registry lock, or let begin_local_run claim that exact runner.
+/// under the registry lock, or let begin_prepared_run claim that exact runner.
 pub(super) async fn enqueue(st: &Arc<AppState>, sink: &Sink, t: &Thread, sent: crate::backends::Prompt) -> Result<()> {
-    {
-        let workers = st.workers.lock().await;
-        crate::outgoing::authorize(&st.store, &t.id, t.account_id.as_deref().unwrap_or_default())?;
-        if let Some(entry) = workers.get(&t.id) {
-            return entry.send_for_generation(t.generation, super::worker::Cmd::Send(sent));
-        }
-    }
     if t.cloud {
         if !sent.images.is_empty() { bail!("Cloud workers cannot receive images"); }
+        if !super::claude_cloud::applies(t) { bail!("Codex follow-ups require the durable queue"); }
         return super::start_cloud(st.clone(), sink.clone(), t, Some(sent.text)).await;
+    }
+    {
+        let workers = st.workers.lock().await;
+        if let Some(entry) = workers.get(&t.id) {
+            return super::send_local_registered(st, t, entry, sent);
+        }
+        crate::outgoing::authorize(&st.store, &t.id, t.account_id.as_deref().unwrap_or_default())?;
     }
     let spec = super::worker_spec(st, t).await?;
     super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(sent)).await
@@ -242,10 +258,10 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
             let mut sent = prompt.clone();
             if t.kind == "coordinator" {
                 let mut notes = PendingNotes { st: &st, project: project_id, lines: take_notes(&st, project_id) };
-                if !notes.lines.is_empty() { sent.text = format!("{}\n\n{text}", notes.lines.join("\n")); }
+                if !notes.lines.is_empty() { sent.text = format!("{}\n\n{text}", joined(&notes.lines)); }
                 enqueue(&st, &sink, t, sent).await?;
                 for note in std::mem::take(&mut notes.lines) {
-                    if let Ok(it) = st.store.add_item(&t.id, "note", "Council", &note, None, None, None) {
+                    if let Ok(it) = st.store.add_item(&t.id, "note", "Council", &note.text, None, None, None) {
                         emit_item(&sink, &it);
                     }
                 }
@@ -267,11 +283,56 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
     Ok(())
 }
 
+/// One request a worker waits on. It stands for exactly this request in this run, not for whatever
+/// the worker happens to wait on later.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitingRequest {
+    pub thread_id: String,
+    pub generation: i64,
+    /// The approval's timeline item, or the `ask_user` decision.
+    pub id: String,
+    pub decision: bool,
+}
+
+impl WaitingRequest {
+    /// Does it still need an answer? An approval dies with its turn (its card expires) and its run; a
+    /// question can still be answered after the worker stopped.
+    fn open(&self, st: &AppState) -> bool {
+        if self.decision {
+            return st.store.decision(&self.id).is_ok_and(|d| d.thread_id == self.thread_id && d.answer.is_none());
+        }
+        st.store.thread(&self.thread_id).is_ok_and(|t| t.generation == self.generation && status::RUNNING.contains(&t.status.as_str()))
+            && st.store.item(&self.id).is_ok_and(|i| i.thread_id == self.thread_id && i.kind == "approval" && i.status.as_deref() == Some("open"))
+    }
+}
+
+/// A note held for the coordinator. One about a request is dropped if that was settled meanwhile.
+#[derive(Debug, Clone)]
+pub struct PendingNote {
+    text: String,
+    request: Option<WaitingRequest>,
+}
+
+impl PendingNote {
+    /// A note about no particular request.
+    pub(crate) fn plain(text: String) -> Self {
+        Self { text, request: None }
+    }
+
+    fn current(&self, st: &AppState) -> bool {
+        self.request.as_ref().is_none_or(|r| r.open(st))
+    }
+}
+
+fn joined(notes: &[PendingNote]) -> String {
+    notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n")
+}
+
 // A failed or cancelled enqueue returns the reserved notes ahead of newer ones.
 struct PendingNotes<'a> {
     st: &'a AppState,
     project: &'a str,
-    lines: Vec<String>,
+    lines: Vec<PendingNote>,
 }
 
 impl Drop for PendingNotes<'_> {
@@ -285,14 +346,27 @@ impl Drop for PendingNotes<'_> {
     }
 }
 
-fn take_notes(st: &AppState, project_id: &str) -> Vec<String> {
-    st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id).unwrap_or_default()
+/// The waiting notes, without those about requests that no longer need an answer.
+fn take_notes(st: &AppState, project_id: &str) -> Vec<PendingNote> {
+    let mut notes = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id).unwrap_or_default();
+    notes.retain(|n| n.current(st));
+    notes
 }
 
 /// Tell the coordinator something happened. Delivered now if it is idle, otherwise held until it is.
 pub async fn note(st: &Arc<AppState>, sink: &Sink, project_id: &str, text: String) {
+    hold_note(st, sink, project_id, PendingNote { text, request: None }).await;
+}
+
+async fn hold_note(st: &Arc<AppState>, sink: &Sink, project_id: &str, note: PendingNote) {
     let Ok(Some(c)) = st.store.seat_thread(project_id, "coordinator") else { return };
-    st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(project_id.to_string()).or_default().push(text);
+    {
+        let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+        let held = pending.entry(project_id.to_string()).or_default();
+        if note.request.is_none() || !held.iter().any(|n| n.request == note.request) {
+            held.push(note);
+        }
+    }
     if c.status == "idle" && super::is_running(st, &c.id).await {
         flush_notes(st, sink, &c).await;
     }
@@ -314,38 +388,67 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     if t.session_id.is_none() || st.settings().heartbeat_minutes == 0 || !matches!(t.status.as_str(), "idle" | "stopped") {
         return;
     }
-    let notes = take_notes(st, &t.project_id);
-    if notes.is_empty() {
+    let mut notes = take_notes(st, &t.project_id);
+    if notes.is_empty() && !notices::pending(st, &t.project_id) {
         return;
     }
-    let text = notes.join("\n");
+    let mut page = None;
     let started = async {
         let spec = super::worker_spec(st, &t).await?;
-        for n in &notes {
-            let it = st.store.add_item(&t.id, "note", "Council", n, None, None, None)?;
-            emit_item(sink, &it);
-        }
-        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(text.clone().into())).await
+        // Preparing takes a while: a request may have been answered meanwhile.
+        notes.retain(|n| n.current(st));
+        page = notices::take(st, sink, &t);
+        let Some(prompt) = combined_prompt(&notes, &page) else { return Ok(()) };
+        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(prompt.into())).await
     }
     .await;
-    if let Err(e) = started {
-        eprintln!("council: couldn't wake the coordinator: {e:#}");
-        // Keep the notes for next time.
-        st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(t.project_id.clone()).or_default().extend(notes);
-    }
+    finish_notes(st, sink, &t, notes, page, started);
 }
 
 async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
-    let notes = take_notes(st, &coordinator.project_id);
-    if notes.is_empty() {
+    let workers = st.workers.lock().await;
+    let Some(seat) = workers.get(&coordinator.id).filter(|e| e.accepts_notes(coordinator.generation)) else { return };
+    if !st.store.thread(&coordinator.id).is_ok_and(|t| t.generation == coordinator.generation && t.status == "idle") {
         return;
     }
-    for n in &notes {
-        if let Ok(it) = st.store.add_item(&coordinator.id, "note", "Council", n, None, None, None) {
+    let notes = take_notes(st, &coordinator.project_id);
+    let page = notices::take(st, sink, coordinator);
+    let Some(prompt) = combined_prompt(&notes, &page) else { return };
+    let sent = super::send_local_registered(st, coordinator, seat, prompt.into());
+    finish_notes(st, sink, coordinator, notes, page, sent);
+}
+
+fn combined_prompt(notes: &[PendingNote], page: &Option<notices::Dispatch>) -> Option<String> {
+    if notes.is_empty() && page.is_none() {
+        return None;
+    }
+    Some(notes.iter().map(|n| n.text.as_str()).chain(page.iter().map(|p| p.prompt.as_str())).collect::<Vec<_>>().join("\n"))
+}
+
+// Both registration and channel send return errors only before acceptance.
+// Cancellation, a lost reply or a later process failure cannot prove rejection.
+fn finish_notes(st: &AppState, sink: &Sink, c: &Thread, mut notes: Vec<PendingNote>, page: Option<notices::Dispatch>, sent: Result<()>) {
+    if let Err(e) = sent {
+        eprintln!("council: couldn't wake the coordinator: {e:#}");
+        if let Some(page) = page {
+            if let Err(e) = page.known_unsent(st) {
+                eprintln!("council: couldn't requeue delivery notices: {e:#}");
+            }
+        }
+        if !notes.is_empty() {
+            let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+            let later = pending.entry(c.project_id.clone()).or_default();
+            notes.append(later);
+            *later = notes;
+        }
+        return;
+    }
+    // The durable page already has a receipt. Only ordinary notes need one.
+    for n in notes {
+        if let Ok(it) = st.store.add_item(&c.id, "note", "Council", &n.text, None, None, None) {
             emit_item(sink, &it);
         }
     }
-    let _ = super::command(st, &coordinator.id, super::worker::Cmd::Send(notes.join("\n").into())).await;
 }
 
 fn last_said(st: &AppState, thread_id: &str) -> String {
@@ -362,9 +465,37 @@ fn last_said(st: &AppState, thread_id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The supervisor: reacts to every thread status change.
+/// A worker waits on this request: tell the coordinator and the user, unless it's settled already.
+async fn on_request(st: &Arc<AppState>, sink: &Sink, t: &Thread, r: &WaitingRequest) {
+    if t.kind != "worker" || !r.open(st) {
+        return;
+    }
+    let what = if r.decision {
+        let Ok(d) = st.store.decision(&r.id) else { return };
+        format!("is waiting for the user: {}", d.question.chars().take(200).collect::<String>())
+    } else {
+        let Ok(i) = st.store.item(&r.id) else { return };
+        let delegated = st.store.project(&t.project_id).map(|p| p.worker_tools.coordinator_approves).unwrap_or(false);
+        match approval_routine(t, &i) {
+            Some(cmd) if delegated => format!(
+                "asks to run `{cmd}`. This is routine (no push, delete, network or sudo), so you may decide: call approve_worker_request with worker {} and request \"{}\", allow true or false, and a short reason. Approve only what its task needs; the user can still answer it themselves.",
+                t.number, i.id
+            ),
+            None if delegated => format!("is waiting for the user: {} (not routine, so only the user can answer it)", i.text),
+            _ => format!("is waiting for the user: {}", i.text),
+        }
+    };
+    let text = format!("[Council] Thread {} \"{}\" {what}", t.number, t.title);
+    hold_note(st, sink, &t.project_id, PendingNote { text, request: Some(r.clone()) }).await;
+    notify_desktop(st, "Worker needs you", &format!("{}: {}", t.title, t.last_activity.clone().unwrap_or_default()));
+}
+
+/// The supervisor: reacts to every thread status change and to requests that need an answer.
 pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange) {
     let Ok(t) = st.store.thread(&ch.thread_id) else { return };
+    if let Some(r) = &ch.request {
+        return on_request(st, sink, &t, r).await;
+    }
     let was_running = status::RUNNING.contains(&ch.old.as_str());
     let is_running = status::RUNNING.contains(&ch.new.as_str());
     if was_running && ch.new == "idle" && (t.kind == "worker" || t.kind == "coordinator") && !t.cloud {
@@ -372,41 +503,47 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
     }
     match t.kind.as_str() {
         "worker" => {
-            if was_running && !is_running {
+            if matches!(ch.new.as_str(), "failed" | "idle" | "working" | "cloud_pending") {
+                let _ = crate::optimization::admission::observe(st, &t);
+            }
+            let released = (was_running || ch.old == "cloud_pending")
+                && !is_running && ch.new != "cloud_pending";
+            if released || matches!(ch.new.as_str(), "done" | "failed") {
                 start_queued(st, sink).await;
             }
+            let codex_cloud = t.cloud && t.backend == "codex";
             let what = match ch.new.as_str() {
+                "stopped" if codex_cloud && was_running => Some("stopped local monitoring. The Codex task may continue remotely.".into()),
+                "failed" if codex_cloud => Some(format!(
+                    "encountered a Codex cloud error. Current remote status unknown. Check chatgpt.com/codex before taking action. {}",
+                    t.error.as_deref().unwrap_or_default()
+                )),
+                // An idle monitor restored from disk has no new outcome.
+                "idle" if codex_cloud && !t.cloud_monitor.as_ref().is_some_and(|m| m.state == "completed" && !m.passive) => None,
                 "idle" if was_running => {
                     let full = st.store.items(&t.id, None).unwrap_or_default().into_iter().rev().find(|i| i.kind == "assistant").map(|i| i.text).unwrap_or_default();
                     crate::knowledge::work_finished(st, &t, &full);
-                    Some(format!("finished: {}", last_said(st, &t.id)))
+                    let outcome = if codex_cloud { "reported a completed Codex turn" } else { "finished" };
+                    Some(format!("{outcome}: {}", last_said(st, &t.id)))
                 }
                 "failed" => Some(format!("failed: {}", t.error.clone().unwrap_or_else(|| last_said(st, &t.id)))),
                 "usage_limit" => Some("hit its account's usage limit. Switch it to another account, or wait.".to_string()),
-                "waiting_for_you" if ch.old != "waiting_for_you" => {
-                    let open = st.store.items(&t.id, None).unwrap_or_default().into_iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open"));
-                    let delegated = st.store.project(&t.project_id).map(|p| p.worker_tools.coordinator_approves).unwrap_or(false);
-                    match open {
-                        Some(i) if delegated => match approval_routine(&i) {
-                            Some(cmd) => Some(format!(
-                                "asks to run `{cmd}`. This is routine (no push, delete, network or sudo), so you may decide: call approve_worker_request with worker {} and request \"{}\", allow true or false, and a short reason. Approve only what its task needs; the user can still answer it themselves.",
-                                t.number, i.id
-                            )),
-                            None => Some(format!("is waiting for the user: {} (not routine, so only the user can answer it)", i.text)),
-                        },
-                        Some(i) => Some(format!("is waiting for the user: {}", i.text)),
-                        None => Some("is waiting for the user".into()),
-                    }
-                }
                 "stopped" if was_running => Some("was stopped.".into()),
                 _ => None,
             };
             if let Some(w) = what {
-                note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" {w}", t.number, t.title)).await;
-                if matches!(ch.new.as_str(), "idle" | "failed" | "waiting_for_you" | "usage_limit") {
+                if notices::enabled(st) && matches!(ch.new.as_str(), "idle" | "failed" | "usage_limit") {
+                    if notices::pending(st, &t.project_id) {
+                        notices::schedule(st, &t.project_id);
+                    }
+                } else {
+                    note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" {w}", t.number, t.title)).await;
+                }
+                if matches!(ch.new.as_str(), "idle" | "failed" | "usage_limit") {
                     let head = match ch.new.as_str() {
+                        "idle" if codex_cloud => "Codex turn completed",
+                        "failed" if codex_cloud => "Codex cloud error",
                         "idle" => "Worker finished",
-                        "waiting_for_you" => "Worker needs you",
                         "usage_limit" => "Worker hit a usage limit",
                         _ => "Worker failed",
                     };
@@ -420,9 +557,9 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
 }
 
 /// The command, when this open approval is one the coordinator may decide.
-pub fn approval_routine(i: &crate::store::Item) -> Option<String> {
+pub fn approval_routine(t: &Thread, i: &crate::store::Item) -> Option<String> {
     let d = i.data.as_ref()?;
-    super::routine::routine(d["tool"].as_str()?, &d["input"])
+    super::routine::routine(d["tool"].as_str()?, &d["input"], super::folder_of(t).as_deref())
 }
 
 /// Workers using a slot under the cap (not counting `except`, the one being started).
@@ -431,27 +568,7 @@ pub fn running_workers(st: &AppState, except: Option<&str>) -> usize {
     st.store.threads(None).unwrap_or_default().iter().filter(|t| t.kind == "worker" && !t.cloud && Some(t.id.as_str()) != except && status::RUNNING.contains(&t.status.as_str())).count()
 }
 
-/// Start queued workers while there is room under the cap.
-pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
-    let _guard = st.queue_lock.lock().await;
-    loop {
-        if running_workers(st, None) >= st.settings().max_workers as usize {
-            return;
-        }
-        let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().next() else { return };
-        let started = async {
-            let spec = super::worker_spec(st, &t).await?;
-            super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(t.task.clone().into())).await
-        }
-        .await;
-        if let Err(e) = started {
-            let msg = format!("Couldn't start from the queue: {e:#}");
-            if st.store.set_run_status(&t.id, t.generation, "failed", Some(&msg)).unwrap_or(false) {
-                emit(sink, &t.id, "status", json!({"status": "failed", "error": msg, "generation": t.generation, "project_id": t.project_id}));
-            }
-        }
-    }
-}
+pub use super::queue::start_queued;
 
 #[derive(Serialize)]
 pub struct ChatView {
@@ -547,7 +664,10 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
         // A deleted target has no verifiable HEAD. Resolve the card as
         // expired so the requester can proceed without any visual grant.
         let head = match st.store.thread(worker) {
-            Ok(t) if !request.concept_only => super::current_head(&st, &t).await.ok(),
+            Ok(mut t) if !request.concept_only => match crate::github::reservation::verify(&st, &mut t).await {
+                Ok(()) => super::current_head(&st, &t).await.ok(),
+                Err(_) => None,
+            },
             _ => None,
         };
         let (resolved, item) = st.store.resolve_signoff(id, answer, head.as_deref())?;
@@ -582,6 +702,177 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        st: Arc<AppState>,
+        sink: Sink,
+        project: String,
+        coordinator: String,
+        worker: Thread,
+        sent: tokio::sync::mpsc::UnboundedReceiver<super::super::worker::Cmd>,
+    }
+
+    /// A running worker, and a running coordinator whose messages land in `sent`.
+    async fn fixture() -> Fixture {
+        let (tmp, st, sink, _, p) = super::super::tests::setup(false);
+        st.settings.write().unwrap().notifications = false;
+        // The coordinator's account must be the project's, or Council refuses to send to it.
+        let a = st.store.accounts().unwrap().into_iter().find(|a| a.kind == crate::backends::BackendKind::Claude).unwrap().id;
+        st.store.conn().execute("UPDATE projects SET coordinator_account_id = ?1 WHERE id = ?2", rusqlite::params![a, p.id]).unwrap();
+        let c = st.store.create_thread_kind(&p.id, "Coordinator", "chat", "claude", &a, None, "read_only", "user", "coordinator").unwrap();
+        st.store.set_thread_status(&c.id, "idle", None).unwrap();
+        let w = st.store.create_thread(&p.id, "Fix", "task", "claude", "a", None, "read_only", "user").unwrap();
+        let worker = st.store.begin_local_run(&w.id, "a", w.generation).unwrap();
+        st.store.set_run_status(&w.id, worker.generation, "waiting_for_you", None).unwrap();
+        let (tx, sent) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(c.id.clone(), super::super::worker::Registration::fixture(c.generation, tx));
+        Fixture { _tmp: tmp, st, sink, project: p.id, coordinator: c.id, worker, sent }
+    }
+
+    impl Fixture {
+        fn ask(&self, text: &str) -> WaitingRequest {
+            let data = json!({"tool": "Bash", "input": {"command": text}});
+            let i = self.st.store.add_item(&self.worker.id, "approval", "Bash", text, Some(&data), Some("open"), Some("r")).unwrap();
+            WaitingRequest { thread_id: self.worker.id.clone(), generation: self.worker.generation, id: i.id, decision: false }
+        }
+
+        async fn report(&self, r: &WaitingRequest) {
+            let status = "waiting_for_you".to_string();
+            on_status(&self.st, &self.sink, &super::super::StatusChange { thread_id: r.thread_id.clone(), old: status.clone(), new: status, request: Some(r.clone()) }).await;
+        }
+
+        fn coordinator_is(&self, status: &str) {
+            self.st.store.set_thread_status(&self.coordinator, status, None).unwrap();
+        }
+
+        async fn flush(&self) {
+            self.coordinator_is("idle");
+            flush_notes(&self.st, &self.sink, &self.st.store.thread(&self.coordinator).unwrap()).await;
+        }
+
+        fn delivered(&mut self) -> Vec<String> {
+            let mut out = vec![];
+            while let Ok(super::super::worker::Cmd::Send(p)) = self.sent.try_recv() {
+                out.extend(p.text.lines().map(String::from));
+            }
+            out
+        }
+    }
+
+    #[tokio::test]
+    async fn settled_requests_are_not_reported() {
+        let mut f = fixture().await;
+        // Settled before the supervisor looks, e.g. answered automatically.
+        for status in ["approved", "denied", "expired"] {
+            let r = f.ask("git push a");
+            f.st.store.update_item(&r.id, None, None, Some(status)).unwrap();
+            f.report(&r).await;
+        }
+        assert!(f.delivered().is_empty());
+        // Settled while the note is held for a busy coordinator; the other request still needs the user.
+        f.coordinator_is("working");
+        let (answered, open) = (f.ask("git push b"), f.ask("git push c"));
+        f.report(&answered).await;
+        f.report(&open).await;
+        assert!(f.delivered().is_empty());
+        f.st.store.update_item(&answered.id, None, None, Some("approved")).unwrap();
+        note(&f.st, &f.sink, &f.project, "[Council] other news".into()).await;
+        f.flush().await;
+        let got = f.delivered();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].ends_with("is waiting for the user: git push c"), "{got:?}");
+        assert_eq!(got[1], "[Council] other news");
+        let shown = f.st.store.items(&f.coordinator, None).unwrap();
+        assert_eq!(shown.iter().filter(|i| i.kind == "note").count(), 2, "the chat shows what was delivered");
+    }
+
+    #[tokio::test]
+    async fn a_restart_drops_the_old_run_but_reports_its_new_request() {
+        let mut f = fixture().await;
+        f.coordinator_is("working");
+        // A crash can leave the old card open; only the run tells them apart.
+        let old = f.ask("git push");
+        f.report(&old).await;
+        f.worker = f.st.store.begin_local_run(&f.worker.id, "a", f.worker.generation).unwrap();
+        f.st.store.set_run_status(&f.worker.id, f.worker.generation, "waiting_for_you", None).unwrap();
+        f.report(&old).await;
+        let new = f.ask("git push");
+        f.report(&new).await;
+        f.flush().await;
+        let got = f.delivered();
+        assert_eq!(got.len(), 1, "same text, but only the current run's request: {got:?}");
+        // A stopped worker waits for nothing.
+        f.st.store.set_run_status(&f.worker.id, f.worker.generation, "stopped", None).unwrap();
+        f.report(&new).await;
+        assert!(f.delivered().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_same_request_is_held_once_and_distinct_ones_are_kept() {
+        let mut f = fixture().await;
+        f.coordinator_is("working");
+        let (a, b) = (f.ask("git push"), f.ask("git push"));
+        for r in [&a, &a, &b, &a] {
+            f.report(r).await;
+        }
+        f.flush().await;
+        assert_eq!(f.delivered().len(), 2);
+        f.flush().await;
+        assert!(f.delivered().is_empty(), "delivered once");
+        // Reporting changes nothing about the requests themselves.
+        for r in [&a, &b] {
+            assert_eq!(f.st.store.item(&r.id).unwrap().status.as_deref(), Some("open"));
+        }
+    }
+
+    #[tokio::test]
+    async fn questions_are_reported_until_answered() {
+        let mut f = fixture().await;
+        f.coordinator_is("working");
+        let ask = |q: &str| {
+            let d = f.st.store.add_decision(&f.project, &f.worker.id, "Fix", q, &[], None).unwrap();
+            WaitingRequest { thread_id: f.worker.id.clone(), generation: f.worker.generation, id: d.id, decision: true }
+        };
+        let (answered, open) = (ask("Tabs?"), ask("Spaces?"));
+        f.report(&answered).await;
+        f.report(&open).await;
+        f.st.store.answer_decision(&answered.id, "Yes").unwrap();
+        // The question outlives the run: its answer is sent as a message.
+        f.st.store.set_run_status(&f.worker.id, f.worker.generation, "stopped", None).unwrap();
+        f.flush().await;
+        let got = f.delivered();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].ends_with("is waiting for the user: Spaces?"), "{got:?}");
+    }
+
+    #[test]
+    fn quiet_review_preserves_instructions_and_delegation() {
+        let paths = crate::paths::Paths::under(Path::new("/run/media/system/NVME2TB/WAR/council-test"));
+        let st = AppState::new(paths, crate::store::Store::in_memory().unwrap(), Default::default());
+        let mut p = st.store.create_project(&crate::store::ProjectInput {
+            name: "Fixture".into(), short: "fx".into(), github_repo: Some("org/demo".into()),
+            instructions: "Use the laptop.".into(), coordinator_rules: "Hold publication.".into(),
+            ..Default::default()
+        }).unwrap();
+        for template in ["", "Custom {project} {instructions}"] {
+            p.coordinator_prompt = template.into();
+            let lead = prompt(&st, &p, "coordinator");
+            assert!(lead.contains("Use the laptop.") && lead.ends_with("Hold publication."));
+            assert!(lead.contains("Decide routine") && lead.contains("duplicate reminders for an unchanged blocker"));
+            assert!(lead.contains("Don't repeat approval requests") && lead.contains("keep the review pending"));
+            assert!(lead.contains("review_of") && lead.contains("two independent reviewer accounts"));
+            assert!(lead.contains("provider_status") && lead.contains("Passive status checks are unavailable"));
+            let lower = lead.to_lowercase();
+            for stale in ["ask every question", "ask the user to check", "usually codex", "approve_worker_request"] {
+                assert!(!lower.contains(stale), "{stale}");
+            }
+        }
+        p.worker_tools.coordinator_approves = true;
+        assert!(prompt(&st, &p, "coordinator").contains("approve_worker_request"));
+        let reviewer = prompt(&st, &p, "reviewer");
+        assert!(!reviewer.contains("Decide routine") && !reviewer.contains("approve_worker_request"));
+    }
 
     #[test]
     fn mentions() {

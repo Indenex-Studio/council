@@ -25,6 +25,8 @@ pub struct AppState {
     pub tokens: crate::artifacts::protocol::Tokens,
     /// Running workers by thread id.
     pub workers: crate::projects::worker::Workers,
+    /// Threads being removed, which must not start again. Claimed and checked under the `workers` lock.
+    pub removing: Mutex<std::collections::HashSet<String>>,
     /// Codex worker isolation: (program, features to disable, user MCP servers to switch off).
     pub codex_worker_env: tokio::sync::Mutex<Option<(PathBuf, Vec<String>, Vec<String>)>>,
     /// MCP session tokens → what each session may do.
@@ -38,11 +40,15 @@ pub struct AppState {
     /// Worker status changes for the supervisor (notes, queue, notifications).
     pub status_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::projects::StatusChange>>>,
     /// Notes for each project's coordinator, held until it can take them.
-    pub pending_notes: Mutex<HashMap<String, Vec<String>>>,
+    pub pending_notes: Mutex<HashMap<String, Vec<crate::projects::coordinator::PendingNote>>>,
+    pub(crate) notice_timers: Mutex<std::collections::HashSet<String>>,
     /// Threads that were running when Council last closed (resumed at start-up when the user asks).
     pub interrupted: Mutex<Vec<String>>,
-    /// Serializes starting queued workers.
-    pub queue_lock: tokio::sync::Mutex<()>,
+    /// Serializes admission. A heartbeat can continue past a page of held workers.
+    pub(crate) queue_lock: tokio::sync::Mutex<crate::optimization::admission::Cursor>,
+    pub(crate) recovery_after: Mutex<Option<i64>>,
+    /// Transient scan positions and ready clocks for the heartbeat's diagnostics.
+    pub(crate) dispatch_health: Mutex<crate::projects::queue_health::State>,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
     pub selftest: Option<String>,
 }
@@ -51,6 +57,9 @@ pub type Shared = Arc<AppState>;
 
 impl AppState {
     pub fn new(paths: Paths, store: Store, settings: Settings) -> Self {
+        if crate::optimization::notices::configure(&store, settings.heartbeat_minutes > 0).is_err() {
+            eprintln!("council: durable worker notices unavailable");
+        }
         Self {
             paths,
             store,
@@ -61,6 +70,7 @@ impl AppState {
             codex_features: Default::default(),
             tokens: Default::default(),
             workers: Default::default(),
+            removing: Default::default(),
             codex_worker_env: Default::default(),
             grants: Default::default(),
             mcp_helper: None,
@@ -68,8 +78,11 @@ impl AppState {
             sink_cell: Default::default(),
             status_tx: Default::default(),
             pending_notes: Default::default(),
+            notice_timers: Default::default(),
             interrupted: Default::default(),
             queue_lock: Default::default(),
+            recovery_after: Default::default(),
+            dispatch_health: Default::default(),
             selftest: crate::selftest::mode(),
         }
     }

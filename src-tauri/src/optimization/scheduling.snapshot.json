@@ -1,0 +1,93 @@
+{
+  "captured_at_ms": 1760000000000,
+  "freshness": "fresh",
+  "projects": [
+    {
+      "project_id": "project-7",
+      "project_name": "Project 7",
+      "running": 0,
+      "queued": 2,
+      "queue_reasons": null,
+      "bottlenecks": null,
+      "recent": null,
+      "cohort": null,
+      "evidence": null,
+      "recommendations": [
+        {
+          "action": "Simulation only · 1 ready, 1 waiting for shared results, 0 deferred",
+          "reason": "FIFO remains authoritative.",
+          "adoption": "proposed",
+          "savings": null
+        }
+      ]
+    },
+    {
+      "project_id": "project-12",
+      "project_name": "Project 12",
+      "running": 1,
+      "queued": 1,
+      "queue_reasons": null,
+      "bottlenecks": null,
+      "recent": null,
+      "cohort": null,
+      "evidence": null,
+      "recommendations": [
+        {
+          "action": "Simulation only · 0 ready, 0 waiting for shared results, 2 deferred",
+          "reason": "FIFO remains authoritative. Shared build limit (1). Unknown provider capacity (1).",
+          "adoption": "proposed",
+          "savings": null
+        }
+      ]
+    }
+  ],
+  "devices": null,
+  "providers": null,
+  "scheduling": {
+    "ready": 1,
+    "queued": 2,
+    "decisions": [
+      {
+        "project": "Project 7",
+        "id": "Job 1",
+        "wait_ms": 0,
+        "action": { "Skip": "Held" },
+        "request": { "device": "", "provider": null, "needs": { "compile_slots": 1 } },
+        "actual": null
+      },
+      {
+        "project": "Project 7",
+        "id": "Job 2",
+        "wait_ms": 8,
+        "action": "Admit",
+        "request": { "device": "", "provider": null, "needs": { "compile_slots": 1 } },
+        "actual": { "status": "queued", "device": "Remote 1" }
+      },
+      {
+        "project": "Project 12",
+        "id": "Job 3",
+        "wait_ms": 6,
+        "action": { "Defer": "UnknownProvider" },
+        "request": { "device": "Remote 1", "provider": "Provider 1", "needs": { "compile_slots": 0 } },
+        "actual": { "status": "working", "device": "" }
+      },
+      {
+        "project": "Project 7",
+        "id": "Job 4",
+        "wait_ms": 4,
+        "action": { "WaitFor": "Job 2" },
+        "request": { "device": "", "provider": null, "needs": { "compile_slots": 1 } },
+        "actual": null
+      },
+      {
+        "project": "Project 12",
+        "id": "Job 5",
+        "wait_ms": 2,
+        "action": { "Defer": "GlobalCompile" },
+        "request": { "device": "Remote 1", "provider": "Provider 1", "needs": { "compile_slots": 1 } },
+        "actual": null
+      }
+    ],
+    "reconcile": []
+  }
+}

@@ -247,6 +247,8 @@ impl Client<'_> {
             );
         }
         (self.before_dispatch)()?;
+        // Keep Command temporary: it owns all three parent copies of the
+        // slave, and retaining even one through the read loop prevents EOF.
         let mut child = self
             .command()
             .args([
@@ -260,6 +262,9 @@ impl Client<'_> {
             .stdout(terminal.try_clone()?)
             .stderr(terminal)
             .spawn()?;
+        // Only fixed descriptions go into the timeout. Even an unterminated
+        // prompt counts as output, but only a validated View counts as a receipt.
+        let mut stage: &'static str = "no output";
         let result = timeout(limit, async {
             let mut receipts = Receipts::default();
             let mut total = 0;
@@ -271,6 +276,11 @@ impl Client<'_> {
                         total += n;
                         ensure!(total < 256 * 1024, "Unexpected Claude terminal output");
                         receipts.push(&buf[..n], &remember)?;
+                        stage = if receipts.first.is_some() {
+                            "receipt seen, awaiting terminal EOF"
+                        } else {
+                            "output without a receipt, possible interaction"
+                        };
                     }
                     Err(e) if e.raw_os_error() == Some(libc::EIO) => break, // Linux PTY slave closed
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -282,6 +292,7 @@ impl Client<'_> {
             let id = receipts.finish()?;
             // PTY EOF alone is insufficient: the process can close its output
             // before exiting. Only a natural, successful exit confirms creation.
+            stage = "terminal EOF after receipt, awaiting launcher exit";
             ensure!(
                 child.wait().await?.success(),
                 "Claude reported a launch error. Check {URL}{id} before retrying."
@@ -291,11 +302,24 @@ impl Client<'_> {
             })?;
             Ok(id)
         })
-        .await;
+        .await
+        .with_context(|| {
+            // A descendant can hold the terminal open after the launcher exits.
+            // Sample before cleanup, without treating exit alone as confirmation.
+            let status = match child.try_wait() {
+                Ok(Some(_)) => "launcher exited",
+                Ok(None) => "launcher still running",
+                Err(_) => "launcher status unknown",
+            };
+            format!(
+                "Claude launch timed out after --cloud ({stage}, {status}). \
+                 Check claude.ai/code manually. No automatic retry."
+            )
+        });
         if !matches!(result, Ok(Ok(_))) {
             let _ = child.kill().await;
         }
-        result.context("Claude launch timed out. Check claude.ai/code for a session or a pending trust prompt. No automatic retry.")?
+        result?
     }
 }
 
@@ -406,7 +430,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let program = d.path().join("claude");
         std::fs::write(&program,r#"#!/usr/bin/python3
-import sys, os, pathlib
+import sys, os, pathlib, time
 args=sys.argv[1:]
 assert os.environ['CLAUDE_CONFIG_DIR']==os.getcwd()
 mode=pathlib.Path('mode').read_text()
@@ -416,19 +440,29 @@ if args==['--help']:
 elif args==['auth','status','--json']:
     print('{"loggedIn":false}' if mode=='login' else '{"loggedIn":true,"authMethod":"claude.ai"}')
 else:
-    pathlib.Path('called').write_text(str(args))
+    with pathlib.Path('called').open('a') as calls: print(mode, file=calls)
     assert args[:3]==['--strict-mcp-config','--setting-sources','']
     if mode=='denied': sys.exit(1)
     if '-p' in args:
         assert args[3:]==['--output-format','json','-p','Council follow-up:\n--local','--cloud','session_12345678']
         print('{"ok":true,"session_id":"session_12345678"}')
     else:
-        assert args[3:]==['--cloud','Council task'] and sys.stdin.isatty()
+        assert args[3:]==['--cloud','Council task'] and all(os.isatty(fd) for fd in range(3))
+        if mode in ('silent','prompt'):
+            import tty
+            tty.setraw(0, tty.TCSANOW)
+            if mode=='prompt': os.write(2, b'Do you trust private-sentinel? ')
+            os.read(0, 1)  # Any input would end the launch instead of timing out.
+            sys.exit(1)
         print('\x1b[1mCreated cloud session: \x1b[0mCouncil task')
         print('View: https://claude.ai/code/session_12345678')
         print('Resume with: claude --teleport session_12345678', flush=True)
-        if mode=='hang':
-            import time
+        if mode in ('eof','late-failure'):
+            for fd in range(3): os.close(fd)
+            if mode=='late-failure':
+                time.sleep(0.1)
+                os._exit(1)
+        if mode in ('hang','eof'):
             time.sleep(30)
 "#).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -452,27 +486,77 @@ else:
                 .is_err());
             assert_eq!(d.path().join("called").exists(), mode == "denied");
         }
-        std::fs::write(d.path().join("mode"), "hang").unwrap();
-        let recovery = std::cell::RefCell::new(Vec::new());
+        for (mode, stage, links) in [
+            ("silent", "no output", 0),
+            ("prompt", "possible interaction", 0),
+            ("hang", "receipt seen, awaiting terminal EOF", 1),
+            ("eof", "terminal EOF after receipt, awaiting launcher exit", 1),
+        ] {
+            std::fs::write(d.path().join("mode"), mode).unwrap();
+            let recovery = std::cell::Cell::new(0);
+            let err = client
+                .launch_with_timeout(
+                    "Council task",
+                    |id| {
+                        assert_eq!(id, "session_12345678");
+                        recovery.set(recovery.get() + 1);
+                        Ok(())
+                    },
+                    |_| panic!("timed-out receipt was promoted"),
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap_err();
+            let message = format!("{err:#}");
+            assert!(message.len() < 256);
+            assert!(
+                message.contains("timed out") && message.contains(stage),
+                "{mode}"
+            );
+            assert!(message.contains("launcher still running"));
+            assert!(message.contains("No automatic retry"));
+            for private in ["private-sentinel", "Council task", "session_12345678"] {
+                assert!(!message.contains(private));
+            }
+            assert_eq!(recovery.get(), links);
+            let calls = std::fs::read_to_string(d.path().join("called")).unwrap();
+            assert_eq!(calls.lines().filter(|&line| line == mode).count(), 1);
+        }
+        std::fs::write(d.path().join("mode"), "late-failure").unwrap();
         let err = client
             .launch_with_timeout(
                 "Council task",
-                |id| {
-                    recovery.borrow_mut().push(id.to_owned());
-                    Ok(())
-                },
-                |_| panic!("timed-out receipt was promoted"),
+                |_| Ok(()),
+                |_| panic!("receipt promoted before successful exit"),
                 Duration::from_secs(1),
             )
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("timed out"));
-        assert_eq!(recovery.into_inner(), ["session_12345678"]);
+        assert!(err.to_string().contains("launch error"));
         std::fs::write(d.path().join("mode"), "ok").unwrap();
+        let err = client
+            .launch(
+                "Council task",
+                |_| Ok(()),
+                |_| anyhow::bail!("fixture save failed"),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("fixture save failed"));
+        let saved = std::cell::Cell::new(false);
         let id = client
-            .launch("Council task", |_| Ok(()), |_| Ok(()))
+            .launch(
+                "Council task",
+                |_| Ok(()),
+                |id| {
+                    assert_eq!(id, "session_12345678");
+                    saved.set(true);
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
+        assert!(saved.get());
         assert_eq!(id, "session_12345678");
         client.send(&id, "--local").await.unwrap();
         assert!(client.send("--cloud", "oops").await.is_err());

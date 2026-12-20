@@ -5,23 +5,28 @@
 //! * Codex: `codex app-server --listen stdio://` (JSON-RPC); `thread/start` or `thread/resume`, then
 //!   `turn/start` (idle) or `turn/steer` (mid-turn); approvals are server requests we answer.
 //!
-//! Everything the CLI prints is stored raw (events table) and turned into timeline items and a status.
+//! Local CLI output is stored raw. Cloud transport diagnostics are excluded from history.
 
+use super::cloud_failure::{self, CloudFailure};
+use super::codex_progress::{CodexProgress, Observation};
 use super::status;
+use crate::orchestration::{events, review_host, review_outbox::Launch};
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec, Prompt};
+use crate::backends::codex::{rejected_busy, stream_error};
 use crate::chats::Sink;
 use crate::state::AppState;
-use crate::store::{Item, Thread};
+use crate::store::{now_ms, CloudMonitor, Item, Thread};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 #[derive(Debug)]
 pub enum Cmd {
     Send(Prompt),
+    CloudWake,
     /// `remember`: also allow the same thing for the rest of this thread.
     Answer { item_id: String, allow: bool, remember: bool },
     AllowSite { item_id: String, generation: i64, site: String, result: tokio::sync::oneshot::Sender<Result<()>> },
@@ -31,42 +36,188 @@ pub enum Cmd {
 
 pub struct Registration {
     generation: i64,
-    pub(super) tx: mpsc::UnboundedSender<Cmd>,
+    tx: mpsc::UnboundedSender<Cmd>,
+    // Per generation. A queued Stop can otherwise sit behind a wakeup
+    // throughout help, launcher preparation and process creation.
+    stopped: Arc<StdMutex<bool>>,
 }
 
 impl Registration {
-    #[cfg(test)]
-    pub(crate) fn fixture(generation: i64, tx: mpsc::UnboundedSender<Cmd>) -> Self {
-        Self { generation, tx }
+    fn new(generation: i64, tx: mpsc::UnboundedSender<Cmd>) -> Self {
+        Self { generation, tx, stopped: Default::default() }
     }
 
-    pub(crate) fn send_for_generation(&self, generation: i64, cmd: Cmd) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn fixture(generation: i64, tx: mpsc::UnboundedSender<Cmd>) -> Self {
+        Self::new(generation, tx)
+    }
+
+    pub(super) fn check_generation(&self, generation: i64) -> Result<()> {
         if self.generation != generation {
             bail!("The running seat changed. Refresh before trying again.");
         }
-        self.tx.send(cmd).map_err(|_| anyhow::anyhow!("This seat has stopped"))
+        Ok(())
+    }
+
+    pub(super) fn accepts_notes(&self, generation: i64) -> bool {
+        self.generation == generation && !self.tx.is_closed()
+            && !*self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn expire_recovery(&self, st: &AppState, pin: &Thread, now: i64) -> Result<Option<(Thread, Vec<Item>)>> {
+        if self.generation != pin.generation { return Ok(None); }
+        let mut stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        if *stopped { return Ok(None); }
+        let result = st.store.expire_codex_recovery(pin, now)?;
+        if result.is_some() { *stopped = true; }
+        Ok(result)
+    }
+
+    pub(crate) fn send_for_generation(&self, generation: i64, cmd: Cmd) -> Result<()> {
+        self.check_generation(generation)?;
+        self.send(cmd)
+    }
+
+    pub(super) fn send(&self, cmd: Cmd) -> Result<()> {
+        let sent = if matches!(cmd, Cmd::Stop) {
+            let mut stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            self.tx.send(cmd)
+        } else {
+            self.tx.send(cmd)
+        };
+        sent.map_err(|_| anyhow::anyhow!("This seat has stopped"))
     }
 }
 
 pub type Workers = tokio::sync::Mutex<HashMap<String, Registration>>;
 
-enum RunKind { Local, CodexCloud { create: bool } }
+/// While held, no run of this thread can register. Dropping it allows relaunch again.
+pub(super) struct Removal<'a> {
+    st: &'a AppState,
+    id: String,
+}
 
-async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, kind: RunKind, tx: mpsc::UnboundedSender<Cmd>) -> Result<Thread> {
+impl Drop for Removal<'_> {
+    fn drop(&mut self) {
+        self.st.removing.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.id);
+    }
+}
+
+pub(super) async fn claim_removal<'a>(st: &'a AppState, id: &str) -> Result<Removal<'a>> {
+    // A racing launch either registered before this, and must be stopped, or is refused.
+    let _entries = st.workers.lock().await;
+    if !st.removing.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned()) {
+        bail!("This worker is already being removed");
+    }
+    Ok(Removal { st, id: id.to_owned() })
+}
+
+#[cfg(test)]
+async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, tx: mpsc::UnboundedSender<Cmd>) -> Result<Thread> {
+    register_prepared(st, sink, id, account, expected_generation, tx, None, Run::Local(None)).await
+}
+
+#[derive(Clone, Copy)]
+enum Run<'a> {
+    Local(Option<&'a Thread>),
+    Queued,
+    Review(&'a Launch),
+    CreateCloud,
+    /// The flag marks an automatic restore with a persisted deadline.
+    Monitor(&'a Thread, bool),
+}
+
+struct Prepared<'a>{
+    account:&'a crate::backends::Account,
+    model:Option<&'a str>,
+    effort:Option<&'a str>,
+}
+
+fn verify_route(st: &AppState, candidate: &Thread, spec: &Prepared<'_>, local: bool) -> Result<()> {
+    if candidate.backend != spec.account.kind.as_str() || candidate.account_id.as_deref() != Some(spec.account.id.as_str()) {
+        bail!("Adapter does not match assigned provider and account");
+    }
+    let route = crate::orchestration::launch(&st.store, &st.settings(), spec.account, Some(&candidate.project_id), Some(&candidate.id), candidate.model.as_deref(), None)?;
+    let (model, effort) = if local { (route.model, route.effort) } else { (events::cloud_model(&st.store, candidate, route)?, None) };
+    if spec.model != model.as_deref() || spec.effort != effort.as_deref() {
+        bail!("Route changed before dispatch");
+    }
+    Ok(())
+}
+
+async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, tx: mpsc::UnboundedSender<Cmd>, prepared: Option<Prepared<'_>>, run: Run<'_>) -> Result<Thread> {
     let mut entries = st.workers.lock().await;
     if entries.contains_key(id) {
         bail!("This worker is already running");
     }
+    if st.removing.lock().unwrap_or_else(|p| p.into_inner()).contains(id) {
+        bail!("This worker is being removed");
+    }
+    let mut candidate = st.store.thread(id)?;
+    if candidate.generation != expected_generation {
+        bail!("The runner changed while preparing the launch. Retry with the current account.");
+    }
+    if review_host::assigned(&candidate) != matches!(run, Run::Review(_)) {
+        bail!("Review requires its original intent");
+    }
+    if matches!(run, Run::Queued | Run::Review(_)) && (candidate.status != "queued" || !super::queue::eligible(st, &candidate)) {
+        bail!("Queued worker changed before registration");
+    }
+    if let Run::Local(Some(target)) = run {
+        if target.generation!=candidate.generation || target.session_id.is_some() && target.session_id!=candidate.session_id {
+            bail!("The session changed before dispatch");
+        }
+        candidate.account_id=target.account_id.clone();
+        candidate.backend=target.backend.clone();
+        candidate.model=target.model.clone();
+    }
+    if let Run::Monitor(expected, _) = run {
+        // Repeat the original session check under the registration lock.
+        // This claims a generation only. Even an immediate follow-up must
+        // obtain a turn reservation when it reaches the front of the FIFO.
+        st.store.require_cloud_session(expected)?;
+        if expected.profile != candidate.profile {
+            bail!("The cloud profile changed during restore");
+        }
+    } else {
+        let planned = crate::orchestration::dispatch::snapshot(st, &candidate)?;
+        if let Some(plan) = &planned {
+            crate::orchestration::dispatch::check(plan, &candidate)?;
+        }
+        if let Some(spec) = prepared.as_ref() {
+            verify_route(st, &candidate, spec, matches!(run, Run::Local(_) | Run::Queued | Run::Review(_)))?;
+        }
+        if planned.is_some() {
+            st.store.conn().execute("INSERT OR IGNORE INTO orchestration_tasks(id,body) VALUES(?, '{}')", [id])?;
+        }
+    }
     // Reserve only after checking for a duplicate. Registry notifications
     // and persisted output must refer to the same generation.
-    let thread = match kind {
-        RunKind::Local => st.store.begin_local_run(id, account, expected_generation)?,
-        RunKind::CodexCloud { create } => st.store.begin_codex_run(id, account, expected_generation, create)?,
+    let thread = match run {
+        Run::Local(switch) => st.store.begin_prepared_run(id, account, expected_generation, switch, false)?,
+        Run::Queued => st.store.begin_prepared_run(id, account, expected_generation, None, true)?,
+        Run::Review(launch) => {
+            let spec = prepared.context("Missing prepared review")?;
+            if spec.model != Some(launch.model.as_str()) || spec.effort != Some(launch.effort.as_str()) {
+                bail!("Review model or effort changed");
+            }
+            review_host::verify(st, &candidate, launch)?;
+            st.store.begin_local_registration(id, account, expected_generation, None, true,
+                Some((launch, spec.account)))?
+        }
+        Run::CreateCloud => st.store.begin_codex_run(id, account, expected_generation, true)?,
+        Run::Monitor(expected, true) => st.store.begin_codex_recovery(expected, now_ms())?,
+        Run::Monitor(_, false) => st.store.begin_codex_run(id, account, expected_generation, false)?,
     };
     let generation = thread.generation;
-    entries.insert(id.to_owned(), Registration { generation, tx });
+    entries.insert(id.to_owned(), Registration::new(generation, tx));
     drop(entries);
-    emit(sink, id, "process", json!({"generation": generation, "running": true}));
+    let mut event = json!({"generation": generation, "running": true});
+    if thread.cloud && thread.backend == "codex" {
+        event["cloud_status"] = json!(thread.cloud_status);
+    }
+    emit(sink, id, "process", event);
     Ok(thread)
 }
 
@@ -110,12 +261,35 @@ fn run_sink(sink: Sink, thread: &Thread) -> Sink {
 }
 
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
-pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<Prompt>) -> Result<()> {
+pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, spec: LaunchSpec, first: Option<Prompt>) -> Result<()> {
+    spawn_prepared(st,sink,thread_id,expected_generation,spec,first,None).await
+}
+
+pub(super) async fn spawn_prepared(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, spec: LaunchSpec, first: Option<Prompt>,switch:Option<&Thread>) -> Result<()> {
+    spawn_local(st, sink, thread_id, expected_generation, spec, first, Run::Local(switch)).await
+}
+
+pub(super) async fn spawn_queued(st: Arc<AppState>, sink: Sink, t: &Thread, spec: LaunchSpec, review: Option<&Launch>) -> Result<()> {
+    let run = review.map_or(Run::Queued, Run::Review);
+    spawn_local(st, sink, t.id.clone(), t.generation, spec, Some(t.task.clone().into()), run).await
+}
+
+async fn spawn_local(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<Prompt>, admission: Run<'_>) -> Result<()> {
     if st.store.thread(&thread_id)?.cloud { bail!("Cloud workers cannot run locally"); }
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
-    let thread = register(&st, &sink, &thread_id, &spec.account.id, expected_generation, RunKind::Local, tx.clone()).await?;
-    super::attach_worker_tools(&st, &thread, &mut spec);
+    let thread = register_prepared(&st, &sink, &thread_id, &spec.account.id, expected_generation, tx.clone(), Some(Prepared { account: &spec.account, model: spec.model.as_deref(), effort: spec.effort.as_deref() }), admission).await?;
+    #[cfg(test)]
+    if matches!(admission, Run::Review(_)) {
+        // The in-memory test transport ends at the real registry receipt.
+        // Do not attach a grant, spawn a process or send the task to a CLI.
+        let plan = crate::backends::plan(&spec);
+        assert!(!plan.args_str().iter().any(|a| a == "--cloud"));
+        return Ok(());
+    }
+    if !review_host::assigned(&thread) {
+        super::attach_worker_tools(&st, &thread, &mut spec);
+    }
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
     if let Some(m) = first {
@@ -151,7 +325,12 @@ async fn finish(st: &AppState, sink: &Sink, id: &str, generation: i64, result: R
         if let Ok(it) = st.store.add_item(id, "error", "Council", &msg, None, None, None) {
             emit_item(sink, &it);
         }
-        emit(sink, id, "status", json!({"status": "failed", "error": msg}));
+        let mut event = json!({"status": "failed", "error": msg});
+        if !local {
+            event["local_status"] = json!("failed");
+            event["cloud_status"] = json!(st.store.thread(id).ok().and_then(|t| t.cloud_status));
+        }
+        emit(sink, id, "status", event);
     }
     unregister(&st.workers, sink, id, generation).await;
 }
@@ -163,6 +342,8 @@ struct Ctx {
     generation: i64,
     kind: BackendKind,
     account_id: String,
+    cloud: bool,
+    cloud_env: Option<String>,
     label: String,
     status: String,
     // Local to the event stream. CLI session IDs span multiple turns.
@@ -181,6 +362,9 @@ struct Ctx {
     codex_thread: Option<String>,
     codex_turn: Option<String>,
     queued: Vec<Prompt>,
+    /// Turns the CLI may still owe: those we asked for, less those it finished. A message sent mid-turn
+    /// can start its own turn before we read the result of the one before.
+    turns_due: u32,
     spec: LaunchSpec,
 }
 
@@ -197,6 +381,8 @@ impl Ctx {
             generation: thread.generation,
             kind: account.kind,
             account_id: account.id.clone(),
+            cloud: false,
+            cloud_env: None,
             label: account.name.clone(),
             status: "starting".into(),
             stream_turn: uuid::Uuid::new_v4().to_string(),
@@ -212,24 +398,49 @@ impl Ctx {
             codex_thread: None,
             codex_turn: None,
             queued: vec![],
+            turns_due: 0,
             spec: spec.clone(),
         }
     }
 
     fn set_status(&mut self, s: &str, error: Option<&str>) {
+        self.transition(s, error, false);
+    }
+
+    fn transition(&mut self, s: &str, error: Option<&str>, completed: bool) {
         if self.status == s && error.is_none() {
             return;
         }
-        let old = std::mem::replace(&mut self.status, s.to_string());
-        if !self.st.store.set_run_status(&self.thread_id, self.generation, s, error).unwrap_or(false) {
+        let turn = (completed || matches!(s, "failed" | "usage_limit")).then_some(self.stream_turn.as_str());
+        if !self.st.store.set_turn_status(&self.thread_id, self.generation, s, error, turn).unwrap_or(false) {
             return;
         }
+        self.status_committed(s, error);
+    }
+
+    // A cloud terminal has already committed its exact turn, FIFO row and
+    // journal outcome. Publish the normal supervisor signal once, without
+    // another status write.
+    fn status_committed(&mut self, s: &str, error: Option<&str>) {
+        let old = std::mem::replace(&mut self.status, s.to_string());
         if starts_stream_turn(&old, s) {
             self.stream_turn = uuid::Uuid::new_v4().to_string();
             self.stream_message = None;
         }
-        super::status_changed(&self.st, &self.thread_id, &old, s);
-        emit(&self.sink, &self.thread_id, "status", json!({"status": s, "error": error, "turn_id": self.stream_turn}));
+        if s == "idle" && self.turns_due > 0 {
+            // The temp folder may already hold the next turn's files. A later idle or the exit cleans it.
+            super::report_status(&self.st, &self.thread_id, &old, s);
+        } else {
+            super::status_changed(&self.st, &self.thread_id, &old, s);
+        }
+        let mut event = json!({"status": s, "error": error, "turn_id": self.stream_turn});
+        if self.cloud {
+            let Ok(t) = self.st.store.thread(&self.thread_id) else { return };
+            if t.generation != self.generation { return; }
+            event["local_status"] = json!(s);
+            event["cloud_status"] = json!(t.cloud_status);
+        }
+        emit(&self.sink, &self.thread_id, "status", event);
     }
 
     fn add(&self, kind: &str, label: &str, text: &str, data: Option<Value>, status: Option<&str>, ref_: Option<&str>) -> Option<Item> {
@@ -239,6 +450,7 @@ impl Ctx {
     }
 
     fn activity(&self, text: &str) {
+        if self.cloud { return; } // CloudMonitor owns provider activity and its age.
         let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
         if !line.is_empty() {
             let text: String = line.chars().take(200).collect();
@@ -256,10 +468,14 @@ impl Ctx {
     }
 
     fn apply(&mut self, e: BackendEvent) {
+        if matches!(e, BackendEvent::TurnDone { .. }) {
+            self.turns_due = self.turns_due.saturating_sub(1);
+        }
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
             // An approval answer, not a later event, moves us out of "waiting for you".
             if !(self.status == "waiting_for_you" && s == "working") {
-                self.set_status(s, None);
+                let completed = matches!(e, BackendEvent::TurnDone { ok: true, .. }) && !self.interrupting && !self.stopping;
+                self.transition(s, None, completed);
             }
         }
         match e {
@@ -326,13 +542,26 @@ impl Ctx {
                     // Codex: the JSON-RPC id, kept in its original type.
                     BackendKind::Codex => serde_json::from_str(&id).unwrap_or(json!(id)),
                 };
+                // The CLI repeated a request that is still open: it already has a card and a note.
+                if self.approvals.values().any(|(r, i)| *r == req_id && *i == input) {
+                    return;
+                }
                 if let Some(it) = self.add("approval", &tool, &summary, Some(json!({"tool": tool, "input": input})), Some("open"), Some(&id)) {
                     self.approvals.insert(it.id.clone(), (req_id, input.clone()));
+                    if self.st.store.thread(&self.thread_id).is_ok_and(|t| review_host::assigned(&t)) {
+                        let (st, tid) = (self.st.clone(), self.thread_id.clone());
+                        tokio::spawn(async move {
+                            let _ = super::answer(&st, &tid, &it.id, false, false).await;
+                        });
+                        return;
+                    }
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.
-                    let coordinator = self.st.store.thread(&self.thread_id).map(|t| t.kind == "coordinator").unwrap_or(false);
+                    let thread = self.st.store.thread(&self.thread_id).ok();
+                    let coordinator = thread.as_ref().is_some_and(|t| t.kind == "coordinator");
+                    let folder = thread.as_ref().and_then(super::folder_of);
                     let s = self.st.settings();
-                    let auto = super::routine::auto_decision(&s.auto_approve, coordinator, s.coordinator_delegates, &tool, &summary, &input);
+                    let auto = super::routine::auto_decision(&s.auto_approve, coordinator, s.coordinator_delegates, &tool, &summary, &input, folder.as_deref());
                     if let Some((what, cmd)) = auto {
                         let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {
@@ -348,6 +577,9 @@ impl Ctx {
                         self.activity("Asked to change something itself; Council declined it (the coordinator delegates to workers)");
                     } else {
                         self.activity(&format!("Waiting for you: {summary}"));
+                        super::request_opened(&self.st, super::coordinator::WaitingRequest {
+                            thread_id: self.thread_id.clone(), generation: self.generation, id: it.id.clone(), decision: false,
+                        });
                     }
                 }
             }
@@ -380,10 +612,9 @@ impl Ctx {
                 self.add("error", &self.label.clone(), &message, None, None, None);
             }
             BackendEvent::TurnDone { ok, message, error, .. } => {
-                if !self.approvals.is_empty() {
-                    self.approvals.clear();
-                    let _ = self.st.store.close_open_approvals(&self.thread_id);
-                }
+                // Always, so "open" means this turn even if an earlier update of a card failed.
+                self.approvals.clear();
+                let _ = self.st.store.close_open_approvals(&self.thread_id);
                 if !ok && !self.interrupting {
                     let m = message.unwrap_or_else(|| "The turn failed".into());
                     self.add("error", &self.label.clone(), &m, Some(json!({"error": error})), None, None);
@@ -402,7 +633,7 @@ impl Ctx {
     }
 }
 
-async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Result<()> {
+async fn write_line(stdin: &mut (impl AsyncWrite + Unpin), line: &str) -> Result<()> {
     stdin.write_all(line.as_bytes()).await?;
     stdin.write_all(b"\n").await?;
     stdin.flush().await?;
@@ -423,17 +654,53 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
     let generation = thread.generation;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
-    for _attempt in 0..8 {
+    for attempt in 0..8 {
         let mut ctx = Ctx::local(&st, &sink, &thread, &account, &spec);
+        // Reservation and process creation run in different tasks. Recheck
+        // policy and time-limited evidence for every attempt, including retries.
+        let mut current = st.store.thread(&thread_id)?;
+        if current.generation != generation { bail!("Stale launch"); }
+        crate::github::reservation::verify(&st, &mut current).await?;
+        verify_route(&st, &current, &Prepared { account: &spec.account, model: spec.model.as_deref(), effort: spec.effort.as_deref() }, true)?;
+        if attempt == 0 && !review_host::assigned(&thread) {
+            events::begin_spec(&st.store, &thread_id, Some(&thread.project_id), Some(generation), &spec)?;
+        }
+        if attempt != 0 && review_host::assigned(&thread) { bail!("Review retry held"); }
         let plan = crate::backends::plan(&spec);
+        // SSH itself starts in Council's runtime folder. The device pins its
+        // own directory in council node. Locally hold the fd through spawn.
+        let local = spec.checkout.as_deref().filter(|_| spec.remote.is_none());
+        let pin = local.map(|checkout| checkout.pin_for_exec(&spec.cwd)).transpose()?;
+        let plan = match &pin {
+            Some((_, path)) => crate::backends::CommandPlan { cwd: path.clone(), ..plan },
+            None => plan,
+        };
         let mut child = plan.spawn_checked(|| {
+            if let Some(checkout) = local {
+                checkout.recheck()?;
+            }
+            if let Some(target) = &spec.remote {
+                if crate::devices::get(&target.device.name)? != target.device {
+                    bail!("Device settings changed before launch");
+                }
+            }
+            if let Some((_, tmp)) = spec.env_extra.iter().find(|(key, _)| key == "TMPDIR") {
+                super::workspace::check_dir(std::path::Path::new(tmp))?;
+            }
             let t = st.store.thread(&thread_id)?;
+            if t.worktree_path != thread.worktree_path || t.branch != spec.branch {
+                bail!("Worker worktree changed before launch");
+            }
             if t.cloud || t.generation != generation { bail!("Local worker changed before launch"); }
-            if t.kind == "worker" && t.branch.is_some() { st.store.check_worker_target(&t, None)?; }
-            Ok(())
+            if review_host::assigned(&t) {
+                review_host::receipt(&st, &t)?;
+            }
+            if t.kind == "worker" && t.branch.is_some() { st.store.check_worker_target(&current, None)?; }
+            verify_route(&st,&t,&Prepared {account:&spec.account,model:spec.model.as_deref(),effort:spec.effort.as_deref()},true)
         }).await.with_context(|| format!("could not start {}", plan.program.display()))?;
+        drop(pin);
         let pid = child.id();
-        let mut stdin = child.stdin.take().expect("piped");
+        let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
         let err_buf = Arc::new(StdMutex::new(String::new()));
@@ -453,67 +720,13 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
             }
         });
 
-        if account.kind == BackendKind::Codex {
-            ctx.rpc_next = 1;
-            ctx.init_id = 1;
-            write_line(&mut stdin, &codex::rpc_request(1, "initialize", codex::initialize_params())).await?;
-        }
-
-        let mut lines = BufReader::new(stdout).lines();
-        let mut initialized = account.kind == BackendKind::Claude;
-        if account.kind == BackendKind::Claude && !has_first {
-            // Claude prints nothing until it gets a message: it is ready and waiting.
-            ctx.set_status("idle", None);
-        }
-        loop {
-            tokio::select! {
-                // Consume already-readable cancellation frames before a queued answer.
-                biased;
-                line = lines.next_line() => match line {
-                    Ok(Some(l)) => {
-                        ctx.raw.push(l.clone());
-                        if ctx.raw.len() >= 200 { ctx.flush_raw(); }
-                        match account.kind {
-                            BackendKind::Claude => {
-                                for e in claude::parse_line(&l) { ctx.apply(e); }
-                            }
-                            BackendKind::Codex => {
-                                let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
-                                if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
-                                    initialized = true;
-                                }
-                                codex_line(&mut ctx, &mut stdin, v).await?;
-                            }
-                        }
-                    }
-                    _ => break,
-                },
-                cmd = rx.recv() => match cmd {
-                    Some(Cmd::Stop) | None => {
-                        ctx.stopping = true;
-                        terminate(pid);
-                        break;
-                    }
-                    Some(Cmd::Send(text)) => send(&mut ctx, &mut stdin, text).await?,
-                    Some(Cmd::Answer { item_id, allow, remember }) => {
-                        if ctx.approvals.contains_key(&item_id) {
-                            answer(&mut ctx, &mut stdin, &item_id, allow, remember).await?;
-                        }
-                    }
-                    Some(Cmd::AllowSite { item_id, generation, site, result }) => {
-                        let _ = result.send(allow_site(&mut ctx, &mut stdin, &item_id, generation, &site).await);
-                    }
-                    Some(Cmd::Interrupt) => interrupt(&mut ctx, &mut stdin).await?,
-                },
-            }
-        }
-        drop(stdin);
+        let result = local_events(&mut ctx, stdin, stdout, &mut rx, has_first, || terminate(pid)).await;
         if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await.is_err() {
             let _ = child.kill().await;
         }
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
+        let initialized = result?;
         let err_text = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        ctx.flush_raw();
 
         if account.kind == BackendKind::Codex && !initialized && !ctx.stopping {
             if let Some(name) = codex::refused_mcp_override(&err_text) {
@@ -540,7 +753,6 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
             }
         }
 
-        let _ = st.store.close_open_approvals(&thread_id);
         let final_status = status::after_exit(&ctx.status, ctx.stopping);
         let why = if final_status == "failed" {
             let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
@@ -557,12 +769,97 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
     bail!("Codex refused to start with Council's settings (see the thread's raw events)")
 }
 
-async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Prompt) -> Result<()> {
-    let t = ctx.st.store.thread(&ctx.thread_id)?;
+// Keep every fallible write and event handler inside the same cleanup boundary.
+async fn local_events(
+    ctx: &mut Ctx, mut stdin: impl AsyncWrite + Unpin, stdout: impl AsyncRead + Unpin,
+    rx: &mut mpsc::UnboundedReceiver<Cmd>, has_first: bool, terminate_group: impl FnOnce(),
+) -> Result<bool> {
+    let result = async {
+        if ctx.kind == BackendKind::Codex {
+            ctx.rpc_next = 1;
+            ctx.init_id = 1;
+            write_line(&mut stdin, &codex::rpc_request(1, "initialize", codex::initialize_params())).await?;
+        }
+
+        let mut lines = BufReader::new(stdout).lines();
+        let mut initialized = ctx.kind == BackendKind::Claude;
+        if ctx.kind == BackendKind::Claude && !has_first {
+            // Claude prints nothing until it gets a message: it is ready and waiting.
+            ctx.set_status("idle", None);
+        }
+        loop {
+            tokio::select! {
+                // Consume already-readable cancellation frames before a queued answer.
+                biased;
+                line = lines.next_line() => match line {
+                    Ok(Some(l)) => {
+                        ctx.raw.push(l.clone());
+                        if ctx.raw.len() >= 200 { ctx.flush_raw(); }
+                        match ctx.kind {
+                            BackendKind::Claude => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                                    events::observe(&ctx.st.store, &ctx.thread_id, ctx.generation, &v)?;
+                                }
+                                for e in claude::parse_line(&l) { ctx.apply(e); }
+                            }
+                            BackendKind::Codex => {
+                                let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+                                if v.get("id") == Some(&json!(ctx.init_id)) && v.get("method").is_none() {
+                                    initialized = true;
+                                }
+                                codex_line(ctx, &mut stdin, v).await?;
+                            }
+                        }
+                    }
+                    _ => break,
+                },
+                cmd = rx.recv() => match cmd {
+                    Some(Cmd::Stop) | None => {
+                        ctx.stopping = true;
+                        break;
+                    }
+                    Some(Cmd::CloudWake) => {}
+                    Some(Cmd::Send(text)) => send(ctx, &mut stdin, text).await?,
+                    Some(Cmd::Answer { item_id, allow, remember }) => {
+                        if ctx.approvals.contains_key(&item_id) {
+                            answer(ctx, &mut stdin, &item_id, allow, remember).await?;
+                        }
+                    }
+                    Some(Cmd::AllowSite { item_id, generation, site, result }) => {
+                        let _ = result.send(allow_site(ctx, &mut stdin, &item_id, generation, &site).await);
+                    }
+                    Some(Cmd::Interrupt) => interrupt(ctx, &mut stdin).await?,
+                },
+            }
+        }
+        Ok(initialized)
+    }.await;
+
+    if ctx.stopping || result.is_err() {
+        terminate_group();
+    }
+    drop(stdin);
+    ctx.flush_raw();
+    // A failed answer may already have removed the request from the live map.
+    ctx.approvals.clear();
+    let _ = ctx.st.store.close_open_approvals(&ctx.thread_id);
+    result
+}
+
+async fn send(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), text: Prompt) -> Result<()> {
+    let mut t = ctx.st.store.thread(&ctx.thread_id)?;
     if t.cloud || t.generation != ctx.generation { bail!("Local worker changed before send"); }
+    crate::github::reservation::verify(&ctx.st, &mut t).await?;
+    if t.owner_rename.is_some() && (t.account_id.as_ref() != Some(&ctx.account_id)
+        || t.backend != ctx.kind.as_str() || (ctx.codex_thread.is_some() && t.session_id != ctx.codex_thread)) {
+        bail!("Running worker changed during repository recovery");
+    }
     if t.kind == "worker" && t.branch.is_some() { ctx.st.store.check_worker_target(&t, None)?; }
     match ctx.kind {
-        BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)?).await?,
+        BackendKind::Claude => {
+            ctx.turns_due += 1;
+            write_line(stdin, &claude::user_message_line(&text)?).await?
+        }
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
             (None, _) => {
                 ctx.queued.push(text);
@@ -574,6 +871,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Promp
             }
             (Some(t), None) => {
                 ctx.rpc_next += 1;
+                ctx.turns_due += 1;
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text)?)).await?;
             }
         },
@@ -603,7 +901,7 @@ fn validate_site(thread: &Thread, generation: i64, item: &Item, live: Option<&(V
     Ok(())
 }
 
-async fn allow_site(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, id: &str, generation: i64, site: &str) -> Result<()> {
+async fn allow_site(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), id: &str, generation: i64, site: &str) -> Result<()> {
     if ctx.generation != generation || ctx.interrupting || ctx.stopping || ctx.status != "waiting_for_you" {
         bail!("That request is no longer open");
     }
@@ -627,7 +925,7 @@ async fn allow_site(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, id: &
     Ok(())
 }
 
-async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: &str, allow: bool, remember: bool) -> Result<()> {
+async fn answer(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), item_id: &str, allow: bool, remember: bool) -> Result<()> {
     let Some((req, input)) = ctx.approvals.remove(item_id) else {
         bail!("That request isn't open any more");
     };
@@ -662,7 +960,7 @@ async fn answer(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, item_id: 
     Ok(())
 }
 
-async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Result<()> {
+async fn interrupt(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
     ctx.interrupting = true;
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::interrupt_line()).await?,
@@ -677,7 +975,8 @@ async fn interrupt(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin) -> Res
 }
 
 /// One JSON-RPC message from `codex app-server`.
-async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Value) -> Result<()> {
+async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Value) -> Result<()> {
+    events::observe(&ctx.st.store, &ctx.thread_id, ctx.generation, &v)?;
     let method = v.get("method").and_then(Value::as_str).map(String::from);
     let has_id = v.get("id").is_some();
     match (method.as_deref(), has_id) {
@@ -699,6 +998,12 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
             } else if id == ctx.thread_req_id {
                 if let Some(err) = v.get("error") {
                     if ctx.resuming {
+                        // A rename can continue the reserved session, never
+                        // authorize a fallback to a fresh local thread.
+                        let t = ctx.st.store.thread(&ctx.thread_id)?;
+                        if t.kind == "worker" && t.branch.is_some() {
+                            ctx.st.store.check_worker_target(&t, None)?;
+                        }
                         // The saved thread can't be resumed (e.g. deleted). Start a fresh one, and say so.
                         ctx.resuming = false;
                         ctx.add("system", "Council", &format!("Couldn't resume the earlier Codex session ({}). Started a new one; it won't remember earlier turns.", err["message"].as_str().unwrap_or("error")), None, None, None);
@@ -760,11 +1065,9 @@ pub struct CloudLaunch {
     pub model: Option<String>,
 }
 
-/// Sent when Council checks back on a task whose live stream ended while it was still working.
-pub const CLOUD_CHECK_IN: &str = "Council check-in: if you're still working, carry on. When you're done, reply with a short summary: what changed, how you checked it, the branch you pushed and its last commit.";
-/// How long to wait before checking back on a busy or detached cloud task (tests shorten it).
+/// Retry delay only for an explicitly rejected follow-up.
 fn cloud_retry() -> std::time::Duration {
-    let ms = std::env::var("COUNCIL_CLOUD_RETRY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(if cfg!(test) { 200 } else { 120_000 });
+    let ms = if cfg!(test) { 40 } else { 120_000 };
     std::time::Duration::from_millis(ms)
 }
 
@@ -772,10 +1075,12 @@ enum CloudTurn {
     Done,
     /// The task is still busy with an earlier turn: try again later.
     Busy,
-    /// The live stream ended before the turn finished (the task keeps running in the cloud).
+    /// No terminal event. Remote progress and delivery are unknown.
     Dropped,
+    /// The deadline passed inside the final synchronous pre-spawn checks.
+    Expired,
     Stopped,
-    Failed(String),
+    Failed(CloudFailure),
 }
 
 impl CloudLaunch {
@@ -801,24 +1106,92 @@ impl CloudLaunch {
     }
 }
 
-/// Start (or reconnect) a cloud worker. `first` is the first message (the brief and task), or a
-/// follow-up when resuming.
+pub(super) enum CloudStart {
+    Create,
+    Monitor,
+    Recovery(mpsc::UnboundedSender<Thread>),
+}
+
+#[cfg(test)]
 pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, launch: CloudLaunch, first: Option<String>, create: bool) -> Result<()> {
     let thread = st.store.thread(&thread_id)?;
+    if thread.generation != expected_generation { bail!("Stale cloud launch"); }
+    let start = if create { CloudStart::Create } else { CloudStart::Monitor };
+    spawn_bound_cloud(st, sink, &thread, launch, first, start).await
+}
+
+/// Create a task once, restore a local observer, or queue an explicit follow-up.
+pub(super) async fn spawn_bound_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, launch: CloudLaunch, first: Option<String>, start: CloudStart) -> Result<()> {
+    let thread_id = thread.id.clone();
+    let expected_generation = thread.generation;
+    // Repository transfers: a monitor of an existing task runs against the verified repository.
+    let mut verified = thread.clone();
+    if !matches!(start, CloudStart::Create) {
+        crate::github::reservation::verify(&st, &mut verified).await?;
+    }
+    let thread = &verified;
     super::cloud::check_profile(&thread.profile)?;
     if launch.account.kind != BackendKind::Codex || thread.backend != "codex" || launch.env != thread.cloud_env
         || thread.account_id.as_deref() != Some(launch.account.id.as_str()) {
         bail!("Expected the configured Codex cloud worker");
     }
-    if !create { st.store.require_cloud_session(&thread)?; }
+    if matches!(start, CloudStart::Create) && first.as_deref().is_none_or(|m| m.trim().is_empty()) {
+        bail!("A new Codex cloud task needs a brief");
+    }
+    let run = match &start {
+        CloudStart::Create => Run::CreateCloud,
+        CloudStart::Monitor => Run::Monitor(thread, false),
+        CloudStart::Recovery(_) => {
+            if first.is_some() { bail!("Automatic recovery cannot send a prompt"); }
+            Run::Monitor(thread, true)
+        }
+    };
     let (tx, rx) = mpsc::unbounded_channel();
-    let thread = register(&st, &sink, &thread_id, &launch.account.id, expected_generation, RunKind::CodexCloud { create }, tx).await?;
+    let thread = register_prepared(&st, &sink, &thread_id, &launch.account.id, expected_generation, tx, Some(Prepared { account: &launch.account, model: launch.model.as_deref(), effort: None }), run).await?;
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
     tokio::spawn(async move {
-        let r = run_cloud(st.clone(), sink.clone(), thread, launch, rx, first).await;
-        finish(&st, &sink, &thread_id, generation, r, false).await;
+        let r = if let CloudStart::Recovery(report) = start {
+            let running = run_cloud(st.clone(), sink.clone(), thread.clone(), launch, rx, first);
+            tokio::pin!(running);
+            // The timer and stream have one owner. Expiry cannot race a
+            // later write from a separately spawned monitor or its teardown.
+            tokio::select! {
+                biased;
+                stopped = super::recovery::watch(&st, &sink, &thread) => {
+                    if let Some(stopped) = stopped {
+                        let _ = report.send(stopped);
+                        return;
+                    }
+                    drop(report);
+                    running.await
+                }
+                result = &mut running => result,
+            }
+        } else {
+            run_cloud(st.clone(), sink.clone(), thread, launch, rx, first).await
+        };
+        if r.as_ref().is_err_and(|e| e.is::<SupersededTerminal>()) {
+            // A stale result must not fail, pause or signal the new owner.
+            unregister(&st.workers, &sink, &thread_id, generation).await;
+            return;
+        }
+        let paused = pause_cloud(&st, &sink, &thread_id, generation);
+        finish(&st, &sink, &thread_id, generation, r.and(paused), false).await;
     });
+    Ok(())
+}
+
+pub(super) fn pause_cloud(st: &AppState, sink: &Sink, id: &str, generation: i64) -> Result<()> {
+    for item in st.store.pause_cloud(Some((id, generation)))? {
+        emit(sink, id, "item_updated", json!({"item": item}));
+    }
+    Ok(())
+}
+
+fn delivery(ctx: &Ctx, item: &Item, from: &str, to: &str) -> Result<()> {
+    let updated = ctx.st.store.cloud_transition(&ctx.thread_id, ctx.generation, &item.id, from, to)?;
+    emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item": updated}));
     Ok(())
 }
 
@@ -831,6 +1204,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         generation: thread.generation,
         kind: BackendKind::Codex,
         account_id: launch.account.id.clone(),
+        cloud: true,
+        cloud_env: launch.env.clone(),
         label: launch.account.name.clone(),
         status: thread.status.clone(),
         stream_turn: uuid::Uuid::new_v4().to_string(),
@@ -845,126 +1220,299 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         resuming: false,
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
-        queued: first.into_iter().map(Prompt::from).collect(),
+        queued: vec![],
+        turns_due: 0,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
-    // When the live stream ended mid-turn: check back later.
-    let mut detached = false;
-    // Since when the task has answered only "busy" (or nothing): Council can't see inside a running cloud turn.
-    let mut quiet_since: Option<std::time::Instant> = None;
-    let mut warned = false;
-    if ctx.queued.is_empty() {
-        ctx.set_status("idle", None);
+    let mut initial = first;
+    let mut drain = false;
+    if thread.session_id.is_some() {
+        if let Some(msg) = initial.take() {
+            let it = st.store.enqueue_codex_followup(&thread, "Council", &msg)?;
+            emit_item(&sink, &it);
+            drain = true;
+        }
+    }
+    let mut monitor = thread.cloud_monitor.unwrap_or_default();
+    monitor.restore_clock(thread.started_at, now_ms());
+    let mut retries = 0;
+    if initial.is_none() && !drain {
+        // Restoring a monitor is local. Even a promptless exec resume reads stdin.
+        // The registration transaction already detached the old generation.
+        publish(&ctx, &monitor)?;
+        if monitor.state == "completed" {
+            ctx.set_status("idle", None);
+        } else {
+            ctx.set_status("working", None);
+        }
     }
     loop {
-        let msg = if !ctx.queued.is_empty() {
-            ctx.queued.remove(0)
-        } else if detached {
-            Prompt::from(CLOUD_CHECK_IN)
+        // A fresh monitor never drains persisted rows. Only an explicit
+        // send/recovery wakes it. The database, not wake order, defines FIFO.
+        let item = if drain {
+            st.store.cloud_head(&thread_id)?.filter(|it| matches!(it.status.as_deref(), Some("cloud_queued" | "cloud_retry")))
         } else {
-            match rx.recv().await {
-                Some(Cmd::Send(m)) => {
-                    ctx.queued.push(m);
-                    continue;
-                }
-                Some(Cmd::Stop) | None => break,
-                Some(Cmd::Interrupt) => {
-                    ctx.add("system", "Council", "A cloud task can't be interrupted from Council; it's idle now anyway.", None, None, None);
-                    continue;
-                }
-                Some(Cmd::Answer { .. } | Cmd::AllowSite { .. }) => continue,
-            }
+            None
         };
-        if !msg.images.is_empty() { bail!("Cloud tasks cannot accept images"); }
-        let is_check_in = msg.text == CLOUD_CHECK_IN;
-        ctx.set_status("working", None);
-        let turn = cloud_turn(&mut ctx, &launch, &msg.text, &mut rx).await?;
-        if ctx.codex_thread.is_none() && !matches!(turn, CloudTurn::Stopped) {
-            bail!("No Codex cloud session receipt. Check chatgpt.com/codex before creating another worker.");
-        }
-        match turn {
-            CloudTurn::Done => {
-                detached = false;
-                quiet_since = None;
-                warned = false;
-                if ctx.status == "working" {
-                    ctx.set_status("idle", None);
+        if initial.is_none() && item.is_none() {
+            drain = false;
+            tokio::select! {
+                _ = quiet_timer(&monitor), if ctx.status == "working" && !monitor.warned => {
+                    warn_quiet(&ctx, &mut monitor).await?;
                 }
+                c = rx.recv() => match c {
+                    Some(Cmd::CloudWake) => drain = true,
+                    Some(Cmd::Stop) | None => break,
+                    Some(Cmd::Interrupt) => {
+                        ctx.add("system", "Council", "Open the task in Codex to interrupt it.", None, None, None);
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let msg = match &item {
+            Some(it) if it.label == "Coordinator" => format!("[Coordinator]: {}", it.text),
+            Some(it) => it.text.clone(),
+            None => initial.take().expect("initial cloud prompt"),
+        };
+        // A passive monitor or a completed turn may have released its
+        // planner slot. Reserve under the registration lock for each FIFO
+        // head, including explicit recovery and busy retries.
+        if item.is_some() {
+            let workers = st.workers.lock().await;
+            workers.get(&thread_id).context("Cloud monitor stopped")?.check_generation(ctx.generation)?;
+            let current = st.store.thread(&thread_id)?;
+            if current.generation != ctx.generation { bail!("Stale cloud launch"); }
+            if let Some(plan) = crate::orchestration::dispatch::snapshot(&st, &current)? {
+                if let Err(reason) = crate::orchestration::dispatch::check(&plan, &current) {
+                    pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
+                    super::note(&st, &sink, &thread_id, &format!("Cloud queue paused: {reason}"));
+                    drain = false;
+                    retries = 0;
+                    continue;
+                }
+                st.store.conn().execute("INSERT OR IGNORE INTO orchestration_tasks(id,body) VALUES(?, '{}')", [&thread_id])?;
+            }
+            // Idle -> working allocates a turn in status_committed. A drop
+            // can leave us working, so rotate here for the next FIFO head.
+            if retries == 0 && ctx.status == "working" {
+                ctx.stream_turn = uuid::Uuid::new_v4().to_string();
+                ctx.stream_message = None;
+            }
+            if monitor.passive {
+                monitor.passive = false;
+                monitor.state = "connecting".into();
+                publish(&ctx, &monitor)?;
+            }
+            ctx.set_status("working", None);
+        } else {
+            ctx.set_status("working", None);
+        }
+        // A passive restore must not replace confirmed routing evidence.
+        // Older monitored tasks have no run until an explicit follow-up.
+        if !st.store.conn().query_row("SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?)", [&thread_id], |r| r.get::<_, bool>(0))? {
+            if item.is_some() {
+                // Never repair a missing managed run with a guessed model.
+                let current = st.store.thread(&thread_id)?;
+                if events::cloud_request(&st.store, &current)? != launch.model {
+                    bail!("Codex cloud model changed before dispatch");
+                }
+            }
+            events::begin(&st.store, &thread_id, Some(&thread.project_id), &launch.account, Some(thread.generation), launch.model.as_deref(), None)?;
+        }
+        // A local attempt, help check or retry provides no provider evidence.
+        monitor.receipt_turn = None;
+        monitor.receipt_item = None;
+        monitor.stream_generation = None;
+        monitor.disconnected = true;
+        monitor.state = "connecting".into();
+        publish(&ctx, &monitor)?;
+        let Some(result) = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await? else {
+            break;
+        };
+        if ctx.codex_thread.is_none() && !matches!(result, CloudTurn::Stopped) {
+            detached(&ctx, &mut monitor, true)?;
+            bail!("No cloud task ID received. Verify the task in Codex before creating another worker.");
+        }
+        if let Some(it) = &item {
+            let next = match &result {
+                CloudTurn::Done | CloudTurn::Failed(_) => None, // committed with the outcome
+                CloudTurn::Expired => Some("cloud_pending"),
+                CloudTurn::Busy if retries < 3 => Some("cloud_retry"),
+                CloudTurn::Busy => Some("cloud_rejected"),
+                CloudTurn::Dropped | CloudTurn::Stopped => Some("cloud_uncertain"),
+            };
+            if let Some(next) = next { delivery(&ctx, it, "cloud_sending", next)?; }
+        }
+        drain = matches!(result, CloudTurn::Done | CloudTurn::Busy);
+        match result {
+            CloudTurn::Done => {
                 report_branch(&ctx).await;
             }
             CloudTurn::Busy => {
-                if !is_check_in {
-                    ctx.queued.insert(0, msg);
+                // Only this explicit rejection establishes that the prompt was not accepted.
+                monitor.receipt_turn = None;
+                monitor.receipt_item = None;
+                monitor.last_busy = Some(now_ms());
+                monitor.stream_generation = None;
+                monitor.state = "busy".into();
+                publish(&ctx, &monitor)?;
+                if item.is_some() && retries < 3 {
+                    retries += 1;
+                    if !wait_or_cmd(&mut rx).await {
+                        break;
+                    }
+                    continue;
                 }
-                cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Still working in the cloud").await;
-                if !wait_or_cmd(&mut ctx, &mut rx).await {
-                    break;
-                }
+                pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
+                drain = false;
+                ctx.add("system", "Council", "Codex rejected the message as busy after three retries. The queue is paused. Retry the oldest message when ready.", None, None, None);
+                detached(&ctx, &mut monitor, false)?;
             }
             CloudTurn::Dropped => {
-                if ctx.codex_thread.is_none() {
-                    bail!("The cloud task's stream ended before it started; try again");
-                }
-                if !detached {
-                    ctx.add("system", "Council", "The live stream from the cloud ended, but the task keeps running there. Council checks back every couple of minutes and shows the result here.", None, None, None);
-                }
-                detached = true;
-                cloud_quiet(&ctx, &mut quiet_since, &mut warned, "Working in the cloud (no live view)").await;
-                if !wait_or_cmd(&mut ctx, &mut rx).await {
-                    break;
-                }
+                pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
+                detached(&ctx, &mut monitor, true)?;
+            }
+            CloudTurn::Expired => {
+                // No spawn. Pause here in case the timeout is waiting for
+                // the registry lock, then yield to the owning timer.
+                pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
+                tokio::task::yield_now().await;
             }
             CloudTurn::Stopped => break,
-            CloudTurn::Failed(m) => {
-                ctx.add("error", &ctx.label.clone(), &m, None, None, None);
-                ctx.set_status("failed", Some(&m));
-                detached = false;
-                quiet_since = None;
-                warned = false;
+            CloudTurn::Failed(cause) => {
+                pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
+                // The outcome and its status signal are already committed.
+                ctx.add("error", &ctx.label, cause.message(), Some(json!(cause)), None, None);
             }
         }
+        retries = 0;
     }
-    ctx.flush_raw();
     if ctx.status != "failed" {
+        if ctx.status == "working" {
+            monitor.stop_recovery();
+            monitor.detach(now_ms());
+            publish(&ctx, &monitor)?;
+        }
         ctx.set_status("stopped", None);
-        ctx.add("system", "Council", "Council stopped following this cloud task. If a turn was still running, it may finish in the cloud (see chatgpt.com/codex); Resume reconnects.", None, None, None);
+        ctx.add("system", "Council", "Council stopped monitoring. Any cloud turn may continue in Codex. Resume restores only the local monitor.", None, None, None);
     }
     Ok(())
 }
 
-/// How long a cloud task may stay busy without news before Council says so (tests shorten it).
-fn cloud_quiet_warn() -> std::time::Duration {
-    let ms = std::env::var("COUNCIL_CLOUD_QUIET_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(45 * 60_000);
-    std::time::Duration::from_millis(ms)
+fn publish(ctx: &Ctx, monitor: &CloudMonitor) -> Result<()> {
+    ctx.st.store.save_codex_observation(&ctx.thread_id, ctx.generation, &ctx.account_id,
+        ctx.codex_thread.as_deref(), ctx.cloud_env.as_deref(), monitor)?;
+    emit_monitor(ctx, monitor);
+    Ok(())
 }
 
-/// A busy or detached cloud task: show how long it's been quiet and when Council last checked; after a
-/// long silence, tell the timeline and the coordinator once (Codex offers no way to ask a running cloud
-/// turn how it's doing, only "busy" until it ends).
-async fn cloud_quiet(ctx: &Ctx, since: &mut Option<std::time::Instant>, warned: &mut bool, what: &str) {
-    let start = *since.get_or_insert_with(std::time::Instant::now);
-    let mins = start.elapsed().as_secs() / 60;
-    ctx.activity(&format!("{what}: busy for {mins} min with no news; Council checks again every couple of minutes."));
-    if !*warned && start.elapsed() >= cloud_quiet_warn() {
-        *warned = true;
-        let task = ctx.codex_thread.clone().unwrap_or_default();
-        let text = format!("The cloud task has been busy for {mins} minutes with no news. Council can't see inside a running cloud turn; it may still be building (see chatgpt.com/codex, task {task}). Messages sent now wait until that turn ends. Council keeps checking.");
-        ctx.add("system", "Council", &text, Some(json!({"cloud_task": task, "quiet_minutes": mins})), None, None);
-        if let Ok(t) = ctx.st.store.thread(&ctx.thread_id) {
-            super::coordinator::note(&ctx.st, &ctx.sink, &t.project_id, format!("[Council] Cloud worker thread {} \"{}\" has been busy for {mins} min with no news (task {task}). It may still be running; don't restart it unless the user agrees (that would redo the work).", t.number, t.title)).await;
+fn emit_monitor(ctx: &Ctx, monitor: &CloudMonitor) {
+    let status = monitor.status(ctx.generation, now_ms());
+    emit(&ctx.sink, &ctx.thread_id, "cloud_monitor", json!({"monitor": monitor,
+        "cloud_status": status, "session_id": ctx.codex_thread}));
+}
+
+#[derive(Debug)]
+struct SupersededTerminal;
+impl std::fmt::Display for SupersededTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cloud turn changed before terminal commit")
+    }
+}
+
+// Only called after the fresh receipt and stream checks in cloud_turn. The
+// durable outcome joins the same transaction as the worker, monitor and FIFO
+// row. Never add another status writer after this commit.
+fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Item>, error: Option<&str>) -> Result<bool> {
+    let session = ctx.codex_thread.as_deref().context(SupersededTerminal)?;
+    let handoffs = ctx.st.store.handoffs.load(std::sync::atomic::Ordering::Acquire);
+    let result = ctx.st.store.commit_codex_terminal(
+        &ctx.thread_id, ctx.generation, &ctx.account_id, session, ctx.cloud_env.as_deref(),
+        &ctx.stream_turn, monitor, item, error, |tx, worker, turn| {
+            // The store lock is held. Use this transaction only.
+            if handoffs { crate::optimization::notices::capture(tx, worker, turn)?; }
+            Ok(())
+        },
+    );
+    match result {
+        Ok(updated) => {
+            monitor.receipt_turn = None;
+            monitor.receipt_item = None;
+            emit_monitor(ctx, monitor);
+            if let Some(row) = updated {
+                emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item":row}));
+            }
+            ctx.status_committed(if error.is_some() { "failed" } else { "idle" }, error);
+            Ok(true)
+        }
+        Err(e) => {
+            // A rollback is not a provider failure. Preserve the last
+            // committed observation and let normal uncertain delivery hold
+            // the FIFO. Never touch a replacement or an already settled turn.
+            let current = ctx.st.store.thread(&ctx.thread_id).context(SupersededTerminal)?;
+            if current.generation != ctx.generation || current.status != "working"
+                || current.session_id != ctx.codex_thread || current.cloud_env != ctx.cloud_env
+                || current.account_id.as_deref() != Some(ctx.account_id.as_str())
+                || current.cloud_monitor.as_ref().and_then(|m| m.receipt_turn.as_deref()) != Some(ctx.stream_turn.as_str())
+            {
+                return Err(e.context(SupersededTerminal));
+            }
+            *monitor = current.cloud_monitor.context(SupersededTerminal)?;
+            ctx.add("system", "Council", "Result could not be recorded. Check Codex before resolving delivery.", None, None, None);
+            Ok(false)
         }
     }
 }
 
+fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, transport: bool) -> Result<()> {
+    let now = now_ms();
+    let notify = !monitor.disconnected || (transport && monitor.transport_error.is_none());
+    if transport {
+        monitor.transport_error = Some(now);
+    }
+    monitor.detach(now);
+    publish(ctx, monitor)?;
+    if notify {
+        ctx.add("system", "Council", "No live cloud stream. Task status unknown. Council cannot passively reconnect or replay missed messages and logs. Check chatgpt.com/codex. Sending a message starts a follow-up turn.", None, None, None);
+    }
+    Ok(())
+}
+
+fn quiet_timer(monitor: &CloudMonitor) -> tokio::time::Sleep {
+    let age = monitor.inactivity_ms(now_ms()).unwrap_or_default();
+    let remaining = (CloudMonitor::QUIET_MS - age).max(0) as u64;
+    tokio::time::sleep(std::time::Duration::from_millis(remaining))
+}
+
+async fn warn_quiet(ctx: &Ctx, monitor: &mut CloudMonitor) -> Result<()> {
+    if monitor.warned || !monitor.quiet(now_ms()) { return Ok(()); }
+    monitor.warned = true;
+    monitor.state = "stale".into();
+    publish(ctx, monitor)?;
+    let now = now_ms();
+    let text = super::heartbeat::cloud_silence(monitor, ctx.generation, now);
+    let status = monitor.status(ctx.generation, now);
+    ctx.add("system", "Council", &text, Some(json!({"quiet_minutes": status.inactivity_age_minutes,
+        "provider_progress_age_minutes": status.provider_progress_age_minutes})), None, None);
+    if monitor.recovery.is_some() { return Ok(()); }
+    if let Ok(t) = ctx.st.store.thread(&ctx.thread_id) {
+        if t.generation != ctx.generation { return Ok(()); }
+        super::coordinator::note(&ctx.st, &ctx.sink, &t.project_id, format!("[Council] Cloud worker {}. {text}", t.number)).await;
+    }
+    Ok(())
+}
+
 /// Wait before checking back, still taking commands. false = stop.
-async fn wait_or_cmd(ctx: &mut Ctx, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> bool {
+async fn wait_or_cmd(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> bool {
     let sleep = tokio::time::sleep(cloud_retry());
     tokio::pin!(sleep);
     loop {
         tokio::select! {
             _ = &mut sleep => return true,
             c = rx.recv() => match c {
-                Some(Cmd::Send(m)) => ctx.queued.push(m),
+                Some(Cmd::Send(_) | Cmd::CloudWake) => {},
                 Some(Cmd::Stop) | None => return false,
                 _ => {}
             }
@@ -974,8 +1522,9 @@ async fn wait_or_cmd(ctx: &mut Ctx, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> bo
 
 /// After a finished turn: say whether the branch is on GitHub, and at which commit.
 async fn report_branch(ctx: &Ctx) {
-    let Ok(t) = ctx.st.store.thread(&ctx.thread_id) else { return };
+    let Ok(mut t) = ctx.st.store.thread(&ctx.thread_id) else { return };
     let Ok(p) = ctx.st.store.project(&t.project_id) else { return };
+    if crate::github::reservation::verify(&ctx.st, &mut t).await.is_err() { return; }
     match super::cloud::remote_head(&ctx.st, &p, &t).await {
         Ok(Some(sha)) => {
             let note = format!("Branch `{}` is on GitHub at {}.", t.branch.clone().unwrap_or_default(), &sha[..sha.len().min(8)]);
@@ -988,80 +1537,346 @@ async fn report_branch(ctx: &Ctx) {
     }
 }
 
-async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
+// Only use the documented prompt-bearing interface. A cloud flag alone
+// never authorizes a passive probe, empty prompt or synthetic check-in.
+async fn supports_cloud(launch: &CloudLaunch, resume: bool) -> bool {
+    let mut command = tokio::process::Command::new(&launch.program);
+    command.stdin(std::process::Stdio::null());
+    command.arg("exec");
+    if resume {
+        command.arg("resume");
+    }
+    let output = command.arg("--help").kill_on_drop(true).output();
+    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(5), output).await else { return false };
+    let help = String::from_utf8_lossy(&out.stdout);
+    out.status.success() && ["--cloud", "--json"].iter().all(|flag| help.split_whitespace().any(|word| word == *flag))
+}
 
-    let (env_set, env_remove) = crate::backends::account_env(&launch.account);
-    let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
-    let mut child = plan.spawn_checked(|| {
+/// kill_on_drop covers only the launcher. This extends it to the launcher's
+/// process group on every exit from a spawned turn until it is disarmed.
+/// Declare it after the child, so it drops while the group is still owned.
+struct CloudGroup(Option<u32>);
+
+impl Drop for CloudGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: plain syscall on the process group we created for this child.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// One signed-in exec invocation. The CLI can reuse item IDs on a new
+/// explicit turn. Within a stream only new item progress ends silence.
+#[derive(Default)]
+pub(super) struct CloudStream {
+    matched: bool,
+    started: bool,
+    progress: CodexProgress,
+}
+
+impl CloudStream {
+    // The caller verifies every receipt against the pinned session first.
+    // The return value gates timeline delivery, including results that
+    // must not refresh either the progress clock or connectivity.
+    pub(super) fn observe(&mut self, m: &mut CloudMonitor, v: &Value, generation: i64, now: i64) -> bool {
+        let kind = v["type"].as_str().unwrap_or_default();
+        match kind {
+            "thread.started" if !self.matched => {
+                self.matched = true;
+            }
+            _ if !self.matched => return false,
+            "turn.started" if !self.started => {
+                self.started = true;
+                m.disconnected = false;
+                m.state = if m.quiet(now) { "stale" } else { "live" }.into();
+            }
+            "item.started" | "item.updated" | "item.completed" => {
+                let label = match self.progress.observe(v) {
+                    Observation::Ignore => return false,
+                    Observation::TimelineOnly => {
+                        // Even a failed tool result rules out a safe busy retry.
+                        // It also shows that this turn is the one running, so it
+                        // ends a recovery hold. It is not progress.
+                        self.started = true;
+                        m.provider_evidence(generation, now, false);
+                        return true;
+                    }
+                    Observation::Progress(label) => label,
+                };
+                self.started = true;
+                m.disconnected = false;
+                m.state = "live".into();
+                m.since = now;
+                m.last_activity = Some(now);
+                m.warned = false;
+                m.activity = Some(label.into());
+            }
+            "turn.completed" => {
+                m.state = "completed".into();
+                m.disconnected = true;
+                m.stream_generation = None;
+            }
+            _ => return false,
+        }
+        if kind != "thread.started" {
+            m.provider_evidence(generation, now, kind == "turn.completed");
+        }
+        if !m.disconnected { m.stream_generation = Some(generation); }
+        m.last_event = Some(now);
+        true
+    }
+}
+
+/// How long to keep checking a finished turn's output before recording it.
+const COMPLETION_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// None means Stop won before spawn, or arrived after a completion that is
+/// now recorded. Any other stop after spawn leaves delivery uncertain. The
+/// caller pauses any remaining unsent FIFO rows.
+async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, monitor: &mut CloudMonitor, item: Option<&Item>) -> Result<Option<CloudTurn>> {
+    let stopped = {
+        let workers = ctx.st.workers.lock().await;
+        let entry = workers.get(&ctx.thread_id).context("Cloud monitor stopped")?;
+        entry.check_generation(ctx.generation)?;
+        entry.stopped.clone()
+    };
+    let stop_guard = || stopped.lock().unwrap_or_else(|e| e.into_inner());
+    if *stop_guard() { return Ok(None); }
+    let mut current = ctx.st.store.thread(&ctx.thread_id)?;
+    if current.generation != ctx.generation { bail!("Stale cloud launch"); }
+    let resume = ctx.codex_thread.is_some();
+    if resume {
+        crate::github::reservation::verify(&ctx.st, &mut current).await?;
+        if *stop_guard() { return Ok(None); }
+    }
+    let spec = Prepared { account: &launch.account, model: launch.model.as_deref(), effort: None };
+    // Reject withdrawn coverage before even starting a capability probe.
+    // Recheck after any awaits and on every OS spawn attempt below.
+    verify_route(&ctx.st, &current, &spec, false)?;
+    let supported = supports_cloud(launch, resume).await;
+    if *stop_guard() { return Ok(None); }
+    monitor.last_check = Some(now_ms());
+    if !supported {
+        monitor.state = "unsupported".into();
+        publish(ctx, monitor)?;
+        bail!("Could not verify Codex exec --cloud --json support. No prompt sent.");
+    }
+    publish(ctx, monitor)?;
+    let project = ctx.st.store.project(&current.project_id)?;
+    let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
+    // A monitor registered before the rename still owns its original clone.
+    // Require that exact directory AND origin. Never rewrite the live launcher.
+    let base = project.base_branch.as_deref().unwrap_or("main");
+    let launcher_repo = current.original_repo(repo).filter(|old|
+        launch.cwd == super::cloud::launcher_dir(&ctx.st, &project.id, old, base)
+    ).unwrap_or(repo);
+    let check_target = || {
         // Recheck on every invocation, including queued messages, stream recovery,
         // busy retries and ETXTBSY retries. Bind to the actual argv session.
         let t = ctx.st.store.thread(&ctx.thread_id)?;
         super::cloud::check_profile(&t.profile)?;
         if t.generation != ctx.generation || t.backend != "codex" || t.account_id.as_ref() != Some(&launch.account.id)
+            || t.profile != current.profile || t.status != "working"
             || t.cloud_env != launch.env || t.session_id != ctx.codex_thread {
             bail!("Codex cloud session or account changed before dispatch");
         }
-        ctx.st.store.check_cloud_turn(&t, ctx.codex_thread.is_none())
-    }).await.with_context(|| format!("could not start {}", plan.program.display()))?;
+        if resume {
+            crate::orchestration::dispatch::require_ready(&ctx.st, &t)?;
+        }
+        verify_route(&ctx.st, &t, &spec, false)?;
+        ctx.st.store.check_cloud_turn(&current, ctx.codex_thread.is_none())
+    };
+    // Older installations used a different clone path. Passive restore never
+    // prepares a launcher. Only an explicit follow-up may need a new clone.
+    if resume && !launch.cwd.join(".git").exists() {
+        check_target()?;
+        if launch.cwd != super::cloud::launcher_dir(&ctx.st, &project.id, repo, base) {
+            bail!("Cloud launcher destination changed before dispatch");
+        }
+        let prepared = super::cloud::prepare_launcher(&ctx.st, &project).await;
+        if *stop_guard() { return Ok(None); }
+        prepared.map_err(|_| anyhow::anyhow!("Could not prepare the cloud launcher. No prompt sent."))?;
+    }
+    let (env_set, env_remove) = crate::backends::account_env(&launch.account);
+    let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
+    if let Some(it) = item {
+        delivery(ctx, it, it.status.as_deref().unwrap_or_default(), "cloud_sending")?;
+    }
+    let mut child = match plan.spawn_checked(|| {
+        // Keep the database guard adjacent to spawn, after the local git process.
+        let origin = super::cloud::check_launcher(&launch.cwd, launcher_repo);
+        check_target()?;
+        if let Some(it) = item {
+            let head = ctx.st.store.cloud_head(&ctx.thread_id)?.context("Missing cloud follow-up")?;
+            if head.id != it.id || head.status.as_deref() != Some("cloud_sending") {
+                bail!("Cloud follow-up claim changed before dispatch");
+            }
+        }
+        origin?;
+        // Keep only this registration's lock through the OS spawn. All
+        // launcher, route and FIFO checks above can run while Stop arrives.
+        let guard = stop_guard();
+        if *guard { bail!("Stopped before cloud dispatch"); }
+        if monitor.deadline().is_some_and(|deadline| now_ms() >= deadline) {
+            bail!("Cloud recovery expired before dispatch");
+        }
+        Ok(guard)
+    }).await {
+        Ok(child) => child,
+        Err(error) => {
+            let cancelled = *stop_guard();
+            if !cancelled && monitor.deadline().is_some_and(|deadline| now_ms() >= deadline) {
+                return Ok(Some(CloudTurn::Expired));
+            }
+            if let Some(it) = item {
+                let next = if cancelled && it.status.as_deref() == Some("cloud_retry") {
+                    "cloud_rejected"
+                } else {
+                    "cloud_pending"
+                };
+                delivery(ctx, it, "cloud_sending", next)?;
+            }
+            if cancelled { return Ok(None); }
+            monitor.state = "unavailable".into();
+            publish(ctx, monitor)?;
+            return Err(error);
+        }
+    };
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
+    let mut group = CloudGroup(pid);
     let stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
-    let err_buf = Arc::new(StdMutex::new(String::new()));
-    let eb = err_buf.clone();
-    let err_reader = tokio::spawn(async move {
+    let mut err_reader = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
-        while let Ok(n) = stderr.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            let mut s = eb.lock().unwrap_or_else(|p| p.into_inner());
-            s.push_str(&String::from_utf8_lossy(&buf[..n]));
-            if s.len() > 32_000 {
-                let cut = s.len() - 16_000;
-                s.drain(..cut);
+        let mut bytes = Vec::new();
+        let mut truncated = false;
+        loop {
+            let n = stderr.read(&mut buf).await.ok()?;
+            if n == 0 { return if truncated { None } else { String::from_utf8(bytes).ok() }; }
+            if bytes.len() + n > 32_000 {
+                truncated = true;
+            } else if !truncated {
+                bytes.extend_from_slice(&buf[..n]);
             }
         }
     });
     let mut lines = BufReader::new(stdout).lines();
     let mut done = false;
-    let mut failed: Option<String> = None;
+    let mut completion = None;
+    let mut commit_at = tokio::time::Instant::now();
+    let mut stopping = false;
+    let mut eof = false;
+    let mut failure = None;
+    let mut busy = false;
+    // Any unexpected event rules out a busy retry. Only lost, unreadable or
+    // unbound output also hides how the turn ended.
+    let mut retry_unsafe = false;
+    let mut outcome_unknown = false;
+    let mut stream = CloudStream::default();
     loop {
         tokio::select! {
+            _ = quiet_timer(monitor), if !monitor.warned && !done && failure.is_none() => warn_quiet(ctx, monitor).await?,
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
-                    ctx.raw.push(l.clone());
+                    let Ok(v) = serde_json::from_str::<Value>(&l) else {
+                        outcome_unknown = true;
+                        continue;
+                    };
+                    let kind = v["type"].as_str().unwrap_or("");
+                    // Even a late conflicting ID quarantines the session.
+                    // A saved argv ID cannot authenticate a new stream.
+                    if kind == "thread.started" || (v.get("thread_id").is_some() && ctx.codex_thread.is_some()) {
+                        let id = v["thread_id"].as_str().unwrap_or_default();
+                        ctx.st.store.pin_codex_receipt(&ctx.thread_id, ctx.generation,
+                            &ctx.account_id, ctx.cloud_env.as_deref(), id)?;
+                        ctx.codex_thread.get_or_insert_with(|| id.to_owned());
+                    }
+                    if done || failure.is_some() { continue; }
+                    if kind == "error" || kind == "turn.failed" {
+                        let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or_default();
+                        if stream_error(message) {
+                            outcome_unknown = true;
+                            detached(ctx, monitor, true)?;
+                        } else if rejected_busy(message) && message.trim().lines().count() == 1 {
+                            busy = true;
+                        } else if stream.matched && kind == "turn.failed" && !busy {
+                            // An unknown cause is still terminal. A retryable hint
+                            // never authorizes resending a possibly accepted prompt.
+                            failure = Some(cloud_failure::classify(&v).unwrap_or_default());
+                        } else if stream.matched && kind == "error" {
+                            // Codex reports a server error before its turn.failed.
+                            // Wait for that terminal event.
+                            retry_unsafe = true;
+                        } else {
+                            // Unbound, or a failure that contradicts a busy rejection.
+                            outcome_unknown = true;
+                        }
+                        continue;
+                    }
+                    // Revalidate model evidence even on a repeated receipt.
+                    // No unbound event may reach orchestration or the timeline.
+                    if stream.matched || kind == "thread.started" {
+                        events::observe(&ctx.st.store, &ctx.thread_id, ctx.generation, &v)?;
+                    }
+                    // Keep validating task IDs for a short fixed time, so a
+                    // conflicting receipt cannot follow a committed success.
+                    // Never wait for EOF: a child can hold stdout open.
+                    if kind == "turn.completed" && stream.matched {
+                        let mut terminal = monitor.clone();
+                        if stream.observe(&mut terminal, &v, ctx.generation, now_ms()) {
+                            // The outcome is known. Do not let the recovery
+                            // cutoff win while the commit is pending.
+                            if monitor.recovery != terminal.recovery {
+                                monitor.recovery = terminal.recovery.clone();
+                                let _ = publish(ctx, monitor);
+                            }
+                            completion = Some((terminal, l));
+                            done = true;
+                            commit_at = tokio::time::Instant::now() + COMPLETION_GRACE;
+                        }
+                        continue;
+                    }
+                    if !stream.observe(monitor, &v, ctx.generation, now_ms()) {
+                        // Unbound or malformed output could indicate acceptance.
+                        // Never let a subsequent diagnostic cause a replay. An
+                        // ordinary warning item leaves the outcome readable.
+                        let lost = v["item"]["type"] == "error"
+                            && stream_error(v["item"]["message"].as_str().unwrap_or_default());
+                        outcome_unknown |= !stream.matched || kind.is_empty() || lost;
+                        retry_unsafe |= !stream.started && kind != "thread.started";
+                        continue;
+                    }
+                    if kind == "thread.started" {
+                        monitor.receipt_turn = Some(ctx.stream_turn.clone());
+                        monitor.receipt_item = item.map(|it| it.id.clone());
+                    }
+                    publish(ctx, monitor)?;
                     for e in codex::parse_exec_line(&l) {
-                        match &e {
-                            BackendEvent::Started { session_id, .. } => {
-                                if let Err(error) = ctx.st.store.pin_codex_session(&ctx.thread_id, ctx.generation, session_id) {
-                                    ctx.flush_raw();
-                                    terminate(pid);
-                                    let _ = child.kill().await;
-                                    err_reader.abort();
-                                    return Err(error);
-                                }
-                                ctx.codex_thread.get_or_insert_with(|| session_id.clone());
-                            }
-                            BackendEvent::TurnDone { ok, message, .. } => {
-                                if *ok { done = true } else { failed = Some(message.clone().unwrap_or_else(|| "The cloud task failed".into())) }
-                            }
-                            _ => {}
-                        }
-                        if !matches!(e, BackendEvent::TurnDone { ok: false, .. }) {
-                            ctx.apply(e);
-                        }
+                        ctx.apply(e);
                     }
                 }
-                _ => break,
+                Ok(None) => { eof = true; break; }
+                // This cannot undo a completion that was already verified.
+                Err(_) => { outcome_unknown = true; break; }
             },
+            _ = tokio::time::sleep_until(commit_at), if completion.is_some() => break,
             c = rx.recv() => match c {
-                Some(Cmd::Send(m)) => ctx.queued.push(m),
+                Some(Cmd::Send(_) | Cmd::CloudWake) => {},
                 Some(Cmd::Stop) | None => {
+                    // A launcher that ignores SIGTERM must not hold the seat.
+                    // Dropping the group then kills whatever is left.
                     terminate(pid);
-                    let _ = child.wait().await;
+                    if completion.is_some() {
+                        stopping = true;
+                        break;
+                    }
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
                     ctx.flush_raw();
-                    return Ok(CloudTurn::Stopped);
+                    return Ok(Some(CloudTurn::Stopped));
                 }
                 Some(Cmd::Interrupt) => {
                     ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
@@ -1070,31 +1885,163 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             }
         }
     }
-    let _ = child.wait().await;
-    // All of stderr, not just what arrived before the exit.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
+    // Record a verified completion before any wait on the local process.
+    if let Some((terminal, line)) = completion.take() {
+        *monitor = terminal;
+        if publish_terminal(ctx, monitor, item, None)? {
+            for e in codex::parse_exec_line(&line) { ctx.apply(e); }
+        } else {
+            done = false;
+            outcome_unknown = true;
+        }
+    }
+    // The launcher may outlive its result or its stdout. Bound local cleanup.
+    if matches!(tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await, Ok(Ok(_))) {
+        // Without EOF a descendant may still hold stdout. Keep the group
+        // armed, so it cannot outlive a recorded completion or Stop.
+        if eof { group.0 = None; }
+    } else {
+        outcome_unknown = true;
+        terminate(pid);
+        let _ = child.start_kill();
+    }
+    // A partial diagnostic cannot establish that a busy retry is safe.
+    let err = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut err_reader).await {
+        Ok(Ok(Some(err))) => err,
+        _ => {
+            err_reader.abort();
+            outcome_unknown = true;
+            String::new()
+        }
+    };
     ctx.flush_raw();
-    let err = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if done {
-        return Ok(CloudTurn::Done);
+        return Ok((!stopping).then_some(CloudTurn::Done));
     }
-    if let Some(m) = failed {
-        return Ok(CloudTurn::Failed(m));
+    if stopping {
+        return Ok(Some(CloudTurn::Stopped));
     }
-    let lower = err.to_lowercase();
-    if lower.contains("active turn") {
-        return Ok(CloudTurn::Busy);
+    let explicit_rejection = if err.trim().is_empty() { busy } else {
+        err.trim().lines().count() == 1 && rejected_busy(&err)
+    };
+    if resume && !stream.started && failure.is_none() && !retry_unsafe && !outcome_unknown && explicit_rejection {
+        return Ok(Some(CloudTurn::Busy));
     }
-    if lower.contains("stream ended") || lower.contains("stream disconnected") || lower.contains("reconnect") {
-        return Ok(CloudTurn::Dropped);
+    if let Some(cause) = failure.filter(|_| !outcome_unknown && !stream_error(&err)) {
+        let now = now_ms();
+        monitor.provider_evidence(ctx.generation, now, true);
+        monitor.last_event = Some(now);
+        monitor.state = "failed".into();
+        monitor.disconnected = true;
+        monitor.stream_generation = None;
+        if !publish_terminal(ctx, monitor, item, Some(cause.message()))? {
+            return Ok(Some(CloudTurn::Dropped));
+        }
+        return Ok(Some(CloudTurn::Failed(cause)));
     }
-    let tail: String = err.lines().filter(|l| !l.trim().is_empty() && !l.contains("Reading additional input")).last().unwrap_or("The cloud task ended without an answer").chars().take(500).collect();
-    Ok(CloudTurn::Failed(tail))
+    // EOF, transport errors and unrecognised diagnostics are ambiguous.
+    // Never resubmit a possibly accepted prompt or echo raw stderr.
+    Ok(Some(CloudTurn::Dropped))
 }
 
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[test]
+    fn cloud_stream_requires_receipt_and_only_new_items_end_silence() {
+        let at = 1_000_000;
+        let late = at + 65 * 60_000;
+        let receipt = json!({"type":"thread.started","thread_id":"pinned"});
+        let turn = json!({"type":"turn.started"});
+        let item = json!({"type":"item.completed","item":{"id":"i1","type":"agent_message"}});
+        let mut stream = CloudStream::default();
+        let mut m = CloudMonitor { since: at, last_activity: Some(at), warned: true, ..Default::default() };
+        m.detach(late);
+        for unbound in [&turn, &item, &json!({"type":"turn.completed"})] {
+            assert!(!stream.observe(&mut m, unbound, 3, late));
+        }
+        assert_eq!(m.last_event, None);
+        assert!(stream.observe(&mut m, &receipt, 3, late));
+        assert!(stream.observe(&mut m, &turn, 3, late));
+        assert!(!stream.observe(&mut m, &receipt, 3, late + 1));
+        assert!(!stream.observe(&mut m, &turn, 3, late + 1));
+        assert!(!stream.observe(&mut m, &json!({"type":"item.completed","item":{}}), 3, late + 1));
+        assert_eq!(m.last_event, Some(late));
+        assert_eq!(m.status(3, late).provider_status, "stale");
+        assert_eq!(m.progress_age_minutes(late), Some(65));
+        assert!(m.warned);
+        assert!(stream.observe(&mut m, &item, 3, late + 2));
+        assert_eq!(m.status(3, late + 2).connectivity, "confirmed");
+        assert!(!m.warned);
+        assert!(!stream.observe(&mut m, &item, 3, late + 3));
+        let reordered = json!({"type":"item.started","item":{"id":"i1","type":"agent_message"}});
+        assert!(!stream.observe(&mut m, &reordered, 3, late + 4));
+        assert_eq!((m.since, m.last_event, m.last_activity), (late + 2, Some(late + 2), Some(late + 2)));
+        assert_eq!(m.status(3, late + 2 + 65 * 60_000).provider_progress_age_minutes, Some(65));
+    }
+
+    #[test]
+    fn cloud_plan_changes_renew_progress_but_replays_and_errors_keep_the_old_age() {
+        let at = 1_000_000;
+        let late = at + 65 * 60_000;
+        let receipt = json!({"type":"thread.started","thread_id":"pinned"});
+        let plan = |phase: &str, completed: bool| json!({"type":phase,"item":{
+            "id":"plan","type":"todo_list","items":[{"text":"Test","completed":completed}]}});
+        let first = plan("item.started", false);
+        let update = plan("item.updated", true);
+        let mut stream = CloudStream::default();
+        let mut m = CloudMonitor::default();
+        assert!(!stream.observe(&mut m, &update, 3, at));
+        assert!(stream.observe(&mut m, &receipt, 3, at));
+        assert!(stream.observe(&mut m, &first, 3, at));
+        m.warned = true;
+        m.detach(late);
+        let stale = m.clone();
+        for ignored in [
+            plan("item.updated", false),
+            json!({"type":"item.updated","item":{"id":"plan","type":"todo_list","items":[]}}),
+            json!({"type":"item.completed","item":{"id":"diag","type":"error","message":"reconnecting"}}),
+            json!({"type":"item.started","item":{"id":"unknown","type":"diagnostic"}}),
+        ] {
+            assert!(!stream.observe(&mut m, &ignored, 3, late));
+        }
+        assert_eq!(m, stale);
+        assert_eq!(m.status(3, late).provider_progress_age_minutes, Some(65));
+        assert!(stream.observe(&mut m, &update, 3, late));
+        assert_eq!(m.activity.as_deref(), Some("Plan"));
+        assert_eq!(m.status(3, late).connectivity, "confirmed");
+        assert_eq!(m.progress_age_minutes(late), Some(0));
+        assert!(!m.warned);
+
+        let later = late + 65 * 60_000;
+        m.warned = true;
+        let prior = m.clone();
+        assert!(!stream.observe(&mut m, &update, 3, later));
+        assert!(!stream.observe(&mut m, &plan("item.updated", false), 3, later));
+        let final_plan = plan("item.completed", true);
+        assert!(stream.observe(&mut m, &final_plan, 3, later));
+        assert!(!stream.observe(&mut m, &final_plan, 3, later));
+        assert_eq!(m, prior);
+        assert_eq!(m.status(3, later).connectivity, "unknown");
+        assert_eq!(m.progress_age_minutes(later), Some(65));
+    }
+
+    #[test]
+    fn cloud_failed_tool_is_delivered_once_without_reconnecting_or_allowing_retry() {
+        let mut stream = CloudStream::default();
+        let mut m = CloudMonitor { last_activity: Some(1), warned: true, disconnected: true, ..Default::default() };
+        let receipt = json!({"type":"thread.started","thread_id":"pinned"});
+        let failed = json!({"type":"item.completed","item":{"id":"cmd","type":"command_execution","exit_code":1}});
+        let late = 1 + 65 * 60_000;
+        assert!(stream.observe(&mut m, &receipt, 3, 1));
+        let prior = m.clone();
+        assert!(stream.observe(&mut m, &failed, 3, late));
+        assert!(stream.started);
+        assert!(!stream.observe(&mut m, &failed, 3, late));
+        assert_eq!(m, prior);
+        assert_eq!(m.progress_age_minutes(late), Some(65));
+    }
 
     #[test]
     fn stream_turn_changes_after_completion_but_not_on_approval_or_steering() {
@@ -1124,14 +2071,14 @@ mod registry_tests {
             })
         };
         let (tx, _rx) = mpsc::unbounded_channel();
-        let first = register(&st, &sink, &id, "a", 0, RunKind::Local, tx.clone()).await.unwrap().generation;
-        assert!(register(&st, &sink, &id, "a", first, RunKind::Local, tx).await.is_err());
+        let first = register(&st, &sink, &id, "a", 0, tx.clone()).await.unwrap().generation;
+        assert!(register(&st, &sink, &id, "a", first, tx).await.is_err());
         assert_eq!(st.store.thread(&id).unwrap().generation, first);
         assert_eq!(status::after_exit("usage_limit", false), "usage_limit");
         unregister(&st.workers, &sink, &id, first).await;
         let (tx, _rx) = mpsc::unbounded_channel();
-        assert!(register(&st, &sink, &id, "a", 0, RunKind::Local, tx.clone()).await.is_err());
-        let next = register(&st, &sink, &id, "a", first, RunKind::Local, tx).await.unwrap().generation;
+        assert!(register(&st, &sink, &id, "a", 0, tx.clone()).await.is_err());
+        let next = register(&st, &sink, &id, "a", first, tx).await.unwrap().generation;
         assert!(next > first);
         {
             let workers = st.workers.lock().await;
@@ -1146,6 +2093,21 @@ mod registry_tests {
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(events[1], json!({"thread_id": id, "kind": "process", "generation": first, "running": false}));
+    }
+
+    #[tokio::test]
+    async fn removal_claim_refuses_relaunch_until_released() {
+        let (_tmp, st, sink, _, project) = super::super::tests::setup(false);
+        let id = st.store.create_thread(&project.id, "Example", "task", "claude", "a", None, "read_only", "user").unwrap().id;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let claim = claim_removal(&st, &id).await.unwrap();
+        assert!(claim_removal(&st, &id).await.is_err());
+        let err = register(&st, &sink, &id, "a", 0, tx.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("being removed"), "{err}");
+        assert_eq!(st.store.thread(&id).unwrap().generation, 0);
+        assert!(st.workers.lock().await.is_empty());
+        drop(claim);
+        register(&st, &sink, &id, "a", 0, tx).await.unwrap();
     }
 }
 
@@ -1162,6 +2124,130 @@ mod worker_tests {
         let account = crate::backends::Account { id: "a".into(), kind: BackendKind::Claude, name: "fixture".into(), folder: None };
         let spec = LaunchSpec::chat_seat(dir.join("unused"), account, dir.to_owned());
         (AppState::new(paths, store, Default::default()), thread, spec)
+    }
+
+    #[tokio::test]
+    async fn local_events_preserve_model_errors_and_clean_up_once() {
+        for (kind, frame) in [
+            (BackendKind::Claude, json!({"type":"system","subtype":"init","model":"other"})),
+            (BackendKind::Codex, json!({"method":"thread/started","params":{"thread":{"model":"other"}}})),
+        ] {
+            let (state, thread, mut spec) = fixture();
+            let st = Arc::new(state);
+            spec.account.kind = kind;
+            spec.model = Some("requested".into());
+            st.store.set_thread_runner(&thread.id, kind.as_str(), &spec.account.id, spec.model.as_deref()).unwrap();
+            let thread = st.store.thread(&thread.id).unwrap();
+            events::begin_spec(&st.store, &thread.id, Some(&thread.project_id), Some(thread.generation), &spec).unwrap();
+            let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+            let item = st.store.add_item(&thread.id, "approval", "Tool", "pending", None, Some("open"), None).unwrap();
+            let (_tx, mut rx) = mpsc::unbounded_channel();
+            let mut signals = 0;
+            let line = frame.to_string();
+            let error = local_events(&mut ctx, tokio::io::sink(), line.as_bytes(), &mut rx, true, || signals += 1).await.unwrap_err();
+            assert_eq!(error.to_string(), format!("{} reported a different model than requested", kind.as_str()));
+            assert_eq!(signals, 1);
+            assert!(ctx.raw.is_empty());
+            assert_eq!(st.store.event_count(&thread.id), 1);
+            assert_eq!(st.store.item(&item.id).unwrap().status.as_deref(), Some("expired"));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_events_terminate_on_failed_writes_and_stop_but_not_eof() {
+        let (state, thread, spec) = fixture();
+        let st = Arc::new(state);
+        for cmd in [None, Some(Cmd::Send("test".into())), Some(Cmd::Interrupt), Some(Cmd::Stop)] {
+            let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+            let item = st.store.add_item(&thread.id, "approval", "Tool", "pending", None, Some("open"), None).unwrap();
+            ctx.approvals.insert(item.id.clone(), (json!("req"), json!({})));
+            let cmd = cmd.unwrap_or_else(|| Cmd::Answer { item_id: item.id.clone(), allow: false, remember: false });
+            let (stdin, reader) = tokio::io::duplex(1);
+            drop(reader);
+            let (stdout, _writer) = tokio::io::duplex(1);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let stop = matches!(cmd, Cmd::Stop);
+            tx.send(cmd).unwrap();
+            drop(tx);
+            let mut signals = 0;
+            let result = local_events(&mut ctx, stdin, stdout, &mut rx, true, || signals += 1).await;
+            assert_eq!(signals, 1);
+            assert_eq!(ctx.stopping, stop);
+            assert!(ctx.approvals.is_empty());
+            if stop {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::BrokenPipe);
+            }
+            assert_eq!(st.store.item(&item.id).unwrap().status.as_deref(), Some("expired"));
+        }
+        let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        local_events(&mut ctx, tokio::io::sink(), tokio::io::empty(), &mut rx, true, || panic!("signaled on EOF")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn t197_followup_dated_limit_survives_failed_turn() {
+        let (state, _, mut spec) = fixture();
+        let st = Arc::new(state);
+        let account = st.store.add_account(BackendKind::Claude, "offline", None).unwrap();
+        let project = st.store.projects().unwrap().remove(0);
+        let thread = st.store.create_thread(&project.id, "probe", "test", "claude", &account.id, None, "read_only", "user").unwrap();
+        spec.account = account.clone();
+        let mut ctx = Ctx::local(&st, &st.sink(), &thread, &account, &spec);
+        let g = events::begin_spec(&st.store, &thread.id, Some(&project.id), Some(thread.generation), &spec).unwrap();
+        let mut apply = |v: Value| {
+            events::observe(&st.store, &thread.id, g, &v).unwrap();
+            for e in claude::parse_line(&v.to_string()) { ctx.apply(e); }
+        };
+        let now = crate::store::now_ms()/1000;
+        let limit = || crate::chats::limits(&st).into_iter().find(|l|l.account_id == account.id).unwrap();
+        apply(json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":now-1,"unifiedWindows":{"five_hour":{"utilization":1.0,"resetsAt":now-1}}}}));
+        apply(json!({"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached","permission_denials":[]}));
+        assert_eq!(limit().resets_at, Some(now-1));
+        apply(json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":now+900,"unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":now+900}}}}));
+        assert!(!limit().limited);
+        apply(json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","resetsAt":now+3600,"unifiedWindows":{"seven_day":{"utilization":1.0,"resetsAt":now+3600}}}}));
+        apply(json!({"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached","permission_denials":[]}));
+        apply(json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":now+7200,"unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":now+7200}}}}));
+        assert!(limit().limited);
+        assert_eq!(limit().resets_at, Some(now+3600));
+    }
+
+    #[tokio::test]
+    async fn orchestration_cloud_resume_keeps_original_request() {
+        let (state, mut thread, _) = fixture();
+        let store = &state.store;
+        let account = crate::backends::Account { id: "a".into(), kind: BackendKind::Codex, name: "fake".into(), folder: None };
+        thread.cloud = true;
+        thread.session_id = Some("remote".into());
+        events::begin(store, &thread.id, Some(&thread.project_id), &account, Some(thread.generation), Some("initial"), None).unwrap();
+        let choice = |m: Option<&str>| crate::orchestration::resolve(store, &state.settings(), account.kind, None, None, m, None).unwrap();
+        assert!(events::cloud_model(store, &thread, choice(None)).is_err());
+        assert_eq!(events::cloud_model(store, &thread, choice(Some("initial"))).unwrap().as_deref(), Some("initial"));
+        assert!(events::cloud_model(store, &thread, choice(Some("different"))).is_err());
+        let mut effort = choice(None);
+        effort.effort = Some("medium".into());
+        assert!(events::cloud_model(store, &thread, effort).is_err());
+    }
+
+    #[tokio::test]
+    async fn orchestration_switch_preserves_only_same_account() {
+        let (state, thread, spec) = fixture();
+        let store = &state.store;
+        store.set_thread_session(&thread.id, Some("old")).unwrap();
+        store.set_thread_runner(&thread.id, "claude", &spec.account.id, Some("manual")).unwrap();
+        let same = store.thread(&thread.id).unwrap();
+        assert_eq!(same.session_id.as_deref(), Some("old"));
+        let g = events::begin(store, &thread.id, Some(&thread.project_id), &spec.account, Some(same.generation), Some("manual"), None).unwrap();
+        store.set_thread_runner(&thread.id, "codex", "other", None).unwrap();
+        assert!(store.thread(&thread.id).unwrap().session_id.is_none());
+        events::observe(store, &thread.id, g, &json!({"type":"system","subtype":"init","model":"late"})).unwrap();
+        let view = crate::orchestration::get(store, &json!({"scope":"global"})).unwrap();
+        assert_eq!(view["agents"], json!([]));
+        assert_eq!(view["models"], json!([]));
+        let handoff = super::super::handoff_summary(&state, &thread, "previous").unwrap();
+        for section in ["Task", "Decisions", "Files", "Tests", "Issues"] { assert!(handoff.contains(section)); }
     }
 
     #[tokio::test]
@@ -1211,6 +2297,46 @@ mod worker_tests {
         assert!(ctx.approvals.is_empty());
         assert_eq!(ctx.status, "working");
         assert!(st.settings().allowed_sites.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_requests_left_for_the_user_are_reported_once_each() {
+        let (state, thread, spec) = fixture();
+        let st = Arc::new(state);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *st.status_tx.lock().unwrap() = Some(tx);
+        let mut reported = || {
+            let mut ids = vec![];
+            while let Ok(ch) = rx.try_recv() { ids.extend(ch.request.map(|r| r.id)); }
+            ids
+        };
+        let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+        let ask = |ctx: &mut Ctx, id: &str, command: &str| ctx.apply(BackendEvent::ApprovalNeeded {
+            id: id.into(), tool: "Bash".into(), summary: command.into(), input: json!({"command": command}),
+        });
+        let open = || st.store.open_approvals().unwrap().into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+
+        st.settings.write().unwrap().auto_approve = "all".into();
+        ask(&mut ctx, "auto", "git push");
+        assert_eq!(ctx.status, "waiting_for_you");
+        assert!(reported().is_empty(), "Council answers this one itself");
+        ctx.apply(BackendEvent::TurnDone { ok: true, text: None, error: None, message: None });
+        assert!(open().is_empty());
+
+        st.settings.write().unwrap().auto_approve = "off".into();
+        ask(&mut ctx, "one", "git push");
+        ask(&mut ctx, "one", "git push");
+        assert_eq!(reported(), open(), "the saved request, once");
+        assert_eq!(open().len(), 1);
+        // Same command, new request, while already waiting.
+        ask(&mut ctx, "two", "git push");
+        assert_eq!(reported(), open()[1..]);
+        assert_eq!(open().len(), 2);
+
+        // A card that no longer has a live request still ends with its turn.
+        ctx.approvals.clear();
+        ctx.apply(BackendEvent::TurnDone { ok: true, text: None, error: None, message: None });
+        assert!(open().is_empty());
     }
 
     #[test]

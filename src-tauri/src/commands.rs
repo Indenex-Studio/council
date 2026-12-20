@@ -32,6 +32,27 @@ pub fn settings_get(st: State<'_, Shared>) -> Settings {
     st.settings()
 }
 
+/// No renderer arguments. Tauri supplies the caller and the local owner state.
+#[tauri::command]
+pub async fn optimization_snapshot(
+    window: tauri::WebviewWindow,
+    st: State<'_, Shared>,
+) -> R<Option<crate::optimization::OptimizationSnapshot>> {
+    use crate::optimization::{desktop, resources};
+    let label = window.label().to_owned();
+    let state = st.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        desktop::capture(
+            &label,
+            || desktop::metadata(&state.store.conn(), projects::status::RUNNING),
+            resources::sample,
+            crate::store::now_ms,
+        )
+    })
+    .await
+    .map_err(|_| "Optimization snapshot unavailable.".to_string())?
+}
+
 #[tauri::command]
 pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
     let mut s = settings;
@@ -50,6 +71,7 @@ pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
         }
     }
     s.save(&st.paths.settings_file()).map_err(err)?;
+    crate::optimization::notices::configure(&st.store, s.heartbeat_minutes > 0).map_err(err)?;
     let now_all = s.auto_approve == "all" && cur.auto_approve != "all";
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
     // Just switched to "Everything": answer the requests already waiting too.
@@ -538,6 +560,9 @@ pub struct NewThreadReq {
     account_id: String,
     profile: String,
     model: Option<String>,
+    effort: Option<String>,
+    speed: Option<String>,
+    orchestration_task: Option<serde_json::Value>,
     issue: Option<i64>,
     #[serde(default)]
     visual: bool,
@@ -550,10 +575,15 @@ pub struct NewThreadReq {
 
 #[tauri::command]
 pub async fn thread_create(st: State<'_, Shared>, app: AppHandle, req: NewThreadReq) -> R<Thread> {
-    projects::start_thread(
+    let mut options = serde_json::json!({});
+    if let Some(task) = req.orchestration_task { options["task"] = task; }
+    if let Some(e) = req.effort { options["effort"] = e.into(); }
+    if let Some(s) = req.speed { options["speed"] = s.into(); }
+    projects::start_configured(
         st.inner().clone(),
         chats::tauri_sink(app),
         projects::NewThread { project_id: req.project_id, title: req.title, task: req.task, account_id: req.account_id, profile: req.profile, model: req.model, created_by: "user".into(), issue: req.issue, visual: req.visual, cloud: req.cloud, device: req.device, start_from: None },
+        options,
     )
     .await
     .map_err(err)
@@ -574,6 +604,11 @@ pub async fn thread_get(st: State<'_, Shared>, id: String, limit: Option<u32>, k
 pub async fn thread_send(st: State<'_, Shared>, app: AppHandle, id: String, text: String, images: Option<Vec<String>>, expected_account: Option<String>, send_id: Option<String>) -> R<()> {
     let me = st.settings().user_name;
     projects::send_with(st.inner().clone(), chats::tauri_sink(app), &id, &text, &me, &images.unwrap_or_default(), expected_account.as_deref(), send_id.as_deref()).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn thread_cloud_recover(st: State<'_, Shared>, app: AppHandle, id: String, generation: i64, item_id: String, expected: String) -> R<()> {
+    projects::recover_cloud(&st, &chats::tauri_sink(app), &id, generation, &item_id, &expected).await.map_err(err)
 }
 
 #[tauri::command]
@@ -1034,6 +1069,7 @@ pub async fn thread_release(st: State<'_, Shared>, id: String, note: String) -> 
 #[tauri::command]
 pub async fn thread_pr_state(st: State<'_, Shared>, id: String) -> R<Option<github::PrState>> {
     let t = st.store.thread(&id).map_err(err)?;
+    if t.codex_history_only() { return Ok(None); }
     match t.pr_url {
         Some(u) => Ok(Some(github::pr_state(&st, &u).await.map_err(err)?)),
         None => Ok(None),
@@ -1664,15 +1700,12 @@ pub async fn device_clone(st: State<'_, Shared>, device: String, project_id: Str
     let project = st.store.project(&project_id).map_err(err)?;
     let repo = project.github_repo.clone().ok_or("Set the project's GitHub repo first")?;
     crate::github::check_repo(&repo).map_err(err)?;
-    if !(path.starts_with('/') || path.starts_with("~/")) {
-        return Err("Use a full path (or one starting with ~/)".into());
-    }
+    crate::projects::workspace::check_path(&path).map_err(err)?;
     let url = format!("https://github.com/{repo}.git");
     tauri::async_runtime::spawn_blocking(move || {
         let d = crate::devices::get(&device)?;
-        let parent = std::path::Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "~".into());
         // `gh` on the device supplies its GitHub sign-in.
-        crate::devices::run_blocking(&d, &serde_json::json!({"op": "run", "program": "git", "args": ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "clone", "-q", url, path], "cwd": parent, "env_set": [["GIT_TERMINAL_PROMPT", "0"]]}), std::time::Duration::from_secs(900)).map(|_| ())
+        crate::devices::run_blocking(&d, &serde_json::json!({"op": "run", "program": "git", "args": ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "clone", "-q", url, path], "cwd": "~", "env_set": [["GIT_TERMINAL_PROMPT", "0"]]}), std::time::Duration::from_secs(900)).map(|_| ())
     })
     .await
     .map_err(err)?
@@ -1716,4 +1749,52 @@ pub fn runners_patterns(st: State<'_, Shared>, patterns: Vec<String>) -> R<()> {
     s.save(&st.paths.settings_file()).map_err(err)?;
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
     Ok(())
+}
+
+#[tauri::command]
+pub fn orchestration_subscription(st: State<'_, Shared>, input: serde_json::Value) -> R<serde_json::Value> {
+    crate::orchestration::subscription::set(&st.store, &input).map_err(err)
+}
+
+#[tauri::command]
+pub fn orchestration_get(st: State<'_, Shared>, input: serde_json::Value) -> R<serde_json::Value> {
+    crate::orchestration::ipc::get_state(&st, input).map_err(err)
+}
+
+#[tauri::command]
+pub fn orchestration_set(st: State<'_, Shared>, input: serde_json::Value) -> R<serde_json::Value> {
+    let result = crate::orchestration::ipc::set_state(&st, input).map_err(err)?;
+    let state = st.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        crate::projects::coordinator::start_queued(&state, &state.sink()).await;
+    });
+    Ok(result)
+}
+
+/// Cloud launches still reserved because delivery was never confirmed.
+#[tauri::command]
+pub fn orchestration_holds(st: State<'_, Shared>, after: Option<i64>) -> R<serde_json::Value> {
+    crate::optimization::holds::list(&st, after).map_err(err)
+}
+
+/// The owner gives up one inspected reservation. Then other waiting work is checked.
+#[tauri::command]
+pub async fn orchestration_hold_acknowledge(st: State<'_, Shared>, input: serde_json::Value) -> R<serde_json::Value> {
+    let result = crate::optimization::holds::acknowledge(&st, input).await.map_err(err)?;
+    let state = st.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        crate::projects::coordinator::start_queued(&state, &state.sink()).await;
+    });
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn orchestration_preview(st: State<'_, Shared>, input: serde_json::Value) -> R<serde_json::Value> {
+    crate::orchestration::ipc::preview_state(&st, input).map_err(err)
+}
+
+/// Read-only. Shows how one project's saved choices route today.
+#[tauri::command]
+pub fn orchestration_migration_preview(window: tauri::WebviewWindow, st: State<'_, Shared>, project_id: String) -> R<serde_json::Value> {
+    crate::orchestration::ipc::migration_preview_state(&st, window.label(), &project_id).map_err(err)
 }

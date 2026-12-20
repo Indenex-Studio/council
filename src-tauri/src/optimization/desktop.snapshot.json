@@ -1,0 +1,42 @@
+{
+  "captured_at_ms": 1760000000000,
+  "freshness": "fresh",
+  "projects": [
+    {
+      "project_id": "project-4165201354",
+      "project_name": "Project 4165201354",
+      "running": 2,
+      "queued": 1,
+      "queue_reasons": null,
+      "bottlenecks": null,
+      "recent": null,
+      "cohort": null,
+      "evidence": null,
+      "recommendations": null
+    },
+    {
+      "project_id": "project-1876099868",
+      "project_name": "Project 1876099868",
+      "running": null,
+      "queued": 0,
+      "queue_reasons": null,
+      "bottlenecks": null,
+      "recent": null,
+      "cohort": null,
+      "evidence": null,
+      "recommendations": null
+    }
+  ],
+  "devices": [
+    {
+      "device": "Local",
+      "observed_at_ms": 1760000000000,
+      "freshness": "fresh",
+      "cpu_used_pct": null,
+      "memory_used_pct": 75.0,
+      "expensive_builds": null,
+      "reasoning": null
+    }
+  ],
+  "providers": null
+}

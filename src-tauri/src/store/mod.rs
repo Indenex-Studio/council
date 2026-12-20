@@ -12,7 +12,7 @@ mod parked;
 mod topics;
 
 pub use chats::{Chat, Message, NewMessage, Seat};
-pub use projects::{validate_short, Decision, Item, Project, ProjectInput, Thread, WorkerTools};
+pub use projects::{CloudMonitor, validate_short, Decision, Item, Project, ProjectInput, Thread, WorkerTools};
 pub use visuals::{NewVisual, Visual};
 pub use devices::Device;
 pub use followups::Followup;
@@ -28,6 +28,7 @@ use std::sync::Mutex;
 
 pub struct Store {
     conn: Mutex<Connection>,
+    pub(crate) handoffs: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -75,7 +76,8 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         schema::migrate(&conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        crate::orchestration::init(&conn)?;
+        Ok(Self { conn: Mutex::new(conn), handoffs: Default::default() })
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -238,15 +240,37 @@ mod tests {
     }
 }
 
-impl Store {
-    /// Verify the owner decision and its selected final images together.
-    pub(crate) fn check_visual_signoff(&self, t: &Thread, head: &str, item: Option<&Item>) -> Result<()> {
-        let c = self.conn();
-        let tx = c.unchecked_transaction()?;
-        if t.visual || item.is_some() || signoff::latest(&tx, &t.id)?.is_some() {
-            let item = item.context("The user hasn't signed off the visuals yet")?;
-            signoff::verify_approval(&tx, t, head, item)?;
-        }
-        Ok(())
+#[cfg(test)]
+mod migrate_real_copy {
+    /// Real: migrate a raw copy of an installed Council database (COUNCIL_MIGRATE_DB), then read it.
+    #[test]
+    #[ignore]
+    fn migrates_a_copy_of_an_installed_database() {
+        let path = std::path::PathBuf::from(std::env::var("COUNCIL_MIGRATE_DB").expect("COUNCIL_MIGRATE_DB"));
+        let s = super::Store::open(&path).unwrap();
+        let v: i64 = s.conn().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let projects = s.projects().unwrap();
+        let threads = s.threads(None).unwrap();
+        let ok: String = s.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        println!("MIGRATED user_version={v} projects={} threads={} integrity={ok}", projects.len(), threads.len());
+        assert_eq!(ok, "ok");
+        // Opening again is a no-op.
+        drop(s);
+        let s = super::Store::open(&path).unwrap();
+        assert_eq!(s.threads(None).unwrap().len(), threads.len());
+    }
+}
+
+#[cfg(test)]
+mod settings_real_copy {
+    /// Real: load a copy of an installed settings.toml (COUNCIL_MIGRATE_SETTINGS) unchanged.
+    #[test]
+    #[ignore]
+    fn loads_a_copy_of_installed_settings() {
+        let path = std::path::PathBuf::from(std::env::var("COUNCIL_MIGRATE_SETTINGS").expect("COUNCIL_MIGRATE_SETTINGS"));
+        let before = std::fs::read_to_string(&path).unwrap();
+        let s = crate::settings::Settings::load(&path).unwrap();
+        println!("SETTINGS auto_approve={} delegates={} resume={}", s.auto_approve, s.coordinator_delegates, s.resume_after_restart);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "loading never rewrites the file");
     }
 }

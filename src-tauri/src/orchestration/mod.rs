@@ -1,0 +1,616 @@
+//! Local routing and dispatch. CLI defaults remain authoritative without opt-in.
+pub mod dispatch;
+pub mod events;
+#[cfg(test)]
+mod integration;
+pub mod ipc;
+mod review_handoff;
+pub(crate) mod review_outbox;
+pub(crate) mod review_host;
+pub mod migration_preview;
+mod routing;
+pub mod subscription;
+use crate::{backends::BackendKind, settings::Settings, store::Store};
+use anyhow::{bail, ensure, Context, Result};
+pub use routing::delegate;
+pub(crate) use routing::has_exhausted_window;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+
+pub mod bench;
+mod history_inputs;
+pub mod planner;
+pub mod policy;
+pub mod shadow;
+
+pub fn init(c: &rusqlite::Connection) -> Result<()> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS orchestration_policy (scope TEXT PRIMARY KEY, body TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS orchestration_subscription(account TEXT REFERENCES accounts(id) ON DELETE CASCADE,provider TEXT,model TEXT,transport TEXT,confirmed INTEGER,expires INTEGER,current_generation INTEGER,PRIMARY KEY(account,provider,model,transport));
+ CREATE TABLE IF NOT EXISTS orchestration_capabilities(
+ account TEXT,provider TEXT,model TEXT,transport TEXT,body TEXT NOT NULL,
+ PRIMARY KEY(account,provider,model,transport),
+ FOREIGN KEY(account,provider,model,transport) REFERENCES orchestration_subscription(account,provider,model,transport) ON DELETE CASCADE);
+ CREATE TABLE IF NOT EXISTS orchestration_managed(id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE);
+ CREATE TABLE IF NOT EXISTS orchestration_runs (id TEXT PRIMARY KEY, generation INTEGER, project TEXT, account TEXT, provider TEXT, body TEXT);
+ CREATE TABLE IF NOT EXISTS orchestration_models (account TEXT, model TEXT, body TEXT, PRIMARY KEY(account,model));
+ CREATE TABLE IF NOT EXISTS orchestration_tasks (id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE, body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+ CREATE TRIGGER IF NOT EXISTS orchestration_failed AFTER UPDATE OF status ON threads
+ WHEN NEW.status='failed' AND OLD.status<>'failed' AND NEW.kind='worker'
+ BEGIN
+ UPDATE orchestration_tasks SET attempts=attempts+1 WHERE id=NEW.id;
+ END;
+ CREATE TRIGGER IF NOT EXISTS orchestration_forget_agent AFTER DELETE ON threads
+ BEGIN DELETE FROM orchestration_policy WHERE json_extract(scope,'$[0]')='agent' AND json_extract(scope,'$[1]')=OLD.id; END;
+ CREATE TABLE IF NOT EXISTS orchestration_usage (account TEXT, body TEXT);")?;
+    Ok(())
+}
+
+fn key(input: &Value) -> Result<String> {
+    let p = input["provider"].as_str().unwrap_or("");
+    if !input["provider"].is_null() {
+        BackendKind::parse(p)?;
+    }
+    let (scope, id, provider) = match input["scope"].as_str() {
+        Some("global") => ("global", "", ""),
+        Some("provider") => {
+            ensure!(!p.is_empty(), "Missing provider");
+            ("provider", "", p)
+        }
+        Some("project") => (
+            "project",
+            input["project_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("Missing project_id")?,
+            p,
+        ),
+        Some("agent") => (
+            "agent",
+            input["thread_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("Missing thread_id")?,
+            p,
+        ),
+        _ => bail!("Invalid scope"),
+    };
+    Ok(json!([scope, id, provider]).to_string())
+}
+
+fn read(c: &rusqlite::Connection, k: &str) -> Result<Value> {
+    let body: Option<String> = c
+        .query_row(
+            "SELECT body FROM orchestration_policy WHERE scope=?",
+            [k],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(serde_json::from_str(body.as_deref().unwrap_or("{}"))?)
+}
+
+pub fn model_id(m: &str) -> Result<()> {
+    ensure!(
+        m.len() <= 160
+            && m.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && m.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-._[]:".contains(c)),
+        "Model name {m:?} has unexpected characters"
+    );
+    ensure!(
+        !m.to_ascii_lowercase().contains("fable") && !m.eq_ignore_ascii_case("auto"),
+        "Model is disabled"
+    );
+    Ok(())
+}
+
+fn validate(v: &Value, provider: Option<&str>) -> Result<()> {
+    for (k, x) in v.as_object().context("Expected a policy object")? {
+        match k.as_str() {
+            "account_id" => ensure!(
+                x.as_str().is_some_and(|id| !id.trim().is_empty()),
+                "Missing account ID"
+            ),
+            "provider_caps" => {
+                for (p, n) in x.as_object().context("Expected provider caps")? {
+                    BackendKind::parse(p)?;
+                    ensure!(n.as_u64().is_some_and(|v| v <= 64), "Invalid provider cap");
+                }
+            }
+            "model" => model_id(x.as_str().context("Expected a model ID")?)?,
+            "provider" => {
+                BackendKind::parse(x.as_str().context("Expected provider")?)?;
+                ensure!(
+                    provider.is_none() || provider == x.as_str(),
+                    "Provider conflicts with account"
+                )
+            }
+            "max_parallel" => ensure!(
+                x.as_u64().is_some_and(|n| n <= 64),
+                "Parallel limit must be 0–64"
+            ),
+            "max_retries" => ensure!(x.is_u64(), "Expected nonnegative retry limit"),
+            "cross_provider_review" => ensure!(
+                matches!(x.as_str(), Some("off" | "prefer" | "require")),
+                "Invalid review policy"
+            ),
+            "role_defaults" => {
+                for (role, route) in x.as_object().context("Expected roles")? {
+                    ensure!(
+                        matches!(role.as_str(), "coordinator" | "reviewer" | "worker"),
+                        "Unknown role"
+                    );
+                    ensure!(
+                        route.as_object().is_some_and(|o| o
+                            .keys()
+                            .all(|k| matches!(k.as_str(), "model" | "effort"))),
+                        "Invalid role default"
+                    );
+                    validate(route, provider)?;
+                }
+            }
+            "profile" => ensure!(
+                matches!(
+                    x.as_str(),
+                    Some("balanced" | "quality" | "performance" | "conservation" | "custom")
+                ),
+                "Unknown profile"
+            ),
+            "speed" => ensure!(x == "standard", "Only standard speed is supported"),
+            "effort" => ensure!(
+                matches!(x.as_str(), Some("low" | "medium" | "high"))
+                    || (provider != Some("claude") && x == "xhigh")
+                    || (provider != Some("codex") && x == "max"),
+                "Unsupported effort"
+            ),
+            "pinned" => ensure!(
+                x.is_boolean()
+                    && (x == false
+                        || ["account_id", "provider", "model", "effort", "speed"]
+                            .iter()
+                            .any(|k| v[*k].is_string())),
+                "A pin requires an explicit field"
+            ),
+            "preferred" | "fallbacks" | "allowed" | "denied" => {
+                for id in x.as_array().context("Expected model list")? {
+                    ensure!(id.is_string(), "Expected model ID")
+                }
+            }
+            _ => bail!("Unknown policy field {k}"),
+        }
+    }
+    Ok(())
+}
+
+pub fn save(store: &Store, input: &Value) -> Result<Value> {
+    let k = key(input)?;
+    let v = &input["policy"];
+    validate(v, input["provider"].as_str().or(v["provider"].as_str()))?;
+    // Validate the proposed snapshot before writing. Even a rolled-back
+    // SQLite write increments total_changes(), used by the sync watcher.
+    let mut connection = store.conn();
+    let tx = connection.transaction()?;
+    let response = snapshot(&tx, input, Some(input))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO orchestration_policy VALUES (?,?)",
+        params![k, v.to_string()],
+    )?;
+    tx.commit()?;
+    Ok(response)
+}
+
+#[derive(Debug)]
+pub struct Choice {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub reason: String,
+    scoped_model: bool,
+}
+
+pub fn resolve(
+    store: &Store,
+    s: &Settings,
+    kind: BackendKind,
+    project: Option<&str>,
+    agent: Option<&str>,
+    explicit: Option<&str>,
+    preview: Option<&Value>,
+) -> Result<Choice> {
+    let policies = routing::layers(store, kind.as_str(), project, agent, preview)?;
+    legacy_choice(s, kind, explicit, preview, &policies)
+}
+
+fn legacy_choice(
+    s: &Settings,
+    kind: BackendKind,
+    explicit: Option<&str>,
+    preview: Option<&Value>,
+    policies: &[Value],
+) -> Result<Choice> {
+    let legacy = match kind {
+        BackendKind::Claude => &s.claude_model,
+        BackendKind::Codex => &s.codex_model,
+    };
+    let mut model = (!legacy.is_empty()).then(|| legacy.clone());
+    let mut scoped_model = false;
+    let mut effort = None;
+    let mut pin = None;
+    let mut denied = vec![];
+    for v in policies {
+        if let Some(m) = v["model"].as_str() {
+            scoped_model = true;
+            model = Some(m.into());
+            if v["pinned"] == true {
+                ensure!(pin.is_none() || pin == model, "Conflicting model pins");
+                pin = model.clone()
+            }
+        }
+        if let Some(e) = v["effort"].as_str() {
+            effort = Some(e.to_owned())
+        }
+        if let Some(ids) = v["denied"].as_array() {
+            denied.extend(ids.iter().cloned())
+        }
+    }
+    if let Some(m) = explicit.filter(|m| !m.is_empty()) {
+        scoped_model = pin.is_some() || preview.is_some_and(|x| x["policy"]["model"] == m);
+        model = Some(m.to_owned())
+    }
+    if let Some(m) = &model {
+        model_id(m)?;
+        ensure!(
+            !denied.iter().any(|id| id.as_str() == Some(m.as_str())),
+            "Model denied"
+        );
+        ensure!(
+            pin.as_ref().map_or(true, |wanted| wanted == m),
+            "Explicit model conflicts with a pin"
+        );
+    }
+    Ok(Choice {
+        model,
+        effort,
+        reason: "Existing CLI selection".into(),
+        scoped_model,
+    })
+}
+
+impl Choice {
+    // Existing model text fields can contain CLI aliases. New policies and delegated
+    // model choices must instead refer to an ID reported for this account.
+    fn check(self, store: &Store, account: Option<&str>, kind: BackendKind) -> Result<Self> {
+        let Some(model) = &self.model else {
+            return Ok(self);
+        };
+        let c = store.conn();
+        let body:Option<String>=c.query_row("SELECT body FROM orchestration_models WHERE model=?1 AND (account=?2 OR ?2 IS NULL) AND json_extract(body,'$.provider')=?3 ORDER BY json_extract(body,'$.available') DESC LIMIT 1",params![model,account,kind.as_str()],|r|r.get(0)).optional()?;
+        if let Some(data) = body {
+            let v: Value = serde_json::from_str(&data)?;
+            let existing =
+                !self.scoped_model && v["billing"] == "unknown" && v["account_available"] == true;
+            let safe = v["subscription_included"] != false
+                && [
+                    "paid",
+                    "requires_credits",
+                    "extra_usage",
+                    "requires_extra_usage",
+                    "fable",
+                ]
+                .iter()
+                .all(|k| v.get(*k).is_none_or(|flag| flag == false));
+            ensure!(
+                safe && ((v["available"] == true && v["billing"] == "subscription") || existing),
+                "Model unavailable on this account"
+            );
+            if let (Some(e), Some(es)) = (&self.effort, v["efforts"].as_array()) {
+                ensure!(
+                    es.is_empty() || es.iter().any(|x| x.as_str() == Some(e.as_str())),
+                    "Effort unsupported by selected model"
+                );
+            }
+        } else {
+            ensure!(
+                !self.scoped_model,
+                "Model has not been confirmed for this account"
+            );
+        }
+        Ok(self)
+    }
+}
+
+pub fn launch(
+    store: &Store,
+    s: &Settings,
+    account: &crate::backends::Account,
+    project: Option<&str>,
+    agent: Option<&str>,
+    explicit: Option<&str>,
+    options: Option<&Value>,
+) -> Result<Choice> {
+    routing::select(
+        store,
+        s,
+        account.kind,
+        Some(&account.id),
+        project,
+        agent,
+        explicit,
+        options,
+    )
+}
+
+pub fn delegation_provider(store: &Store, project: &str) -> Result<String> {
+    let c = store.conn();
+    for k in [json!(["project", project, ""]), json!(["global", "", ""])] {
+        if let Some(p) = read(&c, &k.to_string())?["provider"].as_str() {
+            return Ok(p.to_owned());
+        }
+    }
+    Ok("claude".into())
+}
+
+pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
+    key(input)?;
+    let kind = BackendKind::parse(
+        input["provider"]
+            .as_str()
+            .context("Preview requires provider")?,
+    )?;
+    let id = input["thread_id"].as_str();
+    let t = id.and_then(|id| store.thread(id).ok());
+    let project = t
+        .as_ref()
+        .map(|t| t.project_id.as_str())
+        .or(input["project_id"].as_str());
+    let destination = input.get("account_id").is_some();
+    let launch_preview = destination
+        && input["preview_kind"] != "policy"
+        && matches!(input["scope"].as_str(), Some("agent" | "project"));
+    let explicit = if launch_preview {
+        input["policy"]["model"].as_str()
+    } else {
+        t.as_ref()
+            .filter(|t| t.backend == kind.as_str())
+            .and_then(|t| t.model.as_deref())
+    };
+    let seat = id.and_then(|id| store.seat(id).ok());
+    let chat = seat
+        .as_ref()
+        .and_then(|seat| store.chat(&seat.chat_id).ok());
+    let project = project.or_else(|| chat.as_ref()?.project_id.as_deref());
+    let account = input["account_id"].as_str().or_else(|| {
+        t.as_ref()
+            .filter(|t| t.backend == kind.as_str())
+            .and_then(|t| t.account_id.as_deref())
+            .or_else(|| seat.as_ref().map(|s| s.account_id.as_str()))
+    });
+    // WorkerModel sends a proposal, never permission to replace a stored pin.
+    let mut proposal = input.clone();
+    if launch_preview {
+        proposal.as_object_mut().unwrap().remove("policy");
+        if let Some(policy) = input.get("policy") {
+            let mut request = policy.clone();
+            // Older switch pickers echo the whole agent override alongside the
+            // proposed model. An unchanged default is still a preference.
+            if id.is_some() {
+                let saved = read(&store.conn(), &key(input)?)?;
+                if let Some(fields) = request.as_object_mut() {
+                    fields.retain(|k, v| k == "model" || saved.get(k) != Some(v));
+                }
+            }
+            proposal["request"] = request;
+        }
+    }
+    let decision = (|| -> Result<Choice> {
+        if destination {
+            let a = store.account(
+                input["account_id"]
+                    .as_str()
+                    .context("Expected destination account")?,
+            )?;
+            ensure!(
+                a.kind == kind,
+                "Destination account does not match provider"
+            );
+        }
+        routing::select(
+            store,
+            s,
+            kind,
+            account,
+            project,
+            id,
+            explicit,
+            Some(&proposal),
+        )
+    })();
+    match decision.and_then(|mut c| {
+        if let Some(thread) = t.as_ref().filter(|t| t.cloud && t.backend=="codex") {
+            let model = events::cloud_model(store, thread, c)?;
+            c = Choice {
+                model,
+                effort: None,
+                scoped_model: false,
+                reason: "Codex cloud, provider-managed effort".into(),
+            };
+        }
+        Ok(c)
+    }) {
+        Ok(c) if c.model.is_some() => Ok(
+            json!({"status":"selected","account_id":account,"provider":kind.as_str(),"model":c.model,"effort":c.effort,"speed":"standard","effort_source":if input["cloud"]==true || t.as_ref().is_some_and(|v|v.cloud) {"provider_managed"} else {"requested"},"reason":c.reason}),
+        ),
+        Ok(c)
+            if launch_preview
+                && input["scope"] == "project"
+                && id.is_none()
+                && explicit.is_none()
+                && c.effort.is_none()
+                && !c.scoped_model =>
+        {
+            Ok(
+                json!({"status":"unverified","account_id":account,"provider":kind.as_str(),"model":null,"effort":null,"speed":"standard","reason":"CLI default, model unverified"}),
+            )
+        }
+        Ok(_) => Ok(
+            json!({"status":"blocked","provider":null,"model":null,"effort":null,"speed":null,"reason":"CLI default, no verified selection"}),
+        ),
+        Err(e) => Ok(
+            json!({"status":"blocked","provider":kind.as_str(),"model":null,"effort":null,"speed":"standard","reason":e.to_string()}),
+        ),
+    }
+}
+
+fn baseline() -> &'static Value {
+    static REPORT: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    REPORT.get_or_init(|| {
+        bench::report(
+            &serde_json::from_str(include_str!(
+                "../../../scripts/orchestration-bench/baseline.json"
+            ))
+            .expect("checked benchmark fixture"),
+        )
+    })
+}
+
+pub fn get(store: &Store, input: &Value) -> Result<Value> {
+    snapshot(&store.conn(), input, None)
+}
+
+fn snapshot(c: &rusqlite::Connection, input: &Value, replacement: Option<&Value>) -> Result<Value> {
+    let scope = key(input)?;
+    let mut inherited_effort = false;
+    let constraints = if let Some(account) = input["account_id"].as_str() {
+        let provider = input["provider"]
+            .as_str()
+            .context("Expected destination provider")?;
+        ensure!(
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=? AND kind=?)",
+                params![account, provider],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "Destination provider mismatch"
+        );
+        let layers = routing::layers_on(
+            c,
+            provider,
+            input["project_id"].as_str(),
+            input["thread_id"].as_str(),
+            replacement,
+        )?;
+        inherited_effort = layers
+            .iter()
+            .any(|p| p["effort"].is_string() || p["role_defaults"]["worker"]["effort"].is_string());
+        Some(routing::constraints(&layers, Some(account))?)
+    } else {
+        None
+    };
+    let policy = match replacement {
+        Some(v) => v["policy"].clone(),
+        None => read(c, &scope)?,
+    };
+    let rows = |sql: &str| -> Result<Vec<Value>> {
+        let mut q = c.prepare(sql)?;
+        let mut out = Vec::new();
+        for r in q.query_map([], |r| r.get::<_, String>(0))? {
+            let v: Value = serde_json::from_str(&r?)?;
+            if input["provider"].is_string() && input["provider"] != v["provider"] {
+                continue;
+            }
+            out.push(v);
+        }
+        Ok(out)
+    };
+    let mut models = rows("SELECT body FROM orchestration_models ORDER BY account,model")?;
+    for m in &mut models {
+        let cloud = input["cloud"] == true;
+        subscription::apply(c, m, cloud)?;
+    }
+    let mut agents = rows("SELECT r.body FROM orchestration_runs r WHERE EXISTS(SELECT 1 FROM threads t WHERE t.id=r.id AND t.generation=r.generation) OR EXISTS(SELECT 1 FROM seats s WHERE s.id=r.id)")?;
+    agents.retain(|v| {
+        (!input["thread_id"].is_string() || input["thread_id"] == v["thread_id"])
+            && (!input["project_id"].is_string() || input["project_id"] == v["project_id"])
+    });
+    Ok(
+        json!({"cloud":input["cloud"]==true,"inherited_effort":inherited_effort,"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","allowed","denied","account_id","provider_caps","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"constraints":constraints,"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn old_settings_and_explicit_precedence() {
+        let st = Store::in_memory().unwrap();
+        let s: Settings = toml::from_str("codex_model='old'").unwrap();
+        let pick = |m| resolve(&st, &s, BackendKind::Codex, Some("p"), Some("t"), m, None);
+        assert_eq!(pick(None).unwrap().model.as_deref(), Some("old"));
+        save(&st,&json!({"scope":"provider","provider":"codex","policy":{"model":"base","effort":"medium"}})).unwrap();
+        save(&st,&json!({"scope":"project","project_id":"p","provider":"codex","policy":{"model":"project"}})).unwrap();
+        assert_eq!(pick(None).unwrap().model.as_deref(), Some("project"));
+        assert_eq!(
+            pick(Some("worker")).unwrap().model.as_deref(),
+            Some("worker")
+        );
+        save(&st,&json!({"scope":"agent","thread_id":"t","provider":"codex","policy":{"model":"pin","pinned":true}})).unwrap();
+        assert!(pick(Some("worker")).is_err());
+        assert_eq!(pick(None).unwrap().effort.as_deref(), Some("medium"));
+        assert!(resolve(
+            &st,
+            &s,
+            BackendKind::Claude,
+            Some("p"),
+            Some("t"),
+            None,
+            None
+        )
+        .unwrap()
+        .model
+        .is_none());
+    }
+    #[test]
+    fn delegation_and_conflicting_pins() {
+        let st = Store::in_memory().unwrap();
+        assert_eq!(delegation_provider(&st, "p").unwrap(), "claude");
+        save(&st,&json!({"scope":"project","project_id":"p","policy":{"provider":"codex","model":"one","pinned":true}})).unwrap();
+        assert_eq!(delegation_provider(&st, "p").unwrap(), "codex");
+        assert_eq!(delegation_provider(&st, "other").unwrap(), "claude");
+        save(&st,&json!({"scope":"agent","thread_id":"t","provider":"codex","policy":{"model":"two","pinned":true}})).unwrap();
+        assert!(resolve(
+            &st,
+            &Settings::default(),
+            BackendKind::Codex,
+            Some("p"),
+            Some("t"),
+            None,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn reject_unsupported_and_never_invent_auto() {
+        let st = Store::in_memory().unwrap();
+        for policy in [
+            json!({"speed":"fast"}),
+            json!({"model":"--bad"}),
+            json!({"pinned":true}),
+            json!({"effort":"xhigh"}),
+            json!({"model":"Fable"}),
+        ] {
+            assert!(save(
+                &st,
+                &json!({"scope":"provider","provider":"claude","policy":policy})
+            )
+            .is_err());
+        }
+        assert_eq!(
+            preview(
+                &st,
+                &Settings::default(),
+                &json!({"scope":"global","provider":"codex"})
+            )
+            .unwrap()["status"],
+            "blocked"
+        );
+    }
+}

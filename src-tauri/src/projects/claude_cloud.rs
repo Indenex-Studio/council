@@ -147,7 +147,7 @@ fn pinned<'a>(p: &Project, t: &'a Thread) -> Result<&'a str> {
         .and_then(|v| v.split_once('@'))
         .context("No verified Claude launch base")?;
     ensure!(
-        repo == saved && sha(base),
+        t.original_repo(repo).unwrap_or(repo) == saved && sha(base),
         "Project differs from Claude's launch repository"
     );
     ensure!(
@@ -245,6 +245,8 @@ pub async fn create(
         before_dispatch: &|| {
             clean(cwd, repo, base, &expected)?;
             st.store.check_worker_target(t, Some(repo))?;
+            crate::orchestration::dispatch::require_ready(st,t)?;
+            crate::orchestration::launch(&st.store,&st.settings(),account,Some(&t.project_id),Some(&t.id),t.model.as_deref(),None)?;
             st.store.begin_cloud_dispatch(&t.id)
         },
     }
@@ -274,7 +276,11 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
         program: &program,
         account: &account,
         cwd: dir.path(),
-        before_dispatch: &|| st.store.require_cloud_session(t),
+        before_dispatch: &|| {
+            crate::orchestration::dispatch::require_ready(st,t)?;
+            crate::orchestration::launch(&st.store,&st.settings(),&account,Some(&t.project_id),Some(&t.id),t.model.as_deref(),None)?;
+            st.store.require_cloud_session(t)
+        },
     }
     .send(session(t)?, message)
     .await?;
@@ -290,7 +296,7 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
 pub async fn delivery(st: &AppState, p: &Project, t: &Thread) -> Result<Option<String>> {
     let base = pinned(p, t)?;
     let (repo, _, branch) = target(p, t)?;
-    st.store.check_branch_owner(p, &t.id, branch)?;
+    cloud::check_branch(st, p, t)?;
     let Some(head) = github::branch_head(st, repo, branch).await? else {
         return Ok(None);
     };
@@ -308,6 +314,9 @@ pub async fn delivery(st: &AppState, p: &Project, t: &Thread) -> Result<Option<S
 }
 
 pub async fn refresh(st: &AppState, sink: &Sink, t: &Thread) -> Result<()> {
+    let mut t = t.clone();
+    github::reservation::verify(st, &mut t).await?;
+    let t = &t;
     let head = cloud::remote_head(st, &st.store.project(&t.project_id)?, t).await?;
     let text = match head {
         Some(head) => format!("Verified {} at {head} on GitHub. This may be a checkpoint. Confirm completion in Claude before review.",t.branch.as_deref().unwrap_or_default()),

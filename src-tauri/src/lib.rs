@@ -3,6 +3,8 @@
 
 pub mod artifacts;
 pub mod backends;
+pub mod orchestration;
+pub mod optimization;
 pub mod chats;
 mod outgoing;
 mod commands;
@@ -31,27 +33,31 @@ use state::{AppState, Shared};
 use tauri::Manager;
 use std::sync::Arc;
 
-pub fn run() {
-    let paths = paths::Paths::from_env().expect("home directory");
-    paths.ensure().expect("creating Council's data folders");
-    let mut settings = settings::Settings::load(&paths.settings_file()).unwrap_or_else(|e| {
+/// Settings at start-up, after bringing in a pending restore or newer synced data. Approval choices
+/// made on this computer come through unchanged (see backup::keep_local).
+fn startup_settings(paths: &paths::Paths) -> settings::Settings {
+    let settings = settings::Settings::load(&paths.settings_file()).unwrap_or_else(|e| {
         eprintln!("council: settings unreadable ({e}); using defaults");
         settings::Settings::default()
     });
-    match backup::apply_pending(&paths) {
+    match backup::apply_pending(paths) {
         Ok(Some(kept)) => eprintln!("council: restored a backup; the previous data is in {}", kept.display()),
         Ok(None) => {
             // Bring in newer data from the other computer, if syncing.
-            if let Err(e) = backup::sync_on_start(&paths, &settings) {
+            if let Err(e) = backup::sync_on_start(paths, &settings) {
                 eprintln!("council: sync at start-up skipped ({e:#})");
             }
         }
         Err(e) => eprintln!("council: could not apply the pending restore ({e:#}); starting with the current data"),
     }
     // A restore or sync may have brought in settings.
-    if let Ok(s) = settings::Settings::load(&paths.settings_file()) {
-        settings = s;
-    }
+    settings::Settings::load(&paths.settings_file()).unwrap_or(settings)
+}
+
+pub fn run() {
+    let paths = paths::Paths::from_env().expect("home directory");
+    paths.ensure().expect("creating Council's data folders");
+    let settings = startup_settings(&paths);
     devices::set(&settings.devices, &paths.runtime);
     let store = store::Store::open(&paths.db()).expect("opening the database");
     let _ = store.mark_interrupted();
@@ -93,6 +99,9 @@ pub fn run() {
             voice::setup_webview(app.handle());
             let st = state.clone();
             tauri::async_runtime::spawn(async move {
+                if optimization::admission::recover(&st).is_err() {
+                    eprintln!("council: could not reconcile pending launch rights");
+                }
                 if let Err(e) = mcp::serve(st.clone()) {
                     eprintln!("council: MCP socket unavailable ({e}); coordinators and workers won't have Council's tools");
                 }
@@ -112,12 +121,18 @@ pub fn run() {
                 // Workers queued before a restart start again when there's room.
                 let sink = st.sink();
                 projects::coordinator::start_queued(&st, &sink).await;
+                if optimization::notices::startup(&st).is_err() {
+                    eprintln!("council: could not recover worker notifications");
+                }
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::settings_get,
+            commands::optimization_snapshot,
+            commands::orchestration_subscription, commands::orchestration_get, commands::orchestration_set, commands::orchestration_preview, commands::orchestration_migration_preview,
+            commands::orchestration_holds, commands::orchestration_hold_acknowledge,
             commands::settings_set,
             commands::accounts_list,
             commands::account_add,
@@ -168,6 +183,7 @@ pub fn run() {
             commands::threads_list,
             commands::thread_get,
             commands::thread_send,
+            commands::thread_cloud_recover,
             commands::thread_answer,
             commands::thread_allow_site,
             commands::thread_interrupt,

@@ -1,12 +1,132 @@
 #!/bin/sh
 # A stand-in for `codex exec --cloud --json` / `codex exec resume --cloud --json <id> <msg>`, for tests.
-# Behaviour comes from words in the message:
-#   "drop-me"  the stream ends after the thread starts (the task keeps running in the cloud)
-#   "busy-once" the first resume says the thread is busy (state kept in $FAKE_CLOUD_STATE)
-# Otherwise: thread.started, an agent message echoing the message's first line, turn.completed.
+case "$*" in
+  "exec --help"|"exec resume --help") echo "--cloud --json"; exit 0;;
+esac
+echo "$*" >> calls
 msg=""; for a in "$@"; do msg="$a"; done
 case " $* " in *" resume "*) id=$(for a in "$@"; do echo "$a"; done | grep -m1 '^cloud-thread-');; *) id="cloud-thread-1";; esac
 case "$msg" in
+  t242-failure)
+    # A definite failure before turn.started vetoes even an explicit busy
+    # diagnostic on stderr. Later terminal frames must not replace it.
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' \
+      '{"type":"turn.failed","error":{"code":"unauthorized","retryable":true,"message":"Bearer fixture-secret","details":{"token":"fixture-secret"}}}' \
+      '{"type":"turn.failed","error":{"code":"interrupted"}}' '{"type":"turn.completed"}'
+    echo "Error: remote thread already has an active turn" >&2
+    exit 1;;
+  t242-ambiguous)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' \
+      '{"type":"turn.failed","error":{"code":"unauthorized","message":"fixture-secret"}}'
+    echo "transport error: fixture-secret" >&2
+    exit 1;;
+  t273-error-failed)
+    # Codex reports a server error, then ends the turn with the same cause.
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.started"}' \
+      '{"type":"error","message":"Usage limit reached. token=fixture-secret"}' \
+      '{"type":"turn.failed","error":{"message":"Usage limit reached. token=fixture-secret"}}'
+    echo "Error: remote thread already has an active turn" >&2
+    exit 1;;
+  t273-warning-failed)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' \
+      '{"type":"item.completed","item":{"id":"w1","type":"error","message":"Deprecated setting: fixture-secret"}}' \
+      '{"type":"turn.failed","error":{"message":"Usage limit reached. token=fixture-secret"}}'
+    echo "Error: remote thread already has an active turn" >&2
+    exit 1;;
+  t273-error-busy)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"error","message":"fixture-secret"}' \
+      '{"type":"turn.failed","error":{"message":"remote thread already has an active turn"}}'
+    exit 1;;
+  t273-warning-busy)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' \
+      '{"type":"item.completed","item":{"id":"w1","type":"error","message":"fixture-secret"}}' \
+      '{"type":"turn.failed","error":{"message":"remote thread already has an active turn"}}'
+    exit 1;;
+  t273-busy-failed)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' \
+      '{"type":"error","message":"remote thread already has an active turn"}' \
+      '{"type":"turn.failed","error":{"code":"unauthorized","message":"fixture-secret"}}'
+    exit 1;;
+  t273-error-transport)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.started"}' \
+      '{"type":"error","message":"fixture-secret"}' '{"type":"error","message":"stream disconnected: fixture-secret"}' \
+      '{"type":"turn.failed","error":{"code":"unauthorized","message":"fixture-secret"}}'
+    exit 1;;
+  t273-warning-transport)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' \
+      '{"type":"item.completed","item":{"id":"w1","type":"error","message":"Reconnecting: fixture-secret"}}' \
+      '{"type":"turn.failed","error":{"code":"unauthorized","message":"fixture-secret"}}'
+    exit 1;;
+  t273-error-only)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.started"}' \
+      '{"type":"error","message":"Usage limit reached. token=fixture-secret"}'
+    exit 1;;
+  t273-unbound-failed)
+    printf '%s\n' '{"type":"turn.failed","error":{"code":"unauthorized","message":"fixture-secret"}}' \
+      '{"type":"thread.started","thread_id":"cloud-thread-1"}' \
+      '{"type":"turn.failed","error":{"code":"unauthorized","message":"fixture-secret"}}'
+    exit 1;;
+  t273-unreadable-failed)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.sta' \
+      '{"type":"turn.failed","error":{"code":"unauthorized","message":"fixture-secret"}}'
+    exit 1;;
+  t273-stop|t273-cleanup)
+    # The launcher and its child both ignore SIGTERM.
+    trap '' TERM
+    sleep 30 >/dev/null 2>&1 &
+    echo $! > descendant
+    [ "$msg" = t273-stop ] || id="wrong-task"
+    echo '{"type":"thread.started","thread_id":"'"$id"'"}'
+    wait
+    exit 1;;
+  t323-tool-failed)
+    # A failed tool result is the only evidence before the turn fails.
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' \
+      '{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"false","aggregated_output":"","exit_code":1,"status":"failed"}}' \
+      '{"type":"turn.failed","error":{"message":"Usage limit reached. token=fixture-secret"}}'
+    echo "Error: remote thread already has an active turn" >&2
+    exit 1;;
+  t323-held-done)
+    # The launcher exits. Its child ignores SIGTERM and keeps stdout and
+    # stderr open. Frames after the completion contradict it.
+    trap '' TERM
+    sleep 30 &
+    echo $! > descendant
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.completed"}' \
+      '{"type":"turn.failed","error":{"code":"unauthorized","message":"fixture-secret"}}' \
+      '{"type":"error","message":"stream disconnected"}' '{"type":"turn.completed"}'
+    exit 0;;
+  t228-unbound)
+    printf '%s\n' '{"type":"turn.started"}' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Unbound answer"}}' '{"type":"turn.completed"}'
+    echo "Error: remote thread already has an active turn" >&2
+    exit 1;;
+  t228-outage)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"error","message":"transport error"}'
+    echo "Error: remote thread already has an active turn" >&2
+    exit 1;;
+  t228-unreadable)
+    printf '\377\n'
+    echo "Error: remote thread already has an active turn" >&2
+    exit 1;;
+  t228-late)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.started"}' '{"type":"error","message":"connection reset"}'
+    for n in 1 2; do
+      printf '%s\n' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Late answer"}}'
+    done
+    echo '{"type":"turn.completed"}'
+    exit 0;;
+  t228-duplicate)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.started"}' '{"type":"turn.started"}' '{"type":"turn.failed","error":{"message":"failed"}}'
+    exit 1;;
+  t228-conflict)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.completed","thread_id":"wrong-task"}'
+    exit 0;;
+  t263-hold)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.completed"}'
+    exec sleep 60;; # finished, but stdout never closes
+  t263-late-conflict)
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.completed"}' '{"type":"thread.started","thread_id":"wrong-task"}'
+    exec sleep 60;;
   conflict-new|conflict-resume)
     if [ "$msg" = conflict-resume ]; then
       [ "$2" = resume ] && [ "$id" = cloud-thread-1 ] || exit 2
@@ -17,13 +137,19 @@ case "$msg" in
     exit 0;;
 esac
 first=$(printf '%s' "$msg" | head -n1 | cut -c1-80)
-if [ -n "$FAKE_CLOUD_STATE" ] && grep -q busy-once "$FAKE_CLOUD_STATE" 2>/dev/null && [ ! -e "$FAKE_CLOUD_STATE.done" ] && case " $* " in *" resume "*) true;; *) false;; esac; then
-  touch "$FAKE_CLOUD_STATE.done"
-  echo "Error: remote thread already has an active turn" >&2; exit 1
-fi
+case "$msg" in
+  busy-once*) if [ ! -f accepted ]; then touch accepted; echo "Error: remote thread already has an active turn" >&2; exit 1; fi;;
+  always-busy*) if [ ! -f ready ]; then echo "Error: remote thread already has an active turn" >&2; exit 1; fi;;
+  mismatch*) id="wrong-task";;
+  transport*) echo "secret-detail: no active turn" >&2; exit 1;;
+esac
 echo '{"type":"thread.started","thread_id":"'"$id"'"}'
 echo '{"type":"turn.started"}'
 case "$msg" in *drop-me*)
+  for n in 1 2; do
+    echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"First progress"}}'
+  done
+  echo '{"type":"error","message":"secret-detail"}'
   echo "Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect." >&2; exit 1;;
 esac
 echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Cloud says: '"$(printf '%s' "$first" | tr -d '"\\')"'"}}'

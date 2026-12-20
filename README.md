@@ -214,6 +214,8 @@ Settings → Backup to GitHub copies Council's data (database, settings, project
 
 **Sync between computers** (same section, on each computer with the same repository): Council saves about a minute after anything changes and when it closes, and when it opens it brings in newer data from your other computer. If both computers changed, it asks which to keep; the other version stays in the backup history. Program paths, Council Remote and each computer's name stay per computer.
 
+**Approvals stay per computer.** "Approve by itself" and "Ask me before the coordinator changes anything on GitHub" are never saved in a backup, and no restore or sync changes them, including backups made by older versions. Updating or restarting Council doesn't change them either. A new computer starts with the defaults (read-only commands approved; GitHub changes ask first) until you change them there.
+
 ## Council Remote (phone and laptop)
 
 Use Council from your phone or another computer through your own [Tailscale](https://tailscale.com) network. It's off until you turn it on in Settings → Council Remote.

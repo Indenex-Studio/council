@@ -4,6 +4,7 @@
 
 pub mod board;
 pub(crate) mod publication;
+pub(crate) mod reservation;
 
 pub mod review;
 
@@ -157,15 +158,16 @@ pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
 }
 
 /// Make sure these labels exist in the repo (creating missing ones), so `--add-label` can't fail.
-async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&str, &str)>, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> {
+async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&publication::Destination, &str, &str)>, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> {
     let have: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
     let have = names(&have, "name");
     for l in labels {
         if !have.iter().any(|h| h.eq_ignore_ascii_case(l)) {
-            if let Some((branch, commit)) = publication {
+            if let Some((destination, branch, commit)) = publication {
                 if branch_head(st, repo, branch).await?.as_deref() != Some(commit) {
                     bail!("Remote branch changed during label lookup");
                 }
+                destination.recheck(st).await?;
             }
             check()?;
             gh(st, &a(&["label", "create", l, "--repo", repo, "--color", "5319e7", "--description", "Used by Council"])).await?;
@@ -301,26 +303,25 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
 
 /// GitHub accepts a mutable branch, with no expected-SHA precondition on PR creation.
 /// Opens it as a draft; `publish_reviewed` marks it ready once the reviewed commit is verified on it.
-pub(crate) async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, reviewed: &str, check: impl Fn() -> Result<()> + Sync) -> Result<String> {
-    enabled(st)?;
-    check_repo(repo)?;
+/// Every write goes to the canonical name of the approved destination, whose identity is
+/// rechecked just before. Create is sent once: an unclear result is never retried.
+pub(crate) async fn open_pr_for_pushed(st: &AppState, destination: &publication::Destination, branch: &str, base: &str, title: &str, body: &str, backend: &str, reviewed: &str, check: impl Fn() -> Result<()> + Sync) -> Result<String> {
     let lane = lane_label(backend);
-    publication::check_open_prs(st, repo, branch, base, None).await?;
+    let repo = destination.canonical();
+    let target = publication::DraftTarget::preflight(st, destination, branch, base).await?;
     if branch_head(st, repo, branch).await?.as_deref() != Some(reviewed) {
         bail!("Remote branch changed before label setup");
     }
     check()?;
-    ensure_labels(st, repo, std::slice::from_ref(&lane), Some((branch, reviewed)), &check).await?;
+    ensure_labels(st, repo, std::slice::from_ref(&lane), Some((destination, branch, reviewed)), &check).await?;
     if branch_head(st, repo, branch).await?.as_deref() != Some(reviewed) {
         bail!("The remote branch no longer matches the reviewed commit");
     }
+    destination.recheck(st).await?;
     check()?;
     let out = gh(st, &a(&["pr", "create", "--draft", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    let url = out.lines().last().unwrap_or("").trim();
-    publication::check_open_prs(st, repo, branch, base, Some(url)).await?;
-    verify_pr(st, repo, branch, base, url, reviewed).await
-        .with_context(|| format!("Draft verification failed. Inspect {repo} on GitHub before retrying"))?;
-    Ok(url.into())
+    target.readback(st, reviewed, &out).await
+        .with_context(|| format!("Draft verification failed. Inspect {repo} on GitHub before retrying"))
 }
 
 pub(crate) fn check_pr_url(repo: &str, url: &str) -> Result<()> {

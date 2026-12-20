@@ -432,9 +432,15 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   `codex exec --cloud --json [--env]` from a shallow "launcher" clone of the project's GitHub repo on its
   base branch (never from an unpushed local branch). No local worktree; the brief tells them to push
   branch `codex/<ticket>-<slug>` and not open a PR. The stream often ends while the cloud workspace boots
-  ("Cloud stream ended"): the task keeps running, so Council checks back every 2 minutes with
-  `exec resume --cloud <id>` + a check-in asking for a summary ("active turn" = still busy, try later).
-  Follow-ups use the same resume. When a turn ends, Council notes the branch's commit on GitHub. Reviews,
+  ("Cloud stream ended"). The task may continue. Council preserves the last observations and warns
+  once after 45 minutes without progress. Restart restores local monitoring without submitting work.
+  Only explicit messages use `exec resume --cloud <id> <prompt>`. Council retries an explicit busy
+  rejection up to three times at two-minute intervals, keeping the same message first in line.
+  After exhaustion, the rejected message and all later messages remain visible in the timeline.
+  Restore the monitor and retry the oldest rejected message or send the oldest pending message.
+  Resolve uncertain delivery by checking Codex and acknowledging without resending. Each held
+  message needs its own action. Restart never sends a prompt or reconstructs a queue from history.
+  When a turn ends, Council notes the branch's commit on GitHub. Reviews,
   sign-offs and `open_pr` use that remote commit (`current_head`); the PR is created for the pushed
   branch. Cloud workers don't count toward the local worker limit, can't use Council's tools or local
   apps, and graphical work can't run in the cloud. Verified for Codex (`real_cloud`) in about six minutes.
@@ -511,6 +517,8 @@ Settings is split into sections with a sticky save bar. Chats open at the bottom
 ### Sync and devices (v0.1.26–27)
 
 Sync: `backup.rs` tracks changes (`Store::change_count`), syncs 40 s after things go quiet (or every 5 min while busy) and on exit, and pulls newer data at start-up before the database opens (`sync_on_start`) when this computer has no unsynced changes; otherwise it records a conflict the user settles (`sync_resolve`). Per-computer settings (paths, Remote, devices, name) never travel.
+
+Approval policy: `auto_approve` and `github_confirm_writes` are decided on each computer. `redacted_settings` writes the defaults in their place, and `keep_local` (called by `apply_pending`, which every restore, start-up pull and "use the other computer's" goes through) keeps the values here (including "all") and ignores what older backups hold. Defaults apply only where no choice has been saved, as on a new computer; a settings file that can't be read is left as it is. Updates and restarts don't rewrite settings (`startup_settings`). A new setting that widens what runs without asking belongs in both functions.
 
 Devices: `devices.rs` + `node.rs`. A worker's folder on a device is `@device:path`; `git::git` runs git there through `council node` over SSH (BatchMode, ControlMaster), so Changes, delivery, reviews and PRs work unchanged. Workers start through `ssh … council node` with the CLI request as the first stdin line (read byte by byte, then `exec`); Council's MCP socket is forwarded with `ssh -R` to `/tmp/council-fwd-<thread>.sock`. `council node` starts only claude/codex/git/gh and reads files only under its home. Tested end to end with a stand-in ssh (tests/devices.rs).
 
