@@ -1701,7 +1701,12 @@ pub fn orchestration_get(st: State<'_, Shared>, input: serde_json::Value) -> R<s
 
 #[tauri::command]
 pub fn orchestration_set(st: State<'_, Shared>, input: serde_json::Value) -> R<serde_json::Value> {
-    crate::orchestration::ipc::set_state(&st, input).map_err(err)
+    let result = crate::orchestration::ipc::set_state(&st, input).map_err(err)?;
+    let state = st.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        crate::projects::coordinator::start_queued(&state, &state.sink()).await;
+    });
+    Ok(result)
 }
 
 #[tauri::command]

@@ -39,6 +39,12 @@ pub fn validate_task(
             "Unsupported task field {k}"
         );
     }
+    if v == &json!({}) {
+        return Ok(());
+    }
+    if profile != "read_only" && v["files"].as_array().is_some_and(Vec::is_empty) {
+        bail!("Writable workers need a nonempty file scope or an omitted files field")
+    }
     if let Some(deps) = v.get("dependencies") {
         for d in deps.as_array().context("Expected dependency IDs")? {
             let dep = store.thread(d.as_str().context("Expected thread ID")?)?;
@@ -171,7 +177,7 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
     candidate["id"] = json!(t.id);
     candidate["provider"] = json!(t.backend);
     candidate["visual"] = json!(t.visual);
-    candidate["objective"] = json!(t.task);
+    candidate["objective"] = json!(t.task.trim());
     candidate["status"] = json!(if t.status == "failed" {
         "failed"
     } else {
@@ -208,11 +214,7 @@ pub fn hold(st: &AppState, t: &Thread) -> Result<Option<String>> {
     let Some(plan) = snapshot(st, t)? else {
         return Ok(None);
     };
-    if plan["ready"]
-        .as_array()
-        .is_some_and(|ids| ids.iter().any(|v| v == &t.id))
-        && plan["assignments"][&t.id] == t.backend
-    {
+    if check(&plan, t).is_ok() {
         return Ok(None);
     }
     let reason = plan["blocked"]

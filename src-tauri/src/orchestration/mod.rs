@@ -179,7 +179,17 @@ pub fn resolve(
     explicit: Option<&str>,
     preview: Option<&Value>,
 ) -> Result<Choice> {
-    let provider = kind.as_str();
+    let policies = routing::layers(store, kind.as_str(), project, agent, preview)?;
+    legacy_choice(s, kind, explicit, preview, &policies)
+}
+
+fn legacy_choice(
+    s: &Settings,
+    kind: BackendKind,
+    explicit: Option<&str>,
+    preview: Option<&Value>,
+    policies: &[Value],
+) -> Result<Choice> {
     let legacy = match kind {
         BackendKind::Claude => &s.claude_model,
         BackendKind::Codex => &s.codex_model,
@@ -189,30 +199,7 @@ pub fn resolve(
     let mut effort = None;
     let mut pin = None;
     let mut denied = vec![];
-    let c = store.conn();
-    let replacement = preview
-        .filter(|x| x.get("policy").is_some())
-        .map(key)
-        .transpose()?;
-    for (scope, id, p) in [
-        ("global", Some(""), ""),
-        ("provider", Some(""), provider),
-        ("project", project, ""),
-        ("project", project, provider),
-        ("agent", agent, ""),
-        ("agent", agent, provider),
-    ] {
-        let Some(id) = id else { continue };
-        let k = json!([scope, id, p]).to_string();
-        let v = if replacement.as_ref() == Some(&k) {
-            preview.unwrap()["policy"].clone()
-        } else {
-            read(&c, &k)?
-        };
-        if v["provider"].as_str().is_some_and(|x| x != provider) {
-            continue;
-        }
-        validate(&v, Some(provider))?;
+    for v in policies {
         if let Some(m) = v["model"].as_str() {
             scoped_model = true;
             model = Some(m.into());
@@ -339,10 +326,14 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
         .as_ref()
         .map(|t| t.project_id.as_str())
         .or(input["project_id"].as_str());
-    let explicit = t
-        .as_ref()
-        .filter(|t| t.backend == kind.as_str())
-        .and_then(|t| t.model.as_deref());
+    let explicit = input["policy"]["model"]
+        .as_str()
+        .filter(|_| id.is_some() && input["account_id"].is_string())
+        .or_else(|| {
+            t.as_ref()
+                .filter(|t| t.backend == kind.as_str())
+                .and_then(|t| t.model.as_deref())
+        });
     let seat = id.and_then(|id| store.seat(id).ok());
     let chat = seat
         .as_ref()
@@ -407,13 +398,25 @@ pub fn get(store: &Store, input: &Value) -> Result<Value> {
         }
         Ok(out)
     };
+    let mut models = rows("SELECT body FROM orchestration_models ORDER BY account,model")?;
+    for m in &mut models {
+        if m["billing"].is_null() {
+            m["billing"] = json!("unknown");
+        }
+        if m["billing"] != "subscription" {
+            m["available"] = json!(false);
+        }
+        if m["current"] != true {
+            m["auto"] = json!(false);
+        }
+    }
     let mut agents = rows("SELECT r.body FROM orchestration_runs r WHERE EXISTS(SELECT 1 FROM threads t WHERE t.id=r.id AND t.generation=r.generation) OR EXISTS(SELECT 1 FROM seats s WHERE s.id=r.id)")?;
     agents.retain(|v| {
         (!input["thread_id"].is_string() || input["thread_id"] == v["thread_id"])
             && (!input["project_id"].is_string() || input["project_id"] == v["project_id"])
     });
     Ok(
-        json!({"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","denied","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"policy":policy,"agents":agents,"models":rows("SELECT body FROM orchestration_models ORDER BY account,model")?,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
+        json!({"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","denied","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
     )
 }
 

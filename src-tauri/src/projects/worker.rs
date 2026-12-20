@@ -64,7 +64,7 @@ async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_
     }
     // Reserve only after checking for a duplicate. Registry notifications
     // and persisted output must refer to the same generation.
-    let thread = if local || planned.is_some() {
+    let thread = if local || planned.is_some() || candidate.status == "queued" {
         st.store.begin_local_run(id, account, expected_generation)?
     } else {
         st.store.begin_run(id, account, expected_generation)?
@@ -435,7 +435,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
     let thread_id = thread.id.clone();
     let generation = thread.generation;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
-    events::begin(&st.store, &thread_id, Some(&thread.project_id), &account, Some(generation), spec.model.as_deref(), spec.effort.as_deref())?;
+    events::begin_spec(&st.store, &thread_id, Some(&thread.project_id), Some(generation), &spec)?;
     // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
     for _attempt in 0..8 {
         let mut ctx = Ctx::local(&st, &sink, &thread, &account, &spec);

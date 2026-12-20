@@ -100,6 +100,7 @@ pub struct LaunchSpec {
     pub system_append: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub route_reason: Option<String>,
     pub mcp: Option<McpLaunch>,
     /// Session/thread id to resume.
     pub resume: Option<String>,
@@ -152,6 +153,7 @@ impl LaunchSpec {
             system_append: None,
             model: None,
             effort: None,
+            route_reason: None,
             mcp: None,
             resume: None,
             new_session_id: None,

@@ -324,9 +324,13 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     spec.extra_allow = thread.extra_allow.clone();
     spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &house_rules(&s, thread)) });
     spec.repo_settings = project.worker_tools.repo_settings;
-    let choice = crate::orchestration::launch(&st.store, &s, &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
-    spec.model = choice.model;
-    spec.effort = choice.effort;
+    if let Some(plan) = dispatch::snapshot(st, thread)? {
+        if let Some(review) = plan["reviews"].as_array().into_iter().flatten().find(|r| r["id"] == thread.id) {
+            let brief = &plan["briefs"][&thread.id];
+            let evidence = json!({"risk":review["risk"],"checks":brief["checks"],"acceptance":brief["acceptance"],"evidence":review["evidence"],"design_check":review["design_check"]});
+            spec.system_append.get_or_insert_with(String::new).push_str(&format!("\nVerification plan (no permission or approval changes): {evidence}\n"));
+        }
+    }
     // Research: the coordinator and read-only workers (they change nothing, so reading the web is safe).
     spec.web_research = s.web_research && (thread.kind == "coordinator" || (!seat && profile == PermissionProfile::ReadOnly));
     if spec.web_research && !seat {
@@ -395,6 +399,11 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
     }
+    // Discovery above may have yielded. Resolve against the current policy before dispatch.
+    let choice = crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
+    spec.model = choice.model;
+    spec.effort = choice.effort;
+    spec.route_reason = Some(choice.reason);
     if let Some((dev, dir)) = remote {
         let d = crate::devices::get(&dev)?;
         // Council's tools: the device's `council mcp`, reaching this computer's socket through SSH.

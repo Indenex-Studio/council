@@ -3,6 +3,28 @@ use super::*;
 use crate::backends::Account;
 use crate::store::now_ms;
 
+pub fn begin_spec(
+    store: &Store,
+    id: &str,
+    project: Option<&str>,
+    generation: Option<i64>,
+    spec: &crate::backends::LaunchSpec,
+) -> Result<i64> {
+    let g = begin(
+        store,
+        id,
+        project,
+        &spec.account,
+        generation,
+        spec.model.as_deref(),
+        spec.effort.as_deref(),
+    )?;
+    if let Some(reason) = &spec.route_reason {
+        store.conn().execute("UPDATE orchestration_runs SET body=json_set(body,'$.reason',?) WHERE id=? AND generation=?",params![reason,id,g])?;
+    }
+    Ok(g)
+}
+
 pub fn begin(
     store: &Store,
     id: &str,

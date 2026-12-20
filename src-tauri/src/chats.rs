@@ -131,6 +131,7 @@ async fn scoped_seat_spec(st: &AppState, account: &Account, cwd: std::path::Path
     let choice = crate::orchestration::launch(&st.store, &s, &account, project, seat, None, None)?;
     spec.model = choice.model;
     spec.effort = choice.effort;
+    spec.route_reason = Some(choice.reason);
     if account.kind == BackendKind::Codex {
         spec.disable_features = codex_disable_list(st, &program).await;
     }
@@ -179,7 +180,7 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
             },
             Mode::Fresh => spec.ephemeral = true,
         }
-        let generation = events::begin(&st.store, &seat.id, chat.project_id.as_deref(), &account, None, spec.model.as_deref(), spec.effort.as_deref())?;
+        let generation = events::begin_spec(&st.store, &seat.id, chat.project_id.as_deref(), None, &spec)?;
         let mut observation_error = None;
         let mut raw = Vec::new();
         let (app2, chat2, msg2) = (app.clone(), chat_id.clone(), message_id.clone());

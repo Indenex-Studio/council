@@ -63,17 +63,37 @@ fn evidence(
     }
     let mut usage = vec![];
     if let Some(account) = account {
+        // Token-only events and partial updates must not hide a fresh
+        // exhausted window. Never extend an observation's freshness.
+        let now = crate::store::now_ms();
+        let mut balance = json!({"provider":provider,"observed_at_ms":now});
         let mut q = c.prepare(
             "SELECT body FROM orchestration_usage WHERE account=? ORDER BY rowid DESC LIMIT 128",
         )?;
         for s in q.query_map([account], |r| r.get::<_, String>(0))? {
             let u: Value = serde_json::from_str(&s?)?;
-            if u["provider"] == provider
-                && (u["remaining_pct"].is_number() || u["weekly_remaining_pct"].is_number())
-            {
-                usage.push(u);
+            let Some(at) = u["observed_at_ms"].as_i64() else {
+                continue;
+            };
+            if u["provider"] != provider || at > now || now - at > 900_000 {
+                continue;
+            }
+            for (pct, reset) in [
+                ("remaining_pct", "reset_at_ms"),
+                ("weekly_remaining_pct", "weekly_reset_at_ms"),
+            ] {
+                if balance[pct].is_null() && u[pct].is_number() {
+                    balance[pct] = u[pct].clone();
+                    balance[reset] = u[reset].clone();
+                    balance["observed_at_ms"] = json!(at);
+                }
+            }
+            if balance["remaining_pct"].is_number() && balance["weekly_remaining_pct"].is_number() {
                 break;
             }
+        }
+        if balance["remaining_pct"].is_number() || balance["weekly_remaining_pct"].is_number() {
+            usage.push(balance);
         }
     }
     Ok((models, usage))
@@ -141,7 +161,7 @@ pub(super) fn select(
         }
         denied.extend(p["denied"].as_array().into_iter().flatten().cloned());
     }
-    let legacy = resolve(store, s, kind, project, id, explicit, options)?;
+    let legacy = legacy_choice(s, kind, explicit, options, &policies)?;
     if !enabled {
         return legacy.check(store, account, kind);
     }

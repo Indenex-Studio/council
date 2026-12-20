@@ -252,3 +252,65 @@ fn independent_delegation_uses_the_other_provider_and_keeps_permissions() {
     )
     .is_err());
 }
+
+#[test]
+fn partial_limits_cannot_hide_exhaustion_or_mix_accounts() {
+    let (st, _, p, a, b) = fixture();
+    ipc::set_state(
+        &st,
+        json!({"scope":"project","project_id":p,"policy":{"profile":"balanced"}}),
+    )
+    .unwrap();
+    let request =
+        |acct: &Account| launch(&st.store, &st.settings(), acct, Some(&p), None, None, None);
+    assert!(request(&a).is_ok());
+    events::limits(
+        &st.store,
+        &a.id,
+        &json!({"primary":{"usedPercent":100,"windowDurationMins":10080}}),
+    )
+    .unwrap();
+    events::limits(
+        &st.store,
+        &a.id,
+        &json!({"primary":{"usedPercent":0,"windowDurationMins":300}}),
+    )
+    .unwrap();
+    assert!(request(&a).is_err());
+    assert!(request(&b).is_ok());
+}
+
+#[tokio::test]
+async fn mcp_refuses_missing_pin_and_wrong_owner_before_thread_creation() {
+    use crate::mcp::{tools, Grant, Owner};
+    let (st, _, p, _, _) = fixture();
+    let mut grant = Grant {
+        owner: Owner::Worker,
+        project_id: p.clone(),
+        thread_id: "caller".into(),
+    };
+    let args = json!({"backend":"codex","model":"missing","pinned":true,"title":"blocked","task":"no launch"});
+    assert!(tools::call(&st, &grant, "spawn_worker", &args)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("isn't available"));
+    grant.owner = Owner::Coordinator;
+    assert!(tools::call(&st, &grant, "spawn_worker", &args)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Routing blocked"));
+    assert!(st.store.threads(Some(&p)).unwrap().is_empty());
+}
+
+#[test]
+fn account_listing_is_not_a_subscription_attestation() {
+    let (st, _, p, a, _) = fixture();
+    events::catalog(&st.store,&a.id,&json!({"data":[{"model":"fixture-codex","current":true,"supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}]})).unwrap();
+    let input = json!({"scope":"project","project_id":p,"provider":"codex","account_id":a.id,
+    "policy":{"model":"fixture-codex","pinned":true},"models":[{"id":"fixture-codex","available":true,"billing":"subscription"}]});
+    assert_eq!(ipc::preview_state(&st, input).unwrap()["status"], "blocked");
+    let legacy = launch(&st.store, &st.settings(), &a, Some(&p), None, None, None).unwrap();
+    assert!(legacy.model.is_none() && legacy.effort.is_none());
+}

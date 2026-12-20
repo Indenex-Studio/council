@@ -680,6 +680,22 @@ export interface OrchestrationPolicy {
   preferred?: string[];
   fallbacks?: string[];
   denied?: string[];
+  role_defaults?: Partial<Record<"coordinator" | "reviewer" | "worker", { model?: string; effort?: string }>>;
+  cross_provider_review?: "off" | "prefer" | "require";
+  max_parallel?: number;
+  max_retries?: number;
+}
+export interface OrchestrationTask {
+  task_kind?: string;
+  review_of?: string;
+  dependencies?: string[];
+  files?: string[];
+  acceptance?: string;
+  risk?: "low" | "medium" | "high" | "critical";
+  complexity?: "low" | "medium" | "high" | "critical";
+  blocking?: boolean;
+  context_tokens?: number;
+  max_retries?: number;
 }
 export interface OrchestrationInput {
   account_id?: string;
@@ -691,8 +707,10 @@ export interface OrchestrationInput {
 }
 interface Runner { provider: Provider; account_id: string }
 export interface OrchestrationState {
+  supported_policy_fields?: string[];
+  benchmark?: { status: string; rows: import("./orchestration").BenchmarkRow[] };
   policy: OrchestrationPolicy;
-  models: (Runner & { id: string; available: boolean; efforts: string[]; speeds: string[]; context_window: number | null; capabilities: string[] })[];
+  models: (Runner & { id: string; billing?: string; auto?: boolean; verified?: boolean; account_available?: boolean; available: boolean; efforts: string[]; speeds: string[]; context_window: number | null; capabilities: string[] })[];
   usage: (Runner & { remaining_pct: number | null; weekly_remaining_pct: number | null; reset_at_ms: number | null; weekly_reset_at_ms: number | null; observed_at_ms: number; input_tokens: number | null; output_tokens: number | null })[];
   agents: (Runner & { thread_id: string; generation: number; requested_model: string | null; confirmed_model: string | null; confirmed_effort?: string; effort: string | null; speed: string; reason: string })[];
 }
@@ -825,7 +843,7 @@ export const api = {
   fileRead: (projectId: string, name: string) => invoke<{ kind: string; content: string; truncated: boolean }>("file_read", { projectId, name }),
   fileDelete: (projectId: string, name: string) => invoke<void>("file_delete", { projectId, name }),
   fileOpenExternal: (projectId: string, name: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("file_open_external", { projectId, name }),
-  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; effort?: string; speed?: "standard"; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
+  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; orchestration_task?: OrchestrationTask; effort?: string; speed?: "standard"; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
   // Header reads may target a reserved assistant ID. Page reads validate a revision.
