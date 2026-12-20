@@ -3,7 +3,8 @@
   import { chat } from "./chat.svelte";
   import { projects, workerStatus, cloudListDetail, elapsed } from "./projects.svelte";
   import BackendMark from "./BackendMark.svelte";
-  import { api } from "./api.svelte";
+  import PendingApprovals from "./PendingApprovals.svelte";
+  import { api, isRemote } from "./api.svelte";
   import { isCodexHistory } from "./codexHistory";
 
   const devices = $derived(app.settings?.devices ?? []);
@@ -44,6 +45,9 @@
       {#each devices as d (d.name)}<option value={d.name}>{d.name}</option>{/each}
     </select>
   </label>
+{/if}
+{#if openProject && !isRemote}
+  {#key openProject}<PendingApprovals projectId={openProject} />{/key}
 {/if}
 {#if rows.length === 0}
   <p class="muted small">No workers yet. Open a project and start a thread.</p>
