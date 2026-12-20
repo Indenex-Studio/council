@@ -1177,6 +1177,135 @@ mod tests {
     }
 
     #[test]
+    fn handoff_consumption_and_child_claim_commit_together() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("handoff.sqlite");
+        let mut db = Connection::open(&path)?;
+        init(&db)?;
+        let host = Fake::default();
+        enqueue(
+            &mut db,
+            &[task("p", "parent", &[]), task("p", "child", &["parent"])],
+            &host,
+        )?;
+        let parent = claim(&mut db)?;
+        assert!(begin_launch(&mut db, &parent, &host)?);
+        // Simulate T224's version-checked consumption and T226's durable
+        // worker mapping without installing either host's schema.
+        db.execute_batch(
+            "CREATE TABLE fixture(version INTEGER, child_generation INTEGER);
+                          INSERT INTO fixture VALUES(42, NULL);",
+        )?;
+        let reader = Connection::open(&path)?;
+        let saved = || {
+            reader.query_row("SELECT version,child_generation FROM fixture", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+            })
+        };
+
+        for expected in [41, 42] {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            assert_eq!(record_completion_in(&tx, &parent, REV)?, Change::Applied);
+            let child = claim_next_in(&tx, &host)?.unwrap();
+            assert_eq!(child.task.id, "child");
+            assert_eq!(child.generation, 1);
+            let count = tx.execute(
+                "UPDATE fixture SET version=version+1, child_generation=? WHERE version=?",
+                params![child.generation, expected],
+            )?;
+
+            // No external observer can see a partial handoff.
+            assert_eq!(saved()?, (42, None));
+            let before = entries(&reader)?;
+            assert_eq!(before[0].phase, Phase::Uncertain);
+            assert_eq!(before[1].phase, Phase::Queued);
+            if expected == 41 {
+                assert_eq!(count, 0);
+                tx.rollback()?;
+                assert_eq!(entries(&reader)?, before);
+                assert!(!begin_launch(&mut db, &child.attempt(), &host)?);
+            } else {
+                assert_eq!(count, 1);
+                tx.commit()?;
+            }
+        }
+        assert_eq!(saved()?, (43, Some(1)));
+        let after = entries(&reader)?;
+        assert_eq!(after[0].phase, Phase::Done);
+        assert_eq!(after[1].phase, Phase::Unsent);
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        assert_eq!(record_completion_in(&tx, &parent, REV)?, Change::Unchanged);
+        assert!(claim_next_in(&tx, &host)?.is_none());
+        tx.commit()?;
+        assert!(begin_launch(&mut db, &after[1].attempt(), &host)?);
+        assert!(!begin_launch(&mut db, &after[1].attempt(), &host)?);
+        Ok(())
+    }
+
+    #[test]
+    fn completion_requires_original_attempt_and_current_input_after_reconnect() -> Result<()> {
+        let mut db = setup(&[task("p", "parent", &[]), task("p", "child", &["parent"])])?;
+        let host = Fake::default();
+        let a = claim(&mut db)?;
+        assert!(begin_launch(&mut db, &a, &host)?);
+        reconcile(&mut db, &a, Observation::Running)?;
+        reconcile(&mut db, &a, Observation::Missing)?;
+        reconcile(&mut db, &a, Observation::Running)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Neither a queued worker's zero generation nor a new monitor's
+        // generation identifies the original claim. OTHER is the output SHA.
+        for generation in [0, 42] {
+            let worker = Attempt {
+                generation,
+                ..a.clone()
+            };
+            assert_eq!(record_completion_in(&tx, &worker, REV)?, Change::Stale);
+        }
+        assert_eq!(record_completion_in(&tx, &a, OTHER)?, Change::Stale);
+        assert!(claim_next_in(&tx, &host)?.is_none());
+        assert_eq!(entries(&tx)?[0].starts, 1);
+        assert_eq!(record_completion_in(&tx, &a, REV)?, Change::Applied);
+        tx.commit()?;
+        assert_eq!(claim(&mut db)?.id, "child");
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_of_waiting_tasks_does_not_hide_another_projects_release() -> Result<()> {
+        let mut tasks = vec![task("a", "root", &[])];
+        for n in 0..32 {
+            tasks.push(task("a", &format!("child-{n}"), &["root"]));
+        }
+        tasks.extend([task("b", "root", &[]), task("b", "child-0", &["root"])]);
+        let mut db = setup(&tasks)?;
+        let host = Fake::default();
+        let waiting_on = claim(&mut db)?;
+        assert_eq!(waiting_on.project, "a");
+        assert!(begin_launch(&mut db, &waiting_on, &host)?);
+        let ready = claim(&mut db)?;
+        assert_eq!(ready.project, "b");
+        assert!(begin_launch(&mut db, &ready, &host)?);
+        // The host committed success but lost the notification.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        assert_eq!(record_completion_in(&tx, &ready, REV)?, Change::Applied);
+        tx.commit()?;
+        let child = claim(&mut db)?;
+        assert_eq!(
+            (child.project.as_str(), child.id.as_str()),
+            ("b", "child-0")
+        );
+        assert!(claim_next(&mut db, &host)?.is_none());
+        assert_eq!(
+            inspect(&db, &host)?
+                .iter()
+                .filter(|d| matches!(d.status, Status::Waiting(_)))
+                .count(),
+            32
+        );
+        Ok(())
+    }
+
+    #[test]
     fn duplicate_concurrent_wakeups_have_one_winner_per_transition() -> Result<()> {
         use std::{sync::Barrier, thread, time::Instant};
         const N: usize = 8;
