@@ -1,6 +1,6 @@
 //! In-memory harness for the unregistered module. To run in isolation, use
 //! a separate Rust 2021 test crate with `[lib]` path pointing to this folder's
-//! `mod.rs`, only Council's serde (derive) and serde_json dependencies, and a
+//! `mod.rs`, Council's serde (derive), serde_json and libc dependencies, and a
 //! copy of its lockfile. Run `cargo test --lib` on that manifest. The fixture
 //! is embedded at compile time. No test needs a Council instance or project.
 
@@ -17,6 +17,7 @@ fn host<'a>(projects: &'a [Project<'a>]) -> Host<'a> {
         captured_at_ms: Some(NOW),
         fresh_for_ms: 5_000,
         projects,
+        local_resources: None,
         devices: None,
         providers: None,
         simulation: None,
@@ -528,4 +529,139 @@ fn reject_ambiguous_or_unbounded_project_lists_instead_of_truncating() {
     assert_eq!(at_limit["projects"].as_array().unwrap().len(), 32);
     assert!(at_limit["projects"][0]["queue_reasons"].is_null());
     assert!(snapshot(&host(&projects)).is_none());
+}
+
+#[test]
+fn one_local_report_is_shared_without_changing_other_devices_or_project_advice() {
+    let projects = [project(A, 1), project(B, 2)];
+    let jobs = [job("private-a", A), job("private-b", B)];
+    let remote = [DeviceSample {
+        alias: 7,
+        observed_at_ms: Some(NOW),
+        cpu_used_pct: Some(15.0),
+        ..Default::default()
+    }];
+    let mut input = host(&projects);
+    input.devices = Some(&remote);
+    input.simulation = Some(simulation(&jobs));
+    let before = render(&input);
+    let report = json!({
+        "sampled_at_ms": NOW - 30_000, "interval_ms": 2_000, "cpu_percent": 40.0,
+        "memory_total_bytes": 1_048_576, "memory_available_bytes": 102_400,
+        "gpu_percent": 93, "device": "private-device", "pressure":{"cpu_some_avg10":98},
+        "cgroup":{"memory_current_bytes":500, "memory_max_bytes":1024}
+    });
+    input.local_resources = Some(&report);
+    let mut after = render(&input);
+    let devices = after["devices"].as_array_mut().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert_eq!(
+        devices.remove(0),
+        json!({
+            "device":"Local", "observed_at_ms": NOW - 30_000, "freshness":"fresh",
+            "cpu_used_pct":40.0, "memory_used_pct":90.234375,
+            "expensive_builds":null, "reasoning":null
+        })
+    );
+    assert_eq!(after, before);
+    input.local_resources = None;
+    assert_eq!(render(&input), before);
+}
+
+#[test]
+fn local_telemetry_expires_at_thirty_seconds_even_with_a_longer_host_window() {
+    for (time, expected) in [
+        (json!(NOW - 30_001), "stale"),
+        (json!(NOW), "unknown"),
+        (json!(NOW + 1), "unknown"),
+        (json!(0), "unknown"),
+        (Value::Null, "unknown"),
+    ] {
+        let report = json!({
+            "sampled_at_ms":time, "interval_ms":2_000, "cpu_percent":70,
+            "memory_total_bytes":200, "memory_available_bytes":50
+        });
+        let mut input = host(&[]);
+        input.captured_at_ms = Some(NOW - 1);
+        input.fresh_for_ms = 120_000;
+        input.local_resources = Some(&report);
+        let local = &render(&input)["devices"][0];
+        assert_eq!(local["freshness"], expected);
+        assert_eq!(
+            local["observed_at_ms"],
+            if expected == "stale" {
+                time
+            } else {
+                Value::Null
+            }
+        );
+        assert!(local["cpu_used_pct"].is_null() && local["memory_used_pct"].is_null());
+    }
+}
+
+#[test]
+fn local_cpu_and_memory_are_independent_and_only_measured_zero_survives() {
+    let usage = |sample: Value| {
+        let mut input = host(&[]);
+        input.local_resources = Some(&sample);
+        let local = &render(&input)["devices"][0];
+        assert_eq!(local["device"], "Local");
+        json!([local["cpu_used_pct"], local["memory_used_pct"]])
+    };
+    let base = json!({"sampled_at_ms":NOW,"interval_ms":1,"cpu_percent":0,
+        "memory_total_bytes":200,"memory_available_bytes":200});
+    assert_eq!(usage(base.clone()), json!([0.0, 0.0]));
+    assert_eq!(
+        usage(
+            json!({"sampled_at_ms":NOW,"interval_ms":null,"cpu_percent":null,
+        "memory_total_bytes":200,"memory_available_bytes":0})
+        ),
+        json!([null, 100.0])
+    );
+    for invalid in [
+        Value::Null,
+        json!({}),
+        json!({"sampled_at_ms":NOW,
+        "gpu_percent":100,"cgroup":{"memory_current_bytes":10,"memory_max_bytes":20}}),
+    ] {
+        assert_eq!(usage(invalid), json!([null, null]));
+    }
+    for (field, bad) in [
+        ("interval_ms", json!(0)),
+        ("interval_ms", json!(30_001)),
+        ("interval_ms", Value::Null),
+        ("cpu_percent", json!(101)),
+        ("cpu_percent", json!(-1)),
+        ("cpu_percent", Value::Null),
+    ] {
+        let mut report = base.clone();
+        report[field] = bad;
+        assert_eq!(usage(report), json!([null, 0.0]));
+    }
+    for (field, bad) in [
+        ("memory_total_bytes", json!(0)),
+        ("memory_total_bytes", Value::Null),
+        ("memory_available_bytes", json!(201)),
+        ("memory_available_bytes", Value::Null),
+    ] {
+        let mut report = base.clone();
+        report[field] = bad;
+        assert_eq!(usage(report), json!([0.0, null]));
+    }
+}
+
+#[test]
+fn local_device_counts_against_the_shared_device_bound() {
+    let others: Vec<_> = (1..=32)
+        .map(|alias| DeviceSample {
+            alias,
+            ..Default::default()
+        })
+        .collect();
+    let mut input = host(&[]);
+    input.local_resources = Some(&Value::Null);
+    input.devices = Some(&others[..31]);
+    assert_eq!(render(&input)["devices"].as_array().unwrap().len(), 32);
+    input.devices = Some(&others);
+    assert!(render(&input)["devices"].is_null());
 }

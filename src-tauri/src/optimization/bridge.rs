@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_PROJECTS: usize = 32;
 const MAX_RESOURCES: usize = 32;
+const LOCAL_SAMPLE_MAX_MS: u64 = 30_000;
 const MAX_REASONS: usize = 16;
 const MAX_ATTEMPTS: usize = 256;
 const MAX_KEY: usize = 128;
@@ -100,7 +101,6 @@ pub fn snapshot(host: &Host<'_>) -> Option<OptimizationSnapshot> {
         return None;
     }
     let captured_at_ms = timestamp(host, host.captured_at_ms);
-    let mut devices = BTreeSet::new();
     let report = host
         .simulation
         .as_ref()
@@ -128,10 +128,7 @@ pub fn snapshot(host: &Host<'_>) -> Option<OptimizationSnapshot> {
         captured_at_ms,
         freshness: freshness(host, captured_at_ms),
         projects,
-        devices: host
-            .devices
-            .filter(|d| d.len() <= MAX_RESOURCES && d.iter().all(|v| devices.insert(v.alias)))
-            .map(|list| list.iter().map(|d| device(host, d)).collect()),
+        devices: devices(host),
         providers: host
             .providers
             .filter(|p| p.len() <= MAX_RESOURCES)
@@ -162,6 +159,60 @@ fn freshness(host: &Host<'_>, ms: Option<u64>) -> &'static str {
 
 fn percent(n: f64) -> Option<f64> {
     (0.0..=100.0).contains(&n).then_some(n)
+}
+
+fn devices(host: &Host<'_>) -> Option<Vec<DeviceResources>> {
+    if host.devices.is_none() && host.local_resources.is_none() {
+        return None;
+    }
+    let others = host.devices.unwrap_or_default();
+    let mut aliases = BTreeSet::new();
+    if others.len() + usize::from(host.local_resources.is_some()) > MAX_RESOURCES
+        || others.iter().any(|d| !aliases.insert(d.alias))
+    {
+        return None;
+    }
+    let local = host
+        .local_resources
+        .map(|sample| local_device(host, sample));
+    Some(
+        local
+            .into_iter()
+            .chain(others.iter().map(|d| device(host, d)))
+            .collect(),
+    )
+}
+
+// T207's clock and 30 s lifetime are independent of other host telemetry.
+// Never infer workloads, GPU usage or scheduler capacity from system counters.
+fn local_device(host: &Host<'_>, report: &Value) -> DeviceResources {
+    let observed_at_ms = timestamp(host, report["sampled_at_ms"].as_u64());
+    let (freshness, sample) = match observed_at_ms {
+        Some(t) if host.now_ms - t <= LOCAL_SAMPLE_MAX_MS => ("fresh", report),
+        Some(_) => ("stale", &Value::Null),
+        None => ("unknown", &Value::Null),
+    };
+    // CPU needs a valid delta interval. RAM is an independent point reading.
+    let cpu_used_pct = sample["interval_ms"]
+        .as_u64()
+        .filter(|ms| (1..=LOCAL_SAMPLE_MAX_MS).contains(ms))
+        .and_then(|_| percent(sample["cpu_percent"].as_f64()?));
+    let memory_used_pct = sample["memory_total_bytes"]
+        .as_u64()
+        .filter(|&total| total > 0)
+        .and_then(|total| {
+            let used = total.checked_sub(sample["memory_available_bytes"].as_u64()?)?;
+            Some(used as f64 / total as f64 * 100.0)
+        });
+    DeviceResources {
+        device: "Local".into(),
+        observed_at_ms,
+        freshness,
+        cpu_used_pct,
+        memory_used_pct,
+        expensive_builds: None,
+        reasoning: None,
+    }
 }
 
 fn device(host: &Host<'_>, d: &DeviceSample) -> DeviceResources {

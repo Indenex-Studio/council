@@ -1,5 +1,5 @@
 //! Observation-only integration. FIFO and all verification gates remain authoritative.
-//! No store, IPC, worker handles, callbacks or state shared between snapshots.
+//! The bridge uses no store, IPC, worker handles, callbacks or cross-snapshot state.
 //!
 //! `snapshot(&host)` returns a serializable T206 snapshot, or None when the
 //! project list is ambiguous or exceeds 32 entries. See the synthetic two-project
@@ -9,6 +9,7 @@
 //! 256 pressure samples, 32 devices and 32 providers. Keys are at most 128 bytes.
 //!
 //! Studio pins for the unchanged modules and reference contracts
+//! - T207 resources.rs 8752971de089cec401746afddf6a2886ea6e9464
 //! - T201 scheduler.rs ea4e360082447bb4020b0ced2e3ab5d67d93d10a
 //! - T203 metrics.rs 2031e3a13fc6bdb95cb13cd02ef39ca6876102c3
 //! - T199 docs/verification/v1 34b3b5a9440ffba50761a0fc9e416a100e2837d1 (reference)
@@ -17,6 +18,8 @@
 
 mod bridge;
 mod metrics;
+/// Standalone host sampler. Snapshot composition never calls these entry points.
+pub mod resources;
 mod scheduler;
 
 pub use bridge::{snapshot, OptimizationSnapshot};
@@ -36,6 +39,10 @@ pub struct Host<'a> {
     pub captured_at_ms: Option<u64>,
     pub fresh_for_ms: u64,
     pub projects: &'a [Project<'a>],
+    /// One host-supplied T207 report for the local machine, shared across
+    /// projects. Use either sampler once, outside snapshot composition.
+    pub local_resources: Option<&'a serde_json::Value>,
+    /// Independently observed devices. Do not repeat the local report here.
     pub devices: Option<&'a [DeviceSample]>,
     pub providers: Option<&'a [ProviderSample<'a>]>,
     /// Omit to roll back all advice without changing any observations.
