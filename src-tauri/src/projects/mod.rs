@@ -1328,6 +1328,20 @@ pub async fn approve_waiting(st: &Arc<AppState>) {
     }
 }
 
+/// Stop a worker before its files or record are removed. A failed Stop can mean that
+/// it is still exiting, so only its absence from the registry confirms shutdown.
+async fn confirm_stopped(st: &AppState, thread_id: &str, limit: std::time::Duration) -> Result<()> {
+    let _ = command(st, thread_id, Cmd::Stop).await;
+    let deadline = tokio::time::Instant::now() + limit;
+    while is_running(st, thread_id).await {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("The worker hasn't stopped yet, so nothing was removed. Try again once it has stopped");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
 /// Start the session again (after Stop, a failure, or an app restart).
 pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Option<String>) -> Result<()> {
     if is_running(&st, thread_id).await {
@@ -1526,6 +1540,13 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
 /// Remove a thread. Its worktree is deleted only if `delete_worktree` (and only if clean, unless
 /// `force`). The branch is never deleted.
 pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool, force: bool) -> Result<()> {
+    // A normal exit can take 5 seconds (process, then stderr) before it unregisters.
+    remove_thread_within(st, thread_id, delete_worktree, force, std::time::Duration::from_secs(15)).await
+}
+
+async fn remove_thread_within(st: &AppState, thread_id: &str, delete_worktree: bool, force: bool, limit: std::time::Duration) -> Result<()> {
+    // Held until the record is gone: nothing may relaunch into a folder being removed.
+    let _removal = worker::claim_removal(st, thread_id).await?;
     let thread = st.store.thread(thread_id)?;
     if thread.kind != "worker" {
         bail!("Only worker threads can be removed");
@@ -1550,7 +1571,8 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
             bail!("The worktree has uncommitted changes");
         }
     }
-    stop_and_wait(st, thread_id).await;
+    // Even when the worktree is kept: deleting the record frees its reservations.
+    confirm_stopped(st, thread_id, limit).await?;
     if thread.branch.is_some() && !thread.cloud && delete_worktree {
         let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
         if let Some((dev, dir)) = crate::devices::split(path) {
@@ -1809,11 +1831,20 @@ mod tests {
         assert!(!root.join("files").exists());
     }
 
-    #[tokio::test]
-    async fn linked_project_worker_is_verified_before_stop_then_removed() -> Result<()> {
-        // Disposable repositories only. The registration below never starts a CLI.
+    struct LinkedWorker {
+        _home: tempfile::TempDir,
+        main: PathBuf,
+        linked: PathBuf,
+        st: AppState,
+        input: ProjectInput,
+        project: Project,
+        thread: Thread,
+        wt: PathBuf,
+    }
+
+    // Disposable repositories only. Nothing here starts a CLI.
+    fn linked_worker() -> Result<LinkedWorker> {
         let (home, main, linked) = workspace::tests::fixture()?;
-        let (_other, foreign, _) = workspace::tests::fixture()?;
         let paths = Paths::under(home.path());
         paths.ensure()?;
         let st = AppState::new(paths, Store::in_memory()?, Settings::default());
@@ -1828,6 +1859,56 @@ mod tests {
         git::add_worktree(&linked, &wt, branch, "main")?;
         st.store.reserve_branch(&thread.id, &project, branch, "main")?;
         st.store.set_thread_worktree(&thread.id, wt.to_str().unwrap(), Some(branch), Some("main"))?;
+        Ok(LinkedWorker { _home: home, main, linked, st, input, project, thread, wt })
+    }
+
+    #[tokio::test]
+    async fn worktree_removal_waits_for_confirmed_shutdown() -> Result<()> {
+        let LinkedWorker { _home, st, thread, wt, .. } = linked_worker()?;
+        let remove = |ms| remove_thread_within(&st, &thread.id, true, true, Duration::from_millis(ms));
+        let kept = || wt.join(".git").is_file() && st.store.thread(&thread.id).is_ok();
+
+        // Told to stop, but never confirmed. Force makes no difference.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(thread.id.clone(), worker::Registration::fixture(thread.generation, tx));
+        assert!(remove(100).await.unwrap_err().to_string().contains("hasn't stopped"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Stop)));
+        assert!(kept());
+        // No longer listening, but not finished either.
+        drop(rx);
+        assert!(remove(100).await.unwrap_err().to_string().contains("hasn't stopped"));
+        assert!(kept());
+        // Keeping the worktree would still delete the record and its reservations.
+        let record_only = remove_thread_within(&st, &thread.id, false, false, Duration::from_millis(100)).await;
+        assert!(record_only.unwrap_err().to_string().contains("hasn't stopped"));
+        assert!(kept() && is_running(&st, &thread.id).await);
+
+        // The folder stays until the run unregisters, then the identity is checked again.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(thread.id.clone(), worker::Registration::fixture(thread.generation, tx));
+        let exit = async {
+            assert!(matches!(rx.recv().await, Some(Cmd::Stop)));
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(kept());
+            assert!(worker::claim_removal(&st, &thread.id).await.is_err(), "still claimed");
+            workspace::git(&wt, &["switch", "-qc", "moved-while-stopping"]).unwrap();
+            st.workers.lock().await.remove(&thread.id);
+        };
+        let (removed, ()) = tokio::join!(remove(10_000), exit);
+        assert!(removed.is_err());
+        assert!(kept());
+
+        workspace::git(&wt, &["switch", "-q", "fixture/task"])?;
+        remove(10_000).await?;
+        assert!(!wt.exists() && st.store.thread(&thread.id).is_err());
+        assert!(st.removing.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn linked_project_worker_is_verified_before_stop_then_removed() -> Result<()> {
+        let LinkedWorker { _home, main, linked, st, input, project, thread, wt } = linked_worker()?;
+        let (_other, foreign, _) = workspace::tests::fixture()?;
 
         // A project that doesn't own the worktree is refused without stopping the worker.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

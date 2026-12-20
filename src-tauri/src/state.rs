@@ -25,6 +25,8 @@ pub struct AppState {
     pub tokens: crate::artifacts::protocol::Tokens,
     /// Running workers by thread id.
     pub workers: crate::projects::worker::Workers,
+    /// Threads being removed, which must not start again. Claimed and checked under the `workers` lock.
+    pub removing: Mutex<std::collections::HashSet<String>>,
     /// Codex worker isolation: (program, features to disable, user MCP servers to switch off).
     pub codex_worker_env: tokio::sync::Mutex<Option<(PathBuf, Vec<String>, Vec<String>)>>,
     /// MCP session tokens → what each session may do.
@@ -66,6 +68,7 @@ impl AppState {
             codex_features: Default::default(),
             tokens: Default::default(),
             workers: Default::default(),
+            removing: Default::default(),
             codex_worker_env: Default::default(),
             grants: Default::default(),
             mcp_helper: None,

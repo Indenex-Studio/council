@@ -92,6 +92,27 @@ impl Registration {
 
 pub type Workers = tokio::sync::Mutex<HashMap<String, Registration>>;
 
+/// While held, no run of this thread can register. Dropping it allows relaunch again.
+pub(super) struct Removal<'a> {
+    st: &'a AppState,
+    id: String,
+}
+
+impl Drop for Removal<'_> {
+    fn drop(&mut self) {
+        self.st.removing.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.id);
+    }
+}
+
+pub(super) async fn claim_removal<'a>(st: &'a AppState, id: &str) -> Result<Removal<'a>> {
+    // A racing launch either registered before this, and must be stopped, or is refused.
+    let _entries = st.workers.lock().await;
+    if !st.removing.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned()) {
+        bail!("This worker is already being removed");
+    }
+    Ok(Removal { st, id: id.to_owned() })
+}
+
 #[cfg(test)]
 async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, tx: mpsc::UnboundedSender<Cmd>) -> Result<Thread> {
     register_prepared(st, sink, id, account, expected_generation, tx, None, Run::Local(None)).await
@@ -129,6 +150,9 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
     let mut entries = st.workers.lock().await;
     if entries.contains_key(id) {
         bail!("This worker is already running");
+    }
+    if st.removing.lock().unwrap_or_else(|p| p.into_inner()).contains(id) {
+        bail!("This worker is being removed");
     }
     let mut candidate = st.store.thread(id)?;
     if candidate.generation != expected_generation {
@@ -2061,6 +2085,21 @@ mod registry_tests {
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(events[1], json!({"thread_id": id, "kind": "process", "generation": first, "running": false}));
+    }
+
+    #[tokio::test]
+    async fn removal_claim_refuses_relaunch_until_released() {
+        let (_tmp, st, sink, _, project) = super::super::tests::setup(false);
+        let id = st.store.create_thread(&project.id, "Example", "task", "claude", "a", None, "read_only", "user").unwrap().id;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let claim = claim_removal(&st, &id).await.unwrap();
+        assert!(claim_removal(&st, &id).await.is_err());
+        let err = register(&st, &sink, &id, "a", 0, tx.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("being removed"), "{err}");
+        assert_eq!(st.store.thread(&id).unwrap().generation, 0);
+        assert!(st.workers.lock().await.is_empty());
+        drop(claim);
+        register(&st, &sink, &id, "a", 0, tx).await.unwrap();
     }
 }
 
