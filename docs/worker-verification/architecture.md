@@ -12,7 +12,7 @@ Existing path
     version tag → Release tests → build → sign → publish to triggering repo
     installed updater → configured release feed → signature check → installation
 
-Proposed read-only path
+Shadow observations
     pinned candidate + trusted check selection → Council adapter → v1 plan
     separately measured executions + private artifact references → v1 results
     fresh expectations + independent evidence → v1 assessment → check audit
@@ -38,12 +38,11 @@ No repository CODEOWNERS file assigned these paths at the baseline.
 | [T209 migration preflight](https://github.com/Indenex-Studio/council/blob/8ed75db80a4376ee8cc651b68418f3642784c537/scripts/migration-preflight/README.md) | Compare pinned literal migration slots before combining storage changes. Report unknown for unsupported input or changed runners. No SQL execution, schema approval or upgrade proof. |
 | [T214 Council adapter](https://github.com/Indenex-Studio/council/blob/a990893e2ff83f9eec7d3a807cee6d9cbf71d496/scripts/verification/council/README.md) and [recipe definitions](https://github.com/Indenex-Studio/council/blob/a990893e2ff83f9eec7d3a807cee6d9cbf71d496/scripts/verification/council/adapter.py) | Owns `scripts/verification/council/`, Council check selection, exclusions, dependencies, artifact expectations and recipe fingerprints. The planner reads local Git metadata. Unknown or structural changes expand selection. Missing pins defer. Recipes describe commands and external obligations without running them. |
 | [T216 mediated cloud review](https://github.com/Indenex-Studio/council/blob/2fe06e401a596660216e6b2642de66dcefb047c7/src-tauri/src/optimization/cloud_review.rs) | Bind distinct principals and live runs to both refs, candidate, policy and artifacts. Recheck after asynchronous work and revoke on stop, lost tracking or supersession. A one-use coordinator proposal counts as zero formal reviews. The slot is volatile and needs authoritative change notifications to detect moves between observations. |
-| [T217 execution receipts](https://github.com/Indenex-Studio/council/blob/469f46ced7869c8a43f4b7fd7a4134df5bbc32df/src-tauri/src/optimization/execution.rs) | A disconnected host interface requires a one-use grant, independent measurement and revalidation at handoff to T202. Spent attempts cannot be resumed. Durable challenge consumption and isolation need a real independent host. A wire result conveys no authority. |
-| Shadow gate owner, proposed | Compare authoritative coverage with the current T199/T202 assessment. Report missing IDs, disagreements, superseded evidence and uncertainty outside the publication transaction. No merge or release authority. |
-| Replay owner, proposed | Supply bounded, redacted cases with fixed clocks and known outcomes to the observer. Keep replay data apart from T211 discovery state, actual task windows and worker recovery. |
+| [T217 execution receipts](https://github.com/Indenex-Studio/council/blob/1ebf8a45d9d6030d57c1700262d967df6f293d5a/src-tauri/src/optimization/execution.rs) | The one-use receipt binds measured execution to a grant. The separate runner exporter provides unsigned inputs only. T219 pins the same execution blob at an earlier commit. |
+| T219 replay and T225 readiness | The [acceptance checklist](README.md) pins the current checkpoint and SQLite fixtures. T225 evaluates fresh evidence and independent approvals under the host lock. Lost acknowledgements prevent prediction. |
 | T215 documentation | Owns this directory only. Track handoffs and discrepancies in the [tracker](README.md) and [decisions](decisions.md). Keep generic infrastructure, project recipes and application wiring with their owners. |
 
-**Integration hazard.** [Main](../../src-tauri/src/store/schema.rs) ends at
+**Historical migration boundary.** [Audit baseline](../../src-tauri/src/store/schema.rs) ends at
 migration 22. The [T19 application store](https://github.com/Indenex-Studio/council/blob/6dab4b08f0734dae353ea52a4b9091035a941a89/src-tauri/src/store/schema.rs)
 ends at 16 with a cloud creation table. [T186](https://github.com/Indenex-Studio/council/blob/90d40cb96e103a3b7bab4b297ae8224af2c76e30/src-tauri/src/store/schema.rs) and [T191](https://github.com/Indenex-Studio/council/blob/a4448d45534c4cfabbe22c3eb7146e28b04b4607/src-tauri/src/store/schema.rs) assign different changes to slot 23.
 [T208's runner](https://github.com/Indenex-Studio/council/blob/7a114722301abff2ca3b7f13192d3c68b8c50515/src-tauri/src/store/schema.rs) preserves the
@@ -51,7 +50,8 @@ launch conversion at 23 and reconciles monitor and standalone layouts at 24.
 It handles a T198 layout too. Reconcile actual pins and any intervening work
 with the store owners. A number alone cannot establish compatibility. A
 changed runner needs manual review and synthetic upgrade, interruption and
-reopen tests even if literal slots agree. No database was opened for this audit.
+reopen tests even if literal slots agree. The original migration comparison used
+source only. The tracker records subsequent synthetic SQLite checks.
 
 ## Evidence sequence for the pilot
 
@@ -95,7 +95,7 @@ reopen tests even if literal slots agree. No database was opened for this audit.
    never calls `record_review`, answers a prompt or alters GitHub. Even a
    `ready` observation leaves all checks, owner decisions and signing intact.
 
-## Replay cases for gate and replay owners
+## Verification v1 replay cases
 
 Replay means evaluating frozen, redacted observations in memory with an explicit
 clock. Never dispatch, fetch, upload, restore a working directory or repeat a

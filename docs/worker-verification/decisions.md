@@ -75,9 +75,6 @@ descriptive. This audit has **no paired workload or measured compute**. A missin
 required check, a stale pass, a review discrepancy or a privacy leak should end
 the experiment for that case and go to the responsible owner.
 
-T215 has no runtime switch or persistent state. To withdraw the guidance,
-revert its documentation commits through normal review. For a future integrated
-pilot, stop supplying observations, discard transient proposals and comparison
-state, and leave the normal worker, CI, review and release paths in place.
-Preserve private artifacts and unresolved reservations. Never roll back by
-deleting a database, restoring an old approval or replaying a publication.
+The [tracker](README.md) records the owner-only rollout and fallback.
+Preserve private artifacts and unresolved reservations. Never delete a
+database, restore an old approval or replay a publication to roll back.
