@@ -109,8 +109,10 @@ async fn project_review_reads() {
             .store
             .create_thread(&p.id, "Review", "review", kind.as_str(), &account.id, None, "read_only", "user")
             .unwrap();
+        let scratch = scratch_dir(&st, &p.id, &reviewer.id);
+        fs::create_dir_all(&scratch).unwrap();
         st.store
-            .set_thread_worktree(&reviewer.id, dir.path().to_str().unwrap(), None, None)
+            .set_thread_worktree(&reviewer.id, scratch.to_str().unwrap(), None, None)
             .unwrap();
         let reviewer = st.store.thread(&reviewer.id).unwrap();
         let mut spec = worker_spec(&st, &reviewer).await.unwrap();

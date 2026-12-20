@@ -49,12 +49,15 @@ pub fn start(st: Arc<AppState>) {
 
 /// Cloud monitors own their persistent warning flag. Keep them out of
 /// the local stall detector so a heartbeat cannot send a duplicate alert.
-pub(super) fn cloud_silence(monitor: &crate::store::CloudMonitor, now: i64) -> String {
-    let progress = match monitor.progress_age_minutes(now) {
-        Some(mins) => format!("No new cloud progress observed for {mins} minutes."),
-        None => "Time of last cloud progress unknown.".to_string(),
+pub(super) fn cloud_silence(monitor: &crate::store::CloudMonitor, generation: i64, now: i64) -> String {
+    let status = monitor.status(generation, now);
+    let progress = match (status.provider_progress_age_minutes, status.inactivity_age_minutes) {
+        (Some(mins), _) => format!("No new cloud progress observed for {mins} minutes."),
+        (None, Some(mins)) => format!("Time of last cloud progress unknown. No provider item recorded in {mins} minutes of observation."),
+        _ => "Time of last cloud progress unknown.".to_string(),
     };
-    format!("{progress} Current task status unknown. Check chatgpt.com/codex before sending a follow-up or starting another task.")
+    let busy = status.busy_age_minutes.map(|mins| format!(" Last busy rejection {mins} minutes ago. It gives no evidence of progress.")).unwrap_or_default();
+    format!("{progress}{busy} Provider connectivity {}. Current task status unknown. Passive status checks are unavailable. Check chatgpt.com/codex. Do not send a check-in or relaunch.", status.connectivity)
 }
 
 /// The notes this heartbeat has for one project's coordinator (pure, for tests).
@@ -143,6 +146,21 @@ mod tests {
         t.status = status.into();
         t.cloud = cloud;
         t
+    }
+
+    #[test]
+    fn cloud_silence_separates_busy_rejection_and_local_observation() {
+        let start = 1_000_000;
+        let now = start + 65 * 60_000;
+        let mut m = crate::store::CloudMonitor {
+            since: start, last_busy: Some(now), last_check: Some(now), passive: true,
+            ..Default::default()
+        };
+        let text = cloud_silence(&m, 4, now);
+        assert!(text.contains("progress unknown") && text.contains("65 minutes of observation"));
+        assert!(text.contains("busy rejection") && text.contains("connectivity unknown"));
+        m.last_activity = Some(start);
+        assert!(cloud_silence(&m, 4, now).starts_with("No new cloud progress observed for 65 minutes."));
     }
 
     #[test]

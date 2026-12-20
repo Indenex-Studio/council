@@ -65,7 +65,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         t.push(tool("list_devices", "The computers that can run workers: this one and the user's other devices (Settings → Devices), with where new workers go by default.", json!({}), &[]));
     }
     if owner != Owner::Worker {
-        t.push(tool("list_workers", "List this project's workers: id, number, title, status, last activity, branch, issue.", json!({}), &[]));
+        t.push(tool("list_workers", "List project workers and recorded progress. For Codex cloud, local_status describes Council. Check connectivity and provider_progress_age_minutes separately.", json!({}), &[]));
         t.push(tool(
             "read_worker",
             "Read a worker's recent messages, a short summary of its tool calls, and the files it changed.",
@@ -74,8 +74,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
         ));
     }
     if owner == Owner::Coordinator {
-        t.push(tool("message_worker", "Send a message to a worker (it is labelled as coming from the coordinator).", json!({"id": id, "text": {"type": "string"}}), &["id", "text"]));
-        t.push(tool("stop_worker", "Stop a worker's process. It can be resumed later.", json!({"id": id}), &["id"]));
+        t.push(tool("message_worker", "Send a coordinator message. This starts a new cloud turn. Never use it to check status.", json!({"id": id, "text": {"type": "string"}}), &["id", "text"]));
+        t.push(tool("stop_worker", "Stop a local worker process. For Codex cloud this only stops local monitoring.", json!({"id": id}), &["id"]));
         t.push(tool(
             "schedule_followup",
             "Have Council remind you about something later (e.g. check a CI run, look at a long task again). Council sends you the note when it's due, even after a restart. Returns its id and your other pending follow-ups.",
@@ -270,30 +270,28 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
 
 // The thread lifecycle describes Council's local process. A running
 // monitor alone is no evidence that the remote task is still working.
-fn with_cloud_progress(t: &Thread, mut row: Value, now: i64) -> Value {
-    if t.cloud && t.backend == "codex" {
+fn with_cloud_progress(t: &Thread, mut row: Value) -> Value {
+    if let Some(status) = &t.cloud_status {
         let monitor = t.cloud_monitor.as_ref();
-        let age = monitor.and_then(|m| m.progress_age_minutes(now));
         row["local_status"] = json!(t.status);
-        if t.codex_history_only() {
-            row["history_only"] = json!(true);
-            row["status"] = json!("unknown");
-            row["last_recorded_turn"] = json!(match monitor.map(|m| m.state.as_str()) {
-                Some("completed") => "completed",
-                Some("failed") => "failed",
-                _ => "unknown",
-            });
-        } else if t.status == "working" {
-            row["status"] = json!(match monitor.map(|m| m.state.as_str()) {
-                Some("live") => "live",
-                Some("busy") => "busy_at_last_attempt",
-                Some("stale") => "stale",
-                _ => "unknown",
-            });
+        row["history_only"] = json!(t.codex_history_only());
+        row["generation"] = json!(t.generation);
+        row["last_recorded_turn"] = json!(match monitor.map(|m| m.state.as_str()) {
+            Some("completed") => "completed",
+            Some("failed") => "failed",
+            _ => "unknown",
+        });
+        if t.codex_history_only() || !matches!(t.status.as_str(), "queued" | "done") {
+            row["status"] = json!(status.provider_status);
         }
+        row["connectivity"] = json!(status.connectivity);
+        row["provider_status"] = json!(status.provider_status);
+        row["passive_reconciliation"] = json!(status.passive_reconciliation);
+        row["inactivity_age_minutes"] = json!(status.inactivity_age_minutes);
+        row["busy_age_minutes"] = json!(status.busy_age_minutes);
         row["cloud_task"] = json!(t.session_id);
-        row["provider_progress_age_minutes"] = json!(age);
-        row["last_activity"] = json!(age.map(|mins| {
+        row["provider_progress_age_minutes"] = json!(status.provider_progress_age_minutes);
+        row["last_activity"] = json!(status.provider_progress_age_minutes.map(|mins| {
             let label = monitor.and_then(|m| m.activity.as_deref()).unwrap_or("Codex progress");
             format!("{label} ({mins} min ago)")
         }));
@@ -348,10 +346,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 options,
             )
             .await?;
-            Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend}).to_string())
+            Ok(with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend})).to_string())
         }
         "list_workers" => {
-            let now = crate::store::now_ms();
             let rows: Vec<Value> = st
                 .store
                 .threads(Some(&g.project_id))?
@@ -360,7 +357,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .map(|t| {
                     let d = projects::delivery_of(&t);
                     with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
-                        "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))}), now)
+                        "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))}))
                 })
                 .collect();
             Ok(serde_json::to_string_pretty(&rows)?)
@@ -386,7 +383,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 })
                 .collect();
             let changed: Vec<String> = projects::changes(st, &t.id).map(|c| c.into_iter().map(|c| format!("{} {} (+{} -{})", c.status, c.path, c.added, c.removed)).collect()).unwrap_or_default();
-            Ok(serde_json::to_string_pretty(&with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "cloud_monitor": t.cloud_monitor, "branch": t.branch, "error": t.error, "plan": t.plan, "cloud_delivery": delivery, "files_changed": changed, "items": recent}), crate::store::now_ms()))?)
+            Ok(serde_json::to_string_pretty(&with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "cloud_monitor": t.cloud_monitor, "branch": t.branch, "error": t.error, "plan": t.plan, "cloud_delivery": delivery, "files_changed": changed, "items": recent})))?)
         }
         "message_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
@@ -480,6 +477,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         "stop_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
             projects::stop(st, &t.id).await?;
+            if t.cloud && t.backend == "codex" {
+                return Ok(format!("Requested local monitor stop for thread {}. Remote task status unknown. Check chatgpt.com/codex to stop a cloud turn.", t.number));
+            }
             Ok(format!("Stopped thread {} ({}). It can be resumed.", t.number, t.title))
         }
         "ask_user" => ask_user(st, g, args).await,

@@ -77,6 +77,9 @@ async fn three_legacy_read_only_codex_sessions_recover_without_dispatch() {
             assert_eq!(m.progress_age_minutes(at + 65 * 60_000), (n != 2).then_some(65));
             let row = rows.as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).unwrap();
             assert_eq!(row["history_only"], true);
+            assert_eq!(row["connectivity"], "unknown");
+            assert_eq!(row["passive_reconciliation"], "unsupported");
+            assert_eq!(row["inactivity_age_minutes"], 65);
             assert_eq!(row["status"], "unknown");
             assert_eq!(row["last_recorded_turn"], m.state);
             assert_eq!(row["cloud_task"], format!("saved-{n}"));
@@ -124,6 +127,185 @@ async fn three_legacy_read_only_codex_sessions_recover_without_dispatch() {
     for path in ["calls", "probes", "launches", "writes"] {
         assert!(!dir.path().join(path).exists());
     }
+}
+
+#[tokio::test]
+async fn codex_recovery_two_reopens_keep_seven_silent_workers_and_one_recent_item() {
+    use crate::mcp::{tools, Grant, Owner};
+    use crate::store::now_ms;
+    use rusqlite::params;
+    let (dir, initial, _, project) = web_fixture();
+    let account = initial.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+    let grant = Grant { owner: Owner::Coordinator, project_id: project.id.clone(), thread_id: "fixture".into() };
+    let coordinator = initial.store.create_thread_kind(&project.id, "Coordinator", "Observe", "codex",
+        &account.id, None, "read_only", "user", "coordinator").unwrap();
+    initial.store.set_thread_status(&coordinator.id, "stopped", None).unwrap();
+    let mut settings = initial.settings();
+    settings.codex_path = dir.path().join("fake").display().to_string();
+    settings.resume_after_restart = true;
+    let now = now_ms();
+    let start = now - 65 * 60_000;
+    let mut ids = vec![];
+    for n in 0..8 {
+        let t = initial.store.insert_thread(&project.id, "Fixture", "Observe", "codex", &account.id,
+            None, "edit_in_worktree", "user", "worker", true).unwrap();
+        initial.store.reserve_branch(&t.id, &project, &format!("codex/task-{n}"), "main").unwrap();
+        // Worker 7 predates cloud_monitor. Its local busy label and recent
+        // updated_at are neither provider evidence nor a new observation window.
+        let at = if n == 0 { now } else { start };
+        let saved = json!({"state":"live","stream_generation":7,"last_event":at,
+            "last_activity":at,"since":now,"last_check":now,"last_busy":now}).to_string();
+        initial.store.conn().execute(
+            "UPDATE threads SET status='working',cloud_phase='sent',generation=7,session_id=?2,
+             started_at=?3,updated_at=?4,cloud_monitor=?5,last_activity='busy for 0 min' WHERE id=?1",
+            params![t.id, format!("saved-{n}"), start, now, (n != 7).then_some(saved)],
+        ).unwrap();
+        ids.push(t.id);
+    }
+    let old = initial.store.thread(&ids[1]).unwrap();
+    let row = initial.store.enqueue_codex_followup(&old, "User", "in flight").unwrap();
+    initial.store.cloud_transition(&old.id, 7, &row.id, "cloud_queued", "cloud_sending").unwrap();
+    let mut db = dir.path().join("before.sqlite");
+    initial.store.snapshot_to(&db).unwrap();
+    drop(initial);
+    for generation in [8, 9] {
+        let st = Arc::new(AppState::new(Paths::under(dir.path()), Store::open(&db).unwrap(), settings.clone()));
+        *st.interrupted.lock().unwrap() = st.store.mark_threads_interrupted().unwrap();
+        for id in &ids {
+            let stopped = st.store.thread(id).unwrap();
+            assert_eq!(stopped.status, "stopped");
+            assert_eq!(stopped.cloud_status.unwrap().connectivity, "unknown");
+            assert!(stopped.last_activity.is_none());
+        }
+        resume_interrupted(&st).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if ids.iter().enumerate().all(|(n, id)| {
+                    let t = st.store.thread(id).unwrap();
+                    t.status == "working" && (n == 0 || st.store.items(id, None).unwrap().iter()
+                        .any(|i| i.data.as_ref().is_some_and(|v| v["quiet_minutes"] == 65)))
+                }) { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let rows = workers(&st).await.unwrap();
+        let list: serde_json::Value = serde_json::from_str(&tools::call(&st, &grant, "list_workers", &json!({})).await.unwrap()).unwrap();
+        for (n, id) in ids.iter().enumerate() {
+            let view = thread_view(&st, id, Some(1), None, None).await.unwrap();
+            let worker = rows.iter().find(|r| &r.thread.id == id).unwrap();
+            assert!(view.running && worker.running);
+            assert_eq!(view.thread.cloud_status, worker.thread.cloud_status);
+            assert_eq!(view.thread.generation, generation);
+            let m = view.thread.cloud_monitor.unwrap();
+            assert!(m.passive && m.disconnected && m.stream_generation.is_none());
+            assert_eq!(m.since, if n == 0 { now } else { start });
+            let detail: serde_json::Value = serde_json::from_str(&tools::call(&st, &grant, "read_worker", &json!({"id":id})).await.unwrap()).unwrap();
+            let summary = list.as_array().unwrap().iter().find(|v| v["id"] == id.as_str()).unwrap();
+            for result in [summary, &detail] {
+                assert_eq!(result["local_status"], "working");
+                assert_eq!(result["connectivity"], "unknown");
+                assert_eq!(result["status"], if n == 0 { "unknown" } else { "stale" });
+                assert_eq!(result["inactivity_age_minutes"], if n == 0 { 0 } else { 65 });
+                assert_eq!(result["provider_progress_age_minutes"], json!(m.progress_age_minutes(now)));
+                assert!(!result.to_string().contains("busy for 0 min"));
+            }
+            let warnings = st.store.items(id, None).unwrap().into_iter()
+                .filter(|i| i.data.as_ref().is_some_and(|v| v["quiet_minutes"] == 65)).count();
+            assert_eq!(warnings, usize::from(n != 0));
+        }
+        assert_eq!(st.store.item(&row.id).unwrap().status.as_deref(), Some("cloud_uncertain"));
+        assert!(st.store.save_cloud_monitor(&old.id, generation - 1, &Default::default()).is_err());
+        assert!(st.store.pin_codex_receipt(&old.id, generation, "wrong", None, "conflict").is_err());
+        assert!(st.store.save_codex_observation(&old.id, generation, &account.id, Some("other"), None, &Default::default()).is_err());
+        assert!(st.store.save_codex_observation(&old.id, generation, &account.id, Some("saved-1"), Some("other"), &Default::default()).is_err());
+        assert!(st.store.require_cloud_session(&st.store.thread(&old.id).unwrap()).is_ok());
+        assert!(st.pending_notes.lock().unwrap()[&project.id].iter().any(|note|
+            note.contains("restored local monitoring only") && note.contains("current task status unknown")));
+        // Snapshot before graceful teardown to model a second process loss.
+        if generation == 8 {
+            db = dir.path().join("after.sqlite");
+            st.store.snapshot_to(&db).unwrap();
+        }
+        for id in &ids { stop_and_wait(&st, id).await; }
+    }
+    for file in ["probes", "calls", "launches", "writes"] {
+        assert!(!dir.path().join(file).exists(), "unexpected {file}");
+    }
+}
+
+#[tokio::test]
+async fn codex_recovery_ambiguous_responses_never_dispatch_twice() {
+    for (prompt, expected) in [
+        ("t228-unbound", "cloud_uncertain"),
+        ("t228-outage", "cloud_uncertain"),
+        ("t228-unreadable", "cloud_uncertain"),
+        ("t228-late", "cloud_sent"),
+        ("t228-duplicate", "cloud_failed"),
+        ("t228-conflict", "cloud_uncertain"),
+    ] {
+        let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+        fake_launcher(dir.path());
+        let launch = worker::CloudLaunch {
+            program: fake("fake_codex_cloud.sh").into(),
+            account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
+            cwd: dir.path().to_owned(), env: None, model: None,
+        };
+        worker::spawn_cloud(st.clone(), sink.clone(), t.id.clone(), t.generation,
+            launch, Some(prompt.into()), false).await.unwrap();
+        wait_for_delivery(&st, &t.id, prompt, expected).await;
+        if expected == "cloud_uncertain" && prompt != "t228-conflict" {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.starts_with("No live cloud stream")) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+        }
+        let current = st.store.thread(&t.id).unwrap();
+        let status = current.cloud_status.as_ref().unwrap();
+        assert_eq!(status.connectivity, "unknown");
+        assert_eq!(status.provider_progress_age_minutes, (prompt == "t228-late").then_some(0));
+        assert_eq!(status.busy_age_minutes, None);
+        assert_eq!(current.session_id, t.session_id);
+        if prompt == "t228-conflict" {
+            assert!(st.store.require_cloud_session(&current).is_err());
+        }
+        let items = st.store.items(&t.id, None).unwrap();
+        let answers: Vec<_> = items.iter().filter(|i| i.kind == "assistant").map(|i| i.text.as_str()).collect();
+        if prompt == "t228-late" {
+            assert_eq!(answers, ["Late answer"]);
+            let monitor = current.cloud_monitor.unwrap();
+            assert_eq!(monitor.state, "completed");
+            assert!(monitor.transport_error.is_some());
+        } else {
+            assert!(answers.is_empty());
+        }
+        assert_eq!(items.iter().filter(|i| i.kind == "user").count(), 1);
+        stop_and_wait(&st, &t.id).await;
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.starts_with("exec resume --cloud --json cloud-thread-1 "));
+    }
+}
+
+#[tokio::test]
+async fn codex_recovery_conflicting_archive_blocks_saved_monitor_and_claim() {
+    let (_dir, st, _, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let account = t.account_id.as_deref().unwrap();
+    let now = crate::store::now_ms();
+    let m = crate::store::CloudMonitor {
+        state: "live".into(), stream_generation: Some(t.generation),
+        last_activity: Some(now), last_event: Some(now), ..Default::default()
+    };
+    st.store.save_cloud_monitor(&t.id, t.generation, &m).unwrap();
+    st.store.add_events("thread", &t.id, &[
+        json!({"type":"thread.started","thread_id":"other"}).to_string(),
+        json!({"type":"thread.started","thread_id":"cloud-thread-1"}).to_string(),
+    ]).unwrap();
+    let snapshot = st.store.thread(&t.id).unwrap();
+    assert!(snapshot.cloud_monitor.is_none());
+    assert_eq!(snapshot.cloud_status.unwrap().connectivity, "unknown");
+    assert!(st.store.begin_codex_run(&t.id, account, t.generation, false).is_err());
+    assert_eq!(st.store.thread(&t.id).unwrap().generation, t.generation);
 }
 
 #[tokio::test]

@@ -5,6 +5,8 @@ pub mod claude_cloud;
 pub mod coordinator;
 pub mod files;
 pub mod git;
+mod launch;
+pub(crate) mod workspace;
 pub mod heartbeat;
 mod publication;
 pub use publication::{open_pr, review_gate};
@@ -73,7 +75,16 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
         }
         let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());
         let what = match resume(st.clone(), sink.clone(), &id, msg).await {
-            Ok(()) if t.cloud && t.backend == "codex" => "restored local monitoring only. No cloud message sent.".to_string(),
+            Ok(()) if t.cloud && t.backend == "codex" => {
+                let age = match t.cloud_status.as_ref().and_then(|s| s.provider_progress_age_minutes) {
+                    Some(minutes) => format!("Last recorded Codex progress was {minutes} minutes ago."),
+                    None => "Last Codex progress time unknown.".into(),
+                };
+                format!("restored local monitoring only. No cloud message sent. Provider connectivity and current task status unknown. {age} Passive status checks are unavailable. Do not send a check-in or relaunch.")
+            }
+            Err(_) if t.cloud && t.backend == "codex" => {
+                "could not restore local monitoring. Codex task status unknown. No cloud message sent. Check chatgpt.com/codex before taking action.".to_string()
+            }
             Ok(()) => "was resumed after Council restarted.".to_string(),
             Err(e) => format!("couldn't be resumed after Council restarted: {e:#}"),
         };
@@ -341,26 +352,21 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     crate::orchestration::launch(&st.store, &s, &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
     let program = crate::setup::find_cli(account.kind, &s, &st.paths.home)?;
     let cwd = PathBuf::from(thread.worktree_path.as_deref().context("worker has no folder")?);
-    let remote = thread.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, p)| (d.to_string(), p.to_string()));
-    if remote.is_none() && !cwd.is_dir() {
-        bail!("The worker's folder {} is gone", cwd.display());
-    }
     let profile = profile_of(&thread.profile);
-    let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd.clone());
-    // A worker's scratch files go in its own temp folder inside its worktree (writable in its sandbox,
-    // ignored by git), which Council deletes when the worker finishes. Not for remote workers yet.
-    if thread.kind == "worker" && remote.is_none() {
-        if let Ok(tmp) = worker_tmp(&cwd) {
-            let t = tmp.to_string_lossy().into_owned();
-            spec.env_extra = ["TMPDIR", "TMP", "TEMP"].iter().map(|k| (k.to_string(), t.clone())).collect();
-        }
-    }
+    let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd);
     let seat = thread.kind != "worker";
     spec.role = if seat { Role::Coordinator } else { Role::Worker };
     spec.profile = if seat { PermissionProfile::ReadOnly } else { profile };
     spec.input = InputMode::Streaming;
     spec.allowlist = s.command_allowlist.clone();
     spec.branch = thread.branch.clone();
+    let remote = launch::prepare(st, thread, project.repo_path.as_deref(), &mut spec).await.map_err(|e| {
+        // A newly created worker retains its worktree for a safe retry.
+        if thread.status == "starting" && !seat {
+            let _ = st.store.set_run_status(&thread.id, thread.generation, "failed", Some(&format!("{e:#}")));
+        }
+        e
+    })?;
     spec.extra_allow = thread.extra_allow.clone();
     spec.system_append = Some(if seat { coordinator::prompt(st, &project, &thread.kind) } else { brief(&project, thread, profile, &house_rules(&s, thread)) });
     spec.repo_settings = project.worker_tools.repo_settings;
@@ -419,24 +425,6 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 spec.disable_mcp = codex_servers.clone();
                 spec.mcp_servers.clear();
             }
-            // A worktree commits into the main repo's .git (objects, refs, its own index).
-            if thread.branch.is_some() {
-                if let Ok(common) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
-                    spec.writable_roots = vec![PathBuf::from(common.trim())];
-                }
-                // Codex's permission profiles (used with allowed websites) keep the worktree's own git
-                // folder read-only unless it's named. Only there: with the older sandbox settings, naming
-                // it makes the sandbox fail to start at all (bwrap: "Can't create file <git dir>/.git:
-                // Read-only file system"), so every command, even `git status`, asked the user.
-                {
-                if let Ok(own) = git::git(&spec.cwd, &["rev-parse", "--path-format=absolute", "--git-dir"]) {
-                    let own = PathBuf::from(own.trim());
-                    if !spec.writable_roots.contains(&own) {
-                        spec.writable_roots.push(own);
-                    }
-                }
-                }
-            }
         }
     }
     // Discovery above may have yielded. Resolve against the current policy before dispatch.
@@ -445,13 +433,18 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     spec.effort = choice.effort;
     spec.route_reason = Some(choice.reason);
     if let Some((dev, dir)) = remote {
+        // CLI discovery can yield. Recheck the selected host and mapped directory.
         let d = crate::devices::get(&dev)?;
+        launch::check_mapping(st, thread, &d, false)?;
+        if crate::devices::repo_on(&d, &project.id)? != dir {
+            bail!("Device repository changed before launch");
+        }
         // Council's tools: the device's `council mcp`, reaching this computer's socket through SSH.
         let fwd = format!("/tmp/council-fwd-{}.sock", thread.id);
         // This computer's folders and tools aren't there.
         spec.extra_dirs.clear();
         spec.mcp_servers.clear();
-        spec.remote = Some(crate::backends::RemoteTarget { device: d, cwd: dir, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
+        spec.remote = Some(crate::backends::RemoteTarget { device: d, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
     }
     Ok(spec)
 }
@@ -599,26 +592,30 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, optio
         }
         if let Some(dev) = &device {
             let d = crate::devices::get(dev)?;
+            launch::check_mapping(&st, &thread, &d, true)?;
             let dir = crate::devices::add_worktree(&d, &project.id, &branch, n.start_from.as_deref().unwrap_or(&base))?;
             st.store.set_thread_worktree(&thread.id, &crate::devices::remote_path(dev, &dir), Some(&branch), Some(&base))?;
             return Ok(());
         }
         match (&project.repo_path, &project.base_branch) {
             (Some(repo), Some(base)) => {
-                let dir = worktree_dir(&st, &project.id, &branch);
-                let start = match &n.start_from {
-                    Some(b) => {
-                        let _ = git::git(Path::new(repo), &["fetch", "-q", "origin", b]);
-                        format!("origin/{b}")
-                    }
-                    None => base.clone(),
-                };
-                git::add_worktree(Path::new(repo), &dir, &branch, &start)?;
+                let dir = launch::local_worktree(&st, &project.id, &branch, &worktree_dir(&st, &project.id, &branch))?;
+                if let Some(source) = &n.start_from {
+                    workspace::check_branch(source)?;
+                    workspace::add_from_commit(Path::new(repo), &dir, &branch, |root| {
+                        let _ = workspace::git(root, &["--git-dir=.git", "fetch", "-q", "origin", source]);
+                        Ok(format!("origin/{source}"))
+                    })?;
+                } else {
+                    git::add_worktree(Path::new(repo), &dir, &branch, base)?;
+                }
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), Some(&branch), Some(base))?;
             }
             _ => {
                 let dir = scratch_dir(&st, &project.id, &thread.id);
-                crate::paths::private_dir(&dir)?;
+                let scratch = launch::local_dir(&st, &dir)?;
+                workspace::check_destination(&scratch)?;
+                crate::paths::private_dir(&scratch)?;
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), None, None)?;
             }
         }
@@ -782,7 +779,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
     Ok(())
 }
 
-/// Reconnect only. No caller can turn recovery or a follow-up into a fresh launch.
+/// Restore a local observer or send an explicit follow-up. Never relaunch.
 async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
     cloud::check_profile(&thread.profile)?;
     st.store.require_cloud_session(thread)?;
@@ -844,34 +841,74 @@ pub async fn is_running(st: &AppState, thread_id: &str) -> bool {
 pub const WORKER_TMP: &str = ".council-tmp";
 
 /// `<worktree>/.council-tmp`, created and kept out of git (the repo's shared info/exclude).
-fn worker_tmp(wt: &Path) -> Result<PathBuf> {
+fn worker_tmp(wt: &Path, common: Option<&Path>) -> Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::io::{Read, Write};
+    workspace::check_dir(wt)?;
     let tmp = wt.join(WORKER_TMP);
-    std::fs::create_dir_all(&tmp)?;
-    if let Ok(common) = git::git(wt, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
-        let ex = PathBuf::from(common.trim()).join("info").join("exclude");
-        let cur = std::fs::read_to_string(&ex).unwrap_or_default();
+    if tmp.try_exists()? {
+        workspace::check_dir(&tmp)?;
+    }
+    if let Some(common) = common {
+        // Never turn repository content into disposable scratch, or follow
+        // an exclude file outside the already verified Git directory.
+        if !workspace::git(wt, &["ls-files", "--", WORKER_TMP])?.is_empty() {
+            bail!("The worker temp folder contains tracked files");
+        }
+        let info = common.join("info");
+        if !info.try_exists()? {
+            std::fs::create_dir(&info)?;
+        }
+        workspace::check_dir(&info)?;
+        let mut ex = std::fs::OpenOptions::new().read(true).append(true).create(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(info.join("exclude"))?;
+        let meta = ex.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            bail!("Unsafe Git exclude file");
+        }
+        let mut cur = String::new();
+        ex.read_to_string(&mut cur)?;
         if !cur.lines().any(|l| l.trim() == "/.council-tmp/") {
-            std::fs::create_dir_all(ex.parent().unwrap())?;
-            std::fs::write(&ex, format!("{cur}{}/.council-tmp/\n", if cur.is_empty() || cur.ends_with('\n') { "" } else { "\n" }))?;
+            writeln!(ex, "{}/.council-tmp/", if cur.is_empty() || cur.ends_with('\n') { "" } else { "\n" })?;
         }
     }
+    if !tmp.try_exists()? {
+        std::fs::create_dir(&tmp)?;
+    }
+    workspace::check_dir(&tmp)?;
     Ok(tmp)
 }
 
-/// Empty a worker's temp folder (when it finishes a turn, stops or is done). The folder itself stays:
-/// a session that goes on (its next message) still has TMPDIR pointing at it, and Codex's sandbox
-/// won't start without it.
+/// Only clean a managed local worker directory. Never follow a replacement
+/// symlink or walk scratch through a persisted device locator.
 pub fn clean_worker_tmp(st: &AppState, thread_id: &str) {
     let Ok(t) = st.store.thread(thread_id) else { return };
-    let Some(wt) = t.worktree_path.filter(|w| crate::devices::split(w).is_none()) else { return };
-    let tmp = Path::new(&wt).join(WORKER_TMP);
-    if tmp.is_dir() {
-        std::thread::spawn(move || empty_dir(&tmp));
-    }
+    if t.kind != "worker" || t.cloud { return; }
+    let Some(raw) = t.worktree_path.as_deref().filter(|w| crate::devices::split(w).is_none()) else { return };
+    let wt = if let Some(branch) = &t.branch {
+        let Ok(wt) = launch::local_worktree(st, &t.project_id, branch, Path::new(raw)) else { return };
+        wt
+    } else {
+        let scratch = scratch_dir(st, &t.project_id, thread_id);
+        if scratch != Path::new(raw) { return; }
+        let Ok(cwd) = launch::local_dir(st, &scratch) else { return };
+        cwd
+    };
+    let tmp = wt.join(WORKER_TMP);
+    std::thread::spawn(move || {
+        if workspace::check_dir(&tmp).is_err() { return; }
+        if t.branch.is_some() && !matches!(workspace::git(&wt, &["ls-files", "--", WORKER_TMP]), Ok(files) if files.is_empty()) {
+            return;
+        }
+        empty_dir(&tmp);
+    });
 }
 
 fn empty_dir(d: &Path) {
-    let Ok(entries) = std::fs::read_dir(d) else { return };
+    if workspace::check_dir(d).is_err() { return; }
+    let Ok((_guard, pinned)) = workspace::pinned(d) else { return };
+    if pinned.canonicalize().ok().as_deref() != Some(d) { return; }
+    let Ok(entries) = std::fs::read_dir(pinned) else { return };
     for e in entries.flatten() {
         let p = e.path();
         // Codex keeps its sandbox's mount targets here while a session runs.
@@ -880,7 +917,6 @@ fn empty_dir(d: &Path) {
         }
         let _ = if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
     }
-    let _ = std::fs::create_dir_all(d);
 }
 
 pub(crate) fn verify_review_sha(expected: Option<&str>, head: &str) -> Result<()> {
@@ -1131,6 +1167,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         // launcher preparation, status transition or coordinator wakeup.
         let monitor = thread.cloud_monitor.context("No confirmed Codex task history")?;
         emit(&sink, thread_id, "cloud_monitor", json!({"monitor":monitor,
+            "cloud_status":thread.cloud_status,
             "session_id":thread.session_id, "generation":thread.generation,
             "project_id":thread.project_id, "account_id":thread.account_id}));
         return Ok(());
@@ -1288,6 +1325,15 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
     // A force confirmation covers known changes, never a failed Git lookup.
     if delete_worktree && !thread.cloud && thread.branch.is_some() {
         let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
+        let branch = thread.branch.as_deref().context("Missing worktree branch")?;
+        if let Some((dev, dir)) = crate::devices::split(path) {
+            let d = crate::devices::get(dev)?;
+            launch::check_mapping(st, &thread, &d, false)?;
+            crate::devices::worktree(&d, &project.id, branch, dir)?;
+        } else {
+            let cwd = launch::local_worktree(st, &project.id, branch, Path::new(path))?;
+            workspace::check_dir(&cwd)?;
+        }
         if git::is_dirty(Path::new(path)).context("Cannot verify worktree state")? && !force {
             bail!("The worktree has uncommitted changes");
         }
@@ -1296,16 +1342,22 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
     if thread.branch.is_some() && !thread.cloud && delete_worktree {
         let path = thread.worktree_path.as_deref().context("Missing worktree path")?;
         if let Some((dev, dir)) = crate::devices::split(path) {
-            let (dev, dir, pid) = (dev.to_string(), dir.to_string(), project.id.clone());
-            tokio::task::spawn_blocking(move || crate::devices::remove_worktree(&dev, &pid, &dir, force)).await??;
+            let d = crate::devices::get(dev)?;
+            launch::check_mapping(st, &thread, &d, false)?;
+            let target = crate::devices::worktree(&d, &project.id, thread.branch.as_deref().unwrap(), dir)?;
+            tokio::task::spawn_blocking(move || crate::devices::remove_worktree(&d, target, force)).await??;
         } else {
             let repo = project.repo_path.as_deref().context("Missing project repository")?;
-            git::remove_worktree(Path::new(repo), Path::new(path), force)?;
+            let branch = thread.branch.as_deref().unwrap();
+            let cwd = launch::local_worktree(st, &project.id, branch, Path::new(path))?;
+            workspace::remove_worktree(Path::new(repo), &cwd, branch, force)?;
         }
     } else if thread.branch.is_none() && thread.kind == "worker" {
         let scratch = st.paths.projects().join(&project.id).join("scratch").join(&thread.id);
         if thread.worktree_path.as_deref().map(Path::new) == Some(scratch.as_path()) && scratch.try_exists()? {
-            std::fs::remove_dir_all(scratch)?;
+            let cwd = launch::local_dir(st, &scratch)?;
+            workspace::check_dir(&cwd)?;
+            std::fs::remove_dir_all(cwd)?;
         }
     }
     st.store.delete_thread(thread_id)
@@ -1365,7 +1417,8 @@ pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, kno
     } else {
         st.store.project_decisions(&thread.project_id, true)?.into_iter().filter(|d| d.thread_id == thread_id).collect()
     };
-    Ok(ThreadView { revision, unchanged, decisions, items, has_older, running: is_running(st, thread_id).await, thread, dirty, delivery, git_error })
+    let running = st.workers.lock().await.get(thread_id).is_some_and(|entry| entry.check_generation(thread.generation).is_ok());
+    Ok(ThreadView { revision, unchanged, decisions, items, has_older, running, thread, dirty, delivery, git_error })
 }
 
 /// Where a local worker's commits stand (None for cloud workers, seats and scratch folders).
@@ -1402,18 +1455,17 @@ pub struct WorkerRow {
 }
 
 pub async fn workers(st: &AppState) -> Result<Vec<WorkerRow>> {
-    let running = st.workers.lock().await.keys().cloned().collect::<Vec<_>>();
     let projects = st.store.projects()?;
     let accounts = st.store.accounts()?;
-    Ok(st
-        .store
-        .threads(None)?
+    let threads = st.store.threads(None)?;
+    let running = st.workers.lock().await;
+    Ok(threads
         .into_iter()
         .filter(|t| t.kind == "worker")
         .map(|t| WorkerRow {
             project_name: projects.iter().find(|p| p.id == t.project_id).map(|p| p.name.clone()).unwrap_or_default(),
             account_name: accounts.iter().find(|a| Some(&a.id) == t.account_id.as_ref()).map(|a| a.name.clone()).unwrap_or_else(|| "removed account".into()),
-            running: running.contains(&t.id),
+            running: running.get(&t.id).is_some_and(|entry| entry.check_generation(t.generation).is_ok()),
             thread: t,
         })
         .collect())
@@ -1552,14 +1604,60 @@ mod tests {
         st.store.items(id, None).unwrap().into_iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).expect("an open approval")
     }
 
+    #[tokio::test]
+    async fn branchless_worker_cannot_resume_in_a_sibling_or_linked_folder() -> Result<()> {
+        let (home, st, _, _, project) = setup(false);
+        let request = new(&project, &st, BackendKind::Claude, "scratch");
+        let worker = st.store.create_thread(&project.id, "Check", "task", "claude", &request.account_id, None, "read_only", "user")?;
+        let scratch = scratch_dir(&st, &project.id, &worker.id);
+        let sibling = scratch.with_extension("other");
+        std::fs::create_dir_all(&sibling)?;
+        std::os::unix::fs::symlink(&sibling, &scratch)?;
+        for path in [scratch.as_path(), sibling.as_path(), home.path()] {
+            st.store.set_thread_worktree(&worker.id, path.to_str().unwrap(), None, None)?;
+            assert!(worker_spec(&st, &st.store.thread(&worker.id)?).await.is_err());
+        }
+        assert!(!sibling.join(WORKER_TMP).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_tmp_never_follows_links_or_discards_tracked_files() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        use std::fs;
+        let (home, repo, wt) = workspace::tests::fixture()?;
+        let outside = home.path().join("other work");
+        fs::create_dir(&outside)?;
+        let keep = outside.join("keep");
+        fs::write(&keep, "user data")?;
+        let tmp = wt.join(WORKER_TMP);
+        symlink(&outside, &tmp)?;
+        let common = repo.join(".git");
+        assert!(worker_tmp(&wt, Some(&common)).is_err());
+        empty_dir(&tmp);
+        fs::remove_file(&tmp)?;
+        let exclude = common.join("info/exclude");
+        if exclude.exists() { fs::remove_file(&exclude)?; }
+        symlink(&keep, &exclude)?;
+        assert!(worker_tmp(&wt, Some(&common)).is_err());
+        assert_eq!(fs::read(&keep)?, b"user data");
+        fs::remove_file(exclude)?;
+        fs::create_dir(&tmp)?;
+        fs::write(tmp.join("tracked"), "retained")?;
+        workspace::git(&wt, &["add", "-f", ".council-tmp/tracked"])?;
+        assert!(worker_tmp(&wt, Some(&common)).is_err());
+        assert_eq!(fs::read(tmp.join("tracked"))?, b"retained");
+        Ok(())
+    }
+
     #[test]
     fn worker_tmp_is_ignored_and_emptied() {
         let d = tempfile::tempdir().unwrap();
         let repo = d.path();
         let g = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(repo).args(a).output().unwrap().status.success(), "{a:?}");
         g(&["init", "-q", "-b", "main"]);
-        let tmp = worker_tmp(repo).unwrap();
-        worker_tmp(repo).unwrap();
+        let tmp = worker_tmp(repo, Some(&repo.join(".git"))).unwrap();
+        worker_tmp(repo, Some(&repo.join(".git"))).unwrap();
         std::fs::write(tmp.join("x"), "x").unwrap();
         let ex = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
         assert_eq!(ex.matches("/.council-tmp/").count(), 1, "{ex}");
@@ -2400,7 +2498,9 @@ mod tests {
         let req = new(&project, &st, BackendKind::Claude, "review");
         let t = st.store.create_thread(&project.id, "Review", "Inspect", "claude", &req.account_id, None, "read_only", "user").unwrap();
         st.store.reserve_branch(&t.id, &project, "review", "main").unwrap();
-        st.store.set_thread_worktree(&t.id, d.path().join("repo").to_str().unwrap(), Some("review"), Some("main")).unwrap();
+        let cwd = worktree_dir(&st, &project.id, "review");
+        git::add_worktree(&d.path().join("repo"), &cwd, "review", "main").unwrap();
+        st.store.set_thread_worktree(&t.id, cwd.to_str().unwrap(), Some("review"), Some("main")).unwrap();
         for session in [None, Some("fixture")] {
             st.store.set_thread_session(&t.id, session).unwrap();
             let t = st.store.thread(&t.id).unwrap();

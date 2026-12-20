@@ -392,6 +392,11 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }
+    // Independent of the numbered migrations reserved for cloud recovery.
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS worker_devices(
+        thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+        device TEXT NOT NULL, host TEXT NOT NULL, repo TEXT NOT NULL
+    );")?;
     ensure_image_schema(conn)
 }
 

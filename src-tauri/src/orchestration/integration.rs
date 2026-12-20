@@ -777,7 +777,9 @@ fn picker_constraints_include_only_applicable_hard_fields() {
 
 #[tokio::test]
 async fn t197_resume_existing_alias_only_on_original_runner() {
-    let (st, _, p, a, b) = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut st, _, p, a, b) = fixture();
+    Arc::get_mut(&mut st).unwrap().paths = Paths::under(dir.path());
     let t = st
         .store
         .create_thread(
@@ -791,9 +793,10 @@ async fn t197_resume_existing_alias_only_on_original_runner() {
             "user",
         )
         .unwrap();
-    // Linux virtual cwd keeps the fake worker from creating a scratch directory.
+    let scratch = projects::scratch_dir(&st, &t.project_id, &t.id);
+    crate::paths::private_dir(&scratch).unwrap();
     st.store
-        .set_thread_worktree(&t.id, "/proc/self", None, None)
+        .set_thread_worktree(&t.id, scratch.to_str().unwrap(), None, None)
         .unwrap();
     st.store
         .set_thread_session(&t.id, Some("legacy-session"))

@@ -27,7 +27,13 @@ async fn queued(action: &str) {
     let uri = format!("file:{}?mode=memory&cache=shared", uuid::Uuid::new_v4());
     let path = Path::new(&uri);
     let _keep = rusqlite::Connection::open(path).unwrap();
-    let mut initial = open(path);
+    let dir = tempfile::tempdir().unwrap();
+    let reopen = || {
+        let mut st = open(path);
+        Arc::get_mut(&mut st).unwrap().paths = Paths::under(dir.path());
+        st
+    };
+    let mut initial = reopen();
     // Isolated state with no free worker slots. No disk settings are read or written.
     Arc::get_mut(&mut initial)
         .unwrap()
@@ -67,14 +73,16 @@ async fn queued(action: &str) {
         start_from: None,
     };
     let t = projects::prepare_thread(&st, &n, json!({})).unwrap();
+    let scratch = projects::scratch_dir(&st, &t.project_id, &t.id);
+    crate::paths::private_dir(&scratch).unwrap();
     st.store
-        .set_thread_worktree(&t.id, "/proc/self", None, None)
+        .set_thread_worktree(&t.id, scratch.to_str().unwrap(), None, None)
         .unwrap();
     st.store.set_thread_kind_status_queued(&t.id).unwrap();
     projects::coordinator::start_queued(&st, &st.sink()).await;
     assert_eq!(st.store.thread(&t.id).unwrap().status, "queued");
     drop(st);
-    let st = open(path);
+    let st = reopen();
     if action == "after_reservation" {
         proof["action"] = json!("revoke");
         let state = st.clone();
@@ -158,7 +166,7 @@ async fn queued(action: &str) {
         proof["action"] = json!("revoke");
         orchestration_subscription(State(&st), proof).unwrap();
         drop(st);
-        let reopened = open(path);
+        let reopened = reopen();
         let resumed = projects::resume(
             reopened.clone(),
             reopened.sink(),
@@ -193,7 +201,9 @@ async fn valid_queue() {
 
 #[tokio::test]
 async fn capability_sources() {
-    let st = open(Path::new(":memory:"));
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = open(Path::new(":memory:"));
+    Arc::get_mut(&mut st).unwrap().paths = Paths::under(dir.path());
     let p = st
         .store
         .create_project(&ProjectInput {
@@ -309,8 +319,10 @@ async fn capability_sources() {
                 start_from: None,
             };
             let t = projects::prepare_thread(&st, &n, json!({"task":q["task"]})).unwrap();
+            let scratch = projects::scratch_dir(&st, &t.project_id, &t.id);
+            crate::paths::private_dir(&scratch).unwrap();
             st.store
-                .set_thread_worktree(&t.id, "/proc/self", None, None)
+                .set_thread_worktree(&t.id, scratch.to_str().unwrap(), None, None)
                 .unwrap();
             let spec = projects::worker_spec(&st, &st.store.thread(&t.id).unwrap())
                 .await
