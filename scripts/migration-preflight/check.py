@@ -79,9 +79,16 @@ def migrations(source):
         elif not END.match(source, pos):
             raise ValueError(f"expected comma or array end after v{len(entries)}")
 
-    if not entries or re.search(r"\b(?:const|static)\s+MIGRATIONS\b", source[end.end():]):
+    tail = source[TRIVIA.match(source, end.end()).end():]
+    if not entries or re.search(r"\bMIGRATIONS\s*:", tail):
         raise ValueError("empty or ambiguous MIGRATIONS array")
-    return entries
+    # A different runner could assign different numbers to the same positions.
+    runner = tail.partition("#[cfg(test)]")[0].strip()
+    if runner and not (runner.startswith("pub fn migrate(")
+                       and "MIGRATIONS.iter().enumerate().skip(current as usize)" in runner
+                       and '"user_version", (i + 1) as i64' in runner):
+        raise ValueError("unsupported migration runner")
+    return entries, runner
 
 
 def inspect(base, candidates):
@@ -98,7 +105,7 @@ def inspect(base, candidates):
               "candidates": {owner: {"commit": sha} for owner, sha in candidates},
               "migrations": []}
     try:
-        prefix = migrations(read_schema(base))
+        prefix, base_runner = migrations(read_schema(base))
     except ValueError as exc:
         report["base"]["error"] = str(exc)
         return report
@@ -108,7 +115,9 @@ def inspect(base, candidates):
     unknown = False
     for owner, record in report["candidates"].items():
         try:
-            entries = migrations(read_schema(record["commit"]))
+            entries, runner = migrations(read_schema(record["commit"]))
+            if runner != base_runner:
+                raise ValueError("migration runner differs from base")
             record["version"] = len(entries)
             for number, original in enumerate(prefix, 1):
                 if number > len(entries) or entries[number - 1] != original:
@@ -144,14 +153,17 @@ class Parser(argparse.ArgumentParser):
         raise ValueError(message)
 
 
-def main():
+def main(argv=None):
     parser = Parser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--base", required=True, metavar="SHA")
+    parser.add_argument("--base", action="append", required=True, metavar="SHA")
     parser.add_argument("--candidate", action="append", nargs=2, required=True,
                         metavar=("OWNER", "SHA"), help="repeat for each candidate")
     try:
-        args = parser.parse_args()
-        report = inspect(args.base.lower(), [(owner, sha.lower()) for owner, sha in args.candidate])
+        args = parser.parse_args(argv)
+        if len(args.base) != 1:
+            raise ValueError("supply exactly one base commit")
+        candidates = [(owner, sha.lower()) for owner, sha in args.candidate]
+        report = inspect(args.base[0].lower(), candidates)
     except ValueError as exc:
         report = {"status": "unknown", "error": str(exc)}
     print(json.dumps(report, indent=2))
