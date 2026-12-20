@@ -636,8 +636,18 @@ fn sampler(st: Arc<AppState>, project: String, started: Instant) -> (Arc<Mutex<V
     let (s, x) = (samples.clone(), stop.clone());
     tokio::spawn(async move {
         while !x.load(std::sync::atomic::Ordering::Relaxed) {
+            let registered: std::collections::HashSet<String> = st.workers.lock().await.keys().cloned().collect();
             if let Ok(threads) = st.store.threads(Some(&project)) {
-                let threads = threads.into_iter().map(|t| (t.id.clone(), t.status.clone(), autopilot::is_reviewer(&t))).collect();
+                // A new thread reads "starting" from creation until its admission check queues or
+                // launches it. Without a registered process it isn't running anything yet.
+                let status = |t: &Thread| {
+                    if !t.cloud && status::RUNNING.contains(&t.status.as_str()) && !registered.contains(&t.id) {
+                        "unlaunched".to_string()
+                    } else {
+                        t.status.clone()
+                    }
+                };
+                let threads = threads.into_iter().map(|t| (t.id.clone(), status(&t), autopilot::is_reviewer(&t))).collect();
                 s.lock().unwrap().push(Sample { at: started.elapsed(), threads });
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
