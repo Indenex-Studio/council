@@ -1,0 +1,77 @@
+--- a/src/lib/projects.svelte.ts
++++ b/src/lib/projects.svelte.ts
+@@ -629,7 +629,20 @@
+ }
+
++export function cloudListDetail(t: Thread, now: number): string {
++  const age = cloudProgressAge(t, now);
++  const busy = t.cloud_monitor?.last_busy;
++  if (isCodexHistory(t) || !busy || busy < 0 || busy > now) return age;
++  return `${age} · Busy confirmed ${new Date(busy).toLocaleString()}`;
++}
++
+ export function workerStatus(t: Thread) {
+   if (isCodexHistory(t)) return { label: "Saved history", dot: "unknown" };
+   if (!t.cloud || t.backend !== "codex" || t.status !== "working") return statusInfo[t.status];
++  // Passive restoration registers a local observer without resuming a cloud turn.
++  if (t.cloud_monitor?.passive) {
++    return t.cloud_monitor.state === "stale"
++      ? { label: "Local monitor only · Stale · status unknown", dot: "warn" }
++      : { label: "Local monitor only · Cloud status unknown", dot: "unknown" };
++  }
+   switch (t.cloud_monitor?.state) {
+     case "live": return { label: "Live stream", dot: "work" };
+--- a/src/lib/Sidebar.svelte
++++ b/src/lib/Sidebar.svelte
+@@ -3,5 +3,5 @@
+   import AccountStrip from "./AccountStrip.svelte";
+   import { chat } from "./chat.svelte";
+-  import { projects, workerStatus } from "./projects.svelte";
++  import { projects, workerStatus, cloudListDetail } from "./projects.svelte";
+   import { groupThreads } from "./threadGroups";
+   import type { Thread } from "./api.svelte";
+@@ -68,5 +68,7 @@
+         <div class="subhead row small muted"><span class="grow">Threads</span><button class="ghost tiny" onclick={() => (app.view = { kind: "project", id: p.id, section: "new_thread" })} title="New thread">+</button></div>
+         {#snippet thr(t: Thread, inner: boolean, prefix = "")}
+-          <button class="item sub thr" class:inner class:active={app.view.kind === "thread" && app.view.id === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: p.id })} title="{t.title}: {workerStatus(t)?.label}">
++          {@const codexCloud = t.cloud && t.backend === "codex"}
++          {@const summary = `${t.title}: ${workerStatus(t)?.label}` + (codexCloud ? " · " + cloudListDetail(t, chat.now) : "")}
++          <button class="item sub thr" class:inner class:active={app.view.kind === "thread" && app.view.id === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: p.id })} title={summary} aria-label={codexCloud ? summary : undefined}>
+             <span class="dot {workerStatus(t)?.dot}"></span><span class="t">{prefix && t.title.toLowerCase().startsWith(prefix.toLowerCase() + " ") ? t.title.slice(prefix.length + 1) : t.title}</span>
+           </button>
+--- a/src/lib/WorkersPane.svelte
++++ b/src/lib/WorkersPane.svelte
+@@ -2,5 +2,5 @@
+   import { app } from "./state.svelte";
+   import { chat } from "./chat.svelte";
+-  import { projects, workerStatus, cloudProgressAge, elapsed } from "./projects.svelte";
++  import { projects, workerStatus, cloudListDetail, elapsed } from "./projects.svelte";
+   import BackendMark from "./BackendMark.svelte";
+   import { api } from "./api.svelte";
+@@ -62,8 +62,8 @@
+           <span class="grow ell">{w.account_name}{openProject !== t.project_id ? ` · ${w.project_name}` : ""}</span>
+           <span>{workerStatus(t)?.label}</span>
+-          {#if !isCodexHistory(t) && t.started_at && t.status !== "done"}<span>· {elapsed(t.started_at, chat.now)}</span>{/if}
++          {#if !isCodexHistory(t) && !t.cloud_monitor?.passive && t.started_at && t.status !== "done"}<span>· {elapsed(t.started_at, chat.now)}</span>{/if}
+         </div>
+         {#if t.cloud && t.backend === "codex"}
+-          <div class="small muted act">{cloudProgressAge(t, chat.now)}</div>
++          <div class="small muted act">{cloudListDetail(t, chat.now)}</div>
+         {:else if t.last_activity}
+           <div class="small muted ell act">{t.last_activity}</div>
+--- a/src/views/WorkerTimeline.svelte
++++ b/src/views/WorkerTimeline.svelte
+@@ -212,5 +212,5 @@
+         {#if t.cloud}<span class="chip cloud">☁ {claudeWeb ? "Claude web" : "Codex cloud"}</span>{/if}
+         <span class="status row small"><span class="dot {workerStatus(t)?.dot}"></span>{workerStatus(t)?.label ?? t.status}</span>
+-        {#if !historyOnly}<span class="small muted">{elapsed(t.started_at, chat.now)}</span>{/if}
++        {#if !historyOnly && !cloud?.passive}<span class="small muted">{elapsed(t.started_at, chat.now)}</span>{/if}
+       </div>
+       <div class="row small muted meta">
+@@ -267,4 +267,6 @@
+             <span class="small muted">No verified session. Check claude.ai/code before starting another worker.</span>
+           {/if}
++        {:else if busy && cloud?.passive}
++          <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadStop(id))} title="Stop local monitoring only">Stop monitor</button>
+         {:else if busy}
+           <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
