@@ -11,6 +11,9 @@ const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
 const PAGE_SIZE: usize = 5;
 const FILE_CHUNK: usize = 12_000;
 
+#[cfg(test)]
+mod reuse;
+
 fn validate_repo(repo: &str) -> Result<()> {
     check_repo(repo)?;
     ensure!(
@@ -64,8 +67,30 @@ async fn request(st: &AppState, repo: &str, route: &str, branch: Option<&str>) -
     .context("GitHub read timed out")?
 }
 
-async fn get(st: &AppState, repo: &str, route: &str) -> Result<Option<Value>> {
-    request(st, repo, route, None)
+// Keep mutable lookups separate from the two full-SHA routes. Production always
+// uses GitHub directly. The offline replay uses the same validation and paging.
+trait Transport {
+    async fn branch(&mut self, name: &str) -> Result<Option<Vec<u8>>>;
+    async fn pinned(&mut self, route: &str) -> Result<Option<Vec<u8>>>;
+}
+
+struct GitHub<'a> {
+    st: &'a AppState,
+    repo: &'a str,
+}
+
+impl Transport for GitHub<'_> {
+    async fn branch(&mut self, name: &str) -> Result<Option<Vec<u8>>> {
+        request(self.st, self.repo, &format!("branches/{name}"), Some(name)).await
+    }
+
+    async fn pinned(&mut self, route: &str) -> Result<Option<Vec<u8>>> {
+        request(self.st, self.repo, route, None).await
+    }
+}
+
+async fn get(source: &mut impl Transport, route: &str) -> Result<Option<Value>> {
+    source.pinned(route)
         .await?
         .map(|bytes| serde_json::from_slice(&bytes))
         .transpose()
@@ -81,6 +106,10 @@ fn sha(s: &str) -> Result<&str> {
 }
 
 pub(super) async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Option<String>> {
+    resolve_branch(&mut GitHub { st, repo }, branch).await
+}
+
+async fn resolve_branch(source: &mut impl Transport, branch: &str) -> Result<Option<String>> {
     ensure!(
         branch.len() <= 255
             && !branch.starts_with('-')
@@ -92,7 +121,7 @@ pub(super) async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Resu
                 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))),
         "Invalid branch name"
     );
-    let Some(bytes) = request(st, repo, &format!("branches/{branch}"), Some(branch)).await? else {
+    let Some(bytes) = source.branch(branch).await? else {
         return Ok(None);
     };
     Ok(Some(sha(std::str::from_utf8(&bytes)?.trim())?.into()))
@@ -127,6 +156,10 @@ struct File {
 }
 
 pub async fn read(st: &AppState, repo: &str, name: &str, args: &Value) -> Result<String> {
+    read_from(&mut GitHub { st, repo }, name, args).await
+}
+
+async fn read_from(source: &mut impl Transport, name: &str, args: &Value) -> Result<String> {
     ensure!(
         args.is_object() && args.to_string().len() <= 4096,
         "Expected a review request up to 4 KiB"
@@ -134,7 +167,7 @@ pub async fn read(st: &AppState, repo: &str, name: &str, args: &Value) -> Result
     let result = match name {
         "github_branch_head" => {
             let Branch { branch } = serde_json::from_value(args.clone())?;
-            let head = branch_head(st, repo, &branch).await?.context("Branch not found")?;
+            let head = resolve_branch(source, &branch).await?.context("Branch not found")?;
             json!({"branch": branch, "sha": head})
         }
         "github_compare" => {
@@ -142,7 +175,7 @@ pub async fn read(st: &AppState, repo: &str, name: &str, args: &Value) -> Result
             ensure!((1..=60).contains(&page), "Expected page 1–60");
             // GitHub only sends files on commit page one, up to 300. Page those files locally.
             let route = format!("compare/{}...{}?per_page=1&page=1", sha(&base)?, sha(&head)?);
-            let v = get(st, repo, &route).await?.context("Comparison not found")?;
+            let v = get(source, &route).await?.context("Comparison not found")?;
             let files = v["files"].as_array().context("Missing comparison files")?;
             let start = (page - 1) * PAGE_SIZE;
             ensure!(start == 0 || start < files.len(), "No such file page");
@@ -173,7 +206,7 @@ pub async fn read(st: &AppState, repo: &str, name: &str, args: &Value) -> Result
                 "Invalid file path or offset"
             );
             let route = format!("contents/{}?ref={}", path.replace(' ', "%20"), sha(&commit)?);
-            let v = get(st, repo, &route).await?.context("File not found")?;
+            let v = get(source, &route).await?.context("File not found")?;
             ensure!(v["type"] == "file" && v["encoding"] == "base64", "Expected a text file up to 1 MiB");
             let raw = v["content"].as_str().context("Missing file content")?.replace(['\r', '\n'], "");
             let bytes = base64::engine::general_purpose::STANDARD.decode(raw)?;
