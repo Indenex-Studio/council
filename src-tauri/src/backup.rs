@@ -437,6 +437,36 @@ fn move_if_exists(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Settings at start-up, after bringing in a pending restore or newer synced data. Approval choices
+/// made on this computer come through unchanged (see `keep_local`), and so do they when another value
+/// in the file can't be read (see `Settings::load_lenient`).
+pub fn startup_settings(paths: &Paths) -> Settings {
+    let load = || {
+        Settings::load_lenient(&paths.settings_file()).map(|(s, dropped)| {
+            if !dropped.is_empty() {
+                eprintln!("council: settings values unreadable, using their defaults: {}", dropped.join(", "));
+            }
+            s
+        })
+    };
+    let settings = load().unwrap_or_else(|e| {
+        eprintln!("council: settings unreadable ({e}); using defaults");
+        Settings::default()
+    });
+    match apply_pending(paths) {
+        Ok(Some(kept)) => eprintln!("council: restored a backup; the previous data is in {}", kept.display()),
+        Ok(None) => {
+            // Bring in newer data from the other computer, if syncing.
+            if let Err(e) = sync_on_start(paths, &settings) {
+                eprintln!("council: sync at start-up skipped ({e:#})");
+            }
+        }
+        Err(e) => eprintln!("council: could not apply the pending restore ({e:#}); starting with the current data"),
+    }
+    // A restore or sync may have brought in settings.
+    load().unwrap_or(settings)
+}
+
 /// At start-up, before the database opens: swap a pending restore in. The data it replaces is kept.
 pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     let pending = pending_dir(paths);
@@ -471,7 +501,9 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     fs::rename(pending.join("council.db"), paths.db())?;
     // With settings here that can't be read, this computer's own choices are unknown: leave the file
     // alone rather than replace them with defaults.
-    if let (Ok(mut s), Some(old_settings)) = (Settings::load(&pending.join("settings.toml")), old_settings) {
+    // A backup from a newer or older Council may hold a value this one can't read: the rest still
+    // comes in.
+    if let (Ok((mut s, _)), Some(old_settings)) = (Settings::load_lenient(&pending.join("settings.toml")), old_settings) {
         // Fill blanked environment values back in from this computer's settings.
         for m in &mut s.mcp_servers {
             if let Some(old) = old_settings.mcp_servers.iter().find(|o| o.name == m.name) {
@@ -534,6 +566,8 @@ fn keep_local(s: &mut Settings, here: &Settings) {
     // Older backups hold the other computer's approval choices; they never apply here.
     s.auto_approve = here.auto_approve.clone();
     s.github_confirm_writes = here.github_confirm_writes;
+    // Handing work off without anyone is a per-computer choice too.
+    s.autonomous_handoffs = here.autonomous_handoffs;
 }
 
 /// This computer's name in sync messages ("laptop", "desktop"…): Settings, else the hostname.
@@ -812,7 +846,7 @@ mod tests {
         here.save(&p.settings_file()).unwrap();
         let before = fs::read(p.settings_file()).unwrap();
         for _ in 0..2 {
-            assert_eq!(crate::startup_settings(&p), here);
+            assert_eq!(startup_settings(&p), here);
             assert_eq!(fs::read(p.settings_file()).unwrap(), before, "a plain restart doesn't rewrite settings");
         }
 
@@ -821,7 +855,7 @@ mod tests {
         fs::write(pend.join("council.db"), b"new").unwrap();
         fs::write(pend.join("settings.toml"), "user_name = \"Other\"\nauto_approve = \"off\"\ngithub_confirm_writes = true\n").unwrap();
         for _ in 0..2 {
-            let s = crate::startup_settings(&p);
+            let s = startup_settings(&p);
             assert_eq!((s.auto_approve.as_str(), s.github_confirm_writes, s.user_name.as_str()), ("all", false, "Other"));
             assert_eq!(Settings::load(&p.settings_file()).unwrap(), s);
         }
@@ -843,6 +877,96 @@ mod tests {
         apply_pending(&p).unwrap().unwrap();
         assert_eq!(fs::read_to_string(p.settings_file()).unwrap(), text);
         assert_eq!(fs::read(p.db()).unwrap(), b"new");
+    }
+
+    /// Start-up with a settings file this version can read only in part (a downgrade, a hand edit):
+    /// Everything stays on, the other readable values load, and the file is left as it is, with or
+    /// without a restore waiting. Starting from the defaults here would also overwrite the choice at
+    /// the next save.
+    #[test]
+    fn partly_unreadable_settings_keep_everything_at_start_up() {
+        let t = tempfile::tempdir().unwrap();
+        let p = Paths::under(t.path());
+        p.ensure().unwrap();
+        let text = "auto_approve = \"all\"\ngithub_confirm_writes = false\nuser_name = \"Here\"\nmax_workers = \"three\"\n";
+        fs::write(p.settings_file(), text).unwrap();
+        for restore in [false, true] {
+            if restore {
+                let pend = pending_dir(&p);
+                fs::create_dir_all(&pend).unwrap();
+                fs::write(pend.join("council.db"), b"new").unwrap();
+                fs::write(pend.join("settings.toml"), "auto_approve = \"off\"\n").unwrap();
+            }
+            let s = startup_settings(&p);
+            assert_eq!((s.auto_approve.as_str(), s.github_confirm_writes, s.user_name.as_str()), ("all", false, "Here"), "restore: {restore}");
+            assert_eq!(s.max_workers, Settings::default().max_workers);
+            assert_eq!(fs::read_to_string(p.settings_file()).unwrap(), text, "restore: {restore}");
+        }
+        assert_eq!(fs::read(p.db()).unwrap(), b"new");
+        // The next save writes what Council runs with: Everything included.
+        startup_settings(&p).save(&p.settings_file()).unwrap();
+        assert_eq!(Settings::load(&p.settings_file()).unwrap().auto_approve, "all");
+        assert_eq!(fs::read_to_string(p.settings_file().with_extension("toml.unreadable")).unwrap(), text);
+    }
+
+    /// The whole round: Everything is chosen, Council restarts (as after an update), backs up, restores
+    /// that backup, and pulls a sync from a computer running a newer Council whose settings this one
+    /// can read only in part. Everything is on after every step, and the other settings come along.
+    #[test]
+    fn everything_survives_update_backup_restore_and_newer_sync() {
+        let t = tempfile::tempdir().unwrap();
+        let p = Paths::under(&t.path().join("here"));
+        p.ensure().unwrap();
+        fs::write(p.db(), b"db").unwrap();
+        let mut here = Settings::default();
+        here.auto_approve = "all".into();
+        here.github_confirm_writes = false;
+        here.user_name = "Justin".into();
+        here.save(&p.settings_file()).unwrap();
+        let everything = |s: &Settings, step: &str| assert_eq!((s.auto_approve.as_str(), s.github_confirm_writes), ("all", false), "{step}");
+
+        // Restart (an update restarts too).
+        let started = startup_settings(&p);
+        everything(&started, "restart");
+        assert_eq!(started, here);
+
+        // Back up, then restore that backup.
+        let st = AppState::new(p.clone(), crate::store::Store::in_memory().unwrap(), started.clone());
+        let clone = t.path().join("clone");
+        fs::create_dir_all(&clone).unwrap();
+        export(&st, &clone).unwrap();
+        let exported = Settings::load(&clone.join("settings.toml")).unwrap();
+        assert_eq!(exported.auto_approve, "reads", "the backup carries the defaults");
+        let pend = pending_dir(&p);
+        fs::create_dir_all(&pend).unwrap();
+        fs::copy(clone.join("settings.toml"), pend.join("settings.toml")).unwrap();
+        fs::write(pend.join("council.db"), b"restored").unwrap();
+        let restored = startup_settings(&p);
+        everything(&restored, "restore");
+        assert_eq!(restored.user_name, "Justin");
+        assert_eq!(fs::read(p.db()).unwrap(), b"restored");
+
+        // A sync from a newer Council: a new key, another whose type changed, and stricter approvals.
+        let mut newer: toml::Table = toml::from_str(&toml::to_string(&Settings { user_name: "From laptop".into(), max_workers: 6, ..Settings::default() }).unwrap()).unwrap();
+        newer.insert("theme".into(), toml::Value::Table(toml::Table::from_iter([("light".to_string(), toml::Value::from("paper"))])));
+        newer.insert("future_flag".into(), toml::Value::from(true));
+        newer.insert("auto_approve".into(), toml::Value::from("off"));
+        fs::create_dir_all(&pend).unwrap();
+        fs::write(pend.join("settings.toml"), toml::to_string(&newer).unwrap()).unwrap();
+        fs::write(pend.join("council.db"), b"synced").unwrap();
+        for m in [".msg", ".sync"] {
+            fs::write(pend.join(m), "").unwrap();
+        }
+        let synced = startup_settings(&p);
+        everything(&synced, "sync from a newer Council");
+        assert_eq!((synced.user_name.as_str(), synced.max_workers), ("From laptop", 6), "the readable values come along");
+        assert_eq!(synced.theme, Settings::default().theme);
+        assert_eq!(fs::read(p.db()).unwrap(), b"synced");
+
+        // And a last plain restart.
+        let last = startup_settings(&p);
+        everything(&last, "restart after sync");
+        assert_eq!(last, synced);
     }
 
     /// What a backup holds doesn't depend on (or reveal) this computer's approval choices.
@@ -927,7 +1051,7 @@ mod tests {
         assert_eq!(std::fs::read(p.db()).unwrap(), b"db v1");
 
         let second = commit("db v2", "Backup from laptop, 2");
-        let started = crate::startup_settings(&p);
+        let started = startup_settings(&p);
         assert_eq!(std::fs::read(p.db()).unwrap(), b"db v2", "newer data pulled in");
         let s = load_state(&p);
         assert_eq!(s.base.as_deref(), Some(second.as_str()));

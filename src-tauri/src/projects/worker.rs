@@ -161,8 +161,15 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
     if review_host::assigned(&candidate) != matches!(run, Run::Review(_)) {
         bail!("Review requires its original intent");
     }
-    if matches!(run, Run::Queued | Run::Review(_)) && (candidate.status != "queued" || !super::queue::eligible(st, &candidate)) {
-        bail!("Queued worker changed before registration");
+    if matches!(run, Run::Queued | Run::Review(_)) {
+        if candidate.status != "queued" {
+            bail!("Queued worker changed before registration");
+        }
+        if !super::queue::eligible(st, &candidate) {
+            // Usually another start took the slot after the queue chose this worker. Nothing
+            // launched, so it waits for the next pass.
+            return Err(crate::orchestration::dispatch::Held("no longer eligible at registration".into()).into());
+        }
     }
     if let Run::Local(Some(target)) = run {
         if target.generation!=candidate.generation || target.session_id.is_some() && target.session_id!=candidate.session_id {
@@ -297,6 +304,10 @@ async fn spawn_local(st: Arc<AppState>, sink: Sink, thread_id: String, expected_
     }
 
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
+    if thread.status == "starting" {
+        // A new thread is created as starting, so no status change reports its slot.
+        super::throughput::observe(&st, &thread, "", "starting");
+    }
     super::status_changed(&st, &thread_id, &thread.status, "starting");
     tokio::spawn(async move {
         let r = run(st.clone(), sink.clone(), thread, spec, rx, has_first).await;
@@ -548,7 +559,8 @@ impl Ctx {
                 }
                 if let Some(it) = self.add("approval", &tool, &summary, Some(json!({"tool": tool, "input": input})), Some("open"), Some(&id)) {
                     self.approvals.insert(it.id.clone(), (req_id, input.clone()));
-                    if self.st.store.thread(&self.thread_id).is_ok_and(|t| review_host::assigned(&t)) {
+                    // Reviews stay read-only whatever `auto_approve` says (including Everything).
+                    if self.st.store.thread(&self.thread_id).is_ok_and(|t| review_host::assigned(&t) || super::autopilot::is_reviewer(&t)) {
                         let (st, tid) = (self.st.clone(), self.thread_id.clone());
                         tokio::spawn(async move {
                             let _ = super::answer(&st, &tid, &it.id, false, false).await;

@@ -62,6 +62,12 @@ pub fn list(owner: Owner) -> Vec<Value> {
             json!({"to": {"type": "string", "description": "A device name from list_devices, or \"this\" for the computer Council runs on"}}),
             &["to"],
         ));
+        t.push(tool(
+            "queue_throughput",
+            "Measured worker slot use across all projects: utilization, slot time left idle while ready work waited, launches, completions, duplicate launches, and how long ready or released work waited to launch. Use it to check whether parallel work is actually running in parallel.",
+            json!({"window_minutes": {"type": "integer", "minimum": 1, "maximum": projects::throughput::MAX_WINDOW_MINUTES, "description": "How far back to measure. Default 60."}}),
+            &[],
+        ));
         t.push(tool("list_devices", "The computers that can run workers: this one and the user's other devices (Settings → Devices), with where new workers go by default.", json!({}), &[]));
     }
     if owner != Owner::Worker {
@@ -351,6 +357,10 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             .await?;
             Ok(with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend})).to_string())
         }
+        "queue_throughput" => {
+            let minutes = args["window_minutes"].as_u64().map(|m| m.min(u32::MAX as u64) as u32);
+            Ok(serde_json::to_string_pretty(&projects::throughput::summary(st, minutes)?)?)
+        }
         "list_workers" => {
             let rows: Vec<Value> = st
                 .store
@@ -622,6 +632,11 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             emit(&sink, &t.id, "item", json!({"item": it}));
             crate::knowledge::review_recorded(st, &t, &by, passed, summary, expected);
             projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &expected[..8], summary)).await;
+            if projects::autopilot::enabled(st) {
+                // The reviewer is still in its turn: hand the verdict on without waiting for it.
+                let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());
+                tokio::spawn(async move { projects::autopilot::advance(&st, &sink, &id).await });
+            }
             Ok(format!("Recorded: {} at {}.", if passed { "passed" } else { "failed" }, &expected[..8]))
         }
         "open_pr" => {

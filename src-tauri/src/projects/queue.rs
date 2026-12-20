@@ -1,12 +1,14 @@
 //! The store owns launch identities. A wakeup only requests a fresh planner
 //! check. Never reconstruct a task, resume an old run or replay a cloud turn.
-use super::{coordinator, dispatch, queue_health::{Evidence, Pass}, worker, AppState, Sink, Thread};
+use super::{coordinator, dispatch, overflow, queue_health::{Evidence, Pass}, worker, AppState, Sink, Thread};
 use crate::optimization::{admission, notices};
 use crate::orchestration::{review_host, review_outbox::Launch};
 use serde_json::json;
 use std::sync::Arc;
 
 const STARTS: usize = 8;
+/// Queue pages one pass may read before it yields to the next release or heartbeat.
+const PAGES: usize = 8;
 
 /// Startup and slot releases always start with the oldest waiter.
 pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
@@ -22,6 +24,7 @@ pub(super) fn stage(st: &AppState, sink: &Sink, t: &Thread) -> anyhow::Result<bo
     // Never let a rejected new assignment fall through to legacy admission.
     // Return the saved thread to MCP even on failure so it keeps its identity.
     if admission::stage(st, t).is_ok() {
+        super::throughput::queued(st, t);
         return Ok(true);
     }
     let msg = "Could not validate this queue entry. Check the task and its prerequisites.";
@@ -108,103 +111,129 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Pass>
     } else {
         Default::default()
     };
-    let Ok(page) = admission::page(&st.store, after, enabled) else {
-        return None;
-    };
     let mut evidence = Evidence::new();
     let mut remaining = STARTS;
     let mut reported_limit = false;
     // Ordinary releases revisit the head without losing heartbeat progress.
     let advance = enabled && (heartbeat || *cursor == Default::default());
-    let full = page.len() == admission::PAGE_SIZE;
-    let mut next = Default::default();
-    let mut page = page.into_iter();
-    for selection in page.by_ref() {
-        next = selection.after;
-        let Some(t) = selection.worker else { continue };
-        let selected = selection.entry.as_ref();
-        let mut record = |ready: Option<bool>| {
-            if let Some(e) = selected {
-                evidence.insert((e.task.project.clone(), e.task.id.clone(), e.generation), ready);
-            }
+    let mut next = after;
+    let mut full;
+    let mut pages = 0;
+    // On a release, a page of held work must not hide ready work behind it
+    // until later heartbeats walk the cursor there. Keep reading while starts remain.
+    let page = loop {
+        let Ok(page) = admission::page(&st.store, next, enabled) else {
+            return None;
         };
-        // Visited. Any path that reaches no verdict below leaves it unknown.
-        record(None);
-        let review = review_host::assigned(&t);
-        if review && (!enabled || selected.is_none() || t.cloud) {
-            continue;
-        }
-        // Replan after every reservation, including those made by another
-        // project. The launch paths revalidate placement, billing and generation.
-        if eligible(st, &t) {
-            // Preserve T208's definitive local preflight failure path. No
-            // external launch is possible on a rejected route.
-            if !t.cloud && enabled && !review {
-                if !matches!(admission::can_preflight(st, &t, selected), Ok(true)) {
-                    continue;
-                }
-                let Some(a) = t
-                    .account_id
-                    .as_deref()
-                    .and_then(|id| st.store.account(id).ok())
-                else {
-                    continue;
-                };
-                if let Err(e) = crate::orchestration::launch(
-                    &st.store,
-                    &st.settings(),
-                    &a,
-                    Some(&t.project_id),
-                    Some(&t.id),
-                    t.model.as_deref(),
-                    None,
-                ) {
-                    failed(st, sink, &t, &e);
-                    continue;
+        pages += 1;
+        full = page.len() == admission::PAGE_SIZE;
+        let mut page = page.into_iter();
+        for selection in page.by_ref() {
+            next = selection.after;
+            let Some(mut t) = selection.worker else { continue };
+            let mut entry = selection.entry;
+            // Opt-in cloud overflow: waiting local work moves to a Codex cloud task when every
+            // local slot is busy, then takes the ordinary cloud path below.
+            if !t.cloud {
+                if let Some(moved) = overflow::offload(st, sink, &t) {
+                    match admission::entry(&st.store, &moved.project_id, &moved.id) {
+                        Ok(e) => {
+                            t = moved;
+                            entry = e;
+                        }
+                        // Unreadable enrollment: the next pass sees the moved worker.
+                        Err(_) => continue,
+                    }
                 }
             }
-            let intent = {
-                let registry = st.workers.lock().await;
-                if registry.contains_key(&t.id) {
-                    continue;
+            let selected = entry.as_ref();
+            let mut record = |ready: Option<bool>| {
+                if let Some(e) = selected {
+                    evidence.insert((e.task.project.clone(), e.task.id.clone(), e.generation), ready);
                 }
-                let intent = if review {
-                    match review_host::claim(st, &t, || admission::preflight_review(st, &t, selected)) {
-                        Ok(launch) => Some(launch),
-                        Err(_) => {
-                            eprintln!("council: local review held pending verified authorization or delivery");
-                            record(Some(false));
-                            continue;
-                        }
+            };
+            // Visited. Any path that reaches no verdict below leaves it unknown.
+            record(None);
+            let review = review_host::assigned(&t);
+            if review && (!enabled || selected.is_none() || t.cloud) {
+                continue;
+            }
+            // Replan after every reservation, including those made by another
+            // project. The launch paths revalidate placement, billing and generation.
+            if eligible(st, &t) {
+                // Preserve T208's definitive local preflight failure path. No
+                // external launch is possible on a rejected route.
+                if !t.cloud && enabled && !review {
+                    if !matches!(admission::can_preflight(st, &t, selected), Ok(true)) {
+                        continue;
                     }
-                } else { None };
-                match admission::claim_selected(st, &t, selected) {
-                    Ok(true) => intent,
-                    refused => {
-                        record(verdict(&refused));
-                        if let Err(e) = refused {
-                            if e.is::<admission::ContextLimit>() && !reported_limit {
-                                eprintln!("council: {e}");
-                                reported_limit = true;
-                            }
-                        }
+                    let Some(a) = t
+                        .account_id
+                        .as_deref()
+                        .and_then(|id| st.store.account(id).ok())
+                    else {
+                        continue;
+                    };
+                    if let Err(e) = crate::orchestration::launch(
+                        &st.store,
+                        &st.settings(),
+                        &a,
+                        Some(&t.project_id),
+                        Some(&t.id),
+                        t.model.as_deref(),
+                        None,
+                    ) {
+                        failed(st, sink, &t, &e);
                         continue;
                     }
                 }
-            };
-            if t.cloud {
-                let _ = super::dispatch_cloud_queue(st, sink, &t).await;
+                let intent = {
+                    let registry = st.workers.lock().await;
+                    if registry.contains_key(&t.id) {
+                        continue;
+                    }
+                    let intent = if review {
+                        match review_host::claim(st, &t, || admission::preflight_review(st, &t, selected)) {
+                            Ok(launch) => Some(launch),
+                            Err(_) => {
+                                eprintln!("council: local review held pending verified authorization or delivery");
+                                record(Some(false));
+                                continue;
+                            }
+                        }
+                    } else { None };
+                    match admission::claim_selected(st, &t, selected) {
+                        Ok(true) => intent,
+                        refused => {
+                            record(verdict(&refused));
+                            if let Err(e) = refused {
+                                if e.is::<admission::ContextLimit>() && !reported_limit {
+                                    eprintln!("council: {e}");
+                                    reported_limit = true;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                };
+                if t.cloud {
+                    let _ = super::dispatch_cloud_queue(st, sink, &t).await;
+                } else {
+                    start_local(st, sink, &t, intent).await;
+                }
+                remaining = remaining.saturating_sub(1);
+                if enabled && remaining == 0 {
+                    break;
+                }
             } else {
-                start_local(st, sink, &t, intent).await;
+                record(Some(false));
             }
-            remaining = remaining.saturating_sub(1);
-            if enabled && remaining == 0 {
-                break;
-            }
-        } else {
-            record(Some(false));
         }
-    }
+        // A heartbeat keeps its one-page budget and resumes from its cursor.
+        if heartbeat || !full || remaining == 0 || pages == PAGES {
+            break page;
+        }
+    };
     if advance {
         *cursor = if full || remaining == 0 {
             next
@@ -219,6 +248,8 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Pass>
 }
 
 async fn start_local(st: &Arc<AppState>, sink: &Sink, t: &Thread, review: Option<Launch>) {
+    #[cfg(test)]
+    super::test_hooks::admitted(t);
     let started = async {
         let spec = super::worker_spec(st, t).await?;
         worker::spawn_queued(st.clone(), sink.clone(), t, spec, review.as_ref()).await
@@ -228,6 +259,12 @@ async fn start_local(st: &Arc<AppState>, sink: &Sink, t: &Thread, review: Option
         if review.is_some() {
             // A consumed review intent has no automatic retry path.
             eprintln!("council: review delivery uncertain, held for inspection");
+        } else if dispatch::held(&e) {
+            // Another start took the slot after this pass chose the worker. Registration refused
+            // before anything launched, so it stays queued for the next slot release.
+            if let Err(e) = admission::never_launched(st, t) {
+                eprintln!("council: could not return a held start to the queue: {e:#}");
+            }
         } else {
             failed(st, sink, t, &e);
         }

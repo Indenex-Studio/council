@@ -1395,6 +1395,16 @@ impl Store {
         ))? == 1)
     }
 
+    /// Put a new local worker whose start was held before registration back in the queue, only
+    /// if nothing else has started or changed it since.
+    pub(crate) fn requeue_unlaunched(&self, t: &Thread) -> Result<bool> {
+        Ok(self.status_write(&t.id, None, |c| c.execute(
+            "UPDATE threads SET status='queued',updated_at=?4
+             WHERE id=?1 AND generation=?2 AND status=?3 AND kind='worker' AND cloud=0 AND session_id IS NULL",
+            params![t.id, t.generation, t.status, now_ms()],
+        ))? == 1)
+    }
+
     fn claim_run(c: &rusqlite::Connection, id: &str, account: &str, generation: i64) -> Result<Thread> {
         // Discovery can await external programs. Claim only the exact runner
         // and project seat for which the launch was prepared, including A-B-A.
@@ -1605,6 +1615,49 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(item)
+    }
+
+    /// Turn a waiting local worker into a pending Codex cloud launch (cloud overflow). Only a worker
+    /// that has never run qualifies, and it keeps its reserved branch, base and repository, so
+    /// nothing but its runner and placement change. `requeue` rewrites the worker's durable queue
+    /// entry in the same transaction. Returns false when the worker changed since `from` was read.
+    pub(crate) fn move_queued_to_cloud(
+        &self,
+        from: &Thread,
+        account_id: &str,
+        env: Option<&str>,
+        requeue: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let agent = |provider: &str| serde_json::json!(["agent", from.id, provider]).to_string();
+        let changed = tx.execute(
+            "UPDATE threads SET cloud=1, backend='codex', account_id=?2, model=NULL, worktree_path=NULL,
+                cloud_env=?3, cloud_phase='pending', updated_at=?4
+             WHERE id=?1 AND kind='worker' AND cloud=0 AND status='queued' AND cloud_phase=''
+               AND generation=0 AND session_id IS NULL AND error IS NULL AND model IS NULL
+               AND visual=0 AND cloud_monitor IS NULL AND profile IN ('edit_in_worktree','edit_and_push')
+               AND backend=?5 AND account_id IS ?6 AND branch IS ?7 AND base IS ?8 AND worktree_path IS ?9
+               AND length(trim(branch))>0 AND length(trim(base))>0 AND length(trim(reserved_repo))>0
+               AND EXISTS (SELECT 1 FROM projects p WHERE p.id=threads.project_id
+                   AND p.github_repo=threads.reserved_repo COLLATE NOCASE AND p.repo_path IS threads.reserved_path)
+               AND NOT EXISTS (SELECT 1 FROM orchestration_runs r WHERE r.id=threads.id)
+               AND NOT EXISTS (SELECT 1 FROM worker_devices d WHERE d.thread_id=threads.id)
+               AND NOT EXISTS (SELECT 1 FROM orchestration_policy o WHERE o.scope IN (?10,?11,?12))
+               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.owner_kind='thread' AND e.owner_id=threads.id)
+               AND NOT EXISTS (SELECT 1 FROM thread_items i WHERE i.thread_id=threads.id
+                   AND i.kind IN ('assistant','tool'))",
+            params![
+                from.id, account_id, env, now_ms(), from.backend, from.account_id, from.branch,
+                from.base, from.worktree_path, agent(""), agent("claude"), agent("codex")
+            ],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        requeue(&tx)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// A second supervisor (including another SQLite connection) cannot
@@ -2027,6 +2080,40 @@ impl Store {
         } else { None };
         tx.commit()?;
         Ok(item)
+    }
+
+    /// `publication_checkpoint` for a local worker in a project with no GitHub repository: the
+    /// same reservation, base, thread and visual sign-off checks, with no destination.
+    pub(crate) fn local_completion_checkpoint(&self, t: &Thread, review: &Item, signoff: Option<&Item>) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let project = tx.query_row(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id=?1"), [&t.project_id], project_row)?;
+        let branch = t.branch.as_deref().context("Missing worker branch")?;
+        let unique: bool = tx.query_row(
+            &format!("SELECT count(*)=1 AND count(CASE WHEN id=?5 AND project_id=?2
+                    AND reserved_repo IS NULL AND reserved_path IS ?4 THEN 1 END)=1
+                FROM ({BRANCH_OWNER})"),
+            params![branch, project.id, project.github_repo, project.repo_path, t.id], |r| r.get(0),
+        )?;
+        let now = tx.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?1"), [&t.id], thread_row)?;
+        if !unique || project.github_repo.is_some() || t.cloud || t.base.as_deref() != Some(project.base_branch.as_deref().unwrap_or("main"))
+            || now.generation != t.generation || now.account_id != t.account_id || now.kind != "worker" || now.project_id != t.project_id || now.branch != t.branch || now.base != t.base
+            || now.issue != t.issue || now.visual != t.visual || now.profile != t.profile || now.worktree_path != t.worktree_path
+            || now.backend != t.backend || now.cloud != t.cloud || now.session_id != t.session_id || now.cloud_env != t.cloud_env {
+            bail!("The worker destination or branch reservation changed. Review again.");
+        }
+        let latest = |kind: &str| tx.query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND kind=?2 ORDER BY rowid DESC LIMIT 1"),
+            params![t.id, kind], item_row).optional();
+        if latest("review")?.as_ref() != Some(review) || latest("signoff")?.as_ref() != signoff
+            || (signoff.is_none() && (now.visual || super::signoff::latest(&tx, &t.id)?.is_some())) {
+            bail!("Review or visual sign-off changed. Check again.");
+        }
+        if let Some(item) = signoff {
+            let head = review.data.as_ref().and_then(|d| d["commit"].as_str()).context("Missing reviewed commit")?;
+            super::signoff::verify_approval(&tx, t, head, item)?;
+        }
+        Ok(())
     }
 
     pub fn add_decision(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>) -> Result<Decision> {

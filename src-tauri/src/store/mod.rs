@@ -77,6 +77,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         schema::migrate(&conn)?;
         crate::orchestration::init(&conn)?;
+        crate::projects::throughput::init(&conn)?;
         Ok(Self { conn: Mutex::new(conn), handoffs: Default::default() })
     }
 
