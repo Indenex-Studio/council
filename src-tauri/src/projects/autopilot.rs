@@ -36,6 +36,8 @@ use std::sync::Arc;
 pub const ORIGIN: &str = "autopilot";
 /// Failed reviews a worker gets back to correct when its task sets no `max_retries`.
 pub const DEFAULT_CORRECTIONS: u32 = 2;
+/// A reviewer launch that saved no thread after this long was interrupted.
+const ABANDONED_LAUNCH_MS: i64 = 5 * 60_000;
 
 pub fn enabled(st: &AppState) -> bool {
     st.settings().autonomous_handoffs
@@ -98,9 +100,12 @@ pub(crate) struct Verdict {
 fn verdicts(items: &[Item]) -> Vec<Verdict> {
     items
         .iter()
-        .filter(|i| i.kind == "review")
+        .filter(|i| i.kind == "review" && i.status.as_deref() != Some("stale"))
         .filter_map(|i| {
             let d = i.data.as_ref()?;
+            if d["invalidated"] == true {
+                return None;
+            }
             Some(Verdict {
                 sha: d["expected_sha"].as_str().or(d["commit"].as_str())?.to_string(),
                 passed: d["passed"].as_bool()?,
@@ -226,6 +231,15 @@ fn local_facts(st: &AppState, t: &Thread) -> Result<Facts> {
     let ahead = git::git(wt, &["rev-list", "--count", &format!("{base}..HEAD")])?.trim().parse::<u64>().unwrap_or(0) > 0;
     let dirty = git::is_dirty(wt)?;
     let items = st.store.items(&t.id, None)?;
+    // A reviewer claim whose launch never saved its thread (Council exited mid-launch) is given
+    // back, so it neither blocks the worker forever nor counts as a started reviewer.
+    let c = st.store.conn();
+    init(&c)?;
+    c.execute(
+        "DELETE FROM autopilot_actions WHERE thread_id=?1 AND action LIKE 'review:%' AND detail IS NULL AND created_at < ?2",
+        params![t.id, now_ms() - ABANDONED_LAUNCH_MS],
+    )?;
+    drop(c);
     let done = history(st, &t.id)?;
     let reviewer_ids: Vec<String> = done
         .iter()
@@ -342,6 +356,16 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         }
         Step::Done => {
             if claim(st, &t.id, &head, "done", None)? {
+                // The owner path skips the review gate for workers outside the queue. Check the
+                // same evidence publication does (current head, invalidation, visual sign-off).
+                let gate = super::publication::completion_gate(st, t).await.and_then(|commit| {
+                    anyhow::ensure!(commit == head, "the reviewed commit is no longer the head");
+                    Ok(())
+                });
+                if let Err(e) = gate {
+                    release(st, &t.id, &head, "done");
+                    return escalate(st, sink, t, &head, &format!("it passed review but its completion gate failed: {e:#}")).await;
+                }
                 if let Err(e) = super::mark_done(st, sink, &t.id).await {
                     release(st, &t.id, &head, "done");
                     return escalate(st, sink, t, &head, &format!("it passed review but could not be marked done: {e:#}")).await;
@@ -581,6 +605,18 @@ mod tests {
         f.reviewers = 2;
         f.silent_reviewers = 2;
         assert!(matches!(decide(&f), Step::Escalate { .. }));
+    }
+
+    #[test]
+    fn invalidated_reviews_never_count() {
+        let item = |status: &str, invalidated: bool| Item {
+            id: "i".into(), thread_id: "w".into(), kind: "review".into(), label: "R".into(), text: "ok".into(),
+            data: Some(json!({"passed": true, "expected_sha": "h1", "by_thread": "r1", "invalidated": invalidated})),
+            status: Some(status.into()), ref_: None, created_at: 0,
+        };
+        assert_eq!(verdicts(&[item("passed", false)]).len(), 1);
+        assert!(verdicts(&[item("stale", false)]).is_empty());
+        assert!(verdicts(&[item("passed", true)]).is_empty());
     }
 
     fn account(id: &str, kind: BackendKind) -> Account {

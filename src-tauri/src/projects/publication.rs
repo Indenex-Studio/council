@@ -54,6 +54,29 @@ fn enforce(st:&AppState,t:&Thread,head:&str,review:&Item)->Result<()> {
 }
 
 async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
+    let (commit, review, signoff) = evidence(st, sink, t).await?;
+    let repo = st
+        .store
+        .project(&t.project_id)?
+        .github_repo
+        .context("Set the project's GitHub repo first")?;
+    let approval = Approval {
+        commit,
+        repo,
+        review,
+        signoff,
+    };
+    approval.check(st, t, None)?;
+    Ok(approval)
+}
+
+/// The local review and sign-off evidence for the current head, without any GitHub destination.
+/// Autonomous completion uses this before marking passed work done. Returns the reviewed commit.
+pub(crate) async fn completion_gate(st: &AppState, t: &Thread) -> Result<String> {
+    Ok(evidence(st, &st.sink(), t).await?.0)
+}
+
+async fn evidence(st: &AppState, sink: &Sink, t: &Thread) -> Result<(String, Item, Option<Item>)> {
     let commit = current_head(st, t).await?;
     let items = st.store.items(&t.id, None)?;
     let latest = |kind: &str| items.iter().rev().find(|i| i.kind == kind);
@@ -95,19 +118,7 @@ async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
     } else {
         None
     };
-    let repo = st
-        .store
-        .project(&t.project_id)?
-        .github_repo
-        .context("Set the project's GitHub repo first")?;
-    let approval = Approval {
-        commit,
-        repo,
-        review: review.clone(),
-        signoff,
-    };
-    approval.check(st, t, None)?;
-    Ok(approval)
+    Ok((commit, review.clone(), signoff))
 }
 
 impl Approval {
