@@ -597,6 +597,79 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{paths::Paths, settings::Settings, store::{ProjectInput, Store}};
+
+    fn prompt_fixture() -> (AppState, Project) {
+        let paths = Paths::under(Path::new("/run/media/system/NVME2TB/WAR/council-test"));
+        let st = AppState::new(paths, Store::in_memory().unwrap(), Settings::default());
+        let project = st.store.create_project(&ProjectInput {
+            name: "Fixture".into(),
+            short: "fx".into(),
+            ..Default::default()
+        }).unwrap();
+        (st, project)
+    }
+
+    #[test]
+    fn routine_decisions_stay_with_the_coordinator_without_granting_approvals() {
+        let (st, mut project) = prompt_fixture();
+        let lead = prompt(&st, &project, "coordinator");
+        assert!(lead.contains("Decide routine implementation, coordination and review questions yourself"));
+        assert!(lead.contains("Don't send the user to worker threads"));
+        assert!(lead.contains("Don't repeat approval requests"));
+        assert!(lead.contains("visual or architecture decisions to the user in project chat"));
+        assert!(lead.contains("Use ask_user only for a decision") && !lead.contains("ask every question"));
+        assert!(lead.contains("request_visual_signoff") && lead.contains("Only the user can approve"));
+        assert!(!lead.contains("approve_worker_request"));
+        assert!(!lead.contains("github_branch_head"));
+        assert!(!lead.contains("Ask the user to check claude.ai/code"));
+
+        project.worker_tools.coordinator_approves = true;
+        let delegated = prompt(&st, &project, "coordinator");
+        assert!(delegated.contains("When Council's note says a request is routine, decide it with approve_worker_request"));
+        assert!(delegated.contains("push, delete, use the network or need sudo stay with the user"));
+    }
+
+    #[test]
+    fn pushed_reviews_use_project_reads_and_stay_pending_when_blocked() {
+        let (st, mut project) = prompt_fixture();
+        project.github_repo = Some("example/fixture".into());
+        let lead = prompt(&st, &project, "coordinator");
+        assert!(lead.contains("include these steps in the reviewer's brief"));
+        assert!(lead.contains("Never request shell or network access for these reads"));
+        for tool in ["github_branch_head", "github_compare", "github_file_at_commit"] {
+            assert!(lead.contains(tool), "missing {tool}");
+        }
+        assert!(!lead.contains("git fetch origin") && !lead.contains("read_only worker on this computer"));
+        assert!(lead.contains("permission_profile=read_only and cloud=false on an authorized device"));
+        assert!(lead.contains("expected_sha to record_review"));
+        assert!(lead.contains("Respect device restrictions and review or publication holds"));
+        assert!(lead.contains("Never fall back to this computer, switch to an editing profile"));
+        assert!(lead.contains("keep the review pending and the PR on hold"));
+        assert!(lead.contains("blocker and remaining checks") && lead.contains("Continue independent authorized work"));
+        assert!(lead.contains("Your own inspection cannot replace a recorded review"));
+    }
+
+    #[test]
+    fn coordinator_guidance_preserves_custom_instructions_and_stays_out_of_the_reviewer_seat() {
+        let (st, mut project) = prompt_fixture();
+        project.coordinator_prompt = "Custom {project}\n{instructions}".into();
+        project.instructions = "Ask the user to check the release notes.".into();
+        project.coordinator_rules = "Hold publication.".into();
+        st.settings.write().unwrap().coordinator_rules = "Use the laptop only.".into();
+        let lead = prompt(&st, &project, "coordinator");
+        assert!(lead.starts_with("Custom Fixture\nProject instructions:\nAsk the user to check the release notes."));
+        assert!(lead.contains("Decide routine") && lead.contains("keep the review pending"));
+        assert!(lead.ends_with("For every project:\nUse the laptop only.\n\nFor Fixture:\nHold publication."));
+
+        project.github_repo = Some("example/fixture".into());
+        project.worker_tools.coordinator_approves = true;
+        let reviewer = prompt(&st, &project, "reviewer");
+        assert!(reviewer.contains(&project.instructions) && reviewer.contains("github_compare"));
+        for guidance in ["Custom Fixture", "Decide routine", "spawn_worker", "approve_worker_request", "Hold publication."] {
+            assert!(!reviewer.contains(guidance), "coordinator guidance leaked into the reviewer seat: {guidance}");
+        }
+    }
 
     #[test]
     fn mentions() {
