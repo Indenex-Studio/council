@@ -40,6 +40,10 @@ def assemble():
                   + dispatch[dispatch.index("pub fn eligible_reviewer("):]),
     }
     template = (HERE / "fixtures.rs").read_text()
+    return expand(template, fragments)
+
+
+def expand(template, fragments):
     for name, content in fragments.items():
         marker = f"// PIN: {name}"
         if template.count(marker) != 1:
@@ -50,7 +54,10 @@ def assemble():
 
 def main():
     print(f"T198 {T198}\nT208 {T208}", flush=True)
-    src = assemble()
+    build_and_run(assemble(), HERE)
+
+
+def build_and_run(src, parent):
     debug = Path(os.environ.get("COUNCIL_DEBUG", ROOT / "src-tauri/target/debug")).resolve()
     rustc = shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc")
     args = [rustc, "--edition=2021", "--test", "-Awarnings", "-"]
@@ -63,7 +70,7 @@ def main():
             raise SystemExit(f"Missing cached {rlib}")
         args.extend(["--extern", f"{lib}={rlib}"])
 
-    with tempfile.TemporaryDirectory(dir=HERE, prefix=".offline-") as work:
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".offline-") as work:
         binary = str(Path(work) / "fixtures")
         env = dict(os.environ, TMPDIR=work, CARGO_NET_OFFLINE="true",
                    RUSTUP_AUTO_INSTALL="0", RUSTUP_NO_UPDATE_CHECK="1")
