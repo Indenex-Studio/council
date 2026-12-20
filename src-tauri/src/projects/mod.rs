@@ -1210,6 +1210,13 @@ fn send_local_registered(st: &AppState, target: &Thread, entry: &worker::Registr
                 bail!("Worker changed while reserving the turn");
             }
             reserved = true;
+        } else if thread.kind == "worker" {
+            // Count a local worker's turn as running from the handoff, not from when its loop
+            // picks the message up, so a queued start can't take its slot in between.
+            if !st.store.set_run_status(&thread.id, thread.generation, "starting", None)? {
+                bail!("Worker changed while reserving the turn");
+            }
+            reserved = true;
         }
     }
     if let Err(e) = entry.send_for_generation(thread.generation, Cmd::Send(prompt)) {

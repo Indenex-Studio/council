@@ -639,13 +639,15 @@ async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str,
         Ok(Some(_)) => return Ok(()),
         _ => {}
     }
-    // Within the local worker limit, ahead of new work. The next slot release retries.
-    let Some(_slot) = take_slot(st, sink, t).await else {
-        return Ok(());
-    };
     if !claim(st, &t.id, head, &action, t.error.as_deref())? {
         return Ok(());
     }
+    // Within the local worker limit, ahead of new work. The next slot release retries. Claimed
+    // first, as every other step is, so only one pass ever holds this worker's slot.
+    let Some(_slot) = take_slot(st, sink, t).await else {
+        release(st, &t.id, head, &action);
+        return Ok(());
+    };
     // Restarted, stopped or replaced since this pass read it.
     let current = st.store.thread(&t.id)?;
     if current.status != "failed" || current.generation != t.generation {
