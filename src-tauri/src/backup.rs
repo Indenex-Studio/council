@@ -24,6 +24,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+mod restore;
+
 const MAX_FILE: u64 = 95 * 1024 * 1024;
 /// Project sub-folders that are the user's data (worktrees, scratch and launchers are not).
 const PROJECT_PARTS: &[&str] = &["files", "visuals", "artifacts"];
@@ -248,8 +250,9 @@ fn export(st: &AppState, d: &Path) -> Result<(usize, u64, Vec<String>)> {
     let mut stats = (0usize, 0u64);
     let include_media = st.settings().backup_media;
 
-    let tmp = d.join("council.db.tmp");
-    let _ = fs::remove_file(&tmp);
+    // A failed VACUUM or sanitation must never leave raw authority in the clone.
+    let stage = tempfile::tempdir_in(&st.paths.data)?;
+    let tmp = stage.path().join("council.db");
     st.store.snapshot_to(&tmp)?;
     fs::rename(&tmp, d.join("council.db"))?;
     kept.insert("council.db".into());
@@ -419,51 +422,23 @@ pub async fn prepare_restore(st: &AppState, commit: &str) -> Result<()> {
     Ok(())
 }
 
-fn move_if_exists(from: &Path, to: &Path) -> Result<()> {
-    if from.exists() {
-        if let Some(p) = to.parent() {
-            fs::create_dir_all(p)?;
-        }
-        fs::rename(from, to)?;
-    }
-    Ok(())
-}
-
 /// At start-up, before the database opens: swap a pending restore in. The data it replaces is kept.
 pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     let pending = pending_dir(paths);
     if !pending.join("council.db").exists() {
         return Ok(None);
     }
-    // Also sanitize pre-fix backups. A failure must leave the live database
-    // untouched, for both manual restore and automatic startup sync.
-    crate::store::auto_merge::sanitize_snapshot(&pending.join("council.db"))?;
     // A sync pull replaces data that is already on GitHub (unchanged since its last sync), so only the
     // latest copy is kept; a restore the user chose keeps each previous state.
     let is_sync = pending.join(".sync").exists();
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let keep = if is_sync { paths.data.join("before-sync") } else { paths.data.join(format!("before-restore-{}", chrono_like(stamp as i64 * 1000).replace([' ', ':'], "-"))) };
-    if is_sync {
-        let _ = fs::remove_dir_all(&keep);
-    }
-    fs::create_dir_all(&keep)?;
-    // Current data aside.
-    for f in ["council.db", "council.db-wal", "council.db-shm"] {
-        move_if_exists(&paths.data.join(f), &keep.join(f))?;
-    }
-    let old_settings = Settings::load(&paths.settings_file()).unwrap_or_default();
-    if paths.settings_file().exists() {
-        fs::copy(paths.settings_file(), keep.join("settings.toml"))?;
-    }
-    move_if_exists(&paths.data.join("artifacts"), &keep.join("artifacts"))?;
-    for e in fs::read_dir(paths.projects()).into_iter().flatten().flatten() {
-        for part in PROJECT_PARTS {
-            move_if_exists(&e.path().join(part), &keep.join("projects").join(e.file_name()).join(part))?;
-        }
-    }
-    // Backup in.
-    fs::rename(pending.join("council.db"), paths.db())?;
-    if let Ok(mut s) = Settings::load(&pending.join("settings.toml")) {
+    let from = fs::read_to_string(pending.join(".from")).unwrap_or_default();
+    let from = from.trim().to_string();
+    let pending_msg = fs::read_to_string(pending.join(".msg")).ok();
+    restore::install(&paths.data, &pending, &keep, &paths.settings_file(), is_sync, |file| {
+        let old_settings = Settings::load(&paths.settings_file())?;
+        let mut s = Settings::load(&pending.join("settings.toml"))?;
         // Fill blanked environment values back in from this computer's settings.
         for m in &mut s.mcp_servers {
             if let Some(old) = old_settings.mcp_servers.iter().find(|o| o.name == m.name) {
@@ -477,18 +452,8 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
             }
         }
         keep_local(&mut s, &old_settings);
-        s.save(&paths.settings_file())?;
-    }
-    move_if_exists(&pending.join("data/artifacts"), &paths.data.join("artifacts"))?;
-    for e in fs::read_dir(pending.join("data/projects")).into_iter().flatten().flatten() {
-        for part in PROJECT_PARTS {
-            move_if_exists(&e.path().join(part), &paths.projects().join(e.file_name()).join(part))?;
-        }
-    }
-    let from = fs::read_to_string(pending.join(".from")).unwrap_or_default();
-    let from = from.trim().to_string();
-    let pending_msg = fs::read_to_string(pending.join(".msg")).ok();
-    fs::remove_dir_all(&pending)?;
+        s.save(file)
+    })?;
     let mut s = load_state(paths);
     if is_sync {
         let msg = pending_msg;
@@ -711,12 +676,14 @@ mod tests {
     }
 
     fn write_snapshot(path: &Path, marker: &str) {
-        let db = rusqlite::Connection::open(path).unwrap();
+        let store = crate::store::Store::open(path).unwrap();
+        let db = store.conn();
         db.execute_batch("CREATE TABLE IF NOT EXISTS marker(value TEXT); DELETE FROM marker;
-            CREATE TABLE IF NOT EXISTS auto_merge_consent(epoch TEXT);
-            CREATE TABLE IF NOT EXISTS auto_merge_draft(attempted INTEGER);
-            INSERT INTO auto_merge_consent VALUES('old');
-            INSERT INTO auto_merge_draft VALUES(0);").unwrap();
+            INSERT OR IGNORE INTO projects(id,name,created_at) VALUES('p','Project',1);
+            INSERT OR IGNORE INTO threads(id,project_id,title,task,backend,profile,status,created_by,cloud)
+              VALUES('w','p','Task','Test','codex','edit_in_worktree','queued','user',1);
+            INSERT OR IGNORE INTO auto_merge_consent VALUES('p','old');
+            INSERT OR IGNORE INTO auto_merge_draft VALUES('w','old','url','sha','review',NULL,0);").unwrap();
         db.execute("INSERT INTO marker VALUES(?)", [marker]).unwrap();
     }
 

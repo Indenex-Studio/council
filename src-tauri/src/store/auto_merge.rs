@@ -46,9 +46,53 @@ pub(crate) fn sanitize_snapshot(path: &std::path::Path) -> Result<()> {
     clear_authorizations(&mut db)
 }
 
+/// Run the host's normal upgrade on the private copy, before any live file
+/// moves. Imported queues are already held even if a prior export lost drafts.
+pub(crate) fn prepare_restore(path: &std::path::Path) -> Result<()> {
+    sanitize_snapshot(path)?;
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    ensure!(
+        db.table_exists(None, "projects")?,
+        "Missing Council database"
+    );
+    super::schema::migrate(&db)?;
+    // Standalone monitor v20 occupied the reservation migration's slot.
+    // Only a host with the reconciliation migration can restore that layout.
+    db.prepare("SELECT cloud, cloud_phase, reserved_repo, reserved_path FROM threads LIMIT 0")?;
+    db.close().map_err(|(_, e)| e)?;
+    Ok(())
+}
+
 fn clear_authorizations(db: &mut Connection) -> Result<()> {
     let tx = db.transaction()?;
-    // Backups may predate the feature. Do not run migrations on the copy.
+    // A snapshot cannot prove delivery didn't happen after capture. Drafts
+    // (even spent ones) are also a recovery veto. Hold cloud jobs *before*
+    // removing that evidence, including on already-stripped imports.
+    let has_column = |column: &str| {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name=? COLLATE NOCASE)",
+            [column],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    let cloud = has_column("cloud")?;
+    if cloud {
+        let phase = if has_column("cloud_phase")? {
+            ", cloud_phase=''"
+        } else {
+            ""
+        };
+        tx.execute(
+            &format!(
+                "UPDATE threads SET status='failed', error=?{phase}
+                      WHERE cloud=1 AND status='queued'"
+            ),
+            ["Cloud queue from backup. Check provider delivery before retrying."],
+        )?;
+    }
+    let mut tables = Vec::new();
     for table in ["auto_merge_draft", "auto_merge_consent"] {
         if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=? COLLATE NOCASE)",
@@ -56,15 +100,29 @@ fn clear_authorizations(db: &mut Connection) -> Result<()> {
             |row| row.get::<_, bool>(0),
         )? {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
-            ensure!(
-                tx.query_row(
-                    &format!("SELECT NOT EXISTS(SELECT 1 FROM {table})"),
-                    [],
-                    |row| row.get::<_, bool>(0)
-                )?,
-                "Backup contains auto-merge authority"
-            );
+            tables.push(table);
         }
+    }
+    // Check final state after all triggers, including silent RAISE(IGNORE).
+    for table in tables {
+        ensure!(
+            tx.query_row(
+                &format!("SELECT NOT EXISTS(SELECT 1 FROM {table})"),
+                [],
+                |row| row.get::<_, bool>(0)
+            )?,
+            "Backup contains auto-merge authority"
+        );
+    }
+    if cloud {
+        ensure!(
+            tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM threads WHERE cloud=1 AND status='queued')",
+                [],
+                |row| row.get::<_, bool>(0)
+            )?,
+            "Cannot safely quarantine the backup cloud queue"
+        );
     }
     tx.commit()?;
     Ok(())

@@ -7,36 +7,48 @@ It uses these Studio Git objects from the local checkout.
 
 | Input | Git commit |
 | --- | --- |
-| T198 | `9c58a291d852981e1e9ef89efa386f35f550998a` |
+| T198 unsafe control | `9c58a291d852981e1e9ef89efa386f35f550998a` |
 | T208 | `a9df37bc431aa19351099d81f505859add44f72c` |
 
-The runner requires the cached Rust dependencies listed below, `findmnt` and
-writable, executable tmpfs at `/dev/shm`. It creates a private temporary
-directory there for the compiler output, snapshots and staging copies.
-It never opens Council data or runs the other suite. No fetch, provider
-launcher, GitHub transport or app restart is part of this runner.
+The runner also reads the current T198 checkout. It requires the cached Rust
+dependencies listed below plus tempfile, findmnt and executable, writable
+tmpfs at /dev/shm. It compiles selected Rust sources and uses synthetic files
+in a private RAM directory. It runs no Git transports, app or provider.
 
-The tests use T208's schema migrations, orchestration schema, startup queue
-checks and real `claim_cloud_queue` SQL. A successful claim here only updates
-a synthetic SQLite row. T198 supplies the consent schema, ticket queries and
-`sanitize_snapshot`. The staging order and extra quarantine are **fixture-only**.
+### Production paths
+
+* Manual and scheduled backup and sync push use `backup_now → export →
+  Store::snapshot_to`. VACUUM writes outside the clone. Only a sanitized
+  snapshot enters it. The open store retains its consent, tickets and queue.
+* Manual restore and taking the other side of a sync conflict use
+  `prepare_restore` in backup.rs. Startup calls `apply_pending` before
+  opening the store. Automatic `sync_on_start` also calls `apply_pending`
+  after staging a checkout with the sync marker.
+* Both imports use `restore::install`. It copies the pending database, runs
+  sanitation and host migration on the private copy, stages settings and
+  records reversible file moves. It retains the prior DB by hard link and
+  replaces the main file last. A failed rollback retains staging directories
+  for manual recovery. This assumes a closed database and local filesystems
+  supporting hard links and same-filesystem renames within each root.
+
+### Coverage
+
+The runner compiles the actual snapshot method, sanitizer, host migrations,
+installer and T208 queue queries. It supplies a settings writer for the
+installer. A successful queue claim only updates a synthetic SQLite row.
 
 | Case | Expected behavior |
 | --- | --- |
-| Recovery control | From v22 or standalone T198 v23, T208 vetoes both pending and spent drafts at v24. A genuinely unsent control remains claimable exactly once on ordinary startup. |
-| Unsafe ordering | Sanitizing first removes the draft evidence. Both previously authorized workers pass the launch claim on the synthetic v23 and already-v24 paths. This test passes by reproducing the hazard. |
-| Staged restoration | For v22, v23 and v24 backups with and without prior sanitation, preserve existing vetoes and hold every remaining imported queued cloud launch. Remove all epochs and tickets, including consumed and unbound legacy rows. Reopening or opting in again cannot restore the ticket. Local queue entries, historical PR/session state and outbox history survive. |
-| Interruption | Abort the v24 migration, roll back the queue quarantine, interrupt deletion between drafts and consent, or stop just before installation. The backup and previous destination remain byte-identical. Retry from the untouched backup succeeds. |
+| Ordinary startup | T208 vetoes pending and spent drafts. An unsent control remains claimable once. The pinned old sanitizer reproduces lost vetoes on v23 and v24. |
+| Export and import | Quarantine all queued cloud workers before clearing authority in one transaction. Even a previously stripped snapshot cannot prove delivery stayed pending. Local queue entries, historical PR/session state and outbox history survive. Reopening or opting in again cannot revive spent or unused tickets. |
+| Layouts | Repeat preparation on v22–24 with legacy tickets, stripped or absent tables and monitor variants. Cover pre-cloud v8 and pre-phase v19. Standalone T198 rejects monitor-only v20 before installation. T208 repairs that layout. |
+| Interruption | Exercise ignored quarantine and both ignored deletes, aborted writes, failed T198 and T208 upgrades, settings and media errors and failed final rename. Manual and sync installation failures preserve original and pending database bytes. Retry succeeds after removing the fault. |
 
-**Integration gate.** A snapshot cannot establish that a queued worker stayed
-unsent after the snapshot was taken. Recovery must see prior draft evidence
-before it is erased. Already-sanitized exports and already-v24 snapshots also
-need a restore-time guard. This fixture chooses to quarantine all residual
-imported cloud queue entries for reconciliation, leaving ordinary startup
-unchanged. The host still needs to apply a safe restore policy for both manual
-restore and sync. The test swaps closed single-file copies in RAM. It does
-not exercise the application's filesystem swap, WAL sidecars, media, settings,
-power loss or process restart.
+The harness uses synthetic sidecar bytes. It does not run Git checkout,
+settings serialization, app startup, active WAL recovery, power loss,
+process termination or a second filesystem failure during rollback. The
+combined host must retain T208 recovery and append enrollment after v24.
+No new migration number is assigned here.
 
 ## Original review and enrollment fixtures
 
@@ -107,8 +119,8 @@ not certify that an integrated enrollment claim is safe.
    branch identity and retain T198's readiness and protection checks.
 5. Strip authority from exported and incoming snapshots before use. Preserve
    recovery evidence separately or quarantine contradictory queued workers
-   before deleting draft rows. T198 sanitation deletes those rows and T208
-   uses them to veto relaunch. The restore suite above exercises this ordering in isolation.
+   before deleting draft rows. T198 now quarantines the cloud queue before
+   deleting drafts. T208 still needs its ordinary startup vetoes.
    Verify the same guarantees during final application integration. Keep consumed
    tickets spent and ordinary publication available while opt-in is disabled.
 

@@ -57,14 +57,14 @@ def main():
     build_and_run(assemble(), HERE)
 
 
-def build_and_run(src, parent):
+def build_and_run(src, parent, extra=()):
     debug = Path(os.environ.get("COUNCIL_DEBUG", ROOT / "src-tauri/target/debug")).resolve()
     rustc = shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc")
     args = [rustc, "--edition=2021", "--test", "-Awarnings", "-"]
     for path in [debug / "deps", *sorted(debug.glob("build/*/*/out"))]:
         if path.is_dir():
             args.extend(["-L", str(path)])
-    for lib in ["anyhow", "serde", "serde_json", "rusqlite", "uuid"]:
+    for lib in ["anyhow", "serde", "serde_json", "rusqlite", "uuid", *extra]:
         rlib = debug / f"lib{lib}.rlib"
         if not rlib.is_file():
             raise SystemExit(f"Missing cached {rlib}")
