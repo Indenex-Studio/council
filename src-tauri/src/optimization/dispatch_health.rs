@@ -201,3 +201,180 @@ impl Scan {
         Ok(health)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Minimal projections of the 4a28bde3 tables and their lookup keys. The
+    // same INSERTs also run on the complete T226 schema without a Council host.
+    const TABLES: &str = "
+        CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT, created_at INTEGER);
+        CREATE TABLE threads(id TEXT PRIMARY KEY, project_id TEXT, task TEXT, title TEXT,
+            profile TEXT, backend TEXT, created_by TEXT, kind TEXT DEFAULT 'worker',
+            status TEXT, account_id TEXT, generation INTEGER DEFAULT 0,
+            cloud INTEGER DEFAULT 0, session_id TEXT);
+        CREATE TABLE orchestration_runs(id TEXT PRIMARY KEY);
+        CREATE TABLE optimization_work_queue(seq INTEGER PRIMARY KEY, project TEXT, id TEXT,
+            definition TEXT, generation INTEGER DEFAULT 0, phase TEXT DEFAULT 'queued',
+            starts INTEGER DEFAULT 0, UNIQUE(project,id)) STRICT;
+        CREATE TABLE optimization_cursor(project TEXT, owner TEXT, high INTEGER,
+            consumed INTEGER DEFAULT 0, wake_through INTEGER, PRIMARY KEY(project,owner));
+        CREATE TABLE optimization_notice(project TEXT, owner TEXT, seq INTEGER, worker TEXT,
+            generation INTEGER, turn TEXT, status TEXT, revision TEXT, attempt INTEGER,
+            seat TEXT, recipient TEXT, current INTEGER DEFAULT 1, PRIMARY KEY(project,owner,seq));";
+
+    fn fixture(data: &str) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(TABLES).unwrap();
+        db.execute_batch(data).unwrap();
+        db.execute_batch("PRAGMA query_only = ON").unwrap();
+        db
+    }
+
+    const SCOPES: &str = "
+        INSERT INTO projects(id,name,created_at) VALUES ('A','private-A',1),('B','private-B',1);
+        INSERT INTO optimization_work_queue(project,id,definition,generation,phase) VALUES
+            ('A','private-first','private-definition',2,'queued'),
+            ('A','private-second','{}',0,'queued'), ('A','hold','{}',0,'queued'),
+            ('A','missing','{}',0,'queued'), ('A','reserved','{}',1,'uncertain'),
+            ('A','prior','{}',0,'queued'), ('A','closed','{}',1,'done'),
+            ('B','other','{}',0,'queued');
+        INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,account_id)
+            SELECT id,project,'private-title','private-task','codex','read_only','queued',
+                   'fixture','private-owner' FROM optimization_work_queue;
+        INSERT INTO orchestration_runs(id) VALUES ('prior');
+        INSERT INTO optimization_work_queue(project,id,definition)
+            VALUES ('B','private-first','{}');
+        INSERT INTO optimization_cursor(project,owner,high,consumed,wake_through) VALUES
+            ('A','private-owner',3,1,3), ('A','private-peer',1,0,1),
+            ('B','private-owner',3,3,NULL);
+        INSERT INTO optimization_notice(project,owner,seq,status,turn,current) VALUES
+            ('A','private-owner',2,'idle','private-turn',0),
+            ('A','private-owner',3,'unpublished',NULL,1),
+            ('A','private-peer',1,'failed',NULL,1);";
+
+    #[test]
+    fn two_projects_separate_eligibility_from_wakes_and_holds() {
+        let db = fixture(SCOPES);
+        let before = db.total_changes();
+        let evidence = |project: &str, id: &str, attempt: i64| match (project, id, attempt) {
+            ("A", "private-first", 2) => Eligibility::Ready { since_ms: 70 },
+            ("A", "private-second", 0) => Eligibility::Ready { since_ms: 20 },
+            ("A", "hold", 0) | ("B", "other", 0) => Eligibility::Held,
+            ("A", "missing", 0) => Eligibility::Unknown,
+            _ => panic!("unexpected candidate"),
+        };
+        let a = Scan::new("A")
+            .page(&db, 100, Coordinator::Held, evidence)
+            .unwrap();
+        assert_eq!(
+            a,
+            DispatchHealth {
+                ready_but_idle: 2,
+                oldest_eligible_age_ms: Some(80),
+                held_tasks: 1,
+                unknown_tasks: 2,
+                recovery_holds: 1,
+                unacknowledged_wakes: 2,
+                held_wakes: 2,
+                ..Default::default()
+            }
+        );
+        assert!(!serde_json::to_string(&a).unwrap().contains("private"));
+        let b = Scan::new("B")
+            .page(&db, 100, Coordinator::Available, evidence)
+            .unwrap();
+        assert_eq!(
+            b,
+            DispatchHealth {
+                held_tasks: 1,
+                unknown_tasks: 1,
+                ..Default::default()
+            }
+        );
+
+        // Losing all volatile observations cannot acknowledge a saved wake.
+        let again = Scan::new("A")
+            .page(&db, 120, Coordinator::Unknown, |_, _, _| Eligibility::Unknown)
+            .unwrap();
+        assert_eq!(again.unacknowledged_wakes, 2);
+        assert_eq!(again.unknown_wakes, 2);
+        assert_eq!(again.ready_but_idle, 0);
+        assert_eq!(again.oldest_eligible_age_ms, None);
+        assert_eq!(db.total_changes(), before);
+    }
+
+    const PAGES: &str = "
+        INSERT INTO projects(id,name,created_at) VALUES ('A','fixture',1);
+        WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<33)
+        INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,account_id)
+            SELECT printf('t%02d',n),'A','','','codex','read_only','queued','fixture','a' FROM ids;
+        INSERT INTO optimization_work_queue(project,id,definition)
+            SELECT project_id,id,'{}' FROM threads;
+        INSERT INTO optimization_cursor(project,owner,high,consumed)
+            SELECT project_id,id,1,1 FROM threads;
+        UPDATE optimization_cursor SET high=34,consumed=0,wake_through=34 WHERE owner='t01';
+        UPDATE optimization_cursor SET consumed=0,wake_through=1 WHERE owner='t33';
+        INSERT INTO optimization_notice(project,owner,seq)
+            SELECT 'A','t01',seq FROM optimization_work_queue WHERE seq<=32;
+        INSERT INTO optimization_notice(project,owner,seq) VALUES ('A','t01',34),('A','t33',1);";
+
+    #[test]
+    fn all_three_sources_resume_after_a_full_held_page() {
+        let db = fixture(PAGES);
+        let mut scan = Scan::new("A");
+        let first = scan
+            .page(&db, 20, Coordinator::Available, |_, _, _| Eligibility::Held)
+            .unwrap();
+        assert_eq!(first.held_tasks, PAGE_SIZE);
+        assert_eq!(first.unacknowledged_wakes, 1);
+        assert_eq!(first.restart_gaps, 0);
+        assert!(first.more);
+
+        let last = scan
+            .page(&db, 20, Coordinator::Available, |_, id, _| {
+                assert_eq!(id, "t33");
+                Eligibility::Ready { since_ms: 21 }
+            })
+            .unwrap();
+        assert_eq!(last.ready_but_idle, 1);
+        assert_eq!(last.oldest_eligible_age_ms, Some(0));
+        assert_eq!(last.unacknowledged_wakes, 1);
+        assert_eq!(last.restart_gaps, 1); // Sequence 33 is missing.
+        assert!(!last.more);
+    }
+
+    #[test]
+    fn pages_seek_into_each_project_without_scanning_or_sorting() {
+        let db = fixture(PAGES);
+        for sql in [QUEUE, CURSORS, NOTICES] {
+            let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let bindings = vec![0; plan.parameter_count()];
+            let mut rows = plan.query(rusqlite::params_from_iter(bindings)).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                let detail: String = row.get(3).unwrap();
+                assert!(!detail.contains("SCAN ") && !detail.contains("TEMP B-TREE"));
+            }
+        }
+    }
+
+    const GAPS: &str = "
+        INSERT INTO projects(id,name,created_at) VALUES ('A','fixture',1);
+        INSERT INTO optimization_cursor(project,owner,high,consumed,wake_through) VALUES
+            ('A','lost',1,0,NULL), ('A','stale',1,1,1), ('A','backwards',1,2,NULL),
+            ('A','tail',2,0,2);
+        INSERT INTO optimization_notice(project,owner,seq) VALUES
+            ('A','lost',1), ('A','tail',1), ('A','orphan',1);";
+
+    #[test]
+    fn broken_replay_is_visible_even_with_a_busy_coordinator() {
+        let db = fixture(GAPS);
+        let health = Scan::new("A")
+            .page(&db, 100, Coordinator::Held, |_, _, _| unreachable!())
+            .unwrap();
+        assert_eq!(health.restart_gaps, 5);
+        assert_eq!(health.unacknowledged_wakes, 1);
+        assert_eq!(health.held_wakes, 1);
+    }
+}
