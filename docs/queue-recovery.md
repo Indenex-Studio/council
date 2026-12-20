@@ -1,11 +1,13 @@
 # Worker completion and queue recovery
 
-T226 continues T208 at `c81fa71ebee4474e4825c4aab193451416acbbfe`. Both module files match the superseding Studio contract pins.
+T226 continues T208 at `c81fa71ebee4474e4825c4aab193451416acbbfe`. Both module files match the contract pins below.
 
-| Module | Pinned commit |
-| --- | --- |
-| T222 `optimization/work_queue.rs` | `696d83983cdf0ff23148abe962c760c20783c79a` |
-| T224 `optimization/handoff.rs` | `242a0ddf38694bd2a9c68400a8a1ec33345ffa1c` |
+| Module | Pinned commit | Git blob |
+| --- | --- | --- |
+| T276 `optimization/work_queue.rs` | `8fdde6e190ca473212d2bdad7d5bc819dd0d1adf` | `7ea465408bc376ed79a6ea8a46d01363fab4fda9` |
+| T224 `optimization/handoff.rs` | `242a0ddf38694bd2a9c68400a8a1ec33345ffa1c` | `129f8903577322b4540e5409c5c76438a35e8543` |
+
+The T276 queue module supersedes the T222 pin `696d83983cdf0ff23148abe962c760c20783c79a`. It adds the [removal and repair](#removed-workers) operations and makes `enqueue` refuse removed work. The T222 claim, send and completion operations named below are unchanged.
 
 ## Why ready work stopped
 
@@ -24,9 +26,16 @@ Council requires explicit `done` for every prerequisite. A T222 parent also need
 * **Unconfirmed cloud launches** stay reserved even after their worker is removed. `optimization/holds.rs` lists them and lets the owner give up one at a time in Settings → Workers on the desktop. The request repeats the inspected project, worker, queue row, input revision, attempt, phase and worker generation. An immediate transaction rejects any difference, a replay or a worker that is still active here. It then deletes the queue row, keeps the send-once tombstone and records the decision in `optimization_acknowledged`. It proves no delivery, and cancels, resends and completes nothing. The remote work may continue. Dependents stay held, including when a listed worker is later marked done. No timer, MCP tool or paired device can call it.
 * **Off switch** uses the existing `heartbeat_minutes = 0` setting. A disabled fresh store creates no optimization tables. Legacy startup and slot-release behavior remains available for unenrolled workers. Enrolled work stays held while disabled. These tables use idempotent initialization without a numbered schema migration.
 
+## Removed workers
+
+* **Deletion** of a worker or project calls `retire_in` inside the same immediate transaction, before the thread rows and their launch evidence disappear. A failed or refused deletion rolls back both. Unfinished queue rows are removed, which frees their file scope and capacity. Rows already `done` are kept as they are. This also runs while the queue is disabled. A database without the queue table is left alone.
+* **Tombstones** in `optimization_retired` keep the project, worker ID, definition, attempt generation, start count and phase at removal, plus a `held` flag. The first tombstone for a worker is never overwritten. `enqueue` refuses any worker that has one, so removed work cannot get a second send right. A tombstone is not a completion, and dependents of removed work stay blocked.
+* **Repair** handles reservations left by versions that deleted only the thread. `repair_orphans` runs before every enabled admission pass, both on the heartbeat and on a slot release. Each pass retires at most 256 orphans in queue order. It writes nothing when none remain. An orphan that was only `queued` stays in the table. It holds no reservation and cannot launch.
+* **Held rows** are sends that might have reached a provider. On deletion, this means a row in `uncertain` or `launch_unknown` whose cloud launch is in conflict, or was sent without a confirmed session. An orphan in either phase is also held, because its launch evidence is gone. The tombstone has `held = 1` and the queue row stays. It keeps reserving its files in its own project and counts toward the 256-entry limit, but uses no local worker slot. Repair records it once and then skips it. Council currently has no action to clear a held row.
+
 ## Read limits
 
-Each enabled pass reads at most 32 records from each of the recovery, queued and legacy queries. The two candidate sources share one 32-position processing budget. Keyed admission counts the candidate once, all direct prerequisites and all other outstanding reservations across projects. Exactly 256 entries fit. An overflow probe detects a 257th entry and holds the job with a diagnostic. Neither claim nor send uses the full-inventory `entries` or `inspect` operations.
+Orphan repair reads at most 256 reservations per pass. Each enabled pass reads at most 32 records from each of the recovery, queued and legacy queries. The two candidate sources share one 32-position processing budget. Keyed admission counts the candidate once, all direct prerequisites and all other outstanding reservations across projects. Exactly 256 entries fit. An overflow probe detects a 257th entry and holds the job with a diagnostic. Neither claim nor send uses the full-inventory `entries` or `inspect` operations.
 
 New submissions still validate the entire changed project graph in `enqueue`. The existing planner and local capacity checks still read the thread inventory. Dependency expansion can traverse the whole prerequisite graph. The existing heartbeat enumerates projects and can read workers and their timeline items. SQL limits cap rows returned, while filtering and sorting may examine more rows. No fixed byte or elapsed-time bound follows from the page size.
 
@@ -38,7 +47,7 @@ The queue checkpoint ends at `4a0a3adf8554890a9f6bf5e7ee7efe1d2acf27c7`. The sep
 
 ## Offline check
 
-The offline harness checks both Git blob IDs and the host's targeted admission calls before generating files. To check a committed tree without building or changing the checkout, run `python3 -B scripts/orchestration-offline.py --check-queue-contracts HEAD`. Omit `HEAD` to check the working files. The historical rollback at `3d4293bb` must fail this check. Update the approved source and blob IDs together only when adopting a superseding contract.
+The offline harness checks both Git blob IDs and the host's targeted admission calls before generating files. To check a committed tree without building or changing the checkout, run `python3 -B scripts/orchestration-offline.py --check-queue-contracts HEAD`. Omit `HEAD` to check the working files. The historical rollback at `3d4293bb` must fail this check, and so must `da5caab9`, which still has the T222 queue module without tombstones. Update the approved source and blob IDs together only when adopting a superseding contract.
 
 Use an isolated copy on RAM or the designated test volume with the pinned offline dependencies and the frontend Mermaid asset available. The headless harness exercises the real MCP and supervisor paths with fixture transports. It excludes native desktop startup and live provider access.
 
