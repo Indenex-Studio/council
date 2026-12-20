@@ -125,7 +125,16 @@ class Refused(AssertionError):
 
 
 class Current:
-    """The pinned host and T222 joined by T222's documented hooks."""
+    """The pinned host and T222 SQL, with one deliberately naive choice.
+
+    Blocker 1 is a counterexample, not T222's design. target() passes the live
+    threads.generation as T222's generation. T222 specifies the identity fixed at
+    assignment and kept through every reconnect. The host does not keep that
+    generation separately: reconnecting overwrites optimization_dispatch.generation.
+
+    Blockers 2 and 3 do not depend on that choice. They follow from the pinned host
+    statuses and T222 phases.
+    """
 
     t222 = t222_sql()
     # Host status and T222 observation for each worker::CloudTurn outcome.
@@ -245,6 +254,7 @@ class Current:
     # --- instruction identity ---
 
     def target(self, worker):
+        """The naive live-generation identity. T222 says not to do this."""
         t = self.thread(worker)
         row = self.one(SQL["attempt"], "p", worker, t["generation"])
         # notices::identity recomputes the revision when there is no dispatch.
@@ -434,3 +444,12 @@ class Candidate(Current):
             self.must("acknowledge", self.observe(item, "acknowledged"))
         elif record["phase"] != "unsent":
             raise Refused("Only an unsent message can be queued again")
+
+
+class RetainedIdentity(Candidate):
+    """Assignment-time identity with the pinned statuses and phases. Separates
+    blockers 2 and 3 from the naive identity that Current uses for blocker 1."""
+
+    t222 = Current.t222
+    outcomes = Current.outcomes
+    recovered = Current.recovered

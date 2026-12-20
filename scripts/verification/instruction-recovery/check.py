@@ -1,7 +1,8 @@
 """Run python3 scripts/verification/instruction-recovery/check.py. Needs only git and Python 3.12.
 
-Passes when the pinned definitions fail exactly the expected requirements and
-the candidate transitions satisfy all of them. See README.md.
+Passes when the naive live-generation join (blocker 1) and the pinned statuses and
+phases (blockers 2 and 3) fail exactly the expected requirements, and the
+candidate transitions satisfy all of them. See README.md.
 """
 from collections import Counter
 from pathlib import Path
@@ -14,27 +15,33 @@ import unittest
 
 sys.dont_write_bytecode = True  # leave no untracked cache in the worktree
 import definitions as d
-from definitions import Candidate, Current, Refused
+from definitions import Candidate, Current, Refused, RetainedIdentity
 
-# Requirement -> failing cases on the pinned definitions.
-EXPECTED = {
-    # 1. Generation
+# Requirement -> failing cases with the Current driver, grouped by cause.
+NAIVE = {  # 1. A counterexample. T222 specifies assignment-time identity.
     "test_unsent_row_survives_reconnect": 2,
     "test_new_revision_retires_old_one_after_reconnect": 1,
     "test_delivered_requirements_survive_reconnect": 1,
     "test_direct_launch_has_a_stored_identity": 1,
     "test_each_attempt_is_a_distinct_identity": 1,
-    # 2. Busy and failed spawn
+}
+NON_DELIVERY = {  # 2. Busy and failed spawn, on the pinned statuses and phases
     "test_confirmed_non_delivery_frees_both_queues": 3,
     "test_closed_row_is_never_requeued": 3,
     "test_retry_needs_a_new_id_and_higher_revision": 1,
     "test_unkeyed_retry_needs_only_a_new_id": 1,
     "test_busy_pauses_instead_of_draining_the_queue": 1,
-    # 3. Acknowledge without resending
+}
+ACKNOWLEDGE = {  # 3. Acknowledge without resending, on the pinned statuses and phases
     "test_acknowledge_frees_queue_but_fails_requirements": 1,
     "test_acknowledge_after_a_crash_during_send": 1,
     "test_acknowledged_is_final": 1,
     "test_acknowledge_is_atomic": 1,
+}
+EXPECTED = {
+    "1. Naive live-generation join (counterexample, not T222's specified identity)": NAIVE,
+    "2. Busy or failed spawn (pinned host statuses and T222 phases)": NON_DELIVERY,
+    "3. Acknowledge without resending (pinned host statuses and T222 phases)": ACKNOWLEDGE,
 }
 
 
@@ -59,7 +66,7 @@ class Case(unittest.TestCase):
 
 
 class Requirements(Case):
-    # --- 1. Generation ---
+    # --- 1. Generation: Current is the naive live-generation counterexample ---
 
     def test_unsent_row_survives_reconnect(self):
         for rebind in (True, False):
@@ -106,6 +113,9 @@ class Requirements(Case):
         self.assertNotEqual(h.target("w")[3], h.target("other")[3])
 
     def test_each_attempt_is_a_distinct_identity(self):
+        # Before registration Current.target finds no dispatch row, so Current reads
+        # optimization_dispatch.generation directly. This shows only that the column
+        # repeats across attempts. It does not exercise Current.target.
         h = self.host()
         h.create("w")
         definition = '{"owner":"a1","input_revision":"r"}'
@@ -170,6 +180,8 @@ class Requirements(Case):
                         h.transition("w", "first", before[0], after)
 
     def test_retry_needs_a_new_id_and_higher_revision(self):
+        # Item IDs in the two tables only. The send ID check in send_with, which
+        # reports success before reaching this SQL, is not modelled.
         h = self.closed()
         for item, revision in (("first", 2), ("again", 1)):
             with self.assertRaises(sqlite3.IntegrityError):
@@ -189,6 +201,7 @@ class Requirements(Case):
 
     def test_busy_pauses_instead_of_draining_the_queue(self):
         # A busy provider must not be offered, and so close, every waiting row.
+        # The pause is a rule in the driver. The run_cloud loop is not simulated.
         h = self.closed("busy")
         self.assertIsNone(h.send("w"))
         self.assertEqual(h.state("later"), ("cloud_pending", "unsent"))
@@ -272,7 +285,7 @@ class Requirements(Case):
 
 
 class Pinned(Case):
-    """What the pinned definitions do, and the branches the drivers mirror."""
+    """How Current fails, and the Rust branches the drivers and README rely on."""
 
     def test_mirrored_rust_branches(self):
         for text, lines in {
@@ -289,7 +302,15 @@ class Pinned(Case):
             for line in lines:
                 self.assertIn(line, text)
 
-    def test_reconnect_strands_the_old_generation(self):
+    def test_unmodelled_rust_branches(self):
+        # Documented limits in README.md. Their behavior is not simulated.
+        send = d.COMMANDS[d.COMMANDS.index("pub async fn send_with("):]
+        receipt = send[send.index('Some(status) if status.starts_with("cloud_")'):]
+        self.assertIn("return Ok(());", receipt[:receipt.index("_ => bail!")])
+        self.assertLess(send.index("return Ok(());"), send.index("queue_codex("))
+        self.assertIn("drain = matches!(result, CloudTurn::Done | CloudTurn::Busy);", d.WORKER)
+
+    def test_naive_live_generation_strands_old_rows(self):
         h = self.host(Current)
         h.start("w")
         h.publish("w", "old", "pin", 1)
@@ -355,7 +376,8 @@ def method(test):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--definitions", choices=("current", "candidate"),
-                        help="show the plain test result for one set of definitions")
+                        help="show the plain test result for one driver; current uses the "
+                             "naive live-generation join for blocker 1")
     args = parser.parse_args()
     if args.definitions:
         driver = {"current": Current, "candidate": Candidate}[args.definitions]
@@ -366,13 +388,23 @@ def main():
     good = run(Pinned).wasSuccessful()
     current = run(Requirements, Current, io.StringIO())
     failed = Counter(method(test) for test, _ in current.failures)
-    for name, cases in EXPECTED.items():
-        print(f"current   fails {failed[name]}/{cases}  {name}")
-    if failed != Counter(EXPECTED) or current.errors:
+    expected = Counter()
+    for cause, tests in EXPECTED.items():
+        expected.update(tests)
+        print(cause)
+        for name, cases in tests.items():
+            print(f"  fails {failed[name]}/{cases}  {name}")
+    if failed != expected or current.errors:
         good = False
-        print("UNEXPECTED result on the pinned definitions", dict(failed))
+        print("UNEXPECTED result with the Current driver", dict(failed))
         for test, trace in current.errors:
             print(test, trace)
+    retained = run(Requirements, RetainedIdentity, io.StringIO())
+    failed = Counter(method(test) for test, _ in retained.failures)
+    separate = failed == Counter({**NON_DELIVERY, **ACKNOWLEDGE}) and not retained.errors
+    good = good and separate
+    print("with a retained identity, only 2 and 3 fail:",
+          "yes" if separate else f"NO {dict(failed)} {retained.errors}", flush=True)
     candidate = run(Requirements, Candidate)
     good = good and candidate.wasSuccessful()
     print(f"candidate passes {candidate.testsRun - len({method(t) for t, _ in candidate.failures + candidate.errors})}"
