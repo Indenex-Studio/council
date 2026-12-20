@@ -672,6 +672,7 @@ impl Store {
             )", params![id])? == 0 {
             bail!("Project missing or Claude cloud launch still in progress");
         }
+        crate::orchestration::review_outbox::retire_in(&tx, id)?;
         tx.commit()?;
         Ok(())
     }
@@ -1426,14 +1427,17 @@ impl Store {
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let project: Option<String> = tx.query_row("SELECT project_id FROM threads WHERE id=?1",
             params![id], |r| r.get(0)).optional()?;
-        if let Some(project) = project {
-            crate::optimization::admission::retire_in(&tx, &project, Some(id))?;
+        if let Some(project) = &project {
+            crate::optimization::admission::retire_in(&tx, project, Some(id))?;
         }
         let n = tx.execute(
             "DELETE FROM threads WHERE id=?1 AND NOT (cloud=1 AND backend='claude' AND status='starting' AND branch IS NOT NULL)",
             params![id],
         )?;
         if n != 1 { bail!("Thread missing or Claude cloud launch still in progress"); }
+        if let Some(project) = &project {
+            crate::orchestration::review_outbox::retire_in(&tx, project)?;
+        }
         tx.execute("DELETE FROM events WHERE owner_kind = 'thread' AND owner_id = ?1", params![id])?;
         tx.commit()?;
         Ok(())

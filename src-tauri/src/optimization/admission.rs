@@ -504,7 +504,9 @@ pub(crate) fn repair(st: &AppState) -> Result<()> {
     if st.settings().heartbeat_minutes == 0 {
         return Ok(());
     }
-    queue::repair_orphans(&mut st.store.conn())
+    let mut c = st.store.conn();
+    queue::repair_orphans(&mut c)?;
+    orchestration::review_outbox::repair_orphans(&c)
 }
 
 /// Before any supervisor can send, recover only rights that provably have

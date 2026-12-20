@@ -5,7 +5,8 @@
 //!
 //! Only a successful claim commit returns a one-use send right. Keep the
 //! ordinary admission lock through registration and repeat the normal launch
-//! gates. An intent without an authenticated receipt stays uncertain forever.
+//! gates. An intent without an authenticated receipt stays uncertain until
+//! its review thread or project is deleted, which retires it for good.
 //! Neither recovery nor reconciliation can return a send right.
 use super::review_handoff;
 use crate::{orchestration, state::AppState, store::now_ms};
@@ -420,6 +421,64 @@ pub fn reconcile_in(tx: &Transaction<'_>, token: &str, thread: &str) -> Result<b
     )? == 1)
 }
 
+/// Most rows one repair pass can retire.
+const REPAIR_LIMIT: i64 = 256;
+
+// Registration needs the owner's assigned thread with this exact objective
+// and account, and commits before any process starts. Once the last such
+// thread is gone, the intent can neither register nor have been delivered.
+const STRANDED: &str = "phase='intent' AND NOT EXISTS(
+    SELECT 1 FROM threads r WHERE r.project_id=review_outbox.project
+      AND r.account_id=review_outbox.account AND r.created_by='user-review'
+      AND r.task='Review worker '||review_outbox.task||' at '||review_outbox.head
+        ||'. Inspect this exact commit read-only and report its SHA.')";
+
+// The tables exist only after the first opted-in review.
+fn installed(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_outbox')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Release this project's stranded intents in the host's deletion
+/// transaction. Call *after* deleting the thread or project rows. The row
+/// stays as a terminal tombstone with its token, so its unique keys still
+/// prevent a second send and a late receipt cannot match it.
+pub(crate) fn retire_in(tx: &Transaction<'_>, project: &str) -> Result<()> {
+    if installed(tx)? {
+        tx.execute(
+            &format!("UPDATE review_outbox SET phase='superseded' WHERE project=? AND {STRANDED}"),
+            [project],
+        )?;
+    }
+    Ok(())
+}
+
+/// Retire intents whose review was deleted by an older version, oldest first.
+/// Live intents are skipped before the limit applies, so they cannot starve
+/// later orphans. Writes nothing when there is no orphan.
+pub(crate) fn repair_orphans(db: &Connection) -> Result<()> {
+    if !installed(db)?
+        || !db.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM review_outbox WHERE {STRANDED})"),
+            [],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(());
+    }
+    db.execute(
+        &format!(
+            "UPDATE review_outbox SET phase='superseded' WHERE id IN (
+             SELECT id FROM review_outbox WHERE {STRANDED} ORDER BY id LIMIT ?)"
+        ),
+        [REPAIR_LIMIT],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +718,73 @@ mod tests {
         let rows = outstanding(&st.store.conn(), 0)?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2.as_ref(), Some(&intent.token));
+        Ok(())
+    }
+
+    #[test]
+    fn repair_is_bounded_idempotent_and_keeps_live_intents() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let st = open(root.path());
+        let (s, ids) = fixture(&st, false)?;
+        stage(&st, &s, &ids)?;
+        let id = outstanding(&st.store.conn(), 0)?[0].0;
+        let live = claim(&st, id, |_| Ok(Some(gate(&s, &ids[0]))))?.unwrap();
+        let review = st.store.create_configured_thread(
+            &s.project,
+            "Review",
+            &live.proposal.objective(),
+            "claude",
+            &ids[0],
+            None,
+            "read_only",
+            "user",
+            "worker",
+            &live.task,
+            &json!({}),
+            true,
+            false,
+        )?;
+        let db = st.store.conn();
+        db.execute(
+            "UPDATE threads SET created_by=? WHERE id=?",
+            [orchestration::review_host::OWNER_REVIEW, &review.id],
+        )?;
+        // Rows for projects that an older version deleted. Only intents
+        // hold capacity. The other phases must not change.
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<300)
+             INSERT INTO review_outbox(project,task,head,version,slot,account,body,phase,token)
+             SELECT 'gone',i,head,1,1,account,body,'intent','gone-'||i
+             FROM n CROSS JOIN review_outbox WHERE id=?",
+            [id],
+        )?;
+        db.execute_batch(
+            "INSERT INTO review_outbox(project,task,head,version,slot,account,body,phase,token,receipt)
+             VALUES('gone','pending','h',1,1,'a','{}','pending',NULL,NULL),
+                   ('gone','registered','h',1,1,'a','{}','registered','r','r');",
+        )?;
+        let count = |phase: &str| {
+            db.query_row(
+                "SELECT count(*) FROM review_outbox WHERE phase=?",
+                [phase],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        repair_orphans(&db)?;
+        assert_eq!(count("intent")?, 45, "one pass retires at most 256 rows");
+        repair_orphans(&db)?;
+        assert_eq!(count("intent")?, 1);
+        assert_eq!(count("superseded")?, 300);
+        assert_eq!((count("pending")?, count("registered")?), (1, 1));
+        let before = db.total_changes();
+        repair_orphans(&db)?;
+        assert_eq!(db.total_changes(), before, "idempotent");
+        let token: String = db.query_row(
+            "SELECT token FROM review_outbox WHERE phase='intent'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(token, live.token);
         Ok(())
     }
 
