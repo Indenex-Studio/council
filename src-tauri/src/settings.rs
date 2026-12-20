@@ -167,6 +167,12 @@ pub struct Settings {
     /// commit, send failed reviews back for correction, and mark passed work done so dependent work
     /// starts (see projects::autopilot). Independent of `auto_approve`.
     pub autonomous_handoffs: bool,
+    /// When every local worker slot is busy, move waiting work that has never run to a Codex cloud
+    /// task instead (see projects::overflow). Off by default.
+    pub cloud_overflow: bool,
+    /// Codex cloud tasks at once per account, counting the ones already starting, running or
+    /// waiting, before overflow stops moving work to that account.
+    pub cloud_overflow_limit: u32,
 }
 
 impl Default for Settings {
@@ -224,6 +230,8 @@ impl Default for Settings {
             ui_zoom: 100,
             chunked_replies: true,
             autonomous_handoffs: false,
+            cloud_overflow: false,
+            cloud_overflow_limit: crate::projects::overflow::DEFAULT_LIMIT,
             coordinator_delegates: true,
             web_research: true,
             auto_approve: "reads".into(),
@@ -359,6 +367,9 @@ impl Settings {
         }
         if !(1..=64).contains(&self.max_workers) {
             bail!("Workers at once must be between 1 and 64");
+        }
+        if !(1..=32).contains(&self.cloud_overflow_limit) {
+            bail!("Cloud tasks per account must be between 1 and 32");
         }
         if !theme_id_ok(&self.theme) || !theme_id_ok(&self.theme_light) || !theme_id_ok(&self.theme_dark) {
             bail!("Unknown theme");

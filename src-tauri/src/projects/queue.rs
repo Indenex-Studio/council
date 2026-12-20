@@ -1,6 +1,6 @@
 //! The store owns launch identities. A wakeup only requests a fresh planner
 //! check. Never reconstruct a task, resume an old run or replay a cloud turn.
-use super::{coordinator, dispatch, queue_health::{Evidence, Pass}, worker, AppState, Sink, Thread};
+use super::{coordinator, dispatch, overflow, queue_health::{Evidence, Pass}, worker, AppState, Sink, Thread};
 use crate::optimization::{admission, notices};
 use crate::orchestration::{review_host, review_outbox::Launch};
 use serde_json::json;
@@ -121,8 +121,23 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Pass>
     let mut page = page.into_iter();
     for selection in page.by_ref() {
         next = selection.after;
-        let Some(t) = selection.worker else { continue };
-        let selected = selection.entry.as_ref();
+        let Some(mut t) = selection.worker else { continue };
+        let mut entry = selection.entry;
+        // Opt-in cloud overflow: waiting local work moves to a Codex cloud task when every
+        // local slot is busy, then takes the ordinary cloud path below.
+        if !t.cloud {
+            if let Some(moved) = overflow::offload(st, sink, &t) {
+                match admission::entry(&st.store, &moved.project_id, &moved.id) {
+                    Ok(e) => {
+                        t = moved;
+                        entry = e;
+                    }
+                    // Unreadable enrollment: the next pass sees the moved worker.
+                    Err(_) => continue,
+                }
+            }
+        }
+        let selected = entry.as_ref();
         let mut record = |ready: Option<bool>| {
             if let Some(e) = selected {
                 evidence.insert((e.task.project.clone(), e.task.id.clone(), e.generation), ready);
