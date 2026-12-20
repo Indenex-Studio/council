@@ -1,0 +1,20 @@
+{
+  "project": "one",
+  "trust_domain": "fixture",
+  "repository": "example/project",
+  "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "integration_candidate": "cccccccccccccccccccccccccccccccccccccccc",
+  "head_generation": 7,
+  "policy": "fixture policy v1",
+  "check_id": "core.test",
+  "artifact_id": "out",
+  "artifact": "artifact",
+  "clock_ms": 1797674400016,
+  "executor": "fixture",
+  "run_id": "one",
+  "executor_principal": "mock-runner-17",
+  "worker": "mock-worker",
+  "reviewer": "mock-reviewer",
+  "approver": "mock-approver"
+}

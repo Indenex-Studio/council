@@ -81,6 +81,19 @@ def prepare_sources(repo, work):
         sources[module] = local_blob(repo, commit, path, blob)
         lock = local_blob(repo, commit, "src-tauri/Cargo.lock", LOCK)
 
+    stage(work, sources, lock)
+    expected = set()
+    for group, count in COUNTS.items():
+        names = re.findall(rb"#\[test\]\s+fn (\w+)\(\)", sources[group])
+        if len(names) != count or len(set(names)) != count:
+            raise Stop("invalid_input", f"expected {count} distinct {group} tests")
+        prefix = "execution::tests::handoff" if group == "handoff" else f"{group}::tests"
+        expected.update(f"{prefix}::{name.decode()}" for name in names)
+    return lock, expected
+
+
+def stage(work, sources, lock):
+    modules = "".join(f"mod {name};\n" for name in sources)
     # Add one test-only include at the private fixture boundary. Preserve all
     # original source bytes, including the nine tests, in the same module.
     execution = sources["execution"]
@@ -91,18 +104,9 @@ def prepare_sources(repo, work):
     sources["handoff"] = (HERE / "handoff.rs").read_bytes()
     for module, data in sources.items():
         (work / f"{module}.rs").write_bytes(data)
-    (work / "lib.rs").write_text("mod execution;\nmod evidence;\nmod cloud_review;\n")
+    (work / "lib.rs").write_text(modules)
     (work / "Cargo.lock").write_bytes(lock)
     shutil.copyfile(HERE / "Cargo.toml.in", work / "Cargo.toml")
-
-    expected = set()
-    for group, count in COUNTS.items():
-        names = re.findall(rb"#\[test\]\s+fn (\w+)\(\)", sources[group])
-        if len(names) != count or len(set(names)) != count:
-            raise Stop("invalid_input", f"expected {count} distinct {group} tests")
-        prefix = "execution::tests::handoff" if group == "handoff" else f"{group}::tests"
-        expected.update(f"{prefix}::{name.decode()}" for name in names)
-    return lock, expected
 
 
 def check_lock(original, reduced):
@@ -170,11 +174,11 @@ def build(work, env, original):
     return binaries[0]
 
 
-def verify_run(result, expected):
+def verify_run(result, expected, counts=COUNTS, filtered=27):
     lines = [line for line in result.stdout.decode(errors="replace").splitlines() if line]
-    count = sum(COUNTS.values())
+    count = sum(counts.values())
     summary = (rf"test result: ok\. {count} passed; 0 failed; 0 ignored; 0 measured; "
-               r"27 filtered out; finished in \d+\.\d+s")
+               rf"{filtered} filtered out; finished in \d+\.\d+s")
     if (result.returncode or len(expected) != count or not lines or lines[0] != f"running {count} tests"
             or sorted(lines[1:-1]) != sorted(f"test {name} ... ok" for name in expected)
             or not re.fullmatch(summary, lines[-1])):
@@ -182,7 +186,7 @@ def verify_run(result, expected):
         raise Stop("tests_failed", f"exit {result.returncode}, expected all {count} named passes\n{tail}")
 
 
-def run(repo, scratch):
+def run(repo, scratch, *, prepare=prepare_sources, counts=COUNTS, filtered=27):
     start = time.monotonic()
     launched = finished = None
     try:
@@ -191,15 +195,17 @@ def run(repo, scratch):
         with tempfile.TemporaryDirectory(prefix="receipt-", dir=scratch) as directory:
             work = Path(directory).resolve()
             env = tool_environment(work)
-            original, expected = prepare_sources(repo, work)
+            original, expected = prepare(repo, work)
+            if not expected or len(expected) != sum(counts.values()):
+                raise Stop("invalid_input", "empty or incomplete test selection")
             binary = build(work, env, original)
             args = [str(binary), "--exact", "--test-threads=1", "--color=never",
                     "--format=pretty", *sorted(expected)]
             launched = time.monotonic()
             result = command(args, work, env, 30, testing=True)
             finished = time.monotonic()
-            verify_run(result, expected)
-        report = {"status": "passed", "counts": COUNTS}
+            verify_run(result, expected, counts, filtered)
+        report = {"status": "passed", "counts": counts}
     except Stop as error:
         report = {"status": error.status, "error": str(error)}
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

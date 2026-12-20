@@ -4,14 +4,14 @@ mod handoff {
     use crate::evidence as ev;
     use std::time::{Duration, UNIX_EPOCH};
 
-    const CHECK: &str = "core.test";
-    const SCOPE: ev::Scope<'static> = ev::Scope {
+    pub(super) const CHECK: &str = "core.test";
+    pub(super) const SCOPE: ev::Scope<'static> = ev::Scope {
         project: "one",
         trust_domain: "fixture",
     };
 
     // Only the controlled process's single captured output is available for reuse.
-    struct Output(Option<Vec<u8>>);
+    pub(super) struct Output(pub(super) Option<Vec<u8>>);
 
     impl ev::BlobStore for Output {
         fn read(
