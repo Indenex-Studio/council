@@ -1,6 +1,6 @@
 //! The store owns launch identities. A wakeup only requests a fresh planner
 //! check. Never reconstruct a task, resume an old run or replay a cloud turn.
-use super::{coordinator, dispatch, queue_health::Evidence, worker, AppState, Sink, Thread};
+use super::{coordinator, dispatch, queue_health::{Evidence, Pass}, worker, AppState, Sink, Thread};
 use crate::optimization::{admission, notices};
 use crate::orchestration::{review_host, review_outbox::Launch};
 use serde_json::json;
@@ -14,7 +14,7 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
 }
 
 /// Returns what this pass learned about waiting workers, for diagnostics only.
-pub(super) async fn catch_up(st: &Arc<AppState>, sink: &Sink) -> Option<Evidence> {
+pub(super) async fn catch_up(st: &Arc<AppState>, sink: &Sink) -> Option<Pass> {
     drain(st, sink, true).await
 }
 
@@ -78,21 +78,18 @@ pub(crate) async fn probe(
 ) {
     for selection in rest {
         let (Some(t), Some(e)) = (selection.worker, selection.entry) else { continue };
-        // Only its one-use claim can verify a review's consent and checkout.
-        if review_host::assigned(&t) {
-            continue;
-        }
         let registry = st.workers.lock().await;
-        if registry.contains_key(&t.id) {
-            continue;
-        }
-        if let Some(ready) = verdict(&admission::preflight_review(st, &t, Some(&e))) {
-            evidence.insert((e.task.project, e.task.id, e.generation), ready);
-        }
+        // Only its one-use claim can verify a review's consent and checkout.
+        let known = if review_host::assigned(&t) || registry.contains_key(&t.id) {
+            None
+        } else {
+            verdict(&admission::preflight_review(st, &t, Some(&e)))
+        };
+        evidence.insert((e.task.project, e.task.id, e.generation), known);
     }
 }
 
-async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Evidence> {
+async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Pass> {
     let mut cursor = st.queue_lock.lock().await;
     let enabled = st.settings().heartbeat_minutes > 0;
     if heartbeat && !enabled {
@@ -127,10 +124,12 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Evide
         let Some(t) = selection.worker else { continue };
         let selected = selection.entry.as_ref();
         let mut record = |ready: Option<bool>| {
-            if let (Some(e), Some(ready)) = (selected, ready) {
+            if let Some(e) = selected {
                 evidence.insert((e.task.project.clone(), e.task.id.clone(), e.generation), ready);
             }
         };
+        // Visited. Any path that reaches no verdict below leaves it unknown.
+        record(None);
         let review = review_host::assigned(&t);
         if review && (!enabled || selected.is_none() || t.cloud) {
             continue;
@@ -216,7 +215,7 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Evide
     if heartbeat && notices::enabled(st) {
         probe(st, page, &mut evidence).await;
     }
-    Some(evidence)
+    Some(Pass { evidence, from_head: after == Default::default(), to_tail: !full })
 }
 
 async fn start_local(st: &Arc<AppState>, sink: &Sink, t: &Thread, review: Option<Launch>) {

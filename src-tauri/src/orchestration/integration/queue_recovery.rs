@@ -361,8 +361,8 @@ async fn dispatch_health_probe_never_reserves_or_starts_ready_work() {
     let mut evidence = projects::queue_health::Evidence::new();
     projects::queue::probe(&st, page, &mut evidence).await;
     assert_eq!(evidence.len(), 2);
-    assert!(evidence[&(projects[0].clone(), ready.clone(), 0)]);
-    assert!(!evidence[&(projects[1].clone(), held, 0)]);
+    assert_eq!(evidence[&(projects[0].clone(), ready.clone(), 0)], Some(true));
+    assert_eq!(evidence[&(projects[1].clone(), held, 0)], Some(false));
     let untouched: bool = st
         .store
         .conn()
@@ -406,13 +406,43 @@ async fn heartbeat_samples_holds_and_wakes_without_consuming_them() {
             held_wakes: 1,
             ..Default::default()
         };
-        assert_eq!(state.first_page(&projects[0]), Some(&expected));
-        assert_eq!(state.first_page(&projects[1]), Some(&Default::default()));
+        assert_eq!(state.last(&projects[0]), Some(&expected));
+        assert_eq!(state.last(&projects[1]), Some(&Default::default()));
     }
     st.settings.write().unwrap().heartbeat_minutes = 0;
     heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), false).await;
     let state = st.dispatch_health.lock().unwrap();
-    assert!(state.first_page(&projects[0]).is_none(), "switched off");
+    assert!(state.last(&projects[0]).is_none(), "switched off");
+}
+
+#[tokio::test]
+async fn dispatch_health_stays_quiet_after_one_cycle_of_45_held_tasks() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let blocked = [
+        worker_row(&st, &projects[0], &account),
+        worker_row(&st, &projects[1], &account),
+    ];
+    for i in 0..45 {
+        dependent(&st, &blocked[i % 2]).await;
+    }
+    let initial = st.store.change_count();
+    // Two bounded passes cover the queue. Logging starts with the second.
+    for (tick, expected) in [0, 2, 2, 2, 2, 2, 2].into_iter().enumerate() {
+        heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), false).await;
+        let state = st.dispatch_health.lock().unwrap();
+        assert_eq!(state.lines.len(), expected, "tick {tick}: {:?}", state.lines);
+    }
+    {
+        let state = st.dispatch_health.lock().unwrap();
+        for (project, held) in projects.iter().zip([23, 22]) {
+            let health = state.last(project).unwrap();
+            assert_eq!((health.held_tasks, health.unknown_tasks), (held, 0));
+        }
+        assert!(state.lines.iter().all(|l| l.contains("\"not_visited\":0")));
+    }
+    assert_eq!(st.store.change_count(), initial);
+    assert!(st.workers.lock().await.is_empty());
 }
 
 #[tokio::test]

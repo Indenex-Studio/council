@@ -8,39 +8,132 @@ use crate::optimization::{
     notices,
 };
 use rusqlite::Connection;
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 
 /// Project, task and queue generation.
 pub(crate) type Key = (String, String, i64);
 
-/// Verdicts from one queue pass. True passed every admission check but is still
-/// waiting, false was held. A missing key was not evaluated and stays unknown.
-pub(crate) type Evidence = HashMap<Key, bool>;
+/// Workers visited by one queue pass. True passed every admission check but is
+/// still waiting, false was held and None was visited without reaching a verdict.
+/// A missing key was not visited.
+pub(crate) type Evidence = HashMap<Key, Option<bool>>;
+
+/// One bounded page of the global queue, and whether it touched either end.
+pub(crate) struct Pass {
+    pub evidence: Evidence,
+    pub from_head: bool,
+    pub to_tail: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Verdict {
+    Ready { since: i64 },
+    Held,
+    Unknown,
+}
+
+/// What the latest visit found, and when. Later passes may look elsewhere.
+struct Visit {
+    verdict: Verdict,
+    pass: u64,
+    at: i64,
+}
+
+/// Totals over one complete project scan.
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+pub(crate) struct Total {
+    #[serde(flatten)]
+    pub health: DispatchHealth,
+    /// Ready when last visited, but not checked again by the sampling pass.
+    pub ready_at_last_visit: usize,
+    /// Age at that visit. It does not grow until another visit confirms it.
+    pub oldest_last_visit_age_ms: Option<i64>,
+    /// Never visited, for example queued behind the current position.
+    pub not_visited: usize,
+}
+
+impl Total {
+    fn add(&mut self, page: Total) {
+        let (sum, h) = (&mut self.health, page.health);
+        sum.ready_but_idle += h.ready_but_idle;
+        sum.oldest_eligible_age_ms = sum.oldest_eligible_age_ms.max(h.oldest_eligible_age_ms);
+        sum.held_tasks += h.held_tasks;
+        sum.unknown_tasks += h.unknown_tasks;
+        sum.recovery_holds += h.recovery_holds;
+        sum.unacknowledged_wakes += h.unacknowledged_wakes;
+        sum.held_wakes += h.held_wakes;
+        sum.unknown_wakes += h.unknown_wakes;
+        sum.restart_gaps += h.restart_gaps;
+        self.ready_at_last_visit += page.ready_at_last_visit;
+        self.oldest_last_visit_age_ms = self.oldest_last_visit_age_ms.max(page.oldest_last_visit_age_ms);
+        self.not_visited += page.not_visited;
+    }
+
+    /// Drop what moves with time or coverage alone, leaving comparable counts.
+    fn comparable(mut self) -> Self {
+        self.health.ready_but_idle += std::mem::take(&mut self.ready_at_last_visit);
+        self.health.oldest_eligible_age_ms = None;
+        self.oldest_last_visit_age_ms = None;
+        self.not_visited = 0;
+        self
+    }
+}
 
 #[derive(Default)]
 struct Progress {
     scan: Option<Scan>,
-    /// Position in the current scan and the last counts seen at each position.
-    page: usize,
-    seen: Vec<DispatchHealth>,
+    total: Total,
+    /// Comparable counts from the last complete scan.
+    last: Total,
     unavailable: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
-    ready_since: HashMap<Key, i64>,
+    visits: HashMap<Key, Visit>,
+    pass: u64,
+    cycle_start: u64,
+    /// The queue was read from head to tail since the history began.
+    covered: bool,
     projects: HashMap<String, Progress>,
+    #[cfg(test)]
+    pub(crate) lines: Vec<String>,
 }
 
 impl State {
-    /// A clock survives only while consecutive passes find the same queue
-    /// generation ready. A hold or an unevaluated pass restarts it.
-    fn observe(&mut self, evidence: &Evidence, now: i64) {
-        self.ready_since = evidence
-            .iter()
-            .filter(|(_, ready)| **ready)
-            .map(|(key, _)| (key.clone(), self.ready_since.get(key).copied().unwrap_or(now)))
-            .collect();
+    /// A ready clock survives passes that did not visit the worker. A visit that
+    /// finds anything else, or another queue generation, restarts it.
+    fn observe(&mut self, pass: Pass, now: i64) {
+        self.pass += 1;
+        if pass.from_head {
+            self.cycle_start = self.pass;
+        }
+        for (key, ready) in pass.evidence {
+            let verdict = match (ready, self.visits.get(&key).map(|v| v.verdict)) {
+                (Some(true), Some(Verdict::Ready { since })) => Verdict::Ready { since },
+                (Some(true), _) => Verdict::Ready { since: now },
+                (Some(false), _) => Verdict::Held,
+                (None, _) => Verdict::Unknown,
+            };
+            self.visits.insert(key, Visit { verdict, pass: self.pass, at: now });
+        }
+        if pass.to_tail && self.cycle_start > 0 {
+            self.covered = true;
+            // Anything a whole cycle missed is no longer waiting.
+            let start = self.cycle_start;
+            self.visits.retain(|_, v| v.pass >= start);
+        }
+    }
+
+    /// The pass stopped early. Nothing about the queue can be carried over.
+    fn lose_history(&mut self) {
+        self.visits.clear();
+        self.cycle_start = 0;
+        self.covered = false;
+        for p in self.projects.values_mut() {
+            p.scan = None;
+            p.total = Total::default();
+        }
     }
 
     fn page(
@@ -49,56 +142,65 @@ impl State {
         project: &str,
         now: i64,
         coordinator: Coordinator,
-        evidence: &Evidence,
-    ) -> rusqlite::Result<DispatchHealth> {
-        let ready_since = &self.ready_since;
-        self.projects
+    ) -> rusqlite::Result<Total> {
+        let (visits, pass) = (&self.visits, self.pass);
+        // T244 has one unknown bucket. Count the two separate cases here.
+        let (stale, unvisited, age) = (Cell::new(0), Cell::new(0), Cell::new(None));
+        let mut health = self
+            .projects
             .entry(project.to_owned())
             .or_default()
             .scan
             .get_or_insert_with(|| Scan::new(project))
             .page(db, now, coordinator, |project, id, generation| {
-                let key = (project.to_owned(), id.to_owned(), generation);
-                match (ready_since.get(&key), evidence.get(&key)) {
-                    (Some(&since_ms), _) => Eligibility::Ready { since_ms },
-                    (None, Some(_)) => Eligibility::Held,
-                    (None, None) => Eligibility::Unknown,
+                let Some(visit) = visits.get(&(project.to_owned(), id.to_owned(), generation)) else {
+                    unvisited.set(unvisited.get() + 1);
+                    return Eligibility::Unknown;
+                };
+                match visit.verdict {
+                    Verdict::Ready { since } if visit.pass == pass => Eligibility::Ready { since_ms: since },
+                    Verdict::Ready { since } => {
+                        stale.set(stale.get() + 1);
+                        age.set(age.get().max(Some(visit.at.saturating_sub(since).max(0))));
+                        Eligibility::Unknown
+                    }
+                    Verdict::Held => Eligibility::Held,
+                    Verdict::Unknown => Eligibility::Unknown,
                 }
-            })
+            })?;
+        health.unknown_tasks -= stale.get() + unvisited.get();
+        Ok(Total {
+            health,
+            ready_at_last_visit: stale.get(),
+            oldest_last_visit_age_ms: age.get(),
+            not_visited: unvisited.get(),
+        })
     }
 
-    /// The line to log, if these counts changed. Ages always move, so they are
-    /// reported but never count as a change.
-    fn report(&mut self, project: &str, sample: rusqlite::Result<DispatchHealth>) -> Option<String> {
+    /// The line to log once a complete scan differs from the previous one.
+    fn report(&mut self, project: &str, sample: rusqlite::Result<Total>) -> Option<String> {
         let p = self.projects.entry(project.to_owned()).or_default();
-        let Ok(mut health) = sample else {
+        let Ok(page) = sample else {
             return (!std::mem::replace(&mut p.unavailable, true)).then(|| "unavailable".into());
         };
         p.unavailable = false;
-        let line = serde_json::to_string(&health).ok();
-        let (page, more) = (p.page, health.more);
-        health.oldest_eligible_age_ms = None;
-        let changed = match p.seen.get_mut(page) {
-            Some(last) => std::mem::replace(last, health) != p.seen[page],
-            None => {
-                let noteworthy = health != DispatchHealth::default();
-                p.seen.push(health);
-                noteworthy
-            }
-        };
+        let more = page.health.more;
+        p.total.add(page);
         if more {
-            p.page += 1;
-        } else {
-            p.seen.truncate(page + 1);
-            p.page = 0;
-            p.scan = None;
+            return None;
         }
+        p.scan = None;
+        let total = std::mem::take(&mut p.total);
+        let line = serde_json::to_string(&total).ok();
+        let total = total.comparable();
+        let changed = total != p.last;
+        p.last = total;
         line.filter(|_| changed)
     }
 
     #[cfg(test)]
-    pub(crate) fn first_page(&self, project: &str) -> Option<&DispatchHealth> {
-        self.projects.get(project)?.seen.first()
+    pub(crate) fn last(&self, project: &str) -> Option<&DispatchHealth> {
+        self.projects.get(project).map(|p| &p.last.health)
     }
 }
 
@@ -141,9 +243,9 @@ async fn seat(st: &AppState, project: &str) -> Coordinator {
     if held { Coordinator::Held } else { Coordinator::Available }
 }
 
-/// One page per project on the existing heartbeat. Missing evidence (the pass
-/// stopped early) makes every candidate unknown and restarts the clocks.
-pub(super) async fn sample(st: &AppState, projects: &[Project], now: i64, evidence: Option<Evidence>) {
+/// One page per project on the existing heartbeat. Nothing is read until the
+/// queue pass has covered the whole queue once, so a first sample is complete.
+pub(super) async fn sample(st: &AppState, projects: &[Project], now: i64, pass: Option<Pass>) {
     let mut seats = Vec::with_capacity(projects.len());
     let enabled = notices::enabled(st);
     if enabled {
@@ -157,13 +259,25 @@ pub(super) async fn sample(st: &AppState, projects: &[Project], now: i64, eviden
         *state = State::default();
         return;
     }
-    let evidence = evidence.unwrap_or_default();
-    state.observe(&evidence, now);
     state.projects.retain(|id, _| projects.iter().any(|p| p.id == *id));
+    let available = pass.is_some();
+    match pass {
+        Some(pass) => state.observe(pass, now),
+        None => state.lose_history(),
+    }
+    if available && !state.covered {
+        return;
+    }
     for (p, seat) in projects.iter().zip(seats) {
-        let page = state.page(&st.store.conn(), &p.id, now, seat, &evidence);
+        let page = if available {
+            state.page(&st.store.conn(), &p.id, now, seat)
+        } else {
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        };
         if let Some(line) = state.report(&p.id, page) {
             eprintln!("council: dispatch health {line}");
+            #[cfg(test)]
+            state.lines.push(line);
         }
     }
 }
@@ -197,46 +311,54 @@ mod tests {
         (p.id, keys)
     }
 
+    fn pass(evidence: impl IntoIterator<Item = (Key, Option<bool>)>, from_head: bool, to_tail: bool) -> Pass {
+        Pass { evidence: evidence.into_iter().collect(), from_head, to_tail }
+    }
+
     #[test]
-    fn ready_clock_needs_consecutive_passes_on_one_generation() {
+    fn ready_clock_survives_unvisited_passes_without_claiming_freshness() {
         let store = Store::in_memory().unwrap();
         let (project, keys) = queue(&store, 1);
         let key = &keys[0];
         let mut state = State::default();
-        let mut pass = |now, evidence: Evidence| {
-            state.observe(&evidence, now);
-            let health = state.page(&store.conn(), &project, now, Coordinator::Unknown, &evidence).unwrap();
-            let counts = (health.ready_but_idle, health.held_tasks, health.unknown_tasks);
-            let age = health.oldest_eligible_age_ms;
-            state.report(&project, Ok(health));
-            (counts, age)
+        let mut step = |now, visit: Option<Option<bool>>, from_head| {
+            state.observe(pass(visit.map(|v| (key.clone(), v)), from_head, !from_head), now);
+            let t = state.page(&store.conn(), &project, now, Coordinator::Unknown).unwrap();
+            let counts = (t.health.ready_but_idle, t.ready_at_last_visit, t.health.held_tasks, t.health.unknown_tasks, t.not_visited);
+            let ages = (t.health.oldest_eligible_age_ms, t.oldest_last_visit_age_ms);
+            state.report(&project, Ok(t));
+            (counts, ages)
         };
-        let ready = || Evidence::from([(key.clone(), true)]);
-        assert_eq!(pass(100, ready()), ((1, 0, 0), Some(0)));
-        assert_eq!(pass(160, ready()), ((1, 0, 0), Some(60)));
-        assert_eq!(pass(200, Evidence::from([(key.clone(), false)])), ((0, 1, 0), None));
-        assert_eq!(pass(300, ready()), ((1, 0, 0), Some(0)), "a hold restarts the clock");
-        assert_eq!(pass(400, Evidence::new()), ((0, 0, 1), None), "unevaluated is never ready");
-        assert_eq!(pass(500, ready()), ((1, 0, 0), Some(0)), "lost history restarts the clock");
-        let stale = (key.0.clone(), key.1.clone(), 1);
-        assert_eq!(pass(600, Evidence::from([(stale, true)])), ((0, 0, 1), None), "another generation");
+        assert_eq!(step(50, None, true), ((0, 0, 0, 0, 1), (None, None)), "not visited");
+        assert_eq!(step(60, Some(None), false), ((0, 0, 0, 1, 0), (None, None)), "evaluated, unknown");
+        assert_eq!(step(100, Some(Some(true)), true), ((1, 0, 0, 0, 0), (Some(0), None)));
+        assert_eq!(step(160, Some(Some(true)), true), ((1, 0, 0, 0, 0), (Some(60), None)));
+        assert_eq!(step(200, None, false), ((0, 1, 0, 0, 0), (None, Some(60))), "last visit only");
+        assert_eq!(step(300, Some(Some(true)), true), ((1, 0, 0, 0, 0), (Some(200), None)), "clock kept");
+        assert_eq!(step(400, Some(Some(false)), true), ((0, 0, 1, 0, 0), (None, None)));
+        assert_eq!(step(500, Some(Some(true)), true), ((1, 0, 0, 0, 0), (Some(0), None)), "hold restarts it");
+        store.conn().execute("UPDATE optimization_work_queue SET generation=1", []).unwrap();
+        assert_eq!(step(600, Some(Some(true)), true), ((0, 0, 0, 0, 1), (None, None)), "another generation");
     }
 
     #[test]
-    fn each_project_keeps_its_own_scan_position() {
+    fn each_project_compares_only_complete_scans() {
         let store = Store::in_memory().unwrap();
         let (large, keys) = queue(&store, 33);
         let (small, other) = queue(&store, 1);
-        let evidence: Evidence = keys.into_iter().chain(other).map(|key| (key, false)).collect();
         let mut state = State::default();
+        state.observe(pass(keys.into_iter().chain(other).map(|k| (k, Some(false))), true, true), 1);
         let before = store.change_count();
-        for (held, more) in [(32, true), (1, false), (32, true)] {
-            for (project, expected) in [(&large, (held, more)), (&small, (1, false))] {
-                let health = state.page(&store.conn(), project, 1, Coordinator::Unknown, &evidence).unwrap();
-                assert_eq!((health.held_tasks, health.more), expected);
-                state.report(project, Ok(health));
+        let mut lines = vec![];
+        for _ in 0..4 {
+            for project in [&large, &small] {
+                let page = state.page(&store.conn(), project, 1, Coordinator::Unknown);
+                lines.push(state.report(project, page).is_some());
             }
         }
+        assert_eq!(lines, [false, true, true, false, false, false, false, false]);
+        assert_eq!(state.last(&large).unwrap().held_tasks, 33);
+        assert_eq!(state.last(&small).unwrap().held_tasks, 1);
         assert_eq!(store.change_count(), before, "read only");
     }
 
@@ -245,18 +367,18 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let (project, keys) = queue(&store, 1);
         let mut state = State::default();
-        let mut pass = |now, evidence: Evidence| {
-            state.observe(&evidence, now);
-            let page = state.page(&store.conn(), &project, now, Coordinator::Unknown, &evidence);
+        let mut step = |now, ready| {
+            state.observe(pass([(keys[0].clone(), Some(ready))], true, true), now);
+            let page = state.page(&store.conn(), &project, now, Coordinator::Unknown);
             state.report(&project, page)
         };
-        let line = pass(100, Evidence::from([(keys[0].clone(), true)])).unwrap();
+        let line = step(100, true).unwrap();
         assert!(line.contains("\"ready_but_idle\":1"), "{line}");
         assert!(!line.contains("private") && !line.contains(&keys[0].0) && !line.contains(&keys[0].1));
-        assert!(pass(200, Evidence::from([(keys[0].clone(), true)])).is_none(), "only the age moved");
-        assert!(pass(300, Evidence::from([(keys[0].clone(), false)])).is_some());
+        assert!(step(200, true).is_none(), "only the age moved");
+        assert!(step(300, false).is_some());
 
-        assert!(state.report("quiet", Ok(DispatchHealth::default())).is_none());
+        assert!(state.report("quiet", Ok(Total::default())).is_none());
         let error = || Err(rusqlite::Error::InvalidColumnName("private-column".into()));
         assert_eq!(state.report(&project, error()).as_deref(), Some("unavailable"));
         assert!(state.report(&project, error()).is_none(), "reported once");
