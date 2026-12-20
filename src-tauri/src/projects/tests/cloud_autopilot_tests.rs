@@ -2,11 +2,11 @@
 //! locally, a failure goes back to the same cloud session, the corrected push is reviewed again,
 //! and a pass marks it done. Claude Code cloud sessions are left to the user with one note.
 use super::*;
-use crate::store::CloudMonitor;
+use crate::store::{now_ms, CloudMonitor};
 use std::fs;
 
 fn completed_turn(st: &AppState, t: &Thread) {
-    let monitor = CloudMonitor { state: "completed".into(), ..Default::default() };
+    let monitor = CloudMonitor { state: "completed".into(), since: now_ms(), last_event: Some(now_ms()), ..Default::default() };
     st.store
         .conn()
         .execute(
@@ -104,8 +104,16 @@ async fn codex_cloud_worker_is_reviewed_corrected_and_completed() {
     assert!(followups[0].status.as_deref().is_some_and(|s| s.starts_with("cloud_")), "{:?}", followups[0].status);
     st.workers.lock().await.remove(&t.id);
 
-    // The corrected push is reviewed again by a fresh reviewer and its pass completes the worker.
+    // While the correction is still queued for the cloud session, a completed turn is not
+    // settled: the queued follow-up starts a new turn, so nothing is reviewed or completed.
     let second = push(root, &work, "fix");
+    completed_turn(&st, &t);
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert_eq!(reviewers(&st, &t).len(), 1, "a pending follow-up holds the handoff");
+
+    // The follow-up is delivered and its turn completes: the corrected push is reviewed again by
+    // a fresh reviewer and its pass completes the worker.
+    st.store.conn().execute("UPDATE thread_items SET status='cloud_sent' WHERE id=?1", [&followups[0].id]).unwrap();
     completed_turn(&st, &t);
     autopilot::advance(&st, &sink, &t.id).await;
     let started = reviewers(&st, &t);

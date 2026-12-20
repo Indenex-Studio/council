@@ -222,6 +222,19 @@ fn cloud_turn_completed(t: &Thread) -> bool {
     t.cloud_monitor.as_ref().is_some_and(|m| m.state == "completed" && m.recovery.is_none())
 }
 
+/// The cloud task is still settled in the same completed turn as `seen`: idle, completed, the
+/// same generation and turn, and no follow-up queued or in flight (a completed turn drains the
+/// next queued message at once, which would start a new turn on top of the reviewed head).
+fn cloud_settled(st: &AppState, seen: &Thread) -> Result<bool> {
+    let now = st.store.thread(&seen.id)?;
+    let turn = |t: &Thread| t.cloud_monitor.as_ref().map(|m| (m.since, m.last_event));
+    Ok(now.status == "idle"
+        && cloud_turn_completed(&now)
+        && now.generation == seen.generation
+        && turn(&now) == turn(seen)
+        && st.store.cloud_head(&seen.id)?.is_none())
+}
+
 /// The worker a reviewer started by this module reviews: from its task facts, or from the step
 /// that started it when routing evidence was unavailable and it launched on CLI defaults.
 pub(crate) fn review_target(st: &AppState, t: &Thread) -> Option<String> {
@@ -253,8 +266,7 @@ fn local_facts(st: &AppState, t: &Thread) -> Result<Facts> {
 /// A Codex cloud worker's facts: its pushed branch on GitHub. It counts as idle only once its
 /// remote turn has completed; uncommitted remote work is invisible, so it is never "dirty".
 async fn cloud_facts(st: &AppState, t: &Thread) -> Result<Facts> {
-    let idle = t.status == "idle" && cloud_turn_completed(t);
-    if !idle {
+    if !cloud_settled(st, t)? {
         return facts_at(st, t, false, String::new(), false, false);
     }
     let project = st.store.project(&t.project_id)?;
@@ -267,6 +279,10 @@ async fn cloud_facts(st: &AppState, t: &Thread) -> Result<Facts> {
     let path = format!("repos/{repo}/compare/{base}...{head}");
     let ahead_by = crate::github::gh(st, &["api", &path, "-q", ".ahead_by"].map(String::from)).await?;
     let ahead = ahead_by.trim().parse::<u64>().context("Unexpected GitHub comparison")? > 0;
+    // A follow-up may have started a new turn during the GitHub requests.
+    if !cloud_settled(st, t)? {
+        return facts_at(st, t, false, String::new(), false, false);
+    }
     facts_at(st, t, true, head, ahead, false)
 }
 
@@ -377,6 +393,10 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 if !claim(st, &t.id, &head, &action, None)? {
                     continue;
                 }
+                if t.cloud && !cloud_settled(st, t)? {
+                    release(st, &t.id, &head, &action);
+                    return Ok(());
+                }
                 match start_reviewer(st, sink, &project, t, &head, &account).await {
                     Ok(reviewer) => {
                         set_detail(st, &t.id, &head, &action, &reviewer.id);
@@ -415,6 +435,11 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         }
         Step::Done => {
             if claim(st, &t.id, &head, "done", None)? {
+                // Never stop a cloud task that started another turn after its head was read.
+                if t.cloud && !cloud_settled(st, t)? {
+                    release(st, &t.id, &head, "done");
+                    return Ok(());
+                }
                 // The owner path skips the review gate for workers outside the queue. Check the
                 // same evidence publication does (current head, invalidation, visual sign-off).
                 let gate = super::publication::completion_gate(st, t).await.and_then(|commit| {
