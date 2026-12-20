@@ -80,7 +80,7 @@ utilization. It is the first thing Workstream E (throughput) should take on.
    never retried. The hold check and the start race with autopilot steps (reviewer starts and
    corrections) that run outside the queue lock. The baseline submits the graph before opening
    slots to stay deterministic.
-3. ~~**A crashed worker is not resumed by itself.**~~ Fixed: with autonomous handoffs on, a
+3. **Fixed: a crashed worker was not resumed by itself.** With autonomous handoffs on, a
    crashed local edit worker is resumed by itself after a backoff (15 s, then 30 s), within the
    planner's retry budget (`max_retries`: 1 for balanced/performance, 2 for quality, 0 for
    conservation), `max_workers`, and a hard cap of `CRASH_RESUMES` (2) per commit and
