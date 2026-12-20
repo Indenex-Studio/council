@@ -77,8 +77,10 @@ fn prepare(spec: &LaunchSpec, prompt: &Prompt) -> Result<(CommandPlan, String)> 
             let pos = cmd.args.len() - 1 - usize::from(spec.resume.is_some());
             for path in prompt.images.iter().rev() {
                 std::fs::File::open(path)?;
-                cmd.args.insert(pos, path.as_os_str().to_owned());
-                cmd.args.insert(pos, "--image".into());
+                // Fresh exec's variadic --image would also consume the stdin "-".
+                let mut arg = OsString::from("--image=");
+                arg.push(path);
+                cmd.args.insert(pos, arg);
             }
             prompt.body().to_owned()
         }
@@ -268,7 +270,9 @@ pub(crate) mod tests {
             spec.resume = resume.clone();
             let (plan, stdin) = prepare(&spec, &prompt).unwrap();
             assert_eq!(stdin, "(image)");
-            assert!(plan.args.windows(2).any(|w| w[0] == "--image" && w[1] == path.as_os_str()));
+            let mut image = OsString::from("--image=");
+            image.push(&path);
+            assert!(plan.args.contains(&image));
             assert_eq!(plan.args.last().unwrap(), "-");
             let mut spec = spec_for("claude".into(), BackendKind::Claude, dir.path());
             spec.resume = resume;
@@ -279,6 +283,50 @@ pub(crate) mod tests {
             let literal = "[[council-image:/arbitrary/file]]";
             assert_eq!(prepare(&spec, &literal.into()).unwrap().1, literal);
         }
+    }
+
+    #[tokio::test]
+    async fn codex_image_arguments_keep_paths_session_and_stdin_distinct() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/fake_image_seat.py");
+        let paths = [
+            dir.path().join("one = 1.png"),
+            dir.path().join(std::ffi::OsStr::from_bytes(b"two-\xff.png")),
+        ];
+        for (i, path) in paths.iter().enumerate() {
+            std::fs::write(path, [i as u8]).unwrap();
+        }
+        let mut spec = spec_for(fake.into(), BackendKind::Codex, dir.path());
+        let mut expected = Vec::new();
+        for resume in [None, Some("session")] {
+            spec.resume = resume.map(str::to_owned);
+            for count in 1..=2 {
+                let text = if count == 1 { "" } else { "compare\nboth images" };
+                let prompt = Prompt { text: text.into(), images: paths[..count].to_vec() };
+                let (cmd, _) = prepare(&spec, &prompt).unwrap();
+                let mut tail = Vec::new();
+                for path in &prompt.images {
+                    let mut flag = OsString::from("--image=");
+                    flag.push(path);
+                    tail.push(flag);
+                }
+                tail.extend(resume.map(OsString::from));
+                tail.push("-".into());
+                assert!(cmd.args.ends_with(&tail), "{:?}", cmd.args);
+                let out = run_prompt(&spec, &prompt, CancellationToken::new(), Duration::from_secs(5), |_, _| {})
+                    .await.unwrap();
+                assert_eq!(out.status, TurnStatus::Done, "{out:?}");
+                expected.push(serde_json::json!({
+                    "paths": prompt.images.iter().map(|p| p.as_os_str().as_bytes()).collect::<Vec<_>>(),
+                    "positionals": if resume.is_some() { vec!["session", "-"] } else { vec!["-"] },
+                    "stdin": if count == 1 { "(image)\n" } else { "compare\nboth images\n" },
+                }));
+            }
+        }
+        let log = std::fs::read_to_string(dir.path().join("codex-input.jsonl")).unwrap();
+        let actual: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(actual, expected);
     }
 
     fn sample(name: &str) -> String {

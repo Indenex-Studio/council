@@ -963,9 +963,17 @@ mod tests {
         settle(&st, &id).await;
         let seats = st.store.seats(&id).unwrap();
         assert_eq!(seats.iter().filter(|s| s.role == "group").count(), 2);
+        let pair = "[\"47494638396131\", \"47494638396132\"]\n";
         for seat in seats.iter().filter(|s| s.role == "group") {
-            assert_eq!(received(&seat.id), "[\"47494638396131\", \"47494638396132\"]\n");
+            assert_eq!(received(&seat.id), pair);
         }
+        let codex = seats.iter().find(|s| s.role == "group" && s.backend == "codex").unwrap();
+        group_summarize(st.clone(), sink, id.clone(), codex.account_id.clone()).await.unwrap();
+        settle(&st, &id).await;
+        assert_eq!(received(&codex.id), pair.repeat(2));
+        let messages = st.store.messages(&id).unwrap();
+        let summary = messages.last().unwrap();
+        assert_eq!((summary.speaker.as_str(), summary.status.as_str()), ("summary", "done"));
     }
 
     #[tokio::test]
