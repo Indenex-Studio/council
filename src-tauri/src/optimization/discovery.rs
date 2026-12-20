@@ -645,6 +645,7 @@ impl Profile {
                         "javascript",
                         "svelte",
                         "tauri",
+                        "astro",
                         "dotnet",
                         "csharp",
                         "godot",
@@ -1057,6 +1058,41 @@ fn decide(saved: &Value, event: Refresh<'_>) -> Value {
     state["profile"] = candidate.clone();
     state["held"] = Value::Null;
     json!({"action":action,"reason":reason,"state":state})
+}
+
+const MAX_REFRESH_PAGE: usize = 16;
+
+/// Pure rollout over a stable, caller-ordered project list. Start with a null
+/// cursor. Visit at most min(limit, 16) rows, including deferred and unchanged
+/// ones. A new catalog or format restarts the pass. Only writes include `state`.
+/// Finish requested discoveries against the latest saved state before committing
+/// the page and its `next` cursor together. Null `next` ends the pass. Revisit
+/// deferred rows on activation or the next pass. Restart if list order changes.
+pub fn refresh_page(rows: &[(&Value, Refresh<'_>)], cursor: &Value, limit: usize) -> Value {
+    let start = if cursor["version"] == VERSION && cursor["catalog_version"] == CATALOG_VERSION {
+        cursor["offset"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+    } else {
+        0
+    }
+    .min(rows.len());
+    let end = start
+        .saturating_add(limit.min(MAX_REFRESH_PAGE))
+        .min(rows.len());
+    let mut decisions = Vec::with_capacity(end - start);
+    for (i, &(saved, event)) in rows[start..end].iter().enumerate() {
+        let mut decision = decide(saved, event);
+        decision["index"] = json!(start + i);
+        decisions.push(decision);
+    }
+    let next = (end < rows.len()).then(|| {
+        json!({
+            "version":VERSION, "catalog_version":CATALOG_VERSION, "offset":end
+        })
+    });
+    json!({"decisions":decisions,"next":next})
 }
 #[cfg(test)]
 mod tests {
@@ -1596,5 +1632,89 @@ mod tests {
             assert_eq!(result["action"], "defer");
             assert_eq!(result["state"], saved);
         }
+    }
+
+    #[test]
+    fn rollout_resumes_past_deferred_rows_and_writes_each_upgrade_once() {
+        let f = Fixture::new();
+        f.put("package.json", r#"{"dependencies":{"astro":"^5"}}"#);
+        let saved =
+            json!({"profile":discover_with_catalog(&f.0, 1), "overrides":{"build":"manual"}});
+        let current = discover(&f.0);
+        let mut rows = [
+            (&saved, Refresh::Inactive),
+            (&saved, Refresh::Offline),
+            (&saved, Refresh::Catalog),
+        ];
+        let first = refresh_page(&rows, &Value::Null, 2);
+        assert_eq!(
+            first["decisions"],
+            json!([
+                {"index":0,"action":"defer","reason":"inactive"},
+                {"index":1,"action":"defer","reason":"offline"}
+            ])
+        );
+        let cursor: Value = serde_json::from_str(&first["next"].to_string()).unwrap();
+        let pending = refresh_page(&rows, &cursor, 2);
+        assert_eq!(pending["decisions"][0]["index"], 2);
+        assert_eq!(pending["decisions"][0]["action"], "discover");
+        assert!(pending["next"].is_null());
+
+        // A user edit between planning and adoption must win.
+        let mut edited = saved.clone();
+        edited["overrides"]["build"] = json!("edited");
+        rows[2] = (&edited, Refresh::Active(Some(&current)));
+        let completed = refresh_page(&rows, &cursor, 2);
+        let applied = &completed["decisions"][0];
+        assert_eq!(applied["action"], "refresh");
+        assert_eq!(applied["state"]["overrides"], edited["overrides"]);
+        rows[2] = (&applied["state"], Refresh::Catalog);
+
+        // Deferred projects become eligible later. Replaying the adopted
+        // project requires neither a write nor another discovery.
+        rows[0].1 = Refresh::Catalog;
+        rows[1].1 = Refresh::Catalog;
+        let retry = refresh_page(&rows, &Value::Null, 3);
+        for (i, row) in rows.iter_mut().enumerate().take(2) {
+            assert_eq!(retry["decisions"][i]["action"], "discover");
+            row.1 = Refresh::Active(Some(&current));
+        }
+        let catch_up = refresh_page(&rows, &Value::Null, 3);
+        assert_eq!(catch_up["decisions"][2]["action"], "unchanged");
+        assert!(catch_up["decisions"][2].get("state").is_none());
+        for (i, row) in rows.iter_mut().enumerate().take(2) {
+            let upgraded = &catch_up["decisions"][i]["state"];
+            assert_eq!(upgraded["profile"], current);
+            assert_eq!(upgraded["overrides"], saved["overrides"]);
+            *row = (upgraded, Refresh::Catalog);
+        }
+        let replay = refresh_page(&rows, &Value::Null, 3);
+        for result in replay["decisions"].as_array().unwrap() {
+            assert_eq!(result["action"], "unchanged");
+            assert!(result.get("state").is_none());
+        }
+    }
+
+    #[test]
+    fn rollout_hard_cap_and_cursor_are_catalog_scoped() {
+        let rows = [(&Value::Null, Refresh::Catalog); MAX_REFRESH_PAGE + 1];
+        let first = refresh_page(&rows, &Value::Null, usize::MAX);
+        assert_eq!(
+            first["decisions"].as_array().unwrap().len(),
+            MAX_REFRESH_PAGE
+        );
+        let last = refresh_page(&rows, &first["next"], usize::MAX);
+        assert_eq!(last["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(last["decisions"][0]["index"], MAX_REFRESH_PAGE);
+        assert!(last["next"].is_null());
+        let mut stale = first["next"].clone();
+        stale["catalog_version"] = json!(CATALOG_VERSION - 1);
+        let restarted = refresh_page(&rows, &stale, 1);
+        assert_eq!(restarted["decisions"][0]["index"], 0);
+        assert_eq!(
+            refresh_page(&[], &first["next"], 1),
+            json!({"decisions":[],"next":null})
+        );
+        assert_eq!(refresh_page(&rows, &Value::Null, 0)["decisions"], json!([]));
     }
 }
