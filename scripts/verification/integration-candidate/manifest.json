@@ -1,0 +1,13 @@
+{
+  "t208_commit": "a9df37bc431aa19351099d81f505859add44f72c",
+  "studio_main_commit": "c3c98b56ace85d2be12d2ef9e172ea5fa4e88a34",
+  "merge_base": "5e27a567649e5e0b0af1f81963b48d8fab366190",
+  "t184_reference_commit": "376bacc8cbf8216fd12da9853f646bd17f46d5ac",
+  "candidate_tree": "385db68ae4b73be71bec5010d9935b480f521e1c",
+  "patch": "combined.patch",
+  "patch_sha256": "662afbe709e4f054d360dc3b2ff28d675f9b1fed101c928714f9c9b472a90e7d",
+  "selector_file": "selectors.txt",
+  "selector_count": 13,
+  "source_files": 262,
+  "changed_files": 46
+}
