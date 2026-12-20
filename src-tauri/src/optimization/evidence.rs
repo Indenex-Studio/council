@@ -1,5 +1,7 @@
 //! Observation-only verification v1. No repository operations, execution or persistent storage.
-//! The integrator supplies authenticated policy, runs and approvals separately from the wire.
+//! Wire reference T199 at 8190d326fa1348724210f754a79a8094839ee63b.
+//! The caller binds one current run per check and supplies separate aggregate approval.
+//! Equivalent older components stay local. Cost gates artifact reuse, never proof of failure.
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -421,7 +423,7 @@ struct Check<'a> {
     artifacts: BTreeSet<&'a str>,
 }
 
-fn checks(plan: &Value) -> Option<BTreeMap<&str, Check<'_>>> {
+fn plan_checks(plan: &Value) -> Option<BTreeMap<&str, Check<'_>>> {
     if !shape(
         plan,
         "schema_version repository source_revision base_revision
@@ -595,6 +597,7 @@ impl Check<'_> {
         result: &ResultDoc,
         trust: &Trust<'_>,
         components: &BTreeMap<String, String>,
+        read_artifacts: bool,
         cache: &mut BlobCache<impl BlobStore>,
     ) -> Result<String, Rejection> {
         use Rejection::*;
@@ -625,32 +628,31 @@ impl Check<'_> {
         {
             return Err(Missing("No independent executor attestation"));
         }
-        if !(result.start <= trust.now && trust.now < result.end) {
-            return Err(Invalid("Result outside validity interval"));
-        }
-        let inputs = trust
-            .inputs
-            .get(id)
-            .ok_or(Missing("No independent recipe inputs"))?;
-        if !inputs.matches(&r["actual_inputs"]) {
-            return Err(Invalid("No complete matching input measurements"));
-        }
         if run.dependencies.len() != self.dependencies.len()
             || self.dependencies.iter().any(|&dep| {
                 !components.contains_key(dep) || run.dependencies.get(dep) != components.get(dep)
             })
         {
-            return Err(Invalid("Prerequisite missing, invalid or changed"));
+            return Err(Invalid("Prerequisite requires verification"));
+        }
+        let inputs = trust
+            .inputs
+            .get(id)
+            .ok_or(Invalid("No complete matching input measurements"))?;
+        if !inputs.matches(&r["actual_inputs"]) {
+            return Err(Invalid("No complete matching input measurements"));
+        }
+        if !(result.start <= trust.now && trust.now < result.end) {
+            return Err(Invalid("Result outside validity interval"));
         }
         match r["outcome"].as_str() {
             Some("passed") if r["failure"].is_null() => {}
-            Some("failed") => return Err(Blocked("Required check failed")),
-            Some("interrupted") => return Err(Invalid("Required check interrupted")),
-            _ => return Err(Invalid("Unknown or inconsistent outcome")),
+            Some("failed") => return Err(Blocked("Authenticated required check failed")),
+            _ => return Err(Invalid("No conclusive pass")),
         }
         let outputs = &result.outputs;
         if !self.artifacts.is_empty() {
-            if !trust.costs.get(id).is_some_and(|cost| cost.worth_reusing()) {
+            if !read_artifacts {
                 cache.stats.skipped += 1;
                 return Err(Invalid("Artifact reuse cost unknown or excessive"));
             }
@@ -658,9 +660,9 @@ impl Check<'_> {
             for &name in &self.artifacts {
                 let (key, size) = outputs
                     .get(name)
-                    .ok_or(Invalid("Required artifact missing"))?;
+                    .ok_or(Invalid("Required artifact missing or corrupt"))?;
                 if verified.insert(key) && cache.get(trust.scope, key, *size).is_none() {
-                    return Err(Invalid("Required artifact unavailable or corrupt"));
+                    return Err(Invalid("Required artifact missing or corrupt"));
                 }
             }
         }
@@ -758,7 +760,7 @@ impl Report {
 
 struct Batch {
     docs: BTreeMap<String, ResultDoc>,
-    errors: BTreeSet<&'static str>,
+    invalid: bool,
 }
 
 fn index_results(
@@ -771,29 +773,29 @@ fn index_results(
         return Err("Result batch too large");
     }
     let mut docs = BTreeMap::new();
-    let mut errors = BTreeSet::new();
+    let mut invalid = false;
     let mut remaining = 8 * MAX_DOCUMENT;
     for raw in results {
         if raw.len() > MAX_DOCUMENT {
-            errors.insert("Invalid result document");
+            invalid = true;
             continue;
         }
         remaining = remaining
             .checked_sub(raw.len())
             .ok_or("Result batch too large")?;
         let Some(doc) = result_doc(raw, trust.scope) else {
-            errors.insert("Invalid result document");
+            invalid = true;
             continue;
         };
         let id = text(&doc.value["check_id"]).ok_or("Invalid result document")?;
         if !checks.contains_key(id) {
-            errors.insert("Unexpected or ambiguous result");
+            invalid = true;
             continue;
         }
         if docs.contains_key(id) {
             // Even identical duplicates forbid reuse. Retain the independently
             // bound record for failure assessment regardless of arrival order.
-            errors.insert("Unexpected or ambiguous result");
+            invalid = true;
             if !trust
                 .runs
                 .get(id)
@@ -804,7 +806,7 @@ fn index_results(
         }
         docs.insert(id.to_owned(), doc);
     }
-    Ok(Batch { docs, errors })
+    Ok(Batch { docs, invalid })
 }
 
 /// One raw JSON plan and at most one raw result per required check. A malformed
@@ -821,7 +823,7 @@ pub fn evaluate(
     let plan_value = document(plan)
         .filter(identity)
         .ok_or("Invalid v1 plan identity")?;
-    let checks = checks(&plan_value).ok_or("Invalid v1 plan document")?;
+    let checks = plan_checks(&plan_value).ok_or("Invalid v1 plan document")?;
     let reject = |problem: Rejection| {
         let mut report = Report::default();
         report
@@ -837,6 +839,15 @@ pub fn evaluate(
     };
     let binding = trust.scope.binding(plan);
     if let Some(current) = &trust.current_plan {
+        if current.expected != plan_value
+            && plan_checks(&current.expected)
+                .and_then(|selected| order(&current.expected, &selected))
+                .is_none()
+        {
+            return reject(Blocked(
+                "Invalid trusted check selection or dependency graph",
+            ));
+        }
         if current.policy != trust.scope.policy(&plan_value) {
             return reject(Blocked("Repository, policy or scope conflict"));
         }
@@ -853,30 +864,31 @@ pub fn evaluate(
     if checks.is_empty() {
         return reject(Invalid("No checks or no reliable time"));
     }
-    let Batch { docs, errors } = match index_results(results, &checks, trust) {
+    let Batch { docs, invalid } = match index_results(results, &checks, trust) {
         Ok(batch) => batch,
         Err(reason) => return reject(Invalid(reason)),
     };
-    if !errors.is_empty() {
-        // Check only potential failures and their prerequisites. The normal
-        // evaluation below still verifies the full chain, age and exact heads.
-        let mut needed = BTreeSet::new();
-        for &id in sorted.iter().rev() {
-            if docs.get(id).is_some_and(|doc| {
-                doc.value["outcome"] == "failed"
-                    && trust
-                        .runs
-                        .get(id)
-                        .is_some_and(|run| run.result_binding == doc.binding)
-            }) {
-                needed.insert(id);
-            }
-            if needed.contains(id) {
-                needed.extend(checks[id].dependencies.iter().copied());
-            }
+    // Verifying prerequisite bytes may be necessary to establish a failure even
+    // when reusing those bytes would cost more than recomputing the check.
+    let mut needed = BTreeSet::new();
+    for &id in sorted.iter().rev() {
+        if docs.get(id).is_some_and(|doc| {
+            doc.value["outcome"] == "failed"
+                && trust
+                    .runs
+                    .get(id)
+                    .is_some_and(|run| run.result_binding == doc.binding)
+        }) {
+            needed.insert(id);
         }
+        if needed.contains(id) {
+            needed.extend(checks[id].dependencies.iter().copied());
+        }
+    }
+    if invalid {
         sorted.retain(|id| needed.contains(id));
     }
+    let mut verification_only = BTreeSet::new();
     let mut report = Report::default();
     for id in sorted {
         let Some(doc) = docs.get(id) else {
@@ -886,16 +898,27 @@ pub fn evaluate(
         let check = &checks[id];
         // Preserve equivalent component keys as local hints only. Neither a stale
         // pass nor a stale failure speaks for this candidate or its dependents.
-        let result = check.component(&plan_value, doc, trust, &report.components, cache);
+        let economical = (check.artifacts.is_empty()
+            || trust.costs.get(id).is_some_and(|cost| cost.worth_reusing()))
+            && check.dependencies.is_disjoint(&verification_only);
+        let result = check.component(
+            &plan_value,
+            doc,
+            trust,
+            &report.components,
+            economical || needed.contains(id),
+            cache,
+        );
         let stale = if REVISIONS
             .iter()
             .any(|key| doc.value[key] != plan_value[key])
         {
             Some(Invalid("Result belongs to a different plan revision"))
-        } else if check
-            .dependencies
-            .iter()
-            .any(|&dep| report.invalidated.contains(dep))
+        } else if !matches!(result, Err(Missing(_)))
+            && check
+                .dependencies
+                .iter()
+                .any(|&dep| report.invalidated.contains(dep))
         {
             Some(Invalid("Prerequisite requires verification"))
         } else {
@@ -908,19 +931,26 @@ pub fn evaluate(
             continue;
         }
         if let Ok(key) = result {
+            if !economical {
+                verification_only.insert(id);
+            }
             report.components.insert(id.into(), key);
         }
     }
-    if !errors.is_empty() {
-        // A verified failure takes precedence over the batch errors. Discard
-        // any prerequisite keys used to establish that failure.
-        report.reasons.extend(errors);
-        report.components.clear();
-        report.missing.clear();
-        report
-            .invalidated
-            .extend(checks.keys().map(|s| s.to_string()));
-        return Ok(report.finish(&plan_value));
+    if invalid {
+        // Discard all intermediate evidence and produce one order-independent reason.
+        return reject(if report.blocked {
+            Blocked("Authenticated required check failed in invalid batch")
+        } else {
+            Invalid("Malformed, unexpected or duplicate result")
+        });
+    }
+    for id in verification_only {
+        report.components.remove(id);
+        report.reject(
+            Some(id),
+            Invalid("Artifact reuse cost unknown or excessive"),
+        );
     }
     if report.components.len() == checks.len() && report.invalidated.is_empty() {
         let runs: BTreeMap<_, _> = docs.iter().map(|(id, doc)| (id, &doc.binding)).collect();
@@ -1174,7 +1204,7 @@ mod tests {
         f.rejected("requires_verification");
         f.trust.inputs.insert("core.test", inputs);
         f.trust.runs.clear();
-        // T199 examples/decision.json at 34b3b5a9440ffba50761a0fc9e416a100e2837d1.
+        // Published T199 examples/decision.json.
         f.trust.current_plan = None;
         f.trust.inputs.clear();
         let expected = serde_json::from_str::<Value>(
@@ -1399,6 +1429,11 @@ mod tests {
             f.rejected("blocked");
         }
         let mut f = Fixture::new();
+        let mut contradictory = f.plan.clone();
+        contradictory["source_revision"] = json!("e".repeat(40));
+        contradictory["required_checks"][0]["dependencies"] = json!(["core.test"]);
+        f.trust.current_plan = Some(plan_binding(&contradictory));
+        f.rejected("blocked");
         f.plan["exclusions"] = json!([{"check_id":"core.test","reason":"conflict"}]);
         f.trust.current_plan = Some(plan_binding(&f.plan));
         f.rejected("blocked");
@@ -1568,6 +1603,10 @@ mod tests {
             for _ in 0..2 {
                 let ev = f.eval();
                 assert_eq!(ev.decision["status"], "blocked");
+                assert_eq!(
+                    ev.decision["reasons"],
+                    json!(["Authenticated required check failed in invalid batch"])
+                );
                 assert_eq!(ev.decision["invalidated"], json!(["core.test", "another"]));
                 assert_eq!(ev.decision["reused"], json!([]));
                 assert!(ev.aggregate.is_none() && ev.components.is_empty());
@@ -1658,6 +1697,66 @@ mod tests {
     }
 
     #[test]
+    fn artifact_cost_cannot_mask_an_applicable_failure() {
+        let mut f = Fixture::new();
+        let key = sha256(b"abc");
+        f.plan["required_checks"][0]["required_artifacts"] = json!(["output"]);
+        f.trust.current_plan = Some(plan_binding(&f.plan));
+        f.results[0]["artifacts"] = json!([{"id":"output","digest":key,"size_bytes":3}]);
+        f.attest_core();
+        f.cache.put(SCOPE, &key, b"abc").unwrap();
+        f.trust.costs.insert(
+            "core.test",
+            Cost {
+                read_ms: 1,
+                verify_ms: 1,
+                recompute_ms: 3,
+            },
+        );
+        let deps = f.eval().components;
+        f.add("consumer", deps);
+        f.results[1]["outcome"] = json!("failed");
+        f.trust.runs.get_mut("consumer").unwrap().result_binding = binding(&f.results[1]);
+        f.trust.costs.clear();
+        f.rejected("blocked");
+        f.trust.costs.insert(
+            "core.test",
+            Cost {
+                read_ms: 2,
+                verify_ms: 1,
+                recompute_ms: 3,
+            },
+        );
+        f.rejected("blocked");
+        f.results.push(Value::Null);
+        f.rejected("blocked");
+        f.cache.store.entries(SCOPE)[0].1[0] ^= 1;
+        f.rejected("requires_verification");
+    }
+
+    #[test]
+    fn omitted_results_and_unmatched_measurements_have_distinct_buckets() {
+        let mut f = Fixture::new();
+        let deps = f.eval().components;
+        f.add("consumer", deps);
+        let consumer = f.results.pop().unwrap();
+        let d = f.eval().decision;
+        assert_eq!(d["reused"], json!(["core.test"]));
+        assert_eq!(d["missing"], json!(["consumer"]));
+        f.results.push(consumer);
+        f.trust.inputs.remove("consumer");
+        let d = f.eval().decision;
+        assert_eq!(d["invalidated"], json!(["consumer"]));
+        assert_eq!(d["missing"], json!([]));
+        assert_eq!(d["status"], "requires_verification");
+        f.trust.runs.remove("consumer");
+        f.trust.inputs.remove("core.test");
+        let d = f.eval().decision;
+        assert_eq!(d["invalidated"], json!(["core.test"]));
+        assert_eq!(d["missing"], json!(["consumer"]));
+    }
+
+    #[test]
     fn malformed_sibling_invalidates_the_whole_batch_before_reuse() {
         let mut f = Fixture::new();
         f.add("another", BTreeMap::new());
@@ -1681,7 +1780,10 @@ mod tests {
             let ev = f.eval();
             assert_eq!(ev.decision["status"], "requires_verification");
             assert_eq!(ev.decision["invalidated"], json!(["core.test", "another"]));
-            assert_eq!(ev.decision["reasons"], json!(["Invalid result document"]));
+            assert_eq!(
+                ev.decision["reasons"],
+                json!(["Malformed, unexpected or duplicate result"])
+            );
             assert!(ev.aggregate.is_none() && ev.components.is_empty());
         }
     }
