@@ -11,6 +11,8 @@ export interface OptimizationSnapshot {
   // Shared resources and account limits are independent of project selection.
   devices: readonly DeviceResources[] | null;
   providers: readonly ProviderUsage[] | null;
+  /** A single T201 report replaces the previous advice across all projects. */
+  scheduling?: SchedulingReport | null;
   /** One T203 aggregate per evidence kind and window. Totals can span projects. */
   verification?: readonly VerificationAggregate[] | null;
 }
@@ -101,3 +103,43 @@ export interface VerificationTotals {
   compute_ms_per_merge: number | null;
   expenditure_usd_micros: number | null;
 }
+
+/**
+ * Presentation mapping of T201 scheduler::Report at c2165ca (no Rust wire format).
+ * Map Action variants as externally tagged values. Use the report's own counts.
+ * WaitFor and Skip contribute to neither ready (Admit) nor queued (Defer).
+ */
+export interface SchedulingReport {
+  ready: number | null;
+  queued: number | null;
+  decisions: readonly SchedulingDecision[] | null;
+  reconcile?: readonly string[] | null;
+}
+
+export interface SchedulingDecision {
+  project: string;
+  id: string;
+  wait_ms: number | null;
+  action: SchedulingAction | null;
+  request: {
+    /** The empty string is Council's local device. Null is unknown. */
+    device: string | null;
+    /** Null here means no provider requested. Use request: null for unknown placement. */
+    provider: string | null;
+    needs: { compile_slots: number | null } | null;
+  } | null;
+  /** Optional independent observation for this exact attempt, never inferred from advice. */
+  actual?: { status: string | null; device: string | null } | null;
+}
+
+export type SchedulingAction =
+  | "Admit"
+  | { WaitFor: string }
+  | { Defer: SchedulingBlock }
+  | { Skip: "Held" | "Unauthorized" | "Cancelled" | "Superseded" | "Interrupted" };
+
+export type SchedulingBlock =
+  | "Disabled" | "Recovery" | "Invalid" | "NotReady" | "Outstanding" | "Workers"
+  | "GlobalCompile" | "BuildPressure" | "DeviceBuildPressure" | "ProviderPressure"
+  | "AgingReservation" | "Device" | "UnknownProvider" | "Provider" | "Exclusive"
+  | "Cpu" | "Memory" | "Disk" | "Io" | "Gpu" | "Network" | "Compile";

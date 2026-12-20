@@ -1,5 +1,8 @@
 <script lang="ts">
-  import type { Freshness, OptimizationSnapshot, ProviderUsage, Throughput, VerificationAggregate, Workload } from "./types";
+  import type {
+    Freshness, OptimizationSnapshot, ProviderUsage, SchedulingAction, SchedulingBlock,
+    Throughput, VerificationAggregate, Workload,
+  } from "./types";
 
   let { snapshot }: { snapshot: OptimizationSnapshot | null } = $props();
 
@@ -37,6 +40,30 @@
 
   function observedQuota(quota: ProviderUsage["observed_quota"]) {
     return quota && dateOf(quota.observed_at_ms) && validPct(quota.used_pct) ? quota : null;
+  }
+
+  const blocks: Record<SchedulingBlock, string> = {
+    Disabled: "Scheduling disabled", Recovery: "Lease recovery", Invalid: "Invalid request",
+    NotReady: "Not ready", Outstanding: "Outstanding lease", Workers: "Worker limit",
+    GlobalCompile: "Shared build limit", BuildPressure: "Build pressure",
+    DeviceBuildPressure: "Device build pressure", ProviderPressure: "Provider pressure",
+    AgingReservation: "Reserved for older work", Device: "Device unavailable",
+    UnknownProvider: "Provider capacity unknown", Provider: "Provider limit", Exclusive: "Exclusive lock",
+    Cpu: "CPU", Memory: "Memory", Disk: "Disk", Io: "I/O slots", Gpu: "GPU slots",
+    Network: "Network slots", Compile: "Device build limit",
+  };
+
+  function advice(action: SchedulingAction | null) {
+    if (action === "Admit") return "Admit";
+    if (!action || typeof action !== "object") return "Unknown";
+    if ("WaitFor" in action) return `Wait for ${label(action.WaitFor)}`;
+    if ("Skip" in action) return `Skip · ${label(action.Skip)}`;
+    if ("Defer" in action) return `Defer · ${blocks[action.Defer] ?? "Unknown"}`;
+    return "Unknown";
+  }
+
+  function placement(device: string | null | undefined) {
+    return device === "" ? "Local" : label(device ?? null);
   }
 
   function metric(value: number | null) {
@@ -172,6 +199,50 @@
       </section>
     {:else}
       <p class="small muted">No project diagnostics reported.</p>
+    {/if}
+
+    {#if snapshot.scheduling !== undefined}
+      {@const report = snapshot.scheduling}
+      <h3>Scheduling advice</h3>
+      {#if report}
+        <p class="small">All projects · Ready {count(report.ready)} · Queued {count(report.queued)}</p>
+        <p class="small muted">Only proposed admissions count as ready. Only deferrals count as queued. Actual status comes from separate observations.</p>
+        {#if report.reconcile?.length}
+          <p class="small warning">Leases pending reconciliation · {report.reconcile.length}</p>
+        {/if}
+        {#if report.decisions?.length}
+          <div class="wrap">
+            <table aria-label="Scheduling advice">
+              <thead>
+                <tr>
+                  <th scope="col">Job</th><th scope="col">Project</th><th scope="col">Advice</th>
+                  <th scope="col">Actual status</th><th scope="col">Requested device</th><th scope="col">Actual device</th>
+                  <th scope="col">Requested provider</th><th scope="col">Build slots requested</th><th scope="col">Wait (ms)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each report.decisions as job}
+                  <tr>
+                    <th scope="row">{label(job.id)}</th>
+                    <td>{label(job.project)}</td>
+                    <td>{advice(job.action)}</td>
+                    <td>{label(job.actual?.status ?? null)}</td>
+                    <td>{placement(job.request?.device)}</td>
+                    <td>{placement(job.actual?.device)}</td>
+                    <td>{job.request?.provider === null ? "None" : label(job.request?.provider ?? null)}</td>
+                    <td>{count(job.request?.needs?.compile_slots ?? null)}</td>
+                    <td>{count(job.wait_ms)}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {:else}
+          <p class="small muted">{report.decisions ? "No scheduling decisions reported." : "Scheduling decisions unavailable."}</p>
+        {/if}
+      {:else}
+        <p class="small muted">Scheduling advice unavailable.</p>
+      {/if}
     {/if}
 
     {#if snapshot.verification?.length}

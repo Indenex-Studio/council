@@ -3,7 +3,7 @@ import { afterEach, expect, it } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { fromStore, writable } from "svelte/store";
 import Dashboard from "./Dashboard.svelte";
-import type { OptimizationSnapshot, ProjectDiagnostics, VerificationAggregate } from "./types";
+import type { OptimizationSnapshot, ProjectDiagnostics, SchedulingReport, VerificationAggregate } from "./types";
 
 const time = Date.UTC(2026, 0, 5, 14);
 const empty: OptimizationSnapshot = {
@@ -253,4 +253,63 @@ it("shows insufficient data for an unmatched batch without inventing zero throug
   expect(cells("Verification comparisons", 1)).toEqual(["Candidate", "Unknown", "Unknown", "Unknown", "Unknown"]);
   expect(target.textContent).toContain("Insufficient data");
   expect(target.textContent).not.toMatch(/%|NaN|No change/);
+});
+
+// T201 c2165ca. One shared compile slot, matching local verifications and a
+// remote provider with unknown capacity. Only the owner supplies actual status.
+const build = { device: "", provider: null, needs: { compile_slots: 1 } };
+const schedule: SchedulingReport = {
+  ready: 1, queued: 2, reconcile: [],
+  decisions: [
+    { project: "a", id: "held", wait_ms: 0, request: build, action: { Skip: "Held" } },
+    { project: "a", id: "leader", wait_ms: 8, request: build, action: "Admit",
+      actual: { status: "queued", device: null } },
+    { project: "b", id: "reason", wait_ms: 6, action: { Defer: "UnknownProvider" },
+      request: { device: "remote", provider: "p", needs: { compile_slots: 0 } } },
+    { project: "a", id: "join", wait_ms: 4, request: build, action: { WaitFor: "leader" } },
+    { project: "b", id: "other", wait_ms: 2, request: { ...build, device: "remote" },
+      action: { Defer: "GlobalCompile" } },
+  ],
+};
+
+it("keeps T201 admission advice, requested placement and actual observations distinct", () => {
+  render({ ...empty, projects: [alpha, unknown], scheduling: schedule, verification: [twoMerges] });
+  const name = "Scheduling advice";
+  expect(target.textContent).toContain("All projects · Ready 1 · Queued 2");
+  expect(cells(name, 0)[2]).toBe("Skip · Held");
+  expect(cells(name, 1)).toEqual(["leader", "a", "Admit", "queued", "Local", "Unknown", "None", "1", "8"]);
+  expect(cells(name, 2)).toEqual(["reason", "b", "Defer · Provider capacity unknown", "Unknown", "remote", "Unknown", "p", "0", "6"]);
+  expect(cells(name, 3)[2]).toBe("Wait for leader");
+  expect(cells(name, 4)[2]).toBe("Defer · Shared build limit");
+  expect(cells("Project summary", 0).slice(1, 3)).toEqual(["2", "1"]);
+  expect(cells("Project summary", 1).slice(1, 3)).toEqual(["Unknown", "Unknown"]);
+  expect(target.textContent).not.toMatch(/quota/i);
+  expect(table("Verification comparisons").textContent).toContain("Exploratory only");
+});
+
+it("replaces the whole schedule and never infers status from an outstanding lease", () => {
+  const update = render({ ...empty, scheduling: schedule });
+  const job = { project: "a", id: "leader", wait_ms: 0, request: build, action: { Defer: "Outstanding" } } as const;
+  const report = { ready: 0, queued: 1, reconcile: ["leader"], decisions: [job] };
+  update({ ...empty, scheduling: report });
+  expect(target.textContent).toContain("Ready 0 · Queued 1");
+  expect(target.textContent).toContain("Leases pending reconciliation · 1");
+  expect(table("Scheduling advice").tBodies[0].rows).toHaveLength(1);
+  expect(cells("Scheduling advice").slice(2, 6)).toEqual(["Defer · Outstanding lease", "Unknown", "Local", "Unknown"]);
+  update({ ...empty, scheduling: { ...report, decisions: [{ ...job, actual: { status: "working", device: "" } }] } });
+  expect(cells("Scheduling advice").slice(2, 6)).toEqual(["Defer · Outstanding lease", "working", "Local", "Local"]);
+});
+
+it("distinguishes unavailable scheduling data, unknown job fields and reported empty advice", () => {
+  const update = render({ ...empty, scheduling: null });
+  expect(target.textContent).toContain("Scheduling advice unavailable");
+  update({ ...empty, scheduling: { ready: null, queued: null, decisions: [
+    { id: "pending", project: "a", wait_ms: null, request: null, action: null },
+  ] } });
+  expect(target.textContent).toContain("Ready Unknown · Queued Unknown");
+  expect(cells("Scheduling advice").slice(2)).toEqual(Array(7).fill("Unknown"));
+  update({ ...empty, scheduling: { ready: 0, queued: 0, decisions: [] } });
+  expect(target.textContent).toContain("Ready 0 · Queued 0");
+  expect(target.textContent).toContain("No scheduling decisions reported");
+  expect(target.querySelector("table")).toBeNull();
 });
