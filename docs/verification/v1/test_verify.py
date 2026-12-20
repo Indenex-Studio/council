@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
 from io import StringIO
+from itertools import permutations
 import json
 import unittest
 from unittest.mock import patch
@@ -118,6 +119,18 @@ class Wire(unittest.TestCase):
             with self.assertRaises(Invalid):
                 validate("decision", example("decision") | override)
 
+    def test_no_decision_for_an_incomplete_plan(self):
+        for field in ("integration_candidate", "input_fingerprint"):
+            plan = example("plan")
+            target = plan if field in plan else plan["required_checks"][0]
+            del target[field]
+            self.assertFalse(VALIDATORS["plan"].is_valid(plan))
+            out = StringIO()
+            with patch("pathlib.Path.read_bytes", return_value=encode(plan)), \
+                    redirect_stdout(out), redirect_stderr(StringIO()):
+                self.assertEqual(main(["decide", "incomplete"]), 2)
+            self.assertEqual(out.getvalue(), "")
+
     def test_cli_corruption_does_not_leak_content_or_create_approval(self):
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
@@ -215,6 +228,55 @@ class Aggregate(unittest.TestCase):
                     dict(build, artifacts=build["artifacts"] * 2)):
             self.results = [build, test, bad]
             self.assertEqual(self.observe()["reused"], [])
+
+    def test_invalid_batches_cannot_mask_a_current_failure(self):
+        build, test = self.results
+        for index in (0, 1):
+            failed = dict((build, test)[index], outcome="failed", failure="redacted")
+            self.results = [build, test, failed]
+            self.record_synthetic_run()
+            required = [failed] if index == 0 else [build, failed]
+            extras = [None, {"broken": True}, dict(test, check_id="unplanned"),
+                      failed, build, dict(build, duration_ms=99)]
+            if index == 1:
+                extras.append(test)
+            for extra in extras:
+                reference = None
+                for batch in permutations([*required, extra]):
+                    with self.subTest(failed=failed["check_id"], extra=extra):
+                        self.results = list(batch)
+                        decision = self.observe("blocked")
+                        self.assertEqual(decision["reused"], [])
+                        self.assertEqual(decision["invalidated"], [BUILD, TEST])
+                        if reference is not None:
+                            self.assertEqual(decision, reference)
+                        reference = decision
+
+    def test_invalid_batch_does_not_promote_an_inapplicable_failure(self):
+        build, test = self.results
+        failed = dict(test, outcome="failed")
+        self.results = [build, test, failed, None]
+        self.assertEqual(self.observe()["reused"], [])  # No attestation of the failure.
+        for stale in (dict(failed, source_revision="e" * 40),
+                      dict(failed, valid_until="2026-12-19T10:30:00Z"),
+                      dict(failed, actual_inputs=build["actual_inputs"])):
+            self.results = [build, test, stale, None]
+            self.record_synthetic_run()
+            self.assertEqual(self.observe()["reused"], [])
+        self.results = [failed, failed]  # No authenticated prerequisite output.
+        self.record_synthetic_run()
+        self.assertEqual(self.observe()["reused"], [])
+
+    def test_omitted_unmeasurable_result_is_missing(self):
+        build, test = self.results
+        self.results = [build]
+        decision = self.observe()
+        self.assertEqual(decision["reused"], [BUILD])
+        self.assertEqual(decision["missing"], [TEST])
+        self.results = [test]
+        decision = self.observe()
+        self.assertEqual(decision["missing"], [BUILD])
+        self.assertEqual(decision["invalidated"], [TEST])
 
     def test_different_check_context_prevents_reuse(self):
         for field, value in (("platform", "other"), ("recipe_version", "2"),

@@ -177,16 +177,22 @@ def evaluate(plan: dict, results: list[dict], *, now: datetime,
     if not checks or now.utcoffset() is None:
         return reject("requires_verification", "No checks or no reliable time")
 
-    by_id = {}
+    # Batch defects forbid reuse, but other records can still establish a failure.
+    by_id = {cid: [] for cid in checks}
+    invalid_batch = False
     for result in results:
         try:
             validate("result", result)
         except Invalid:
-            return reject("requires_verification", "Invalid result document")
+            invalid_batch = True
+            continue
         cid = result["check_id"]
-        if cid not in checks or cid in by_id:
-            return reject("requires_verification", "Unexpected or ambiguous result")
-        by_id[cid] = result
+        if cid not in checks:
+            invalid_batch = True
+            continue
+        if by_id[cid]:
+            invalid_batch = True
+        by_id[cid].append(result)
 
     outputs: Outputs = {}
     buckets = {}
@@ -194,20 +200,28 @@ def evaluate(plan: dict, results: list[dict], *, now: datetime,
     blocked = False
     for cid in order:
         check = checks[cid]
-        try:
-            bucket, reason = _assess(plan, check, by_id.get(cid), now, evidence, outputs)
-        except (LookupError, OSError):
-            # A provider may be offline or lack this record. Never copy its error text.
-            bucket, reason = "missing", "Independent evidence unavailable"
-        if bucket == "blocked":
-            blocked = True
-            bucket = "invalidated"
-        if bucket == "reused":
-            outputs[cid] = {name: evidence.artifacts[cid, name]
-                            for name in check["required_artifacts"]}
-        buckets[cid] = bucket
-        if reason and reason not in reasons:
-            reasons.append(reason)
+        for result in by_id[cid] or (None,):
+            try:
+                bucket, reason = _assess(plan, check, result, now, evidence, outputs)
+            except (LookupError, OSError):
+                # A provider may be offline. Never copy its error text.
+                bucket, reason = "missing", "Independent evidence unavailable"
+            if bucket == "blocked":
+                blocked = True
+                bucket = "invalidated"
+            if bucket == "reused":
+                # Even in an invalid batch a verified pass can establish the exact
+                # prerequisite bytes needed to authenticate a downstream failure.
+                outputs[cid] = {name: evidence.artifacts[cid, name]
+                                for name in check["required_artifacts"]}
+            buckets[cid] = bucket
+            if reason and reason not in reasons:
+                reasons.append(reason)
+
+    if invalid_batch:
+        if blocked:
+            return reject("blocked", "Authenticated required check failed in invalid batch")
+        return reject("requires_verification", "Malformed, unexpected or duplicate result")
 
     status = "ready" if len(outputs) == len(checks) else "requires_verification"
     return {
