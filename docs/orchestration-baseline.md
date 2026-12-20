@@ -100,12 +100,14 @@ try again, so in Council each occurrence cost about 30 s. Now a handoff message 
 correction or reviewer reminder) that the planner refuses only for lack of a slot
 (`parallel_limit`) remembers its thread, and the next local slot release advances it again. If a
 slot freed between the refusal and that note, it retries once straight away. Other refusals keep
-the heartbeat path. The release's queue pass still goes first, so a correction can wait while
-queued work takes each freed slot; giving in-flight corrections priority is a separate change. `a_correction_held_by_a_full_pool_is_sent_when_a_slot_frees` reproduces it with
+the heartbeat path. `a_correction_held_by_a_full_pool_is_sent_when_a_slot_frees` reproduces it with
 the heartbeat off: it fails 2 of 3 runs without the fix and passed 13 of 13 with it.
 
-Running workers still exceed `max_workers` briefly (peak 4 or 5 of 3, `over_limit_ms` 60 to 160).
-That is gap 5 below and is not addressed here.
+Running workers seemed to exceed `max_workers` briefly (peak 4 or 5 of 3, `over_limit_ms` 60 to
+160). Most of that was the sampler: a new thread (a reviewer, say) reads `starting` from creation
+until its admission check queues it, and was counted as running. The sampler now counts a
+`starting` or `working` thread only once it has a registered process; with that, 10 runs showed
+`over_limit_ms` 0. The real bypass is gap 5 below.
 
 ## Gaps found
 
@@ -138,7 +140,14 @@ That is gap 5 below and is not addressed here.
    from before a restart, stay with the coordinator and the user. See `autopilot::resume_crashed`.
 4. **A crashed reviewer is only noticed by the heartbeat reconcile**, every 30 s in Council, not
    by its status change.
-5. **Running workers briefly exceeded `max_workers`** (4 of 3, seen once before the graph was
-   submitted up front; `over_limit_ms` in the report tracks it). Not yet confirmed, but the likely
-   cause is that a correction or reminder sent to an idle worker starts its turn without the
-   `max_workers` check.
+5. **Fixed: running workers could exceed `max_workers`.** Council's own turns (a commit request,
+   a correction, a crash resume, a reviewer's reminder or resume) started an idle worker's turn
+   without the `max_workers` check whenever the planner didn't apply (no task facts or routing
+   policy), and an idle worker's turn only counted as running once its loop read the message.
+   Now such a turn takes a slot first (`autopilot::take_slot`, checked under the worker registry
+   lock, like queue registration). When every slot is busy it waits, oldest first, and counts as
+   reserved: new local work (reviewers included) waits behind it and cloud overflow sees the pool
+   as full. The next slot release or heartbeat runs it before the queue starts anything new. A
+   granted slot stays reserved until the turn has started, and a local worker's turn counts as
+   `starting` from the handoff. See `a_correction_waits_for_a_slot_and_goes_ahead_of_new_work`.
+   Messages from the user or the coordinator are not held, only counted.
