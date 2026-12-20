@@ -300,7 +300,7 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
 }
 
 /// GitHub accepts a mutable branch, with no expected-SHA precondition on PR creation.
-/// Keep the PR a draft even after verification. Council never marks it ready.
+/// Opens it as a draft; `publish_reviewed` marks it ready once the reviewed commit is verified on it.
 pub(crate) async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, reviewed: &str, check: impl Fn() -> Result<()> + Sync) -> Result<String> {
     enabled(st)?;
     check_repo(repo)?;
@@ -339,9 +339,20 @@ pub(crate) async fn verify_pr(st: &AppState, repo: &str, branch: &str, base: &st
     check_pr_url(repo, url)?;
     let fields = "url,state,isDraft,isCrossRepository,headRefName,baseRefName,headRefOid";
     let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "view", url, "--json", fields])).await?)?;
-    if v["url"] != url || v["state"] != "OPEN" || v["isDraft"] != true || v["isCrossRepository"] != false
+    if v["url"] != url || v["state"] != "OPEN" || v["isCrossRepository"] != false
         || v["headRefName"] != branch || v["baseRefName"] != base || v["headRefOid"] != reviewed {
         bail!("PR {url} does not match the expected publication target or reviewed commit. Inspect it manually.");
+    }
+    Ok(())
+}
+
+/// Mark a verified pull request ready for review (a no-op when it already is). Never merges.
+pub(crate) async fn mark_ready(st: &AppState, repo: &str, url: &str) -> Result<()> {
+    enabled(st)?;
+    check_pr_url(repo, url)?;
+    let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "view", url, "--json", "isDraft"])).await?)?;
+    if v["isDraft"] == true {
+        gh(st, &a(&["pr", "ready", url])).await?;
     }
     Ok(())
 }

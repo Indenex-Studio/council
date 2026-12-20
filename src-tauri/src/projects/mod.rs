@@ -1903,7 +1903,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloud_pr_races_invalidate_the_review_and_never_publish_ready() {
+    async fn cloud_pr_races_invalidate_the_review() {
         let head = "a".repeat(40);
         for kind in [BackendKind::Claude, BackendKind::Codex] {
             for mode in ["before", "during", "ready", "stable"] {
@@ -1915,7 +1915,9 @@ mod tests {
                 let result = open_pr(&st, &sink, &t.id, "test", false).await;
                 assert_eq!(d.path().join("created").exists(), mode != "before");
                 let saved = st.store.thread(&t.id).unwrap();
-                if mode == "stable" {
+                // "ready": someone marked the PR ready meanwhile; it's still the reviewed commit, and
+                // Council marks reviewed PRs ready itself, so that's fine.
+                if mode == "stable" || mode == "ready" {
                     assert_eq!(result.unwrap(), "https://github.com/org/demo/pull/7");
                     assert!(saved.pr_url.is_some());
                 } else {

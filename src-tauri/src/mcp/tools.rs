@@ -131,7 +131,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Reviewer {
         t.push(tool(
             "open_pr",
-            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. New pull requests are always drafts. Cloud workers can only verify existing drafts. The user must check its head before marking it ready. For local workers with an open PR, this pushes newly reviewed commits. Workers may only open their own (leave id out). Never merges.",
+            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. Once the reviewed commit is verified on GitHub, Council marks the PR ready for review (graphical work also needs the user's visual sign-off first). Cloud workers can only verify existing PRs. For local workers with an open PR, this pushes newly reviewed commits. Workers may only open their own (leave id out). Never merges.",
             json!({"id": id, "title": {"type": "string"}, "closes": {"type": "boolean", "description": "Say `Closes #N` instead of `Part of #N` for the worker's issue"}}),
             &[],
         ));
@@ -556,12 +556,12 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     bail!("Unexpected pull request state or destination");
                 }
                 if pr.state == "OPEN" {
-                    let action = if t.cloud { "Verify cloud draft" } else { "Push reviewed commit to draft" };
+                    let action = if t.cloud { "Verify the cloud PR" } else { "Push the reviewed commit" };
                     if !confirm(st, g, &format!("{action} {url} at {sha} ({branch} into {base})?")).await? {
                         bail!("The user declined");
                     }
                     projects::publish_reviewed(st, &sink, &t, &approved, "", false, Some(url)).await?;
-                    return Ok(format!("Verified the reviewed commit {sha} on {url}."));
+                    return Ok(format!("Verified the reviewed commit {sha} on {url}; it's ready for review."));
                 }
             }
             let title = args["title"].as_str().unwrap_or("");
@@ -572,13 +572,13 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 Some(n) => format!(" Link to #{n}."),
                 None => String::new(),
             };
-            let action = if t.cloud { "Open a draft" } else { "Push the reviewed commit and open a draft" };
+            let action = if t.cloud { "Open a PR" } else { "Push the reviewed commit and open a PR (ready for review)" };
             let question = format!("{action} in {repo} from {branch} at {sha} into {base}?{issue} Title: {subject}");
             if !confirm(st, g, &question).await? {
                 bail!("The user declined");
             }
             let url = projects::publish_reviewed(st, &sink, &t, &approved, title, closes, None).await?;
-            Ok(format!("Verified draft {url}. Leave promotion to the user."))
+            Ok(format!("Opened {url}, verified at the reviewed commit and marked ready for review."))
         }
         "approve_worker_request" => {
             let t = worker_of(st, g, s(args, "id")?)?;

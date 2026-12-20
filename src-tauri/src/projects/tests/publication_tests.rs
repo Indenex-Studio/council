@@ -578,7 +578,8 @@ async fn only_empty_creation_or_one_expected_draft_can_reach_git_push() {
         (false, json!([draft]), false),
         (false, json!({"error":"unknown"}), false),
         (true, json!([]), false),
-        (true, json!([ready]), false),
+        // An existing PR may already be ready for review (Council marks reviewed PRs ready).
+        (true, json!([ready]), true),
         (true, json!([draft, other]), false),
         (true, json!([other]), false),
         (true, json!([fork]), false),

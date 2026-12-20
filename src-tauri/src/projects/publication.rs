@@ -242,13 +242,16 @@ pub(crate) async fn publish_reviewed(
             check()?;
             tracking.verified(wt, sha)?;
         }
-        let text = format!(
-            "Verified draft {url} at {sha}. Check its current head again before marking ready."
-        );
+        let text = format!("Verified {url} at {sha}; marked ready for review.");
         let item = approved
             .check(st, t, Some((&url, &text)))?
             .context("Publication was not recorded")?;
         emit_item(sink, &item);
+        // The review (and, for graphical work, the user's visual sign-off) still holds for this exact
+        // commit, checked just above: ready for review. Council still never merges.
+        if let Err(e) = github::mark_ready(st, repo, &url).await {
+            note(st, sink, &t.id, &format!("Couldn't mark {url} ready for review ({e:#}); it stays a draft."));
+        }
         emit(sink, &t.id, "pr", json!({"url": url}));
         Ok(url)
     }
