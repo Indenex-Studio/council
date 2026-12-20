@@ -66,3 +66,49 @@ it("uploads from the Remote client and passes only image IDs on every send", asy
     vi.unstubAllEnvs();
   }
 });
+
+it("sends a synthetic paste from a mounted Remote coordinator without host clipboard access", async () => {
+  vi.stubEnv("DEV", false);
+  vi.stubGlobal("EventSource", class extends EventTarget {});
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  const calls: [string, Record<string, unknown>][] = [];
+  const replies: Record<string, unknown> = {
+    project_chat: {
+      coordinator: { id: "C", project_id: "P", account_id: "a", status: "idle" },
+      items: [], decisions: [],
+    },
+    chat_image_add: "remote-shot",
+  };
+  vi.stubGlobal("fetch", async (url: string, req: RequestInit) => {
+    const cmd = url.split("/").pop()!;
+    calls.push([cmd, JSON.parse(String(req.body))]);
+    return { status: 200, json: async () => ({ ok: replies[cmd] ?? null }) };
+  });
+  const { mount, unmount } = await import("svelte");
+  const { default: ProjectChat } = await import("../views/ProjectChat.svelte");
+  const target = document.body.appendChild(document.createElement("main"));
+  const project = { id: "P", coordinator_account_id: "a", reviewer_account_id: null } as import("./api.svelte").Project;
+  const component = mount(ProjectChat, { target, props: { project } });
+  try {
+    await vi.waitFor(() => expect(target.querySelector<HTMLButtonElement>(".attach")?.disabled).toBe(false));
+    const field = target.querySelector("textarea")!;
+    field.focus();
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    const file = new File(["fixture"], "shot.png", { type: "image/png" });
+    Object.defineProperty(event, "clipboardData", { value: { files: [file] } });
+    field.dispatchEvent(event);
+    await vi.waitFor(() => expect(target.querySelector('img[alt="To send"]')).toBeTruthy());
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(calls.filter(([cmd]) => cmd === "project_chat_send")).toEqual([
+      ["project_chat_send", { projectId: "P", text: "", images: ["remote-shot"], expectedSeats: ["a", null, false], sendId: expect.any(String) }],
+    ]));
+    expect(calls.filter(([cmd]) => cmd.includes("image"))).toEqual([
+      ["chat_image_add", { data: "data:image/png;base64,Zml4dHVyZQ==" }],
+    ]);
+  } finally {
+    await unmount(component);
+    target.remove();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});

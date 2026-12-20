@@ -50,17 +50,18 @@ impl Registration {
 
 pub type Workers = tokio::sync::Mutex<HashMap<String, Registration>>;
 
-async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, local: bool, tx: mpsc::UnboundedSender<Cmd>) -> Result<Thread> {
+enum RunKind { Local, CodexCloud { create: bool } }
+
+async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_generation: i64, kind: RunKind, tx: mpsc::UnboundedSender<Cmd>) -> Result<Thread> {
     let mut entries = st.workers.lock().await;
     if entries.contains_key(id) {
         bail!("This worker is already running");
     }
     // Reserve only after checking for a duplicate. Registry notifications
     // and persisted output must refer to the same generation.
-    let thread = if local {
-        st.store.begin_local_run(id, account, expected_generation)?
-    } else {
-        st.store.begin_run(id, account, expected_generation)?
+    let thread = match kind {
+        RunKind::Local => st.store.begin_local_run(id, account, expected_generation)?,
+        RunKind::CodexCloud { create } => st.store.begin_codex_run(id, account, expected_generation, create)?,
     };
     let generation = thread.generation;
     entries.insert(id.to_owned(), Registration { generation, tx });
@@ -110,9 +111,10 @@ fn run_sink(sink: Sink, thread: &Thread) -> Sink {
 
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
 pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<Prompt>) -> Result<()> {
+    if st.store.thread(&thread_id)?.cloud { bail!("Cloud workers cannot run locally"); }
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
-    let thread = register(&st, &sink, &thread_id, &spec.account.id, expected_generation, true, tx.clone()).await?;
+    let thread = register(&st, &sink, &thread_id, &spec.account.id, expected_generation, RunKind::Local, tx.clone()).await?;
     super::attach_worker_tools(&st, &thread, &mut spec);
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
@@ -432,7 +434,12 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
     for _attempt in 0..8 {
         let mut ctx = Ctx::local(&st, &sink, &thread, &account, &spec);
         let plan = crate::backends::plan(&spec);
-        let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
+        let mut child = plan.spawn_checked(|| {
+            let t = st.store.thread(&thread_id)?;
+            if t.cloud || t.generation != generation { bail!("Local worker changed before launch"); }
+            if t.kind == "worker" && t.branch.is_some() { st.store.check_worker_target(&t, None)?; }
+            Ok(())
+        }).await.with_context(|| format!("could not start {}", plan.program.display()))?;
         let pid = child.id();
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
@@ -559,6 +566,9 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
 }
 
 async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Prompt) -> Result<()> {
+    let t = ctx.st.store.thread(&ctx.thread_id)?;
+    if t.cloud || t.generation != ctx.generation { bail!("Local worker changed before send"); }
+    if t.kind == "worker" && t.branch.is_some() { ctx.st.store.check_worker_target(&t, None)?; }
     match ctx.kind {
         BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)?).await?,
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
@@ -762,7 +772,7 @@ pub struct CloudLaunch {
 pub const CLOUD_CHECK_IN: &str = "Council check-in: if you're still working, carry on. When you're done, reply with a short summary: what changed, how you checked it, the branch you pushed and its last commit.";
 /// How long to wait before checking back on a busy or detached cloud task (tests shorten it).
 fn cloud_retry() -> std::time::Duration {
-    let ms = std::env::var("COUNCIL_CLOUD_RETRY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(120_000);
+    let ms = std::env::var("COUNCIL_CLOUD_RETRY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(if cfg!(test) { 200 } else { 120_000 });
     std::time::Duration::from_millis(ms)
 }
 
@@ -801,9 +811,16 @@ impl CloudLaunch {
 
 /// Start (or reconnect) a cloud worker. `first` is the first message (the brief and task), or a
 /// follow-up when resuming.
-pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, launch: CloudLaunch, first: Option<String>) -> Result<()> {
+pub async fn spawn_cloud(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, launch: CloudLaunch, first: Option<String>, create: bool) -> Result<()> {
+    let thread = st.store.thread(&thread_id)?;
+    super::cloud::check_profile(&thread.profile)?;
+    if launch.account.kind != BackendKind::Codex || thread.backend != "codex" || launch.env != thread.cloud_env
+        || thread.account_id.as_deref() != Some(launch.account.id.as_str()) {
+        bail!("Expected the configured Codex cloud worker");
+    }
+    if !create { st.store.require_cloud_session(&thread)?; }
     let (tx, rx) = mpsc::unbounded_channel();
-    let thread = register(&st, &sink, &thread_id, &launch.account.id, expected_generation, false, tx).await?;
+    let thread = register(&st, &sink, &thread_id, &launch.account.id, expected_generation, RunKind::CodexCloud { create }, tx).await?;
     let generation = thread.generation;
     let sink = run_sink(sink, &thread);
     tokio::spawn(async move {
@@ -869,7 +886,11 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         if !msg.images.is_empty() { bail!("Cloud tasks cannot accept images"); }
         let is_check_in = msg.text == CLOUD_CHECK_IN;
         ctx.set_status("working", None);
-        match cloud_turn(&mut ctx, &launch, &msg.text, &mut rx).await? {
+        let turn = cloud_turn(&mut ctx, &launch, &msg.text, &mut rx).await?;
+        if ctx.codex_thread.is_none() && !matches!(turn, CloudTurn::Stopped) {
+            bail!("No Codex cloud session receipt. Check chatgpt.com/codex before creating another worker.");
+        }
+        match turn {
             CloudTurn::Done => {
                 detached = false;
                 quiet_since = None;
@@ -976,9 +997,20 @@ async fn report_branch(ctx: &Ctx) {
 }
 
 async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<CloudTurn> {
+
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
-    let mut child = plan.spawn_piped().await.with_context(|| format!("could not start {}", plan.program.display()))?;
+    let mut child = plan.spawn_checked(|| {
+        // Recheck on every invocation, including queued messages, stream recovery,
+        // busy retries and ETXTBSY retries. Bind to the actual argv session.
+        let t = ctx.st.store.thread(&ctx.thread_id)?;
+        super::cloud::check_profile(&t.profile)?;
+        if t.generation != ctx.generation || t.backend != "codex" || t.account_id.as_ref() != Some(&launch.account.id)
+            || t.cloud_env != launch.env || t.session_id != ctx.codex_thread {
+            bail!("Codex cloud session or account changed before dispatch");
+        }
+        ctx.st.store.check_cloud_turn(&t, ctx.codex_thread.is_none())
+    }).await.with_context(|| format!("could not start {}", plan.program.display()))?;
     drop(child.stdin.take()); // the message is an argument; closing stdin starts the turn
     let pid = child.id();
     let stdout = child.stdout.take().expect("piped");
@@ -1009,11 +1041,15 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     ctx.raw.push(l.clone());
                     for e in codex::parse_exec_line(&l) {
                         match &e {
-                            BackendEvent::Started { session_id, .. } if !session_id.is_empty() => {
-                                if ctx.codex_thread.as_deref() != Some(session_id.as_str()) {
-                                    ctx.codex_thread = Some(session_id.clone());
-                                    let _ = ctx.st.store.set_run_field(&ctx.thread_id, ctx.generation, "session_id", session_id);
+                            BackendEvent::Started { session_id, .. } => {
+                                if let Err(error) = ctx.st.store.pin_codex_session(&ctx.thread_id, ctx.generation, session_id) {
+                                    ctx.flush_raw();
+                                    terminate(pid);
+                                    let _ = child.kill().await;
+                                    err_reader.abort();
+                                    return Err(error);
                                 }
+                                ctx.codex_thread.get_or_insert_with(|| session_id.clone());
                             }
                             BackendEvent::TurnDone { ok, message, .. } => {
                                 if *ok { done = true } else { failed = Some(message.clone().unwrap_or_else(|| "The cloud task failed".into())) }
@@ -1096,14 +1132,14 @@ mod registry_tests {
             })
         };
         let (tx, _rx) = mpsc::unbounded_channel();
-        let first = register(&st, &sink, &id, "a", 0, true, tx.clone()).await.unwrap().generation;
-        assert!(register(&st, &sink, &id, "a", first, true, tx).await.is_err());
+        let first = register(&st, &sink, &id, "a", 0, RunKind::Local, tx.clone()).await.unwrap().generation;
+        assert!(register(&st, &sink, &id, "a", first, RunKind::Local, tx).await.is_err());
         assert_eq!(st.store.thread(&id).unwrap().generation, first);
         assert_eq!(status::after_exit("usage_limit", false), "usage_limit");
         unregister(&st.workers, &sink, &id, first).await;
         let (tx, _rx) = mpsc::unbounded_channel();
-        assert!(register(&st, &sink, &id, "a", 0, true, tx.clone()).await.is_err());
-        let next = register(&st, &sink, &id, "a", first, true, tx).await.unwrap().generation;
+        assert!(register(&st, &sink, &id, "a", 0, RunKind::Local, tx.clone()).await.is_err());
+        let next = register(&st, &sink, &id, "a", first, RunKind::Local, tx).await.unwrap().generation;
         assert!(next > first);
         {
             let workers = st.workers.lock().await;

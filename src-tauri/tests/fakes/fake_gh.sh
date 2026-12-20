@@ -13,6 +13,9 @@ case "$1 $2" in
   "pr create") echo 'https://github.com/X/H/pull/77' ;;
   "pr view") echo '{"state":"OPEN","url":"https://github.com/X/H/pull/77"}' ;;
   "project item-add") echo '{"id":"PVTI_new"}' ;;
+  "api repos/X/H/branches/topic/work") cat "$log.head" ;;
+  "api repos/X/H/compare/"*) cat "$log.compare" ;;
+  "api repos/X/H/contents/src/a%20b.rs?ref="*) cat "$log.file" ;;
   "api graphql") echo '{"data":{"repositoryOwner":{"projectV2":{"id":"PVT_1","title":"Board","url":"https://github.com/orgs/X/projects/1","field":{"id":"F1","options":[{"id":"o1","name":"Todo"},{"id":"o2","name":"In Progress"}]},"items":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"PVTI_a","type":"ISSUE","updatedAt":"","status":{"name":"Todo","optionId":"o1"},"content":{"__typename":"Issue","number":5671,"title":"Weapon grip","state":"OPEN","url":"https://github.com/X/H/issues/5671","repository":{"nameWithOwner":"X/H"},"assignees":{"nodes":[]},"labels":{"nodes":[]}}}]}}}}}' ;;
   *) : ;;
 esac

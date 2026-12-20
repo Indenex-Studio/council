@@ -3,7 +3,7 @@ import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import ThreadView from "../views/ThreadView.svelte";
 import { api, type Item, type ThreadEvent, type ThreadView as Snapshot } from "./api.svelte";
-import { forgetHistory, PAGE } from "./historyCache";
+import { forgetHistory, historyCache, PAGE } from "./historyCache";
 
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -161,3 +161,35 @@ for (const status of ["failed", "usage_limit"] as const) {
     expect(target.querySelector("textarea")?.placeholder).toBe("Message the worker…");
   });
 }
+
+it("keeps cached Claude web actions disabled until a verified receipt replaces the preview", async () => {
+  vi.useFakeTimers();
+  const page = deferred<Snapshot>();
+  const cached = {
+    thread: {
+      id: identity.thread_id, project_id: identity.project_id, account_id: identity.account_id,
+      generation: identity.generation, kind: "worker", backend: "claude", cloud: true,
+      title: "Cloud work", profile: "edit_in_worktree", status: "cloud_pending", session_id: "session_cached123",
+    },
+    running: false, items: [], decisions: [], revision: "old", has_older: false,
+  } as unknown as Snapshot;
+  historyCache.put(identity.thread_id, cached, JSON.stringify([null, null, null]));
+  const current = { ...cached, revision: "fresh", thread: { ...cached.thread, session_id: "session_verified123" } };
+  vi.spyOn(api, "threadGet").mockReturnValueOnce(page.promise).mockResolvedValue(current);
+  const openWeb = vi.spyOn(api, "openClaudeCloud").mockResolvedValue(undefined);
+  component = mount(ThreadView, { target, props: { id: identity.thread_id } });
+  flushSync();
+  const button = (text: string) => [...target.querySelectorAll("button")].find(b => b.textContent.includes(text));
+  expect(button("Read replies")?.disabled).toBe(true);
+  expect(button("Check GitHub delivery")?.disabled).toBe(true);
+  button("Read replies")!.click();
+  expect(openWeb).not.toHaveBeenCalled();
+  page.resolve(current);
+  await settle();
+  expect(button("Read replies")?.disabled).toBe(false);
+  expect(button("Check GitHub delivery")?.disabled).toBe(false);
+  expect(button("Switch account")).toBeUndefined();
+  expect(resume()).toBeUndefined();
+  button("Read replies")!.click();
+  expect(openWeb).toHaveBeenCalledExactlyOnceWith("session_verified123");
+});

@@ -141,7 +141,7 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
 | Version | `claude --version` | `2.1.351 (Claude Code)` |
 
 **Never used:** `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`,
-`--permission-mode bypassPermissions`, `--bg`, `--cloud`, `--remote-control`, `--plugin-url`,
+`--permission-mode bypassPermissions`, `--bg`, `--remote-control`, `--plugin-url`,
 `--chrome`, `-w/--worktree` (Council makes its own worktrees).
 
 `--restricted` looks useful for chat seats and read-only workers (drops code-running tools, confines file
@@ -242,7 +242,7 @@ claude -p --input-format stream-json --output-format stream-json --verbose --inc
 
 **Never used:** `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`,
 `-s danger-full-access`, `--approve-for-me` (that hands approvals to an automatic reviewer instead of the
-user), `--search`, `--cloud`, `--remote` with `ws://`, `--trust` (persists trust into the user's config).
+user), `--search`, `--remote` with `ws://`, `--trust` (persists trust into the user's config).
 
 `-c` is marked "Deprecated" in help but still works; it is the only way to set MCP servers per run.
 Wrap all `-c` building in one function so it is easy to switch to a profile file
@@ -343,12 +343,147 @@ shown as an error by itself; only JSON error events count.
   follow-up; while a turn is running it fails with "remote thread already has an active turn". There's
   no way to re-attach without a prompt. Tasks can commit and push branches.
 - **Claude Code:** `--cloud "<task>"` creates a cloud session only interactively (`--print` is refused);
-  in a pseudo-terminal it prints `Created cloud session…`, `View: https://claude.ai/code/session_…` and
-  `Resume with: claude --teleport session_…`, then needs the folder-trust and first-run prompts answered
-  once per config dir. `claude -p "<msg>" --cloud <session-id>` sends a message (json output is only
+  static inspection of the installed 2.1.353 binary found the separate strings
+  `Created cloud session: ` and `Resume with: claude --teleport `. This does not establish the
+  complete terminal transcript, line order or exit behavior. The offline fixtures model a
+  nonempty title, a `View: https://claude.ai/code/session_…` line and a matching resume hint,
+  including PTY line endings and optional ANSI styling. This transcript was not verified live.
+  Council accepts at most one creation banner. Only the View link identifies the session.
+  A resume hint, if present, must match. Council never executes it. `claude -p "<msg>" --cloud <session-id>` sends a message (json output is only
   `{ok, session_id, url}`; stream-json is refused), so replies can't be read from the CLI. Self-hosted
   environments (`--environment ccpool_…`) can be started with `-p` (not tested). A cloud session runs
   under the account that started it; one on an account at its usage limit did nothing.
+
+### Read-only reviews
+
+Council cannot verify read-only execution on either cloud provider. It refuses read-only
+cloud creation, retries, follow-ups and reconnects, including for existing threads. This
+does not stop work already running remotely. Inspect or stop it on the provider website.
+For a local reviewer select **On this computer** or explicitly request `cloud=false` with
+`permission_profile="read_only"`. Council never switches placement automatically.
+
+### Claude cloud workers
+
+Choose a signed-in Claude account and **In the cloud** in New thread. Enable the independent
+`claude_cloud_default` in project settings to make this the default. GitHub features, an accessible
+GitHub base and [Claude Code on the web](https://code.claude.com/docs/en/claude-code-on-the-web)
+with repository access are required. The web environment controls the model and permissions.
+Only send cloud-safe tasks, house rules, project instructions and follow-ups. Council launches in
+a fresh clone of the verified GitHub base and supplies no Council tools, local attachments
+or working tree changes. The path stays fixed for that Claude account, account configuration
+folder and GitHub repository under `$XDG_DATA_HOME/council/claude-launchers/<key>/repo`
+(default data root `~/.local/share`). Same-path launches take turns until the local CLI exits.
+Their remote sessions can run concurrently. Each temporary clone is removed on normal exit.
+
+**Manual folder setup.** If Claude requests trust, first inspect claude.ai/code and any
+recovery link. A session may already exist. Wait until no launches for that account and
+repository are pending. Open a terminal in the exact empty folder shown in the launch
+error, using the selected account's configuration (`CLAUDE_CONFIG_DIR` for a custom
+account). Run interactive `claude` yourself, review the prompt, and decide whether to
+trust that repository's future checkouts at this path. Exit Claude before starting a
+new task. Never place local work there. If the folder contains files after a crash or
+manual setup, inspect and move them aside yourself. Council refuses nonempty folders,
+unrecognized terminal output, prompts and inconsistent session links. It never grants
+trust or automatically retries an uncertain launch.
+
+For MCP, use `spawn_worker` with `backend="claude"`, `cloud=true` and `edit_in_worktree`.
+Omit device and start_from_branch. Choose `cloud=false` for local tools, graphical work or review.
+The launcher checks the selected account and CLI help (2.1.353 advertises
+`--cloud [description|session_id|url]`). It never types into the terminal. Handle permissions,
+onboarding and login yourself. On a timeout or missing receipt check claude.ai/code before
+starting another worker. The remote task may already exist.
+
+Council saves the session ID and the GitHub repo and base SHA (`cloud_env` for Claude).
+`cloud_pending` means a session exists. Use the web link to read replies, check completion
+and stop the session. Marking a thread done or removing it does not cancel remote work.
+Messages require a matching CLI acknowledgement. Restart and **Check GitHub delivery** never
+send another prompt. The project heartbeat reports new pushes to an existing coordinator.
+`read_worker.cloud_delivery.verified_head` reports a pushed branch only
+when GitHub confirms it descends from the launch commit. A checkpoint may still change.
+After confirming completion, have a local reviewer inspect that exact commit and pass its
+full SHA to `record_review` as `expected_sha`. Every backend requires this field for both
+verdicts. Capture the 40-character lowercase SHA before review. A new push or an older verdict
+without a recorded `expected_sha` requires another review.
+
+#### Ownership, recovery and draft PRs
+
+Council reserves each branch in SQLite before starting a local, device or cloud worker.
+The same SQLite write records the branch, base, repository and checkout path. Editing the project
+does not release the original reservation or move it into the new repository. Either a shared GitHub repository
+or a shared checkout path blocks a second claim on the same branch. Distinct repositories
+with distinct checkout paths can use the same branch name. Local-only reservations keep their original
+checkout path even when a project later adds a GitHub repository. Reservations last until the thread is removed. Codex launcher
+clones are separate for each repository and base. When upgrading older databases, Council uses
+the saved Claude repository pin where present and otherwise the repository recorded on the project.
+It cannot reconstruct previous project settings. GitHub ancestry proves the commit descends from the base.
+It cannot prove who pushed it. Other installations and people with write access can still
+change the branch. Stop the remote session before removing its thread or reusing its branch.
+
+Council checks the saved reservation again before dispatching queued messages, retries
+and detached check-ins, and before each GitHub write in an issue claim or release.
+If the destination changes, restore the original project settings before continuing.
+A command already sent may still finish. Check the original issue for partial changes
+such as a removed label without a release comment.
+
+While Claude launches, Council refuses to mark the thread done or delete it or its project.
+Council saves each validated Claude link for manual recovery as it arrives. A usable session
+requires exactly one receipt, a fully drained terminal and a successful launcher exit within
+60 seconds. A launcher that stays open after printing a link will time out. For timeouts,
+nonzero exits and duplicate or conflicting receipts, inspect the timeline and claude.ai/code
+manually. Stopping the local launcher cannot cancel a remote task.
+
+Council pins the first Codex cloud thread ID. Every subsequent thread.started event must match,
+including the first event after reconnect. A conflict preserves the original ID, records the
+discrepancy and disables automatic follow-ups and reconnects. Inspect chatgpt.com/codex manually.
+
+For either backend, only the initial launch can consume the saved configuration to create a
+session. Recovery requires the original metadata and an existing session ID. If interrupted
+before confirmation, inspect claude.ai/code or chatgpt.com/codex before starting another worker.
+Council cannot tell whether the provider created a session before the interruption.
+
+Council binds publication to the original checkout, GitHub repository, branch, base and
+the exact review and visual sign-off entries. Replacing either decision, even at the same
+SHA, requires a fresh confirmation. A visual request records the worker commit in
+`signoff_sha` alongside the image IDs. A changed or unknown commit, a newer request,
+or a missing pin expires the old request. Request fresh approval for that revision.
+Once sign-off is requested, even a legacy worker without the visual flag must
+resolve pending or rejected visuals with a fresh approval before publication.
+When GitHub confirmation is enabled, only an exact `Allow` on the original
+operation's card authorizes it. Conditional text declines the operation.
+
+A local scratch worker without a Git repository can request owner approval of
+concept images only. The card binds those image IDs to the worker and its
+scratch folder. Initializing Git before answering expires the card. Git-backed
+work requires a resolved commit even for concepts. Visual publication requires a
+commit-bound approval that includes a final visual from that worker.
+
+Publication failures, including a changed HEAD during confirmation, mark only the
+captured review stale and update its open timeline immediately.
+
+For local workers, Council checks that the clean worktree belongs to the reserved checkout
+and that origin has exactly one fetch and one push destination for the configured repository.
+It pushes the reviewed SHA to that branch over HTTPS from an isolated Git repository. Device
+worktrees cannot use this isolated push path. Before pushing, Council lists open PRs for the
+head branch across all bases in the destination repository. Creation requires zero matches.
+An update requires exactly one open draft with the recorded URL, repository, branch and base.
+Ready PRs, ambiguous results and lookup errors block the push. Council repeats the destination
+check after publication for local and cloud drafts. After checking the remote SHA and
+local destination again, Council updates the original checkout's `refs/remotes/origin/<branch>`
+only if its pre-push value still matches. A concurrent fetch wins. If tracking cannot be
+updated, inspect the remote and fetch origin before retrying. GitHub cannot lock PR state during a Git
+push. A PR opened or marked ready after preflight may receive the push before Council detects
+the change. Inspect GitHub before retrying a failed verification.
+
+GitHub accepts a mutable branch for PR creation and offers no expected-head condition there.
+For local and cloud workers Council checks the reviewed SHA after label setup, creates only
+a draft and verifies the returned PR URL, repository, branch, base, open draft state and head SHA.
+Council checks the remote SHA again and records the URL and success note in the same SQLite
+transaction that checks the latest decisions. GitHub actions and SQLite writes cannot be
+atomic together. If verification fails, a push or draft may already exist on GitHub.
+Inspect it before retrying. Repositories without draft support cannot use this flow.
+Council never promotes the draft. Check the latest SHA and review again after any push before
+marking it ready. Use repository rules to dismiss stale approvals and require current checks.
+Council cannot prevent another actor from promoting or changing a PR after verification.
 
 ## Open questions for later milestones
 

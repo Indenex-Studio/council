@@ -11,6 +11,15 @@ use uuid::Uuid;
 // One Council process owns the worker queues. Don't hold a lock over await.
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
+#[derive(Debug)]
+pub struct UnconfirmedCloudSend;
+
+impl std::fmt::Display for UnconfirmedCloudSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Follow-up unconfirmed. Check the Claude session before retrying")
+    }
+}
+
 pub struct Attempt {
     pub id: String,
 }
@@ -57,6 +66,11 @@ impl Attempt {
         let item = store.record_delivery(&item, "sending")?;
         emit(sink, thread, "item_updated", json!({"item": item}));
         let result = dispatch.await;
+        // A web follow-up can fail after the provider accepted it. Retain
+        // the unconfirmed receipt instead of allowing a duplicate dispatch.
+        if result.as_ref().is_err_and(|e| e.is::<UnconfirmedCloudSend>()) {
+            return result.map(|_| true);
+        }
         let status = if result.is_ok() { "sent" } else { "failed" };
         let updated = store.record_delivery(&item, status)
             .map_err(|_| anyhow::anyhow!("Delivery uncertain. Check this conversation before sending again."))?;

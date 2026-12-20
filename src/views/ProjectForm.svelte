@@ -25,7 +25,7 @@
     reviewer_account_id: start?.reviewer_account_id ?? null,
     both_reply: start?.both_reply ?? false,
     board: start?.board ?? "",
-    worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: true, cloud_default: true, codex_cloud_env: "", knowledge_paths: [] }),
+    worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: true, cloud_default: true, claude_cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }),
   });
   // The project as saved now (the list in memory may be older), before the user edits anything.
   let edited = false;
@@ -159,6 +159,7 @@
       {:else}
         <span class="small muted">No shared tools yet. Add your MCP servers (Blender, Gaea…) in Settings → Shared tools.</span>
       {/each}
+      <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.claude_cloud_default} /> <span>Claude workers run on Claude Code on the web by default <span class="small muted block">Requires GitHub features, a linked repo and a signed-in Claude account with cloud access. The task, project instructions and house rules go to Claude. Check replies and stop sessions at claude.ai/code. Choose local for reviews or graphical work.</span></span></label>
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.cloud_default} /> <span>Codex workers run in the cloud by default <span class="small muted block">Codex cloud tasks build and test on OpenAI's machines, not this computer, and push their branch; Council reviews it and opens the PR. Needs the project's GitHub repo and a Codex cloud environment for it (chatgpt.com/codex). Graphical work and anything needing your local apps stays on this computer.</span></span></label>
       <label class="check top"><span class="lbl">Codex cloud environment</span><input type="text" class="narrow" bind:value={f.worker_tools.codex_cloud_env} placeholder="default for the repo" aria-label="Codex cloud environment id" /></label>
       <label class="check top"><span class="lbl">Extra Knowledge folders</span><input type="text" class="narrow" value={f.worker_tools.knowledge_paths.join(", ")} onchange={(e) => (f.worker_tools.knowledge_paths = e.currentTarget.value.split(",").map((x) => x.trim()).filter(Boolean))} placeholder="e.g. tickets, design/notes" aria-label="Extra Knowledge folders" /></label>

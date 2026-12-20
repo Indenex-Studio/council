@@ -293,16 +293,33 @@ const MIGRATIONS: &[&str] = &[
         UPDATE chats SET association_generation = association_generation + 1 WHERE id = new.id;
     END;
     "#,
-    "ALTER TABLE messages ADD COLUMN images TEXT NOT NULL DEFAULT '[]';",
+    // 20: Snapshot branch ownership independently of editable project settings.
     r#"
-    CREATE TABLE send_routes(id TEXT PRIMARY KEY, binding BLOB NOT NULL);
-    CREATE UNIQUE INDEX delivery_receipt ON thread_items(ref, thread_id) WHERE kind='user' AND ref IS NOT NULL;
-    ALTER TABLE messages ADD COLUMN prompt_id TEXT;
-    CREATE INDEX ask_exchange ON messages(chat_id, exchange);
+    ALTER TABLE threads ADD COLUMN reserved_repo TEXT COLLATE NOCASE;
+    ALTER TABLE threads ADD COLUMN reserved_path TEXT;
+    ALTER TABLE threads ADD COLUMN cloud_phase TEXT NOT NULL DEFAULT '';
+    UPDATE threads SET
+        reserved_repo=CASE WHEN cloud=1 AND backend='claude' AND instr(cloud_env,'@')>1
+            THEN substr(cloud_env,1,instr(cloud_env,'@')-1)
+            ELSE (SELECT github_repo FROM projects WHERE id=threads.project_id) END,
+        reserved_path=(SELECT repo_path FROM projects WHERE id=threads.project_id),
+        cloud_phase=CASE WHEN cloud=1 AND length(session_id)>0 AND length(base)>0
+            THEN 'sent' ELSE '' END
+        WHERE branch IS NOT NULL;
+    CREATE INDEX threads_branch_owner ON threads(branch, reserved_repo);
+    CREATE TRIGGER immutable_worker_branch BEFORE UPDATE OF branch, base, reserved_repo, reserved_path ON threads
+    WHEN OLD.branch IS NOT NULL AND (NEW.branch IS NOT OLD.branch OR NEW.base IS NOT OLD.base
+        OR NEW.reserved_repo IS NOT OLD.reserved_repo OR NEW.reserved_path IS NOT OLD.reserved_path)
+    BEGIN SELECT RAISE(ABORT,'Cannot change a reserved worker branch'); END;
     "#,
+    // 21: Existing unpinned visual requests expire without granting approval.
+    "ALTER TABLE decisions ADD COLUMN signoff_sha TEXT;",
+    // 22: Only explicitly scoped scratch requests may lack a commit.
+    "ALTER TABLE decisions ADD COLUMN concept_workspace TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
+    reconcile_image_preview(conn)?;
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         let tx = conn.unchecked_transaction()?;
@@ -310,11 +327,87 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }
+    ensure_image_schema(conn)
+}
+
+// The unreleased image builds used 20/21 on top of release 19.
+// Install Studio's missing 20 atomically and let normal migrations resume.
+fn reconcile_image_preview(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if matches!(version, 20 | 21) && has_column(conn, "messages", "images")?
+        && !has_column(conn, "threads", "reserved_repo")? {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATIONS[19])?;
+        tx.pragma_update(None, "user_version", 20)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, name: &str) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        [table, name], |row| row.get(0))?)
+}
+
+// Additive, independently detectable extension. Keep user_version on the
+// Studio migration sequence (23 and 24 belong to cloud recovery).
+fn ensure_image_schema(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if !has_column(&tx, "messages", "images")? {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN images TEXT NOT NULL DEFAULT '[]';")?;
+    }
+    if !has_column(&tx, "messages", "prompt_id")? {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN prompt_id TEXT;")?;
+    }
+    tx.execute_batch("
+        CREATE TABLE IF NOT EXISTS send_routes(id TEXT PRIMARY KEY, binding BLOB NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS delivery_receipt ON thread_items(ref, thread_id)
+            WHERE kind='user' AND ref IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS ask_exchange ON messages(chat_id, exchange);
+    ")?;
+    tx.commit()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn image_extension_coexists_with_studio_and_preview_layouts() {
+        // 23/24 simulate later cloud slots. This branch must leave their
+        // version and columns alone and must never claim either number.
+        for (version, preview) in [(20, false), (21, false), (22, false), (23, false),
+                                   (24, false), (20, true), (21, true)] {
+            let c = rusqlite::Connection::open_in_memory().unwrap();
+            let base = if preview { 19 } else { version.min(22) };
+            for sql in &super::MIGRATIONS[..base] { c.execute_batch(sql).unwrap(); }
+            if version >= 24 { c.execute_batch("ALTER TABLE threads ADD COLUMN cloud_monitor TEXT;").unwrap(); }
+            c.execute_batch("INSERT INTO chats(id,kind,created_at) VALUES('c','ask',1);
+                INSERT INTO messages(id,chat_id,speaker,text,created_at) VALUES('m','c','user','test',1);").unwrap();
+            if preview {
+                c.execute_batch("ALTER TABLE messages ADD COLUMN images TEXT NOT NULL DEFAULT '[]';
+                    UPDATE messages SET images='[1]';").unwrap();
+                if version == 21 {
+                    super::ensure_image_schema(&c).unwrap();
+                    c.execute_batch("INSERT INTO send_routes VALUES('send-test',X'01')").unwrap();
+                }
+            }
+            c.pragma_update(None, "user_version", version as i64).unwrap();
+            super::migrate(&c).unwrap();
+            super::migrate(&c).unwrap();
+            let v: usize = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            assert_eq!(v, version.max(super::MIGRATIONS.len()));
+            for (table, column) in [("threads", "reserved_repo"), ("decisions", "signoff_sha"),
+                ("decisions", "concept_workspace"), ("messages", "prompt_id")] {
+                assert!(super::has_column(&c, table, column).unwrap());
+            }
+            assert_eq!(super::has_column(&c, "threads", "cloud_monitor").unwrap(), v >= 24);
+            let ids: String = c.query_row("SELECT images FROM messages WHERE id='m'", [], |r| r.get(0)).unwrap();
+            assert_eq!(ids, if preview { "[1]" } else { "[]" });
+            let routes: usize = c.query_row("SELECT count(*) FROM send_routes", [], |r| r.get(0)).unwrap();
+            assert_eq!(routes, usize::from(preview && version == 21));
+        }
+    }
+
     #[test]
     fn upgrade_from_0_1_45_preserves_history_and_tracks_in_place_edits() {
         const PREVIOUS: usize = 15;
@@ -344,6 +437,40 @@ mod tests {
         assert_eq!(c.execute("UPDATE messages SET status='done' WHERE id='m' AND status='running' AND text='Partial'", []).unwrap(), 1);
         super::migrate(&c).unwrap();
         assert_eq!(revisions(), (1, 1));
+    }
+
+    #[test]
+    fn upgrade_from_0_1_46_keeps_performance_state_and_pins_existing_workers() {
+        const RELEASE: usize = 19;
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in &super::MIGRATIONS[..RELEASE] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", RELEASE as i64).unwrap();
+        c.execute_batch("
+            INSERT INTO projects(id, name, created_at, repo_path, github_repo)
+                VALUES ('p', 'Project', 1, '/original', 'org/repo');
+            INSERT INTO threads(id, project_id, title, task, backend, profile, status, created_by,
+                                branch, base, cloud, session_id, generation)
+                VALUES ('t', 'p', 'Worker', 'Test', 'codex', 'edit_in_worktree', 'idle', 'user',
+                        'topic', 'main', 1, 'cloud-id', 9);
+            INSERT INTO thread_items(id, thread_id, kind, status, text, created_at)
+                VALUES ('a', 't', 'review', 'passed', 'Review', 1);
+            INSERT INTO decisions(id, chat_id, project_id, thread_id, question, options, ts, signoff_for)
+                VALUES ('d', 'c', 'p', 't', 'Approve?', '[]', 1, 't');
+        ").unwrap();
+        super::migrate(&c).unwrap();
+        super::migrate(&c).unwrap();
+        c.execute_batch("
+            UPDATE projects SET repo_path='/new', github_repo='org/other' WHERE id='p';
+            UPDATE thread_items SET status='stale' WHERE id='a';
+        ").unwrap();
+        assert!(c.query_row("SELECT generation=9 AND history_rev=2 AND reserved_repo='org/repo'
+            AND reserved_path='/original' AND cloud_phase='sent' AND session_id='cloud-id'
+            FROM threads WHERE id='t'", [], |r| r.get::<_, bool>(0)).unwrap());
+        assert!(c.execute("UPDATE threads SET branch='changed' WHERE id='t'", []).is_err());
+        assert!(c.query_row("SELECT signoff_sha IS NULL AND concept_workspace IS NULL
+            FROM decisions WHERE id='d'", [], |r| r.get::<_, bool>(0)).unwrap());
     }
 
     #[test]
