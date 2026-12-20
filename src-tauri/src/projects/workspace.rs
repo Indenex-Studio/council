@@ -418,6 +418,87 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn local_workers_require_a_distinct_checkout_of_the_mapped_repository() -> Result<()> {
+        let (home, main, project) = fixture()?;
+        let (_other, _, foreign) = fixture()?;
+        let worker = home.path().join("second worker");
+        add_local_from_commit(&main, &worker, "second", |_| Ok("main".into()))?;
+        inspect_local(&worker, &main, "second")?.recheck()?;
+        let checkout = inspect_local(&worker, &project, "second")?;
+        checkout.recheck()?;
+        assert!(inspect_local(&worker, &foreign, "second").is_err());
+        assert!(inspect_local(&foreign, &project, "test/topic").is_err());
+        assert!(inspect_local(&project, &project, "test/topic").is_err());
+        assert!(inspect_local(&worker, &project, "test/topic").is_err());
+        // Device requests cannot supply a local project identity.
+        assert!(inspect(&worker, &project, "second").is_err());
+        let wire: Checkout = serde_json::from_value(serde_json::to_value(&checkout)?)?;
+        assert!(wire.validate("second").is_err());
+        // Git still reports the same worker directory through a symlink.
+        let alias = home.path().join("worker alias");
+        symlink(&checkout.own, &alias)?;
+        fs::write(worker.join(".git"), format!("gitdir: {}\n", alias.display()))?;
+        assert!(checkout.recheck().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refuse_foreign_stale_ambiguous_and_aliased_project_links_before_resolving() -> Result<()> {
+        let (home, _, project) = fixture()?;
+        let (_other, _, foreign) = fixture()?;
+        let (common, own) = metadata_at(&project, &project)?;
+        let marker = project.join(".git");
+        let original = fs::read(&marker)?;
+        let dest = home.path().join("new worker");
+        let rejected = || {
+            assert!(add_local_from_commit(&project, &dest, "new", |_| panic!("must not resolve")).is_err());
+            assert!(!dest.exists());
+        };
+        fs::copy(foreign.join(".git"), &marker)?;
+        rejected();
+        let alias = home.path().join("alias");
+        symlink(&own, &alias)?;
+        fs::write(&marker, format!("gitdir: {}\n", alias.display()))?;
+        rejected();
+        fs::write(&marker, original)?;
+        let backlink = own.join("gitdir");
+        let original = fs::read(&backlink)?;
+        fs::write(&backlink, format!("{}/missing/.git\n", home.path().display()))?;
+        rejected();
+        fs::write(&backlink, original)?;
+        let duplicate = common.join("worktrees/duplicate");
+        fs::create_dir(&duplicate)?;
+        fs::copy(backlink, duplicate.join("gitdir"))?;
+        rejected();
+        Ok(())
+    }
+
+    #[test]
+    fn recheck_linked_project_identity_after_resolution_and_before_exec() -> Result<()> {
+        let (home, main, project) = fixture()?;
+        let worker = home.path().join("second worker");
+        add_local_from_commit(&main, &worker, "second", |_| Ok("main".into()))?;
+        let prepared = inspect_local(&worker, &project, "second")?;
+        let dest = home.path().join("new worker");
+        let (_, own) = metadata_at(&project, &project)?;
+        let retained = home.path().join("retained");
+        let result = add_local_from_commit(&project, &dest, "new", |_| {
+            // Same paths, branch, common directory and valid backlinks, new inode.
+            fs::rename(&own, &retained)?;
+            fs::create_dir(&own)?;
+            for file in ["HEAD", "gitdir", "commondir"] {
+                fs::copy(retained.join(file), own.join(file))?;
+            }
+            Ok("main".into())
+        });
+        assert!(result.is_err());
+        assert!(!dest.exists());
+        inspect_local(&worker, &project, "second")?;
+        assert!(prepared.recheck().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn reject_unsafe_targets_before_resolving_the_base() -> Result<()> {
         let (home, repo, existing) = fixture()?;
         let nested = repo.join("nested");

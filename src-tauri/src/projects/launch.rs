@@ -196,6 +196,24 @@ mod tests {
     }
 
     #[test]
+    fn linked_project_launch_uses_the_workers_own_git_directory() -> Result<()> {
+        let (home, main, project) = workspace::tests::fixture()?;
+        let worker_dir = home.path().join("second worker");
+        super::super::git::add_worktree(&project, &worker_dir, "test/second", "test/topic")?;
+        let checkout = workspace::inspect_local(&worker_dir, &project, "test/second")?;
+        checkout.recheck()?;
+        assert_eq!(checkout.repo, project);
+        assert_eq!(checkout.common, main.join(".git"));
+        let own = workspace::git(&worker_dir, &["rev-parse", "--absolute-git-dir"])?;
+        let mut spec = worker(BackendKind::Codex, PermissionProfile::EditInWorktree, worker_dir.to_str().unwrap());
+        spec.branch = Some("test/second".into());
+        apply(&mut spec, checkout)?;
+        assert_eq!(spec.cwd, worker_dir);
+        assert_eq!(spec.writable_roots, vec![main.join(".git"), PathBuf::from(own)]);
+        Ok(())
+    }
+
+    #[test]
     fn local_paths_with_spaces_keep_local_git_and_scratch_roots() -> Result<()> {
         let (_home, repo, cwd) = workspace::tests::fixture()?;
         let tests = cwd.join(super::super::WORKER_TMP).join(super::super::WORKER_TESTS);
