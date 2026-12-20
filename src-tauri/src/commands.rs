@@ -50,7 +50,13 @@ pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
         }
     }
     s.save(&st.paths.settings_file()).map_err(err)?;
+    let now_all = s.auto_approve == "all" && cur.auto_approve != "all";
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
+    // Just switched to "Everything": answer the requests already waiting too.
+    if now_all {
+        let st2 = st.inner().clone();
+        tauri::async_runtime::spawn(async move { projects::approve_waiting(&st2).await });
+    }
     Ok(s)
 }
 

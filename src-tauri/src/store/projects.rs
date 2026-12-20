@@ -766,6 +766,14 @@ impl Store {
 
     // ---- timeline ----
 
+    /// Every approval request still waiting for an answer: (thread id, item id).
+    pub fn open_approvals(&self) -> Result<Vec<(String, String)>> {
+        let c = self.conn();
+        let mut q = c.prepare("SELECT thread_id, id FROM thread_items WHERE kind = 'approval' AND status = 'open' ORDER BY rowid")?;
+        let v = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
     pub fn add_item(&self, thread_id: &str, kind: &str, label: &str, text: &str, data: Option<&serde_json::Value>, status: Option<&str>, ref_: Option<&str>) -> Result<Item> {
         let id = uuid::Uuid::new_v4().to_string();
         self.add_item_with_id(&id, thread_id, kind, label, text, data, status, ref_)

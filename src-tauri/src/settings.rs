@@ -148,8 +148,9 @@ pub struct Settings {
     pub coordinator_delegates: bool,
     /// The coordinator and read-only workers may search the web and read pages (the model's own web search).
     pub web_research: bool,
-    /// Worker requests Council approves by itself: "off", "reads" (read-only commands) or "routine"
-    /// (also builds, tests, commits: what the coordinator may approve). Never pushes, deletes, network or secrets.
+    /// Worker requests Council approves by itself: "off", "reads" (read-only commands), "routine" (also
+    /// builds, tests, commits: what the coordinator may approve; never pushes, deletes, network or
+    /// secrets) or "all" (every worker request; the user's choice). See projects::routine::auto_decision.
     pub auto_approve: String,
     /// Ask models to answer in short, skimmable chunks (headings, bullets, bold key points).
     pub chunked_replies: bool,

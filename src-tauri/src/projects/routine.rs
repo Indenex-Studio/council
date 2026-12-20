@@ -156,6 +156,30 @@ pub fn stdin_routine(input: &Value) -> Option<String> {
     lines.iter().all(|l| is_routine(l)).then(|| text.trim().to_string())
 }
 
+/// What Council approves by itself (Settings → Workers → Approve by itself), as (what it was, the
+/// command or summary), or None to leave it for the user:
+/// * "reads": read-only commands, and input to a terminal the worker already started when it's routine;
+/// * "routine": also builds, tests, commits and the like (what the coordinator may approve);
+/// * "all": every request from a worker (commands, file changes, network, pushes, terminal input);
+///   the coordinator's own requests too when it doesn't delegate. Visual sign-offs and the
+///   coordinator's questions aren't approval requests, so they still come to the user.
+pub fn auto_decision(mode: &str, coordinator: bool, delegates: bool, tool: &str, summary: &str, input: &Value) -> Option<(&'static str, String)> {
+    if mode == "all" {
+        if coordinator && delegates {
+            return None;
+        }
+        let what = input["command"].as_str().map(String::from).unwrap_or_else(|| if summary.trim().is_empty() { tool.to_string() } else { summary.to_string() });
+        return Some(("everything (Approve by itself: Everything)", what));
+    }
+    if coordinator || !(mode == "reads" || mode == "routine") {
+        return None;
+    }
+    read_only(tool, input)
+        .map(|c| ("a read-only command", c))
+        .or_else(|| stdin_routine(input).map(|c| ("input to a terminal it already started", c)))
+        .or_else(|| (mode == "routine").then(|| routine(tool, input)).flatten().map(|c| ("a routine command", c)))
+}
+
 /// Simple commands (as words, quotes removed) split on unquoted `;`, `|`, `&&`, `||` and new lines.
 /// None for a lone `&` (backgrounding) or an unclosed quote.
 fn split_unquoted(c: &str) -> Option<Vec<Vec<String>>> {
@@ -285,6 +309,21 @@ fn is_read_only(cmd: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn approve_by_itself_modes() {
+        let push = json!({"command": "git push origin main"});
+        let edit = json!({"changes": [{"path": "/etc/hosts"}]});
+        assert!(auto_decision("routine", false, true, "Bash", "", &push).is_none());
+        assert!(auto_decision("reads", false, true, "Bash", "", &json!({"command": "ls"})).is_some());
+        assert!(auto_decision("off", false, true, "Bash", "", &json!({"command": "ls"})).is_none());
+        assert_eq!(auto_decision("all", false, true, "Bash", "", &push).unwrap().1, "git push origin main");
+        assert!(auto_decision("all", false, true, "fileChange", "Edit /etc/hosts", &edit).is_some());
+        assert!(auto_decision("all", false, true, "mcp__blender__execute_blender_code", "", &json!({})).is_some());
+        assert!(auto_decision("all", true, true, "Bash", "", &push).is_none(), "a delegating coordinator's own requests are still declined");
+        assert!(auto_decision("all", true, false, "Bash", "", &push).is_some());
+        assert!(auto_decision("routine", true, false, "Bash", "", &json!({"command": "ls"})).is_none());
+    }
 
     #[test]
     fn typing_into_a_started_terminal() {
