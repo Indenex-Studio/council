@@ -631,6 +631,11 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             emit(&sink, &t.id, "item", json!({"item": it}));
             crate::knowledge::review_recorded(st, &t, &by, passed, summary, expected);
             projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &expected[..8], summary)).await;
+            if projects::autopilot::enabled(st) {
+                // The reviewer is still in its turn: hand the verdict on without waiting for it.
+                let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());
+                tokio::spawn(async move { projects::autopilot::advance(&st, &sink, &id).await });
+            }
             Ok(format!("Recorded: {} at {}.", if passed { "passed" } else { "failed" }, &expected[..8]))
         }
         "open_pr" => {

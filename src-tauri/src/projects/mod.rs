@@ -1,5 +1,10 @@
 //! Projects, and threads with one worker each (started by hand in milestone 5; by the coordinator in 6).
 
+pub mod autopilot;
+#[cfg(test)]
+mod autopilot_tests;
+#[cfg(test)]
+mod autopilot_failure_tests;
 pub mod cloud;
 mod cloud_failure;
 pub mod claude_cloud;
@@ -16,7 +21,7 @@ mod recovery;
 pub(crate) mod queue_health;
 mod publication;
 pub use publication::{open_pr, review_gate};
-pub(crate) use publication::publish_reviewed;
+pub(crate) use publication::{local_completion_gate, publish_reviewed};
 pub mod routine;
 pub mod status;
 pub(crate) mod throughput;
@@ -124,6 +129,7 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
 
 /// Start the supervisor task. Call once (app start, or in tests).
 pub fn start_supervisor(st: Arc<AppState>) {
+    autopilot::sync_enabled(&st);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StatusChange>();
     *st.status_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     tokio::spawn(async move {
@@ -587,6 +593,7 @@ async fn codex_worker_env(st: &AppState, program: &Path) -> (Vec<String>, Vec<St
     (features, mcp)
 }
 
+#[derive(Clone)]
 pub struct NewThread {
     pub project_id: String,
     pub title: String,
@@ -1748,6 +1755,7 @@ impl Account {
 #[cfg(test)]
 mod tests {
     mod publication_tests;
+    mod cloud_autopilot_tests;
     mod dispatch_tests;
     use super::*;
     use crate::paths::Paths;

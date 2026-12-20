@@ -54,6 +54,54 @@ fn enforce(st:&AppState,t:&Thread,head:&str,review:&Item)->Result<()> {
 }
 
 async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
+    let (commit, review, signoff) = evidence(st, sink, t).await?;
+    let repo = st
+        .store
+        .project(&t.project_id)?
+        .github_repo
+        .context("Set the project's GitHub repo first")?;
+    let approval = Approval {
+        commit,
+        repo,
+        review,
+        signoff,
+    };
+    approval.check(st, t, None)?;
+    Ok(approval)
+}
+
+/// The local review and sign-off evidence for the current head, without any GitHub destination.
+/// Autonomous completion uses this before marking passed work done. Returns the reviewed commit.
+pub(crate) async fn completion_gate(st: &AppState, t: &Thread) -> Result<String> {
+    Ok(evidence(st, &st.sink(), t).await?.0)
+}
+
+/// Completion evidence for a local worker in a project with no GitHub repository, where nothing
+/// is ever published. The same review, independence, critical, reservation and visual sign-off
+/// rules as `review_gate` apply to the current head; only the publication destination checks
+/// are left out, because there is no destination. Returns the reviewed commit.
+pub(crate) async fn local_completion_gate(st: &AppState, t: &Thread) -> Result<String> {
+    ensure!(!t.cloud, "Cloud work completes through its GitHub repository");
+    let project = st.store.project(&t.project_id)?;
+    ensure!(project.github_repo.is_none(), "This project publishes to GitHub");
+    let branch = t.branch.as_deref().context("No worker branch")?;
+    let base = t.base.as_deref().context("Missing base")?;
+    ensure!(
+        branch != base && !matches!(branch, "main" | "master" | "prod" | "production"),
+        "Only worker branches can complete"
+    );
+    let wt = Path::new(t.worktree_path.as_deref().context("Missing worker checkout")?);
+    ensure!(wt.is_absolute(), "Council cannot verify a worker checkout on a device");
+    ensure!(
+        git::git(wt, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty(),
+        "The worktree has uncommitted changes"
+    );
+    let (commit, review, signoff) = evidence(st, &st.sink(), t).await?;
+    st.store.local_completion_checkpoint(t, &review, signoff.as_ref())?;
+    Ok(commit)
+}
+
+async fn evidence(st: &AppState, sink: &Sink, t: &Thread) -> Result<(String, Item, Option<Item>)> {
     let commit = current_head(st, t).await?;
     let items = st.store.items(&t.id, None)?;
     let latest = |kind: &str| items.iter().rev().find(|i| i.kind == kind);
@@ -95,19 +143,7 @@ async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
     } else {
         None
     };
-    let repo = st
-        .store
-        .project(&t.project_id)?
-        .github_repo
-        .context("Set the project's GitHub repo first")?;
-    let approval = Approval {
-        commit,
-        repo,
-        review: review.clone(),
-        signoff,
-    };
-    approval.check(st, t, None)?;
-    Ok(approval)
+    Ok((commit, review.clone(), signoff))
 }
 
 impl Approval {

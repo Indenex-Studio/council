@@ -552,7 +552,8 @@ impl Ctx {
                 }
                 if let Some(it) = self.add("approval", &tool, &summary, Some(json!({"tool": tool, "input": input})), Some("open"), Some(&id)) {
                     self.approvals.insert(it.id.clone(), (req_id, input.clone()));
-                    if self.st.store.thread(&self.thread_id).is_ok_and(|t| review_host::assigned(&t)) {
+                    // Reviews stay read-only whatever `auto_approve` says (including Everything).
+                    if self.st.store.thread(&self.thread_id).is_ok_and(|t| review_host::assigned(&t) || super::autopilot::is_reviewer(&t)) {
                         let (st, tid) = (self.st.clone(), self.thread_id.clone());
                         tokio::spawn(async move {
                             let _ = super::answer(&st, &tid, &it.id, false, false).await;

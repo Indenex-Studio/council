@@ -74,6 +74,8 @@ pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
     crate::optimization::notices::configure(&st.store, s.heartbeat_minutes > 0).map_err(err)?;
     let now_all = s.auto_approve == "all" && cur.auto_approve != "all";
     *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
+    // Handoffs apply only to workers started from now on (or since they were last turned on).
+    projects::autopilot::sync_enabled(&st);
     // Just switched to "Everything": answer the requests already waiting too.
     if now_all {
         let st2 = st.inner().clone();
