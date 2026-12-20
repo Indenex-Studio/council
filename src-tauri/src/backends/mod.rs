@@ -188,10 +188,15 @@ pub struct CommandPlan {
 impl CommandPlan {
     /// Start it with piped stdio. Retries briefly on "Text file busy" (ETXTBSY): a just-written
     /// executable can still be open for writing in another thread's freshly forked child.
-    pub async fn spawn_piped(&self) -> std::io::Result<tokio::process::Child> {
+    pub async fn spawn_piped(&self) -> anyhow::Result<tokio::process::Child> {
+        self.spawn_checked(|| Ok(())).await
+    }
+
+    pub async fn spawn_checked(&self, check: impl Fn() -> anyhow::Result<()>) -> anyhow::Result<tokio::process::Child> {
         use std::process::Stdio;
         let mut tries = 0;
         loop {
+            check()?;
             match self.to_command().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
                 Err(e) if e.raw_os_error() == Some(26) && tries < 20 => {
                     tries += 1;
@@ -204,7 +209,7 @@ impl CommandPlan {
                     }
                     return Ok(child);
                 }
-                r => return r,
+                r => return r.map_err(Into::into),
             }
         }
     }

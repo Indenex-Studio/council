@@ -6,6 +6,16 @@
 # Otherwise: thread.started, an agent message echoing the message's first line, turn.completed.
 msg=""; for a in "$@"; do msg="$a"; done
 case " $* " in *" resume "*) id=$(for a in "$@"; do echo "$a"; done | grep -m1 '^cloud-thread-');; *) id="cloud-thread-1";; esac
+case "$msg" in
+  conflict-new|conflict-resume)
+    if [ "$msg" = conflict-resume ]; then
+      [ "$2" = resume ] && [ "$id" = cloud-thread-1 ] || exit 2
+    else
+      printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}'
+    fi
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-2"}' '{"type":"turn.completed","usage":{}}'
+    exit 0;;
+esac
 first=$(printf '%s' "$msg" | head -n1 | cut -c1-80)
 if [ -n "$FAKE_CLOUD_STATE" ] && grep -q busy-once "$FAKE_CLOUD_STATE" 2>/dev/null && [ ! -e "$FAKE_CLOUD_STATE.done" ] && case " $* " in *" resume "*) true;; *) false;; esac; then
   touch "$FAKE_CLOUD_STATE.done"

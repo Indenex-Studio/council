@@ -121,6 +121,7 @@ export interface WorkerTools {
   coordinator_approves: boolean;
   repo_settings: boolean;
   cloud_default: boolean;
+  claude_cloud_default: boolean;
   codex_cloud_env: string;
   /** Extra repo folders (or .md files) indexed into Knowledge, besides the root, docs/ and wiki/. */
   knowledge_paths: string[];
@@ -373,7 +374,7 @@ export interface ProjectInput {
   board: string | null;
 }
 
-export type ThreadStatus = "queued" | "starting" | "working" | "waiting_for_you" | "idle" | "done" | "failed" | "stopped" | "usage_limit";
+export type ThreadStatus = "cloud_pending" | "queued" | "starting" | "working" | "waiting_for_you" | "idle" | "done" | "failed" | "stopped" | "usage_limit";
 export type Profile = "read_only" | "edit_in_worktree" | "edit_and_push";
 
 export interface Thread {
@@ -431,6 +432,8 @@ export interface Decision {
   ts: number;
   images: string[];
   signoff_for: string | null;
+  signoff_sha: string | null;
+  concept_only: boolean;
 }
 
 export interface Visual {
@@ -567,7 +570,7 @@ export type ThreadEvent = { generation?: number; project_id?: string; account_id
   | { thread_id: string; kind: "pr"; url: string }
   | { thread_id: string; kind: "process"; generation: number; running: boolean }
   | { thread_id: string; kind: "item" | "item_updated"; item: Item }
-  | { thread_id: string; kind: "status"; status: ThreadStatus; error?: string | null; turn_id?: string }
+  | { thread_id: string; kind: "status"; status: ThreadStatus; session_id?: string | null; error?: string | null; turn_id?: string }
   | { thread_id: string; kind: "delta" | "activity"; text: string; turn_id?: string; message_id?: string }
   | { thread_id: string; kind: "plan"; plan: { text: string; status: string }[] });
 
@@ -771,6 +774,14 @@ export const api = {
   remoteWhoami: async (): Promise<RemoteDevice | null> => {
     const r = await fetch("/api/whoami");
     return r.ok ? ((await r.json()).device as RemoteDevice) : null;
+  },
+  openClaudeCloud: async (session: string) => {
+    if (!/^(session_|cse_)[a-zA-Z0-9_-]{8,128}$/.test(session)) throw new Error("Invalid Claude session");
+    if (isRemote) {
+      window.open(`https://claude.ai/code/${session}`, "_blank", "noopener");
+      return;
+    }
+    return invoke<void>("open_claude_cloud", { session });
   },
   openGithub: async (url: string) => {
     if (isRemote) {

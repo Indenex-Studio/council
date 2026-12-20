@@ -25,6 +25,8 @@ pub struct WorkerTools {
     pub repo_settings: bool,
     /// New Codex workers run in the cloud (Codex cloud tasks) unless told otherwise.
     pub cloud_default: bool,
+    /// Independent opt-in for Claude Code web sessions.
+    pub claude_cloud_default: bool,
     /// Codex cloud environment id for this project (empty = the CLI's default for the repo).
     pub codex_cloud_env: String,
     /// Repo folders (besides the root's .md files, docs/ and wiki/) whose Markdown goes into Knowledge.
@@ -33,7 +35,7 @@ pub struct WorkerTools {
 
 impl Default for WorkerTools {
     fn default() -> Self {
-        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, codex_cloud_env: String::new(), knowledge_paths: vec![] }
+        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, claude_cloud_default: false, codex_cloud_env: String::new(), knowledge_paths: vec![] }
     }
 }
 
@@ -253,6 +255,17 @@ fn validate_project(p: &ProjectInput) -> Result<()> {
     Ok(())
 }
 
+// A project can move while an older worker still owns a branch in the original repo.
+// Use the same identity rule when claiming a branch and when verifying delivery.
+const BRANCH_OWNER: &str = "
+    SELECT t.id, t.project_id, t.reserved_repo, t.reserved_path
+    FROM threads t JOIN projects p ON t.project_id=p.id
+    WHERE t.branch=?1 AND (
+        t.reserved_path=?4 OR t.reserved_repo=?3 COLLATE NOCASE
+        OR (t.reserved_repo IS NULL AND t.reserved_path IS NULL
+            AND (p.id=?2 OR p.github_repo=?3 COLLATE NOCASE OR p.repo_path=?4))
+    )";
+
 impl Store {
     // ---- projects ----
 
@@ -330,8 +343,11 @@ impl Store {
     }
 
     pub fn delete_project(&self, id: &str) -> Result<()> {
-        if self.conn().execute("DELETE FROM projects WHERE id = ?1", params![id])? == 0 {
-            bail!("no project with id {id}");
+        if self.conn().execute(
+            "DELETE FROM projects WHERE id=?1 AND NOT EXISTS (
+                SELECT 1 FROM threads WHERE project_id=?1 AND cloud=1 AND backend='claude' AND status='starting'
+            )", params![id])? == 0 {
+            bail!("Project missing or Claude cloud launch still in progress");
         }
         Ok(())
     }
@@ -345,6 +361,12 @@ impl Store {
 
     #[allow(clippy::too_many_arguments)]
     pub fn create_thread_kind(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str) -> Result<Thread> {
+        self.insert_thread(project_id, title, task, backend, account_id, model, profile, created_by, kind, false)
+    }
+
+    /// Persist placement in the initial insert. A crash before branch setup must never turn a cloud request into a local worker.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_thread(&self, project_id: &str, title: &str, task: &str, backend: &str, account_id: &str, model: Option<&str>, profile: &str, created_by: &str, kind: &str, cloud: bool) -> Result<Thread> {
         if !["worker", "coordinator", "reviewer"].contains(&kind) {
             bail!("unknown thread kind");
         }
@@ -364,8 +386,8 @@ impl Store {
         // Workers are numbered 1, 2, 3…; the coordinator and reviewer get 0.
         let number: i64 = if kind == "worker" { c.query_row("SELECT COALESCE(MAX(number), 0) + 1 FROM threads WHERE project_id = ?1 AND kind = 'worker'", params![project_id], |r| r.get(0))? } else { 0 };
         c.execute(
-            "INSERT INTO threads(id, project_id, number, title, task, backend, account_id, model, profile, status, created_by, updated_at, kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, ?11, ?12)",
-            params![id, project_id, number, t, task, backend, account_id, model, profile, created_by, now_ms(), kind],
+            "INSERT INTO threads(id, project_id, number, title, task, backend, account_id, model, profile, status, created_by, updated_at, kind, cloud) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, ?11, ?12, ?13)",
+            params![id, project_id, number, t, task, backend, account_id, model, profile, created_by, now_ms(), kind, cloud],
         )?;
         drop(c);
         self.thread(&id)
@@ -420,10 +442,166 @@ impl Store {
         self.set_thread(id, "status", &status)?;
         self.set_thread(id, "error", &error)
     }
+    /// Consume the only permission to create a cloud session. A crash after this
+    /// update is ambiguous, so recovery always requires an existing session ID.
+    pub(crate) fn begin_cloud_dispatch(&self, id: &str) -> Result<()> {
+        Self::consume_dispatch(&self.conn(), id)
+    }
+
+    fn consume_dispatch(c: &rusqlite::Connection, id: &str) -> Result<()> {
+        let n = c.execute(
+            "UPDATE threads SET cloud_phase='sent'
+             WHERE id=?1 AND cloud=1 AND status='starting' AND cloud_phase='configured'
+               AND profile IN ('edit_in_worktree','edit_and_push')
+               AND started_at IS NOT NULL AND session_id IS NULL AND length(trim(branch))>0
+               AND length(trim(base))>0 AND length(trim(account_id))>0 AND length(reserved_repo)>0
+               AND (backend='codex' OR (backend='claude' AND cloud_env IS NOT NULL))
+               AND EXISTS (SELECT 1 FROM projects p WHERE p.id=threads.project_id
+                 AND p.repo_path IS threads.reserved_path AND p.github_repo=threads.reserved_repo COLLATE NOCASE AND coalesce(p.base_branch,'main')=threads.base)",
+            [id],
+        )?;
+        if n != 1 { bail!("Incomplete or previously dispatched cloud launch. Check the provider before retrying."); }
+        Ok(())
+    }
+
+    /// Match the saved reservation, including absent fields, and reject collisions
+    /// in the same SQLite snapshot. Never infer a worker's destination from edits.
+    pub(crate) fn check_worker_target(&self, t: &Thread, repo: Option<&str>) -> Result<()> {
+        let project = self.project(&t.project_id)?;
+        if repo.is_some() && repo != project.github_repo.as_deref() {
+            bail!("Worker reservation no longer matches the requested repository");
+        }
+        let valid: bool = self.conn().query_row(
+            &format!("SELECT (SELECT count(*) FROM ({BRANCH_OWNER}))=1 AND EXISTS(
+                SELECT 1 FROM threads w JOIN projects p ON p.id=w.project_id
+                WHERE w.id=?5 AND w.project_id=?2 AND w.kind='worker' AND w.branch=?1
+                AND w.reserved_repo IS ?3 COLLATE NOCASE AND w.reserved_path IS ?4
+                AND p.github_repo IS ?3 COLLATE NOCASE AND p.repo_path IS ?4
+                AND w.base=?6 AND coalesce(p.base_branch,'main')=w.base
+                AND w.backend=?7 AND w.issue IS ?8 AND w.cloud=?9 AND w.account_id IS ?10)"),
+            params![t.branch, t.project_id, project.github_repo, project.repo_path, t.id,
+                t.base, t.backend, t.issue, t.cloud, t.account_id], |r| r.get(0),
+        )?;
+        if !valid { bail!("Worker reservation no longer matches this destination"); }
+        Ok(())
+    }
+
+    pub(crate) fn require_cloud_session(&self, t: &Thread) -> Result<()> {
+        self.check_cloud_turn(t, false)
+    }
+
+    pub(crate) fn check_cloud_turn(&self, t: &Thread, initial: bool) -> Result<()> {
+        self.check_worker_target(t, None)?;
+        let valid: bool = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads t JOIN projects p ON p.id=t.project_id
+             WHERE t.id=?1 AND t.generation=?6 AND t.cloud=1 AND t.cloud_phase='sent' AND t.backend=?2 AND t.session_id IS ?3
+               AND t.profile IN ('edit_in_worktree','edit_and_push')
+               AND ((?5 AND t.session_id IS NULL) OR (NOT ?5 AND length(trim(t.session_id))>0))
+               AND length(trim(t.account_id))>0 AND t.started_at IS NOT NULL
+               AND length(trim(t.branch))>0 AND length(trim(t.base))>0 AND length(t.reserved_repo)>0
+               AND t.cloud_env IS ?4 AND p.repo_path IS t.reserved_path AND p.github_repo=t.reserved_repo COLLATE NOCASE
+               AND coalesce(p.base_branch,'main')=t.base AND (t.backend='codex' OR t.cloud_env IS NOT NULL))",
+            params![t.id, t.backend, t.session_id, t.cloud_env, initial, t.generation], |r| r.get(0),
+        )?;
+        if !valid { bail!("Unconfirmed cloud session or incomplete launch metadata. Check the provider manually. Council will not relaunch."); }
+        Ok(())
+    }
+
+    /// Promote the single validated receipt only after a successful launcher exit.
+    pub(crate) fn save_cloud_receipt(&self, id: &str, session: &str) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE threads SET session_id=?2, updated_at=?3
+             WHERE id=?1 AND cloud=1 AND backend='claude' AND status='starting'
+             AND session_id IS NULL AND cloud_env IS NOT NULL AND cloud_phase='sent'",
+            params![id, session, now_ms()],
+        )?;
+        if n != 1 { bail!("Claude launch changed before its receipt could be saved"); }
+        Ok(())
+    }
+
+    pub(crate) fn finish_cloud_launch(&self, id: &str, session: Option<&str>, error: Option<&str>) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE threads SET status=CASE WHEN ?3 IS NULL THEN 'cloud_pending' ELSE 'failed' END,
+                error=?3, updated_at=?4
+             WHERE id=?1 AND cloud=1 AND backend='claude' AND status='starting'
+             AND (?3 IS NOT NULL OR (session_id=?2 AND ?2 IS NOT NULL))",
+            params![id, session, error, now_ms()],
+        )?;
+        if n != 1 { bail!("Cannot confirm Claude launch persistence. Check claude.ai/code before retrying"); }
+        Ok(())
+    }
+
+    pub(crate) fn restore_cloud_pending(&self, t: &Thread) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE threads SET status='cloud_pending',error=NULL,last_activity=NULL,updated_at=?4
+             WHERE id=?1 AND generation=?2 AND session_id=?3 AND status='stopped' AND cloud=1 AND backend='claude'",
+            params![t.id, t.generation, t.session_id, now_ms()],
+        )? == 1)
+    }
+
+    pub(crate) fn mark_worker_done(&self, id: &str, generation: i64) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE threads SET status='done', error=NULL, last_activity=NULL, updated_at=?2
+             WHERE id=?1 AND generation=?3 AND NOT (cloud=1 AND backend='claude' AND status='starting')",
+            params![id, now_ms(), generation],
+        )?;
+        if n != 1 { bail!("Thread missing, changed or Claude cloud launch still in progress"); }
+        Ok(())
+    }
+
+    /// A second identity invalidates the stream, including the first event after reconnect.
+    /// Commit the quarantine before returning an error so restart cannot reuse either ID.
+    pub(crate) fn pin_codex_session(&self, id: &str, generation: i64, reported: &str) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let saved: Option<String> = tx.query_row(
+            "SELECT session_id FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent' AND generation=?2",
+            params![id, generation], |r| r.get(0),
+        )?;
+        let valid = !reported.is_empty() && reported.len() <= 256 && !reported.starts_with('-')
+            && reported.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if !valid || saved.as_deref().is_some_and(|old| old != reported) {
+            let old = saved.as_deref().unwrap_or("(none)");
+            let new = if valid { reported } else { "(invalid)" };
+            let message = format!("Codex cloud session conflict. Saved {old}, received {new}. Check chatgpt.com/codex manually. Reconnect disabled.");
+            tx.execute("UPDATE threads SET cloud_phase='conflict',status='failed',error=?2,updated_at=?3 WHERE id=?1",
+                params![id, message, now_ms()])?;
+            tx.commit()?;
+            bail!("{message}");
+        }
+        if saved.is_none() {
+            tx.execute("UPDATE threads SET session_id=?2,updated_at=?3 WHERE id=?1", params![id, reported, now_ms()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn set_thread_session(&self, id: &str, session: Option<&str>) -> Result<()> {
-        self.set_thread(id, "session_id", &session)
+        let n = self.conn().execute(
+            "UPDATE threads SET session_id=?2,updated_at=?3 WHERE id=?1 AND NOT (cloud=1 AND backend='codex')",
+            params![id, session, now_ms()],
+        )?;
+        if n != 1 { bail!("Missing thread or protected Codex cloud identity"); }
+        Ok(())
     }
+    /// Publish a new generation only if the single-use dispatch claim succeeds.
+    pub(crate) fn begin_codex_run(&self, id: &str, account: &str, generation: i64, create: bool) -> Result<Thread> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let t = Self::claim_run(&tx, id, account, generation)?;
+        if !t.cloud || t.backend != "codex" { bail!("Expected a Codex cloud worker"); }
+        if create {
+            Self::consume_dispatch(&tx, id)?;
+        } else if !tx.query_row("SELECT cloud_phase='sent' AND length(coalesce(session_id,''))>0 FROM threads WHERE id=?1",
+            [id], |r| r.get::<_, bool>(0))? {
+            bail!("Unconfirmed Codex cloud session");
+        }
+        tx.commit()?;
+        Ok(t)
+    }
+
+    #[cfg(test)]
     pub fn begin_run(&self, id: &str, account: &str, generation: i64) -> Result<Thread> {
         Self::claim_run(&self.conn(), id, account, generation)
     }
@@ -434,6 +612,7 @@ impl Store {
         let mut c = self.conn();
         let tx = c.transaction()?;
         let thread = Self::claim_run(&tx, id, account, generation)?;
+        if thread.cloud { bail!("Cloud workers cannot run locally"); }
         if tx.execute(
             "UPDATE threads SET status='starting', error=NULL, updated_at=?3 WHERE id=?1 AND generation=?2",
             params![id, thread.generation, now_ms()],
@@ -478,7 +657,7 @@ impl Store {
             _ => bail!("Unknown run field"),
         };
         Ok(self.conn().execute(
-            &format!("UPDATE threads SET {col}=?3, updated_at=?4 WHERE id=?1 AND generation=?2"),
+            &format!("UPDATE threads SET {col}=?3, updated_at=?4 WHERE id=?1 AND generation=?2 AND (cloud=0 OR '{col}' != 'session_id')"),
             params![id, generation, value, now_ms()],
         )? == 1)
     }
@@ -489,10 +668,43 @@ impl Store {
     pub fn set_thread_started(&self, id: &str) -> Result<()> {
         self.set_thread(id, "started_at", &now_ms())
     }
+    /// SQLite serializes competing writes, including launches from another connection.
+    /// Reserve before touching Git or a device. Keep ownership until thread removal.
+    pub(crate) fn reserve_branch(&self, id: &str, project: &Project, branch: &str, base: &str) -> Result<()> {
+        let changed = self.conn().execute(
+            &format!("UPDATE threads SET branch=?1, base=?5, reserved_repo=?3, reserved_path=?4
+             WHERE id=?6 AND project_id=?2 AND branch IS NULL AND status='starting'
+             AND EXISTS (SELECT 1 FROM projects WHERE id=?2 AND github_repo IS ?3 AND repo_path IS ?4)
+             AND NOT EXISTS ({BRANCH_OWNER})"),
+            params![branch, project.id, project.github_repo, project.repo_path, base, id],
+        )?;
+        if changed != 1 {
+            bail!("Cannot reserve branch {branch}: another worker owns it or the project changed");
+        }
+        Ok(())
+    }
+
+    /// Fail closed on legacy duplicates, project retargeting and stale thread snapshots.
+    pub(crate) fn check_branch_owner(&self, project: &Project, id: &str, branch: &str) -> Result<()> {
+        let unique: bool = self.conn().query_row(
+            &format!("SELECT count(*)=1 AND count(CASE WHEN id=?5 AND project_id=?2
+                    AND (reserved_repo IS NULL OR reserved_repo=?3 COLLATE NOCASE)
+                    AND (reserved_path IS NULL OR reserved_path=?4) THEN 1 END)=1
+                AND EXISTS (SELECT 1 FROM projects WHERE id=?2 AND github_repo IS ?3 COLLATE NOCASE AND repo_path IS ?4)
+                FROM ({BRANCH_OWNER})"),
+            params![branch, project.id, project.github_repo, project.repo_path, id], |r| r.get(0),
+        )?;
+        if !unique { bail!("Cannot verify exclusive ownership of branch {branch}"); }
+        Ok(())
+    }
+
     pub fn set_thread_worktree(&self, id: &str, path: &str, branch: Option<&str>, base: Option<&str>) -> Result<()> {
-        self.set_thread(id, "worktree_path", &path)?;
-        self.set_thread(id, "branch", &branch)?;
-        self.set_thread(id, "base", &base)
+        let n = self.conn().execute(
+            "UPDATE threads SET worktree_path=?2, updated_at=?5 WHERE id=?1 AND cloud=0 AND branch IS ?3 AND base IS ?4",
+            params![id, path, branch, base, now_ms()],
+        )?;
+        if n != 1 { bail!("Worker no longer owns its reserved branch"); }
+        Ok(())
     }
     pub fn set_thread_runner(&self, id: &str, backend: &str, account_id: &str, model: Option<&str>) -> Result<()> {
         self.conn().execute(
@@ -521,9 +733,15 @@ impl Store {
     }
 
     pub fn delete_thread(&self, id: &str) -> Result<()> {
-        let c = self.conn();
-        c.execute("DELETE FROM events WHERE owner_kind = 'thread' AND owner_id = ?1", params![id])?;
-        c.execute("DELETE FROM threads WHERE id = ?1", params![id])?;
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM threads WHERE id=?1 AND NOT (cloud=1 AND backend='claude' AND status='starting' AND branch IS NOT NULL)",
+            params![id],
+        )?;
+        if n != 1 { bail!("Thread missing or Claude cloud launch still in progress"); }
+        tx.execute("DELETE FROM events WHERE owner_kind = 'thread' AND owner_id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -531,6 +749,13 @@ impl Store {
     /// Mark threads that were running when Council closed as stopped. Returns their ids.
     pub fn mark_threads_interrupted(&self) -> Result<Vec<String>> {
         let c = self.conn();
+        c.execute("UPDATE threads SET status='failed', error='Cloud launch interrupted. Check the provider manually. No automatic retry.'
+                   WHERE cloud=1 AND status IN ('starting','working','waiting_for_you')
+                     AND (cloud_phase!='sent' OR coalesce(trim(session_id),'')='' OR coalesce(trim(branch),'')=''
+                       OR coalesce(trim(base),'')='' OR coalesce(trim(account_id),'')='' OR started_at IS NULL
+                       OR coalesce(reserved_repo,'')='' OR (backend='claude' AND cloud_env IS NULL))", [])?;
+        c.execute("UPDATE threads SET status='cloud_pending', error=NULL
+                   WHERE cloud=1 AND backend='claude' AND status='starting' AND session_id IS NOT NULL", [])?;
         let ids = c.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         c.execute(
             "UPDATE threads SET status = 'stopped', error = 'Council was closed while this worker was running. Resume to continue.' WHERE status IN ('starting', 'working', 'waiting_for_you')",
@@ -656,6 +881,8 @@ pub struct Decision {
     pub images: Vec<String>,
     /// A visual sign-off for this worker thread: "Approve" approves its visuals.
     pub signoff_for: Option<String>,
+    pub signoff_sha: Option<String>,
+    pub concept_only: bool,
 }
 
 impl Store {
@@ -673,7 +900,13 @@ impl Store {
 
     /// A cloud worker: no local folder; its branch (on GitHub) and base.
     pub fn set_thread_cloud(&self, id: &str, env: Option<&str>, branch: &str, base: &str) -> Result<()> {
-        self.conn().execute("UPDATE threads SET cloud = 1, cloud_env = ?1, branch = ?2, base = ?3, worktree_path = NULL WHERE id = ?4", params![env, branch, base, id])?;
+        let n = self.conn().execute("UPDATE threads SET cloud_env=?1, cloud_phase='configured'
+            WHERE id=?4 AND status='starting' AND branch=?2 AND base=?3 AND session_id IS NULL
+            AND cloud=1 AND cloud_phase='' AND length(reserved_repo)>0
+            AND EXISTS (SELECT 1 FROM projects p WHERE p.id=threads.project_id
+                AND p.repo_path IS threads.reserved_path AND p.github_repo=threads.reserved_repo COLLATE NOCASE AND coalesce(p.base_branch,'main')=threads.base)
+            AND (backend='codex' OR (backend='claude' AND substr(?1,1,instr(?1,'@')-1)=reserved_repo COLLATE NOCASE))", params![env, branch, base, id])?;
+        if n != 1 { bail!("Cloud launch no longer owns this thread"); }
         Ok(())
     }
 
@@ -682,8 +915,49 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_thread_pr(&self, id: &str, url: &str) -> Result<()> {
-        self.set_thread(id, "pr_url", &url)
+    /// Recheck the exact decisions and both immutable destinations in one SQLite snapshot.
+    /// Final publication also writes the URL and timeline entry in this transaction.
+    pub(crate) fn publication_checkpoint(&self, t: &Thread, repo: &str, review: &Item, signoff: Option<&Item>,
+        finish: Option<(&str, &str)>) -> Result<Option<Item>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let project = tx.query_row(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id=?1"), [&t.project_id], project_row)?;
+        let branch = t.branch.as_deref().context("Missing worker branch")?;
+        let unique: bool = tx.query_row(
+            &format!("SELECT count(*)=1 AND count(CASE WHEN id=?5 AND project_id=?2
+                    AND reserved_repo=?3 COLLATE NOCASE AND reserved_path IS ?4 THEN 1 END)=1
+                FROM ({BRANCH_OWNER})"),
+            params![branch, project.id, repo, project.repo_path, t.id], |r| r.get(0),
+        )?;
+        let now = tx.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?1"), [&t.id], thread_row)?;
+        if !unique || project.github_repo.as_deref() != Some(repo) || t.base.as_deref() != Some(project.base_branch.as_deref().unwrap_or("main"))
+            || now.generation != t.generation || now.account_id != t.account_id || now.kind != "worker" || now.project_id != t.project_id || now.branch != t.branch || now.base != t.base
+            || now.issue != t.issue || now.visual != t.visual || now.profile != t.profile || now.worktree_path != t.worktree_path || now.pr_url != t.pr_url
+            || now.backend != t.backend || now.cloud != t.cloud || now.session_id != t.session_id || now.cloud_env != t.cloud_env {
+            bail!("The publication target or branch reservation changed. Review again.");
+        }
+        let latest = |kind: &str| tx.query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND kind=?2 ORDER BY rowid DESC LIMIT 1"),
+            params![t.id, kind], item_row).optional();
+        // A pending first request has no timeline verdict yet. Check both
+        // sources, including on workers created before visual flags existed.
+        if latest("review")?.as_ref() != Some(review) || latest("signoff")?.as_ref() != signoff
+            || (signoff.is_none() && (now.visual || super::signoff::latest(&tx, &t.id)?.is_some())) {
+            bail!("Review or visual sign-off changed during publication. Confirm again.");
+        }
+        if let Some(item) = signoff {
+            let head = review.data.as_ref().and_then(|d| d["commit"].as_str()).context("Missing reviewed commit")?;
+            super::signoff::verify_approval(&tx, t, head, item)?;
+        }
+        let item = if let Some((url, text)) = finish {
+            let id = uuid::Uuid::new_v4().to_string();
+            tx.execute("UPDATE threads SET pr_url=?2,updated_at=?3 WHERE id=?1", params![t.id, url, now_ms()])?;
+            tx.execute("INSERT INTO thread_items(id,thread_id,kind,label,text,created_at) VALUES (?1,?2,'system','Council',?3,?4)",
+                params![id, t.id, text, now_ms()])?;
+            Some(tx.query_row(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE id=?1"), [id], item_row)?)
+        } else { None };
+        tx.commit()?;
+        Ok(item)
     }
 
     pub fn add_decision(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, options: &[String], recommended: Option<i64>) -> Result<Decision> {
@@ -695,16 +969,9 @@ impl Store {
         self.decision(&id)
     }
 
-    /// A sign-off question with images, for a worker's visuals.
-    pub fn add_signoff(&self, project_id: &str, thread_id: &str, asked_by: &str, question: &str, images: &[String], worker_id: &str) -> Result<Decision> {
-        let d = self.add_decision(project_id, thread_id, asked_by, question, &["Approve".to_string(), "Request changes".to_string()], Some(0))?;
-        self.conn().execute("UPDATE decisions SET images = ?1, signoff_for = ?2 WHERE id = ?3", params![serde_json::to_string(images)?, worker_id, d.id])?;
-        self.decision(&d.id)
-    }
-
     pub fn decision(&self, id: &str) -> Result<Decision> {
         self.conn()
-            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE id = ?1", params![id], decision_row)
+            .query_row("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE id = ?1", params![id], decision_row)
             .optional()?
             .with_context(|| format!("no decision {id}"))
     }
@@ -716,7 +983,7 @@ impl Store {
     pub fn project_decisions(&self, project_id: &str, pending: bool) -> Result<Vec<Decision>> {
         let c = self.conn();
         let filter = if pending { "AND answer IS NULL" } else { "" };
-        let mut st = c.prepare(&format!("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE project_id = ?1 {filter} ORDER BY ts"))?;
+        let mut st = c.prepare(&format!("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE project_id = ?1 {filter} ORDER BY ts"))?;
         let rows = st.query_map(params![project_id], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -724,7 +991,7 @@ impl Store {
     /// Every open question across projects (for the sidebar badge and thread views).
     pub fn open_decisions(&self) -> Result<Vec<Decision>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
+        let mut st = c.prepare("SELECT id, project_id, thread_id, asked_by, question, options, recommended, answer, ts, images, signoff_for, signoff_sha, concept_workspace IS NOT NULL FROM decisions WHERE answer IS NULL AND project_id IS NOT NULL ORDER BY ts")?;
         let rows = st.query_map([], decision_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -736,7 +1003,7 @@ impl Store {
     }
 
     pub fn answer_decision(&self, id: &str, answer: &str) -> Result<Decision> {
-        let n = self.conn().execute("UPDATE decisions SET answer = ?1 WHERE id = ?2 AND answer IS NULL", params![answer, id])?;
+        let n = self.conn().execute("UPDATE decisions SET answer = ?1 WHERE id = ?2 AND answer IS NULL AND signoff_for IS NULL", params![answer, id])?;
         if n == 0 {
             bail!("That question was already answered");
         }
@@ -758,6 +1025,8 @@ fn decision_row(r: &Row) -> rusqlite::Result<Decision> {
         ts: r.get(8)?,
         images: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
         signoff_for: r.get(10)?,
+        signoff_sha: r.get(11)?,
+        concept_only: r.get(12)?,
     })
 }
 
@@ -782,6 +1051,139 @@ mod tests {
             both_reply: false,
             board: Some("Indenex-Studio/1".into()),
         }
+    }
+
+    #[test]
+    fn checkout_and_github_reservations_each_exclude_competing_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("checkout.db");
+        let store = Store::open(&db).unwrap();
+        let editor = Store::open(&db).unwrap();
+        let mut first = input("First");
+        first.repo_path = Some("/work".into());
+        let a = store.create_project(&first).unwrap();
+        let mut second = input("Second");
+        second.short = "bb".into();
+        second.repo_path = first.repo_path.clone();
+        second.github_repo = Some("other/repo".into());
+        let b = editor.create_project(&second).unwrap();
+        let owner = store.create_thread(&a.id, "A", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        let other = editor.create_thread(&b.id, "B", "task", "codex", "b", None, "edit_in_worktree", "user").unwrap();
+        store.reserve_branch(&owner.id, &a, "topic", "main").unwrap();
+        assert!(editor.reserve_branch(&other.id, &b, "topic", "main").is_err());
+        first.repo_path = Some("/moved".into());
+        let moved = editor.update_project(&a.id, &first).unwrap();
+        assert!(store.check_branch_owner(&moved, &owner.id, "topic").is_err());
+        assert!(editor.reserve_branch(&other.id, &b, "topic", "main").is_err());
+
+        // Moving B to a distinct checkout releases the collision, even when A's
+        // mutable project settings now point there too.
+        second.repo_path = Some("/moved".into());
+        let distinct = editor.update_project(&b.id, &second).unwrap();
+        editor.reserve_branch(&other.id, &distinct, "topic", "main").unwrap();
+        store.check_branch_owner(&distinct, &other.id, "topic").unwrap();
+        first.repo_path = Some("/work".into());
+        let restored = editor.update_project(&a.id, &first).unwrap();
+        store.check_branch_owner(&restored, &owner.id, "topic").unwrap();
+    }
+
+    #[test]
+    fn local_path_reservation_survives_retarget_without_claiming_the_new_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ownership.db");
+        let store = Store::open(&db).unwrap();
+        let editor = Store::open(&db).unwrap();
+        let mut first = input("Local");
+        first.github_repo = None;
+        first.repo_path = Some("/original".into());
+        let local = store.create_project(&first).unwrap();
+        let mut second = input("Cloud");
+        second.short = "bb".into();
+        second.repo_path = Some("/cloud".into());
+        let cloud = store.create_project(&second).unwrap();
+        let worker = |p: &Project, remote: bool| store.insert_thread(&p.id, "Task", "task", "codex", "a", None,
+            "edit_in_worktree", "user", "worker", remote).unwrap();
+        let original = worker(&local, false);
+        let legitimate = worker(&cloud, true);
+        store.reserve_branch(&original.id, &local, "shared", "main").unwrap();
+        store.reserve_branch(&legitimate.id, &cloud, "shared", "main").unwrap();
+        store.check_branch_owner(&cloud, &legitimate.id, "shared").unwrap();
+        first.github_repo = cloud.github_repo.clone();
+        first.repo_path = Some("/moved".into());
+        let moved = editor.update_project(&local.id, &first).unwrap();
+        store.check_branch_owner(&cloud, &legitimate.id, "shared").unwrap();
+        assert!(store.check_branch_owner(&moved, &original.id, "shared").is_err());
+        assert!(store.reserve_branch(&worker(&moved, true).id, &moved, "shared", "main").is_err());
+
+        let mut third = input("Same checkout");
+        third.short = "cc".into();
+        third.repo_path = local.repo_path.clone();
+        third.github_repo = None;
+        let same = editor.create_project(&third).unwrap();
+        assert!(store.reserve_branch(&worker(&same, false).id, &same, "shared", "main").is_err());
+
+        // Only an old record with neither pin may inherit its project's current identity.
+        let legacy = worker(&moved, false);
+        store.conn().execute("UPDATE threads SET branch='legacy' WHERE id=?1", [&legacy.id]).unwrap();
+        assert!(store.reserve_branch(&worker(&cloud, true).id, &cloud, "legacy", "main").is_err());
+    }
+
+    #[test]
+    fn retargeting_does_not_steal_or_block_another_repos_branch() {
+        let store = Store::in_memory().unwrap();
+        let mut first = input("A");
+        let a = store.create_project(&first).unwrap();
+        let mut second = input("B");
+        second.short = "bb".into();
+        second.github_repo = Some("other/repo".into());
+        let b = store.create_project(&second).unwrap();
+        let claim = |p: &Project, branch: &str| {
+            let t = store.create_thread(&p.id, "Task", "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+            store.reserve_branch(&t.id, p, branch, "main").unwrap();
+            t.id
+        };
+        let original = claim(&a, "shared");
+        let legitimate = claim(&b, "shared");
+        claim(&a, "also-shared");
+        first.github_repo = b.github_repo.clone();
+        let moved = store.update_project(&a.id, &first).unwrap();
+        store.check_branch_owner(&b, &legitimate, "shared").unwrap();
+        assert!(store.check_branch_owner(&moved, &original, "shared").is_err());
+        assert!(store.check_branch_owner(&a, &original, "shared").is_err());
+        let new_owner = claim(&b, "also-shared");
+        store.check_branch_owner(&b, &new_owner, "also-shared").unwrap();
+        let duplicate = store.create_thread(&moved.id, "Task", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        assert!(store.reserve_branch(&duplicate.id, &moved, "shared", "main").is_err());
+    }
+
+    #[test]
+    fn branch_claim_survives_retarget_between_check_and_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("race.db");
+        let a = Store::open(&db).unwrap();
+        let b = Store::open(&db).unwrap();
+        let mut first = input("A");
+        let p = a.create_project(&first).unwrap();
+        let mut second = input("B");
+        second.short = "bb".into();
+        second.github_repo = Some("indenex-studio/hearthwood".into());
+        let q = b.create_project(&second).unwrap();
+        let worker = a.insert_thread(&p.id, "A", "task", "claude", "a", None, "edit_in_worktree", "user", "worker", true).unwrap();
+        let other = b.insert_thread(&q.id, "B", "task", "codex", "b", None, "edit_in_worktree", "user", "worker", true).unwrap();
+        let branch = "shared/ticket";
+        a.reserve_branch(&worker.id, &p, branch, "main").unwrap();
+        a.check_branch_owner(&p, &worker.id, branch).unwrap();
+        first.github_repo = Some("other/project".into());
+        b.update_project(&p.id, &first).unwrap();
+        assert!(b.reserve_branch(&other.id, &q, branch, "main").is_err());
+        assert!(a.check_branch_owner(&p, &worker.id, branch).is_err());
+        let pin = format!("{}@{}", p.github_repo.as_ref().unwrap(), "a".repeat(40));
+        assert!(a.set_thread_cloud(&worker.id, Some(&pin), branch, "main").is_err());
+        assert!(a.conn().execute("UPDATE threads SET reserved_repo='new/repo' WHERE id=?1", [&worker.id]).is_err());
+        first.github_repo = p.github_repo.clone();
+        b.update_project(&p.id, &first).unwrap();
+        a.set_thread_cloud(&worker.id, Some(&pin), branch, "main").unwrap();
+        assert!(b.reserve_branch(&other.id, &q, branch, "main").is_err());
     }
 
     #[test]
