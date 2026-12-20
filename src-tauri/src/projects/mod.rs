@@ -752,7 +752,7 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     // The cap: extra workers wait in the queue and start when a slot frees.
     let _guard = st.queue_lock.lock().await;
     let hold = dispatch::hold(&st, &thread)?;
-    if crate::orchestration::review_host::assigned(&thread) || hold.is_some() || coordinator::running_workers(&st, Some(&thread.id)) >= st.settings().max_workers as usize {
+    if crate::orchestration::review_host::assigned(&thread) || hold.is_some() || coordinator::running_workers(&st, Some(&thread.id)) + autopilot::reserved_slots(&st) >= st.settings().max_workers as usize {
         st.store.set_thread_kind_status_queued(&thread.id)?;
         if !queue::stage(&st, &sink, &thread)? { return st.store.thread(&thread.id); }
         let reason = if crate::orchestration::review_host::assigned(&thread) {
@@ -764,7 +764,7 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
             // Offer it to cloud overflow now rather than at the next slot release or heartbeat.
             // The pass waits for the queue lock this launch still holds.
             let (st, sink) = (st.clone(), sink.clone());
-            tokio::spawn(async move { queue::start_queued(&st, &sink).await });
+            tokio::spawn(async move { queue::recheck(&st, &sink).await });
         }
         return st.store.thread(&thread.id);
     }
@@ -785,7 +785,7 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
             // The slot may have been released while this launch was preparing, before the entry
             // existed. Check again once this start lets go of the queue lock.
             let (st2, sink2) = (st.clone(), sink.clone());
-            tokio::spawn(async move { queue::start_queued(&st2, &sink2).await });
+            tokio::spawn(async move { queue::recheck(&st2, &sink2).await });
             return st.store.thread(&thread.id);
         }
         if st.store.fail_local_start(&thread, &e.to_string())? {

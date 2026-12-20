@@ -492,6 +492,10 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         Step::Wait => {}
         Step::Commit => {
             if claim(st, &t.id, &head, "commit", None)? {
+                if !take_slot(st, sink, t) {
+                    release(st, &t.id, &head, "commit");
+                    return Ok(());
+                }
                 let text = "Your turn ended with uncommitted changes. Commit the finished work on this branch (or discard what doesn't belong) so Council can send it for independent review.";
                 if let Err(e) = super::send(st.clone(), sink.clone(), &t.id, text, "Council").await {
                     release(st, &t.id, &head, "commit");
@@ -552,6 +556,10 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         }
         Step::Correct { findings } => {
             if claim(st, &t.id, &head, "correct", None)? {
+                if !take_slot(st, sink, t) {
+                    release(st, &t.id, &head, "correct");
+                    return Ok(());
+                }
                 let mut text = if t.cloud {
                     format!(
                         "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, commit, and push to `{}`. Council will send the pushed commit for review again.\n",
@@ -631,8 +639,8 @@ async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str,
         Ok(Some(_)) => return Ok(()),
         _ => {}
     }
-    // Within the local worker limit. A later pass (a heartbeat, the next crash or turn end) retries.
-    if coordinator::running_workers(st, Some(&t.id)) >= st.settings().max_workers as usize {
+    // Within the local worker limit, ahead of new work. The next slot release retries.
+    if !take_slot(st, sink, t) {
         return Ok(());
     }
     if !claim(st, &t.id, head, &action, t.error.as_deref())? {
@@ -719,6 +727,10 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     if r.status == "stopped" && !verdicts(&items).iter().any(|v| v.by_thread == r.id) {
         // A restart cut the review off: continue it once instead of counting it as silent.
         if claim(st, &r.id, "", "resume", None).unwrap_or(false) {
+            if !take_slot(st, sink, r) {
+                release(st, &r.id, "", "resume");
+                return;
+            }
             let message = "Council restarted while you were reviewing. Continue the review and record your verdict with record_review.";
             if super::resume(st.clone(), sink.clone(), &r.id, Some(message.into())).await.is_ok() {
                 complete(st, &r.id, "", "resume");
@@ -746,6 +758,10 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
         return;
     }
     if claim(st, &r.id, "", "remind", None).unwrap_or(false) {
+        if !take_slot(st, sink, r) {
+            release(st, &r.id, "", "remind");
+            return;
+        }
         let text = "You haven't recorded a verdict yet. Call record_review now with the worker id, the exact expected_sha you inspected, passed true or false, and a summary of your checks and findings.";
         if super::send(st.clone(), sink.clone(), &r.id, text, "Council").await.is_err() {
             release(st, &r.id, "", "remind");
@@ -1088,5 +1104,78 @@ mod tests {
         let solo = vec![account("c1", BackendKind::Claude)];
         assert_eq!(pick_reviewers(&solo, &[], None, "claude", "c1", false, false, 1, &[]).unwrap()[0].id, "c1");
         assert!(pick_reviewers(&solo, &[], None, "claude", "c1", false, true, 1, &[]).is_err());
+    }
+}
+
+/// Whether `id` still waits for a slot: a local worker that exists, isn't done and isn't running.
+fn still_waiting(st: &AppState, id: &str) -> bool {
+    st.store.thread(id).is_ok_and(|t| {
+        !t.cloud && t.status != "done" && !super::status::RUNNING.contains(&t.status.as_str())
+    })
+}
+
+fn waiters(st: &AppState) -> std::sync::MutexGuard<'_, Vec<String>> {
+    let mut w = st.slot_waiters.lock().unwrap_or_else(|p| p.into_inner());
+    w.retain(|id| still_waiting(st, id));
+    w
+}
+
+/// Council's own turns (a commit request, a correction, a crash resume, a reviewer's reminder)
+/// respect `max_workers`, but go ahead of new work. A turn that finds no free local slot waits
+/// (in arrival order), the queue counts it as a reserved slot, and the next slot release runs it
+/// before starting anything new (`run_waiting`). Returns whether `t` may start its turn now.
+fn take_slot(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> bool {
+    if t.cloud {
+        return true;
+    }
+    let max = st.settings().max_workers as usize;
+    let running = coordinator::running_workers(st, Some(&t.id));
+    let mut w = waiters(st);
+    let ahead = w.iter().position(|id| id == &t.id).unwrap_or(w.len());
+    if running + ahead < max {
+        w.retain(|id| id != &t.id);
+        return true;
+    }
+    if !w.contains(&t.id) {
+        w.push(t.id.clone());
+        drop(w);
+        super::note(st, sink, &t.id, "Every local worker slot is busy (max workers). Council's next message to this worker waits for the next free slot, ahead of new work.");
+    }
+    false
+}
+
+/// Local slots promised to waiting Council turns. New local work counts them as taken.
+pub(crate) fn reserved_slots(st: &AppState) -> usize {
+    waiters(st).len()
+}
+
+/// Run waiting Council turns, oldest first, while local slots are free. Called on every slot
+/// release before the queue starts new work.
+pub(crate) async fn run_waiting(st: &Arc<AppState>, sink: &Sink) {
+    let mut tried = std::collections::HashSet::new();
+    loop {
+        let max = st.settings().max_workers as usize;
+        let next = {
+            let w = waiters(st);
+            w.iter().enumerate().find(|(_, id)| !tried.contains(*id)).map(|(i, id)| (i, id.clone()))
+        };
+        let Some((ahead, id)) = next else { return };
+        if !enabled(st) {
+            st.slot_waiters.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            return;
+        }
+        if coordinator::running_workers(st, None) + ahead >= max {
+            return;
+        }
+        tried.insert(id.clone());
+        Box::pin(advance(st, sink, &id)).await;
+        // A slot was free for it. If it's still listed, its pass no longer needed the turn (or
+        // failed for another reason, which the heartbeat reconcile retries): stop reserving.
+        let mut w = waiters(st);
+        if let Some(i) = w.iter().position(|x| x == &id) {
+            if coordinator::running_workers(st, None) + i < max {
+                w.remove(i);
+            }
+        }
     }
 }

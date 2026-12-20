@@ -93,7 +93,11 @@ utilization. It is the first thing Workstream E (throughput) should take on.
    from before a restart, stay with the coordinator and the user. See `autopilot::resume_crashed`.
 4. **A crashed reviewer is only noticed by the heartbeat reconcile**, every 30 s in Council, not
    by its status change.
-5. **Running workers briefly exceeded `max_workers`** (4 of 3, seen once before the graph was
-   submitted up front; `over_limit_ms` in the report tracks it). Not yet confirmed, but the likely
-   cause is that a correction or reminder sent to an idle worker starts its turn without the
-   `max_workers` check.
+5. **Fixed: running workers briefly exceeded `max_workers`** (4 of 3, seen once before the
+   graph was submitted up front; `over_limit_ms` in the report tracks it). Council's own turns
+   (a commit request, a correction, a crash resume, a reviewer's reminder or resume) started an
+   idle worker's turn without the `max_workers` check. They now wait when every local slot is
+   busy, count as reserved slots (new local work, reviewers included, waits behind them, and
+   cloud overflow sees the pool as full), and run first, oldest first, on the next slot release.
+   See `autopilot::take_slot` and `a_correction_waits_for_a_slot_and_goes_ahead_of_new_work`.
+   Messages from the user or the coordinator are not held.
