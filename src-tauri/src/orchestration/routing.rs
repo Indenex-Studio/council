@@ -258,6 +258,7 @@ pub(super) fn select(
     let (models, usage) = evidence(store, provider, account)?;
     input["models"] = Value::Array(models);
     input["usage"] = Value::Array(usage);
+    input["now_ms"] = json!(crate::store::now_ms());
     let out = policy::route(&input);
     ensure!(
         out["status"] == "selected",
@@ -332,9 +333,14 @@ pub fn delegate(
             .unwrap()
             .extend(p.as_object().context("Invalid policy")?.clone());
     }
+    let restricted = common["account_id"]
+        .as_str()
+        .map(|id| st.store.account(id))
+        .transpose()?;
     let fixed = backend
         .or_else(|| named.map(|a| a.kind.as_str()))
-        .or(common["provider"].as_str());
+        .or(common["provider"].as_str())
+        .or_else(|| restricted.as_ref().map(|a| a.kind.as_str()));
     let review = args["review_of"].is_string() || args["task_kind"] == "review";
     let legacy = !review
         && !args["task_kind"].is_string()
@@ -411,10 +417,9 @@ pub fn delegate(
             .collect();
         candidates.sort_by_key(|a| first.as_ref().is_none_or(|f| f.id != a.id));
         for account in candidates {
-            if named.is_none()
-                && limits
-                    .iter()
-                    .any(|l| l.account_id == account.id && l.limited)
+            if limits
+                .iter()
+                .any(|l| l.account_id == account.id && l.limited)
             {
                 continue;
             }
@@ -468,6 +473,7 @@ pub fn delegate(
     }
     request["models"] = Value::Array(models);
     request["usage"] = Value::Array(usage);
+    request["now_ms"] = json!(crate::store::now_ms());
     let out = policy::route(&request);
     ensure!(
         out["status"] == "selected",

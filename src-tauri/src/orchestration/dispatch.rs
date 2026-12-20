@@ -83,6 +83,7 @@ pub fn validate_task(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn attach(store: &Store, t: &Thread, task: &Value) -> Result<()> {
     if task != &json!({}) {
         store.conn().execute(

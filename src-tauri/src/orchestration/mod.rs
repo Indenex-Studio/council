@@ -343,7 +343,9 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
         .map(|t| t.project_id.as_str())
         .or(input["project_id"].as_str());
     let destination = input.get("account_id").is_some();
-    let explicit = if destination {
+    let launch_preview =
+        destination && matches!(input["scope"].as_str(), Some("agent" | "project"));
+    let explicit = if launch_preview {
         input["policy"]["model"].as_str()
     } else {
         t.as_ref()
@@ -363,11 +365,19 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
     });
     // WorkerModel sends a proposal, never permission to replace a stored pin.
     let mut proposal = input.clone();
-    if destination && matches!(input["scope"].as_str(), Some("agent" | "project")) {
+    if launch_preview {
         proposal.as_object_mut().unwrap().remove("policy");
         if let Some(policy) = input.get("policy") {
-            validate(policy, Some(kind.as_str()))?;
-            proposal["request"] = policy.clone();
+            let mut request = policy.clone();
+            // The switch picker echoes the whole agent override alongside the
+            // proposed model. An unchanged default is still a preference.
+            if id.is_some() {
+                let saved = read(&store.conn(), &key(input)?)?;
+                if let Some(fields) = request.as_object_mut() {
+                    fields.retain(|k, v| k == "model" || saved.get(k) != Some(v));
+                }
+            }
+            proposal["request"] = request;
         }
     }
     let decision = (|| -> Result<Choice> {

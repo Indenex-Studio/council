@@ -680,6 +680,9 @@ export interface OrchestrationPolicy {
   preferred?: string[];
   fallbacks?: string[];
   denied?: string[];
+  allowed?: string[];
+  account_id?: string;
+  provider_caps?: Partial<Record<Provider, number>>;
   role_defaults?: Partial<Record<"coordinator" | "reviewer" | "worker", { model?: string; effort?: string }>>;
   cross_provider_review?: "off" | "prefer" | "require";
   max_parallel?: number;
@@ -691,7 +694,7 @@ export interface OrchestrationTask {
   dependencies?: string[];
   files?: string[];
   acceptance?: string;
-  risk?: "low" | "medium" | "high" | "critical";
+  risk?: "routine" | "standard" | "low" | "medium" | "high" | "critical";
   complexity?: "low" | "medium" | "high" | "critical";
   blocking?: boolean;
   context_tokens?: number;
@@ -715,6 +718,7 @@ export interface OrchestrationState {
   agents: (Runner & { thread_id: string; generation: number; requested_model: string | null; confirmed_model: string | null; confirmed_effort?: string; effort: string | null; speed: string; reason: string })[];
 }
 export interface OrchestrationPreview {
+  account_id?: string | null;
   status: "selected" | "blocked";
   provider: Provider | null;
   model: string | null;

@@ -316,7 +316,14 @@ fn account_listing_is_not_a_subscription_attestation() {
 }
 
 fn twin(st: &AppState, a: &Account) -> Account {
-    let b = st.store.add_account(a.kind, "fake-twin", Some(Path::new("/run/media/system/NVME2TB/WAR/council-test/twin"))).unwrap();
+    let b = st
+        .store
+        .add_account(
+            a.kind,
+            "fake-twin",
+            Some(Path::new("/run/media/system/NVME2TB/WAR/council-test/twin")),
+        )
+        .unwrap();
     st.store.conn().execute("INSERT INTO orchestration_models SELECT ?1,model,json_set(body,'$.account_id',?1) FROM orchestration_models WHERE account=?2",params![b.id,a.id]).unwrap();
     b
 }
@@ -600,6 +607,19 @@ async fn switch_preview_and_wire_use_destination_even_on_same_provider() {
     let route = ipc::preview_state(&st, input.clone()).unwrap();
     assert_eq!(route["account_id"], b.id, "{route}");
     assert_eq!(route["effort"], "high");
+    // A copied, unpinned default below the floor must not become an explicit effort.
+    let set_default = |effort: &str| {
+        ipc::set_state(
+            &st,
+            json!({"scope":"agent","thread_id":t.id,"provider":"codex","policy":{"effort":effort}}),
+        )
+        .unwrap()
+    };
+    set_default("low");
+    let mut echoed = input.clone();
+    echoed["policy"]["effort"] = json!("low");
+    assert_eq!(ipc::preview_state(&st, echoed).unwrap()["effort"], "medium");
+    set_default("high");
     input["account_id"] = json!(a.id);
     assert_eq!(ipc::preview_state(&st, input).unwrap()["status"], "blocked");
     // Seat ownership still points to the source. Roll back the runner update on claim failure.
