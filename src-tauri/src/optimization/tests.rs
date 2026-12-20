@@ -1,3 +1,9 @@
+//! In-memory harness for the unregistered module. To run in isolation, use
+//! a separate Rust 2021 test crate with `[lib]` path pointing to this folder's
+//! `mod.rs`, only Council's serde (derive) and serde_json dependencies, and a
+//! copy of its lockfile. Run `cargo test --lib` on that manifest. The fixture
+//! is embedded at compile time. No test needs a Council instance or project.
+
 use super::*;
 use serde_json::{json, Value};
 
@@ -182,4 +188,280 @@ fn mixed_project_replay_matches_t206_fixture_and_rolls_back() {
     assert_eq!(replay, observed);
     input.simulation = None;
     assert_eq!(render(&input), observed);
+}
+
+fn project(key: &'static str, alias: u32) -> Project<'static> {
+    Project {
+        key,
+        alias,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn offline_and_missing_telemetry_are_not_zero_or_inferred_from_requests() {
+    let projects = [project(A, 1)];
+    let jobs = [job("private-a", A)];
+    let mut input = host(&projects);
+    input.captured_at_ms = None;
+    let unavailable = render(&input);
+    assert_eq!(unavailable["freshness"], "unknown");
+    assert!(unavailable["devices"].is_null() && unavailable["providers"].is_null());
+
+    let mut offline = simulation(&jobs).devices[0];
+    offline.1.available = false;
+    let devices = [offline];
+    input.simulation = Some(Simulation {
+        devices: &devices,
+        ..simulation(&jobs)
+    });
+    assert_eq!(render(&input), unavailable);
+    input.captured_at_ms = Some(NOW);
+    let samples = [
+        DeviceSample {
+            alias: 1,
+            ..Default::default()
+        },
+        DeviceSample {
+            alias: 2,
+            observed_at_ms: Some(NOW - 5_001),
+            cpu_used_pct: Some(12.5),
+            memory_used_pct: Some(f64::INFINITY),
+            ..Default::default()
+        },
+    ];
+    input.devices = Some(&samples);
+    input.providers = Some(&[]);
+    let result = render(&input);
+    assert_eq!(result["providers"], json!([]));
+    assert_eq!(result["devices"][0]["freshness"], "unknown");
+    assert!(result["devices"][0]["expensive_builds"].is_null());
+    assert_eq!(result["devices"][1]["freshness"], "stale");
+    assert_eq!(result["devices"][1]["cpu_used_pct"], 12.5);
+    assert!(result["devices"][1]["memory_used_pct"].is_null());
+    let p = &result["projects"][0];
+    for field in [
+        "running",
+        "queued",
+        "queue_reasons",
+        "bottlenecks",
+        "evidence",
+        "cohort",
+        "recent",
+    ] {
+        assert!(p[field].is_null(), "{field}");
+    }
+    assert!(p["recommendations"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Device unavailable"));
+    assert!(p["recommendations"][0]["savings"].is_null());
+}
+
+#[test]
+fn only_confirmed_public_models_and_timestamped_account_usage_are_visible() {
+    let samples = [
+        (None, (0.0, 0)),
+        (Some("UNKNOWN"), (101.0, NOW - 10_000)),
+        (Some("default"), (-1.0, NOW - 10_000)),
+        (Some("private-token"), (f64::NAN, NOW - 10_000)),
+        (Some("private@example.org"), (45.0, NOW + 1)),
+        (Some("unconfirmed"), (45.0, NOW)),
+    ]
+    .map(|(confirmed_model, quota)| ProviderSample {
+        provider: Provider::Claude,
+        account_alias: None,
+        confirmed_model,
+        public_models: &["demo-model", "UNKNOWN", "default", "unconfirmed"],
+        observed_quota: Some(quota),
+    });
+    let mut input = host(&[]);
+    input.captured_at_ms = Some(NOW - 10_000);
+    input.providers = Some(&samples);
+    let devices = [DeviceSample {
+        alias: 1,
+        observed_at_ms: Some(NOW),
+        cpu_used_pct: Some(55.0),
+        ..Default::default()
+    }];
+    input.devices = Some(&devices);
+    let result = render(&input);
+    assert_eq!(result["freshness"], "stale");
+    assert!(result["devices"][0]["cpu_used_pct"].is_null());
+    for p in result["providers"].as_array().unwrap() {
+        assert!(p["confirmed_model"].is_null() && p["observed_quota"].is_null());
+    }
+    assert!(!result.to_string().contains("private"));
+}
+
+#[test]
+fn repeated_task_ids_are_local_and_a_bad_batch_cannot_poison_its_neighbor() {
+    let a = batch(A).to_string();
+    let render_pair = |b: &str| {
+        let projects = [
+            Project {
+                observed_metrics: Some(&a),
+                ..project(A, 1)
+            },
+            Project {
+                observed_metrics: Some(b),
+                ..project(B, 2)
+            },
+        ];
+        render(&host(&projects))["projects"].take()
+    };
+    let mut b = batch(B);
+    for row in b["rows"].as_array_mut().unwrap() {
+        if row["side"] == "candidate" {
+            row["outcome"] = json!("failed");
+        }
+    }
+    let observed = render_pair(&b.to_string());
+    assert_eq!(observed[0]["recent"]["completed"], 2);
+    assert_eq!(observed[1]["recent"]["completed"], 0);
+    assert_eq!(observed[1]["recent"]["tasks_per_hour"], 0.0);
+    assert_eq!(observed[1]["cohort"]["completed"], 2);
+
+    let reject = |batch: &str| {
+        let result = render_pair(batch);
+        assert_eq!(result[0], observed[0]);
+        assert!(result[1]["recent"].is_null() && result[1]["cohort"].is_null());
+        assert!(result[1]["evidence"].is_null());
+    };
+    reject(&a);
+    reject("{");
+    reject(&format!("{b}{}", " ".repeat(64 * 1024)));
+    for (field, value) in [
+        ("project", json!(A)),
+        ("model_confirmed", json!(false)),
+        ("model", json!("unknown")),
+        ("model", json!("default")),
+        ("model", json!("other")),
+        ("outcome", json!("unknown")),
+        ("kind", json!("simulated")),
+    ] {
+        let mut invalid = b.clone();
+        invalid["rows"][1][field] = value;
+        reject(&invalid.to_string());
+    }
+    for kind in ["simulated", "projected"] {
+        let mut hypothetical = b.clone();
+        for row in hypothetical["rows"].as_array_mut().unwrap() {
+            row["kind"] = json!(kind);
+        }
+        reject(&hypothetical.to_string());
+    }
+    b["rows"].as_array_mut().unwrap().pop();
+    reject(&b.to_string());
+}
+
+#[test]
+fn hypothetical_sharing_is_project_local_and_leader_ids_stay_private() {
+    let projects = [project(A, 1), project(B, 2)];
+    let verify = |id, key| Job {
+        verification: Some(Verification {
+            digest: Some([7; 32]),
+            trusted: true,
+            independent: true,
+            share_authorized: true,
+            isolated_output: Some(id),
+        }),
+        ..job(id, key)
+    };
+    let jobs = [
+        verify("private-a1", A),
+        verify("private-a2", A),
+        verify("private-b", B),
+    ];
+    let mut input = host(&projects);
+    input.simulation = Some(Simulation {
+        coalesce: true,
+        ..simulation(&jobs)
+    });
+    let result = render(&input);
+    let first = &result["projects"][0]["recommendations"][0];
+    let second = &result["projects"][1]["recommendations"][0];
+    assert!(first["action"]
+        .as_str()
+        .unwrap()
+        .contains("1 waiting for shared results"));
+    assert!(second["action"].as_str().unwrap().contains("1 deferred"));
+    assert!(second["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Shared build limit"));
+    assert!(!result.to_string().contains("private"));
+}
+
+#[test]
+fn incomplete_recovery_or_excess_input_suppresses_the_whole_simulation() {
+    let projects = [Project {
+        running: Some(1),
+        ..project(A, 1)
+    }];
+    let jobs = [job("private-a", A)];
+    let mut input = host(&projects);
+    let actual = render(&input);
+    let expired = Lease {
+        id: "private-lease",
+        request: jobs[0].request,
+        expires_ms: NOW - 1,
+        interrupted: true,
+    };
+    let leases = [expired];
+    input.simulation = Some(Simulation {
+        leases: &leases,
+        ..simulation(&jobs)
+    });
+    let held = render(&input);
+    assert!(held["projects"][0]["recommendations"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Shared build limit"));
+    assert!(!held.to_string().contains("private"));
+
+    let excess_leases = [expired; 257];
+    let duplicates = [expired; 2];
+    let excess_jobs = [jobs[0]; 257];
+    let foreign = [job("private-b", B)];
+    for sim in [
+        Simulation {
+            reconciled: false,
+            ..simulation(&jobs)
+        },
+        Simulation {
+            leases: &duplicates,
+            ..simulation(&jobs)
+        },
+        Simulation {
+            leases: &excess_leases,
+            ..simulation(&jobs)
+        },
+        simulation(&excess_jobs),
+        simulation(&foreign),
+    ] {
+        input.simulation = Some(sim);
+        assert_eq!(render(&input), actual);
+    }
+}
+
+#[test]
+fn reject_ambiguous_or_unbounded_project_lists_instead_of_truncating() {
+    assert!(snapshot(&host(&[project(A, 1), project(A, 2)])).is_none());
+    assert!(snapshot(&host(&[project(A, 1), project(B, 1)])).is_none());
+    let keys: Vec<_> = (0..33).map(|i| format!("private-{i}")).collect();
+    let projects: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| Project {
+            key,
+            alias: i as u32,
+            queue_reasons: Some(&[Reason::Cpu; 17]),
+            ..Default::default()
+        })
+        .collect();
+    let at_limit = render(&host(&projects[..32]));
+    assert_eq!(at_limit["projects"].as_array().unwrap().len(), 32);
+    assert!(at_limit["projects"][0]["queue_reasons"].is_null());
+    assert!(snapshot(&host(&projects)).is_none());
 }
