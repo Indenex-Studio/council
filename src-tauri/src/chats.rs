@@ -314,6 +314,8 @@ pub fn limits(st: &AppState) -> Vec<AccountLimit> {
 #[derive(Debug, Serialize)]
 pub struct AskSent {
     pub chat_id: String,
+    /// Exact replies reserved by this send, including any that finish before acknowledgement.
+    pub reply_ids: Vec<String>,
 }
 
 pub(crate) fn title_from(prompt: &str) -> String {
@@ -339,6 +341,7 @@ pub async fn ask_send_with(st: Arc<AppState>, app: Sink, chat_id: Option<String>
     let mut running = st.replies.lock().await;
     let (chat_id, replies) = st.store.reserve_ask_exchange(&attempt, chat_id.as_deref(), &title_from(input.body()),
         &account_ids, &st.settings().user_name, &prompt, images)?;
+    let reply_ids = replies.iter().map(|(_, id)| id.clone()).collect();
     for (seat, id) in replies {
         let cancel = CancellationToken::new();
         running.insert(id.clone(), cancel.clone());
@@ -346,7 +349,7 @@ pub async fn ask_send_with(st: Arc<AppState>, app: Sink, chat_id: Option<String>
     }
     drop(running);
     emit(&app, ChatEvent::Changed { chat_id: chat_id.clone() });
-    Ok(AskSent { chat_id })
+    Ok(AskSent { chat_id, reply_ids })
 }
 
 async fn start_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String, prompt: crate::backends::Prompt, mode: Mode, cancel: CancellationToken) {
@@ -987,6 +990,7 @@ mod tests {
         settle(&st, &sent.chat_id).await;
         let ms = st.store.messages(&sent.chat_id).unwrap();
         assert_eq!(ms.len(), 3);
+        assert_eq!(sent.reply_ids, ms[1..].iter().map(|m| m.id.clone()).collect::<Vec<_>>());
         assert!(ms[1..].iter().all(|m| m.status == "done" && m.text == "pong"), "{ms:?}");
         // Sessions are kept for follow-ups: Claude's id is chosen by us, Codex's comes from the stream.
         let seats = st.store.seats(&sent.chat_id).unwrap();

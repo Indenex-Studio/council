@@ -7,7 +7,14 @@ use crate::store::{NewVisual, Visual};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
+mod chat;
+pub use chat::{read_chat_image, ImageScope};
+
 pub const SCHEME: &str = "council-visual";
+const IMAGE_TYPES: [(&str, &str); 4] = [
+    ("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp"), ("gif", "image/gif"),
+];
+const MAX_PASTE_BYTES: u64 = 20 * 1_048_576;
 
 pub fn dir(data: &Path, project_id: &str) -> PathBuf {
     data.join("projects").join(project_id).join("visuals")
@@ -118,7 +125,7 @@ pub fn chat_dir(data: &Path) -> PathBuf {
 pub fn add_chat_image(st: &AppState, bytes: &[u8]) -> Result<(String, PathBuf)> {
     let (mime, ext) = sniff(&bytes[..bytes.len().min(64)]).filter(|(m, _)| m.starts_with("image/")).context("Only images can be pasted (PNG, JPEG, WebP or GIF)")?;
     let _ = mime;
-    if bytes.len() > 20 * 1_048_576 {
+    if bytes.len() as u64 > MAX_PASTE_BYTES {
         bail!("That image is over 20 MB");
     }
     let id = uuid::Uuid::new_v4().to_string();
@@ -134,7 +141,7 @@ pub fn add_chat_image(st: &AppState, bytes: &[u8]) -> Result<(String, PathBuf)> 
 pub fn chat_image(data: &Path, id: &str) -> Option<(PathBuf, String)> {
     uuid::Uuid::parse_str(id).ok()?;
     if chat_dir(data).is_symlink() { return None; }
-    for (ext, mime) in [("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp"), ("gif", "image/gif")] {
+    for (ext, mime) in IMAGE_TYPES {
         let p = chat_dir(data).join(format!("{id}.{ext}"));
         if p.is_file() && !p.is_symlink() {
             return Some((p, mime.to_string()));
@@ -155,7 +162,7 @@ pub fn attachment_paths(data: &Path, ids: &[String]) -> Result<Vec<PathBuf>> {
     ids.iter().map(|id| {
         let (path, mime) = chat_image(data, id).context("An attachment is missing. Paste it again")?;
         let mut file = std::fs::File::open(&path)?;
-        if file.metadata()?.len() > 20 * 1_048_576 { bail!("That image is over 20 MB"); }
+        if file.metadata()?.len() > MAX_PASTE_BYTES { bail!("That image is over 20 MB"); }
         let mut head = [0; 64];
         let n = file.read(&mut head)?;
         if sniff(&head[..n]).map(|s| s.0) != Some(mime.as_str()) { bail!("Invalid image attachment"); }
@@ -167,10 +174,9 @@ pub fn attachment_paths(data: &Path, ids: &[String]) -> Result<Vec<PathBuf>> {
 pub fn locate(st: &AppState, url_path: &str) -> Option<(PathBuf, String)> {
     let id = url_path.trim_start_matches('/').split('/').next()?;
     uuid::Uuid::parse_str(id).ok()?;
-    match st.store.visual(id) {
-        Ok(v) => Some((dir(&st.paths.data, &v.project_id).join(&v.file), v.mime)),
-        Err(_) => chat_image(&st.paths.data, id),
-    }
+    // Pasted images are private to their message, never gallery assets.
+    let v = st.store.visual(id).ok()?;
+    Some((dir(&st.paths.data, &v.project_id).join(&v.file), v.mime))
 }
 
 /// Parse `bytes=a-b`, `bytes=a-` or `bytes=-n` against a file length: (start, end inclusive).

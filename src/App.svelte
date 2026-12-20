@@ -39,6 +39,15 @@
   const popoutId = location.hash.match(/^#\/popout\/artifact\/([0-9a-f-]{36})$/)?.[1] ?? null;
   let selftest = $state<string | null>(null);
 
+  // Keep the catalog current even while the side pane is unmounted.
+  const artifactProject = $derived(artifacts.projectId);
+  $effect(() => {
+    if (!popoutId && !remoteState.unpaired) return artifacts.listen();
+  });
+  $effect(() => {
+    if (!popoutId && !remoteState.unpaired) artifacts.switchProject(artifactProject);
+  });
+
   // On a phone: the menu closes when you pick something, and the side pane starts closed.
   $effect(() => {
     void app.view;
@@ -54,7 +63,6 @@
       return;
     }
     void app.load();
-    void artifacts.load();
     void updates.load();
     if (!isRemote) void api.selftestMode().then((m) => (selftest = m)).catch(() => {});
   });

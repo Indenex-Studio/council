@@ -42,6 +42,13 @@
     { id: "artifact", label: "Artifact" },
     { id: "file", label: "File" },
   ];
+
+  const choices = $derived(artifacts.choices);
+  const openId = $derived(artifacts.openId);
+  // Keep the preview (including any draft) steady if another artifact arrives.
+  $effect(() => {
+    if (app.rightTab === "artifact" && openId) artifacts.select(openId);
+  });
 </script>
 
 <aside class="pane" style="width:{width}px">
@@ -61,7 +68,7 @@
   <div class="tabs row" role="tablist">
     {#each tabs as t (t.id)}
       <button role="tab" class="tab ghost" aria-selected={app.rightTab === t.id} class:on={app.rightTab === t.id} onclick={() => (app.rightTab = t.id)}>
-        {t.label}
+        {t.label}{t.id === "artifact" && choices.length ? ` (${choices.length})` : ""}
       </button>
     {/each}
     <span class="grow"></span>
@@ -71,8 +78,13 @@
     {#if app.rightTab === "workers"}
       <WorkersPane />
     {:else if app.rightTab === "artifact"}
-      {#if artifacts.openId}
-        <ArtifactPreview id={artifacts.openId} />
+      {#if choices.length > 1}
+        <select aria-label="Artifact" value={openId} onchange={(e) => artifacts.show(e.currentTarget.value)}>
+          {#each choices as a (a.id)}<option value={a.id}>{a.title}</option>{/each}
+        </select>
+      {/if}
+      {#if openId}
+        {#key JSON.stringify([artifacts.previewScope, openId])}<ArtifactPreview id={openId} />{/key}
       {:else}
         <p class="muted small">Open an artifact to preview it here: use “Open as artifact” on a reply, or pick one from Artifacts in the sidebar.</p>
       {/if}
