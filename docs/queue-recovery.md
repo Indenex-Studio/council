@@ -1,11 +1,11 @@
 # Worker completion and queue recovery
 
-T226 continues T208 at `c81fa71ebee4474e4825c4aab193451416acbbfe`. The two module files come unchanged from the owners' published branches.
+T226 continues T208 at `c81fa71ebee4474e4825c4aab193451416acbbfe`. The two module files come unchanged from the first Studio contract pins.
 
 | Module | Pinned commit |
 | --- | --- |
-| T222 `optimization/work_queue.rs` | `696d83983cdf0ff23148abe962c760c20783c79a` |
-| T224 `optimization/handoff.rs` | `242a0ddf38694bd2a9c68400a8a1ec33345ffa1c` |
+| T222 `optimization/work_queue.rs` | `b54dd06b52b8b2e300e39a8d91d8995fcdd96b9b` |
+| T224 `optimization/handoff.rs` | `58a0a39cfec5c245a643737bd8c2bdefd885cdb4` |
 
 ## Why ready work stopped
 
@@ -15,10 +15,10 @@ Only Council's committed `done` satisfies a dependency. An ordinary turn ending,
 
 ## Host contracts
 
-* **Admission** uses `init` and `enqueue` for new held assignments. The host FIFO selects existing worker threads by update time and row ID. Under the registry lock, `lookup` and `claim_candidate_in` reserve a single candidate and save the original attempt with the expected worker generation in one transaction. `begin_launch_candidate` rechecks the live provider, owner, limits, routing, subscription and planner before consuming the send right. Native registration checks still apply. Legacy rows retain their existing generation and cloud delivery guards.
-* **Identity** uses the assigned account as the queue owner. The SHA-256 input digest covers the authorized assignment and planner facts. An output commit, provider receipt or reconnect generation cannot replace it. `record_completion_in` runs with the generation-guarded owner action. `record_completion` can recover that action from the store. Direct parents remain mandatory in `dispatch::planner_input` without creating synthetic jobs for them.
-* **Recovery** uses `reconcile` to free a provably unsent reservation. A consumed send right with unknown delivery stays reserved for inspection. Startup and full heartbeats check up to 32 interrupted reservations and 32 FIFO candidates per pass, with up to eight dispatch attempts. Heartbeats continue past held pages. T222 bounds keyed candidate context to 256 entries. These are limits on selected rows, not elapsed time or the work of the existing live planner.
-* **Judgment** uses a per-project, per-owner sequence written with the worker status. T224 `inspect` checks the saved turn, attempt and worker identity against current state. A 75 ms timer groups notifications per project. An eligible coordinator consumes up to `PAGE_SIZE` (32) records with one timeline note in the same SQLite transaction. A busy seat retains pending records for idle or heartbeat. A lost channel send after consumption leaves the note visible and cannot generate another automatic turn.
+* **Admission** uses `init` and `enqueue` for new held assignments. The host FIFO selects existing worker threads by update time and row ID. Under the registry lock, only that candidate receives positive eligibility in `claim_next`. A connection-local SQLite trigger binds its attempt to the expected worker generation in the same transaction. The host repeats provider, owner, limit, routing, subscription and planner checks at `begin_launch`. Both local and cloud workers use their existing registration and delivery guards. There is one dispatcher.
+* **Identity** uses the assigned account as the queue owner. The SHA-256 input digest covers the authorized assignment and planner facts. An output commit, provider receipt or reconnect generation cannot replace it. The generation-guarded owner action saves `done_revision` on the dispatch binding. T222 `record_completion` consumes this evidence after commit or on recovery. Direct parents remain mandatory in `dispatch::planner_input` without creating synthetic jobs for them.
+* **Recovery** uses `reconcile` to free a provably unsent reservation. A consumed send right with unknown delivery stays reserved for inspection. Startup and full heartbeats check up to 32 committed completions, 32 interrupted reservations and 32 FIFO candidates per pass, with up to eight dispatch attempts. Heartbeats continue past held pages. The first T222 pin reads all queue entries inside `claim_next` and `begin_launch`, so the host page limits do not bound those internal reads or elapsed time.
+* **Judgment** uses a per-project, per-owner sequence written with the worker status. After host identity checks, T224 `catch_up` calls `inspect` with each event. A 75 ms timer groups notifications per project. An eligible coordinator consumes up to `PAGE_SIZE` (32) records with one timeline note. `Cursor::acknowledge`, cursor advancement, journal removal and the note commit together. A busy seat or a rollback leaves unconsumed rows for idle or heartbeat. A lost channel send after consumption leaves the note visible and cannot generate another automatic turn.
 * **Off switch** uses the existing `heartbeat_minutes = 0` setting. A disabled fresh store creates no optimization tables. Legacy startup and slot-release behavior remains available for unenrolled workers. Enrolled work stays held while disabled. These tables use idempotent initialization without a numbered schema migration.
 
 ## Offline check

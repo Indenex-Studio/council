@@ -181,11 +181,21 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
     }
     let mut notes = vec![];
     let mut stmt = tx.prepare(
-        "SELECT owner,seq,worker,generation,turn,status,revision,attempt,seat,recipient,current
-         FROM optimization_notice WHERE project=? ORDER BY rowid LIMIT ?",
+        "SELECT n.owner,seq,worker,generation,turn,status,revision,attempt,seat,recipient,current,
+                c.consumed,c.high
+         FROM optimization_notice n JOIN optimization_cursor c USING(project,owner)
+         WHERE n.project=? ORDER BY n.rowid LIMIT ?",
     )?;
     let mut rows = stmt.query(params![c.project_id, h::PAGE_SIZE])?;
-    let mut consumed = vec![];
+    // Different owners may interleave in a single project batch. Track each
+    // dense journal separately and acknowledge only after saving the note.
+    struct Progress {
+        old: u64,
+        high: u64,
+        through: u64,
+        wake: Option<u64>,
+    }
+    let mut cursors = std::collections::HashMap::new();
     while let Some(row) = rows.next()? {
         let owner: String = row.get(0)?;
         let seq: u64 = row.get(1)?;
@@ -195,25 +205,27 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
         let status: String = row.get(5)?;
         let revision: String = row.get(6)?;
         let attempt: i64 = row.get(7)?;
-        consumed.push((owner.clone(), seq));
-        if !row.get::<_, bool>(10)?
-            || row.get::<_, String>(8)? != c.id
-            || row.get::<_, Option<String>>(9)? != c.account_id
-        {
-            continue;
-        }
-        let Some(t) = Store::thread_in(&tx, &id).optional()? else {
-            continue;
+        let old = row.get(11)?;
+        let progress = cursors.entry(owner.clone()).or_insert(Progress {
+            old,
+            high: row.get(12)?,
+            through: old,
+            wake: None,
+        });
+        let thread = Store::thread_in(&tx, &id).optional()?;
+        let current = if let Some(t) = thread.as_ref() {
+            row.get::<_, bool>(10)?
+                && row.get::<_, String>(8)? == c.id
+                && row.get::<_, Option<String>>(9)? == c.account_id
+                && t.generation == generation
+                && (t.status == status || (!t.cloud && t.status == "stopped" && status == "idle"))
+                && t.project_id == c.project_id
+                && t.account_id.as_deref() == Some(&owner)
+                && t.kind == "worker"
+                && identity(&tx, t)? == (revision, attempt)
+        } else {
+            false
         };
-        if t.generation != generation
-            || (t.status != status && !(!t.cloud && t.status == "stopped" && status == "idle"))
-            || t.project_id != c.project_id
-            || t.account_id.as_deref() != Some(&owner)
-            || t.kind != "worker"
-            || identity(&tx, &t)? != (revision.clone(), attempt)
-        {
-            continue;
-        }
         let scope = h::Scope {
             project_id: &c.project_id,
             owner_id: &owner,
@@ -221,18 +233,17 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
         let key = h::Key {
             scope,
             task_id: &id,
-            attempt_generation: attempt,
-            input_revision: &revision,
             sha: None,
             worker: Some(h::Worker {
                 thread_id: &id,
                 account_id: &owner,
                 generation,
                 turn_id: turn.as_deref(),
-                branch: t.branch.as_deref(),
+                // No output claim. The host input digest binds the branch.
+                branch: None,
             }),
         };
-        let task = h::Task {
+        let task = thread.as_ref().filter(|_| current).map(|t| h::Task {
             key,
             version: seq,
             work: h::Work::Pending { next_action: None },
@@ -240,9 +251,8 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
             cloud: t.cloud,
             profile: &t.profile,
             available: !matches!(status.as_str(), "queued" | "stopped"),
-            verified_completion: None,
             latest_review: None,
-        };
+        });
         let signal = if status == "idle" {
             h::Signal::TurnDone {
                 ok: true,
@@ -251,9 +261,28 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
         } else {
             h::Signal::Status(&status)
         };
-        let Some(proposal) = h::inspect(task, key, signal) else {
+        let cursor = h::Cursor {
+            scope,
+            through: progress.through,
+            wake_through: progress.wake,
+        };
+        let event = h::Event {
+            sequence: seq,
+            key,
+            signal,
+        };
+        let page = h::catch_up(cursor, progress.high, &[event], |_| Ok(task))
+            .map_err(|e| anyhow::anyhow!("Invalid worker observation journal: {e:?}"))?;
+        progress.through = page.cursor.through;
+        progress.wake = page.cursor.wake_through;
+        let Some((_, proposal)) = page.proposals.first() else {
             continue;
         };
+        let Some(t) = thread.as_ref() else { continue };
+        ensure!(
+            proposal.expected_version == seq,
+            "Worker observation changed"
+        );
         let action = match proposal.transition {
             h::Transition::TurnFinished => "finished a turn. Check its result with read_worker",
             h::Transition::Failed => {
@@ -265,22 +294,12 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
             h::Transition::Blocked(_) => {
                 "is blocked. Check its status and leave owner holds in place"
             }
-            _ => continue,
+            _ => anyhow::bail!("Unexpected status proposal"),
         };
         notes.push(format!("Thread {} {action}.", t.number));
     }
     drop(rows);
     drop(stmt);
-    for (owner, seq) in consumed {
-        ensure!(tx.execute(
-            "UPDATE optimization_cursor SET consumed=?3 WHERE project=?1 AND owner=?2 AND consumed=?3-1 AND high>=?3",
-            params![c.project_id,owner,seq],
-        )? == 1, "Worker observation gap");
-        tx.execute(
-            "DELETE FROM optimization_notice WHERE project=? AND owner=? AND seq=?",
-            params![c.project_id, owner, seq],
-        )?;
-    }
     let item = if notes.is_empty() {
         None
     } else {
@@ -292,6 +311,32 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
         )?;
         Some(id)
     };
+    // No cursor can commit ahead of consumption. On rollback the journal
+    // itself retains every unacknowledged wake, including across restart.
+    for (owner, p) in cursors {
+        let mut cursor = h::Cursor {
+            scope: h::Scope {
+                project_id: &c.project_id,
+                owner_id: &owner,
+            },
+            through: p.through,
+            wake_through: p.wake,
+        };
+        if let Some(wake) = cursor.pending() {
+            ensure!(
+                item.is_some() && cursor.acknowledge(wake),
+                "Worker wake changed"
+            );
+        }
+        ensure!(tx.execute(
+            "UPDATE optimization_cursor SET consumed=?3 WHERE project=?1 AND owner=?2 AND consumed=?4 AND high=?5",
+            params![c.project_id,owner,cursor.through,p.old,p.high],
+        )? == 1, "Worker observation gap");
+        tx.execute(
+            "DELETE FROM optimization_notice WHERE project=? AND owner=? AND seq<=?",
+            params![c.project_id, owner, cursor.through],
+        )?;
+    }
     tx.commit()?;
     Ok(item)
 }
