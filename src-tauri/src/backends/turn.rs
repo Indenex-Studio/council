@@ -313,7 +313,7 @@ pub(crate) mod tests {
                 }
                 tail.extend(resume.map(OsString::from));
                 tail.push("-".into());
-                assert!(cmd.args.ends_with(&tail), "{:?}", cmd.args);
+                assert!(cmd.args.ends_with(&tail));
                 let out = run_prompt(&spec, &prompt, CancellationToken::new(), Duration::from_secs(5), |_, _| {})
                     .await.unwrap();
                 assert_eq!(out.status, TurnStatus::Done, "{out:?}");
