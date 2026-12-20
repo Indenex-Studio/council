@@ -511,8 +511,10 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
             if released || matches!(ch.new.as_str(), "done" | "failed") {
                 start_queued(st, sink).await;
             }
-            if was_running && ch.new == "idle" {
-                super::autopilot::advance(st, sink, &t.id).await;
+            if was_running && ch.new == "idle" && super::autopilot::enabled(st) {
+                // Off the status loop: a handoff can launch a reviewer or wait for a stop.
+                let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());
+                tokio::spawn(async move { super::autopilot::advance(&st, &sink, &id).await });
             }
             let codex_cloud = t.cloud && t.backend == "codex";
             let what = match ch.new.as_str() {
