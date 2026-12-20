@@ -361,8 +361,9 @@ async fn coordinator_runs_workers_through_mcp() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let notes: Vec<String> = st.store.items(&coord.id, None).unwrap().into_iter().filter(|i| i.kind == "note").map(|i| i.text).collect();
     assert!(notes.iter().any(|n| n.contains("Thread 1 \"Fix login\" is waiting for the user")), "{notes:?}");
-    assert!(notes.iter().any(|n| n.contains("Thread 1 \"Fix login\" finished: Finished: allowed.")), "{notes:?}");
-    assert!(notes.iter().any(|n| n.contains("Thread 2 \"Write docs\" finished")), "{notes:?}");
+    // Quiet coordination (T299): a finished turn is a pointer to read_worker, not the worker's text.
+    assert!(notes.iter().any(|n| n.contains("Thread 1 finished a turn")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("Thread 2 finished a turn")), "{notes:?}");
 
     // Security: unknown token, and a worker's token can't spawn workers.
     let mut bad = Helper::start(&[("COUNCIL_SOCKET".into(), launch.env[0].1.clone()), ("COUNCIL_TOKEN".into(), "nope".into())]);
