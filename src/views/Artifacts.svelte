@@ -2,11 +2,10 @@
   import { autoClear } from "../lib/flash.svelte";
   import { artifacts, kindLabel } from "../lib/artifacts.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
-  import { api, type Artifact, type ArtifactKind } from "../lib/api.svelte";
+  import type { ArtifactKind } from "../lib/api.svelte";
 
   let { projectId = null }: { projectId?: string | null } = $props();
-  let projectList = $state<Artifact[]>([]);
-  const rows = $derived(projectId ? projectList : artifacts.list);
+  const rows = $derived(projectId ? artifacts.projectList : artifacts.list);
 
   let creating = $state(false);
   let title = $state("");
@@ -15,11 +14,6 @@
   let content = $state("");
   let err = $state<string | null>(null);
   autoClear(() => err, () => (err = null));
-
-  $effect(() => {
-    if (projectId) void api.artifactsList(projectId).then((l) => (projectList = l));
-    else void artifacts.load();
-  });
 
   async function create() {
     err = null;

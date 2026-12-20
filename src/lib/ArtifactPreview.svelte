@@ -17,6 +17,8 @@
   let versions = $state<ArtifactVersion[]>([]);
   let n = $state(0);
   let content = $state("");
+  let loaded = $state(0);
+  const ready = $derived(n > 0 && loaded === n);
   let url = $state<string | null>(null);
   let mode = $state<"preview" | "source" | "diff" | "edit" | "ask">("preview");
   let diffFrom = $state(0);
@@ -27,44 +29,69 @@
   let err = $state<string | null>(null);
   autoClear(() => (a ? err : null), () => (err = null));
 
-  async function load(keepVersion = false) {
+  const listed = $derived(artifacts.choices.find(row => row.id === id));
+  const latest = $derived(listed?.latest);
+  const title = $derived(listed?.title);
+  let metadataRequest = 0;
+  async function load() {
+    const target = id;
+    const request = ++metadataRequest;
     err = null;
     try {
-      const v = await api.artifactGet(id);
+      const v = await api.artifactGet(target);
+      if (request !== metadataRequest || target !== id) return;
+      if (v.artifact.id !== target || (listed && (listed.project_id !== v.artifact.project_id ||
+          listed.chat_id !== v.artifact.chat_id))) throw new Error("Mismatched artifact");
+      if (a && a.latest > v.artifact.latest) return;
+      // Follow the latest version without displacing history, a diff or a draft.
+      if (!a || (n === a.latest && (mode === "preview" || mode === "source"))) n = v.artifact.latest;
       a = v.artifact;
       versions = v.versions;
-      if (!keepVersion || !versions.some((x) => x.n === n)) n = v.artifact.latest;
-      await loadVersion();
     } catch (e) {
-      err = String(e);
+      if (request === metadataRequest && target === id) err = String(e);
     }
   }
-  async function loadVersion() {
-    if (!a) return;
-    const cur = a;
-    content = await api.artifactRead(cur.id, n);
-    url = ["html", "mermaid", "svg"].includes(cur.kind) ? await api.artifactPreviewUrl(cur.id, n) : null;
-    diffFrom = Math.max(1, n - 1);
-  }
+  // Depend on the listed revision, never on the result of artifactGet. A
+  // newer read than the catalog must not trigger a reload loop.
   $effect(() => {
-    void id;
-    mode = "preview";
+    void latest;
+    void title;
     void load();
-  });
-  // Reload when the list changes (a new version may have arrived).
-  $effect(() => {
-    const listed = artifacts.list.find((x) => x.id === id);
-    if (listed && a && listed.latest !== a.latest) void load();
+    return () => { metadataRequest++; };
   });
 
-  async function pickVersion(v: number) {
+  const kind = $derived(a?.kind);
+  $effect(() => {
+    if (!kind || !n) return;
+    const target = id, version = n;
+    let active = true;
+    const current = () => active && id === target && n === version;
+    const failed = (e: unknown) => { if (current()) err = String(e); };
+    loaded = 0;
+    content = "";
+    url = null;
+    diffFrom = Math.max(1, version - 1);
+    void api.artifactRead(target, version).then(text => {
+      if (!current()) return;
+      content = text;
+      loaded = version;
+    }, failed);
+    if (["html", "mermaid", "svg"].includes(kind)) {
+      void api.artifactPreviewUrl(target, version).then(src => { if (current()) url = src; }, failed);
+    }
+    return () => { active = false; };
+  });
+
+  function pickVersion(v: number) {
     n = v;
     mode = "preview";
-    await loadVersion();
   }
   async function showDiff() {
     if (!a) return;
-    diff = await api.artifactDiff(a.id, diffFrom, n);
+    const target = a.id, from = diffFrom, to = n, previous = mode;
+    const result = await api.artifactDiff(target, from, to);
+    if (id !== target || n !== to || diffFrom !== from || mode !== previous) return;
+    diff = result;
     mode = "diff";
   }
   async function copy() {
@@ -90,11 +117,10 @@
   async function saveEdit() {
     if (!a) return;
     await run(async () => {
-      await api.artifactSave(a!.id, draft, note.trim() || "Edited by hand");
+      n = await api.artifactSave(a!.id, draft, note.trim() || "Edited by hand");
       note = "";
-      await artifacts.load();
-      await load();
       mode = "preview";
+      await load();
     }, "Saved as a new version");
   }
   async function askChange() {
@@ -165,11 +191,11 @@
         <button class="ghost" class:on={mode === "preview"} onclick={() => (mode = "preview")}>Preview</button>
         {#if a.kind !== "code" && a.kind !== "csv"}<button class="ghost" class:on={mode === "source"} onclick={() => (mode = "source")}>Source</button>{/if}
         {#if versions.length > 1}<button class="ghost" class:on={mode === "diff"} onclick={showDiff}>Changes</button>{/if}
-        <button class="ghost" class:on={mode === "edit"} onclick={() => { draft = content; mode = "edit"; }}>Edit</button>
+        <button class="ghost" class:on={mode === "edit"} disabled={!ready} onclick={() => { draft = content; mode = "edit"; }}>Edit</button>
         {#if a.source_kind === "message"}<button class="ghost" class:on={mode === "ask"} onclick={() => (mode = "ask")}>Ask to change…</button>{/if}
         <span class="grow"></span>
-        <button class="ghost" onclick={copy} title="Copy">Copy</button>
-        <button class="ghost" onclick={download} title="Save a copy">Download</button>
+        <button class="ghost" disabled={!ready} onclick={copy} title="Copy">Copy</button>
+        <button class="ghost" disabled={!ready} onclick={download} title="Save a copy">Download</button>
         {#if !isRemote}<button class="ghost" onclick={() => run(() => api.artifactOpenExternal(a!.id, n), "Opened")} title="Open a copy in your browser or default app">Open</button>{/if}
         {#if !popout && !isRemote}<button class="ghost" onclick={() => run(() => api.panePopout(a!.id), "Opened in a window")} title="Open in its own window">⧉</button>{/if}
       </div>
