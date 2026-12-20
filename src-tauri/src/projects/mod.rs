@@ -3,6 +3,8 @@
 pub mod autopilot;
 #[cfg(test)]
 mod autopilot_tests;
+#[cfg(test)]
+mod autopilot_failure_tests;
 pub mod cloud;
 mod cloud_failure;
 pub mod claude_cloud;

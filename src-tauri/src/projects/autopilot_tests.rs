@@ -9,12 +9,12 @@ use crate::mcp::{Grant, Owner};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-struct Host {
-    st: Arc<AppState>,
-    control: std::path::PathBuf,
+pub(super) struct Host {
+    pub st: Arc<AppState>,
+    pub control: std::path::PathBuf,
 }
 
-fn host(root: &Path, db: &Path, fake: &Path) -> Host {
+pub(super) fn host(root: &Path, db: &Path, fake: &Path) -> Host {
     let store = crate::store::Store::open(db).unwrap();
     let paths = crate::paths::Paths::under(&root.join("data"));
     paths.ensure().unwrap();
@@ -33,7 +33,7 @@ fn host(root: &Path, db: &Path, fake: &Path) -> Host {
     Host { st, control: root.join("control") }
 }
 
-async fn until<T>(what: &str, limit: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+pub(super) async fn until<T>(what: &str, limit: Duration, mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + limit;
     loop {
         if let Some(v) = check() {
