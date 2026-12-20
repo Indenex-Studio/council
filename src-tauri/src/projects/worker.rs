@@ -153,7 +153,11 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
     let generation = thread.generation;
     entries.insert(id.to_owned(), Registration::new(generation, tx));
     drop(entries);
-    emit(sink, id, "process", json!({"generation": generation, "running": true}));
+    let mut event = json!({"generation": generation, "running": true});
+    if thread.cloud && thread.backend == "codex" {
+        event["cloud_status"] = json!(thread.cloud_status);
+    }
+    emit(sink, id, "process", event);
     Ok(thread)
 }
 
@@ -241,7 +245,12 @@ async fn finish(st: &AppState, sink: &Sink, id: &str, generation: i64, result: R
         if let Ok(it) = st.store.add_item(id, "error", "Council", &msg, None, None, None) {
             emit_item(sink, &it);
         }
-        emit(sink, id, "status", json!({"status": "failed", "error": msg}));
+        let mut event = json!({"status": "failed", "error": msg});
+        if !local {
+            event["local_status"] = json!("failed");
+            event["cloud_status"] = json!(st.store.thread(id).ok().and_then(|t| t.cloud_status));
+        }
+        emit(sink, id, "status", event);
     }
     unregister(&st.workers, sink, id, generation).await;
 }
@@ -1181,9 +1190,12 @@ async fn warn_quiet(ctx: &Ctx, monitor: &mut CloudMonitor) -> Result<()> {
     monitor.state = "stale".into();
     publish(ctx, monitor)?;
     let now = now_ms();
-    let text = super::heartbeat::cloud_silence(monitor, now);
-    ctx.add("system", "Council", &text, Some(json!({"quiet_minutes": monitor.progress_age_minutes(now)})), None, None);
+    let text = super::heartbeat::cloud_silence(monitor, ctx.generation, now);
+    let status = monitor.status(ctx.generation, now);
+    ctx.add("system", "Council", &text, Some(json!({"quiet_minutes": status.inactivity_age_minutes,
+        "provider_progress_age_minutes": status.provider_progress_age_minutes})), None, None);
     if let Ok(t) = ctx.st.store.thread(&ctx.thread_id) {
+        if t.generation != ctx.generation { return Ok(()); }
         super::coordinator::note(&ctx.st, &ctx.sink, &t.project_id, format!("[Council] Cloud worker {}. {text}", t.number)).await;
     }
     Ok(())

@@ -73,7 +73,16 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
         }
         let msg = (!t.cloud).then(|| "Council restarted while you were working. Continue where you left off; check `git status` first.".to_string());
         let what = match resume(st.clone(), sink.clone(), &id, msg).await {
-            Ok(()) if t.cloud && t.backend == "codex" => "restored local monitoring only. No cloud message sent.".to_string(),
+            Ok(()) if t.cloud && t.backend == "codex" => {
+                let age = match t.cloud_status.as_ref().and_then(|s| s.provider_progress_age_minutes) {
+                    Some(minutes) => format!("Last recorded Codex progress was {minutes} minutes ago."),
+                    None => "Last Codex progress time unknown.".into(),
+                };
+                format!("restored local monitoring only. No cloud message sent. Provider connectivity and current task status unknown. {age} Passive status checks are unavailable. Do not send a check-in or relaunch.")
+            }
+            Err(_) if t.cloud && t.backend == "codex" => {
+                "could not restore local monitoring. Codex task status unknown. No cloud message sent. Check chatgpt.com/codex before taking action.".to_string()
+            }
             Ok(()) => "was resumed after Council restarted.".to_string(),
             Err(e) => format!("couldn't be resumed after Council restarted: {e:#}"),
         };
@@ -782,7 +791,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
     Ok(())
 }
 
-/// Reconnect only. No caller can turn recovery or a follow-up into a fresh launch.
+/// Restore a local observer or send an explicit follow-up. Never relaunch.
 async fn start_cloud(st: Arc<AppState>, sink: Sink, thread: &Thread, first: Option<String>) -> Result<()> {
     cloud::check_profile(&thread.profile)?;
     st.store.require_cloud_session(thread)?;
@@ -1092,6 +1101,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         // launcher preparation, status transition or coordinator wakeup.
         let monitor = thread.cloud_monitor.context("No confirmed Codex task history")?;
         emit(&sink, thread_id, "cloud_monitor", json!({"monitor":monitor,
+            "cloud_status":thread.cloud_status,
             "session_id":thread.session_id, "generation":thread.generation,
             "project_id":thread.project_id, "account_id":thread.account_id}));
         return Ok(());
@@ -1326,7 +1336,8 @@ pub async fn thread_view(st: &AppState, thread_id: &str, limit: Option<u32>, kno
     } else {
         st.store.project_decisions(&thread.project_id, true)?.into_iter().filter(|d| d.thread_id == thread_id).collect()
     };
-    Ok(ThreadView { revision, unchanged, decisions, items, has_older, running: is_running(st, thread_id).await, thread, dirty, delivery, git_error })
+    let running = st.workers.lock().await.get(thread_id).is_some_and(|entry| entry.check_generation(thread.generation).is_ok());
+    Ok(ThreadView { revision, unchanged, decisions, items, has_older, running, thread, dirty, delivery, git_error })
 }
 
 /// Where a local worker's commits stand (None for cloud workers, seats and scratch folders).
@@ -1363,18 +1374,17 @@ pub struct WorkerRow {
 }
 
 pub async fn workers(st: &AppState) -> Result<Vec<WorkerRow>> {
-    let running = st.workers.lock().await.keys().cloned().collect::<Vec<_>>();
     let projects = st.store.projects()?;
     let accounts = st.store.accounts()?;
-    Ok(st
-        .store
-        .threads(None)?
+    let threads = st.store.threads(None)?;
+    let running = st.workers.lock().await;
+    Ok(threads
         .into_iter()
         .filter(|t| t.kind == "worker")
         .map(|t| WorkerRow {
             project_name: projects.iter().find(|p| p.id == t.project_id).map(|p| p.name.clone()).unwrap_or_default(),
             account_name: accounts.iter().find(|a| Some(&a.id) == t.account_id.as_ref()).map(|a| a.name.clone()).unwrap_or_else(|| "removed account".into()),
-            running: running.contains(&t.id),
+            running: running.get(&t.id).is_some_and(|entry| entry.check_generation(t.generation).is_ok()),
             thread: t,
         })
         .collect())
