@@ -56,9 +56,15 @@ async fn register(st: &AppState, sink: &Sink, id: &str, account: &str, expected_
     if entries.contains_key(id) {
         bail!("This worker is already running");
     }
+    let candidate = st.store.thread(id)?;
+    let planned = crate::orchestration::dispatch::snapshot(st, &candidate)?;
+    if let Some(plan) = &planned {
+        crate::orchestration::dispatch::check(plan, &candidate)?;
+        st.store.conn().execute("INSERT OR IGNORE INTO orchestration_tasks(id,body) VALUES(?, '{}')", [id])?;
+    }
     // Reserve only after checking for a duplicate. Registry notifications
     // and persisted output must refer to the same generation.
-    let thread = if local {
+    let thread = if local || planned.is_some() {
         st.store.begin_local_run(id, account, expected_generation)?
     } else {
         st.store.begin_run(id, account, expected_generation)?

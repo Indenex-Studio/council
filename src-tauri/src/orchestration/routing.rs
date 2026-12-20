@@ -107,7 +107,7 @@ pub(super) fn select(
     let mut input = json!({"provider":provider,"role":role,"speed":"standard","now_ms":crate::store::now_ms(),"history":[]});
     let mut denied = Vec::new();
     let mut pin = json!({});
-    let mut enabled = false;
+    let mut enabled = facts["task_kind"].is_string() || review;
     for p in &policies {
         for layer in [p, &p["role_defaults"][role]] {
             for k in [
@@ -183,7 +183,10 @@ pub(super) fn select(
     if let Some(m) = explicit.filter(|m| !m.is_empty()) {
         input["scopes"]["task"] = json!({"model":m,"pinned":true});
     }
-    if let Some(e) = facts["effort"].as_str() {
+    if let Some(e) = facts["effort"]
+        .as_str()
+        .or_else(|| policies.iter().rev().find_map(|p| p["effort"].as_str()))
+    {
         input["scopes"]["stage"] = json!({"effort":e,"pinned":true});
     }
     let (models, usage) = evidence(store, provider, account)?;
@@ -206,5 +209,151 @@ pub(super) fn select(
         model: Some(model.to_string()),
         effort: out["effort"].as_str().map(String::from),
         scoped_model: true,
+        reason: out["reason"]
+            .as_str()
+            .unwrap_or("Selected by policy")
+            .to_owned(),
     })
+}
+
+/// An explicit backend or account is a hard boundary. For a flexible worker
+/// first qualify each provider against its own scopes, then rank the finalists.
+pub fn delegate(
+    st: &crate::state::AppState,
+    project: &crate::store::Project,
+    args: &Value,
+    options: &Value,
+) -> Result<crate::backends::Account> {
+    use crate::projects::coordinator::pick_account;
+    let named = args
+        .get("account")
+        .map(|v| v.as_str().context("Expected account"))
+        .transpose()?;
+    if let Some(backend) = args.get("backend") {
+        return pick_account(
+            st,
+            project,
+            backend.as_str().context("Expected backend")?,
+            named,
+        );
+    }
+    let mut common = json!({});
+    for k in [
+        json!(["global", "", ""]),
+        json!(["project", project.id, ""]),
+    ] {
+        let p = read(&st.store.conn(), &k.to_string())?;
+        common
+            .as_object_mut()
+            .unwrap()
+            .extend(p.as_object().context("Invalid policy")?.clone());
+    }
+    if let Some(p) = common["provider"].as_str() {
+        return pick_account(st, project, p, named);
+    }
+    let review = args["review_of"].is_string() || args["task_kind"] == "review";
+    if !review
+        && !args["task_kind"].is_string()
+        && !args["model"].is_string()
+        && ![
+            "profile",
+            "preferred",
+            "fallbacks",
+            "model",
+            "role_defaults",
+        ]
+        .iter()
+        .any(|k| common.get(*k).is_some())
+    {
+        return pick_account(st, project, "claude", named);
+    }
+    let mut request = json!({"role":if review{"reviewer"}else{"worker"},"speed":"standard","now_ms":crate::store::now_ms()});
+    for k in [
+        "profile",
+        "preferred",
+        "fallbacks",
+        "model",
+        "pinned",
+        "cross_provider_review",
+    ] {
+        if let Some(value) = common.get(k) {
+            request[k] = value.clone()
+        }
+    }
+    for k in [
+        "risk",
+        "task_kind",
+        "complexity",
+        "context_tokens",
+        "blocking",
+        "visual",
+        "model",
+    ] {
+        if let Some(value) = args.get(k) {
+            request[k] = value.clone()
+        }
+    }
+    if args["model"].is_string() {
+        request["pinned"] = json!(true)
+    }
+    if let Some(id) = args["review_of"].as_str() {
+        let t = st.store.thread(id)?;
+        ensure!(
+            t.project_id == project.id && t.kind == "worker",
+            "Invalid review target"
+        );
+        request["author_provider"] = json!(t.backend);
+    }
+    let mut accounts = vec![];
+    let mut models = vec![];
+    let mut usage = vec![];
+    for provider in ["claude", "codex"] {
+        if args["cloud"] == true && provider != "codex" {
+            continue;
+        }
+        let Ok(account) = pick_account(st, project, provider, named) else {
+            continue;
+        };
+        let mut opt = options.clone();
+        let task = opt
+            .as_object_mut()
+            .context("Invalid launch")?
+            .remove("task")
+            .unwrap_or_else(|| json!({}));
+        let input = json!({"scope":"agent","thread_id":"candidate","provider":provider,"policy":opt,"task":task});
+        let Ok(c) = select(
+            &st.store,
+            &st.settings(),
+            account.kind,
+            Some(&account.id),
+            Some(&project.id),
+            Some("candidate"),
+            args["model"].as_str(),
+            Some(&input),
+        ) else {
+            continue;
+        };
+        let (catalog, obs) = evidence(&st.store, provider, Some(&account.id))?;
+        if let Some(mut model) = catalog
+            .into_iter()
+            .find(|m| m["id"].as_str() == c.model.as_deref())
+        {
+            model["efforts"] = json!([c.effort]);
+            models.push(model);
+            usage.extend(obs);
+            accounts.push(account);
+        }
+    }
+    request["models"] = Value::Array(models);
+    request["usage"] = Value::Array(usage);
+    let out = policy::route(&request);
+    ensure!(
+        out["status"] == "selected",
+        "No verified delegation route: {}",
+        out["reason"]
+    );
+    accounts
+        .into_iter()
+        .find(|a| out["provider"] == a.kind.as_str())
+        .context("Selected provider unavailable")
 }

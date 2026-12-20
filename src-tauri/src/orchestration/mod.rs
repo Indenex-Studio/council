@@ -4,6 +4,7 @@ pub mod events;
 mod routing;
 use crate::{backends::BackendKind, settings::Settings, store::Store};
 use anyhow::{bail, ensure, Context, Result};
+pub use routing::delegate;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -16,6 +17,11 @@ pub fn init(c: &rusqlite::Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS orchestration_runs (id TEXT PRIMARY KEY, generation INTEGER, project TEXT, account TEXT, provider TEXT, body TEXT);
  CREATE TABLE IF NOT EXISTS orchestration_models (account TEXT, model TEXT, body TEXT, PRIMARY KEY(account,model));
  CREATE TABLE IF NOT EXISTS orchestration_tasks (id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE, body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+ CREATE TRIGGER IF NOT EXISTS orchestration_failed AFTER UPDATE OF status ON threads
+ WHEN NEW.status='failed' AND OLD.status<>'failed' AND NEW.kind='worker'
+ BEGIN
+ UPDATE orchestration_tasks SET attempts=attempts+1 WHERE id=NEW.id;
+ END;
  CREATE TABLE IF NOT EXISTS orchestration_usage (account TEXT, body TEXT);")?;
     Ok(())
 }
@@ -157,6 +163,7 @@ pub fn save(store: &Store, input: &Value) -> Result<()> {
 pub struct Choice {
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub reason: String,
     scoped_model: bool,
 }
 
@@ -236,6 +243,7 @@ pub fn resolve(
     Ok(Choice {
         model,
         effort,
+        reason: "Existing CLI selection".into(),
         scoped_model,
     })
 }
@@ -251,7 +259,23 @@ impl Choice {
         let body:Option<String>=c.query_row("SELECT body FROM orchestration_models WHERE model=?1 AND (account=?2 OR ?2 IS NULL) AND json_extract(body,'$.provider')=?3 ORDER BY json_extract(body,'$.available') DESC LIMIT 1",params![model,account,kind.as_str()],|r|r.get(0)).optional()?;
         if let Some(data) = body {
             let v: Value = serde_json::from_str(&data)?;
-            ensure!(v["available"] == true, "Model unavailable on this account");
+            let existing = !self.scoped_model
+                && v["billing"] == "unknown"
+                && v["account_available"] == true
+                && v["subscription_included"] != false
+                && [
+                    "paid",
+                    "requires_credits",
+                    "extra_usage",
+                    "requires_extra_usage",
+                    "fable",
+                ]
+                .iter()
+                .all(|k| v[*k] != true);
+            ensure!(
+                v["available"] == true || existing,
+                "Model unavailable on this account"
+            );
             if let (Some(e), Some(es)) = (&self.effort, v["efforts"].as_array()) {
                 ensure!(
                     es.is_empty() || es.iter().any(|x| x.as_str() == Some(e.as_str())),
@@ -335,13 +359,14 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
                     model,
                     effort: None,
                     scoped_model: false,
+                    reason: "Cloud task selection".into(),
                 };
             }
             Ok(c)
         },
     ) {
         Ok(c) if c.model.is_some() => Ok(
-            json!({"status":"selected","provider":kind.as_str(),"model":c.model,"effort":c.effort,"speed":"standard","reason":"Explicit model"}),
+            json!({"status":"selected","provider":kind.as_str(),"model":c.model,"effort":c.effort,"speed":"standard","reason":c.reason}),
         ),
         Ok(_) => Ok(
             json!({"status":"blocked","provider":null,"model":null,"effort":null,"speed":null,"reason":"CLI default, no verified selection"}),

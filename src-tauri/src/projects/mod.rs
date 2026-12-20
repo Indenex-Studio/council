@@ -11,6 +11,7 @@ pub mod worker;
 
 use crate::backends::{codex, Account, BackendKind, InputMode, LaunchSpec, PermissionProfile, Role};
 use crate::chats::Sink;
+use crate::orchestration::dispatch;
 use crate::state::AppState;
 use crate::store::{Item, Project, ProjectInput, Thread};
 use anyhow::{bail, Context, Result};
@@ -482,13 +483,22 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, optio
     let project = st.store.project(&n.project_id)?;
     let account = st.store.account(&n.account_id)?;
     let model = n.model.filter(|m| !m.is_empty());
+    let mut options = options;
+    let task = options.as_object_mut().context("Expected launch options")?.remove("task").unwrap_or_else(||json!({}));
+    dispatch::validate_task(&st.store, &project.id, &n.profile, n.cloud, &task)?;
     let pending = uuid::Uuid::new_v4().to_string();
-    let mut input = json!({"scope":"agent","thread_id":pending,"provider":account.kind.as_str(),"policy":options});
+    let mut input = json!({"scope":"agent","thread_id":pending,"provider":account.kind.as_str(),"policy":options,"task":task});
+    input["task"]["visual"] = json!(n.visual);
+    if options["effort"].is_string() { input["task"]["effort"] = options["effort"].clone(); }
     let choice = crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some(&pending), model.as_deref(), Some(&input))?;
     if n.cloud && choice.effort.is_some() {
         bail!("Cloud launches do not support effort overrides");
     }
     let thread = st.store.create_thread(&project.id, &n.title, &n.task, account.kind.as_str(), &account.id, model.as_deref(), &n.profile, &n.created_by)?;
+    if let Err(e) = dispatch::attach(&st.store, &thread, &task) {
+        st.store.delete_thread(&thread.id)?;
+        return Err(e);
+    }
     input["policy"].as_object_mut().context("Invalid launch settings")?.retain(|k, _| k == "effort" || k == "speed");
     if input["policy"] != json!({}) {
         input["thread_id"] = json!(thread.id);
@@ -587,9 +597,10 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, optio
     emit_item(&sink, &it);
     // The cap: extra workers wait in the queue and start when a slot frees.
     let _guard = st.queue_lock.lock().await;
-    if coordinator::running_workers(&st, Some(&thread.id)) >= st.settings().max_workers as usize {
+    let hold = dispatch::hold(&st, &thread)?;
+    if hold.is_some() || coordinator::running_workers(&st, Some(&thread.id)) >= st.settings().max_workers as usize {
         st.store.set_thread_kind_status_queued(&thread.id)?;
-        note(&st, &sink, &thread.id, &format!("Queued: {} workers are already running (the limit in Settings).", st.settings().max_workers));
+        note(&st, &sink, &thread.id, &format!("Queued: {}", hold.as_deref().unwrap_or("worker limit reached")));
         emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
         return st.store.thread(&thread.id);
     }
@@ -636,6 +647,13 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
     let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
     emit_item(&sink, &it);
+    let _guard = st.queue_lock.lock().await;
+    if let Some(reason) = dispatch::hold(&st, &thread)? {
+        st.store.set_thread_kind_status_queued(&thread.id)?;
+        note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
+        emit(&sink, &thread.id, "status", json!({"status":"queued","generation":thread.generation,"project_id":thread.project_id}));
+        return st.store.thread(&thread.id);
+    }
     let brief = cloud::brief(project, &thread, &house_rules(&st.settings(), &thread));
     start_cloud(st.clone(), sink, &thread, Some(brief)).await?;
     st.store.thread(&thread.id)
@@ -785,6 +803,9 @@ pub async fn review_gate(st: &AppState, t: &Thread) -> Result<()> {
     let review = st.store.items(&t.id, None)?.into_iter().rev().find(|i| i.kind == "review");
     let Some(r) = review else { bail!("No review yet: start a read-only reviewer on this branch; it records its verdict with record_review") };
     let d = r.data.clone().unwrap_or_default();
+    if dispatch::review_mode(&st.store,t)? == "require" && !matches!(d["by_backend"].as_str(), Some("claude" | "codex") if d["by_backend"] != t.backend) {
+        bail!("An independent provider must review this commit");
+    }
     if d["passed"] != true {
         bail!("The latest review failed: {}", r.text);
     }
@@ -824,7 +845,26 @@ pub async fn release_issue(st: &AppState, sink: &Sink, thread_id: &str, where_: 
 pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<()> {
     let w = st.workers.lock().await;
     let entry = w.get(thread_id).context("This worker isn't running")?;
-    entry.tx.send(cmd).map_err(|_| anyhow::anyhow!("This worker has stopped"))
+    // An idle process has released its slot. Reserve it under the same lock
+    // used by register before delivering another turn (steering keeps its slot).
+    let mut reserved = None;
+    if matches!(&cmd, Cmd::Send(_)) {
+        let thread = st.store.thread(thread_id)?;
+        if !status::RUNNING.contains(&thread.status.as_str()) {
+            if let Some(plan) = dispatch::snapshot(st, &thread)? {
+                dispatch::check(&plan, &thread)?;
+                if !st.store.set_run_status(thread_id, thread.generation, "starting", None)? {
+                    bail!("Worker changed while reserving the turn");
+                }
+                reserved = Some(thread);
+            }
+        }
+    }
+    if entry.tx.send(cmd).is_err() {
+        if let Some(t) = reserved { st.store.set_run_status(thread_id, t.generation, &t.status, t.error.as_deref())?; }
+        bail!("This worker has stopped");
+    }
+    Ok(())
 }
 
 /// A message from the user (or the coordinator) to the worker. Starts the session again if needed.
@@ -929,6 +969,10 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     if before.cloud {
         bail!("A cloud worker can't move to another account; start a new one from its branch instead");
     }
+    let mut target = before.clone();
+    target.backend = account.kind.as_str().to_owned();
+    target.account_id = Some(account.id.clone());
+    dispatch::require_ready(&st, &target)?;
     stop_and_wait(&st, thread_id).await;
     let thread = st.store.thread(thread_id)?;
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());

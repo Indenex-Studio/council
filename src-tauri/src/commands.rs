@@ -534,6 +534,7 @@ pub struct NewThreadReq {
     model: Option<String>,
     effort: Option<String>,
     speed: Option<String>,
+    orchestration_task: Option<serde_json::Value>,
     issue: Option<i64>,
     #[serde(default)]
     visual: bool,
@@ -547,6 +548,7 @@ pub struct NewThreadReq {
 #[tauri::command]
 pub async fn thread_create(st: State<'_, Shared>, app: AppHandle, req: NewThreadReq) -> R<Thread> {
     let mut options = serde_json::json!({});
+    if let Some(task) = req.orchestration_task { options["task"] = task; }
     if let Some(e) = req.effort { options["effort"] = e.into(); }
     if let Some(s) = req.speed { options["speed"] = s.into(); }
     projects::start_configured(

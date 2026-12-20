@@ -225,6 +225,18 @@ pub fn hold(st: &AppState, t: &Thread) -> Result<Option<String>> {
     Ok(Some(reason.into()))
 }
 
+pub fn check(plan: &Value, t: &Thread) -> Result<()> {
+    ensure!(
+        plan["ready"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|v| v == &t.id))
+            && plan["assignments"][&t.id] == t.backend,
+        "Planner held worker: {}",
+        plan["blocked"]
+    );
+    Ok(())
+}
+
 pub fn require_ready(st: &AppState, t: &Thread) -> Result<()> {
     if let Some(reason) = hold(st, t)? {
         bail!("Planner held worker: {reason}")

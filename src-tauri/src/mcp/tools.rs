@@ -28,6 +28,16 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "title": {"type": "string", "description": "Short title, e.g. 'Fix login bug'"},
                 "task": {"type": "string", "description": "Self-contained brief: goal, where, constraints, how to check it's done"},
                 "backend": {"type": "string", "enum": ["claude", "codex"]},
+                "dependencies": {"type":"array","items":{"type":"string"},"description":"Worker IDs in this project. Each must be marked done before dispatch."},
+                "files": {"type":"array","items":{"type":"string"},"description":"Exclusive project-relative write paths"},
+                "task_kind": {"type":"string"},
+                "review_of": {"type":"string","description":"Worker ID being reviewed. Requires local read_only."},
+                "risk": {"type":"string","enum":["low","medium","high","critical"]},
+                "complexity": {"type":"string","enum":["low","medium","high","critical"]},
+                "acceptance": {"type":"string"},
+                "context_tokens": {"type":"integer","minimum":0},
+                "blocking": {"type":"boolean"},
+                "max_retries": {"type":"integer","minimum":0},
                 "model": {"type":"string", "description":"Exact model ID for the selected backend. No fallback."},
                 "effort": {"type":"string", "enum":["low","medium","high","xhigh","max"]},
                 "speed": {"type":"string", "enum":["standard"]},
@@ -261,22 +271,19 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
     let sink = st.sink();
     match name {
         "spawn_worker" => {
-            let default_provider = crate::orchestration::delegation_provider(&st.store, &g.project_id)?;
-            let backend = match args.get("backend") {
-                Some(value) => value.as_str().context("Expected backend name")?,
-                None => default_provider.as_str(),
-            };
-            if !["claude", "codex"].contains(&backend) {
-                bail!("backend must be claude or codex");
-            }
             let project = st.store.project(&g.project_id)?;
-            let account = projects::coordinator::pick_account(st, &project, backend, args["account"].as_str())?;
             let profile = args["permission_profile"].as_str().unwrap_or("edit_in_worktree").to_string();
             let issue = args["issue"].as_i64();
-            let mut options = json!({});
+            let mut task = json!({});
+            for key in ["task_kind","risk","complexity","dependencies","files","acceptance","context_tokens","blocking","max_retries","review_of"] {
+                if let Some(v) = args.get(key) { task[key] = v.clone(); }
+            }
+            let mut options = json!({"task":task});
             for key in ["effort","speed","pinned","model"] {
                 if let Some(v) = args.get(key) { options[key] = v.clone(); }
             }
+            let account = crate::orchestration::delegate(st,&project,args,&options)?;
+            let backend = account.kind.as_str();
             if backend != "codex" && args["cloud"] == true { bail!("Only Codex supports cloud here"); }
             let t = projects::start_configured(
                 st.clone(),
@@ -285,7 +292,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 options,
             )
             .await?;
-            Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name}).to_string())
+            Ok(json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "provider": backend}).to_string())
         }
         "list_workers" => {
             let rows: Vec<Value> = st
@@ -508,6 +515,15 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if me.profile != "read_only" {
                     bail!("Only read-only workers can record reviews");
                 }
+            }
+            let reviewer = st.store.thread(&g.thread_id)?;
+            let facts = crate::orchestration::dispatch::facts(&st.store,&reviewer.id)?;
+            if facts["review_of"].as_str().is_some_and(|id| id != t.id) {
+                bail!("This reviewer was assigned to another worker");
+            }
+            if reviewer.backend == t.backend && (crate::orchestration::dispatch::review_mode(&st.store,&t)? == "require" ||
+                crate::orchestration::dispatch::review_mode(&st.store,&reviewer)? == "require") {
+                bail!("This review requires an independent provider");
             }
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;

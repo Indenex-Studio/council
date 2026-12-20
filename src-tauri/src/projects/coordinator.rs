@@ -318,7 +318,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
     }
     match t.kind.as_str() {
         "worker" => {
-            if was_running && !is_running {
+            if (was_running && !is_running) || ch.new == "done" {
                 start_queued(st, sink).await;
             }
             let what = match ch.new.as_str() {
@@ -381,11 +381,15 @@ pub fn running_workers(st: &AppState, except: Option<&str>) -> usize {
 pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
     let _guard = st.queue_lock.lock().await;
     loop {
-        if running_workers(st, None) >= st.settings().max_workers as usize {
-            return;
-        }
-        let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().next() else { return };
+        let full = running_workers(st, None) >= st.settings().max_workers as usize;
+        let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().find(|t|
+            (t.cloud || !full) && matches!(crate::orchestration::dispatch::hold(st,t), Ok(None))) else { return };
         let started = async {
+            if t.cloud {
+                let project = st.store.project(&t.project_id)?;
+                let brief = super::cloud::brief(&project, &t, &super::house_rules(&st.settings(), &t));
+                return super::start_cloud(st.clone(), sink.clone(), &t, Some(brief)).await;
+            }
             let spec = super::worker_spec(st, &t).await?;
             super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(t.task.clone())).await
         }
