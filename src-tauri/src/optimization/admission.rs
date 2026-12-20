@@ -13,8 +13,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-const MAX_CONTEXT: usize = 256;
-
 pub(super) fn init(store: &Store) -> Result<()> {
     let c = store.conn();
     queue::init(&c)?;
@@ -22,37 +20,8 @@ pub(super) fn init(store: &Store) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS optimization_dispatch (
             id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
             project TEXT NOT NULL, revision TEXT NOT NULL,
-            attempt INTEGER NOT NULL, generation INTEGER NOT NULL,
-            done_revision TEXT
-        );
-        CREATE INDEX IF NOT EXISTS optimization_work_reserved
-            ON optimization_work_queue(seq) WHERE phase NOT IN ('queued','done');",
-    )?;
-    if !c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('optimization_dispatch')
-        WHERE name='done_revision')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        c.execute_batch("ALTER TABLE optimization_dispatch ADD COLUMN done_revision TEXT")?;
-    }
-    // The pinned claim_next owns its IMMEDIATE transaction. A connection-local
-    // trigger binds that claim to this host's worker in the same commit.
-    c.execute_batch(
-        "CREATE TEMP TRIGGER IF NOT EXISTS optimization_bind
-         AFTER UPDATE OF phase ON main.optimization_work_queue
-         WHEN OLD.phase='queued' AND NEW.phase='unsent'
-         BEGIN
-            INSERT INTO optimization_dispatch(id,project,revision,attempt,generation)
-            SELECT id,project_id,json_extract(NEW.definition,'$.input_revision'),NEW.generation,
-                   CASE WHEN cloud=1 AND backend='claude' THEN 0 ELSE 1 END
-            FROM threads WHERE id=NEW.id AND project_id=NEW.project AND kind='worker'
-                AND status='queued' AND generation=0 AND session_id IS NULL
-                AND account_id=json_extract(NEW.definition,'$.owner')
-            ON CONFLICT(id) DO UPDATE SET attempt=excluded.attempt,done_revision=NULL
-                WHERE attempt < excluded.attempt AND revision=excluded.revision;
-            SELECT CASE WHEN changes()!=1 THEN RAISE(ABORT,'Worker claim changed') END;
-         END;",
+            attempt INTEGER NOT NULL, generation INTEGER NOT NULL
+        );",
     )?;
     Ok(())
 }
@@ -132,9 +101,14 @@ pub(crate) fn stage(st: &AppState, t: &Thread) -> Result<()> {
         facts,
         dependencies,
     };
-    queue::enqueue(&mut store.conn(), &[task], |project, owner| {
-        project == t.project_id && owner == account.id
-    })?;
+    let host = Host {
+        worker: t.clone(),
+        revision: task.input_revision.clone(),
+        input: None,
+        free_slots: 0,
+        unregistered: Default::default(),
+    };
+    queue::enqueue(&mut store.conn(), &[task], &host)?;
     Ok(())
 }
 
@@ -144,7 +118,7 @@ pub(crate) fn stage(st: &AppState, t: &Thread) -> Result<()> {
 struct Host {
     worker: Thread,
     revision: String,
-    input: Value,
+    input: Option<Value>,
     free_slots: usize,
     // Worker id -> cloud placement for claims not represented by a
     // running thread. Only local ones count against the machine cap.
@@ -152,35 +126,18 @@ struct Host {
 }
 
 impl queue::Host for Host {
+    fn known_owner(&self, project: &str, owner: &str) -> bool {
+        project == self.worker.project_id && self.worker.account_id.as_deref() == Some(owner)
+    }
+
     fn eligibility(&self, e: &Entry, all: &[Entry]) -> Option<Eligibility> {
         let t = &self.worker;
+        self.input.as_ref()?;
         if e.task.project != t.project_id
             || e.task.id != t.id
             || e.task.facts["provider"] != t.backend
         {
             return None;
-        }
-        // This pin checks eligibility alone on begin_launch. Repeat the
-        // planner check there, crediting only this candidate's own claim.
-        if e.phase == queue::Phase::Unsent {
-            let rows = all
-                .iter()
-                .filter(|other| {
-                    other.task.project == t.project_id
-                        && (other.task.id == t.id || self.unregistered.contains_key(&other.task.id))
-                })
-                .map(|other| {
-                    let mut row = other.task.facts.clone();
-                    row["id"] = json!(other.task.id);
-                    row["status"] = json!(if other.task.id == t.id {
-                        "pending"
-                    } else {
-                        "active"
-                    });
-                    row
-                })
-                .collect();
-            dispatch::check(&self.plan(&t.project_id, rows), t).ok()?;
         }
         // Never spend capacity a second time while another sender is between
         // consuming a right and registering its worker.
@@ -210,7 +167,16 @@ impl queue::Host for Host {
         if project != self.worker.project_id {
             return Value::Null;
         }
-        let mut input = self.input.clone();
+        let Some(mut input) = self.input.clone() else {
+            // A T208 integration joins the assignment's inputs, not every
+            // historical task in this project. The existing planner validates
+            // its complete closure at admission and again at registration.
+            let rows: Vec<_> = tasks
+                .into_iter()
+                .filter(|v| v["id"] == self.worker.id)
+                .collect();
+            return planner::plan(&json!({"tasks":rows}));
+        };
         let Some(row) = tasks.iter().find(|v| v["id"] == self.worker.id) else {
             return Value::Null;
         };
@@ -276,22 +242,29 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
         (settings.max_workers as usize)
             .saturating_sub(crate::projects::coordinator::running_workers(st, None))
     };
-    let unregistered = st.store.conn().prepare(
-        "SELECT q.id,t.cloud FROM optimization_work_queue q INDEXED BY optimization_work_reserved
-         JOIN threads t ON t.id=q.id AND t.project_id=q.project
-         WHERE q.phase NOT IN ('queued','done') AND
-           ((t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown'))
-            OR (t.cloud=1 AND q.phase IN ('uncertain','running','launch_unknown','worker_missing') AND t.status IN ('failed','stopped')))
-         LIMIT ?"
-    )?.query_map([MAX_CONTEXT + 1], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<HashMap<_,_>>>()?;
+    // Bound the reservation read before filtering out already registered
+    // workers. Reject overflow instead of using incomplete resource evidence.
+    let reservations = st.store.conn().prepare(
+        "SELECT q.id, coalesce(t.cloud,0),
+           t.id IS NULL OR (t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown'))
+            OR (t.cloud=1 AND q.phase IN ('uncertain','running','launch_unknown','worker_missing') AND t.status IN ('failed','stopped'))
+         FROM optimization_work_queue q INDEXED BY optimization_work_reserved
+         LEFT JOIN threads t ON t.id=q.id AND t.project_id=q.project
+         WHERE q.phase NOT IN ('queued','done') ORDER BY q.seq LIMIT ?"
+    )?.query_map([queue::MAX_CONTEXT + 1], |r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?, r.get::<_,bool>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(
-        unregistered.len() <= MAX_CONTEXT,
+        reservations.len() <= queue::MAX_CONTEXT,
         "Too many outstanding reservations"
     );
+    let unregistered = reservations
+        .into_iter()
+        .filter_map(|(id, cloud, missing)| missing.then_some((id, cloud)))
+        .collect();
     Ok(Host {
         worker: t,
         revision,
-        input,
+        input: Some(input),
         free_slots,
         unregistered,
     })
@@ -300,9 +273,8 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
 // A billing change after a crash must never turn uncertain delivery into
 // a definitive setup failure. The actual claim repeats this check.
 pub(crate) fn can_preflight(st: &AppState, t: &Thread) -> Result<bool> {
-    Ok(st.store.conn().query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM optimization_work_queue WHERE project=? AND id=? AND phase!='queued')",
-        params![t.project_id,t.id], |r| r.get(0))?)
+    Ok(queue::lookup(&st.store.conn(), &t.project_id, &t.id)?
+        .is_none_or(|entry| entry.phase == queue::Phase::Queued))
 }
 
 /// Called under queue_lock. A disabled host may still run ordinary T208
@@ -323,12 +295,13 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
                 |r| r.get::<_, bool>(0),
             )?);
     }
-    // Pre-upgrade rows retain their native T208 generation and
+    // Enqueue validates the whole project graph. Do that only on initial
+    // submission. Pre-upgrade rows retain their native T208 generation and
     // unsent-launch fences, without manufacturing a historical attempt.
-    if !enrolled(store, &t.project_id, &t.id)? {
+    let Some(selected) = queue::lookup(&store.conn(), &t.project_id, &t.id)? else {
         return Ok(true);
-    }
-    if !can_preflight(st, t)? {
+    };
+    if selected.phase != queue::Phase::Queued {
         return Ok(false);
     }
     let facts = dispatch::facts(store, &t.id)?;
@@ -336,7 +309,10 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    ensure!(parents.len() < MAX_CONTEXT, "Queue context too large");
+    ensure!(
+        parents.len() < queue::MAX_CONTEXT,
+        "Queue context too large"
+    );
     for dep in parents {
         let parent = store.thread(dep.as_str().context("Invalid prerequisite")?)?;
         ensure!(
@@ -346,17 +322,30 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
         observe(st, &parent)?;
     }
     let host = evidence(st, t)?;
-    let Some(entry) = queue::claim_next(&mut store.conn(), &host)? else {
-        return Ok(false);
+    // Claude web has a receipt but no local worker registration.
+    let generation = t.generation + i64::from(!t.cloud || t.backend != "claude");
+    let attempt = {
+        let mut c = store.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(entry) = queue::claim_candidate_in(&tx, &selected, &host)? else {
+            return Ok(false);
+        };
+        let attempt = entry.attempt();
+        let n = tx.execute(
+            "INSERT INTO optimization_dispatch(id,project,revision,attempt,generation)
+             SELECT id,project_id,?3,?4,?5 FROM threads WHERE id=?1 AND project_id=?2 AND kind='worker'
+                 AND status='queued' AND generation=0 AND session_id IS NULL AND account_id=?6
+             ON CONFLICT(id) DO UPDATE SET attempt=excluded.attempt,generation=excluded.generation
+                 WHERE project=excluded.project AND attempt < excluded.attempt AND revision=excluded.revision",
+            params![attempt.id,attempt.project,attempt.input_revision,attempt.generation,generation,entry.task.owner],
+        )?;
+        ensure!(n == 1, "Queue claim changed");
+        tx.commit()?;
+        attempt
     };
-    let attempt = entry.attempt();
     let prepared = (|| -> Result<bool> {
-        ensure!(
-            attempt.project == t.project_id && attempt.id == t.id,
-            "Unexpected claim"
-        );
         let fresh = evidence(st, t)?;
-        queue::begin_launch(&mut store.conn(), &attempt, &fresh)
+        queue::begin_launch_candidate(&mut store.conn(), &attempt, &fresh)
     })();
     if !matches!(prepared, Ok(true)) {
         // Only an unsent reservation can be released by this observation.
@@ -366,13 +355,14 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
 }
 
 pub(super) fn complete(tx: &rusqlite::Transaction<'_>, t: &Thread, revision: &str) -> Result<()> {
-    // record_completion opens its own transaction. Persist evidence here so
-    // a crash after the source commit cannot lose an explicit owner decision.
-    tx.execute(
-        "UPDATE optimization_dispatch SET done_revision=?4
-        WHERE project=?1 AND id=?2 AND generation=?3 AND revision=?4",
-        params![t.project_id, t.id, t.generation, revision],
-    )?;
+    let saved = tx.query_row(
+        "SELECT revision,attempt FROM optimization_dispatch WHERE project=? AND id=? AND generation=?",
+        params![t.project_id,t.id,t.generation],
+        |r| Ok(Attempt { project:t.project_id.clone(),id:t.id.clone(),input_revision:r.get(0)?,generation:r.get(1)? }),
+    ).optional()?;
+    if let Some(a) = saved {
+        queue::record_completion_in(tx, &a, revision)?;
+    }
     Ok(())
 }
 
@@ -382,12 +372,14 @@ pub(crate) fn recover(st: &AppState) -> Result<()> {
     if st.settings().heartbeat_minutes == 0 {
         return Ok(());
     }
+    // Older hosts could commit explicit done immediately before crashing
+    // out of record_completion. Recheck those bindings in a bounded page.
     let completed = st.store.conn().prepare(
         "SELECT q.id FROM optimization_work_queue q INDEXED BY optimization_work_reserved
          JOIN optimization_dispatch d ON d.id=q.id AND d.project=q.project AND d.attempt=q.generation
          JOIN threads t ON t.id=d.id AND t.generation=d.generation
          WHERE q.phase NOT IN ('queued','done') AND q.phase IN ('uncertain','running','launch_unknown','worker_missing')
-           AND t.status='done' AND d.done_revision=d.revision ORDER BY q.seq LIMIT 32"
+           AND t.status='done' ORDER BY q.seq LIMIT 32"
     )?.query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for id in completed {
         observe(st, &st.store.thread(&id)?)?;
@@ -423,9 +415,8 @@ pub(crate) fn observe(st: &AppState, t: &Thread) -> Result<()> {
         return Ok(());
     }
     let attempt = st.store.conn().query_row(
-        "SELECT revision,attempt FROM optimization_dispatch WHERE project=? AND id=? AND generation=?
-         AND (?!='done' OR done_revision=revision)",
-        params![t.project_id,t.id,t.generation,t.status],
+        "SELECT revision,attempt FROM optimization_dispatch WHERE project=? AND id=? AND generation=?",
+        params![t.project_id,t.id,t.generation],
         |r| Ok(Attempt { project: t.project_id.clone(), id:t.id.clone(), input_revision:r.get(0)?, generation:r.get(1)? }),
     ).optional()?;
     let Some(attempt) = attempt else {

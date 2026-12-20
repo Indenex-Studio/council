@@ -117,8 +117,18 @@ async fn two_projects_replay_committed_done_once_across_two_restarts() {
             !admission::claim(&st, &selected).unwrap(),
             "stale selection"
         );
-        // Crash after the source write, before status_changed or record_completion.
+        // Crash after the atomic completion write, before status_changed.
         st.store.mark_worker_done(&parent, 1).unwrap();
+        let phase: String = st
+            .store
+            .conn()
+            .query_row(
+                "SELECT phase FROM optimization_work_queue WHERE id=?",
+                [&parent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "done");
         expected.push((parent, child));
     }
     let paths = st.paths.clone();
@@ -268,6 +278,54 @@ async fn committed_done_reaches_dispatch_without_a_coordinator_reply() {
         .unwrap();
     assert_eq!(phase, "done");
     projects::stop(&st, &next).await.unwrap();
+}
+
+#[tokio::test]
+async fn saved_attempt_precedes_send_and_failed_authorization_never_dispatches() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let parent = worker_row(&st, &projects[0], &account);
+    let child = dependent(&st, &parent).await;
+    st.store.mark_worker_done(&parent.id, 0).unwrap();
+    // Abort only when the original attempt was already bound at begin_launch.
+    // The claim must survive this rollback, but no worker may be registered.
+    st.store.conn().execute_batch(
+        "CREATE TEMP TRIGGER reject_bound_send BEFORE UPDATE OF phase ON optimization_work_queue
+         WHEN OLD.phase='unsent' AND NEW.phase='uncertain' AND EXISTS(
+           SELECT 1 FROM optimization_dispatch d WHERE d.id=OLD.id AND d.project=OLD.project
+           AND d.revision=json_extract(OLD.definition,'$.input_revision')
+           AND d.attempt=OLD.generation AND d.generation=1)
+         BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    coordinator::start_queued(&st, &st.sink()).await;
+    let binding = || {
+        st.store
+            .conn()
+            .query_row(
+                "SELECT d.attempt,q.generation,q.phase FROM optimization_dispatch d
+         JOIN optimization_work_queue q ON q.project=d.project AND q.id=d.id WHERE d.id=?",
+                [&child],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(binding(), (1, 1, "queued".into()));
+    assert_eq!(st.store.thread(&child).unwrap().generation, 0);
+    assert!(!projects::is_running(&st, &child).await);
+    st.store
+        .conn()
+        .execute_batch("DROP TRIGGER temp.reject_bound_send")
+        .unwrap();
+    coordinator::start_queued(&st, &st.sink()).await;
+    wait_session(&st, &child, "claude-session").await;
+    assert_eq!(binding(), (2, 2, "uncertain".into()));
+    assert_eq!(st.store.thread(&child).unwrap().generation, 1);
+    projects::stop(&st, &child).await.unwrap();
 }
 
 #[tokio::test]
