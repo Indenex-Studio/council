@@ -17,6 +17,7 @@ const QUERY: &str = r#"query($owner:String!, $name:String!, $number:Int!) {
     isAdminEnforced allowsForcePushes requiresApprovingReviews requiredApprovingReviewCount
     dismissesStaleReviews requireLastPushApproval requiresStatusChecks
     requiresStrictStatusChecks requiredStatusCheckContexts
+    bypassForcePushAllowances(first:1) { totalCount }
     bypassPullRequestAllowances(first:1) { totalCount }
    } }
   }
@@ -90,6 +91,7 @@ fn protections(repo: &Value, pr: &Value) -> Result<()> {
     ensure!(
         rule["isAdminEnforced"] == true
             && rule["allowsForcePushes"] == false
+            && rule["bypassForcePushAllowances"]["totalCount"] == 0
             && rule["bypassPullRequestAllowances"]["totalCount"] == 0,
         "Cannot verify enforced base protection without bypasses or force pushes"
     );
@@ -208,8 +210,13 @@ async fn run<F: std::future::Future<Output = Result<String>>>(
             && enrolled(after)?,
         "GitHub did not confirm enrollment. Inspect the PR."
     );
-    t.verify(after)?;
-    Ok(Status::Enrolled)
+    // A positive receipt means GitHub may still merge even if the target
+    // changed in flight. Never present a confirmed request as blocked.
+    Ok(if t.verify(after).is_ok() {
+        Status::Enrolled
+    } else {
+        Status::EnrolledChanged
+    })
 }
 
 pub(crate) async fn check(
@@ -251,7 +258,7 @@ mod tests {
  "baseRef":{"branchProtectionRule":{"isAdminEnforced":true,"allowsForcePushes":false,"requiresApprovingReviews":true,
  "requiredApprovingReviewCount":1,"dismissesStaleReviews":true,"requireLastPushApproval":true,
  "requiresStatusChecks":true,"requiresStrictStatusChecks":true,"requiredStatusCheckContexts":["ci"],
- "bypassPullRequestAllowances":{"totalCount":0}}}}}}})
+ "bypassForcePushAllowances":{"totalCount":0},"bypassPullRequestAllowances":{"totalCount":0}}}}}}})
     }
     async fn read_only(data: Value) -> Result<Status> {
         run(
@@ -344,6 +351,24 @@ mod tests {
         assert!(read_only(data).await.is_err());
     }
     #[tokio::test]
+    async fn force_push_exceptions_must_be_verifiably_empty() {
+        assert!(QUERY.contains("bypassForcePushAllowances(first:1) { totalCount }"));
+        for exceptions in [
+            json!({"totalCount":1}),
+            json!({}),
+            Value::Null,
+            json!({"totalCount":"0"}),
+        ] {
+            let mut data = fixture();
+            let rule =
+                &mut data["data"]["repository"]["pullRequest"]["baseRef"]["branchProtectionRule"];
+            assert_eq!(rule["allowsForcePushes"], false);
+            rule["bypassForcePushAllowances"] = exceptions;
+            assert!(read_only(data).await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn binds_exact_sha_and_requires_positive_receipt() {
         for mode in ["ok", "race", "missing", "errors", "moved", "timeout"] {
             let data = fixture();
@@ -385,7 +410,11 @@ mod tests {
                 },
             )
             .await;
-            assert_eq!(result.is_ok(), mode == "ok");
+            match mode {
+                "ok" => assert_eq!(result.unwrap(), Status::Enrolled),
+                "moved" => assert_eq!(result.unwrap(), Status::EnrolledChanged),
+                _ => assert!(result.is_err(), "{mode}"),
+            }
             assert_eq!(calls, if mode == "race" { 1 } else { 2 });
         }
     }
