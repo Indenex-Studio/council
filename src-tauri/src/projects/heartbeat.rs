@@ -214,12 +214,15 @@ mod tests {
     #[test]
     fn stalls_and_unpublished_work() {
         let now = 100 * 60_000;
-        let w = vec![
+        let mut w = vec![
             (th("a", "working", false), None, now - 25 * 60_000),
             (th("b", "working", false), None, now - 5 * 60_000),
             (th("c", "working", true), None, 0),
             (th("d", "idle", false), Some("1 commit, branch never pushed".to_string()), now),
             (th("e", "working", false), Some("uncommitted changes".to_string()), now),
+            (th("f", "waiting_for_you", false), Some("approval".into()), 0),
+            (th("g", "queued", false), Some("queued".into()), 0),
+            (th("h", "done", false), Some("done".into()), 0),
         ];
         let dir = tempfile::tempdir().unwrap();
         let mut reports = Reports::open(dir.path(), "demo");
@@ -227,7 +230,71 @@ mod tests {
         assert_eq!(notes.len(), 2);
         assert!(notes[0].contains("no progress for 25 minutes"));
         assert!(notes[1].contains("1 commit, branch never pushed"));
-        assert!(!notes[1].contains("uncommitted changes"));
-        assert!(reports.local_notes(findings(&w, now, 20), |_| Some("head".into())).is_empty());
+        assert_eq!(notes[1].matches("T1 (").count(), 1);
+        assert!(reports.local_notes(findings(&w, now + 60_000, 20), |_| Some("head".into())).is_empty());
+        w[0].2 += 60_000;
+        let next = reports.local_notes(findings(&w, now, 20), |_| Some("head".into()));
+        assert_eq!(next.len(), 1);
+        assert!(next[0].contains("no progress for 24 minutes"));
+    }
+
+    #[test]
+    fn six_stopped_workers_one_note_then_only_changes_across_restarts() {
+        let data = tempfile::tempdir().unwrap();
+        let open = || Reports::open(data.path(), "project");
+        let mut workers = Vec::new();
+        for n in 1..=6 {
+            let mut t = th(&format!("id-{n}"), "stopped", false);
+            t.number = n;
+            t.branch = Some(format!("task/{n}"));
+            workers.push((t, Some("uncommitted changes".to_string()), 0));
+        }
+        let snapshot = |_: &Thread| Some("head-a".to_string());
+        let mut first = open();
+        let notes = first.local_notes(findings(&workers, 0, 20), snapshot);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("6 workers") && notes[0].contains("list_workers"));
+        for n in 1..=6 {
+            assert_eq!(notes[0].matches(&format!("T{n} (stopped)")).count(), 1);
+        }
+        first.delivery.save().unwrap();
+        drop(first);
+
+        let mut restarted = open();
+        workers.reverse();
+        workers[0].0.status = "idle".into();
+        workers[0].0.updated_at = Some(400);
+        assert!(restarted.local_notes(findings(&workers, 500, 20), snapshot).is_empty());
+
+        workers[0].1 = Some("1 commit not pushed".into());
+        let mut new = th("id-7", "stopped", false);
+        new.number = 7;
+        workers.push((new, Some("uncommitted changes".into()), 0));
+        let changed = restarted.local_notes(findings(&workers, 600, 20), snapshot);
+        assert_eq!(changed.len(), 1);
+        assert!(changed[0].contains("2 workers") && changed[0].contains("T6 (idle)") && changed[0].contains("T7 (stopped)"));
+        assert!(!changed[0].contains("T1 ("));
+        restarted.delivery.save().unwrap();
+        assert!(open().local_notes(findings(&workers, 700, 20), snapshot).is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_failures_approvals_and_due_followups_survive_a_quiet_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::in_memory().unwrap();
+        let p = store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        // No session, so wake must leave all notes queued without launching a CLI.
+        store.create_thread_kind(&p.id, "Seat", "task", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+        let paths = crate::paths::Paths::under(dir.path());
+        let st = Arc::new(AppState::new(paths, store, Default::default()));
+        let sink = st.sink();
+        let mut reports = HashMap::new();
+        st.pending_notes.lock().unwrap().insert(p.id.clone(), vec!["failed".into(), "approval".into()]);
+        st.store.add_followup(&p.id, 10, "check CI").unwrap();
+        tick_with(&st, &sink, 9, true, &mut reports).await;
+        tick_with(&st, &sink, 10, false, &mut reports).await;
+        tick_with(&st, &sink, 11, true, &mut reports).await;
+        assert_eq!(st.pending_notes.lock().unwrap()[&p.id], ["failed", "approval", "[Council] Follow-up you scheduled is due: check CI"]);
+        assert!(st.store.pending_followups(Some(&p.id)).unwrap().is_empty());
     }
 }

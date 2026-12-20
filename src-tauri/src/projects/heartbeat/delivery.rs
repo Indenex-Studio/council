@@ -72,3 +72,55 @@ impl History {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_thread_in_different_projects_and_new_work_after_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |project| History::open(dir.path(), project);
+        let check = |history: &mut History| history.changed("worker", "task", "dirty", Some("head"));
+        let mut first = open("a");
+        assert!(check(&mut first));
+        first.save().unwrap();
+        assert!(check(&mut open("b")));
+        let mut restart = open("a");
+        assert!(!check(&mut restart));
+        restart.resolved("worker");
+        restart.save().unwrap();
+        assert!(check(&mut open("a")));
+    }
+
+    #[test]
+    fn amended_head_branch_change_and_intermittent_git_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History::open(dir.path(), "p");
+        let mut changed = |branch, git| history.changed("id", branch, "1 commit not pushed", git);
+        assert!(changed("task", None));
+        assert!(!changed("task", Some("a")));
+        assert!(!changed("task", None));
+        assert!(!changed("task", Some("a")));
+        assert!(changed("task", Some("b")));
+        assert!(changed("other", Some("b")));
+    }
+
+    #[test]
+    fn unavailable_storage_keeps_in_memory_dedup_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("blocked");
+        fs::write(&data, b"existing data").unwrap();
+        let mut history = History::open(&data, "p");
+        let check = |history: &mut History| history.changed("id", "branch", "dirty", Some("private filename"));
+        assert!(check(&mut history));
+        assert!(history.save().is_err());
+        assert!(!check(&mut history));
+        assert_eq!(fs::read(&data).unwrap(), b"existing data");
+
+        fs::rename(&data, dir.path().join("original")).unwrap();
+        history.save().unwrap();
+        assert!(!check(&mut History::open(&data, "p")));
+        assert!(!fs::read_to_string(&history.path).unwrap().contains("private filename"));
+    }
+}
