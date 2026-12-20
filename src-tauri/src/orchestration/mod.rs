@@ -17,8 +17,10 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 pub mod bench;
+mod history_inputs;
 pub mod planner;
 pub mod policy;
+pub mod shadow;
 
 pub fn init(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS orchestration_policy (scope TEXT PRIMARY KEY, body TEXT NOT NULL);

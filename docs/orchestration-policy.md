@@ -174,6 +174,14 @@ each whole percentage point of context occupancy above 50%. Switching away from
 `session_model` costs 10 seconds plus 1 ms per ten input tokens up to 30 extra
 seconds. Reviews waive that cost.
 
+Live routing supplies no history. `shadow::evaluate` compares the cold-start
+decision with one informed by a T203 batch, and no launch path calls it. The host
+states the project, subscription, workload and concurrency. Any row that lacks
+those facts or differs from them rejects the batch. The policy predicts the same
+default for a model with suppressed evidence as for an unmeasured one, so the
+result marks them `withheld` and `cold_start` and is `comparable` only when every
+eligible candidate was measured.
+
 | Profile | Minimum quality | Reserve per window | Time tolerance |
 | --- | ---: | ---: | ---: |
 | balanced (default) | 60 | 5% | 10% |
