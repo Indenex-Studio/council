@@ -78,6 +78,59 @@ timeout 30s python3 -B scripts/verification/receipt-harness/test_run.py -v
 These tests create a tiny local Git tree and simulate Cargo and libtest.
 They check cleanup, failure and zero-test handling without compiling Rust.
 
+## SQLite reopen and crash regression
+
+Use the following command for the **five new Rust tests only**. The launcher supplies
+all five exact selectors and checks that 78 other tests were filtered out. It does
+not run the in-memory checkpoint cases or either standalone suite.
+
+```sh
+python3 -B scripts/verification/receipt-harness/sqlite_fixture.py
+```
+
+The checkout or `--repo /path/to/council.git` must contain the T217 and T202
+objects above, T225 `1ef457e53618244563b11cb239f9a64f2848966b` (eligibility
+blob `b9050610d609822c01a855e45ec354589fac88fe`) and T216
+`c0110adb78f91c03802d4dcd7e27e3bae02203df` (cloud review blob
+`660ea708587606a12a821e2961adc3ad690ed3a1`). T216 shares T217's application
+lock. The scratch manifest adds only `rusqlite =0.37.0` with bundled SQLite.
+Its 14 additional pinned dependencies, Cargo registry index, C tools and Rust
+toolchain must already be cached or installed. No other profile selects them.
+Append `--check-only` to verify the Git objects and stage the sources without
+compilation. The resulting `sources_staged` status says nothing about Rust
+compilation, cache availability or test results.
+
+| Exact Rust selector | Regression |
+| --- | --- |
+| `execution::tests::interop::sqlite_commit_before_lost_ack` | A committed write stays quarantined until the exact revision is reconciled. Fresh evidence must still be evaluated. |
+| `execution::tests::interop::sqlite_failed_revocation_redelivery` | A failed write and a later lost acknowledgement preserve pending failure delivery. Redelivery disables the original scope. |
+| `execution::tests::interop::sqlite_missing_and_rewound_journal` | Reopening cannot create a missing journal or accept a stale snapshot. The intact snapshot permits reconciliation. |
+| `execution::tests::interop::sqlite_foreign_scope_replay` | Equal counters cannot conceal a transplanted history row. |
+| `cloud_review::tests::sqlite_stop_redelivery_after_restart` | A failed Stop, independent intent and journal digest survive reopen. Redelivery fences the old generation and only a fresh handoff can yield an advisory. |
+
+For a separate local SQL check using Python's SQLite 3.37+ and no Rust, run
+
+```sh
+timeout 20s python3 -B scripts/verification/receipt-harness/test_sqlite.py -v
+```
+
+The Python tests share the T225 schema and transaction triggers with the Rust
+adapter. Two child processes exit abruptly with open connections, immediately
+before or after commit. The Rust tests inject failures at the interface and
+reopen files. Only the Rust tests call the eligibility and review interfaces.
+
+Every database belongs to a new disposable fixture directory. The registry and
+replaceable journal occupy separate SQLite files. The attached transaction uses
+rollback journals and FULL synchronization. A second transaction verifies the
+committed state on reopen. Recovery never enrolls an absent scope or silently
+clears pending failures. The T216 case uses separate review and coordinator files.
+
+Authentication, approval and confirmed failure events are synthetic. SQLite
+exercises local persistence only. These tests cannot establish production
+authority, recovery from simultaneous rollback of both files, or power-loss
+durability. RAM-backed scratch survives a child process exit only while the
+environment remains available.
+
 ## Current T225 checkpoint contract
 
 The superseding eligibility pin is commit
