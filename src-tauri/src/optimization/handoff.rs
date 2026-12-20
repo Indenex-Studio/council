@@ -1,6 +1,6 @@
 //! Coordinator handoff proposals. Pure, bounded and independent of Tauri.
 //!
-//! Integration contract for Studio c3c98b56, T208 c81fa71 and T222 e3d4375f
+//! Integration contract for Studio c3c98b56, T208 c81fa71 and T222 7d1b4956
 //!
 //! * Capture the queue owner, project and task at the write site, and the
 //!   target worker's Thread and Ctx::stream_turn. Use the registered generation
@@ -14,7 +14,8 @@
 //!   projects::start_thread's set_thread_kind_status_queued, finish_cloud_launch
 //!   and coordinator::start_queued's failure. Some bypass status_changed.
 //!   Use projects::mark_done's successful Store::mark_worker_done for "done".
-//!   T226 moves queued start failures to queue::start_local/fail_local_start.
+//!   T226 (3d82f87a) moves queued start failures to queue::start_local
+//!   and Store::fail_local_start.
 //! * worker::report_branch supplies system Item.data.branch_head. Claude web
 //!   delivery from claude_cloud::delivery can be a checkpoint. Recheck
 //!   Store::check_worker_target, check_branch_owner, cloud session where
@@ -29,7 +30,9 @@
 //!   saved Attempt and freshly verified INPUT revision, never the output SHA.
 //!   RecheckDependents requests a fresh inspect of the queue. Failed and
 //!   Unavailable require host reconciliation before WorkerDied or Missing.
-//!   work_queue.rs owns reconcile, claim_next and begin_launch.
+//!   work_queue.rs owns reconcile, claim_next and begin_launch. Only a new
+//!   Change::Applied completion should signal scheduling. Repeat the queue
+//!   inspection at recovery even if that signal was lost.
 //! * The host must supply a change journal and cursor. T222 seq is mutable
 //!   FIFO order and cannot track updates. Append compact observations with
 //!   the source mutation, deduplicated by source identity, with a dense
@@ -44,14 +47,16 @@
 //!   read a page after the saved cursor and its high water mark together.
 //!   Atomically compare the old cursor and task versions, persist proposals
 //!   keyed by (scope, sequence) and save the returned cursor and pending
-//!   wake together. On conflict discard the page and reread. Revalidate owner, worker,
-//!   version and verified SHA again at claim. Never act on a stale proposal.
+//!   wake together. On conflict discard the page and reread. Revalidate the
+//!   owner, worker, version, input and verified SHA at claim. After any await
+//!   rerun the host checks. A proposal never caches a positive gate decision.
 //!   Signal only after commit. At restart/idle recover pending() even with no
 //!   new rows. Acknowledge only after durable consumption, never on send.
 //!   No calls here to coordinator::wake (can spawn), a planner or a timer.
 
 /// Maximum observations, lookups and proposals per call. No history or free
-/// text is copied into the queue. Identity fields are bounded individually.
+/// text is copied into the queue. IDs are limited to 256 bytes. Work::pending
+/// checks up to 4 KiB of action text.
 pub const PAGE_SIZE: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,10 +84,16 @@ pub struct Key<'a> {
     pub attempt_generation: i64,
     /// Immutable T222 input, a Git object ID or a 64-digit content digest.
     pub input_revision: &'a str,
-    /// Absent only for a queue request with no assigned worker.
+    /// Absent for a request before assignment. Preserve the recorded worker
+    /// key if it disappears and mark the assignment unavailable.
     pub worker: Option<Worker<'a>>,
     /// Full output commit when known. None never matches a known revision.
     pub sha: Option<&'a str>,
+}
+
+// Match T222's canonical keys without trimming or normalizing identities.
+fn canonical(s: &str, limit: usize) -> bool {
+    (1..=limit).contains(&s.len()) && s.trim() == s && !s.chars().any(char::is_control)
 }
 
 fn token(s: &str) -> bool {
@@ -97,14 +108,14 @@ fn revision(s: &str) -> bool {
 
 impl Scope<'_> {
     fn valid(self) -> bool {
-        token(self.project_id) && token(self.owner_id)
+        canonical(self.project_id, 256) && canonical(self.owner_id, 256)
     }
 }
 
 impl Key<'_> {
     fn valid(self) -> bool {
         self.scope.valid()
-            && token(self.task_id)
+            && canonical(self.task_id, 256)
             && self.attempt_generation >= 0
             && revision(self.input_revision)
             && self.worker.map_or(true, |w| {
@@ -136,9 +147,7 @@ impl<'a> Work<'a> {
     /// Check T222 next_action or a subsequent step without retaining the text.
     /// An initial objective does not cover a later review or delivery step.
     pub fn pending(key: &'a Key<'a>, action: &str) -> Self {
-        let valid = (1..=4096).contains(&action.len())
-            && action.trim() == action
-            && !action.chars().any(char::is_control);
+        let valid = canonical(action, 4096);
         Self::Pending {
             next_action: valid.then_some(key),
         }
@@ -156,8 +165,9 @@ pub struct Task<'a> {
     pub status: &'a str,
     pub cloud: bool,
     pub profile: &'a str,
-    /// False for a missing or unusable assignment (including an unavailable
-    /// cloud monitor). A normally finished process need not still be running.
+    /// False for a missing or unusable assignment, including an unavailable
+    /// cloud monitor. A normally finished process need not still be running.
+    /// A queued task may be waiting for its first assignment.
     pub available: bool,
     /// Independent host confirmation for the original attempt, current input
     /// and verified result. No worker event or reviewer can supply this.
@@ -242,7 +252,11 @@ impl<'a> Task<'a> {
         match self.profile {
             "read_only" if self.cloud => Some(Block::CloudReadOnly),
             "read_only" | "edit_in_worktree" | "edit_and_push" => {
-                (!self.available || self.key.worker.is_none()).then_some(Block::Unavailable)
+                let unassigned = self.status == "queued"
+                    && self.key.attempt_generation == 0
+                    && matches!(self.work, Work::Pending { .. });
+                (!self.available || (self.key.worker.is_none() && !unassigned))
+                    .then_some(Block::Unavailable)
             }
             _ => Some(Block::UnsupportedProfile),
         }
@@ -264,7 +278,13 @@ impl<'a> Task<'a> {
 
     fn translate(self, signal: Signal<'_>) -> Option<Transition> {
         use Transition::*;
-        let worker = self.key.worker?;
+        let Some(worker) = self.key.worker else {
+            return match signal {
+                Signal::Status("queued") => Some(Queued),
+                Signal::Reconcile if self.missing_next_action() => Some(MissingFollowUp),
+                _ => None,
+            };
+        };
         match signal {
             Signal::Status("done") | Signal::Reconcile if self.status == "done" => {
                 if self.work == Work::Closed {
@@ -283,7 +303,10 @@ impl<'a> Task<'a> {
                     _ => Some(CheckOutput),
                 }
             }
-            Signal::Status(s) if token(s) && s == self.status => status_change(s),
+            Signal::Status(s) if token(s) && s == self.status => match s {
+                "starting" | "working" | "cloud_pending" => self.output(),
+                _ => status_change(s),
+            },
             Signal::TurnDone {
                 ok,
                 interrupting: false,
@@ -487,6 +510,7 @@ mod tests {
         project_id: "hearthwood",
         ..COUNCIL
     };
+    const T208_BASE: &str = "5e27a567649e5e0b0af1f81963b48d8fab366190";
     const T208: &str = "c81fa71ebee4474e4825c4aab193451416acbbfe";
     const MAIN: &str = "c3c98b56ace85d2be12d2ef9e172ea5fa4e88a34";
     const FINISHED: Signal = Signal::TurnDone {
@@ -543,8 +567,9 @@ mod tests {
 
     #[test]
     fn t208_completion_while_other_work_continues_and_coordinator_is_busy() {
-        // Synthetic run identities. Replay the T208 branch and actual Studio tip.
+        // Synthetic run identities with the real T208 ref, merge base and tip.
         let mut completed = task("T208", "idle");
+        completed.key.input_revision = T208_BASE;
         completed.key.worker.as_mut().unwrap().branch =
             Some("codex/council-t208-combined-orchestration-and-cloud-recover");
         let mut active = task("T211", "working");
@@ -607,6 +632,53 @@ mod tests {
                 .unwrap()
                 .notify
         );
+    }
+
+    #[test]
+    fn restart_before_commit_replays_the_current_result_once() {
+        // A prior attempt, the original unpinned turn, and finally a confirmed
+        // output. Restart before any of these observations were consumed.
+        let mut t = task("T208", "done");
+        t.key.input_revision = T208_BASE;
+        let old = Key {
+            attempt_generation: 1,
+            ..t.key
+        };
+        let mut rows = vec![
+            Event {
+                sequence: 8,
+                key: old,
+                signal: FINISHED,
+            },
+            event(9, t, FINISHED),
+        ];
+        t.key.sha = Some(T208);
+        let proof = t.key;
+        t.verified_completion = Some(&proof);
+        rows.push(event(10, t, Signal::Status("done")));
+        let saved = Cursor {
+            through: 7,
+            ..cursor(COUNCIL)
+        };
+        let mut reads = 0;
+        let failed = catch_up(saved, 10, &rows, |_| {
+            reads += 1;
+            if reads == 3 {
+                Err(Error::Lookup)
+            } else {
+                Ok(Some(t))
+            }
+        });
+        assert_eq!(failed, Err(Error::Lookup));
+        let page = catch_up(saved, 10, &rows, |_| Ok(Some(t))).unwrap();
+        assert_eq!(page.proposals.len(), 1);
+        assert_eq!(page.proposals[0].0, 10);
+        assert_eq!(page.proposals[0].1.transition, RecordCompletion);
+        assert_eq!(page.cursor.pending().unwrap().through, 10);
+        assert!(page.notify);
+        let replay = catch_up(page.cursor, 10, &rows, |_| panic!()).unwrap();
+        assert!(replay.proposals.is_empty() && !replay.notify);
+        assert_eq!(replay.cursor, page.cursor);
     }
 
     #[test]
@@ -851,6 +923,29 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_first_assignment_is_distinct_from_losing_a_worker() {
+        let mut t = task("unassigned", "queued");
+        t.key.attempt_generation = 0;
+        t.key.worker = None;
+        assert_eq!(change(t, Signal::Status("queued")), Some(Queued));
+        assert_eq!(change(t, Signal::Reconcile), Some(MissingFollowUp));
+        let key = t.key;
+        t.work = Work::pending(&key, "Check the change");
+        assert_eq!(change(t, Signal::Reconcile), None);
+        t.available = false;
+        assert_eq!(
+            change(t, Signal::Reconcile),
+            Some(Blocked(Block::Unavailable))
+        );
+        t.available = true;
+        t.key.attempt_generation = 1;
+        assert_eq!(
+            change(t, Signal::Reconcile),
+            Some(Blocked(Block::Unavailable))
+        );
+    }
+
+    #[test]
     fn unsupported_or_unavailable_workers_stay_blocked() {
         let mut t = task("review", "queued");
         t.profile = "read_only";
@@ -892,6 +987,9 @@ mod tests {
             assert_eq!(change(t, Signal::BranchHead), None);
             t.key.sha = Some(T208);
             assert_eq!(change(t, Signal::BranchHead), Some(ReconcileStatus));
+            if matches!(status, "working" | "cloud_pending") {
+                assert_eq!(change(t, Signal::Status(status)), Some(ReconcileStatus));
+            }
             assert_eq!(change(t, Signal::Reconcile), Some(ReconcileStatus));
             assert_eq!(change(t, FINISHED), None);
         }
