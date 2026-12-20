@@ -1,3 +1,4 @@
+import { ImageDraft } from "./images.svelte";
 import { ReplyRecovery } from "./replyRecovery";
 import { tick } from "svelte";
 import { endsReply, OpeningThread } from "./openingThread";
@@ -8,8 +9,8 @@ import { historyCache, onForget, PAGE, MAX_WINDOW, withProgress, matchesRun, sea
 export { PAGE };
 
 // Keep unsent work in memory across keyed mounts, including uploads still in flight.
-class Draft {
-  constructor(private key: string, readonly projectId?: string) {}
+class Draft extends ImageDraft {
+  constructor(private key: string, readonly projectId?: string) { super(); }
 
   // Resolve ownership when the recording starts. A deleted draft must never
   // be recreated or receive text, even if its conversation ID is reused.
@@ -28,8 +29,6 @@ class Draft {
     if (this.value !== value) this.revision++;
     this.value = value;
   }
-  pending = $state<{ id: string; url: string }[]>([]);
-  adding = $state(0);
 }
 const drafts = new Map<string, Draft>();
 export function draftFor(key: string, projectId?: string) {
@@ -96,9 +95,14 @@ export function processSnapshot() {
     return event && event.revision > start ? event.running : undefined;
   };
 }
+function forgetDraft(key: string) {
+  drafts.get(key)?.forgetImages();
+  drafts.delete(key);
+}
 onForget(removal => {
   if (!removal) {
     processes.clear();
+    for (const draft of drafts.values()) draft.forgetImages();
     drafts.clear();
     streams.clear();
     return;
@@ -111,17 +115,17 @@ onForget(removal => {
   if (kind === "project") {
     for (const [key, s] of streams) if (s.project_id === id) streams.delete(key);
     for (const thread of removal.threads ?? []) {
-      drafts.delete("ThreadView:" + thread);
+      forgetDraft("ThreadView:" + thread);
       streams.delete(thread);
     }
-    for (const [key, draft] of drafts) if (draft.projectId === id) drafts.delete(key);
+    for (const [key, draft] of drafts) if (draft.projectId === id) forgetDraft(key);
   }
   if (kind === "chat") {
-    drafts.delete("ask:" + id);
+    forgetDraft("ask:" + id);
     for (const key of drafts.keys()) {
-      if (key === "group:" + id || key.startsWith("group:" + id + ":")) drafts.delete(key);
+      if (key === "group:" + id || key.startsWith("group:" + id + ":")) forgetDraft(key);
     }
-  } else drafts.delete((kind === "thread" ? "ThreadView:" : "ProjectChat:") + id);
+  } else forgetDraft((kind === "thread" ? "ThreadView:" : "ProjectChat:") + id);
 });
 type Observer = (e: ThreadEvent, prior?: Stream) => void;
 const observers = new Set<Observer>();

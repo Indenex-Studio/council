@@ -1,4 +1,8 @@
 <script lang="ts">
+  import Attachments from "../lib/Attachments.svelte";
+  import AttachButton from "../lib/AttachButton.svelte";
+  import MessageImages from "../lib/MessageImages.svelte";
+  import { imageInput } from "../lib/images.svelte";
   import { untrack } from "svelte";
   import { isSend } from "../lib/enter";
   import CopyButton from "../lib/CopyButton.svelte";
@@ -103,6 +107,8 @@
     const ok = await chat.run(() => api.projectGroupToCoordinator(id, pid, generation));
     if (ok !== undefined && chat.view?.chat.id === id) app.view = { kind: "project", id: pid, section: "chat" };
   }
+  const canAttach = $derived(ready);
+  const scope = $derived(JSON.stringify([generation, seats.map(s => s.account_id)]));
 </script>
 
 <div class="group">
@@ -129,7 +135,7 @@
     {/if}
     {#each v.messages as m (m.id)}
       {#if m.speaker === "user"}
-        <div class="user" data-item={m.id}><div class="who small muted row"><span class="grow">{m.label}</span><span class="hov"><CopyButton text={m.text} /></span></div><Markdown text={m.text} /></div>
+        <div class="user" data-item={m.id}><div class="who small muted row"><span class="grow">{m.label}</span><span class="hov"><CopyButton text={m.text} /></span></div><MessageImages ids={m.images} /><Markdown text={m.text} /></div>
       {:else if m.speaker === "system"}
         <div class="system small muted">{m.text}</div>
       {:else}
@@ -147,7 +153,7 @@
   {#if chat.error}<div class="error-box small">{chat.error}</div>{/if}
   {#if chat.verificationFailed}<button onclick={() => chat.verifyAgain()}>Retry</button>{/if}
 
-  <div class="controls card">
+  <div class="controls card" use:imageInput={{ draft, enabled: canAttach, scope }}>
     <div class="row wrap">
       {#if !ready}<span class="small muted">Checking chat…</span>
       {:else if running}
@@ -177,15 +183,19 @@
         {/if}
       {/if}
     </div>
+    {#if draft.pending.length || v.messages.some(m => m.images?.length)}
+      <div class="small muted">Rounds and summaries include up to 10 images totaling 20 MiB, newest messages first. Older images may be omitted.</div>
+    {/if}
+    <Attachments {draft} />
     <textarea rows="2" placeholder="Join in… (sending starts a round when nothing is running)" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} aria-label="Message"></textarea>
     <div class="row">
       <span class="grow small muted">Enter to send · Shift+Enter for a new line · @name for one model</span>
-      <MicButton onText={onDictation} />
+      <AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} />
       <select bind:value={to} aria-label="Who answers" title="Who answers your message (or start it with @name)" class="to">
         <option value="">Everyone answers</option>
         {#each seats as s (s.id)}<option value={s.id}>Only {s.label}</option>{/each}
       </select>
-      <button class="primary" onclick={post} disabled={!ready || draft.posting || !draft.text.trim()}>Send</button>
+      <button class="primary" onclick={post} disabled={!ready || draft.posting || (draft.blocked || (!draft.text.trim() && !draft.pending.length))}>Send</button>
     </div>
   </div>
 </div>

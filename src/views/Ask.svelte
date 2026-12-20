@@ -1,4 +1,8 @@
 <script lang="ts">
+  import Attachments from "../lib/Attachments.svelte";
+  import AttachButton from "../lib/AttachButton.svelte";
+  import MessageImages from "../lib/MessageImages.svelte";
+  import { imageInput } from "../lib/images.svelte";
   import { draftFor } from "../lib/timeline.svelte";
   import { isSend } from "../lib/enter";
   import CopyButton from "../lib/CopyButton.svelte";
@@ -47,7 +51,7 @@
   }
 
   function send() {
-    if (chat.verificationFailed || (!v && chat.loading) || !draft.text.trim() || chosen.length === 0 || draft.posting) return;
+    if (chat.verificationFailed || (!v && chat.loading) || (draft.blocked || (!draft.text.trim() && !draft.pending.length)) || chosen.length === 0 || draft.posting) return;
     void chat.send(draft.text, chosen, () => {
       if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
     });
@@ -71,6 +75,8 @@
       await chat.loadRecent();
     }
   }
+  const canAttach = $derived(!chat.verificationFailed && (v ? chat.contextReady : !chat.loading));
+  const scope = $derived(JSON.stringify(chosen));
 </script>
 
 {#if v?.chat.kind === "group"}
@@ -103,7 +109,7 @@
       {:else}
         {#each exchanges as ex (ex.user?.id ?? ex.replies[0]?.id)}
           {#if ex.user}
-            <div class="prompt" data-item={ex.user.id}><span class="hov pc"><CopyButton text={ex.user.text} /></span><Markdown text={ex.user.text} /></div>
+            <div class="prompt" data-item={ex.user.id}><span class="hov pc"><CopyButton text={ex.user.text} /></span><MessageImages ids={ex.user.images} /><Markdown text={ex.user.text} /></div>
           {/if}
           <div class="panels" style="--n:{Math.max(1, ex.replies.length)}">
             {#each ex.replies as m (m.id)}
@@ -119,7 +125,7 @@
     {#if chat.verificationFailed}<button onclick={() => chat.verifyAgain()}>Retry</button>{/if}
 
     {#if v || (!chat.loading && !chat.verificationFailed)}
-    <div class="composer card">
+    <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
       <div class="seats row">
         {#each app.accounts as a (a.id)}
           {@const h = app.accountHealth(a.id)}
@@ -131,11 +137,12 @@
           </label>
         {/each}
       </div>
-      <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} aria-label="Prompt"></textarea>
+      <Attachments {draft} />
+    <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} aria-label="Prompt"></textarea>
       <div class="row">
         <span class="grow small muted">Enter to send · Shift+Enter for a new line · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>
-        <MicButton onText={onDictation} />
-        <button class="primary" onclick={send} disabled={chat.verificationFailed || (!!v && !chat.contextReady) || !draft.text.trim() || chosen.length === 0 || draft.posting}>Send</button>
+        <AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} />
+        <button class="primary" onclick={send} disabled={chat.verificationFailed || (!!v && !chat.contextReady) || (draft.blocked || (!draft.text.trim() && !draft.pending.length)) || chosen.length === 0 || draft.posting}>Send</button>
       </div>
     </div>
     {/if}

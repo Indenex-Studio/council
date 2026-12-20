@@ -123,6 +123,7 @@ pub fn add_chat_image(st: &AppState, bytes: &[u8]) -> Result<(String, PathBuf)> 
     }
     let id = uuid::Uuid::new_v4().to_string();
     let d = chat_dir(&st.paths.data);
+    if d.is_symlink() { bail!("Invalid image storage folder"); }
     std::fs::create_dir_all(&d)?;
     let path = d.join(format!("{id}.{ext}"));
     std::fs::write(&path, bytes)?;
@@ -132,13 +133,34 @@ pub fn add_chat_image(st: &AppState, bytes: &[u8]) -> Result<(String, PathBuf)> 
 /// A pasted image's file by id.
 pub fn chat_image(data: &Path, id: &str) -> Option<(PathBuf, String)> {
     uuid::Uuid::parse_str(id).ok()?;
+    if chat_dir(data).is_symlink() { return None; }
     for (ext, mime) in [("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp"), ("gif", "image/gif")] {
         let p = chat_dir(data).join(format!("{id}.{ext}"));
-        if p.is_file() {
+        if p.is_file() && !p.is_symlink() {
             return Some((p, mime.to_string()));
         }
     }
     None
+}
+
+/// Validate before recording a user message, including image-only messages.
+pub fn chat_prompt(data: &Path, text: &str, ids: &[String]) -> Result<crate::backends::Prompt> {
+    if ids.len() > 10 { bail!("At most 10 images per message"); }
+    if ids.is_empty() || !text.trim().is_empty() { crate::chats::validate_prompt(text)?; }
+    Ok(crate::backends::Prompt { text: text.into(), images: attachment_paths(data, ids)? })
+}
+
+pub fn attachment_paths(data: &Path, ids: &[String]) -> Result<Vec<PathBuf>> {
+    use std::io::Read;
+    ids.iter().map(|id| {
+        let (path, mime) = chat_image(data, id).context("An attachment is missing. Paste it again")?;
+        let mut file = std::fs::File::open(&path)?;
+        if file.metadata()?.len() > 20 * 1_048_576 { bail!("That image is over 20 MB"); }
+        let mut head = [0; 64];
+        let n = file.read(&mut head)?;
+        if sniff(&head[..n]).map(|s| s.0) != Some(mime.as_str()) { bail!("Invalid image attachment"); }
+        Ok(path)
+    }).collect()
 }
 
 /// The stored file and its type for `council-visual://localhost/<id>[/name]`.

@@ -251,7 +251,7 @@ it("isolates worker drafts, delayed sends and instructions across direct A → B
     submit();
     await visit("draft-A");
     submit();
-    expect(send.mock.calls).toEqual([["draft-A", "only A"], ["draft-B", "only B"]]);
+    expect(send.mock.calls).toEqual([["draft-A", "only A", [], undefined, expect.any(String)], ["draft-B", "only B", [], undefined, expect.any(String)]]);
     edit("new draft");
     sends[1]();
     sends[0]();

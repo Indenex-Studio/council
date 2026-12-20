@@ -250,7 +250,7 @@ it("blocks worker mutations through failed verification and retries without losi
     action("Retry").click();
     await vi.waitFor(() => expect(action("Send").disabled).toBe(false));
     action("Send").click();
-    expect(send).toHaveBeenCalledExactlyOnceWith("W", "keep this");
+    expect(send).toHaveBeenCalledExactlyOnceWith("W", "keep this", [], undefined, expect.any(String));
   } finally { await unmount(component); }
 });
 
@@ -527,7 +527,7 @@ it.each(["away", "edited", "same text", "rejected"])("settles a delayed Ask send
     b.text = "destination";
     await tick();
     action("Send").click();
-    expect(send).toHaveBeenCalledExactlyOnceWith("A", "submitted", ["seat"]);
+    expect(send).toHaveBeenCalledExactlyOnceWith("A", "submitted", ["seat"], [], expect.any(String));
     await chat.open("B");
     await tick();
     expect(action("Send").disabled).toBe(false);
@@ -822,4 +822,121 @@ it.each([false, true])("moves the mounted sidebar group A to B across a relink b
     projects.groupChats = {};
     vi.useRealTimers();
   }
+});
+
+function pasteFixture(mode: "files" | "items" | "both" | "text", text = "") {
+  const event = new Event("paste", { bubbles: true, cancelable: true });
+  const png = () => new File(["fixture"], "shot.png", { type: "image/png" });
+  Object.defineProperty(event, "clipboardData", { value: {
+    files: mode === "files" || mode === "both" ? [png()] : [],
+    items: mode === "items" || mode === "both" ? [{ kind: "file", type: "image/png", getAsFile: png }] : [],
+    getData: (type: string) => type === "text/plain" ? text : "",
+  } });
+  target.querySelector("textarea")!.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+it.each(["coordinator", "worker", "ask", "group", "project group"])("pastes, removes and sends images in mounted %s", async kind => {
+  const accounts = app.accounts;
+  app.accounts = [{ id: "a", kind: "claude", name: "Test" } as typeof accounts[number]];
+  const project = { id: "P", coordinator_account_id: "a", reviewer_account_id: null } as Project;
+  const projectId = kind === "project group" ? "P" : null;
+  const history = { id: "original", chat_id: "G", text: "", speaker: "user", kind: "user", label: "You", exchange: 0, images: ["original"], data: { images: ["original"] } };
+  vi.spyOn(api, "projectChat").mockResolvedValue({
+    coordinator: { id: "C", project_id: "P", account_id: "a", status: "idle" }, items: [{ ...history, thread_id: "C" }], decisions: [],
+  } as unknown as ProjectChat);
+  vi.spyOn(api, "threadGet").mockResolvedValue({
+    thread: { id: "W", project_id: "P", account_id: "a", status: "working", backend: "claude" },
+    items: [{ ...history, thread_id: "W" }], decisions: [], running: true,
+  } as unknown as ThreadView);
+  vi.spyOn(api, "chatGet").mockResolvedValue({
+    chat: { id: "G", project_id: projectId, kind: kind === "ask" ? "ask" : "group", association_generation: 3 },
+    seats: [], messages: [history], running_group: false,
+  } as unknown as ChatView);
+  const upload = vi.spyOn(api, "chatImageAdd").mockResolvedValue("shot");
+  const ask = vi.spyOn(api, "askSend").mockResolvedValue({ chat_id: "G" });
+  const group = vi.spyOn(api, "groupPost").mockResolvedValue(undefined);
+  vi.spyOn(api, "groupRun").mockResolvedValue(undefined);
+  const worker = vi.spyOn(api, "threadSend").mockResolvedValue(undefined);
+  const coordinator = vi.spyOn(api, "projectChatSend").mockResolvedValue(undefined);
+  if (projectId) app.view = { kind: "project", id: projectId, section: "group", chat: "G" };
+  else if (kind === "ask" || kind === "group") await chat.open("G");
+  document.body.append(target);
+  const component = kind === "coordinator" ? mount(ProjectChatView, { target, props: { project } })
+    : kind === "worker" ? mount(Thread, { target, props: { id: "W" } })
+    : projectId ? mount(ProjectGroup, { target, props: { chatId: "G" } }) : mount(Ask, { target });
+  const preview = () => target.querySelector('img[alt="To send"]');
+  try {
+    await vi.waitFor(() => expect(target.querySelector<HTMLButtonElement>(".attach")?.disabled).toBe(false));
+    expect(target.querySelector('img[alt="Pasted"]')).toBeTruthy();
+    const field = target.querySelector("textarea")!;
+    field.focus();
+    expect(pasteFixture("text", "hello")).toBe(false);
+    expect(upload).not.toHaveBeenCalled();
+    expect(pasteFixture("both")).toBe(true);
+    await vi.waitFor(() => expect(preview()).toBeTruthy());
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(field);
+    target.querySelector<HTMLButtonElement>('[aria-label="Remove image"]')!.click();
+    await tick();
+    expect(preview()).toBeNull();
+    expect(action("Send").disabled).toBe(true);
+    const caption = kind === "worker" ? "caption" : "";
+    expect(pasteFixture(kind === "worker" ? "items" : "files", caption)).toBe(true);
+    await tick();
+    expect(action("Send").disabled).toBe(true);
+    await vi.waitFor(() => expect(action("Send").disabled).toBe(false));
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true }));
+    expect(preview()).toBeTruthy();
+    action("Send").click();
+    await vi.waitFor(() => expect(preview()).toBeNull());
+    if (kind === "coordinator") expect(coordinator).toHaveBeenCalledExactlyOnceWith("P", "", ["shot"], ["a", null, false], expect.any(String));
+    else if (kind === "worker") expect(worker).toHaveBeenCalledExactlyOnceWith("W", "caption", ["shot"], "a", expect.any(String));
+    else if (kind === "ask") expect(ask).toHaveBeenCalledExactlyOnceWith("G", "", ["a"], ["shot"], expect.any(String));
+    else expect(group).toHaveBeenCalledExactlyOnceWith("G", "", projectId, 3, ["shot"], expect.any(String));
+  } finally {
+    await unmount(component);
+    target.remove();
+    app.accounts = accounts;
+  }
+});
+
+it("keeps async paste private across Ask navigation, failure, retry and cancellation", async () => {
+  const accounts = app.accounts;
+  app.accounts = [{ id: "seat", kind: "claude", name: "Test" } as typeof accounts[number]];
+  vi.spyOn(api, "chatGet").mockImplementation(async id => ({
+    chat: { id, kind: "ask", project_id: null }, seats: [], messages: [],
+  } as unknown as ChatView));
+  const upload = deferred<string>();
+  const add = vi.spyOn(api, "chatImageAdd").mockReturnValueOnce(upload.promise);
+  const send = vi.spyOn(api, "askSend").mockRejectedValueOnce(Error("offline")).mockResolvedValue({ chat_id: "A" });
+  await chat.open("A");
+  const component = mount(Ask, { target });
+  try {
+    await tick();
+    pasteFixture("files");
+    await vi.waitFor(() => expect(add).toHaveBeenCalledOnce());
+    await chat.open("B");
+    upload.resolve("private");
+    await tick();
+    expect(target.querySelector(".thumb")).toBeNull();
+    await chat.open("A");
+    await tick();
+    action("Send").click();
+    await vi.waitFor(() => expect(target.textContent).toContain("offline"));
+    expect(target.querySelector(".thumb")).toBeTruthy();
+    action("Send").click();
+    await vi.waitFor(() => expect(target.querySelector(".thumb")).toBeNull());
+    const token = send.mock.calls[0][4];
+    expect(token).toMatch(/^[a-f0-9]{32}$/);
+    expect(send.mock.calls).toEqual([["A", "", ["seat"], ["private"], token], ["A", "", ["seat"], ["private"], token]]);
+    const later = deferred<string>();
+    add.mockReturnValueOnce(later.promise);
+    pasteFixture("items");
+    await vi.waitFor(() => expect(add).toHaveBeenCalledTimes(2));
+    action("Adding… Cancel").click();
+    later.resolve("cancelled");
+    await tick();
+    expect(target.querySelector(".thumb")).toBeNull();
+  } finally { await unmount(component); app.accounts = accounts; }
 });

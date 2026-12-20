@@ -1,4 +1,9 @@
 <script lang="ts">
+  import Attachments from "../lib/Attachments.svelte";
+  import AttachButton from "../lib/AttachButton.svelte";
+  import DeliveryStatus from "../lib/DeliveryStatus.svelte";
+  import MessageImages from "../lib/MessageImages.svelte";
+  import { imageInput } from "../lib/images.svelte";
   import { Timeline } from "../lib/timeline.svelte";
   import { projectDraft } from "../lib/projectDrafts.svelte";
   import { onMount, tick, untrack } from "svelte";
@@ -11,7 +16,7 @@
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { projects, statusInfo } from "../lib/projects.svelte";
-  import { api, visualUrl, type Item, type Project, type ProjectInput } from "../lib/api.svelte";
+  import { api, type Item, type Project, type ProjectInput } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
@@ -57,42 +62,6 @@
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "f") {
       e.preventDefault();
       showIndex = true;
-    }
-  }
-  // Images pasted, dropped or attached, saved and waiting to go with the next message.
-
-  let picker: HTMLInputElement | undefined = $state();
-  let dragging = $state(false);
-  const readUrl = (f: Blob) => new Promise<string>((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = () => bad(r.error); r.readAsDataURL(f); });
-  async function addImages(files: Blob[]) {
-    if (!timeline.canAct) return;
-    for (const f of files.filter((f) => f.type.startsWith("image/"))) {
-      draft.adding++;
-      try {
-        const url = await readUrl(f);
-        const id = await timeline.mutate(() => api.chatImageAdd(url));
-        if (!id) return;
-        draft.pending = [...draft.pending, { id, url }];
-      } catch (e) {
-        projects.error = String(e);
-      } finally {
-        draft.adding--;
-      }
-    }
-  }
-  function onPaste(e: ClipboardEvent) {
-    const files = [...(e.clipboardData?.items ?? [])].filter((i) => i.kind === "file" && i.type.startsWith("image/")).map((i) => i.getAsFile()).filter((f): f is File => !!f);
-    if (files.length) {
-      e.preventDefault();
-      void addImages(files);
-    }
-  }
-  function onDrop(e: DragEvent) {
-    dragging = false;
-    const files = [...(e.dataTransfer?.files ?? [])].filter((f) => f.type.startsWith("image/"));
-    if (files.length) {
-      e.preventDefault();
-      void addImages(files);
     }
   }
   const blocks = $derived(groupItems(items));
@@ -166,7 +135,8 @@
   }
   async function send() {
     if (!project.coordinator_account_id) return;
-    const sent = await timeline.mutate(() => draft.send((text, images) => api.projectChatSend(timeline.id, text, images)));
+    const sent = await timeline.mutate(() => draft.send((text, images, sendId) =>
+      api.projectChatSend(timeline.id, text, images, [project.coordinator_account_id!, project.reviewer_account_id, !!project.both_reply], sendId)));
     if (sent) {
       if (!draft.text) scroller?.dispatchEvent(new Event("sent"));
       await timeline.refresh();
@@ -229,6 +199,8 @@
     void projects.loadGroupChats(project.id);
     app.view = { kind: "project", id: project.id, section: "group", chat: id };
   }
+  const canAttach = $derived(timeline.canAct && !!project.coordinator_account_id);
+  const scope = $derived(JSON.stringify([project.coordinator_account_id, project.reviewer_account_id, project.both_reply]));
 </script>
 
 <svelte:window onkeydown={onWinKey} />
@@ -345,7 +317,7 @@
       {:else}
       {@const i = b.item}
       {#if i.kind === "user"}
-        <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>{#if i.data?.images?.length}<div class="imgs">{#each i.data.images as id (id)}<a href={visualUrl(id)} target="_blank" rel="noreferrer"><img src={visualUrl(id)} alt="Pasted" loading="lazy" /></a>{/each}</div>{/if}{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
+        <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><DeliveryStatus item={i} /><MessageImages ids={i.data?.images} />{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
       {:else if i.kind === "assistant"}
         <div class="assistant" data-item={i.id} data-seat={i.thread_id}>
           {@render replyHeader(i.thread_id, i)}
@@ -396,15 +368,10 @@
   {#each openDecisions as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
   {#if projects.error}<div class="error-box small">{projects.error}</div>{/if}
 
-  <div class="composer card" class:dragging role="group" aria-label="Message box" ondragover={(e) => { if ([...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) { e.preventDefault(); dragging = true; } }} ondragleave={() => (dragging = false)} ondrop={onDrop}>
-    {#if draft.pending.length || draft.adding}
-      <div class="pending">
-        {#each draft.pending as p, k (p.id)}<span class="thumb"><img src={p.url} alt="To send" /><button class="ghost x" onclick={() => (draft.pending = draft.pending.filter((_, j) => j !== k))} title="Remove" aria-label="Remove image">×</button></span>{/each}
-        {#if draft.adding}<span class="small muted">Adding…</span>{/if}
-      </div>
-    {/if}
-    <textarea rows="3" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} onpaste={onPaste} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
-    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><input type="file" accept="image/*" multiple hidden bind:this={picker} onchange={(e) => { void addImages([...(e.currentTarget.files ?? [])]); e.currentTarget.value = ""; }} /><button class="ghost attach" onclick={() => picker?.click()} disabled={!timeline.canAct || !project.coordinator_account_id} title="Attach images" aria-label="Attach images">📎</button><MicButton onText={onDictation} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={!timeline.canAct || (!draft.text.trim() && !draft.pending.length) || draft.sending || !!draft.adding || !project.coordinator_account_id}>Send</button></div>
+  <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
+    <Attachments {draft} />
+    <textarea rows="3" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
+    <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={!timeline.canAct || (!draft.text.trim() && !draft.pending.length) || draft.sending || draft.blocked || !project.coordinator_account_id}>Send</button></div>
   </div>
 </div>
 
@@ -451,14 +418,6 @@
   .pick { border: 1px solid var(--accent); border-radius: 999px; padding: 4px 12px; text-align: left; }
   .pick:hover { background: var(--selected); }
   .composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
-  .composer.dragging { outline: 2px dashed var(--accent); }
-  .pending { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .thumb { position: relative; }
-  .thumb img { height: 64px; max-width: 120px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); display: block; }
-  .thumb .x { position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; padding: 0; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); line-height: 1; }
-  .attach { padding: 4px 8px; }
-  .imgs { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
-  .imgs img { max-height: 220px; max-width: 100%; border-radius: 6px; border: 1px solid var(--border); display: block; }
   textarea { resize: vertical; }
   .hov { opacity: 0; }
   .user:hover .hov, .hov:focus-within { opacity: 1; }

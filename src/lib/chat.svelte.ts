@@ -464,8 +464,9 @@ class ChatStore {
     if (!this.contextReady || this.view?.chat.id !== id || this.view.chat.kind !== "group") return;
     const project = this.expectedProject;
     const draft = groupDraft(id, project);
-    if (draft.posting || !draft.text.trim()) return;
+    if (draft.posting || draft.blocked || (!draft.text.trim() && !draft.pending.length)) return;
     const generation = this.view.chat.association_generation;
+    const images = draft.snapshot(draft.text, [project, generation]);
     const post = { id, project, generation, moved: false };
     this.pendingPosts.add(post);
     const revision = draft.revision;
@@ -477,7 +478,8 @@ class ChatStore {
     draft.posting = true;
     draft.postError = "";
     try {
-      await api.groupPost(id, draft.text, project, generation);
+      await api.groupPost(id, draft.text, project, generation, images.ids, images.sendId);
+      images.accept();
       if (removed) return;
       if (post.moved) {
         draft.postError = "Message posted, but the chat changed projects. No new round was started.";
@@ -500,12 +502,14 @@ class ChatStore {
     const visit = this.visit;
     const chatId = this.target;
     const owner = draftFor("ask:" + (chatId ?? "new"));
-    if (owner.posting) return false;
+    if (owner.posting || owner.blocked) return false;
+    const images = owner.snapshot(prompt, accountIds);
     const revision = owner.revision;
     owner.posting = true;
     this.error = null;
     try {
-      const r = await api.askSend(chatId, prompt, accountIds);
+      const r = await api.askSend(chatId, prompt, accountIds, images.ids, images.sendId);
+      images.accept();
       // Acceptance belongs to the submitted revision even after navigation.
       if (owner.revision === revision && owner.text === prompt) owner.text = "";
       if (visit !== this.visit) return true;

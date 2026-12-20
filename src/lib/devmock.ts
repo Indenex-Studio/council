@@ -352,12 +352,21 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
           { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok" }), thread_id: "c1" },
           { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish."), thread_id: "c1" },
           { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
+          ...mockItems.filter(i => i.thread_id === "c1"),
           { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
         ]),
         decisions: mockDecisions.filter(d => d.project_id === args.projectId && (!args.limit || !d.answer)),
       };
       case "chat_image_add": return crypto.randomUUID();
-      case "project_chat_send": case "seat_stop": case "seat_interrupt": return null;
+      case "project_chat_send":
+      case "thread_send": {
+        const thread_id = cmd === "project_chat_send" ? "c1" : String(args.id);
+        const message = item(crypto.randomUUID(), "user", settings.user_name, String(args.text), { thread_id, data: { images: args.images } });
+        mockItems.push(message);
+        fire("thread-event", { thread_id, kind: "item", item: message });
+        return null;
+      }
+      case "seat_stop": case "seat_interrupt": return null;
       case "board_get": case "board_set_status": {
         if (cmd === "board_set_status") { const c = mockBoard.cards.find((x) => x.id === args.itemId); if (c) c.status = String(args.column); }
         return { ...mockBoard, fetched_at: Date.now() - 60000 };
@@ -387,7 +396,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_stop": case "thread_interrupt":
         if (!mockThreads.some(t => t.id === args.id && t.kind === "worker")) throw new Error("Use the project seat controls for this thread");
         return null;
-      case "thread_send": case "thread_resume": case "thread_mark_done": return null;
+      case "thread_resume": case "thread_mark_done": return null;
       case "ask_send": {
         let chat = chats.find((c) => c.id === args.chatId);
         if (!chat) {
@@ -395,7 +404,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
           chats.push(chat);
         }
         const ex = messages.filter((m) => m.chat_id === chat!.id && m.speaker === "user").length;
-        addMsg({ chat_id: chat.id, speaker: "user", label: settings.user_name, text: String(args.prompt), exchange: ex });
+        addMsg({ chat_id: chat.id, speaker: "user", label: settings.user_name, text: String(args.prompt), images: args.images as string[] | undefined, exchange: ex });
         for (const id of args.accountIds as string[]) {
           const a = accounts.find((x) => x.id === id)!;
           let seat = seats.find((s) => s.chat_id === chat!.id && s.account_id === id && s.role === "ask");
@@ -427,7 +436,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         addMsg({ chat_id: chat.id, speaker: "system", text: "Group chat started. Everyone now sees the whole conversation." });
         return null;
       }
-      case "group_post": addMsg({ chat_id: String(args.chatId), speaker: "user", label: settings.user_name, text: String(args.text) }); fire("chat-event", { kind: "changed", chat_id: args.chatId }); return null;
+      case "group_post": addMsg({ chat_id: String(args.chatId), speaker: "user", label: settings.user_name, text: String(args.text), images: args.images as string[] | undefined }); fire("chat-event", { kind: "changed", chat_id: args.chatId }); return null;
       case "group_run": runGroup(String(args.chatId), Number(args.rounds)); return null;
       case "group_stop": engines.set(String(args.chatId), false); for (const m of messages) if (m.chat_id === args.chatId && m.status === "running") { clearTimeout(timers.get(m.id)); m.status = "stopped"; fire("chat-event", { kind: "finished", chat_id: m.chat_id, message_id: m.id }); } engines.delete(String(args.chatId)); fire("group-state", { chat_id: args.chatId, running: false, round: 0, rounds: 0, speaker: null, error: null, trimmed: 0 }); return null;
       case "group_summarize": {

@@ -627,7 +627,7 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
         return st.store.thread(&thread.id);
     }
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread.id.clone(), thread.generation, spec, Some(thread.task.clone())).await?;
+    worker::spawn(st.clone(), sink, thread.id.clone(), thread.generation, spec, Some(thread.task.clone().into())).await?;
     st.store.thread(&thread.id)
 }
 
@@ -821,29 +821,36 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
 
 /// A message from the user (or the coordinator) to the worker. Starts the session again if needed.
 pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str) -> Result<()> {
-    crate::chats::validate_prompt(text)?;
+    send_with(st, sink, thread_id, text, from, &[], None, None).await
+}
+
+pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String], expected_account: Option<&str>, send_id: Option<&str>) -> Result<()> {
+    let mut prompt = crate::visuals::chat_prompt(&st.paths.data, text, images)?;
     let thread = st.store.thread(thread_id)?;
+    if expected_account.is_some() && thread.account_id.as_deref() != expected_account {
+        bail!("Worker account changed. Check the recipient before attaching images again.");
+    }
+    if thread.cloud && !images.is_empty() {
+        bail!("Cloud workers cannot receive images. Remove the attachments or use a local or device worker.");
+    }
     if thread.cloud { cloud::check_profile(&thread.profile)?; }
     if thread.cloud || (thread.kind == "worker" && thread.branch.is_some()) { st.store.check_worker_target(&thread, None)?; }
     if thread.status == "done" {
         bail!("This thread is marked done; resume it first");
     }
-    let it = st.store.add_item(thread_id, "user", from, text, None, None, None)?;
-    emit_item(&sink, &it);
-    let labelled = if from == "Coordinator" { format!("[Coordinator]: {text}") } else { text.to_string() };
+    let attempt = crate::outgoing::Attempt::begin(send_id)?;
+    attempt.bind(&st.store.conn(), ("worker", &thread.project_id, thread_id, &thread.account_id,
+        &thread.model, thread.cloud, &thread.cloud_env, text, images))?;
+    let data = (!images.is_empty()).then(|| json!({"images": images}));
+    if from == "Coordinator" { prompt.text = format!("[Coordinator]: {text}"); }
+    let delivered = attempt.deliver(&st.store, &sink, thread_id, from, text, data.as_ref(),
+        coordinator::enqueue(&st, &sink, &thread, prompt)).await?;
+    if !delivered { return Ok(()); }
     if from != "Coordinator" && from != "Council" && thread.kind == "worker" {
         let short: String = text.chars().take(300).collect();
         coordinator::note(&st, &sink, &thread.project_id, format!("[Council] The user wrote to thread {} \"{}\": {short}", thread.number, thread.title)).await;
     }
-    if let Some(entry) = st.workers.lock().await.get(thread_id) {
-        return entry.send_for_generation(thread.generation, Cmd::Send(labelled));
-    }
-    if thread.cloud {
-        start_cloud(st.clone(), sink, &thread, Some(labelled)).await
-    } else {
-        let spec = worker_spec(&st, &thread).await?;
-        worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, Some(labelled)).await
-    }
+    Ok(())
 }
 
 pub async fn answer(st: &AppState, thread_id: &str, item_id: &str, allow: bool, remember: bool) -> Result<()> {
@@ -915,7 +922,7 @@ pub async fn resume(st: Arc<AppState>, sink: Sink, thread_id: &str, message: Opt
         return start_cloud(st.clone(), sink, &thread, first).await;
     }
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, msg).await
+    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, msg.map(Into::into)).await
 }
 
 /// Sessions don't carry across accounts or CLIs, so switching starts a fresh session with a handoff.
@@ -938,7 +945,7 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     note(&st, &sink, thread_id, &format!("Switched from {old} to {}. The new session starts with a summary of the work so far.", account.name));
     let thread = st.store.thread(thread_id)?;
     let spec = worker_spec(&st, &thread).await?;
-    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, Some(handoff)).await
+    worker::spawn(st.clone(), sink, thread_id.to_string(), thread.generation, spec, Some(handoff.into())).await
 }
 
 /// A plain summary built from the timeline and git, no model call.
@@ -1356,6 +1363,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coordinator_and_reviewer_receive_the_same_picture_only_on_verified_seats() {
+        let (_dir, st, sink, _, project) = setup(false);
+        let mut input = project_input(&project);
+        let accounts = st.store.accounts().unwrap();
+        input.coordinator_account_id = Some(accounts[0].id.clone());
+        input.reviewer_account_id = Some(accounts[1].id.clone());
+        input.both_reply = true;
+        let project = update_project(&st, &project.id, input).unwrap();
+        let mut queues = Vec::new();
+        for kind in ["coordinator", "reviewer"] {
+            let seat = coordinator::seat(&st, &project, kind).unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            st.workers.lock().await.insert(seat.id.clone(), worker::Registration::fixture(seat.generation, tx));
+            queues.push((seat, rx));
+        }
+        let (id, path) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
+        let ids = std::slice::from_ref(&id);
+        let stale = Some(("previous".to_string(), project.reviewer_account_id.clone(), true));
+        assert!(coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "", ids, stale, None).await.is_err());
+        let expected = Some((accounts[0].id.clone(), project.reviewer_account_id.clone(), true));
+        coordinator::chat_send_with(st.clone(), sink, &project.id, "", ids, expected, None).await.unwrap();
+        for (seat, mut rx) in queues {
+            let Cmd::Send(prompt) = rx.try_recv().unwrap() else { panic!("missing message") };
+            assert_eq!(prompt.images, std::slice::from_ref(&path));
+            assert!(rx.try_recv().is_err());
+            let items = st.store.items(&seat.id, None).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].data.as_ref().unwrap()["images"][0], id);
+            assert!(items[0].text.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_image_retry_only_enqueues_outstanding_recipient() {
+        let (_dir, st, sink, _, project) = setup(false);
+        let mut input = project_input(&project);
+        let accounts = st.store.accounts().unwrap();
+        input.coordinator_account_id = Some(accounts[0].id.clone());
+        input.reviewer_account_id = Some(accounts[1].id.clone());
+        input.both_reply = true;
+        let project = update_project(&st, &project.id, input.clone()).unwrap();
+        let lead = coordinator::seat(&st, &project, "coordinator").unwrap();
+        let second = coordinator::seat(&st, &project, "reviewer").unwrap();
+        let (a, mut first) = tokio::sync::mpsc::unbounded_channel();
+        let (b, closed) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed);
+        st.workers.lock().await.insert(lead.id.clone(), worker::Registration::fixture(lead.generation, a));
+        st.workers.lock().await.insert(second.id.clone(), worker::Registration::fixture(second.generation, b));
+        let token = uuid::Uuid::new_v4().to_string();
+        let (one, path) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
+        let (two, _) = crate::visuals::add_chat_image(&st, b"GIF89a2").unwrap();
+        let ids = [one.clone(), two.clone()];
+        let send = |images| coordinator::chat_send_with(st.clone(), sink.clone(), &project.id, "caption", images, None, Some(&token));
+        let reversed = [two, one];
+        assert!(send(&ids).await.is_err());
+        let view = coordinator::chat_view(&st, &project.id, Some(40), None).await.unwrap();
+        assert_eq!(view.items.len(), 1);
+        assert_eq!(view.items[0].status.as_deref(), Some("failed"));
+        assert_eq!(view.items[0].data.as_ref().unwrap()["delivery"], json!({"coordinator":"sent","reviewer":"failed"}));
+        let (b, mut reviewer) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(second.id.clone(), worker::Registration::fixture(second.generation, b));
+        assert!(send(&reversed).await.is_err());
+        input.both_reply = false;
+        update_project(&st, &project.id, input.clone()).unwrap();
+        assert!(send(&ids).await.is_err());
+        input.both_reply = true;
+        update_project(&st, &project.id, input).unwrap();
+        send(&ids).await.unwrap();
+        send(&ids).await.unwrap(); // lost Remote response after both enqueues
+        for queue in [&mut first, &mut reviewer] {
+            let Cmd::Send(prompt) = queue.try_recv().unwrap() else { panic!() };
+            assert_eq!(prompt.images[0], path);
+            assert!(queue.try_recv().is_err());
+        }
+        let view = coordinator::chat_view(&st, &project.id, Some(40), None).await.unwrap();
+        assert_eq!(view.items.len(), 1);
+        assert_eq!(view.items[0].data.as_ref().unwrap()["delivery"], json!({"coordinator":"sent","reviewer":"sent"}));
+    }
+
+    #[tokio::test]
+    async fn worker_closed_queue_is_failed_and_unknown_ack_never_replays() {
+        let (_dir, st, sink, _, project) = setup(false);
+        let account = st.store.accounts().unwrap()[0].id.clone();
+        let t = st.store.create_thread(&project.id, "worker", "task", "claude", &account, None, "read_only", "user").unwrap();
+        let (tx, closed) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed);
+        st.workers.lock().await.insert(t.id.clone(), worker::Registration::fixture(t.generation, tx));
+        let ids = [crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap().0];
+        let token = uuid::Uuid::new_v4().to_string();
+        let send = || send_with(st.clone(), sink.clone(), &t.id, "", "You", &ids, Some(&account), Some(&token));
+        assert!(send().await.is_err());
+        let history = || st.store.items(&t.id, None).unwrap();
+        assert_eq!(history()[0].status.as_deref(), Some("failed"));
+        let (tx, mut queue) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(t.id.clone(), worker::Registration::fixture(t.generation, tx));
+        // The worker receives the request but SQLite fails before it can acknowledge.
+        st.store.conn().execute_batch("CREATE TEMP TRIGGER lost_ack BEFORE UPDATE OF status ON thread_items
+            WHEN NEW.status='sent' BEGIN SELECT RAISE(ABORT,'lost ack'); END;").unwrap();
+        assert!(send().await.unwrap_err().to_string().contains("uncertain"));
+        st.store.conn().execute_batch("DROP TRIGGER lost_ack").unwrap();
+        assert!(send().await.unwrap_err().to_string().contains("uncertain"));
+        assert_eq!(history().len(), 1);
+        assert_eq!(history()[0].status.as_deref(), Some("sending"));
+        assert!(matches!(queue.try_recv(), Ok(Cmd::Send(_))));
+        assert!(queue.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn due_followup_wakes_a_stopped_coordinator() {
         let (_t, st, sink, _ev, proj) = setup(false);
         let claude = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap();
@@ -1391,6 +1506,11 @@ mod tests {
         let th = st.store.insert_thread(&proj.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
         st.store.reserve_branch(&th.id, &proj, "codex/dm-1-cloud-fix", "main").unwrap();
         st.store.set_thread_cloud(&th.id, Some("env_1"), "codex/dm-1-cloud-fix", "main").unwrap();
+        let (image, _) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
+        let err = send_with(st.clone(), sink.clone(), &th.id, "caption", "User", &[image], None, None).await.unwrap_err();
+        assert!(err.to_string().contains("cannot receive images"));
+        assert!(st.store.items(&th.id, None).unwrap().is_empty());
+        assert_eq!(st.store.conn().query_row("SELECT count(*) FROM send_routes", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         let state = t.path().join("cloud-state");
         std::fs::write(&state, "busy-once").unwrap();
         std::env::set_var("FAKE_CLOUD_STATE", &state);
@@ -1875,6 +1995,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_web_unconfirmed_followup_is_not_replayed() {
+        let (d, st, sink, proj) = web_fixture();
+        let mut req = new(&proj, &st, BackendKind::Claude, "lost receipt");
+        req.cloud = true;
+        let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+        let token = uuid::Uuid::new_v4().to_string();
+        let send = || send_with(st.clone(), sink.clone(), &t.id, "check", "User", &[],
+            t.account_id.as_deref(), Some(&token));
+        std::fs::write(d.path().join("lose-followup"), "").unwrap();
+        assert!(send().await.unwrap_err().is::<crate::outgoing::UnconfirmedCloudSend>());
+        assert!(send().await.unwrap_err().to_string().contains("uncertain"));
+        assert_eq!(std::fs::read_to_string(d.path().join("attempts")).unwrap().lines().count(), 1);
+    }
+
+    #[tokio::test]
     async fn claude_cloud_restart_and_delivery() {
         let (d, st, sink, proj) = web_fixture();
         let launch = |title| {
@@ -1890,6 +2025,15 @@ mod tests {
         let (one, two) = tokio::join!(launch("one"), launch("two"));
         let (one, two) = (one.unwrap(), two.unwrap());
         assert_ne!(one.session_id, two.session_id);
+        let before = st.store.items(&one.id, None).unwrap().len();
+        let (image, _) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
+        let token = uuid::Uuid::new_v4().to_string();
+        let result = send_with(st.clone(), sink.clone(), &one.id, "caption", "User",
+            &[image], one.account_id.as_deref(), Some(&token)).await;
+        assert!(result.unwrap_err().to_string().contains("cannot receive images"));
+        assert_eq!(st.store.items(&one.id, None).unwrap().len(), before);
+        assert!(!st.store.conn().query_row("SELECT EXISTS(SELECT 1 FROM send_routes WHERE id=?1)",
+            [format!("send-{token}")], |r| r.get::<_, bool>(0)).unwrap());
         send(st.clone(), sink.clone(), &one.id, "more", "Coordinator").await.unwrap();
         assert_eq!(one.status, "cloud_pending");
         assert!(worker_spec(&st, &one).await.is_err());
@@ -2004,7 +2148,11 @@ mod tests {
         send(st.clone(), sink.clone(), &th.id, "steer-me please", "User").await.unwrap();
         wait_status(&st, &th.id, &["working"]).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        send(st.clone(), sink.clone(), &th.id, "use tabs", "User").await.unwrap();
+        let (image, _) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();
+        send_with(st.clone(), sink.clone(), &th.id, "use tabs", "User", std::slice::from_ref(&image), th.account_id.as_deref(), None).await.unwrap();
+        let items = st.store.items(&th.id, None).unwrap();
+        let saved = items.iter().find(|i| i.text == "use tabs").unwrap();
+        assert_eq!(saved.data.as_ref().unwrap()["images"][0], image);
         wait_status(&st, &th.id, &["waiting_for_you"]).await;
         assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text == "Got your steer: use tabs"));
         let a = open_approval(&st, &th.id);

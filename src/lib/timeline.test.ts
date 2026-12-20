@@ -449,7 +449,7 @@ it("finishes one idle group post in A after A-B-A-B without touching newer draft
   await chat.open("B");
   pending.resolve();
   await first;
-  expect(api.groupPost).toHaveBeenCalledExactlyOnceWith("A", "original", null, 0);
+  expect(api.groupPost).toHaveBeenCalledExactlyOnceWith("A", "original", null, 0, [], expect.any(String));
   expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("A", 1, "seat-A", null, 0);
   expect(a.text).toBe("new draft");
   expect(b.text).toBe("B draft");
@@ -694,7 +694,7 @@ it("does not expose a previous project's warm group or send until association is
   check.resolve(linkedView("B"));
   await opening;
   await chat.postGroup("G", "seat-B", false);
-  expect(api.groupPost).toHaveBeenCalledExactlyOnceWith("G", "post to B", "B", 2);
+  expect(api.groupPost).toHaveBeenCalledExactlyOnceWith("G", "post to B", "B", 2, [], expect.any(String));
   expect(api.groupRun).toHaveBeenCalledExactlyOnceWith("G", 1, "seat-B", "B", 2);
   expect(groupDraft("G", "A").text).toBe("private to A");
 });

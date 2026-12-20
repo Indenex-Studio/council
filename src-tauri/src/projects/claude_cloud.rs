@@ -277,8 +277,7 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
         before_dispatch: &|| st.store.require_cloud_session(t),
     }
     .send(session(t)?, message)
-    .await
-    .context("Follow-up unconfirmed. Check the Claude session before retrying")?;
+    .await?;
     note(
         st,
         sink,

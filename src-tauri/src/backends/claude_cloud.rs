@@ -173,6 +173,10 @@ impl Client<'_> {
         );
         self.check().await?;
         (self.before_dispatch)()?;
+        self.dispatch_followup(id, msg).await.context(crate::outgoing::UnconfirmedCloudSend)
+    }
+
+    async fn dispatch_followup(&self, id: &str, msg: &str) -> Result<()> {
         let out = self
             .output(&[
                 "--strict-mcp-config",

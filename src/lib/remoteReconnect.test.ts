@@ -35,3 +35,80 @@ it("signals one short Remote outage without reloading or opening a second stream
     vi.unstubAllEnvs();
   }
 });
+
+it("uploads from the Remote client and passes only image IDs on every send", async () => {
+  vi.stubEnv("DEV", false);
+  const calls: [string, Record<string, unknown>][] = [];
+  vi.stubGlobal("fetch", async (url: string, req: RequestInit) => {
+    calls.push([url, JSON.parse(String(req.body))]);
+    return { status: 200, json: async () => ({ ok: "image-id" }) };
+  });
+  try {
+    const { api, visualUrl } = await import("./api.svelte");
+    expect(api.clipboardImage).toBeUndefined();
+    const images = [await api.chatImageAdd("data:image/png;base64,fixture")];
+    await api.askSend(null, "", ["a"], images, "ask-id");
+    await api.groupPost("g", "", "p", 2, images, "group-id");
+    await api.threadSend("w", "caption", images, "a", "thread-id");
+    await api.projectChatSend("p", "", images, ["a", null, false], "project-id");
+    await api.threadSend("w", "text");
+    expect(calls).toEqual([
+      ["/api/invoke/chat_image_add", { data: "data:image/png;base64,fixture" }],
+      ["/api/invoke/ask_send", { sendId: "ask-id", chatId: null, prompt: "", accountIds: ["a"], images: ["image-id"] }],
+      ["/api/invoke/group_post", { sendId: "group-id", chatId: "g", text: "", expectedProject: "p", expectedGeneration: 2, images: ["image-id"] }],
+      ["/api/invoke/thread_send", { id: "w", sendId: "thread-id", text: "caption", expectedAccount: "a", images: ["image-id"] }],
+      ["/api/invoke/project_chat_send", { sendId: "project-id", projectId: "p", text: "", images: ["image-id"], expectedSeats: ["a", null, false] }],
+      ["/api/invoke/thread_send", { id: "w", text: "text" }],
+    ]);
+    expect(visualUrl(images[0])).toBe("/api/visual/image-id");
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+it("sends a synthetic paste from a mounted Remote coordinator without host clipboard access", async () => {
+  vi.stubEnv("DEV", false);
+  vi.stubGlobal("EventSource", class extends EventTarget {});
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  const calls: [string, Record<string, unknown>][] = [];
+  const replies: Record<string, unknown> = {
+    project_chat: {
+      coordinator: { id: "C", project_id: "P", account_id: "a", status: "idle" },
+      items: [], decisions: [],
+    },
+    chat_image_add: "remote-shot",
+  };
+  vi.stubGlobal("fetch", async (url: string, req: RequestInit) => {
+    const cmd = url.split("/").pop()!;
+    calls.push([cmd, JSON.parse(String(req.body))]);
+    return { status: 200, json: async () => ({ ok: replies[cmd] ?? null }) };
+  });
+  const { mount, unmount } = await import("svelte");
+  const { default: ProjectChat } = await import("../views/ProjectChat.svelte");
+  const target = document.body.appendChild(document.createElement("main"));
+  const project = { id: "P", coordinator_account_id: "a", reviewer_account_id: null } as import("./api.svelte").Project;
+  const component = mount(ProjectChat, { target, props: { project } });
+  try {
+    await vi.waitFor(() => expect(target.querySelector<HTMLButtonElement>(".attach")?.disabled).toBe(false));
+    const field = target.querySelector("textarea")!;
+    field.focus();
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    const file = new File(["fixture"], "shot.png", { type: "image/png" });
+    Object.defineProperty(event, "clipboardData", { value: { files: [file] } });
+    field.dispatchEvent(event);
+    await vi.waitFor(() => expect(target.querySelector('img[alt="To send"]')).toBeTruthy());
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(calls.filter(([cmd]) => cmd === "project_chat_send")).toEqual([
+      ["project_chat_send", { projectId: "P", text: "", images: ["remote-shot"], expectedSeats: ["a", null, false], sendId: expect.any(String) }],
+    ]));
+    expect(calls.filter(([cmd]) => cmd.includes("image"))).toEqual([
+      ["chat_image_add", { data: "data:image/png;base64,Zml4dHVyZQ==" }],
+    ]);
+  } finally {
+    await unmount(component);
+    target.remove();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});

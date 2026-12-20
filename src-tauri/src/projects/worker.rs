@@ -8,7 +8,7 @@
 //! Everything the CLI prints is stored raw (events table) and turned into timeline items and a status.
 
 use super::status;
-use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec};
+use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec, Prompt};
 use crate::chats::Sink;
 use crate::state::AppState;
 use crate::store::{Item, Thread};
@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 #[derive(Debug)]
 pub enum Cmd {
-    Send(String),
+    Send(Prompt),
     /// `remember`: also allow the same thing for the rest of this thread.
     Answer { item_id: String, allow: bool, remember: bool },
     AllowSite { item_id: String, generation: i64, site: String, result: tokio::sync::oneshot::Sender<Result<()>> },
@@ -110,7 +110,7 @@ fn run_sink(sink: Sink, thread: &Thread) -> Sink {
 }
 
 /// Start the worker's process. `first` is sent as the first message once the session is ready.
-pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<String>) -> Result<()> {
+pub async fn spawn(st: Arc<AppState>, sink: Sink, thread_id: String, expected_generation: i64, mut spec: LaunchSpec, first: Option<Prompt>) -> Result<()> {
     if st.store.thread(&thread_id)?.cloud { bail!("Cloud workers cannot run locally"); }
     let has_first = first.is_some();
     let (tx, rx) = mpsc::unbounded_channel();
@@ -180,7 +180,7 @@ struct Ctx {
     resuming: bool,
     codex_thread: Option<String>,
     codex_turn: Option<String>,
-    queued: Vec<String>,
+    queued: Vec<Prompt>,
     spec: LaunchSpec,
 }
 
@@ -565,12 +565,12 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
     bail!("Codex refused to start with Council's settings (see the thread's raw events)")
 }
 
-async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: String) -> Result<()> {
+async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Prompt) -> Result<()> {
     let t = ctx.st.store.thread(&ctx.thread_id)?;
     if t.cloud || t.generation != ctx.generation { bail!("Local worker changed before send"); }
     if t.kind == "worker" && t.branch.is_some() { ctx.st.store.check_worker_target(&t, None)?; }
     match ctx.kind {
-        BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)).await?,
+        BackendKind::Claude => write_line(stdin, &claude::user_message_line(&text)?).await?,
         BackendKind::Codex => match (&ctx.codex_thread, &ctx.codex_turn) {
             (None, _) => {
                 ctx.queued.push(text);
@@ -578,11 +578,11 @@ async fn send(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, text: Strin
             }
             (Some(t), Some(turn)) => {
                 ctx.rpc_next += 1;
-                write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/steer", codex::turn_steer_params(t, turn, &text))).await?;
+                write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/steer", codex::turn_steer_params(t, turn, &text)?)).await?;
             }
             (Some(t), None) => {
                 ctx.rpc_next += 1;
-                write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text))).await?;
+                write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text)?)).await?;
             }
         },
     }
@@ -724,7 +724,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut tokio::process::ChildStdin, v: Va
                 if ctx.queued.is_empty() {
                     ctx.set_status("idle", None);
                 }
-                let queued: Vec<String> = ctx.queued.drain(..).collect();
+                let queued: Vec<Prompt> = ctx.queued.drain(..).collect();
                 for q in queued {
                     send(ctx, stdin, q).await?;
                 }
@@ -853,7 +853,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         resuming: false,
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
-        queued: first.into_iter().collect(),
+        queued: first.into_iter().map(Prompt::from).collect(),
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     // When the live stream ended mid-turn: check back later.
@@ -868,7 +868,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         let msg = if !ctx.queued.is_empty() {
             ctx.queued.remove(0)
         } else if detached {
-            CLOUD_CHECK_IN.to_string()
+            Prompt::from(CLOUD_CHECK_IN)
         } else {
             match rx.recv().await {
                 Some(Cmd::Send(m)) => {
@@ -883,9 +883,10 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 Some(Cmd::Answer { .. } | Cmd::AllowSite { .. }) => continue,
             }
         };
-        let is_check_in = msg == CLOUD_CHECK_IN;
+        if !msg.images.is_empty() { bail!("Cloud tasks cannot accept images"); }
+        let is_check_in = msg.text == CLOUD_CHECK_IN;
         ctx.set_status("working", None);
-        let turn = cloud_turn(&mut ctx, &launch, &msg, &mut rx).await?;
+        let turn = cloud_turn(&mut ctx, &launch, &msg.text, &mut rx).await?;
         if ctx.codex_thread.is_none() && !matches!(turn, CloudTurn::Stopped) {
             bail!("No Codex cloud session receipt. Check chatgpt.com/codex before creating another worker.");
         }
