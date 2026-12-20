@@ -181,24 +181,38 @@ def _grants(collector, scopes_by_kind, approvals, pins, now):
     return frozen
 
 
-def _read(collector, scope, grant, clock, measured):
-    raw = collector.collect(scope, approval=grant, clock=clock)
+def _tools(collector, scope, raw, pins, measured):
+    """Validate the same exact T223 bytes at collection and at host handoff."""
     _need(type(raw) is bytes and 0 < len(raw) <= MIB, "invalid_tool_observation")
     doc = json.loads(raw)
     # T223 emits canonical bytes. Reject duplicates, unknown fields and partial states.
     expected = collector.fingerprint(b"council/tool-observations/v1", asdict(scope))
     _need(type(doc) is dict and doc.keys() == {"observed_at", "scope_sha256", "tools"}
           and raw == _encode(doc) and doc["scope_sha256"] == expected
-          and _time(doc["observed_at"]) and grant.valid_from <= doc["observed_at"] < grant.expires_at
-          and type(doc["tools"]) is dict and doc["tools"].keys() == grant.tools.keys(),
+          and _time(doc["observed_at"]) and type(doc["tools"]) is dict
+          and doc["tools"].keys() == set(TOOLS[scope.kind]),
           "incomplete_" + scope.kind + "_observation")
     for name, tool in doc["tools"].items():
         if type(tool) is dict and tool.get("state") in ("absent", "inaccessible", "changed", "unknown"):
             raise _Gap(name + "_" + tool["state"])
-        _need(tool == {"state": "present", "sha256": grant.tools[name].sha256},
+        _need(tool == {"state": "present", "sha256": pins[name][7:]},
               "unmeasured_" + name)
         measured[name] = "sha256:" + tool["sha256"]
-    return raw, doc["observed_at"]
+    return doc["observed_at"]
+
+
+def _manifests(ctx, pins, measured):
+    _need(measured == pins, "profile_mismatch")
+    profile_id = _sha(_encode({"project": ctx.project, "trust_domain": ctx.trust_domain,
+                              "runner": ctx.runner, "target": ctx.target,
+                              "policy_revision": ctx.policy_revision, "pins": pins}))
+    return {
+        key: _encode({
+            "format": "council.runner-measurements.v1", "input": key, "profile": profile_id,
+            "measured": {name: measured[name] for name in fields},
+        })
+        for key, fields in GROUPS.items()
+    }
 
 
 def export(preflight, collector, *, host, facts, profile, snapshot, approvals, clock):
@@ -251,8 +265,9 @@ def export(preflight, collector, *, host, facts, profile, snapshot, approvals, c
         for kind, scope in requested.items():
             before = current()
             _need(approvals == grants and before < expires, "grants_changed_or_expired")
-            raw, started = _read(collector, scope, approvals[kind], current, measured)
-            _need(before <= started <= current(), "invalid_observation_time")
+            raw = collector.collect(scope, approval=approvals[kind], clock=current)
+            started = _tools(collector, scope, raw, pins, measured)
+            _need(before <= started <= current() and started < expires, "invalid_observation_time")
             observations[kind] = raw
             observed = min(observed, started)
 
@@ -263,19 +278,8 @@ def export(preflight, collector, *, host, facts, profile, snapshot, approvals, c
               and host.records == {"policy_revision": policy}, "context_changed")
         _need(finished < expires and finished - min(observed, policy.observed_at) <= host.max_age,
               "stale_observation")
-        _need(measured == pins, "profile_mismatch")
-
-        # Stable content only. T214 binds the exact target, facts, snapshot and
-        # generation separately. Keep the unsigned collector bytes for provenance.
-        profile_id = _sha(_encode({"project": ctx.project, "trust_domain": ctx.trust_domain,
-                                  "runner": ctx.runner, "target": ctx.target,
-                                  "policy_revision": ctx.policy_revision, "pins": pins}))
         records = {}
-        for key, fields in GROUPS.items():
-            manifest = _encode({
-                "format": "council.runner-measurements.v1", "input": key, "profile": profile_id,
-                "measured": {name: measured[name] for name in fields},
-            })
+        for key, manifest in _manifests(ctx, pins, measured).items():
             records[key] = preflight.Record(
                 preflight.binding(host, facts, key, ctx.policy_revision), observed, expires, manifest
             )
