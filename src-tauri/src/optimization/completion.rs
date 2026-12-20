@@ -86,6 +86,22 @@ pub(crate) async fn verify(st: &AppState, t: &Thread) -> Option<Verified> {
     })
 }
 
+/// The owner can give up a reservation while its worker is still listed. The
+/// missing row must not look like a direct launch, which needs no result.
+fn phase(c: &Connection, t: &Thread) -> Result<Option<String>> {
+    let phase = c
+        .query_row(
+            "SELECT phase FROM optimization_work_queue WHERE project=? AND id=?",
+            params![t.project_id, t.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if phase.is_none() && super::holds::retired(c, &t.project_id, &t.id)? {
+        return Ok(Some("retired".into()));
+    }
+    Ok(phase)
+}
+
 /// T208 also plans direct submissions. A missing receipt for a T222 parent
 /// must hold those submissions even when the UI already shows "done".
 pub(crate) fn satisfied(store: &Store, t: &Thread) -> Result<bool> {
@@ -100,14 +116,9 @@ pub(crate) fn satisfied(store: &Store, t: &Thread) -> Result<bool> {
     )? {
         return Ok(true);
     }
-    let phase: Option<String> = db
-        .query_row(
-            "SELECT phase FROM optimization_work_queue WHERE project=? AND id=?",
-            params![t.project_id, t.id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(phase) = phase else { return Ok(true) };
+    let Some(phase) = phase(&db, t)? else {
+        return Ok(true);
+    };
     if phase != "done" {
         return Ok(false);
     }
@@ -133,13 +144,7 @@ pub(crate) fn commit(
     proof: Option<&Verified>,
 ) -> Result<bool> {
     let t = Store::thread_in(tx, &before.id)?;
-    let phase: Option<String> = tx
-        .query_row(
-            "SELECT phase FROM optimization_work_queue WHERE project=? AND id=?",
-            params![t.project_id, t.id],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let phase = phase(tx, &t)?;
     if before.status == "done" && (proof.is_none() || phase.as_deref() == Some("done")) {
         return Ok(false);
     }

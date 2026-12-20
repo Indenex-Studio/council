@@ -4,7 +4,7 @@ use super::*;
 use rusqlite::OptionalExtension;
 
 /// A queued local writer without a file scope, which reserves ".".
-fn writer(st: &AppState, project: &str) -> Thread {
+pub(super) fn writer(st: &AppState, project: &str) -> Thread {
     let p = st.store.project(project).unwrap();
     let author = p.coordinator_account_id.unwrap();
     let t = st
@@ -32,7 +32,7 @@ fn writer(st: &AppState, project: &str) -> Thread {
 }
 
 /// Claim, register and observe a writer, so its queue row is "running".
-fn running(st: &AppState, project: &str) -> Thread {
+pub(super) fn running(st: &AppState, project: &str) -> Thread {
     let t = writer(st, project);
     assert!(admission::claim(st, &t).unwrap());
     st.store
@@ -44,7 +44,7 @@ fn running(st: &AppState, project: &str) -> Thread {
     t
 }
 
-fn phase(st: &AppState, id: &str) -> Option<String> {
+pub(super) fn phase(st: &AppState, id: &str) -> Option<String> {
     st.store
         .conn()
         .query_row(
@@ -56,7 +56,7 @@ fn phase(st: &AppState, id: &str) -> Option<String> {
         .unwrap()
 }
 
-fn tombstone(st: &AppState, id: &str) -> Option<(String, bool)> {
+pub(super) fn tombstone(st: &AppState, id: &str) -> Option<(String, bool)> {
     st.store
         .conn()
         .query_row(
@@ -90,7 +90,7 @@ fn orphan(st: &AppState, id: &str) {
     assert_eq!(n, 1);
 }
 
-fn refused(st: &AppState, t: &Thread) -> bool {
+pub(super) fn refused(st: &AppState, t: &Thread) -> bool {
     !matches!(admission::claim(st, t), Ok(true))
 }
 

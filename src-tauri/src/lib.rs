@@ -127,6 +127,7 @@ pub fn run() {
             commands::app_info,
             commands::settings_get,
             commands::orchestration_subscription, commands::orchestration_get, commands::orchestration_set, commands::orchestration_preview,
+            commands::orchestration_holds, commands::orchestration_hold_acknowledge,
             commands::settings_set,
             commands::accounts_list,
             commands::account_add,

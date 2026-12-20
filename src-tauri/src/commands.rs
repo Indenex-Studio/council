@@ -1750,6 +1750,23 @@ pub fn orchestration_set(st: State<'_, Shared>, input: serde_json::Value) -> R<s
     Ok(result)
 }
 
+/// Cloud launches still reserved because delivery was never confirmed.
+#[tauri::command]
+pub fn orchestration_holds(st: State<'_, Shared>, after: Option<i64>) -> R<serde_json::Value> {
+    crate::optimization::holds::list(&st, after).map_err(err)
+}
+
+/// The owner gives up one inspected reservation. Then other waiting work is checked.
+#[tauri::command]
+pub async fn orchestration_hold_acknowledge(st: State<'_, Shared>, input: serde_json::Value) -> R<serde_json::Value> {
+    let result = crate::optimization::holds::acknowledge(&st, input).await.map_err(err)?;
+    let state = st.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        crate::projects::coordinator::start_queued(&state, &state.sink()).await;
+    });
+    Ok(result)
+}
+
 #[tauri::command]
 pub fn orchestration_preview(st: State<'_, Shared>, input: serde_json::Value) -> R<serde_json::Value> {
     crate::orchestration::ipc::preview_state(&st, input).map_err(err)

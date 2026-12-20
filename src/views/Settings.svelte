@@ -10,6 +10,7 @@
   import DeviceSettings from "../lib/DeviceSettings.svelte";
   import VoiceSettings from "../lib/VoiceSettings.svelte";
   import RoutingPanel from "../lib/RoutingPanel.svelte";
+  import DispatchHolds from "../lib/DispatchHolds.svelte";
   import { FONTS, applyLook } from "../lib/fonts";
   import { notify, askNotifications } from "../lib/remote.svelte";
   import { isRemote } from "../lib/api.svelte";
@@ -394,6 +395,7 @@
       <label for="ws">Allowed websites<span class="small muted block">Workers may read these sites without asking (Claude's web fetch, Codex's commands like curl). One per line; a site includes its subdomains. Other sites still ask you.</span></label>
       <textarea id="ws" rows="5" class="mono" bind:value={sitesText} placeholder={"docs.godotengine.org\ngithub.com\nblender.org"}></textarea>
     </div>
+    <DispatchHolds />
 
         {:else if tab === "rules"}
           <p class="small muted">Rules added to what each role is told, whatever the provider, account or project. Projects add their own on top (Project → Settings).</p>

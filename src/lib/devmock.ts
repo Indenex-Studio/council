@@ -196,7 +196,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "update_status": case "update_check": return { current: "0.1.0-dev", supported: true, auto: true, available: null, ready: "0.2.0", checked_at: Date.now(), error: null, installing: false };
       case "update_install": return null;
       case "app_info": return { version: "0.1.0-dev", data_dir: "~/.local/share/council", config_dir: "~/.config/council" };
-      case "orchestration_subscription": throw new Error("Owner confirmation requires the local desktop");
+      case "orchestration_holds": return { total: 0, holds: [], next: null };
+      case "orchestration_hold_acknowledge": case "orchestration_subscription": throw new Error("Owner confirmation requires the local desktop");
       case "orchestration_get":
       case "orchestration_set":
       case "orchestration_preview": {

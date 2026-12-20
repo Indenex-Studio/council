@@ -6,6 +6,7 @@ use crate::projects::{coordinator, heartbeat, StatusChange};
 use std::time::Instant;
 
 mod delivery_receipts;
+mod hold_acknowledgement;
 mod reservation_release;
 mod review_delivery;
 

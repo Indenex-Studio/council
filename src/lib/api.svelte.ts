@@ -767,7 +767,32 @@ export interface OrchestrationPreview {
   reason: string;
 }
 
+/** A cloud launch that was never confirmed. `hold` is the exact state to acknowledge. */
+export interface DispatchHold {
+  hold: {
+    project: string;
+    id: string;
+    row: number;
+    revision: string;
+    attempt: number;
+    phase: "uncertain" | "launch_unknown";
+    /** null once the worker is gone. */
+    worker_generation: number | null;
+  };
+  project_name: string | null;
+  title: string | null;
+  worker_status: string | null;
+  next_action: string;
+  provider: Provider;
+  account_id: string;
+  files: string[] | null;
+}
+
 export const api = {
+  orchestrationHolds: (after: number | null) =>
+    isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<{ total: number; holds: DispatchHold[]; next: number | null }>("orchestration_holds", { after }),
+  orchestrationHoldAcknowledge: (input: { hold: DispatchHold["hold"]; remote_may_continue: true }) =>
+    inTauri ? tauriInvoke<{ acknowledged: DispatchHold["hold"] }>("orchestration_hold_acknowledge", { input }) : Promise.reject(DESKTOP_ONLY),
   orchestrationSubscription: (input: { account_id: string; provider: Provider; model: string; transport: "local" | "cloud" } &
     ({ action: "confirm"; subscription_only: true; expires_at_ms: number; current_generation?: boolean; capabilities?: string[]; efforts?: string[]; context_window?: number; evidence_ref?: string } | { action: "revoke" })) =>
     inTauri ? tauriInvoke<{ action: "confirm" | "revoke" }>("orchestration_subscription", { input }) : Promise.reject(DESKTOP_ONLY),
