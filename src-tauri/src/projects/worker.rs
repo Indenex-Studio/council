@@ -166,8 +166,9 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
             bail!("Queued worker changed before registration");
         }
         if !super::queue::eligible(st, &candidate) {
-            // Another start took the slot after the queue chose this worker. Nothing launched.
-            return Err(crate::orchestration::dispatch::Held("no free slot at registration".into()).into());
+            // Usually another start took the slot after the queue chose this worker. Nothing
+            // launched, so it waits for the next pass.
+            return Err(crate::orchestration::dispatch::Held("no longer eligible at registration".into()).into());
         }
     }
     if let Run::Local(Some(target)) = run {

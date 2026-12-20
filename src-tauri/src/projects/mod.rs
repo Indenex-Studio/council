@@ -770,8 +770,7 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     if let Err(e)=result {
         // A correction, reminder or reviewer started outside the queue lock can take the slot
         // between the check above and registration. Nothing launched, so wait in the queue.
-        if dispatch::held(&e) && st.store.thread(&thread.id)?.generation == thread.generation {
-            st.store.set_thread_kind_status_queued(&thread.id)?;
+        if dispatch::held(&e) && st.store.requeue_unlaunched(&thread)? {
             if !queue::stage(&st, &sink, &thread)? { return st.store.thread(&thread.id); }
             let reason = dispatch::hold(&st, &thread)?.unwrap_or_else(|| "worker limit reached".into());
             note(&st, &sink, &thread.id, &format!("Queued: {reason}"));

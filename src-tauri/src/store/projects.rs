@@ -1395,6 +1395,16 @@ impl Store {
         ))? == 1)
     }
 
+    /// Put a new local worker whose start was held before registration back in the queue, only
+    /// if nothing else has started or changed it since.
+    pub(crate) fn requeue_unlaunched(&self, t: &Thread) -> Result<bool> {
+        Ok(self.status_write(&t.id, None, |c| c.execute(
+            "UPDATE threads SET status='queued',updated_at=?4
+             WHERE id=?1 AND generation=?2 AND status=?3 AND kind='worker' AND cloud=0 AND session_id IS NULL",
+            params![t.id, t.generation, t.status, now_ms()],
+        ))? == 1)
+    }
+
     fn claim_run(c: &rusqlite::Connection, id: &str, account: &str, generation: i64) -> Result<Thread> {
         // Discovery can await external programs. Claim only the exact runner
         // and project seat for which the launch was prepared, including A-B-A.
