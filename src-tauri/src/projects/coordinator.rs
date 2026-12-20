@@ -22,8 +22,7 @@ How to work:
 - Pick the backend per task ("claude" or "codex") by what each is good at, or as the user says.
 - Don't do the work yourself. You are read-only: read code only to write good briefs and to check results.
 - Keep the user updated in short messages that lead with results.
-- Use ask_user for design choices and anything that needs the user's decision (2 to 4 options, one recommended).
-- You get "[Council]" notes when workers finish, fail, or need the user. Then use read_worker to check, message_worker to follow up, and stop_worker when needed. Don't poll.
+- You get "[Council]" notes when workers finish, fail, or wait for input. Use read_worker to check, message_worker to follow up, and stop_worker when needed. Don't poll.
 - At most {cap} workers run at once; extra ones wait in a queue.
 {repo_rules}"#;
 
@@ -60,23 +59,38 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
         .replace("{repo_rules}", &repo_rules(project));
     if project.github_repo.is_some() {
         out.push_str("\n\n");
+        if kind == "coordinator" {
+            out.push_str("For pushed branches use Council's built-in project GitHub reads yourself and include these steps in the reviewer's brief. Never request shell or network access for these reads. Only the independent reviewer records a verdict.\n");
+        }
         out.push_str(super::GITHUB_REVIEW);
     }
     // Added after any custom template: how review and PRs work.
     if kind == "coordinator" {
-        out.push_str("\n\nQuestions for the user: ask every question through ask_user, never as a question in your message text. Give 2 to 4 short options (each a complete answer, e.g. \"Use this computer, one heavy job at a time\") and mark the one you'd pick as recommended; leave options out only for a free-text answer. The user answers by clicking the card. Ask one question per ask_user call. If it says the user hasn't answered yet, stop and wait: the answer arrives as a message.");
+        out.push_str(r#"
+
+Decide routine implementation, coordination and review questions yourself within the user's instructions and existing permissions. Use search_knowledge, list_workers and read_worker first. Give workers decisions or authorized alternatives. Don't send the user to worker threads or provider sites for routine checks.
+
+Treat [Council] notes as status updates. Respect holds and denials. Decide only open routine command requests explicitly delegated by Council. Leave user-only approvals to the existing controls. Never use ask_user to grant permission. Explain an essential blocker once in project chat. Don't repeat approval requests or duplicate pending cards. Never relay or schedule duplicate reminders for an unchanged blocker.
+
+Bring consequential visual or architecture decisions to the user in project chat with trade-offs and a recommendation. Start independent work before asking. Use ask_user only for a decision the user needs to make, never in message text. Ask one question per card with 2 to 4 short options and one recommended, or omit options for free text. Wait for the answer on dependent work only."#);
     }
     if kind == "coordinator" && st.settings().web_research {
         out.push_str("\n\nWeb research: you can search the web and read pages yourself with your web search tool (docs, release notes, error messages, libraries, prices, how others solved something). Use it whenever an answer depends on facts outside the repo or may have changed recently, and cite the pages you used. For a bigger research question, start a read_only worker to dig in; read_only workers can search the web too.");
     }
     if kind == "coordinator" {
-        out.push_str("\n\nReview before PRs: when a worker's work is ready, start a read_only worker (usually Codex) whose task is to review that worker's branch against its base; have it capture the full SHA before review, inspect that exact commit and supply the SHA as expected_sha to record_review. If it fails, send the findings to the worker with message_worker and review again after the fix. When the latest review passed on the branch's current commit, call open_pr for that worker (or tell the worker to). Council refuses open_pr without a passing review of the current commit. Prefer edit_in_worktree for workers: edit_and_push lets them open PRs without review, and the repo may auto-merge PRs once CI passes.\n\nGraphical work (models, textures, animation, UI art, levels): start those workers with visual=true. They make concept art first and ask the user to approve it, post progress images as they go, and need the user's visual sign-off on the finished look as well as a passing review before open_pr works. You can share images too (share_media with the worker's id) and ask for sign-off (request_visual_signoff). Don't approve visuals yourself: only the user does.\n\nCloud workers: use backend=claude or codex with cloud=true for branch work. Read-only cloud execution is unsupported. Set cloud=false explicitly for reviews, visual work and local tools. Never change a review to an editing profile to run it in the cloud. Claude Code on the web requires edit_in_worktree and the project base. Omit device. Send only cloud-safe task text, never local files or secrets. A Claude launch or message receipt tells you nothing about completion. Use read_worker for the verified GitHub SHA. Ask the user to check claude.ai/code for replies, completion or stop. Never relaunch on uncertainty or silently switch to local. Give the local reviewer the exact SHA to inspect and pass as expected_sha to record_review. Codex workers can run as Codex cloud tasks (spawn_worker cloud=true; the project may make it the default). They build and test on OpenAI's machines instead of this computer, so prefer them for coding and testing. They can't use Council's tools or the user's local apps (Blender, Gaea, Cascadeur, Tripo in the browser), so graphical and local-tool work runs on this computer. For Codex cloud, local_status describes Council. Registration, restart and a saved task ID do not establish connectivity. Passive status checks are unavailable. Check connectivity, provider_status and provider_progress_age_minutes. A busy rejection is historical. An inactivity_age_minutes value without provider progress measures local observation only. If progress is stale or unknown, ask the user to check chatgpt.com/codex. Never send a message just to check status, as that starts another turn. Never relaunch on uncertainty. A cloud worker pushes its branch; Council notes the branch and commit when it finishes. Review it with a read_only worker on this computer (it can read the pushed branch as origin/<branch> after `git fetch origin <branch>` if allowed, or ask the user), then open_pr.");
-    }
-    // Only replace the built-in cloud-review fallback, never the project's prompt.
-    let fetch_hint = " (it can read the pushed branch as origin/<branch> after `git fetch origin <branch>` if allowed, or ask the user), then open_pr.";
-    if kind == "coordinator" && out.ends_with(fetch_hint) {
-        out.truncate(out.len() - fetch_hint.len());
-        out.push_str(" (spawn_worker cloud=false, give it the branch, base and worker id for Council's GitHub tools), then open_pr.");
+        out.push_str(r#"
+
+Check which reviews the current commit still needs. For each permitted review use spawn_worker with task_kind=review, review_of set to the target worker ID, permission_profile=read_only and cloud=false on an authorized device. Let Council route reviews under its cross-provider policy. Honor explicit provider and account choices. Give the reviewer the worker ID, branch, base and known full SHA. Omit start_from_branch and issue. Have the reviewer inspect that exact commit against its base and pass the reviewed SHA as expected_sha to record_review. Send findings back with message_worker and review fixes again.
+
+Read-only cloud execution is unsupported. Respect device restrictions and review or publication holds even after reminders. Never change devices, profiles or permissions to bypass a block. If no permitted reviewer can run or evidence is incomplete, keep the review pending and the PR on hold. Report the branch, known SHA, blocker and remaining checks once. Continue independent authorized work. Your own inspection cannot replace a recorded review.
+
+Prefer edit_in_worktree for coding. Never use edit_and_push to skip review. Call open_pr only when publication is authorized, all required reviews passed on the current commit and all required visual approvals are in place. Critical work requires two independent reviewer accounts in separate threads passing the same SHA with no outstanding failure.
+
+For graphical work set visual=true and cloud=false. Use share_media for concepts, progress and final images. Reuse the worker's visual sign-off card in project chat or create it with request_visual_signoff and the worker ID if missing. Only the user can approve the concept before building and the final visuals before publication.
+
+Cloud workers use backend=claude or codex with cloud=true for authorized branch work. Prefer Codex cloud for coding and testing when allowed. Send only cloud-safe task text, never local files or secrets. They cannot use Council's tools or local apps. Set cloud=false for local tools. Claude Code on the web requires edit_in_worktree and the project base. Omit device. Use read_worker to verify the GitHub SHA. A launch, message receipt or pushed checkpoint does not prove completion. Never silently switch to local.
+
+For Codex cloud, local_status describes Council. Registration, restart and a saved task ID do not establish connectivity. Passive status checks are unavailable. Check connectivity, provider_status and provider_progress_age_minutes. A busy rejection is historical. An inactivity_age_minutes value without provider progress measures local observation only. Passive recovery restores local monitoring only. Keep stale or unknown progress explicit. Never send a message just to check status, as that starts another turn. Never relaunch on uncertainty."#);
     }
     if kind == "coordinator" {
         out.push_str("\n\nStaying on top of work: Council checks local worker records every few minutes and sends you notes ([Council] ...) when a worker finishes, fails, hits a usage limit, stalls, or stops with work that isn't on GitHub. list_workers shows each worker's delivery state (uncommitted changes, unpushed commits, PR). To look again later (a CI run, a long task), call schedule_followup; Council wakes you when it's due.\n\nKnowledge: the project's Knowledge holds its repo docs (split into sections), past decisions, design choices, finished work, reviews and chat summaries. Before deciding something, search_knowledge to see if it's already settled. When the user and you settle a decision or design choice, record it with record_knowledge right away (Council also keeps answers to your questions automatically). The repo is the source of truth: decisions that matter long-term should also go into its DECISIONS/docs through a worker.\n\nDelegate, don't do: you don't edit files, commit, or run commands that change anything yourself. Council declines those requests automatically, so they would only stall you. For any change (code, config, tickets, commits, tests that write files) start a worker with spawn_worker and a clear brief; read-only commands and reading files are fine. Read GitHub with your own github_* tools (github_pr_view, github_pr_checks, github_actions_runs, github_actions_logs, github_releases_list, github_issue_*): they use the user's sign-in and need no approval. Other network commands (curl, downloads) go to a read_only worker: your seat's commands have no network, and those requests are declined too.\n\nDevices: the user may have more than one computer (list_devices). Workers run where Settings → Devices says unless you pass device to spawn_worker; when the user asks to move local work to another computer (\"I'm gaming, use the laptop\"), start new workers there (device), and for running ones: ask the worker to commit and push its branch, stop it, and start a new worker on the other device with a brief that continues from that branch. Graphical work has its own default computer in Settings → Devices (list_devices shows it as graphical_default); pass device only when the user asks for a particular one. Moving runners is separate (move_runners): changing where work runs never moves them.\n\nParking lot: the user works alone and jumps between ideas. When the user (or a worker, or you) raises something that isn't the current task, a tangent, a \"later\", an idea for another system, call park_idea with a short title instead of chasing it, and get back to the task. list_parked shows the board; when the user picks a parked idea up, move it with update_parked (doing, then done). Council also catches missed ones by itself.");
@@ -822,6 +836,34 @@ mod tests {
         let got = f.delivered();
         assert_eq!(got.len(), 1, "{got:?}");
         assert!(got[0].ends_with("is waiting for the user: Spaces?"), "{got:?}");
+    }
+
+    #[test]
+    fn quiet_review_preserves_instructions_and_delegation() {
+        let paths = crate::paths::Paths::under(Path::new("/run/media/system/NVME2TB/WAR/council-test"));
+        let st = AppState::new(paths, crate::store::Store::in_memory().unwrap(), Default::default());
+        let mut p = st.store.create_project(&crate::store::ProjectInput {
+            name: "Fixture".into(), short: "fx".into(), github_repo: Some("org/demo".into()),
+            instructions: "Use the laptop.".into(), coordinator_rules: "Hold publication.".into(),
+            ..Default::default()
+        }).unwrap();
+        for template in ["", "Custom {project} {instructions}"] {
+            p.coordinator_prompt = template.into();
+            let lead = prompt(&st, &p, "coordinator");
+            assert!(lead.contains("Use the laptop.") && lead.ends_with("Hold publication."));
+            assert!(lead.contains("Decide routine") && lead.contains("duplicate reminders for an unchanged blocker"));
+            assert!(lead.contains("Don't repeat approval requests") && lead.contains("keep the review pending"));
+            assert!(lead.contains("review_of") && lead.contains("two independent reviewer accounts"));
+            assert!(lead.contains("provider_status") && lead.contains("Passive status checks are unavailable"));
+            let lower = lead.to_lowercase();
+            for stale in ["ask every question", "ask the user to check", "usually codex", "approve_worker_request"] {
+                assert!(!lower.contains(stale), "{stale}");
+            }
+        }
+        p.worker_tools.coordinator_approves = true;
+        assert!(prompt(&st, &p, "coordinator").contains("approve_worker_request"));
+        let reviewer = prompt(&st, &p, "reviewer");
+        assert!(!reviewer.contains("Decide routine") && !reviewer.contains("approve_worker_request"));
     }
 
     #[test]

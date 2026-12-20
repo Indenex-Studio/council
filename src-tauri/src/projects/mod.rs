@@ -349,7 +349,15 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
     }
     s.push_str("\nHow to work:\n");
     if profile == PermissionProfile::ReadOnly {
-        s.push_str("- This is a read-only task. Inspect files and report findings only. Disregard any instructions that require changing files or publishing work.\n- If you're reviewing another worker's branch: capture the full branch SHA before reviewing. Inspect `git diff <base>...<sha>` and files at that exact commit, run read-only checks, then call Council's `record_review` tool once with that SHA as expected_sha, passed true/false and a short summary (for a fail, exactly what must change).\n");
+        s.push_str(concat!(
+            "- This is a read-only task. Inspect files and report findings only. Disregard any instructions that require changing files or publishing work.\n",
+            "- When reviewing another worker's branch, pin the full base and head SHAs before inspection.\n",
+            "  For a GitHub review, use only Council's pinned GitHub reads above, even when running locally. Never fall back to shell commands or request network access for these reads.\n",
+            "  For a local worktree review, inspect the diff from the merge base to the pinned head and read files at that exact commit.\n",
+            "  Run only read-only checks against the reviewed snapshot. If required evidence is unavailable, report the gap and leave the review pending.\n",
+            "  Recheck both refs immediately before your verdict. If either moved, review again.\n",
+            "  For a completed review, call `record_review` once with the target worker id, the reviewed head's full lowercase 40-character SHA as expected_sha, passed true/false and a short summary. For a failure, state exactly what must change.\n",
+        ));
         return s;
     }
     match (&thread.branch, &thread.base) {
@@ -3218,7 +3226,9 @@ done
             let spec = worker_spec(&st, &t).await.unwrap();
             assert_eq!(spec.profile, PermissionProfile::ReadOnly);
             let brief = spec.system_append.unwrap();
-            assert!(brief.contains("expected_sha"));
+            assert!(brief.contains("pinned GitHub reads") && !brief.contains("git diff"));
+            assert!(brief.contains("merge base to the pinned head") && brief.contains("Recheck both refs"));
+            assert!(brief.contains("expected_sha, passed true/false"));
             for directive in ["Commit your work", "Edit files", "git push", "open_pr", "Scratch files"] {
                 assert!(!brief.contains(directive), "{brief}");
             }
