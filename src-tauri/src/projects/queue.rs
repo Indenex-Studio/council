@@ -2,6 +2,7 @@
 //! check. Never reconstruct a task, resume an old run or replay a cloud turn.
 use super::{coordinator, dispatch, worker, AppState, Sink, Thread};
 use crate::optimization::admission;
+use crate::orchestration::{review_host, review_outbox::Launch};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -82,12 +83,16 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
         next = selection.after;
         let Some(t) = selection.worker else { continue };
         let selected = selection.entry.as_ref();
+        let review = review_host::assigned(&t);
+        if review && (!enabled || selected.is_none() || t.cloud) {
+            continue;
+        }
         // Replan after every reservation, including those made by another
         // project. The launch paths revalidate placement, billing and generation.
         if eligible(st, &t) {
             // Preserve T208's definitive local preflight failure path. No
             // external launch is possible on a rejected route.
-            if !t.cloud && enabled {
+            if !t.cloud && enabled && !review {
                 if !matches!(admission::can_preflight(st, &t, selected), Ok(true)) {
                     continue;
                 }
@@ -111,13 +116,22 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
                     continue;
                 }
             }
-            {
+            let intent = {
                 let registry = st.workers.lock().await;
                 if registry.contains_key(&t.id) {
                     continue;
                 }
+                let intent = if review {
+                    match review_host::claim(st, &t, || admission::preflight_review(st, &t, selected)) {
+                        Ok(launch) => Some(launch),
+                        Err(_) => {
+                            eprintln!("council: local review held pending verified authorization or delivery");
+                            continue;
+                        }
+                    }
+                } else { None };
                 match admission::claim_selected(st, &t, selected) {
-                    Ok(true) => {}
+                    Ok(true) => intent,
                     Err(e) if e.is::<admission::ContextLimit>() && !reported_limit => {
                         eprintln!("council: {e}");
                         reported_limit = true;
@@ -125,11 +139,11 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
                     }
                     _ => continue,
                 }
-            }
+            };
             if t.cloud {
                 let _ = super::dispatch_cloud_queue(st, sink, &t).await;
             } else {
-                start_local(st, sink, &t).await;
+                start_local(st, sink, &t, intent).await;
             }
             remaining = remaining.saturating_sub(1);
             if enabled && remaining == 0 {
@@ -146,14 +160,19 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
     }
 }
 
-async fn start_local(st: &Arc<AppState>, sink: &Sink, t: &Thread) {
+async fn start_local(st: &Arc<AppState>, sink: &Sink, t: &Thread, review: Option<Launch>) {
     let started = async {
         let spec = super::worker_spec(st, t).await?;
-        worker::spawn_queued(st.clone(), sink.clone(), t, spec).await
+        worker::spawn_queued(st.clone(), sink.clone(), t, spec, review.as_ref()).await
     }
     .await;
     if let Err(e) = started {
-        failed(st, sink, t, &e);
+        if review.is_some() {
+            // A consumed review intent has no automatic retry path.
+            eprintln!("council: review delivery uncertain, held for inspection");
+        } else {
+            failed(st, sink, t, &e);
+        }
     }
 }
 

@@ -508,6 +508,15 @@ impl Store {
         )?;
         // Persist provenance before this worker can enter the queue. A later
         // status change, policy removal or failed start cannot confer legacy rights.
+        if created_by == crate::orchestration::review_host::OWNER_REVIEW {
+            // Linearize enrollment with completion, before worktree setup.
+            let id = facts["review_of"].as_str().context("Missing review target")?;
+            if !c.query_row("SELECT EXISTS(SELECT 1 FROM optimization_work_queue
+                WHERE project=? AND id=? AND phase!='done')", params![project_id,id],
+                |r| r.get::<_,bool>(0))? {
+                bail!("Enroll the review before the implementation completes");
+            }
+        }
         if managed {
             c.execute("INSERT INTO orchestration_managed(id) VALUES(?)", [&id])?;
         }
@@ -806,6 +815,12 @@ impl Store {
     }
 
     pub fn begin_prepared_run(&self,id:&str,account:&str,generation:i64,switch:Option<&Thread>,queued:bool)->Result<Thread>{
+        self.begin_local_registration(id, account, generation, switch, queued, None)
+    }
+
+    pub(crate) fn begin_local_registration(&self, id: &str, account: &str, generation: i64,
+        switch: Option<&Thread>, queued: bool,
+        review: Option<(&crate::orchestration::review_outbox::Launch, &crate::backends::Account)>) -> Result<Thread> {
         let mut c = self.conn();
         let tx = c.transaction()?;
         if let Some(target)=switch {
@@ -821,6 +836,9 @@ impl Store {
         }
         let thread = Self::claim_run(&tx, id, account, generation)?;
         if thread.cloud { bail!("Cloud workers cannot run locally"); }
+        if crate::orchestration::review_host::assigned(&thread) != review.is_some() {
+            bail!("A review requires its original delivery authorization");
+        }
         if !queued && switch.is_none() && thread.session_id.is_some() {
             self.rebind_attempt(&tx, &thread, generation)?;
         }
@@ -836,6 +854,11 @@ impl Store {
             params![id, thread.generation, now_ms()],
         )? != 1 {
             bail!("The worker changed before startup");
+        }
+        if let Some((launch, destination)) = review {
+            crate::orchestration::events::begin_in(&tx, id, Some(&thread.project_id),
+                destination, Some(thread.generation), Some(&launch.model), Some(&launch.effort))?;
+            crate::orchestration::review_host::registered_in(&tx, &thread, launch)?;
         }
         tx.commit()?;
         Ok(thread)

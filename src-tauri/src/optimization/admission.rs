@@ -385,6 +385,17 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
 /// Called under queue_lock. A disabled host may still run ordinary T208
 /// launches, but must never bypass an outstanding durable reservation.
 pub(crate) fn claim_selected(st: &AppState, t: &Thread, selected: Option<&Entry>) -> Result<bool> {
+    admit(st, t, selected, false)
+}
+
+/// Prove the exact T222 reservation would succeed before consuming T191's
+/// one-use intent. No durable attempt or send right escapes this transaction.
+pub(crate) fn preflight_review(st: &AppState, t: &Thread, selected: Option<&Entry>) -> Result<bool> {
+    ensure!(selected.is_some() && super::notices::enabled(st), "Review enrollment required");
+    admit(st, t, selected, true)
+}
+
+fn admit(st: &AppState, t: &Thread, selected: Option<&Entry>, probe: bool) -> Result<bool> {
     let store = &st.store;
     if st.settings().heartbeat_minutes == 0 {
         let c = store.conn();
@@ -445,6 +456,10 @@ pub(crate) fn claim_selected(st: &AppState, t: &Thread, selected: Option<&Entry>
             params![attempt.id,attempt.project,attempt.input_revision,attempt.generation,generation,entry.task.owner],
         )?;
         ensure!(n == 1, "Queue claim changed");
+        if probe {
+            tx.rollback()?;
+            return Ok(true);
+        }
         tx.commit()?;
         attempt
     };

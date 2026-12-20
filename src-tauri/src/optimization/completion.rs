@@ -231,5 +231,6 @@ fn apply(tx: &Transaction<'_>, t: &Thread, proof: &Verified) -> Result<bool> {
         )? == 1,
         "Could not save verified result"
     );
+    crate::orchestration::review_host::completed_in(tx, t, &proof.sha)?;
     Ok(true)
 }

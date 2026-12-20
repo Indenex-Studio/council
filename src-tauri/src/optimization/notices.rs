@@ -73,7 +73,7 @@ pub(crate) fn startup(st: &Arc<AppState>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn identity(tx: &rusqlite::Connection, t: &Thread) -> Result<(String, i64)> {
+pub(crate) fn identity(tx: &rusqlite::Connection, t: &Thread) -> Result<(String, i64)> {
     let facts: Option<String> = tx
         .query_row(
             "SELECT body FROM orchestration_tasks WHERE id=?",

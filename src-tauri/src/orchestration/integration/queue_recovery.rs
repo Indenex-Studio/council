@@ -5,6 +5,8 @@ use crate::optimization::{admission, completion, notices};
 use crate::projects::{coordinator, heartbeat, StatusChange};
 use std::time::Instant;
 
+mod review_delivery;
+
 fn host(root: &Path) -> (Arc<AppState>, [String; 2], Account) {
     let (mut st, mut config, first, _, account) = fixture();
     let state = Arc::get_mut(&mut st).unwrap();

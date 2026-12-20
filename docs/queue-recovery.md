@@ -31,7 +31,7 @@ New submissions still validate the entire changed project graph in `enqueue`. Th
 
 Production hooks are in MCP submission, worker status commits, the owner’s mark-done command, supervisor dispatch, coordinator idle, startup and heartbeat. The host reads the current branch and review state at explicit completion. Standalone T224 `BranchHead`, `Review` and `Reconcile` event streams are exercised in module fixtures only. There is no new publication, retry or approval authority.
 
-For a future T191 handoff, the authoritative point is in `projects::mark_done` after `Store::finish_worker` commits. For enrolled work, require the `optimization_result` row for that exact attempt and worker generation. Only `optimization::completion::apply` writes it after T224 `RecordCompletion` and T222 `Change::Applied`. The generic status event alone is insufficient. This checkpoint adds no review trigger.
+The queue checkpoint ends at `4a0a3adf8554890a9f6bf5e7ee7efe1d2acf27c7`. The separate [opt-in review handoff](review-handoff.md) consumes the verified result of `optimization::completion::apply` inside `Store::finish_worker`. Only T224 `RecordCompletion` and T222 `Change::Applied` can produce that result. A generic status event alone is insufficient.
 
 ## Offline check
 
