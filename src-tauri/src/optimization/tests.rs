@@ -4,6 +4,12 @@
 //! and a copy of its lockfile. Run `cargo test --lib -- --skip discovery::tests::`
 //! on that manifest. This excludes T200's filesystem suite. The bridge tests
 //! exercise refresh decisions with in-memory profiles only.
+//!
+//! T206's frozen Dashboard.mounted.test.ts uses it.runIf on the original
+//! mixed-project.snapshot.json at this path. Verify that the named test
+//! "keeps T211 observations independent of simulation across projects and
+//! rollback" passes explicitly. It expects the summary without detail tables.
+//! verification.snapshot.json exercises T203 and one shared T207 sample.
 
 use super::*;
 use serde_json::{json, Value};
@@ -991,6 +997,14 @@ fn discovery_rejects_excess_input_or_output_without_losing_the_checkpoint() {
 fn verification_windows_match_the_dashboard_fixture_without_changing_live_fields() {
     let projects = [project(A, 7), project(B, 12)];
     let mut input = host(&projects);
+    // One synthetic T207 reading at the last fresh millisecond. Measured
+    // zero CPU is distinct from an expired reading and unknown workloads.
+    let local = json!({
+        "sampled_at_ms": NOW - 30_000, "interval_ms": 2_000, "cpu_percent": 0.0,
+        "memory_total_bytes": 1_048_576, "memory_available_bytes": 262_144,
+        "device": "private-device", "gpu_percent": 93
+    });
+    input.local_resources = Some(&local);
     input.providers = Some(&[ProviderSample {
         provider: Provider::Codex,
         account_alias: None,
@@ -1044,6 +1058,15 @@ fn verification_windows_match_the_dashboard_fixture_without_changing_live_fields
     assert!(!result.to_string().contains("private"));
     result.as_object_mut().unwrap().remove("verification");
     assert_eq!(result, before);
+
+    // Expiring the shared sample cannot change either project's comparisons.
+    input.now_ms += 1;
+    let expired = render(&input);
+    assert_eq!(expired["verification"], expected["verification"]);
+    assert_eq!(expired["projects"], expected["projects"]);
+    let device = &expired["devices"][0];
+    assert_eq!(device["freshness"], "stale");
+    assert!(device["cpu_used_pct"].is_null() && device["memory_used_pct"].is_null());
 }
 
 #[test]

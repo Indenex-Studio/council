@@ -1,6 +1,16 @@
 {
   "captured_at_ms": 1760000000000,
-  "devices": null,
+  "devices": [
+    {
+      "cpu_used_pct": 0.0,
+      "device": "Local",
+      "expensive_builds": null,
+      "freshness": "fresh",
+      "memory_used_pct": 75.0,
+      "observed_at_ms": 1759999970000,
+      "reasoning": null
+    }
+  ],
   "freshness": "fresh",
   "projects": [
     {
