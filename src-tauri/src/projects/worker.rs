@@ -52,6 +52,10 @@ impl Registration {
         Self::new(generation, tx)
     }
 
+    pub(super) fn generation(&self) -> i64 {
+        self.generation
+    }
+
     pub(super) fn check_generation(&self, generation: i64) -> Result<()> {
         if self.generation != generation {
             bail!("The running seat changed. Refresh before trying again.");
@@ -161,8 +165,15 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
     if review_host::assigned(&candidate) != matches!(run, Run::Review(_)) {
         bail!("Review requires its original intent");
     }
-    if matches!(run, Run::Queued | Run::Review(_)) && (candidate.status != "queued" || !super::queue::eligible(st, &candidate)) {
-        bail!("Queued worker changed before registration");
+    if matches!(run, Run::Queued | Run::Review(_)) {
+        if candidate.status != "queued" {
+            bail!("Queued worker changed before registration");
+        }
+        if !super::queue::eligible(st, &candidate) {
+            // Usually another start took the slot after the queue chose this worker. Nothing
+            // launched, so it waits for the next pass.
+            return Err(crate::orchestration::dispatch::Held("no longer eligible at registration".into()).into());
+        }
     }
     if let Run::Local(Some(target)) = run {
         if target.generation!=candidate.generation || target.session_id.is_some() && target.session_id!=candidate.session_id {
@@ -297,10 +308,16 @@ async fn spawn_local(st: Arc<AppState>, sink: Sink, thread_id: String, expected_
     }
 
     emit(&sink, &thread_id, "status", json!({"status": "starting"}));
+    if thread.status == "starting" {
+        // A new thread is created as starting, so no status change reports its slot.
+        super::throughput::observe(&st, &thread, "", "starting");
+    }
     super::status_changed(&st, &thread_id, &thread.status, "starting");
     tokio::spawn(async move {
         let r = run(st.clone(), sink.clone(), thread, spec, rx, has_first).await;
         finish(&st, &sink, &thread_id, generation, r, true).await;
+        // An instruction this process never read goes back for another attempt.
+        super::instructions::after_exit(st.clone());
     });
     Ok(())
 }
@@ -362,6 +379,9 @@ struct Ctx {
     codex_thread: Option<String>,
     codex_turn: Option<String>,
     queued: Vec<Prompt>,
+    /// Codex turn/start and turn/steer request ids → the text they carried. Only an accepted
+    /// response proves a durable instruction arrived (see `instructions`).
+    codex_inputs: HashMap<u64, String>,
     /// Turns the CLI may still owe: those we asked for, less those it finished. A message sent mid-turn
     /// can start its own turn before we read the result of the one before.
     turns_due: u32,
@@ -398,6 +418,7 @@ impl Ctx {
             codex_thread: None,
             codex_turn: None,
             queued: vec![],
+            codex_inputs: HashMap::new(),
             turns_due: 0,
             spec: spec.clone(),
         }
@@ -548,7 +569,8 @@ impl Ctx {
                 }
                 if let Some(it) = self.add("approval", &tool, &summary, Some(json!({"tool": tool, "input": input})), Some("open"), Some(&id)) {
                     self.approvals.insert(it.id.clone(), (req_id, input.clone()));
-                    if self.st.store.thread(&self.thread_id).is_ok_and(|t| review_host::assigned(&t)) {
+                    // Reviews stay read-only whatever `auto_approve` says (including Everything).
+                    if self.st.store.thread(&self.thread_id).is_ok_and(|t| review_host::assigned(&t) || super::autopilot::is_reviewer(&t)) {
                         let (st, tid) = (self.st.clone(), self.thread_id.clone());
                         tokio::spawn(async move {
                             let _ = super::answer(&st, &tid, &it.id, false, false).await;
@@ -628,7 +650,9 @@ impl Ctx {
                 self.codex_turn = None;
                 self.flush_raw();
             }
-            BackendEvent::UserEcho { .. } => {}
+            BackendEvent::UserEcho { text } => {
+                if !self.cloud { super::instructions::echoed(&self.st, &self.thread_id, &text); }
+            }
         }
     }
 }
@@ -867,10 +891,12 @@ async fn send(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), text: Prompt
             }
             (Some(t), Some(turn)) => {
                 ctx.rpc_next += 1;
+                ctx.codex_inputs.insert(ctx.rpc_next, text.text.clone());
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/steer", codex::turn_steer_params(t, turn, &text)?)).await?;
             }
             (Some(t), None) => {
                 ctx.rpc_next += 1;
+                ctx.codex_inputs.insert(ctx.rpc_next, text.text.clone());
                 ctx.turns_due += 1;
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text)?)).await?;
             }
@@ -983,6 +1009,13 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
         // A response to one of our requests.
         (None, true) => {
             let id = v["id"].as_u64().unwrap_or(0);
+            if let Some(input) = ctx.codex_inputs.remove(&id) {
+                // Accepted into a turn (start or steer). A rejected request leaves it unread,
+                // so it is retried once this process ends.
+                if v.get("error").is_none() && !ctx.cloud {
+                    super::instructions::echoed(&ctx.st, &ctx.thread_id, &input);
+                }
+            }
             if id == ctx.init_id {
                 write_line(stdin, &codex::rpc_notification("initialized", json!({}))).await?;
                 ctx.rpc_next += 1;
@@ -1221,6 +1254,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         codex_thread: thread.session_id.clone(),
         codex_turn: None,
         queued: vec![],
+        codex_inputs: HashMap::new(),
         turns_due: 0,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };

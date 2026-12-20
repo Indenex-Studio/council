@@ -280,21 +280,38 @@ pub fn hold(st: &AppState, t: &Thread) -> Result<Option<String>> {
     Ok(Some(reason.into()))
 }
 
+/// The planner or the worker limit held a worker back before anything was launched. A new
+/// worker that meets this waits in the queue; it never fails because the pool was busy.
+#[derive(Debug)]
+pub struct Held(pub String);
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Planner held worker: {}", self.0)
+    }
+}
+
+impl std::error::Error for Held {}
+
+/// Whether `e` is only a capacity hold (see [`Held`]).
+pub fn held(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Held>())
+}
+
 pub fn check(plan: &Value, t: &Thread) -> Result<()> {
-    ensure!(
-        plan["ready"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|v| v == &t.id))
-            && plan["assignments"][&t.id] == t.backend,
-        "Planner held worker: {}",
-        plan["blocked"]
-    );
-    Ok(())
+    if plan["ready"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|v| v == &t.id))
+        && plan["assignments"][&t.id] == t.backend
+    {
+        return Ok(());
+    }
+    Err(Held(plan["blocked"].to_string()).into())
 }
 
 pub fn require_ready(st: &AppState, t: &Thread) -> Result<()> {
     if let Some(reason) = hold(st, t)? {
-        bail!("Planner held worker: {reason}")
+        return Err(Held(reason).into());
     }
     Ok(())
 }

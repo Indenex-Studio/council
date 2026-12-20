@@ -406,6 +406,7 @@ fn choose_speed(model: &Value, provider: &str, p: &Policy) -> Check<&'static str
     Ok("standard")
 }
 
+#[derive(Clone, Copy)]
 struct Candidate<'a> {
     id: &'a str,
     provider: &'a str,
@@ -516,6 +517,45 @@ fn predict(model: &Value, c: &Candidate, task: &Task, history: &[Value]) -> Pred
         pressure,
         switch,
     }
+}
+
+/// Measured samples each effort needs before history may raise the effort.
+const LEARN_MIN: u64 = 3;
+
+/// Raise an automatically chosen effort when measured history shows a higher
+/// qualifying effort reaches acceptance sooner once its corrections count.
+/// Never below the floor, never over an explicit or pinned choice, and never
+/// on one effort's history alone.
+fn learn_effort<'a>(
+    model: &Value,
+    c: Candidate<'a>,
+    task: &Task,
+    p: &Policy<'a>,
+    history: &[Value],
+) -> Candidate<'a> {
+    if p.effort.pinned || c.effort == p.effort.value || history.is_empty() {
+        return c;
+    }
+    let Ok(supported) = strings(&model["efforts"]) else {
+        return c;
+    };
+    let current = predict(model, &c, task, history);
+    if current.samples < LEARN_MIN {
+        return c;
+    }
+    let start = EFFORTS.iter().position(|e| *e == c.effort).unwrap_or(EFFORTS.len());
+    let mut best = (c, current.elapsed);
+    for effort in EFFORTS.iter().skip(start.max(task.min_effort) + 1) {
+        if !supported.contains(effort) {
+            continue;
+        }
+        let trial = Candidate { effort, ..c };
+        let time = predict(model, &trial, task, history);
+        if time.samples >= LEARN_MIN && time.elapsed < best.1 {
+            best = (trial, time.elapsed);
+        }
+    }
+    best.0
 }
 
 struct Allowance {
@@ -731,6 +771,7 @@ pub fn route(input: &Value) -> Value {
         let id = string(&model["id"]);
         let provider = string(&model["provider"]);
         let result = qualify(model, &task, &p).and_then(|c| {
+            let c = learn_effort(model, c, &task, &p, rows(&input["history"]));
             if counts[c.id] > 1 {
                 return Err("ambiguous model ID");
             }
@@ -871,6 +912,31 @@ mod tests {
         input["pinned"] = json!(true);
         input["model"] = json!("a");
         assert_eq!(route(&input)["model"], "a");
+    }
+
+    #[test]
+    fn measured_corrections_can_raise_only_an_automatic_effort() {
+        let row = |effort: &str, elapsed: u64, corrections: u64| {
+            json!({"model":"a","effort":effort,"elapsed_ms":elapsed,"corrections":corrections})
+        };
+        let mut input = json!({"models":[model("a","codex")],"risk":"low"});
+        let slow = |n: usize| (0..n).map(|_| row("high", 50_000, 0));
+        let mut history: Vec<_> = (0..3).map(|_| row("medium", 30_000, 3)).collect();
+        history.extend(slow(2));
+        input["history"] = json!(history);
+        assert_eq!(route(&input)["effort"], "medium", "two samples are not enough");
+        history.extend(slow(1));
+        input["history"] = json!(history);
+        assert_eq!(route(&input)["effort"], "high");
+        // A cheaper record at the higher effort is required, never assumed.
+        input["history"] = json!((0..3).map(|_| row("medium", 30_000, 0))
+            .chain(slow(3)).collect::<Vec<_>>());
+        assert_eq!(route(&input)["effort"], "medium");
+        input["history"] = json!(history);
+        input["effort"] = json!("medium");
+        assert_eq!(route(&input)["effort"], "medium", "explicit");
+        input["pinned"] = json!(true);
+        assert_eq!(route(&input)["effort"], "medium", "pinned");
     }
 
     #[test]

@@ -1,0 +1,159 @@
+//! Cloud overflow: with every local slot busy, waiting local work moves to a Codex cloud task
+//! (opt-in), keeping its identity, branch and queue entry. Work that can't safely move, or no
+//! account with room, leaves the queue exactly as before.
+use super::*;
+use std::fs;
+
+/// One local slot, already taken, and a project on (fake) GitHub whose Codex cloud launches are
+/// recorded in `launches`.
+fn overflow_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Project) {
+    let (d, mut st, sink, p) = web_fixture();
+    Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
+    let mut config = project_input(&p);
+    config.worker_tools.codex_cloud_env = "frozen".into();
+    let p = st.store.update_project(&p.id, &config).unwrap();
+    {
+        let mut s = st.settings.write().unwrap();
+        s.codex_path = s.claude_path.clone();
+        s.max_workers = 1;
+        s.notifications = false;
+    }
+    let repo = PathBuf::from(p.repo_path.clone().unwrap());
+    git::git(&repo, &["remote", "add", "origin", "https://github.com/org/demo.git"]).unwrap();
+    // As if fetched: GitHub's base is the local base.
+    git::git(&repo, &["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
+    fake_launcher(&cloud::launcher_dir(&st, &p.id, "org/demo", "main"));
+    st.store.create_thread(&p.id, "Busy", "occupied", "claude", "a", None, "read_only", "user").unwrap();
+    (d, st, sink, p)
+}
+
+async fn queued_local(st: &Arc<AppState>, sink: &Sink, p: &Project, title: &str, profile: &str) -> Thread {
+    let mut req = new(p, st, BackendKind::Claude, title);
+    req.profile = profile.into();
+    let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+    assert_eq!((t.status.as_str(), t.cloud), ("queued", false), "{:?}", t.error);
+    assert!(Path::new(t.worktree_path.as_deref().unwrap()).exists());
+    t
+}
+
+fn launches(d: &tempfile::TempDir) -> usize {
+    fs::read_to_string(d.path().join("launches")).map(|s| s.lines().count()).unwrap_or(0)
+}
+
+#[tokio::test]
+async fn full_local_slots_move_new_work_to_codex_cloud() {
+    let (d, st, sink, p) = overflow_fixture();
+    let t = queued_local(&st, &sink, &p, "Overflow", "edit_in_worktree").await;
+
+    // Off by default: the worker keeps waiting for a local slot.
+    assert!(!Settings::default().cloud_overflow);
+    coordinator::start_queued(&st, &sink).await;
+    let waiting = st.store.thread(&t.id).unwrap();
+    assert_eq!((waiting.status.as_str(), waiting.cloud), ("queued", false));
+    assert_eq!(launches(&d), 0);
+
+    st.settings.write().unwrap().cloud_overflow = true;
+    coordinator::start_queued(&st, &sink).await;
+    wait_status(&st, &t.id, &["idle", "failed"]).await;
+    let moved = st.store.thread(&t.id).unwrap();
+    assert_eq!(moved.status, "idle", "{:?}", moved.error);
+    assert!(moved.cloud && moved.backend == "codex" && moved.model.is_none());
+    let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+    assert_eq!(moved.account_id.as_deref(), Some(codex.id.as_str()));
+    // Same worker, same branch: dependents and the coordinator keep following it.
+    assert_eq!((moved.number, &moved.branch, &moved.base), (t.number, &t.branch, &t.base));
+    assert!(moved.worktree_path.is_none());
+    assert!(!Path::new(t.worktree_path.as_deref().unwrap()).exists(), "the untouched local worktree is removed");
+    assert_eq!(launches(&d), 1);
+    assert_eq!(moved.session_id.as_deref(), Some(fs::read_to_string(d.path().join("launches")).unwrap().trim()));
+    let notes = st.store.items(&t.id, None).unwrap();
+    assert!(notes.iter().any(|i| i.text.contains("moved this work to a Codex cloud task")));
+    // Its durable queue entry follows the new runner.
+    let entry = crate::optimization::admission::entry(&st.store, &p.id, &t.id).unwrap().unwrap();
+    assert_eq!(entry.task.owner, codex.id);
+    assert_eq!(entry.task.facts["provider"], "codex");
+    stop_and_wait(&st, &t.id).await;
+}
+
+#[tokio::test]
+async fn unsafe_work_and_full_accounts_stay_local() {
+    let (d, st, sink, p) = overflow_fixture();
+    let read_only = queued_local(&st, &sink, &p, "Read", "read_only").await;
+    let started = queued_local(&st, &sink, &p, "Started", "edit_in_worktree").await;
+    let wt = PathBuf::from(started.worktree_path.clone().unwrap());
+    fs::write(wt.join("b.txt"), "local work").unwrap();
+    git::git(&wt, &["add", "."]).unwrap();
+    git::git(&wt, &["-c", "user.name=W", "-c", "user.email=w@example.invalid", "commit", "-qm", "local"]).unwrap();
+    // A model chosen for the work (set directly: the fixture has no model registry).
+    let pinned = queued_local(&st, &sink, &p, "Pinned", "edit_in_worktree").await;
+    st.store.conn().execute("UPDATE threads SET model='opus' WHERE id=?", [&pinned.id]).unwrap();
+    st.settings.write().unwrap().cloud_overflow = true;
+    coordinator::start_queued(&st, &sink).await;
+    for t in [&read_only, &started, &pinned] {
+        let saved = st.store.thread(&t.id).unwrap();
+        assert_eq!((saved.status.as_str(), saved.cloud), ("queued", false), "{}: {:?}", t.title, saved.error);
+        assert_eq!(saved.worktree_path, t.worktree_path);
+    }
+    assert!(wt.join("b.txt").exists());
+
+    // A local base with commits GitHub doesn't have stays local too.
+    let repo = PathBuf::from(p.repo_path.clone().unwrap());
+    fs::write(repo.join("c.txt"), "unpushed").unwrap();
+    git::git(&repo, &["add", "."]).unwrap();
+    git::git(&repo, &["commit", "-qm", "unpushed base"]).unwrap();
+    st.settings.write().unwrap().cloud_overflow = false;
+    let unpushed = queued_local(&st, &sink, &p, "Unpushed", "edit_in_worktree").await;
+    st.settings.write().unwrap().cloud_overflow = true;
+    coordinator::start_queued(&st, &sink).await;
+    let saved = st.store.thread(&unpushed.id).unwrap();
+    assert_eq!((saved.status.as_str(), saved.cloud), ("queued", false));
+    st.store.delete_thread(&unpushed.id).unwrap();
+    git::git(&repo, &["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
+
+    // No account with room: the per-account cap counts cloud work already waiting.
+    st.settings.write().unwrap().cloud_overflow_limit = 1;
+    let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+    let other = st.store.insert_thread(&p.id, "Cloud", "task", "codex", &codex.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
+    st.store.set_thread_status(&other.id, "working", None).unwrap();
+    st.settings.write().unwrap().cloud_overflow = false;
+    let fresh = queued_local(&st, &sink, &p, "Fresh", "edit_in_worktree").await;
+    st.settings.write().unwrap().cloud_overflow = true;
+    coordinator::start_queued(&st, &sink).await;
+    let saved = st.store.thread(&fresh.id).unwrap();
+    assert_eq!((saved.status.as_str(), saved.cloud), ("queued", false));
+    assert_eq!(launches(&d), 0);
+
+    // Room again: it moves.
+    st.store.set_thread_status(&other.id, "idle", None).unwrap();
+    coordinator::start_queued(&st, &sink).await;
+    wait_status(&st, &fresh.id, &["idle", "failed"]).await;
+    let saved = st.store.thread(&fresh.id).unwrap();
+    assert!(saved.cloud && saved.status == "idle", "{:?}", saved.error);
+    stop_and_wait(&st, &fresh.id).await;
+}
+
+#[tokio::test]
+async fn new_work_is_offered_to_the_cloud_as_soon_as_it_queues() {
+    let (d, st, sink, p) = overflow_fixture();
+    st.settings.write().unwrap().cloud_overflow = true;
+    let t = start_thread(st.clone(), sink.clone(), new(&p, &st, BackendKind::Claude, "Soon")).await.unwrap();
+    // No slot release or heartbeat: the pass started by the spawn moves and launches it.
+    wait_status(&st, &t.id, &["idle", "failed"]).await;
+    let saved = st.store.thread(&t.id).unwrap();
+    assert!(saved.cloud && saved.status == "idle", "{:?}", saved.error);
+    assert_eq!(launches(&d), 1);
+    stop_and_wait(&st, &t.id).await;
+}
+
+#[test]
+fn overflow_settings_default_off_and_keep_everything() {
+    let s = Settings::default();
+    assert!(!s.cloud_overflow);
+    assert_eq!(s.cloud_overflow_limit, overflow::DEFAULT_LIMIT);
+    // A settings file from before this feature keeps Everything exactly.
+    let old: Settings = toml::from_str("auto_approve = \"all\"\nmax_workers = 4\n").unwrap();
+    assert_eq!((old.auto_approve.as_str(), old.max_workers, old.cloud_overflow), ("all", 4, false));
+    let mut bad = Settings::default();
+    bad.cloud_overflow_limit = 0;
+    assert!(bad.validate().is_err());
+}
