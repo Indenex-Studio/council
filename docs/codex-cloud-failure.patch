@@ -1,0 +1,43 @@
+--- a/src-tauri/src/projects/worker.rs
++++ b/src-tauri/src/projects/worker.rs
+@@ -930,4 +930,4 @@
+     Dropped,
+     Stopped,
+-    Failed(String),
++    Failed(super::cloud_failure::CloudFailure),
+ }
+@@ -1161,8 +1161,8 @@
+             }
+             CloudTurn::Stopped => break,
+-            CloudTurn::Failed(m) => {
++            CloudTurn::Failed(cause) => {
+                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
+-                ctx.add("error", &ctx.label.clone(), &m, None, None, None);
+-                ctx.set_status("failed", Some(&m));
++                ctx.add("error", &ctx.label, cause.message(), Some(json!(cause)), None, None);
++                ctx.set_status("failed", Some(cause.message()));
+             }
+         }
+@@ -1447,4 +1447,5 @@
+     let mut done = false;
+     let mut failed = false;
++    let mut failure_cause = None;
+     let mut busy = false;
+     let mut ambiguous = false;
+@@ -1483,4 +1484,5 @@
+                         } else if stream.matched && kind == "turn.failed" && !busy {
+                             failed = true;
++                            failure_cause = super::cloud_failure::classify(&v);
+                         } else {
+                             ambiguous = true;
+@@ -1550,9 +1552,9 @@
+     if failed && !ambiguous && !stream_error(&err) {
+         monitor.last_event = Some(now_ms());
+         monitor.state = "failed".into();
+         monitor.disconnected = true;
+         monitor.stream_generation = None;
+         publish(ctx, monitor)?;
+-        return Ok(Some(CloudTurn::Failed("Codex reported a failed cloud turn. Check the task view for details.".into())));
++        return Ok(Some(CloudTurn::Failed(failure_cause.unwrap_or_default())));
+     }
+     // EOF, transport errors and unrecognised diagnostics are ambiguous.
