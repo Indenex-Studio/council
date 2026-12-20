@@ -35,6 +35,8 @@ The queue checkpoint ends at `4a0a3adf8554890a9f6bf5e7ee7efe1d2acf27c7`. The sep
 
 ## Offline check
 
+The offline harness checks both Git blob IDs and the host's targeted admission calls before generating files. To check a committed tree without building or changing the checkout, run `python3 -B scripts/orchestration-offline.py --check-queue-contracts HEAD`. Omit `HEAD` to check the working files. The historical rollback at `3d4293bb` must fail this check. Update the approved source and blob IDs together only when adopting a superseding contract.
+
 Use an isolated copy on RAM or the designated test volume with the pinned offline dependencies and the frontend Mermaid asset available. The headless harness exercises the real MCP and supervisor paths with fixture transports. It excludes native desktop startup and live provider access.
 
 ```sh
