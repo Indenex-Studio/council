@@ -3,7 +3,7 @@ use scheduler::{Action, Block};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_PROJECTS: usize = 32;
+pub(super) const MAX_PROJECTS: usize = 32;
 const MAX_RESOURCES: usize = 32;
 const LOCAL_SAMPLE_MAX_MS: u64 = 30_000;
 const MAX_REASONS: usize = 16;
@@ -19,7 +19,7 @@ const MAX_BATCH_BYTES: usize = 64 * 1024;
 /// charges each JSON value plus key and string bytes against a 512 KiB profile
 /// and 2 MiB state budget. Maximum nesting is 32 levels.
 pub struct DiscoveryReplay<'a> {
-    key: &'a str,
+    pub(super) key: &'a str,
     state: Value,
 }
 

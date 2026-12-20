@@ -669,7 +669,8 @@ fn local_device_counts_against_the_shared_device_bound() {
 
 fn discovery_profile(digit: &str) -> Value {
     json!({
-        "version": 1, "fingerprint": digit.repeat(64), "complete": true,
+        "version": 1, "catalog_version": discovery::CATALOG_VERSION,
+        "fingerprint": digit.repeat(64), "complete": true,
         "requirements": ["full", "check"], "impact": {"scope":"full_project"},
         "suggestions": {"check":[{"cwd":"private-dir","argv":["npm", "run", "check"]}]}
     })

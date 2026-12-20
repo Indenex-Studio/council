@@ -15,6 +15,8 @@ use std::{
 };
 
 const VERSION: u64 = 1;
+/// Bump when detection or recommendations change, independently of the profile format.
+pub const CATALOG_VERSION: u64 = 2;
 const MAX_DEPTH: usize = 6;
 const MAX_DIRS: usize = 128;
 const MAX_ENTRIES: usize = 4096;
@@ -458,6 +460,7 @@ type Recipe = (String, Vec<&'static str>);
 #[derive(Default)]
 struct Profile {
     stack: Labels,
+    frameworks: Labels,
     requirements: Labels,
     caches: Labels,
     unknowns: Labels,
@@ -642,6 +645,7 @@ impl Profile {
                         "javascript",
                         "svelte",
                         "tauri",
+                        "astro",
                         "dotnet",
                         "csharp",
                         "godot",
@@ -714,7 +718,7 @@ impl Profile {
         }
     }
 
-    fn javascript(&mut self, scan: &Scan) {
+    fn javascript(&mut self, scan: &Scan, catalog: u64) {
         let locks: BTreeMap<_, _> = scan
             .inputs
             .iter()
@@ -743,13 +747,20 @@ impl Profile {
                 let Some(deps) = pkg[section].as_object() else {
                     continue;
                 };
-                for (dep, stack) in [
-                    ("typescript", "typescript"),
-                    ("svelte", "svelte"),
-                    ("@tauri-apps/api", "tauri"),
+                if deps.contains_key("typescript") {
+                    self.stack.insert("typescript");
+                }
+                for (since, dep, framework) in [
+                    (1, "svelte", "svelte"),
+                    (1, "@tauri-apps/api", "tauri"),
+                    (2, "astro", "astro"),
                 ] {
-                    if deps.contains_key(dep) {
-                        self.stack.insert(stack);
+                    if since <= catalog && deps.contains_key(dep) {
+                        self.stack.insert(framework);
+                        self.frameworks.insert(framework);
+                        if framework == "astro" && !pkg["scripts"]["build"].is_string() {
+                            self.builds.insert((dir.clone(), vec!["astro", "build"]));
+                        }
                     }
                 }
                 for (target, manifest) in &self.nodes {
@@ -824,6 +835,10 @@ fn recipes(items: BTreeSet<Recipe>) -> Vec<Value> {
 /// Root-only `.council/optimization.json` may add known labels, e.g.
 /// `{"version":1,"stack":["python"],"requirements":["integration"]}`.
 pub fn discover(root: &Path) -> Value {
+    discover_with_catalog(root, CATALOG_VERSION)
+}
+
+fn discover_with_catalog(root: &Path, catalog: u64) -> Value {
     let mut scan = Scan::run(root);
     let mut profile = Profile::default();
     profile.requirements.insert("full");
@@ -836,7 +851,10 @@ pub fn discover(root: &Path) -> Value {
     for (path, kind, data) in &scan.inputs {
         profile.inspect(path, *kind, data);
     }
-    profile.javascript(&scan);
+    profile.javascript(&scan, catalog);
+    if profile.frameworks.is_empty() && !profile.nodes.is_empty() {
+        profile.frameworks.insert("unknown");
+    }
     profile.local_edges(&scan);
     if !profile.edges.is_empty() {
         profile
@@ -890,7 +908,9 @@ pub fn discover(root: &Path) -> Value {
         .map(|(from, to)| json!({"from":from,"to":to}))
         .collect();
     json!({
-        "version": VERSION, "fingerprint": format!("{:x}",hash.finalize()),
+        "version": VERSION, "catalog_version": catalog,
+        "javascript_frameworks": profile.frameworks,
+        "fingerprint": format!("{:x}",hash.finalize()),
         "manifest_fingerprint": manifests, "ci_fingerprint": ci,
         "complete": scan.gaps.is_empty(),
         "stack": profile.stack, "source_signals":scan.sources, "requirements": profile.requirements,
@@ -911,30 +931,66 @@ pub fn discover(root: &Path) -> Value {
     })
 }
 
-/// One project at a time. Ask with `Active(None)` before doing I/O, then pass
-/// the result of `discover` as `Active(Some(&profile))`.
+/// Use `Catalog` for active, available projects on a catalog pass. Use
+/// `Active(None)` for a fresh input check regardless of catalog age. On
+/// `discover`, return the result via `Active(Some(&profile))`.
+#[derive(Clone, Copy)]
 pub enum Refresh<'a> {
     Inactive,
     Offline,
+    Catalog,
     Active(Option<&'a Value>),
     Rollback,
 }
 
-fn identity(profile: &Value) -> Option<(u64, &str)> {
+#[derive(Clone, Copy, PartialEq)]
+struct Identity<'a> {
+    version: u64,
+    catalog: u64,
+    digest: &'a str,
+}
+
+impl Identity<'_> {
+    fn newer(self) -> bool {
+        self.version > VERSION || self.catalog > CATALOG_VERSION
+    }
+
+    fn current(self) -> bool {
+        self.version == VERSION && self.catalog == CATALOG_VERSION
+    }
+}
+
+fn identity(profile: &Value) -> Option<Identity<'_>> {
     let version = profile["version"].as_u64()?;
+    // The initial catalog predates the explicit catalog field.
+    let catalog = match profile.get("catalog_version") {
+        None => 1,
+        Some(value) => value.as_u64()?,
+    };
     let digest = profile["fingerprint"].as_str()?;
-    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then_some((version, digest))
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(Identity {
+        version,
+        catalog,
+        digest,
+    })
 }
 
 /// Pure, per-project refresh decision. Start with null or an object and persist
 /// the returned `state` atomically on adopt, refresh or rollback. Resume by
 /// passing that state back. Only `profile`, `previous` and `held` are managed.
 /// User `overrides` and other caller fields stay separate and unchanged.
-/// Rollback holds the rejected (version, fingerprint) until inputs or version change.
+/// Rollback holds the rejected format, catalog and fingerprint together.
 pub fn refresh_decision(saved: &Value, event: Refresh<'_>) -> Value {
-    let keep =
-        |action: &str, reason: &str| json!({"action":action, "reason":reason, "state":saved});
+    let mut result = decide(saved, event);
+    if result.get("state").is_none() {
+        result["state"] = saved.clone();
+    }
+    result
+}
+
+// Leave state out of unchanged decisions so a catalog pass doesn't copy profiles.
+fn decide(saved: &Value, event: Refresh<'_>) -> Value {
+    let keep = |action: &str, reason: &str| json!({"action":action, "reason":reason});
     if !saved.is_null() && !saved.is_object() {
         return keep("defer", "invalid saved state");
     }
@@ -943,25 +999,32 @@ pub fn refresh_decision(saved: &Value, event: Refresh<'_>) -> Value {
     if !current.is_null() && old.is_none() {
         return keep("defer", "invalid saved profile");
     }
-    if old.is_some_and(|(version, _)| version > VERSION) {
+    if old.is_some_and(Identity::newer) {
         return keep("defer", "newer saved version");
     }
 
+    let held = identity(&saved["held"]);
     let candidate = match event {
         Refresh::Inactive => return keep("defer", "inactive"),
         Refresh::Offline => return keep("defer", "offline"),
+        Refresh::Catalog if held.is_some_and(Identity::current) => {
+            return keep("unchanged", "rollback hold");
+        }
+        Refresh::Catalog if old.is_some_and(Identity::current) => {
+            return keep("unchanged", "catalog current");
+        }
+        Refresh::Catalog => return keep("discover", "missing or outdated profile"),
         Refresh::Active(None) => return keep("discover", "active and available"),
         Refresh::Active(Some(profile)) => profile,
         Refresh::Rollback => {
-            let (Some((version, fingerprint)), Some(previous)) = (old, saved.get("previous"))
-            else {
+            let (Some(key), Some(previous)) = (old, saved.get("previous")) else {
                 return keep("unchanged", "no rollback checkpoint");
             };
-            if !previous.is_null() && !identity(previous).is_some_and(|(v, _)| v <= VERSION) {
+            if !previous.is_null() && !identity(previous).is_some_and(|id| !id.newer()) {
                 return keep("defer", "invalid rollback checkpoint");
             }
             let mut state = saved.clone();
-            state["held"] = json!({"version":version, "fingerprint":fingerprint});
+            state["held"] = json!({"version":key.version, "catalog_version":key.catalog, "fingerprint":key.digest});
             if let Some(fields) = state.as_object_mut() {
                 let restored = fields.remove("previous").unwrap_or_default();
                 fields.insert("profile".into(), restored);
@@ -972,21 +1035,22 @@ pub fn refresh_decision(saved: &Value, event: Refresh<'_>) -> Value {
     let Some(key) = identity(candidate) else {
         return keep("defer", "invalid discovery result");
     };
-    if key.0 != VERSION {
+    if !key.current() {
         return keep("defer", "unsupported discovery version");
     }
     if candidate["complete"] != true {
         return keep("defer", "incomplete discovery");
     }
-    if identity(&saved["held"]) == Some(key) {
+    if held == Some(key) {
         return keep("unchanged", "rollback hold");
     }
     if old == Some(key) {
-        return keep("unchanged", "same version and fingerprint");
+        return keep("unchanged", "same versions and fingerprint");
     }
     let (action, reason) = match old {
         None => ("adopt", "first discovery"),
-        Some((v, _)) if v != VERSION => ("refresh", "version changed"),
+        Some(id) if id.version != VERSION => ("refresh", "version changed"),
+        Some(id) if id.catalog != CATALOG_VERSION => ("refresh", "catalog changed"),
         _ => ("refresh", "fingerprint changed"),
     };
     let mut state = saved.clone();
@@ -994,6 +1058,41 @@ pub fn refresh_decision(saved: &Value, event: Refresh<'_>) -> Value {
     state["profile"] = candidate.clone();
     state["held"] = Value::Null;
     json!({"action":action,"reason":reason,"state":state})
+}
+
+const MAX_REFRESH_PAGE: usize = 16;
+
+/// Pure rollout over a stable, caller-ordered project list. Start with a null
+/// cursor. Visit at most min(limit, 16) rows, including deferred and unchanged
+/// ones. A new catalog or format restarts the pass. Only writes include `state`.
+/// Finish requested discoveries against the latest saved state before committing
+/// the page and its `next` cursor together. Null `next` ends the pass. Revisit
+/// deferred rows on activation or the next pass. Restart if list order changes.
+pub fn refresh_page(rows: &[(&Value, Refresh<'_>)], cursor: &Value, limit: usize) -> Value {
+    let start = if cursor["version"] == VERSION && cursor["catalog_version"] == CATALOG_VERSION {
+        cursor["offset"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+    } else {
+        0
+    }
+    .min(rows.len());
+    let end = start
+        .saturating_add(limit.min(MAX_REFRESH_PAGE))
+        .min(rows.len());
+    let mut decisions = Vec::with_capacity(end - start);
+    for (i, &(saved, event)) in rows[start..end].iter().enumerate() {
+        let mut decision = decide(saved, event);
+        decision["index"] = json!(start + i);
+        decisions.push(decision);
+    }
+    let next = (end < rows.len()).then(|| {
+        json!({
+            "version":VERSION, "catalog_version":CATALOG_VERSION, "offset":end
+        })
+    });
+    json!({"decisions":decisions,"next":next})
 }
 #[cfg(test)]
 mod tests {
@@ -1435,5 +1534,187 @@ mod tests {
             assert_eq!(result["state"], saved);
             f.put(file, "{}");
         }
+    }
+
+    #[test]
+    fn catalog_alone_recognizes_existing_framework_and_rollback_holds() {
+        let f = Fixture::new();
+        f.put(
+            "package.json",
+            r#"{"dependencies":{"astro":"^5"},"scripts":{"test":"ignored"}}"#,
+        );
+        f.put("package-lock.json", "{}");
+        let old = discover_with_catalog(&f.0, 1);
+        assert_eq!(old["javascript_frameworks"], json!(["unknown"]));
+        assert_eq!(old["suggestions"]["build"], json!([]));
+        let saved = json!({"profile":old, "overrides":{"build":"manual","extra":["audit"]}});
+        assert_eq!(
+            refresh_decision(&saved, Refresh::Catalog)["action"],
+            "discover"
+        );
+
+        // Same checkout, no new hints, no new source or manifest, same format.
+        let updated = discover(&f.0);
+        for key in [
+            "version",
+            "manifest_fingerprint",
+            "ci_fingerprint",
+            "fingerprint",
+            "usage",
+        ] {
+            assert_eq!(old[key], updated[key], "{key}");
+        }
+        assert_ne!(updated["catalog_version"], old["catalog_version"]);
+        assert_eq!(updated["javascript_frameworks"], json!(["astro"]));
+        assert_eq!(
+            updated["suggestions"]["build"],
+            json!([{"cwd":".","argv":["astro","build"]}])
+        );
+        assert_eq!(old["suggestions"]["check"], updated["suggestions"]["check"]);
+        let result = refresh_decision(&saved, Refresh::Active(Some(&updated)));
+        assert_eq!(result["action"], "refresh");
+        assert_eq!(result["reason"], "catalog changed");
+        let mut adopted = result["state"].clone();
+        assert_eq!(adopted["profile"], updated);
+        assert_eq!(adopted["overrides"], saved["overrides"]);
+        for event in [Refresh::Catalog, Refresh::Active(Some(&updated))] {
+            let replay = refresh_decision(&adopted, event);
+            assert_eq!(replay["action"], "unchanged");
+            assert_eq!(replay["state"], adopted);
+        }
+        adopted["overrides"]["build"] = json!("edited");
+        let rollback = refresh_decision(&adopted, Refresh::Rollback);
+        let restored = &rollback["state"];
+        assert_eq!(restored["profile"], old);
+        assert_eq!(restored["overrides"], adopted["overrides"]);
+        for event in [
+            Refresh::Catalog,
+            Refresh::Active(Some(&updated)),
+            Refresh::Rollback,
+        ] {
+            let replay = refresh_decision(restored, event);
+            assert_eq!(replay["action"], "unchanged");
+            assert_eq!(replay["state"], *restored);
+        }
+        // An earlier hold for these exact input bytes cannot suppress a new adapter.
+        let held_old = json!({"held":old, "profile":null});
+        assert_eq!(
+            refresh_decision(&held_old, Refresh::Catalog)["action"],
+            "discover"
+        );
+        assert_eq!(
+            refresh_decision(&held_old, Refresh::Active(Some(&updated)))["action"],
+            "adopt"
+        );
+    }
+
+    #[test]
+    fn pre_catalog_profiles_are_stale_and_newer_catalogs_are_protected() {
+        let f = Fixture::new();
+        f.put("go.mod", "module demo");
+        let profile = discover(&f.0);
+        let mut saved = json!({"profile":profile});
+        saved["profile"]
+            .as_object_mut()
+            .unwrap()
+            .remove("catalog_version");
+        assert_eq!(
+            refresh_decision(&saved, Refresh::Catalog)["action"],
+            "discover"
+        );
+        assert_eq!(
+            refresh_decision(&saved, Refresh::Active(Some(&profile)))["reason"],
+            "catalog changed"
+        );
+        saved["profile"]["catalog_version"] = json!(CATALOG_VERSION + 1);
+        for event in [Refresh::Catalog, Refresh::Active(Some(&profile))] {
+            let result = refresh_decision(&saved, event);
+            assert_eq!(result["action"], "defer");
+            assert_eq!(result["state"], saved);
+        }
+    }
+
+    #[test]
+    fn rollout_resumes_past_deferred_rows_and_writes_each_upgrade_once() {
+        let f = Fixture::new();
+        f.put("package.json", r#"{"dependencies":{"astro":"^5"}}"#);
+        let saved =
+            json!({"profile":discover_with_catalog(&f.0, 1), "overrides":{"build":"manual"}});
+        let current = discover(&f.0);
+        let mut rows = [
+            (&saved, Refresh::Inactive),
+            (&saved, Refresh::Offline),
+            (&saved, Refresh::Catalog),
+        ];
+        let first = refresh_page(&rows, &Value::Null, 2);
+        assert_eq!(
+            first["decisions"],
+            json!([
+                {"index":0,"action":"defer","reason":"inactive"},
+                {"index":1,"action":"defer","reason":"offline"}
+            ])
+        );
+        let cursor: Value = serde_json::from_str(&first["next"].to_string()).unwrap();
+        let pending = refresh_page(&rows, &cursor, 2);
+        assert_eq!(pending["decisions"][0]["index"], 2);
+        assert_eq!(pending["decisions"][0]["action"], "discover");
+        assert!(pending["next"].is_null());
+
+        // A user edit between planning and adoption must win.
+        let mut edited = saved.clone();
+        edited["overrides"]["build"] = json!("edited");
+        rows[2] = (&edited, Refresh::Active(Some(&current)));
+        let completed = refresh_page(&rows, &cursor, 2);
+        let applied = &completed["decisions"][0];
+        assert_eq!(applied["action"], "refresh");
+        assert_eq!(applied["state"]["overrides"], edited["overrides"]);
+        rows[2] = (&applied["state"], Refresh::Catalog);
+
+        // Deferred projects become eligible later. Replaying the adopted
+        // project requires neither a write nor another discovery.
+        rows[0].1 = Refresh::Catalog;
+        rows[1].1 = Refresh::Catalog;
+        let retry = refresh_page(&rows, &Value::Null, 3);
+        for (i, row) in rows.iter_mut().enumerate().take(2) {
+            assert_eq!(retry["decisions"][i]["action"], "discover");
+            row.1 = Refresh::Active(Some(&current));
+        }
+        let catch_up = refresh_page(&rows, &Value::Null, 3);
+        assert_eq!(catch_up["decisions"][2]["action"], "unchanged");
+        assert!(catch_up["decisions"][2].get("state").is_none());
+        for (i, row) in rows.iter_mut().enumerate().take(2) {
+            let upgraded = &catch_up["decisions"][i]["state"];
+            assert_eq!(upgraded["profile"], current);
+            assert_eq!(upgraded["overrides"], saved["overrides"]);
+            *row = (upgraded, Refresh::Catalog);
+        }
+        let replay = refresh_page(&rows, &Value::Null, 3);
+        for result in replay["decisions"].as_array().unwrap() {
+            assert_eq!(result["action"], "unchanged");
+            assert!(result.get("state").is_none());
+        }
+    }
+
+    #[test]
+    fn rollout_hard_cap_and_cursor_are_catalog_scoped() {
+        let rows = [(&Value::Null, Refresh::Catalog); MAX_REFRESH_PAGE + 1];
+        let first = refresh_page(&rows, &Value::Null, usize::MAX);
+        assert_eq!(
+            first["decisions"].as_array().unwrap().len(),
+            MAX_REFRESH_PAGE
+        );
+        let last = refresh_page(&rows, &first["next"], usize::MAX);
+        assert_eq!(last["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(last["decisions"][0]["index"], MAX_REFRESH_PAGE);
+        assert!(last["next"].is_null());
+        let mut stale = first["next"].clone();
+        stale["catalog_version"] = json!(CATALOG_VERSION - 1);
+        let restarted = refresh_page(&rows, &stale, 1);
+        assert_eq!(restarted["decisions"][0]["index"], 0);
+        assert_eq!(
+            refresh_page(&[], &first["next"], 1),
+            json!({"decisions":[],"next":null})
+        );
+        assert_eq!(refresh_page(&rows, &Value::Null, 0)["decisions"], json!([]));
     }
 }
