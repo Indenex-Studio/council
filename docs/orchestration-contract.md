@@ -1,6 +1,8 @@
 # Native orchestration integration
 
-## Candidate inputs
+This contract describes T292 at `77d55a88fb5d9971dbff43cd76496913fe827c04`, which carries the Studio T234 tree (`3055e62015bcd7686d7fac1fcbf95819ca726515`) on v0.1.48. The original integration inputs and offline results below are historical. The examples are independent. Replace the sample IDs, review hash and expiry with verified values.
+
+## Original candidate inputs
 
 Studio main was v0.1.46 at `6e9e121435fa98126f341ca1e4dcf2f07d52d0b8`. The integration started on T191 at `10a307a8d25ba5bfd580099c9eab900c1f469fd7`. All four Studio tips were checked against GitHub before incorporation.
 
@@ -11,7 +13,7 @@ Studio main was v0.1.46 at `6e9e121435fa98126f341ca1e4dcf2f07d52d0b8`. The integ
 | T194 | `2fd6fc268cda68232c7b6944cfc6fe669d87b714` | [Benchmark](orchestration-bench.md) |
 | T195 | `c14a8a63a788406a820a2c33d879bfb8b2c71f37` | [Desktop controls](../src/lib/orchestration.ts) |
 
-The linked sibling documents describe isolated components. The behavior below applies to this candidate.
+The linked documents describe the individual components. For launch and review requests, use the [MCP tool schemas](../src-tauri/src/mcp/tools.rs) and [desktop commands](../src-tauri/src/commands.rs) at this revision.
 
 ## Configure and undo
 
@@ -24,10 +26,10 @@ Unconfigured projects keep their existing backend, account, CLI defaults and wor
 {"input":{"scope":"project","project_id":"PROJECT_ID","policy":{"max_parallel":2,"max_retries":1}}}
 ```
 
-3. For routing, preview an account with `orchestration_preview`. This example needs a current, subscription-covered model with the requested capability and effort. The example IDs are placeholders.
+3. To preview a draft Codex project policy with `orchestration_preview`, set `preview_kind:"policy"`. This example needs a current, subscription-covered model on the selected account. The preview uses local execution because it requests role effort. Saving the policy would also affect Codex cloud workers in this project and block their launch.
 
 ```json
-{"input":{"scope":"project","project_id":"PROJECT_ID","provider":"codex","account_id":"ACCOUNT_ID","policy":{"profile":"balanced","role_defaults":{"worker":{"effort":"medium"},"reviewer":{"effort":"high"}},"cross_provider_review":"require","max_parallel":2,"max_retries":1}}}
+{"input":{"scope":"project","project_id":"PROJECT_ID","provider":"codex","account_id":"ACCOUNT_ID","cloud":false,"preview_kind":"policy","policy":{"profile":"balanced","role_defaults":{"worker":{"effort":"medium"},"reviewer":{"effort":"high"}},"cross_provider_review":"require","max_parallel":2,"max_retries":1}}}
 ```
 
 4. Check the returned status, model, effort and reason. Save the desired scope only after reviewing its effects. A provider on a project or agent input qualifies that override. For an exact pin include both `model` and `pinned:true`. A blocked preview never authorizes a launch.
@@ -35,40 +37,139 @@ Unconfigured projects keep their existing backend, account, CLI defaults and wor
 
 ## Desktop IPC
 
-All commands except `orchestration_migration_preview` accept one `{input: Value}` argument. Errors reject with a message. Scope is global, provider (requires provider), project (requires project_id) or agent (requires thread_id, including chat seat IDs). Provider is claude or codex. The local bridge has no Remote endpoint.
+The `orchestration_*` commands accept one `{input: Value}` argument. Errors reject with a message. Scope is global, provider (requires provider), project (requires project_id) or agent (requires thread_id, including chat seat IDs). Provider is claude or codex. The local bridge has no Remote endpoint.
 
-- `orchestration_get` returns `{policy,models,usage,agents,benchmark,supported_policy_fields}`. Policy is the stored override at that key. Destination reads include provider, account_id, project_id and, for switches, thread_id. The additional `constraints` result contains inherited pins, intersected allow lists and cumulative denials. Incompatible destinations reject the read. Both pickers wait for the current read and any pending preview before enabling submission. Models and usage carry account_id. The benchmark is the normalized T194 checked-in offline baseline through `bench::report`. It does not measure the user's projects.
+- `orchestration_get` returns `{policy,models,usage,agents,benchmark,supported_policy_fields,cloud,inherited_effort,constraints}`. Policy is the stored override at that key. Destination reads include provider, account_id, project_id and, for switches, thread_id. The `constraints` object contains inherited pins, intersected allow lists and cumulative denials. Incompatible destinations reject the read. Both pickers wait for the current read and any pending preview before enabling submission. Models and usage carry account_id. The benchmark is the normalized T194 checked-in offline baseline through `bench::report`. It does not measure the user's projects.
 - `orchestration_set` replaces the complete override using input.policy and returns the same shape. Supported fields are profile, provider, account_id, model, effort, speed, pinned, preferred, fallbacks, allowed, denied, role_defaults, cross_provider_review, max_parallel, provider_caps and max_retries. Roles are coordinator, worker and reviewer. Each accepts model and effort. Independent review is off, prefer or require. Parallelism is 0–64. Retries are nonnegative integers.
-- `orchestration_preview` takes provider, optional account_id, scope and optional policy. Selected results include `{status,account_id,provider,model,effort,speed,reason}`. With an account and a project or agent scope, the worker picker sends only explicit choices layered over stored constraints. For visual work it also sends `task:{"visual":true}`, matching the creation request’s visual flag. The routing editor sends `preview_kind:"policy"` for project and agent scopes to simulate the draft override. Unpinned preferences can yield an eligible fallback without changing the draft. Pins and explicit worker choices stay exact. Omitting a model on a destination preview requests that destination’s defaults. Without a destination, a current agent preview can use its stored thread model. No registry or usage rows from the caller are trusted. Use account_id for an account-specific preview. Automatic routing needs a specified or inferred account. It never combines multiple accounts into a provider-wide model list. New worker choices are checked automatically after account, model, effort, transport or visual changes. Start waits for the current result. A project launch preview that resolves to a CLI default without a model or effort returns `status:"unverified"`, the destination account and provider, null model and effort, and standard speed. This permits the unchanged default without claiming verified coverage. Policy failures remain blocked. Launch rechecks the actual account.
-- `orchestration_migration_preview` takes `{projectId}` and returns a read-only report of that project's saved choices and current routes. Only the main window can call it. Open it from Settings → Model routing → Migration preview. It saves nothing and calls no provider.
-- Agent rows include thread_id, project_id, account_id, provider, generation, requested_model, confirmed_model, effort, speed and reason. confirmed_effort is optional. The request is the selection sent to the adapter. Confirmation requires a matching runner event. Generation changes isolate stale updates. The latest run per existing seat or thread is shown.
+- `orchestration_preview` takes provider, optional account_id, scope and optional policy. Selected results include `{status,account_id,provider,model,effort,speed,effort_source,reason}`. With an account and a project or agent scope, the worker picker sends only explicit choices layered over stored constraints. For visual work it also sends `task:{"visual":true}`, matching the creation request’s visual flag. The routing editor sends `preview_kind:"policy"` for project and agent scopes to simulate the draft override. Unpinned preferences can yield an eligible fallback without changing the draft. Pins and explicit worker choices stay exact. Omitting a model on a destination preview requests that destination’s defaults. Without a destination, a current agent preview can use its stored thread model. No registry or usage rows from the caller are trusted. Use account_id for an account-specific preview. Automatic routing needs a specified or inferred account. It never combines multiple accounts into a provider-wide model list. New worker choices are checked automatically after account, model, effort, transport or visual changes. Start waits for the current result. A project launch preview that resolves to a CLI default without a model or effort returns `status:"unverified"`, the destination account and provider, null model and effort, and standard speed. This permits the unchanged default without claiming verified coverage. Policy failures remain blocked. Launch rechecks the actual account.
+- Agent rows show the latest recorded run per existing seat or thread, with `thread_id`, `project_id`, `account_id`, `provider`, `generation`, `requested_model`, `confirmed_model`, `effort`, optional `confirmed_effort`, `speed` and `reason`. See [Model confirmation](#model-confirmation).
 - Usage contains the newest 128 observations per account plus the last numeric observation for each quota window if older. The routing freshness cutoff is 15 minutes. Percentages, weekly balances, millisecond resets and input/output tokens remain null when missing. Token basis is turn or session_total. Never sum session totals. The policy adapter combines fresh short and weekly windows for the chosen account. Token-only events cannot erase a quota hold. An undated turn failure retains the latest known reset. Recovery requires the dated hold to have elapsed, a fresh healthy reading with a future reset on that account and no other active exhausted window.
 
-## Launch and dispatch
+## Routing and fallback
 
-Global, provider, project and agent overrides apply in that order. Within project and agent scopes, qualified overrides follow unqualified ones. Role defaults apply within each layer. Allow lists intersect and denials accumulate. Account and provider restrictions constrain all later choices. A pin locks only the selectors supplied in its layer. Incompatible pins block launch. Existing explicit thread models are exact requests. Scoped models without a pin are preferences. An opted-in profile, model, preference list, applicable role or review setting, or a classified delegated task invokes `policy::route`. Legacy selectors remain available for existing projects. A blocked policy decision stops launch. No retry chooses a substitute for a refused pin.
+Global, provider, project and agent overrides apply in that order. Within project and agent scopes, qualified overrides follow unqualified ones. Role defaults apply within each layer. Allow lists intersect and denials accumulate. Account and provider restrictions constrain all later choices. A pin locks only supplied selectors. Incompatible pins block launch. Agent controls also apply to Ask and group seats.
 
-A named backend restricts the provider. A named account fixes the destination even when no backend was supplied. An unqualified project or global policy provider also restricts delegation. For flexible delegation the adapter qualifies candidates against their provider settings and uses the policy to rank eligible finalists. It tries the existing picker first, then other eligible accounts of that provider for flexible requests. Only one independently qualified finalist per provider reaches the cross-provider ranking. The coordinator alone can use `spawn_worker`. Agent controls also apply to Ask and group seats. An already running process keeps its launch settings.
+The [router](../src-tauri/src/orchestration/routing.rs) uses policy for new explicit model requests, routing profiles, model or effort choices, preference lists, allow or deny lists, applicable role or review settings and classified tasks. With no routing requirement, existing CLI defaults remain available. A blocked decision stops launch.
 
-Worker creation commits the thread, task facts, routing provenance and explicit launch constraints together. Legacy model reuse requires an actual stored local session on the same account, provider and model, with no managed creation, changed selection or previous routed effort. Queue state and generation numbers never qualify. The worker checks current evidence before CLI discovery, at reservation and again before launching a process. A revocation after reservation can consume a generation but blocks the process. Read the unqualified agent scope by sending `{"scope":"agent","thread_id":"THREAD_ID"}`. The desktop operator can release delegated constraints there with `orchestration_set` and `policy:{}`. A qualified override cannot clear that layer. Switching can then replace the explicit thread model. Previously discarded constraints from builds before this fix cannot be reconstructed. A switch prepares the destination before stopping the old process. Changing the stored runner and claiming its generation share a transaction. A rejected claim preserves the prior session ID. A process failure after a successful claim is a new run failure.
+The [policy](../src-tauri/src/orchestration/policy.rs) ranks eligible candidates by predicted time band, review independence and allowance before considering the unpinned `model`, `preferred` and `fallbacks` in that order. Other eligible models can still win. An unpinned effort can adjust to meet task and model requirements. Council selects any fallback before launch. It never retries a refused pin with a substitute, switches a failed cloud launch to local execution or falls back to paid usage.
 
-Claude uses --model and --effort. Codex uses model and config.model_reasoning_effort on thread/start and thread/resume, or -m and a TOML -c override for exec. Standard requests no acceleration. Fast and Fable are disabled. Existing Codex cloud creation accepts -m. An existing cloud task keeps its initial model. Effort overrides and model changes on reconnect are refused. For a Codex cloud creation preview or catalog read pass `cloud:true` alongside the scope. The backend also reads the actual transport from existing threads. A routed cloud selection returns null effort with a provider-managed reason. Explicit effort, inherited effort and role effort block before creation. A model pin remains exact. New thread uses the same effective destination for catalog, preview and creation. Codex starts with the project cloud default when the project has a GitHub repository. Visual work and Claude use local transport. The worker's explicit toggle takes precedence. Policy previews can select a transport independently without changing the launch default. A project read without an explicit transport uses the persisted default. A selected cloud preview reports `effort_source:"provider_managed"`. A change of destination invalidates pending reads and previews. Same-backend, same-account switches can resume. A change of account starts a fresh session with task, decisions, tests, issues and file evidence.
+## Worker launch controls
 
-The worker creation request accepts `orchestration_task`. MCP exposes its fields directly alongside model, pinned, effort and speed. Example metadata for a read-only review follows.
+The desktop `thread_create` command takes a `req` object with `project_id`, `title`, `task`, `account_id` and permission `profile`. Optional controls include `model`, `effort`, `speed`, `cloud`, `visual`, `device`, `issue` and nested `orchestration_task`. Omitting `cloud` on this command means local execution.
+
+Only the coordinator can call MCP `spawn_worker`. Pass `title` and `task` plus any launch controls and task metadata as **top-level arguments**. Unknown fields are rejected.
+
+- `backend` and its alias `provider` accept `claude` or `codex` and must agree if both are supplied. `account` fixes the destination by ID or unambiguous case-insensitive name. A provider alone still allows another eligible account of that provider. Global and project restrictions still apply.
+- Without a provider or account restriction, explicit `cloud:true` selects Codex and an unclassified legacy request otherwise defaults to Claude. Flexible routing tries the usual account picker first, then other eligible accounts, and ranks at most one qualified candidate per provider.
+- `model`, `effort` and `speed` are exact launch choices even with `pinned:false`. `pinned:true` requires a supplied selector and can lock just the provider or account. Omitted fields stay open to defaults. Only `standard` speed is accepted. It requests no acceleration. Fast, `auto` as a model ID and IDs containing `fable` are disabled.
+- `permission_profile` defaults to `edit_in_worktree`. Set `cloud:false` explicitly for reviews, graphical work or local tools. Both clouds require a GitHub repository and reject `read_only` and visual work.
+- For local work, `device` selects a named computer or `"this"` instead of the configured default. `start_from_branch` can continue from a pushed branch. Both clouds launch from the project base. `issue` takes a positive GitHub issue number.
+
+[New thread](../src/views/NewThread.svelte) and MCP share the project’s per-provider defaults, `cloud_default` for Codex and `claude_cloud_default` for Claude. MCP uses the chosen backend’s default when `cloud` is omitted. New thread starts visual work locally and sends the selected transport explicitly. Invalid cloud choices block Start. For project catalog reads and previews, pass `cloud` alongside the scope. [IPC](../src-tauri/src/orchestration/ipc.rs) forces visual previews local and infers a cloud default only with a configured GitHub repository. Agent reads use the existing thread’s transport. Changing the preview transport leaves the project default alone.
+
+### Local workers
+
+| Adapter | Model and effort controls | Accepted effort names |
+| --- | --- | --- |
+| [Claude Code](../src-tauri/src/backends/claude.rs) | `--model` and `--effort` | `low`, `medium`, `high`, `max` |
+| [Codex](../src-tauri/src/backends/codex.rs) | `model` and `config.model_reasoning_effort` on `thread/start` and `thread/resume`, or `-m` and a TOML override such as `-c model_reasoning_effort="high"` on exec | `low`, `medium`, `high`, `xhigh` |
+
+The model must support the chosen effort. For example, this local MCP request requires coverage for the exact Codex model and support for high effort.
 
 ```json
-{"task_kind":"review","review_of":"WORKER_ID","dependencies":["PREREQUISITE_ID"],"risk":"high","acceptance":"Reproduce the reported failure and verify recovery","max_retries":0}
+{"title":"Check parser","task":"Run the parser regression and report the result.","provider":"codex","account":"ACCOUNT_ID","cloud":false,"model":"DISCOVERED_ID","effort":"high","speed":"standard","pinned":true}
 ```
 
-Other task fields include files, complexity, blocking and context_tokens. IDs must reference workers in the same project. Reviews require a local read-only worker. Only Council's done status satisfies a prerequisite. The planner checks declared paths, active reservations, transitive dependencies, profile limits and failed attempts. Unknown writable scope reserves the tree. Declared paths are scheduling inputs and grant no permissions. The queue scans in existing order, replans each candidate, and rechecks under the worker registration lock. New turns on idle sessions reacquire capacity. Failures count against retries. No automatic retry loop was added. Local workers remain subject to Council's existing cap. Project snapshots include active cloud tasks too.
+A local switch on the same backend and account can resume. If Codex app-server rejects a local resume, Council can warn and start a fresh thread with the same launch settings. Changing account starts a fresh session with task, decisions, tests, issues and file evidence.
+
+### Cloud workers
+
+Both clouds use provider-managed effort. An explicit, inherited or applicable role effort blocks launch. Cloud workers receive the brief, project instructions and house rules. Keep them safe to share. The workers cannot use Council tools or local apps.
+
+**Codex cloud** accepts `edit_in_worktree` or `edit_and_push`. [Creation](../src-tauri/src/projects/worker.rs) uses `codex exec --cloud --json [--env ENV] [-m MODEL] BRIEF`. The project’s optional `codex_cloud_env` supplies the environment. An explicit model needs separate Codex cloud coverage. Routing still requires a qualifying supported effort, even though the adapter sends no effort override. A selected cloud preview returns `effort:null` and `effort_source:"provider_managed"`.
+
+```json
+{"title":"Fix parser","task":"Fix the parser and run its regression tests.","backend":"codex","cloud":true,"model":"DISCOVERED_ID"}
+```
+
+An explicit follow-up uses `codex exec resume --cloud --json [--env ENV] ID MESSAGE`. Council retains the original requested model or provider default. It rechecks the account, binding, route and applicable cloud coverage before dispatch, including retries. Resume takes no model override. A reported model cannot replace the original request.
+
+**Claude cloud** (Claude Code on the web) supports branch work from the configured GitHub base with `edit_in_worktree` only. It needs GitHub features enabled, a signed-in Claude subscription account below its usage limit, CLI support and web access to the repository. Omit `device`, `start_from_branch`, `model`, `effort` and `speed` (even explicit `standard`). Leave the Claude model setting empty. A provider or account pin is allowed. A speed pin is rejected. Model routing policies, including worker model or effort defaults and allow or deny lists, block this path. So do task fields that trigger routing, including `task_kind`, `risk`, `complexity` and `context_tokens`.
+
+```json
+{"title":"Fix parser","task":"Fix the parser and run its regression tests.","provider":"claude","cloud":true,"permission_profile":"edit_in_worktree","pinned":true}
+```
+
+The [Claude adapter](../src-tauri/src/backends/claude_cloud.rs) launches with `--strict-mcp-config --setting-sources "" --cloud BRIEF`. Follow-ups use `--strict-mcp-config --setting-sources "" --output-format json -p MESSAGE --cloud SESSION_ID`. The web session controls the model and effort. A default project launch preview can return `unverified` with both fields null. Council cannot confirm model coverage for Claude web.
+
+### Model confirmation
+
+`requested_model` and `effort` record the adapter request. A preview, a catalog entry, a session ID or a successful launch cannot establish which model ran. [Run evidence](../src-tauri/src/orchestration/events.rs) starts with `confirmed_model:null`. Only events for the current generation can populate it. Council reads the model from Claude’s local `system` init, Codex `thread.started`, `thread/started` or a thread RPC result. A Codex cloud receipt with only a task ID leaves the model unconfirmed. `confirmed_effort` requires a reported `result.reasoningEffort` with model evidence. Missing fields stay unknown.
+
+Council records the reported identity even on a mismatch. A different exact ID or a conflicting reported effort raises an error. Legacy Claude aliases `opus`, `sonnet` and `haiku`, including their `[1m]` forms, can resolve to an ID in the same family. No such resolution establishes subscription coverage.
+
+### Cloud status and recovery
+
+- **Claude** returns `cloud_pending` after a verified launch receipt. A message acknowledgement establishes acceptance only. Restart or a delivery refresh can check GitHub. A non-null `read_worker.cloud_delivery.verified_head` identifies a pushed commit ahead of the pinned launch base. It may be a checkpoint. Check [Claude Code on the web](https://claude.ai/code) for replies, prompts, completion and stopping the session.
+- **Codex** reports `passive_reconciliation:"unsupported"`. Restart or Resume without a message can restore a local monitor and retained evidence only. This sends no prompt, drains no queued messages and cannot query current provider state, reconnect a lost stream or replay missed logs. Stopping the monitor can leave the task running. Legacy read-only Codex workers allow history refresh and local acknowledgement of uncertain delivery only.
+- In Codex `list_workers` and `read_worker`, `local_status` describes Council. Check `connectivity`, `provider_status` and `provider_progress_age_minutes` separately. [Confirmed connectivity](../src-tauri/src/store/projects.rs) requires an attached current-generation stream with an event less than 45 minutes old. Only provider items establish progress. Without one, `inactivity_age_minutes` measures local observation. A busy rejection or `last_recorded_turn` is historical.
+- Check [Codex](https://chatgpt.com/codex) manually when status or delivery is unclear. A message requests a new turn. Only explicit busy rejections get up to three automatic follow-up retries. Uncertain delivery pauses the queue. [Recovery](../src-tauri/src/projects/mod.rs) acts on the oldest held message in the displayed generation. Acknowledge `cloud_uncertain` locally without resending. Explicitly requeue `cloud_pending` or `cloud_rejected` one at a time on an active monitor. Never send a status probe or relaunch either provider on uncertainty.
+
+## Approval requests
+
+Settings → Workers → **Approve by itself** (`auto_approve`) applies to every project on this computer. It answers permission requests raised by running sessions. It is separate from routing, permission profiles and review. [The rules](../src-tauri/src/projects/routine.rs) are in `auto_decision`.
+
+| Value | Council answers without asking |
+| --- | --- |
+| `off` | Nothing |
+| `reads` (default) | Read-only worker commands and routine input to a terminal the worker already started |
+| `routine` | Also routine worker commands such as builds, tests and commits. Never pushes, deletions, network, sudo or secrets |
+| `all` (Everything, v0.1.48) | Every worker permission request, including file changes, network, deletions and pushes |
+
+- **Coordinator:** while it delegates (`coordinator_delegates`, the default), its own requests are declined in every mode. With delegation off, Everything allows them too. The other modes leave them for the user.
+- **Still for the user:** Everything does not answer decision cards. These include visual sign-offs, `ask_user` questions, proposed settings or project changes and GitHub write confirmations while `github_confirm_writes` is on.
+- **Review still applies:** Everything records no verdict and does not relax `open_pr`. A worker's own `git push`, once allowed, does not pass through that gate.
+- **`approve_worker_request` is unchanged:** the coordinator can answer only routine requests, and only where the project allows it.
+
+**Requests already waiting:** [saving Settings](../src-tauri/src/commands.rs) with a change from another value to `all` also approves the requests already open, across all projects. [The sweep](../src-tauri/src/projects/mod.rs) runs once in the background after the save. It skips sessions that are not running and a delegating coordinator. Each approval covers that request only and adds no standing rule. A request that has closed or expired is not revived. Errors on individual requests are not reported, so check any card that stays open. Saving again while already on `all` does not repeat the sweep. Switching to `reads` or `routine` leaves waiting requests for the user. Leaving `all` affects later requests only and does not undo approvals.
+
+## Task metadata and dispatch
+
+MCP accepts `task_kind`, `review_of`, `dependencies`, `files`, `risk`, `complexity`, `acceptance`, `context_tokens`, `blocking` and `max_retries` directly. The Rust validator also accepts integer `priority` inside `orchestration_task`, though the desktop TypeScript interface omits it.
+
+For a review, use a local read-only worker. Replace the IDs with worker IDs in this project. This `spawn_worker` example requires review capability and sufficient quality and effort for high risk.
+
+```json
+{"title":"Review recovery","task":"Inspect the exact worker commit against its base and record the verdict.","permission_profile":"read_only","cloud":false,"device":"this","task_kind":"review","review_of":"WORKER_ID","dependencies":["PREREQUISITE_ID"],"risk":"high","acceptance":"Reproduce the reported failure and verify recovery","max_retries":0}
+```
+
+Worker creation commits the thread, task facts, routing provenance and explicit launch constraints together. The local worker checks evidence before CLI discovery, at reservation and before launch. A revocation after reservation can consume a generation but blocks the process. An already running process keeps its launch settings.
+
+Read the unqualified agent scope with `orchestration_get` using `{"input":{"scope":"agent","thread_id":"THREAD_ID"}}`. To release delegated constraints, use `orchestration_set` at that key with `policy:{}`. A provider-qualified override cannot clear that layer. A local switch can then replace the explicit thread model. It prepares the destination before stopping the old process. Changing the stored runner and claiming its generation share a transaction. A rejected claim preserves the prior session ID.
+
+Only Council’s `done` status satisfies a prerequisite. The planner checks declared paths, active reservations, transitive dependencies, profile limits and failed attempts. Unknown writable scope reserves the tree. Declared paths are scheduling inputs and grant no permissions. The queue scans in existing order, replans each candidate and rechecks under the worker registration lock. New turns on idle sessions reacquire capacity. Failures count against retries without automatically restarting the worker. Local workers remain subject to Council’s existing cap. Project snapshots include active cloud tasks and exclude passive Codex observers and read-only history.
 
 The router consumes the planner’s risk classification. Routine maps to low, standard to medium, and high and critical keep their levels, including planner elevations. Optional `provider_caps` is a map such as `{"codex":1,"claude":1}`. With a map present, omitted providers have no slots. A worker keeps its chosen provider in the queue. Dispatch requires both readiness and the matching `assignments[id]`. While holding the registry lock Council checks the actual adapter account, model and effort against a fresh route before claiming capacity. Idle sessions release their active slot.
 
-The planner supplies advisory design and evidence guidance. The independent review count is enforced separately. For critical work, including security and destructive tasks, call `record_review` with the full inspected SHA in `commit`. Two distinct read-only local reviewer threads on separate Council accounts, both different from the author account, must pass the current branch at that SHA. Council rechecks assignments and provider requirements. A newer verdict on the same account supersedes its older verdict. An outstanding failure blocks publication. Reviewing another revision invalidates earlier passes even after a rewind. Old verdicts without account attribution cannot count toward the pair. Council rechecks this at PR creation and update and pushes the reviewed SHA for local critical work. Council cannot prevent external branch updates or a cloud runner's own pushes. The account check cannot identify two account records backed by the same person. The adapter does not automatically create units, reviewers, or verdicts. Existing permission, owner, current-commit review and visual gates remain authoritative. Required cross-provider review is checked when recording and consuming reviews.
+## Review and publication
+
+Every MCP `record_review` verdict, pass or fail, requires **`id`, `expected_sha`, `passed` and `summary`**. Use the target worker’s ID or number as a string, a boolean verdict and a nonempty summary of the checks and findings. For a failure, include what must change.
+
+Capture the full lowercase hexadecimal head SHA (`^[a-f0-9]{40}$`) **before** review and inspect that immutable commit against its base. For GitHub reviews, [resolve both refs](../src-tauri/src/projects/review.rs) before inspecting the diff and check them again just before recording the verdict. Repeat the review if either moved. Replace the illustrative hash with the inspected head.
+
+```json
+{"id":"WORKER_ID","expected_sha":"0123456789abcdef0123456789abcdef01234567","passed":true,"summary":"Inspected the diff against the base and verified the recovery regression."}
+```
+
+Council checks `expected_sha` against the local worktree HEAD or the cloud branch head on GitHub. The stored review contains both `commit` and `expected_sha`. The tool schema rejects `commit` as an input. The coordinator cannot record a verdict. A reviewer cannot review itself or a different assignment. If either side requires cross-provider review, the reviewer must use a different backend.
+
+[Publication](../src-tauri/src/projects/publication.rs) requires the latest review to be a valid pass on the current branch and commit, including a matching `expected_sha`. Any required user visual sign-off must cover the same branch and commit. Council rechecks the gates for creation and update, pushes the exact reviewed SHA for local work and verifies the already-pushed head for cloud work. A draft still needs a final head check. External pushes can change the branch.
+
+[Critical work](../src-tauri/src/orchestration/dispatch.rs), including security and destructive tasks, needs two distinct local read-only reviewers on separate Council accounts, both different from the author account. Council rechecks identities, assignments and provider requirements. Each account’s latest verdict supersedes its earlier one. An outstanding failure blocks publication. Reviewing another revision invalidates earlier passes even after a rewind. Unattributed verdicts cannot count. Separate accounts do not prove separate people. The planner creates no reviewers or verdicts automatically.
 
 ## Evidence and extension points
 
-A listed ID or an observed session confirms identity only. A plain model/list result can lack billing, generation, specialties and context support. The adapter records unknown billing and disables these rows for routing until explicit subscription coverage is established. Automatic selection also needs positive current-generation evidence. Claude init alone supplies no such entitlement or effort list. No installed model is claimed verified by this candidate. Unconfigured CLI settings retain the legacy path. New local model requests require eligible account evidence. A pre-routing local session can resume its stored model or CLI alias on the same account without opting into automatic routing. Routing policies, model denials, disabled models and known spend restrictions still apply.
+A listed or observed model can still have unknown billing. The router keeps it unavailable until the owner confirms [subscription coverage](#subscription-coverage). New explicit model requests need eligible coverage for that account, provider, exact ID and transport. Automatic selection additionally needs current-generation evidence. Existing CLI defaults retain the legacy path. Reusing a pre-routing local model or alias requires a stored session on the same account, provider and model, without managed creation, a changed selection or earlier routed effort. Queue state and generation alone never qualify. Denials, disabled models and known spend restrictions still apply.
 
 To extend a transport, normalize only documented account-scoped evidence in `orchestration/events.rs`. Use supported discovery fields and keep owner assertions separate from provider observations. Keep unknowns disabled. Extend selector validation and adapter argument tests together. Add policy fields to validation, supported_policy_fields and both frontend types. Extend task metadata in the MCP schema and dispatch validator together. Keep the planner's status, attempt count and assignment owned by Council. The policy history input is currently empty. Baseline fixture timings and token counts are never substituted for verified completion history.
 
@@ -116,9 +217,9 @@ The actual planner returned five initial ready units (1.732 ms), zero with five 
 
 The actual policy blocked all nine installed-evidence decisions, including integration, adapter validation, UI interaction and review. Both hypothetical profiles selected standard speed, xhigh for integration and final review, high for adapter checks and medium for visual QA. Hypothetical rows establish no account availability or confirmed model ID.
 
-### Compatibility and remaining verification
+### Scope of the original checks
 
-PR #2 at `fea4a0bff676c0bb14a10e5948336dfd77bbdfa4` was inspected separately and is outside the four inputs. A `git merge-tree --write-tree HEAD fea4a0bf` simulation found conflicts in src-tauri/src/mcp/tools.rs, projects/mod.rs, projects/worker.rs and store/projects.rs. The fourth conflict involves transactional thread creation and runner claims. Claude cloud dispatch, PR #2 publication ownership, expected_sha and its sign-off schema still need joint integration and testing. Do not assume this candidate provides Claude cloud. Full desktop linking, real Tauri IPC and live subscription metadata remain unverified.
+The original four-input comparison with PR #2 at `fea4a0bff676c0bb14a10e5948336dfd77bbdfa4` predated the integrated cloud and publication paths. T234 and T292 include [Claude web dispatch](../src-tauri/src/projects/claude_cloud.rs) and [SHA-bound review and sign-off checks](../src-tauri/src/projects/publication.rs). The original checks left desktop linking, real Tauri IPC and live subscription metadata unverified.
 
 
 ## T195 contract follow-up on T191
@@ -142,14 +243,14 @@ Follow-up wall times from the same cloud checkout, with the generated harness al
 | `time npm run build` | Passed with chunk size and dynamic import warnings | 7.179 s |
 
 
-## T197 follow-up on the four-fix checkpoint 5cc65a2
+## Subscription coverage
 
 Codex discovery uses `model/list` model, hidden, upgrade, supportedReasoningEfforts and inputModalities. The registry exposes source, observed_at_ms, transport, billing_source and generation_source. A displayed model or default flag grants nothing. Unsupported positive billing and generation fields are ignored. Unknown context windows block positive context requirements. Unverified coding, review and advanced specialties remain unavailable. Complexity or context_tokens alone invokes routing. A Claude system init event identifies an exact observed local model. It grants no effort or subscription coverage. Short Claude aliases cannot be confirmed as exact models. There is no provider probe or model run to populate the list.
 
-Only the local desktop IPC bridge exposes `orchestration_subscription` through `api.orchestrationSubscription(input)`. On desktop open Settings → Model routing → Model subscription coverage. Select the account, transport and discovered model. Check the source and scope, enter an expiry in local time, and explicitly confirm coverage. The separate current-generation assertion is optional and starts unchecked. Coverage applies across projects on this computer. To revoke, select the same scope and choose Revoke coverage. Confirmation and revocation update the local evidence table independently of Save routing. Remote and MCP cannot grant coverage. Check the Remote dispatcher with `python3 -B scripts/gen-remote-dispatch.py --check`. First check the exact Council account, model and transport independently for subscription-only use with no paid overage. If unsure leave coverage unknown. Use an explicit future UTC expiry in milliseconds. This illustrative envelope intentionally uses an invalid zero expiry.
+Only the local desktop IPC bridge exposes `orchestration_subscription` through `api.orchestrationSubscription(input)`. On desktop open Settings → Model routing → Model subscription coverage. Select the account, transport and discovered model. Check the source and scope, enter an expiry in local time, and explicitly confirm coverage. The separate current-generation assertion is optional and starts unchecked. Coverage applies across projects on this computer. To revoke, select the same scope and choose Revoke coverage. Confirmation and revocation update the local evidence table independently of Save routing. Remote and MCP cannot grant coverage. Before confirming, verify subscription-only use with no paid overage for the exact account, model and transport. If unsure leave coverage unknown. Replace the example expiry with the verified future expiry in UTC milliseconds. The Codex cloud example requires a matching `model/list` entry on that account.
 
 ```json
-{"input":{"action":"confirm","provider":"codex","account_id":"ACCOUNT_ID","model":"DISCOVERED_ID","transport":"cloud","subscription_only":true,"expires_at_ms":0}}
+{"input":{"action":"confirm","provider":"codex","account_id":"ACCOUNT_ID","model":"DISCOVERED_ID","transport":"cloud","subscription_only":true,"expires_at_ms":1893456000000}}
 ```
 
 The default permits only an exact pin or explicit model. Add `current_generation:true` only if independently confirmed for automatic selection. A known upgrade or legacy flag prevents automatic eligibility. Local and cloud coverage are independent. Confirming coverage neither verifies cloud service availability nor controls provider-side billing. Council offers no paid fallback. Revocation applies to future routing checks and leaves in-flight commands alone. Revoke before changing the external identity of a Council account. A complete refresh removing or hiding the model or reporting a spend conflict withdraws its coverage.
@@ -160,11 +261,13 @@ The default permits only an exact pin or explicit model. Add `current_generation
 
 ### Capability and context sources
 
-Each row exposes `capability_sources`, `effort_source`, `context_source` and any owner `evidence_ref`. The local Codex app-server catalog supplies supported efforts and text or image input. Image maps to vision. An owner cannot add Codex efforts or vision support. Claude requires an explicit nonempty `efforts` subset of low, medium, high and max, verified independently for that exact local model. Claude cloud is unsupported.
+Each row exposes `capability_sources`, `effort_source`, `context_source` and any owner `evidence_ref`. The local Codex app-server catalog supplies supported efforts and text or image input. Image maps to vision. An owner cannot add Codex efforts or vision support. Claude requires an explicit nonempty `efforts` subset of low, medium, high and max, verified independently for that exact local model. Claude web sessions can launch with provider defaults but cannot receive these local model assertions.
 
 For either provider the owner can supply `capabilities` drawn from coding, testing, review, complex_engineering, architecture and leadership. Claude additionally accepts vision. Select only independently verified entries. No capability is inferred from an ID, a plan name or the presence of tools. The existing policy treats complex engineering as coding and assigns its advanced quality default to complex engineering, architecture and leadership. That rule is a heuristic. It supplies no measured quality result.
 
 A positive `context_window` may come from Claude result `modelUsage[confirmed_model].contextWindow` or a matching Codex app-server thread's `tokenUsage.modelContextWindow`. A local Codex observation cannot establish cloud capacity. An owner may confirm a limit or lower the observed limit. Missing evidence still blocks a positive context requirement. Owner effort, capability or context claims require a non-secret reference to the supporting documentation or local report, up to 256 bytes. Council stores the reference locally without fetching or independently validating it. These assertions share the exact subscription scope and expire or revoke together. Revoke and confirm again to replace them.
+
+### Historical T197 checks on the four-fix checkpoint 5cc65a2
 
 For an isolated reproduction, generate the offline harness as above and run `cd src-tauri && ~/.cargo/bin/cargo test --offline --manifest-path target/core/Cargo.toml --lib t197_followup -- --test-threads=1`. The command tests use provider-shaped records, fake executable transports and a shared-memory database reopened across queue boundaries. They never seed model or entitlement rows directly.
 
