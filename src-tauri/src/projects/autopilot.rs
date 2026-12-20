@@ -13,6 +13,11 @@
 //!    its dependents through the existing queue.
 //! 5. After too many failed reviews, or when no reviewer can be found, Council stops and tells the
 //!    coordinator and the user once.
+//! 6. A worker whose process crashes (status `failed`) is resumed by itself after a short backoff,
+//!    within the planner's retry budget (`max_retries`) and the local worker limit, and never more
+//!    than `CRASH_RESUMES` times at the same commit (`CRASH_RESUMES_TOTAL` in all). After that
+//!    Council stops and tells the coordinator and the user once.
+//!    Partial work from a crashed turn is never reviewed: the resumed turn has to end first.
 //!
 //! Every step is decided from durable facts (the thread, its Git head and the recorded review
 //! items) and claimed once in `autopilot_actions` before it runs. The same decision is
@@ -20,8 +25,15 @@
 //! cannot skip or repeat a handoff.
 //!
 //! The setting changes nothing else: approval answers (`auto_approve`, including Everything),
-//! permission profiles, publication gates and visual sign-offs are unchanged. Cloud workers,
-//! visual work and the explicit single-use review handoff stay with the coordinator and the user.
+//! permission profiles, publication gates and visual sign-offs are unchanged. Visual work and the
+//! explicit single-use review handoff stay with the coordinator and the user.
+//!
+//! Codex cloud workers follow the same lifecycle once their remote turn has completed. Their
+//! head is the branch on GitHub (the same evidence `record_review` and publication check). Council
+//! fetches that exact commit into the project's local repository and starts a *local* read-only
+//! reviewer on it, because a read-only sandbox can't be verified remotely. Corrections go back to
+//! the same cloud session. Claude Code cloud sessions report no reliable end of turn, so Council
+//! tells the user once that their review and completion stay manual.
 use super::{coordinator, git, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
@@ -41,6 +53,18 @@ pub const DEFAULT_CORRECTIONS: u32 = 2;
 const STALE_CLAIM_MS: i64 = 5 * 60_000;
 /// A reviewer still waiting on someone (a question, a usage limit) this long counts as silent.
 const STUCK_REVIEWER_MS: i64 = 30 * 60_000;
+/// Times Council resumes a crashed worker by itself at one commit before it escalates. A new commit
+/// is progress, so it starts a new budget, up to `CRASH_RESUMES_TOTAL` for the worker's lifetime.
+pub const CRASH_RESUMES: u32 = 2;
+pub const CRASH_RESUMES_TOTAL: u32 = 6;
+/// Wait before the first resume after a crash; it doubles for each further one at the same commit.
+#[cfg(not(test))]
+const RESUME_BACKOFF_MS: i64 = 15_000;
+#[cfg(test)]
+const RESUME_BACKOFF_MS: i64 = 150;
+/// Only a crash this recent (or a resume sequence still under way) is resumed by itself. A worker
+/// that failed while Council was closed, or long before, stays with the coordinator and the user.
+const RESUME_WINDOW_MS: i64 = 10 * 60_000;
 
 pub fn enabled(st: &AppState) -> bool {
     st.settings().autonomous_handoffs
@@ -202,6 +226,8 @@ pub(crate) enum Step {
     Review { count: usize },
     /// Send the failed verdicts at this head back to the worker.
     Correct { findings: Vec<String> },
+    /// The worker's process crashed: resume it (the `attempt`th time at this head).
+    Resume { attempt: u32 },
     /// Passed: mark done through the owner path.
     Done,
     /// Out of corrections or reviewers: tell the coordinator and the user once.
@@ -211,6 +237,11 @@ pub(crate) enum Step {
 #[derive(Debug, Clone)]
 pub(crate) struct Facts {
     pub idle: bool,
+    /// The worker's process ended without finishing its turn (crash, failed turn).
+    pub failed: bool,
+    /// Crash resumes already claimed at this head, and for any head.
+    pub resumes: u32,
+    pub resumes_total: u32,
     pub head: String,
     pub ahead: bool,
     pub dirty: bool,
@@ -227,6 +258,19 @@ pub(crate) struct Facts {
 }
 
 pub(crate) fn decide(f: &Facts) -> Step {
+    if f.failed {
+        if f.resumes >= CRASH_RESUMES {
+            return Step::Escalate {
+                reason: format!("its process stopped unexpectedly {} times at this commit; Council resumed it {} times by itself", f.resumes + 1, f.resumes),
+            };
+        }
+        if f.resumes_total >= CRASH_RESUMES_TOTAL {
+            return Step::Escalate {
+                reason: format!("its process keeps stopping unexpectedly; Council resumed it {} times by itself", f.resumes_total),
+            };
+        }
+        return Step::Resume { attempt: f.resumes + 1 };
+    }
     if !f.idle {
         return Step::Wait;
     }
@@ -267,18 +311,40 @@ pub(crate) fn decide(f: &Facts) -> Step {
     Step::Review { count: f.required - accounts.len() }
 }
 
-/// Workers this module drives: local edit workers with their own branch, started while the
-/// setting was on.
+/// Workers this module drives: edit workers with their own branch, started while the setting was
+/// on, either local (with their worktree) or a Codex cloud task with a confirmed session.
 fn eligible(t: &Thread, since: i64) -> bool {
     t.started_at.map_or(true, |at| at >= since)
         && t.kind == "worker"
-        && !t.cloud
         && !t.visual
         && t.created_by != ORIGIN
         && t.created_by != crate::orchestration::review_host::OWNER_REVIEW
         && matches!(t.profile.as_str(), "edit_in_worktree" | "edit_and_push")
         && t.branch.is_some()
-        && t.worktree_path.is_some()
+        && if t.cloud { codex_cloud(t) } else { t.worktree_path.is_some() }
+}
+
+fn codex_cloud(t: &Thread) -> bool {
+    t.cloud && t.backend == "codex" && t.session_id.is_some()
+}
+
+/// A Codex cloud task's remote turn has finished. An idle thread whose stream merely ended (or
+/// that was restored without a completed turn) may still be working remotely.
+fn cloud_turn_completed(t: &Thread) -> bool {
+    t.cloud_monitor.as_ref().is_some_and(|m| m.state == "completed" && m.recovery.is_none())
+}
+
+/// The cloud task is still settled in the same completed turn as `seen`: idle, completed, the
+/// same generation and turn, and no follow-up queued or in flight (a completed turn drains the
+/// next queued message at once, which would start a new turn on top of the reviewed head).
+fn cloud_settled(st: &AppState, seen: &Thread) -> Result<bool> {
+    let now = st.store.thread(&seen.id)?;
+    let turn = |t: &Thread| t.cloud_monitor.as_ref().map(|m| (m.since, m.last_event));
+    Ok(now.status == "idle"
+        && cloud_turn_completed(&now)
+        && now.generation == seen.generation
+        && turn(&now) == turn(seen)
+        && st.store.cloud_head(&seen.id)?.is_none())
 }
 
 /// The worker a reviewer started by this module reviews: from its task facts, or from the step
@@ -300,12 +366,46 @@ pub(crate) fn review_target(st: &AppState, t: &Thread) -> Option<String> {
     .ok()
 }
 
+/// A worker whose CLI ran (it has a session to resume) and then ended without finishing its turn,
+/// recently. A launch or queue admission that never started has no session, so a "continue" would
+/// reach a fresh CLI without its task: that stays with the queue, the coordinator and the user.
+fn crashed(t: &Thread, last_resume: i64, now: i64) -> bool {
+    t.status == "failed" && t.session_id.is_some() && t.updated_at.unwrap_or(0).max(last_resume) >= now - RESUME_WINDOW_MS
+}
+
 fn local_facts(st: &AppState, t: &Thread) -> Result<Facts> {
     let wt = Path::new(t.worktree_path.as_deref().context("Missing worktree")?);
     let base = t.base.as_deref().context("Missing base")?;
     let head = git::git(wt, &["rev-parse", "HEAD"])?.trim().to_string();
     let ahead = git::git(wt, &["rev-list", "--count", &format!("{base}..HEAD")])?.trim().parse::<u64>().unwrap_or(0) > 0;
     let dirty = git::is_dirty(wt)?;
+    facts_at(st, t, t.status == "idle", head, ahead, dirty)
+}
+
+/// A Codex cloud worker's facts: its pushed branch on GitHub. It counts as idle only once its
+/// remote turn has completed; uncommitted remote work is invisible, so it is never "dirty".
+async fn cloud_facts(st: &AppState, t: &Thread) -> Result<Facts> {
+    if !cloud_settled(st, t)? {
+        return facts_at(st, t, false, String::new(), false, false);
+    }
+    let project = st.store.project(&t.project_id)?;
+    let Some(head) = super::cloud::remote_head(st, &project, t).await? else {
+        return facts_at(st, t, true, String::new(), false, false);
+    };
+    anyhow::ensure!(head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid cloud branch head");
+    let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
+    let base = t.base.as_deref().context("Missing cloud base")?;
+    let path = format!("repos/{repo}/compare/{base}...{head}");
+    let ahead_by = crate::github::gh(st, &["api", &path, "-q", ".ahead_by"].map(String::from)).await?;
+    let ahead = ahead_by.trim().parse::<u64>().context("Unexpected GitHub comparison")? > 0;
+    // A follow-up may have started a new turn during the GitHub requests.
+    if !cloud_settled(st, t)? {
+        return facts_at(st, t, false, String::new(), false, false);
+    }
+    facts_at(st, t, true, head, ahead, false)
+}
+
+fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, dirty: bool) -> Result<Facts> {
     let items = st.store.items(&t.id, None)?;
     let now = now_ms();
     let done = history(st, &t.id)?;
@@ -326,8 +426,14 @@ fn local_facts(st: &AppState, t: &Thread) -> Result<Facts> {
     let facts = crate::orchestration::dispatch::facts(&st.store, &t.id).unwrap_or(Value::Null);
     let correction_limit = facts["max_retries"].as_u64().map(|n| n as u32).unwrap_or(DEFAULT_CORRECTIONS);
     let critical = crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(false);
+    let resumes = |at_head: bool| done.iter().filter(|c| c.action.starts_with("resume:") && (!at_head || c.sha == head) && c.live(now)).count() as u32;
+    let last_resume = done.iter().filter(|c| c.action.starts_with("resume:")).map(|c| c.created_at).max().unwrap_or(0);
     Ok(Facts {
-        idle: t.status == "idle",
+        idle,
+        // Cloud workers report their own failures; only a local CLI is resumed here.
+        failed: !t.cloud && crashed(t, last_resume, now),
+        resumes: resumes(true),
+        resumes_total: resumes(false),
         head: head.clone(),
         ahead,
         dirty,
@@ -351,6 +457,18 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
         reviewer_finished(st, sink, &t, &target).await;
         return;
     }
+    if super::claude_cloud::applies(&t)
+        && t.kind == "worker"
+        && t.status != "done"
+        && t.created_by != ORIGIN
+        && t.started_at.map_or(true, |at| at >= since)
+    {
+        if claim(st, &t.id, "", "cloud-manual", None).unwrap_or(false) {
+            super::note(st, sink, &t.id, "Council can't tell when a Claude Code cloud session has finished, so it won't review or complete this worker by itself. Confirm completion in Claude, then start a review and mark it done as usual.");
+            complete(st, &t.id, "", "cloud-manual");
+        }
+        return;
+    }
     if !eligible(&t, since) || t.status == "done" {
         return;
     }
@@ -360,11 +478,15 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
 }
 
 async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
-    // Marked done (and its files moved) by a concurrent pass since this thread was read.
-    if !t.worktree_path.as_deref().is_some_and(|w| Path::new(w).exists()) {
-        return Ok(());
-    }
-    let f = tokio::task::block_in_place(|| local_facts(st, t))?;
+    let f = if t.cloud {
+        cloud_facts(st, t).await?
+    } else {
+        // Marked done (and its files moved) by a concurrent pass since this thread was read.
+        if !t.worktree_path.as_deref().is_some_and(|w| Path::new(w).exists()) {
+            return Ok(());
+        }
+        tokio::task::block_in_place(|| local_facts(st, t))?
+    };
     let head = f.head.clone();
     match decide(&f) {
         Step::Wait => {}
@@ -411,6 +533,10 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                     complete(st, &t.id, &head, &action);
                     continue;
                 }
+                if t.cloud && !cloud_settled(st, t)? {
+                    release(st, &t.id, &head, &action);
+                    return Ok(());
+                }
                 match start_reviewer(st, sink, &project, t, &head, &account).await {
                     Ok(reviewer) => {
                         set_detail(st, &t.id, &head, &action, &reviewer.id);
@@ -426,10 +552,18 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         }
         Step::Correct { findings } => {
             if claim(st, &t.id, &head, "correct", None)? {
-                let mut text = format!(
-                    "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, and commit. Council will send the new commit for review again.\n",
-                    &head[..8]
-                );
+                let mut text = if t.cloud {
+                    format!(
+                        "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, commit, and push to `{}`. Council will send the pushed commit for review again.\n",
+                        &head[..8],
+                        t.branch.as_deref().unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, and commit. Council will send the new commit for review again.\n",
+                        &head[..8]
+                    )
+                };
                 for finding in &findings {
                     text.push_str(&format!("\n- {finding}"));
                 }
@@ -445,6 +579,11 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         }
         Step::Done => {
             if claim(st, &t.id, &head, "done", None)? {
+                // Never stop a cloud task that started another turn after its head was read.
+                if t.cloud && !cloud_settled(st, t)? {
+                    release(st, &t.id, &head, "done");
+                    return Ok(());
+                }
                 // The owner path skips the review gate for workers outside the queue. Check the
                 // same evidence publication does (current head, invalidation, visual sign-off).
                 let gate = super::publication::completion_gate(st, t).await.and_then(|commit| {
@@ -463,9 +602,86 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" passed independent review at {} and is done. Work that depends on it can start.", t.number, t.title, &head[..8])).await;
             }
         }
+        Step::Resume { attempt } => resume_crashed(st, sink, t, &head, attempt).await?,
         Step::Escalate { reason } => escalate(st, sink, t, &head, &reason).await?,
     }
     Ok(())
+}
+
+/// Resume a crashed worker once its backoff has passed and a local slot is free. Each attempt is
+/// claimed once, so the status event, heartbeat passes and a restart never resume it twice. If
+/// someone else (the coordinator, the user, a redelivered instruction) restarts it first, this
+/// step finds it running and does nothing.
+async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, attempt: u32) -> Result<()> {
+    let action = format!("resume:{attempt}");
+    let last = history(st, &t.id)?.into_iter().filter(|c| c.action.starts_with("resume:")).map(|c| c.created_at).max().unwrap_or(0);
+    let due = t.updated_at.unwrap_or(0).max(last) + (RESUME_BACKOFF_MS << (attempt - 1).min(6));
+    let now = now_ms();
+    if now < due {
+        schedule(st, sink, &t.id, (due - now) as u64);
+        return Ok(());
+    }
+    // The planner's retry budget (`max_retries`, counted in `orchestration_tasks.attempts`) is the
+    // same one a manual restart meets. Out of it, escalate instead of trying a start it would refuse.
+    match crate::orchestration::dispatch::hold(st, t) {
+        Ok(Some(reason)) if reason == "retries_exhausted" => {
+            return escalate(st, sink, t, head, "its process stopped unexpectedly again and its retry budget (max_retries) is used up").await;
+        }
+        // Held for now (a dependency, a file reservation, the parallel limit): a later pass retries.
+        Ok(Some(_)) => return Ok(()),
+        _ => {}
+    }
+    // Within the local worker limit. A later pass (a heartbeat, the next crash or turn end) retries.
+    if coordinator::running_workers(st, Some(&t.id)) >= st.settings().max_workers as usize {
+        return Ok(());
+    }
+    if !claim(st, &t.id, head, &action, t.error.as_deref())? {
+        return Ok(());
+    }
+    // Restarted, stopped or replaced since this pass read it.
+    let current = st.store.thread(&t.id)?;
+    if current.status != "failed" || current.generation != t.generation {
+        release(st, &t.id, head, &action);
+        return Ok(());
+    }
+    let why = t.error.as_deref().map(|e| format!(" ({})", e.lines().next().unwrap_or(e))).unwrap_or_default();
+    let text = format!(
+        "Your previous run stopped unexpectedly before the turn finished{why}. Continue the task where you left off. Check `git status` first: partial changes from the interrupted turn may be uncommitted. Commit the finished work when you are done."
+    );
+    match super::send(st.clone(), sink.clone(), &t.id, &text, "Council").await {
+        Ok(()) => {
+            complete(st, &t.id, head, &action);
+            let msg = format!("Thread {} \"{}\" stopped unexpectedly. Council resumed it by itself (attempt {attempt} at {}).", t.number, t.title, &head[..8.min(head.len())]);
+            super::note(st, sink, &t.id, &msg);
+            coordinator::note(st, sink, &t.project_id, format!("[Council] {msg} No action needed unless it stops again.")).await;
+        }
+        Err(_) if super::is_running(st, &t.id).await => release(st, &t.id, head, &action),
+        Err(e) => {
+            // A failed restart still counts, so a worker that can't start escalates in bounded time.
+            complete(st, &t.id, head, &action);
+            super::note(st, sink, &t.id, &format!("Council could not resume this worker (attempt {attempt}): {e:#}"));
+            schedule(st, sink, &t.id, (RESUME_BACKOFF_MS << attempt.min(6)) as u64);
+        }
+    }
+    Ok(())
+}
+
+/// Run one pass for a worker after `ms`. At most one is pending per worker.
+fn schedule(st: &Arc<AppState>, sink: &Sink, thread_id: &str, ms: u64) {
+    static PENDING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut pending = PENDING.lock().unwrap_or_else(|p| p.into_inner());
+        if pending.iter().any(|id| id == thread_id) {
+            return;
+        }
+        pending.push(thread_id.to_string());
+    }
+    let (st, sink, id) = (st.clone(), sink.clone(), thread_id.to_string());
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(ms + 10)).await;
+        PENDING.lock().unwrap_or_else(|p| p.into_inner()).retain(|x| x != &id);
+        advance(&st, &sink, &id).await;
+    });
 }
 
 async fn escalate(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, reason: &str) -> Result<()> {
@@ -583,9 +799,13 @@ pub(crate) fn pick_reviewers(accounts: &[Account], limited: &[String], preferred
 }
 
 async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Project, t: &Thread, head: &str, account: &Account) -> Result<Thread> {
-    let base = t.base.clone().unwrap_or_else(|| "main".into());
+    let mut base = t.base.clone().unwrap_or_else(|| "main".into());
     let branch = t.branch.clone().unwrap_or_default();
     let repo = project.repo_path.clone().unwrap_or_default();
+    if t.cloud {
+        let repo = project.repo_path.as_deref().context("A cloud worker's review runs on this computer, so the project needs its local repository (Project → Settings)")?;
+        base = tokio::task::block_in_place(|| fetch_cloud_commit(Path::new(repo), t, head))?;
+    }
     let task = format!(
         "Independently review worker {number} \"{title}\" (id {id}) at commit {head} on branch {branch}, against base {base}.\n\n\
          The repository is at {repo}. Inspect exactly this commit read-only, for example `git -C {repo} diff {base}...{head}` and `git -C {repo} show {head}`. \
@@ -628,6 +848,20 @@ async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store:
     }
 }
 
+/// Bring a cloud worker's pushed commit (and its base) into the project's local repository, under
+/// Council's own refs, so a local read-only reviewer can inspect that exact commit. Returns the
+/// base commit to diff against. The commit is content-addressed, so the source remote doesn't
+/// matter as long as the fetched SHA is the one GitHub reported.
+fn fetch_cloud_commit(repo: &Path, t: &Thread, head: &str) -> Result<String> {
+    let branch = t.branch.as_deref().context("Missing cloud branch")?;
+    let base = t.base.as_deref().context("Missing cloud base")?;
+    let refs = format!("refs/council/review/{}", t.id);
+    git::git(repo, &["fetch", "--quiet", "--no-tags", "origin", &format!("+refs/heads/{branch}:{refs}/head"), &format!("+refs/heads/{base}:{refs}/base")])
+        .context("Council could not fetch the cloud worker's branch into the local repository")?;
+    git::git(repo, &["cat-file", "-e", &format!("{head}^{{commit}}")]).context("The fetched branch doesn't contain the commit GitHub reported; it may have moved")?;
+    Ok(git::git(repo, &["rev-parse", "--verify", &format!("{refs}/base^{{commit}}")])?.trim().to_string())
+}
+
 /// One pass over every non-done worker. Runs on each heartbeat tick, so the lifecycle continues
 /// after a restart or a missed status event.
 pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
@@ -638,7 +872,13 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
     let Ok(projects) = st.store.projects() else { return };
     for p in projects {
         let Ok(threads) = st.store.threads(Some(&p.id)) else { continue };
-        for t in threads.into_iter().filter(|t| t.kind == "worker" && (t.status == "idle" || (t.status == "stopped" && is_reviewer(t)))) {
+        // Claude cloud workers are visited only for their one-time manual-handoff note; crashed local
+        // workers to be resumed (see `resume_crashed`).
+        let visit = |t: &Thread| {
+            t.status == "idle" || (t.status == "stopped" && is_reviewer(t)) || (super::claude_cloud::applies(t) && t.status == "cloud_pending")
+                || (t.status == "failed" && !t.cloud)
+        };
+        for t in threads.into_iter().filter(|t| t.kind == "worker" && visit(t)) {
             advance(st, sink, &t.id).await;
         }
     }
@@ -659,7 +899,7 @@ mod tests {
     }
 
     fn facts() -> Facts {
-        Facts { idle: true, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, corrections: 0, correction_limit: 2, required: 1 }
+        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, corrections: 0, correction_limit: 2, required: 1 }
     }
 
     #[test]
@@ -736,6 +976,43 @@ mod tests {
         assert_eq!(decide(&f), Step::Review { count: 1 });
         f.reviewers = 2;
         f.silent_reviewers = 2;
+        assert!(matches!(decide(&f), Step::Escalate { .. }));
+    }
+
+    #[test]
+    fn only_a_recent_crash_of_a_started_cli_counts() {
+        let st = state();
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let mut t = st.store.create_thread(&p.id, "Fix", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        t.session_id = None;
+        t.status = "failed".into();
+        t.updated_at = Some(1_000_000);
+        assert!(!crashed(&t, 0, 1_000_000), "a launch that never started has no session");
+        t.session_id = Some("s".into());
+        assert!(crashed(&t, 0, 1_000_000));
+        assert!(!crashed(&t, 0, 1_000_000 + RESUME_WINDOW_MS + 1), "an old failure is left alone");
+        assert!(crashed(&t, 1_000_000 + 60_000, 1_000_000 + RESUME_WINDOW_MS + 1), "a resume sequence under way continues");
+        t.status = "stopped".into();
+        assert!(!crashed(&t, 0, 1_000_000), "a stopped worker is never resumed");
+    }
+
+    #[test]
+    fn a_crashed_worker_is_resumed_a_bounded_number_of_times_then_escalates() {
+        let mut f = facts();
+        f.idle = false;
+        f.failed = true;
+        f.dirty = true;
+        assert_eq!(decide(&f), Step::Resume { attempt: 1 }, "partial work is resumed, never committed or reviewed");
+        f.resumes = 1;
+        f.resumes_total = 1;
+        assert_eq!(decide(&f), Step::Resume { attempt: 2 });
+        f.resumes = CRASH_RESUMES;
+        f.resumes_total = CRASH_RESUMES;
+        assert!(matches!(decide(&f), Step::Escalate { .. }));
+        // A new commit is progress: a fresh budget, within the lifetime cap.
+        f.resumes = 0;
+        assert_eq!(decide(&f), Step::Resume { attempt: 1 });
+        f.resumes_total = CRASH_RESUMES_TOTAL;
         assert!(matches!(decide(&f), Step::Escalate { .. }));
     }
 

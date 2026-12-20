@@ -14,6 +14,7 @@ pub(crate) mod delivery_notices;
 pub mod files;
 pub mod git;
 mod launch;
+pub(crate) mod overflow;
 pub(crate) mod workspace;
 pub mod heartbeat;
 pub(crate) mod queue;
@@ -21,7 +22,7 @@ mod recovery;
 pub(crate) mod queue_health;
 mod publication;
 pub use publication::{open_pr, review_gate};
-pub(crate) use publication::publish_reviewed;
+pub(crate) use publication::{local_completion_gate, publish_reviewed};
 pub mod routine;
 pub mod status;
 pub mod worker;
@@ -759,6 +760,12 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
         } else { hold.as_deref().unwrap_or("worker limit reached") };
         note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
         emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
+        if st.settings().cloud_overflow {
+            // Offer it to cloud overflow now rather than at the next slot release or heartbeat.
+            // The pass waits for the queue lock this launch still holds.
+            let (st, sink) = (st.clone(), sink.clone());
+            tokio::spawn(async move { queue::start_queued(&st, &sink).await });
+        }
         return st.store.thread(&thread.id);
     }
     #[cfg(test)]
@@ -1767,7 +1774,9 @@ impl Account {
 #[cfg(test)]
 mod tests {
     mod publication_tests;
+    mod cloud_autopilot_tests;
     mod dispatch_tests;
+    mod overflow_tests;
     use super::*;
     use crate::paths::Paths;
     use crate::settings::Settings;

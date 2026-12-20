@@ -516,6 +516,11 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());
                 tokio::spawn(async move { super::autopilot::advance(&st, &sink, &id).await });
             }
+            if ch.new == "failed" && !t.cloud && super::autopilot::enabled(st) {
+                // A crashed worker is resumed by itself, after a backoff (see `autopilot`).
+                let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());
+                tokio::spawn(async move { super::autopilot::advance(&st, &sink, &id).await });
+            }
             let codex_cloud = t.cloud && t.backend == "codex";
             let what = match ch.new.as_str() {
                 "stopped" if codex_cloud && was_running => Some("stopped local monitoring. The Codex task may continue remotely.".into()),

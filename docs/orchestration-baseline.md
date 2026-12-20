@@ -13,14 +13,15 @@ still exactly `"all"`.
 
 | Test | What happens | What it proves |
 |---|---|---|
-| `a_worker_that_crashes_mid_turn_is_held_then_finishes_once_resumed` | The worker process dies mid-turn, leaving partial, uncommitted work. | No review, no done, no handoff step for a crashed turn, however many reconcile passes run; its dependent stays queued. After one resume it is reviewed once at its new head, done, and its dependent finishes. Exactly two CLI launches. |
+| `a_worker_that_crashes_mid_turn_is_resumed_by_itself_then_finishes` | The worker process dies mid-turn, leaving partial, uncommitted work. | No review, no done for the crashed turn; its dependent stays queued. Council resumes it once by itself after a short backoff (heartbeat passes run throughout and add no second resume); the resumed work is reviewed once at its new head, done, and its dependent finishes. Exactly two CLI launches, no escalation. |
+| `a_worker_that_keeps_crashing_is_resumed_a_bounded_number_of_times_then_escalates_once` | Every turn of the worker crashes, including resumes. | Automatic resumes up to the planner's retry budget (one under the default profile, never more than `CRASH_RESUMES` per commit), no refused start, one escalation note, no review, dependent stays queued; later reconcile passes change nothing. |
 | `uncommitted_work_is_committed_once_before_review` | The turn ends with the work uncommitted. | One commit request, then one review of the committed head (never the dirty tree). |
 | `everything_answers_a_workers_approval_without_waiting_for_anyone` | The worker asks permission for a Bash command mid-turn. | Everything answers "allow" by itself, nothing waits for the user, the work is reviewed and done. |
 | `a_silent_reviewer_is_reminded_then_replaced_by_another_account` | A reviewer ends its turn (and its reminder turn) with no verdict. | One reminder, then one replacement on a different account (never the author's while another is free); no third reviewer. |
 | `a_reviewer_that_crashes_is_replaced_on_the_next_reconcile` | The reviewer process dies mid-turn. | Nothing happens until a heartbeat reconcile pass; then one replacement on another account, and the work is done. |
 | `a_stalled_worker_holds_only_its_own_dependents` | One worker hangs (no progress). Two slots. | Independent work and its dependent are reviewed and done while it hangs; only the stalled worker's dependent waits; the stall finding fires; once it resumes, everything finishes with one review each. |
 | `repeated_failures_escalate_once_and_keep_dependents_held` | Every review fails. | Exactly `DEFAULT_CORRECTIONS` (2) corrections, three reviews, one escalation, one note to the user, no done, dependent never starts, and extra reconcile passes change nothing. |
-| `local_only_project_releases_dependents_of_queued_work` (ignored) | Known gap 1 below. | Un-ignore when fixed. |
+| `local_only_project_releases_dependents_of_queued_work` | Queued work in a project with no GitHub repository (gap 1, fixed). | The reviewed prerequisite completes on local evidence and its dependent starts, is reviewed and is done. |
 
 The PR #12 milestone test (`autopilot_tests::milestone_review_correction_release_and_restart`)
 still covers the restart and the correction loop on the happy path.
@@ -63,26 +64,33 @@ utilization. It is the first thing Workstream E (throughput) should take on.
 
 ## Gaps found
 
-1. **Queued work in a project without a GitHub repository never releases its dependents.**
-   Work started by the queue (rather than immediately on spawn) is marked done by the autopilot,
-   but `optimization::completion::verify` asks the publication gate for proof once a review item
-   exists, and that gate needs `github_repo` and a matching `origin` remote. Without them the
-   queue never records a result, `completion::satisfied` stays false, and dependents stay
-   `queued` ("dependencies") forever with no note to anyone. Reproduced by the ignored test.
-   The other tests give their project a GitHub repo and remote, as the owner's projects have.
-2. **A spawn into a busy pool can fail outright.** In about 1 of 6 runs where tasks were spawned
-   while others were finishing, `spawn_worker` returned `Planner held worker … parallel_limit`
-   instead of queueing the task, and in an earlier run a task ended `failed` the same way and was
-   never retried. The hold check and the start race with autopilot steps (reviewer starts and
-   corrections) that run outside the queue lock. The baseline submits the graph before opening
-   slots to stay deterministic.
-   *Fixed:* a capacity hold at registration is now a typed `dispatch::Held` error. A new worker
-   that meets it is queued (with a `Queued:` note) instead of failed, and a worker the queue
-   picked keeps its place (its reservation goes back as `NeverLaunched`). Both start exactly once
-   when the slot frees. Regression tests: `a_spawn_that_loses_its_slot_…` and
-   `a_queued_worker_that_loses_its_slot_…` in `projects/autopilot_failure_tests.rs`.
-3. **A crashed worker is not resumed by itself.** It is held safely (nothing is reviewed or
-   released), but a person or the coordinator has to resume it.
+1. **Fixed: queued work in a project without a GitHub repository never released its dependents.**
+   Work started by the queue (rather than immediately on spawn) was marked done by the autopilot,
+   but `optimization::completion::verify` asked the publication gate for proof once a review item
+   existed, and that gate needs `github_repo` and a matching `origin` remote. Without them the
+   queue never recorded a result, `completion::satisfied` stayed false, and dependents stayed
+   `queued` ("dependencies") forever with no note to anyone. A local worker in a project with no
+   GitHub repository now proves completion with `projects::local_completion_gate`: the same
+   review, independence, critical and visual sign-off evidence for the current head, a worker
+   branch and a clean worktree, without the publication destination checks. Projects with a
+   GitHub repository, and cloud work, still need the full publication gate.
+2. **Fixed: a spawn into a busy pool could fail outright.** In about 1 of 6 runs where tasks
+   were spawned while others were finishing, `spawn_worker` returned `Planner held worker …
+   parallel_limit` instead of queueing the task, and a task the queue picked could end `failed`
+   the same way, never retried. Corrections, reminders and reviewer starts run outside the queue
+   lock and could take the slot between the hold check and registration. A capacity hold at
+   registration is now a typed `dispatch::Held` error: a new worker is queued (with a `Queued:`
+   note) instead of failed, and a worker the queue picked keeps its place (its reservation goes
+   back as `NeverLaunched`). Both start exactly once when the slot frees. See
+   `a_spawn_that_loses_its_slot_…` and `a_queued_worker_that_loses_its_slot_…` in
+   `projects/autopilot_failure_tests.rs`.
+3. **Fixed: a crashed worker was not resumed by itself.** With autonomous handoffs on, a
+   crashed local edit worker is resumed by itself after a backoff (15 s, then 30 s), within the
+   planner's retry budget (`max_retries`: 1 for balanced/performance, 2 for quality, 0 for
+   conservation), `max_workers`, and a hard cap of `CRASH_RESUMES` (2) per commit and
+   `CRASH_RESUMES_TOTAL` (6) in all; then Council escalates once. Only a CLI that started (has a
+   session) and failed in the last 10 minutes counts: launch and queue failures, and failures
+   from before a restart, stay with the coordinator and the user. See `autopilot::resume_crashed`.
 4. **A crashed reviewer is only noticed by the heartbeat reconcile**, every 30 s in Council, not
    by its status change.
 5. **Running workers briefly exceeded `max_workers`** (4 of 3, seen once before the graph was
