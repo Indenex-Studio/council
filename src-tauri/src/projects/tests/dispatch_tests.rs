@@ -213,8 +213,17 @@ async fn passive_restore_preserves_evidence_and_rejects_ambiguous_generation() {
 
 #[tokio::test]
 async fn t197_inherited_cloud_model_requires_current_coverage_on_every_turn() {
+    check_inherited_cloud_turns(&["revoked", "expired", "valid", "claim", "busy", "missing", "planner"]).await;
+}
+
+#[tokio::test]
+async fn t197_retained_cloud_coverage_expires_before_busy_retry() {
+    check_inherited_cloud_turns(&["busy_expiry"]).await;
+}
+
+async fn check_inherited_cloud_turns(cases: &[&'static str]) {
     use crate::orchestration::{events, ipc, subscription};
-    for case in ["revoked", "expired", "valid", "claim", "busy", "missing", "planner"] {
+    for &case in cases {
         let (dir, mut st, sink, project) = web_fixture();
         let root = dir.path();
         Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
@@ -244,9 +253,23 @@ async fn t197_inherited_cloud_model_requires_current_coverage_on_every_turn() {
         policy(json!({"model":"inherited"}));
         let state = st.clone();
         let project_id = project.id.clone();
+        let account_id = account.id.clone();
         let revoke = proof("inherited", "revoke");
         let barrier: Sink = Arc::new(move |_, event| {
             let status = event["item"]["status"].as_str();
+            if case == "busy_expiry" && event["kind"] == "item_updated" && status == Some("cloud_retry") {
+                // The worker emits this synchronously after the rejection and
+                // before starting its retry timer. Expire the exact proof in
+                // place so the test never races the clock or simulates revocation.
+                let now = crate::store::now_ms();
+                let changed = state.store.conn().execute(
+                    "UPDATE orchestration_subscription SET expires=?1
+                     WHERE account=?2 AND provider='codex' AND model='inherited'
+                       AND transport='cloud' AND confirmed<=?1 AND expires>?1",
+                    rusqlite::params![now, account_id],
+                ).unwrap();
+                assert_eq!(changed, 1);
+            }
             if event["kind"] == "item_updated" && matches!((case, status),
                 ("claim", Some("cloud_sending")) | ("busy", Some("cloud_retry")))
             {
@@ -285,6 +308,10 @@ async fn t197_inherited_cloud_model_requires_current_coverage_on_every_turn() {
         } else {
             assert_eq!(route.unwrap().model.as_deref(), Some("inherited"));
         }
+        if case == "busy_expiry" {
+            check_expired_busy_fifo(&st, &sink, &current, root).await;
+            continue;
+        }
         send(st.clone(), sink.clone(), &t.id, case, "Council").await.unwrap();
         if case == "valid" {
             wait_for_delivery(&st, &t.id, case, "cloud_sent").await;
@@ -312,6 +339,51 @@ async fn t197_inherited_cloud_model_requires_current_coverage_on_every_turn() {
         assert_eq!(probes.matches("exec resume --help").count(), expected, "{case}");
         assert_eq!(fs::read_to_string(root.join("launches")).unwrap().lines().count(), 1);
     }
+}
+
+async fn check_expired_busy_fifo(st: &Arc<AppState>, sink: &Sink, t: &Thread, root: &Path) {
+    // Hold the first fake resume until a second message is durably behind it.
+    fs::write(root.join("pause"), "exec resume").unwrap();
+    send(st.clone(), sink.clone(), &t.id, "busy", "Council").await.unwrap();
+    wait_for_fake(root).await;
+    send(st.clone(), sink.clone(), &t.id, "second", "Council").await.unwrap();
+    let fifo = || st.store.items(&t.id, None).unwrap().into_iter()
+        .filter(|i| i.kind == "user" && matches!(i.text.as_str(), "busy" | "second"))
+        .collect::<Vec<_>>();
+    let mut expected = fifo();
+    assert_eq!(expected.len(), 2);
+    assert_eq!((expected[0].text.as_str(), expected[0].status.as_deref()), ("busy", Some("cloud_sending")));
+    assert_eq!((expected[1].text.as_str(), expected[1].status.as_deref()), ("second", Some("cloud_queued")));
+    fs::write(root.join("release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while is_running(st, &t.id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("expired busy retry did not stop");
+    let failed = st.store.thread(&t.id).unwrap();
+    assert_eq!(failed.status, "failed");
+    assert!(failed.error.unwrap().contains("Routing blocked"));
+    assert!(failed.cloud_monitor.unwrap().last_busy.is_some());
+    assert!(st.store.conn().query_row("SELECT expires<=?1 FROM orchestration_subscription
+        WHERE account=?2 AND provider='codex' AND model='inherited' AND transport='cloud'",
+        rusqlite::params![crate::store::now_ms(), t.account_id], |r| r.get::<_, bool>(0)).unwrap());
+    expected[0].status = Some("cloud_rejected".into());
+    expected[1].status = Some("cloud_pending".into());
+    assert_eq!(fifo(), expected);
+
+    // A passive restore must expose the original recoverable head without
+    // draining it or letting the pending row overtake it.
+    resume(st.clone(), sink.clone(), &t.id, None).await.unwrap();
+    let restored = st.store.thread(&t.id).unwrap();
+    assert_eq!(restored.generation, t.generation + 1);
+    assert_eq!(restored.session_id, t.session_id);
+    assert_eq!(st.store.cloud_head(&t.id).unwrap().unwrap().id, expected[0].id);
+    assert!(recover_cloud(st, sink, &t.id, restored.generation, &expected[1].id, "cloud_pending").await.is_err());
+    stop_and_wait(st, &t.id).await;
+    assert_eq!(fifo(), expected);
+    assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "busy\n");
+    assert_eq!(fs::read_to_string(root.join("probes")).unwrap(), "exec --help\nexec resume --help\n");
+    assert_eq!(fs::read_to_string(root.join("launches")).unwrap().lines().count(), 1);
 }
 
 async fn wait_for_delivery(st: &AppState, id: &str, text: &str, status: &str) {
