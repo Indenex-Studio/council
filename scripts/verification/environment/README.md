@@ -7,12 +7,13 @@ tools, fetches, edits caches or emits a test result.
 
 ## Run from the Council root
 
-Use Python 3.11+ with its standard library. These commands need only writable
-RAM in `/dev/shm`. Both create and remove private temporary directories.
+Use Python 3.11+ with its standard library. The tests and benchmarks need only
+writable RAM in `/dev/shm`. They remove their own private directories.
 
 ```sh
-timeout 20s python3 -EsB scripts/verification/environment/test_preflight.py -v
+timeout 20s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_*.py' -v
 timeout 20s python3 -EsB scripts/verification/environment/benchmark.py
+timeout 20s python3 -EsB scripts/verification/environment/benchmark_scratch.py
 ```
 
 Read the current checkout without any toolchain or cache access.
@@ -47,7 +48,7 @@ must be regular with one link. Keep tool files and approved snapshots outside
 worker control. Never supply secrets, raw environment variables, home directories
 or live caches.
 
-The JSON object has exactly the following fields. See `benchmark.fixture` for a
+The default JSON object has exactly the following fields. See `benchmark.fixture` for a
 complete synthetic example. Obtain pins from a separately approved snapshot.
 The host must authenticate the profile and establish version, scope and policy.
 A worker-generated file or the observed hashes alone cannot establish trust.
@@ -68,9 +69,11 @@ All SHA-256 fields use 64 lowercase hex characters. The host records the
 binding between each tool version and its file. Every request rehashes those
 files, including the npm entry point, without executing them. Pin real binaries
 instead of version-selecting shims. The tool does not authenticate the host,
-measure its image or validate the version label independently. The fingerprint is SHA-256
-over the versioned domain and canonical profile JSON, including every field.
-Object key order is immaterial and flag order matters.
+measure its image or validate the version label independently. Object key
+order is immaterial and flag order matters. For Rust, the two tokens
+`["-j","2"]` normalize to `["-j2"]` in place. A single `"-j 2"` string,
+other values, repeated or mixed spellings, dangling options and conflicting
+feature flags block. No command line is parsed or run.
 
 - Rust supports a single local root and crates.io entries in Cargo lock v3/v4.
   Supply `<name>-<version>.crate` directly under `archives`. Each must match the
@@ -82,6 +85,51 @@ Object key order is immaterial and flag order matters.
 - Include all recorded archives, even optional and foreign-target entries.
   Missing, writable, corrupt, linked or oversized files block the request.
   The tool does not resolve dependency graphs or infer a platform subset.
+
+## Reuse across fresh workspaces
+
+By default, even a properly re-pinned workspace move starts cold. To authorize
+reuse across fresh paths, a trusted host creates a dedicated private directory
+and passes it separately as `preflight.Batch(scratch_root=approved_root)`.
+Each request still needs its own approved profile with the **exact** child
+workspace and three more fields.
+
+| Additional field | Host responsibility |
+| --- | --- |
+| `original_lock_sha256` | Pin the approved original lock independently of the measured `lock_sha256`. Use the same digest when there is no reduction. |
+| `source_sha256` | Measure the exact source snapshot, including any harness edits, for this execution. |
+| `run_id` | Reserve a distinct non-secret run identifier. |
+
+Approve the code, host profiles and roots outside the worker. Put tools,
+profiles and the immutable archive snapshot outside the scratch root. Reserve
+new private direct children, owned by the preflight user like the root
+(mode 0700). Keep them stable and isolated throughout each request. The tool
+checks ownership, paths, directory identity, and absence of `target` for Rust
+or `node_modules` for npm at entry. It cannot enforce host reservations or
+measure the original lock and source pins itself. A repeated path, directory
+or run ID in the scratch batch blocks. Recheck host authorization on every
+request. The profile alone cannot opt into cross-path hits.
+
+The CLI accepts one workspace per profile in order. For example, given two
+already prepared workspaces and authenticated profiles, run the following.
+
+```sh
+python3 -IB scripts/verification/environment/preflight.py rust \
+  --scratch-root /dev/shm/approved-batch \
+  --workspace /dev/shm/approved-batch/receipt-A --profile /run/council/a.json \
+  --workspace /dev/shm/approved-batch/receipt-B --profile /run/council/b.json
+```
+
+The two SHA-256 keys use separate versioned domains and canonical JSON.
+
+- `dependency_key` covers all default profile fields including lock, manifest,
+  tools, target, ordered normalized flags, policy, image and trust scope.
+  Scratch mode substitutes the approved root for the exact workspace and
+  includes the original lock digest. Only this key can match the archive pool.
+- `execution_key` covers the dependency key, exact workspace and output path,
+  plus the source digest and run ID in scratch mode. `fingerprint` aliases
+  this key for existing consumers. In default mode it identifies only the
+  workspace context. No execution, outcome or mutable output is cached.
 
 ## Result and lifetime
 
@@ -108,10 +156,60 @@ on scope expiry, revocation or handoff. Nothing persists across CLI invocations,
 worker restarts or cloud machine replacement. There is no eviction or cleanup of
 live data.
 
-Limits are 16 requests per CLI, 64 KiB per profile, 2 MiB per manifest or lock,
+Limits are 16 requests per CLI or scratch batch, 64 KiB per profile, 2 MiB per manifest or lock,
 256 MiB per tool, 2,048 dependency records, 32 MiB per archive and 256 MiB of
 unique archive payload per request. Old and new payloads can coexist during a
 transition. Caller-held references extend their lifetime.
+
+## Advisory suitability before launch
+
+`suitability.assess` is an import-only function for the trusted host.
+It checks one named runner. The host supplies the independently authorized
+requirements, exact inventory bytes, verifier, current Unix time and positive
+maximum age in seconds. For example, a host with those inputs can call it as follows.
+
+```python
+from scripts.verification.environment.suitability import assess
+
+advice = assess(requirements, inventory_bytes, authenticate=verify_inventory,
+                now=now_seconds, max_age=allowed_age_seconds)
+```
+
+The verifier must authenticate **these exact bytes** and the issuer's current
+authority to report for this project, runner, trust domain and inventory purpose.
+It must return literal `True`. Use independent provenance and revocation checks.
+A worker assertion, a flag in JSON or a digest supplied with the report cannot
+establish this. The module supplies no credentials, verifier or live inventory.
+
+The requirements dictionary has exactly `kind`, `project`, `runner`, `trust_domain`,
+`target`, `runner_image_sha256`, `policy_sha256`, `tools` and `inputs`.
+The policy must bind the approved recipe, effective flags and path constraints.
+Each tool pin has `version` and `sha256`. Input pins map public names to digest
+strings. See `test_suitability.py` for synthetic examples.
+
+| Kind | Tools | Required inputs |
+| --- | --- | --- |
+| `receipt-harness` | `git`, `printf`, `cc`, `rustc`, `cargo` | `original_lock`, `reduced_lock`, `manifest`, `harness`, `sources`, `offline_index` and 36 distinct `archive:<name>-<version>` pins |
+| `rust` | `rustc`, `cargo`, `cc` | `manifest`, `lock` and every distinct `archive:<id>` |
+| `npm` | `node`, `npm` | `manifest`, `lock` and every distinct `archive:<id>` |
+
+Use lowercase SHA-256 hex except for npm archive SHA-512 hex. Use the exact
+tool versions, including two-part GNU `printf` versions such as `9.7`.
+T219 requires `x86_64-unknown-linux-gnu`. The host must derive the complete
+input set independently and check the source and offline index snapshots.
+
+Inventory is a UTF-8 JSON object of at most 1 MiB, with those same fields
+plus integer `observed_at` and `expires_at`. A tool or input pin may be
+explicitly `null` for measured absence. Require `observed_at <= now < expires_at`
+and `now - observed_at <= max_age`.
+
+- `unknown` covers absent or unauthenticated inventory, incomplete fields,
+  different scope, stale or future observations and invalid requests.
+- `unsuitable` identifies a measured absence or mismatch in fresh authorized
+  inventory. For example, `cargo: null` gives `missing_tool`.
+- `suitable` means the supplied facts match. Recheck the actual environment
+  and all T219 prerequisites on arrival. No status selects an alternative,
+  dispatches work, grants authority or proves a test passed.
 
 ## Handoff to T219
 
@@ -123,29 +221,36 @@ Pairing the harness manifest with the unreduced app lock blocks on the local roo
 
 For a separate harness inventory use `rust --workspace DIR` against an approved
 standalone manifest and the **reduced** lock after T219's pin check. Pin the
-new workspace and hashes independently. The conservative inventory needs all
-36 recorded archives even though T219's Linux reference needed only 23.
-A fresh random scratch path changes the key. Bind its test flags, two jobs
-(`-j2`), `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_TEST_DEBUG=0` in the trusted
-profile and recipe policy. Keep T219's Git object checks,
+new workspace and hashes independently. Verify the exact reduced set. T219's
+count and membership checks alone cannot identify that set. Preflight requires
+`receipt_harness` version `0.0.0` with all 36 recorded archives even though
+T219's Linux reference needed only 23. Pin the harness revision, offline
+index, effective settings including `CARGO_INCREMENTAL=0` and
+`CARGO_PROFILE_TEST_DEBUG=0`, and exact selection in the host policy.
+The literal flags are
+`["--lib","--no-run","--frozen","-j","2","--message-format=json-render-diagnostics"]`.
+Keep T219's Git object checks,
 offline index, GNU tools, target, executable scratch, fresh compile and single
 test execution intact. This tool does not seed Cargo or npm, change T219, grant
 approval or establish build, test or publication readiness.
 
 ## Isolated measurements
 
-On the cloud Linux worker with Python 3.12.14, five paired runs used two
-1 MiB opaque objects and tiny stand-in tool files per ecosystem in `/dev/shm`.
-Cold starts a new batch. Warm repeats the exact request. The final pair was
-followed by one same-size corruption and one missing-file observation.
+On the cloud Linux worker with Python 3.12.14, each of five pairs used
+opaque objects and tiny stand-in tool files in `/dev/shm`. Cold starts
+a new batch. Warm repeats the exact request or switches to a fresh authorized
+scratch directory. Two single failure probes followed the final pair.
 
 | Fixture | Cold median | Warm median | Corrupt, blocked | Missing, blocked |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 3.976 ms | 0.786 ms | 1.680 ms | 4.395 ms |
-| npm | 8.154 ms | 0.914 ms | 2.693 ms | 5.826 ms |
+| Rust, same path | 4.840 ms | 2.467 ms | 4.860 ms | 3.592 ms |
+| npm, same path | 6.339 ms | 1.330 ms | 5.481 ms | 2.412 ms |
+| Rust, fresh sibling | 17.227 ms | 6.752 ms | 10.249 ms | 13.575 ms |
 
-Each cold request verified 2,097,152 archive bytes. Each warm request reused
-all 2,097,152 bytes and rehashed zero archive bytes. npm's three references
-required two objects. Both failures returned no inputs. Timings cover only
+Same-path requests used two 1 MiB objects, including a duplicate npm reference.
+Fresh siblings used 36 × 128 KiB (4,718,592 bytes) with identical dependency
+keys and distinct execution keys. Every warm request reused all bytes and
+rehashed zero archive bytes. A corrupt object after a warm hit and a snapshot
+with just 23 of 36 archives both yielded empty pools. Timings cover only
 `Batch.prepare`, including profile and tool checks. Real tool hashing costs,
 build times, network savings and cross-worker persistence are unmeasured.
