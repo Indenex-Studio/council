@@ -19,12 +19,14 @@
 //! - T201 scheduler.rs ea4e360082447bb4020b0ced2e3ab5d67d93d10a
 //! - T202 evidence.rs 9860ec139f35c56f5e17843d5cb32c72f8b026c5
 //! - T203 metrics.rs 2031e3a13fc6bdb95cb13cd02ef39ca6876102c3
+//! - T203 attempt_metrics.rs ff48b588ba76749c2a2cda02e0e0f13c5f7e1376
 //! - T199 docs/verification/v1 8190d326fa1348724210f754a79a8094839ee63b (shadow only)
 //! - T206 src/lib/optimization/types.ts a4395c6d75a31773cb975a8e094b5df8af950686
 //! - T206 verification and scheduling dashboard and types.ts 221b7d4cf9172dba6b2396f0384edb2fd66994f7
 //! - T207 resources.rs 8752971de089cec401746afddf6a2886ea6e9464
 
 mod assessment;
+mod attempt_metrics;
 mod bridge;
 pub mod catalog;
 mod comparisons;
