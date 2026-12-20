@@ -1,0 +1,10 @@
+{
+  "contract": "council.shadow.v1",
+  "repository": "Indenex-Studio/council",
+  "base_revision": "c3c98b56ace85d2be12d2ef9e172ea5fa4e88a34",
+  "source_revision": "a9df37bc431aa19351099d81f505859add44f72c",
+  "integration_candidate": "385db68ae4b73be71bec5010d9935b480f521e1c",
+  "git_tree": "385db68ae4b73be71bec5010d9935b480f521e1c",
+  "fixture_revision": "5ce227210d73a109c13d00a81e1fb88f7a355be3",
+  "t219": []
+}

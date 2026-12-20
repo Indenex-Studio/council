@@ -4,6 +4,11 @@
 remain authoritative. A plan confers no permission and supplies no results,
 trust, decisions or approvals. Only the Council adapter lives here.
 
+For one exact integration candidate, use the [T219 host bridge](SHADOW.md).
+Its offline command reconstructs the pinned T208 input in RAM or inspects
+an existing local Git object. It separates the v1 plan, external gates,
+missing evidence and synthetic harness observations.
+
 ## T199 handoff
 
 Target [Verification v1 at 8190d326](https://github.com/Indenex-Studio/council/tree/8190d326fa1348724210f754a79a8094839ee63b/docs/verification/v1).
