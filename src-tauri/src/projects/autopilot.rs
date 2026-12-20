@@ -592,11 +592,25 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 .filter(|c| c.sha == head && c.action.starts_with("review:") && c.live(now_ms()))
                 .map(|c| c.action)
                 .collect();
+            // Another pass (a status event, a heartbeat) claimed a reviewer slot since these facts
+            // were read, so the live claim count changed. The next pass decides on current facts.
+            if taken.len() != f.reviewers {
+                return Ok(());
+            }
             let mut slots = (1..).map(|n| format!("review:{n}")).filter(|a| !taken.contains(a));
             for account in accounts {
                 let action = slots.next().context("No review slot")?;
                 if !claim(st, &t.id, &head, &action, None)? {
                     continue;
+                }
+                // Another pass is still launching a reviewer in a live slot. The thread it may have
+                // created is not an orphan yet: adopting it here would count one reviewer twice.
+                let launching = history(st, &t.id)?
+                    .into_iter()
+                    .any(|c| c.sha == head && c.action.starts_with("review:") && c.action != action && !c.completed && c.live(now_ms()));
+                if launching {
+                    release(st, &t.id, &head, &action);
+                    return Ok(());
                 }
                 // A launch that got as far as creating its reviewer before an exit is adopted,
                 // never started twice.
