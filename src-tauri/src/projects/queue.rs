@@ -51,6 +51,9 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
     if heartbeat && !enabled {
         return;
     }
+    if heartbeat && admission::recover(st).is_err() {
+        return;
+    }
     // With heartbeat disabled there is no continuation. Preserve the original
     // startup/release pass in that case.
     let limit = if enabled { PAGE } else { -1 };
@@ -91,8 +94,11 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
                     continue;
                 }
             }
-            if !matches!(admission::claim(st, &t), Ok(true)) {
-                continue;
+            {
+                let registry = st.workers.lock().await;
+                if registry.contains_key(&t.id) || !matches!(admission::claim(st, &t), Ok(true)) {
+                    continue;
+                }
             }
             if t.cloud {
                 let _ = super::dispatch_cloud_queue(st, sink, &t).await;

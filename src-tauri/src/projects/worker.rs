@@ -56,6 +56,11 @@ impl Registration {
         Ok(())
     }
 
+    pub(super) fn accepts_notes(&self, generation: i64) -> bool {
+        self.generation == generation && !self.tx.is_closed()
+            && !*self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn send_for_generation(&self, generation: i64, cmd: Cmd) -> Result<()> {
         self.check_generation(generation)?;
         self.send(cmd)
@@ -114,6 +119,9 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
     let mut candidate = st.store.thread(id)?;
     if candidate.generation != expected_generation {
         bail!("The runner changed while preparing the launch. Retry with the current account.");
+    }
+    if matches!(run, Run::Queued) && (candidate.status != "queued" || !super::queue::eligible(st, &candidate)) {
+        bail!("Queued worker changed before registration");
     }
     if let Run::Local(Some(target)) = run {
         if target.generation!=candidate.generation || target.session_id.is_some() && target.session_id!=candidate.session_id {

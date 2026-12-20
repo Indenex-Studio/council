@@ -84,6 +84,11 @@ fn identity(tx: &Transaction<'_>, t: &Thread) -> Result<(String, i64)> {
 /// Runs inside the generation-checked source write. Plain idle (including
 /// startup, an interruption or a passive cloud restore) is never a result.
 pub(crate) fn capture(tx: &Transaction<'_>, t: &Thread, turn: Option<&str>) -> Result<()> {
+    // A local CLI may exit normally just after its final turn. Keep that
+    // evidence until the same worker starts again or the owner closes it.
+    if !t.cloud && t.status == "stopped" {
+        return Ok(());
+    }
     tx.execute(
         "UPDATE optimization_notice SET current=0 WHERE worker=? AND current=1",
         [&t.id],
@@ -171,7 +176,7 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
             continue;
         };
         if t.generation != generation
-            || t.status != status
+            || (t.status != status && !(!t.cloud && t.status == "stopped" && status == "idle"))
             || t.project_id != c.project_id
             || t.account_id.as_deref() != Some(&owner)
             || t.kind != "worker"

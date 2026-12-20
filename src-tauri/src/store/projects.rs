@@ -744,6 +744,7 @@ impl Store {
             if changed != 1 { bail!("Codex cloud run identity changed during restore"); }
         }
         if !create {
+            self.rebind_attempt(&tx, &t, generation)?;
             // The planner counts a failed status as at least one attempt,
             // even on older tasks with no counters. A passive status change
             // must not erase that floor or count as another attempt.
@@ -789,6 +790,9 @@ impl Store {
         }
         let thread = Self::claim_run(&tx, id, account, generation)?;
         if thread.cloud { bail!("Cloud workers cannot run locally"); }
+        if !queued && switch.is_none() && thread.session_id.is_some() {
+            self.rebind_attempt(&tx, &thread, generation)?;
+        }
         // claim_run returns the old status under the write lock. Discovery may
         // have raced a same-generation owner action. Roll back the whole claim.
         if queued && (thread.status != "queued" || thread.kind != "worker" || generation != 0
@@ -804,6 +808,21 @@ impl Store {
         }
         tx.commit()?;
         Ok(thread)
+    }
+
+    // A verified reconnect replaces the local runner. It does not create a
+    // new queue attempt. Never carry this identity across an account switch.
+    fn rebind_attempt(&self, tx: &rusqlite::Transaction<'_>, t: &Thread, previous: i64) -> Result<()> {
+        if self.handoffs.load(std::sync::atomic::Ordering::Acquire) && t.kind == "worker" {
+            tx.execute("UPDATE optimization_dispatch SET generation=?4
+                WHERE project=?1 AND id=?2 AND generation=?3 AND EXISTS(
+                    SELECT 1 FROM optimization_work_queue WHERE project=?1 AND id=?2
+                    AND generation=optimization_dispatch.attempt
+                    AND json_extract(definition,'$.owner')=?5
+                    AND json_extract(definition,'$.input_revision')=optimization_dispatch.revision)",
+                params![t.project_id,t.id,previous,t.generation,t.account_id])?;
+        }
+        Ok(())
     }
 
     pub(crate) fn fail_local_start(&self, t: &Thread, message: &str) -> Result<bool> {

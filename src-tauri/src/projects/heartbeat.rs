@@ -129,7 +129,8 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
         }
         // Wake a coordinator that isn't running when notes are waiting for it (only one the user has
         // already used, so a project nobody talks to never starts spending usage).
-        if full || st.pending_notes.lock().map(|m| m.get(&p.id).is_some_and(|v| !v.is_empty())).unwrap_or(false) {
+        if full || crate::optimization::notices::pending(st, &p.id)
+            || st.pending_notes.lock().map(|m| m.get(&p.id).is_some_and(|v| !v.is_empty())).unwrap_or(false) {
             coordinator::wake(st, sink, &coord).await;
         }
     }

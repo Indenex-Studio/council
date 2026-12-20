@@ -297,6 +297,11 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
 }
 
 async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
+    let workers = st.workers.lock().await;
+    let Some(seat) = workers.get(&coordinator.id).filter(|e| e.accepts_notes(coordinator.generation)) else { return };
+    if !st.store.thread(&coordinator.id).is_ok_and(|t| t.generation == coordinator.generation && t.status == "idle") {
+        return;
+    }
     let mut notes = take_notes(st, &coordinator.project_id);
     for n in &notes {
         if let Ok(it) = st.store.add_item(&coordinator.id, "note", "Council", n, None, None, None) {
@@ -307,10 +312,7 @@ async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
         notes.push(batch);
     }
     if !notes.is_empty() {
-        let workers = st.workers.lock().await;
-        if let Some(seat) = workers.get(&coordinator.id) {
-            let _ = seat.send_for_generation(coordinator.generation, super::worker::Cmd::Send(notes.join("\n")));
-        }
+        let _ = seat.send_for_generation(coordinator.generation, super::worker::Cmd::Send(notes.join("\n")));
     }
 }
 

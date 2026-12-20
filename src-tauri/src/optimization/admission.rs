@@ -11,6 +11,7 @@ use queue::{Attempt, Eligibility, Entry, Observation, Task};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
 pub(super) fn init(store: &Store) -> Result<()> {
     let c = store.conn();
@@ -43,7 +44,9 @@ pub(super) fn revision(t: &Thread, facts: &Value) -> String {
         t.worktree_path,
         t.branch,
         t.base,
-        t.cloud_env,
+        // Claude fills this column with its checkout receipt after claim.
+        // Only Codex's environment is part of the requested assignment.
+        (t.backend == "codex").then_some(&t.cloud_env),
         t.issue,
         facts
     ]);
@@ -84,6 +87,9 @@ pub(crate) fn stage(st: &AppState, t: &Thread) -> Result<()> {
         .remove("dependencies");
     facts["provider"] = json!(t.backend);
     facts["visual"] = json!(t.visual);
+    if t.profile != "read_only" && facts.get("files").is_none() {
+        facts["files"] = json!(["."]);
+    }
     let account = store.account(t.account_id.as_deref().context("Missing owner")?)?;
     ensure!(account.kind.as_str() == t.backend, "Worker account changed");
     let task = Task {
@@ -114,7 +120,9 @@ struct Host {
     revision: String,
     input: Option<Value>,
     free_slots: usize,
-    unregistered: std::collections::HashSet<String>,
+    // Worker id -> cloud placement for claims not represented by a
+    // running thread. Only local ones count against the machine cap.
+    unregistered: HashMap<String, bool>,
 }
 
 impl queue::Host for Host {
@@ -143,7 +151,7 @@ impl queue::Host for Host {
                             | queue::Phase::Uncertain
                             | queue::Phase::LaunchUnknown
                     )
-                    && self.unregistered.contains(&other.task.id)
+                    && self.unregistered.get(&other.task.id) == Some(&false)
             })
             .count();
         Some(Eligibility {
@@ -160,7 +168,19 @@ impl queue::Host for Host {
             return Value::Null;
         }
         let Some(mut input) = self.input.clone() else {
-            return planner::plan(&json!({"tasks":tasks}));
+            // A T208 integration joins the assignment's inputs, not every
+            // historical task in this project. The existing planner validates
+            // its complete closure at admission and again at registration.
+            let mut rows: Vec<_> = tasks
+                .into_iter()
+                .filter(|v| v["id"] == self.worker.id)
+                .collect();
+            if let Some(row) = rows.first_mut() {
+                if row["task_kind"] == "integration" {
+                    row["task_kind"] = Value::Null;
+                }
+            }
+            return planner::plan(&json!({"tasks":rows}));
         };
         let Some(row) = tasks.iter().find(|v| v["id"] == self.worker.id) else {
             return Value::Null;
@@ -174,7 +194,7 @@ impl queue::Host for Host {
             for task in tasks.into_iter().filter(|row| {
                 row["id"]
                     .as_str()
-                    .is_some_and(|id| self.unregistered.contains(id))
+                    .is_some_and(|id| self.unregistered.contains_key(id))
                     && matches!(
                         row["status"].as_str(),
                         Some("active" | "uncertain" | "stalled")
@@ -228,9 +248,10 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
             .saturating_sub(crate::projects::coordinator::running_workers(st, None))
     };
     let unregistered = st.store.conn().prepare(
-        "SELECT q.id FROM optimization_work_queue q JOIN threads t ON t.id=q.id
-         WHERE t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown') AND t.cloud=0"
-    )?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        "SELECT q.id,t.cloud FROM optimization_work_queue q JOIN threads t ON t.id=q.id
+         WHERE (t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown'))
+          OR (t.cloud=1 AND q.phase IN ('launch_unknown','worker_missing') AND t.status IN ('failed','stopped'))"
+    )?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     Ok(Host {
         worker: t,
         revision,
@@ -361,18 +382,16 @@ pub(crate) fn observe(st: &AppState, t: &Thread) -> Result<()> {
         "done" => {
             queue::record_completion(&mut c, &attempt, &current)?;
         }
-        "failed" => {
-            let observation = if t.cloud
+        // A failed turn leaves the session available for owner-directed
+        // follow-up. Only a definite process death would warrant WorkerDied.
+        "failed"
+            if t.cloud
                 && !t
                     .cloud_monitor
                     .as_ref()
-                    .is_some_and(|m| m.state == "failed")
-            {
-                Observation::Missing
-            } else {
-                Observation::WorkerDied
-            };
-            queue::reconcile(&mut c, &attempt, observation)?;
+                    .is_some_and(|m| m.state == "failed") =>
+        {
+            queue::reconcile(&mut c, &attempt, Observation::Missing)?;
         }
         "working" | "idle" | "cloud_pending" => {
             queue::reconcile(&mut c, &attempt, Observation::Running)?;

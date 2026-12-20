@@ -439,3 +439,96 @@ async fn failure_releases_other_project_while_its_dependent_stays_held() {
     assert!(matches!(msg, Some(worker::Cmd::Send(_))));
     projects::stop(&st, &ready).await.unwrap();
 }
+
+#[tokio::test]
+async fn same_session_reconnect_keeps_the_original_attempt() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let first = worker_row(&st, &projects[0], &account);
+    let parent = dependent(&st, &first).await;
+    let child = dependent(&st, &st.store.thread(&parent).unwrap()).await;
+    st.store.mark_worker_done(&first.id, 0).unwrap();
+    assert!(admission::claim(&st, &st.store.thread(&parent).unwrap()).unwrap());
+    st.store
+        .begin_prepared_run(&parent, &account.id, 0, None, true)
+        .unwrap();
+    st.store
+        .set_thread_session(&parent, Some("synthetic"))
+        .unwrap();
+    st.store
+        .set_turn_status(&parent, 1, "failed", None, Some("first"))
+        .unwrap();
+    admission::observe(&st, &st.store.thread(&parent).unwrap()).unwrap();
+    coordinator::start_queued(&st, &st.sink()).await;
+    assert_eq!(st.store.thread(&child).unwrap().status, "queued");
+    let resumed = st.store.begin_local_run(&parent, &account.id, 1).unwrap();
+    assert_eq!(resumed.generation, 2);
+    assert!(st.store.mark_worker_done(&parent, 1).is_err());
+    st.store.mark_worker_done(&parent, 2).unwrap();
+    let saved: (i64, i64) = st
+        .store
+        .conn()
+        .query_row(
+            "SELECT attempt,generation FROM optimization_dispatch WHERE id=?",
+            [&parent],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(saved, (1, 2));
+    heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), true).await;
+    wait_session(&st, &child, "claude-session").await;
+    projects::stop(&st, &child).await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_checkout_receipt_does_not_replace_the_input_digest() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let mut config = projects::project_input(&st.store.project(&projects[0]).unwrap());
+    config.github_repo = Some("fixture/repo".into());
+    let p = st.store.update_project(&projects[0], &config).unwrap();
+    let web = st
+        .store
+        .insert_thread(
+            &p.id,
+            "web",
+            "probe",
+            "claude",
+            &account.id,
+            None,
+            "edit_in_worktree",
+            "user",
+            "worker",
+            true,
+        )
+        .unwrap();
+    st.store
+        .queue_cloud_launch(&web, &p, "fixture/web", "main", None, "fixture")
+        .unwrap();
+    let t = st.store.thread(&web.id).unwrap();
+    admission::stage(&st, &t).unwrap();
+    let child = dependent(&st, &t).await;
+    assert!(admission::claim(&st, &t).unwrap());
+    st.store.claim_cloud_queue(&t.id).unwrap().unwrap();
+    st.store
+        .set_thread_cloud(
+            &t.id,
+            Some("fixture/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            "fixture/web",
+            "main",
+        )
+        .unwrap();
+    st.store.begin_cloud_dispatch(&t.id).unwrap();
+    st.store
+        .save_cloud_receipt(&t.id, "fixture-session")
+        .unwrap();
+    st.store
+        .finish_cloud_launch(&t.id, Some("fixture-session"), None)
+        .unwrap();
+    coordinator::start_queued(&st, &st.sink()).await;
+    assert_eq!(st.store.thread(&child).unwrap().status, "queued");
+    st.store.mark_worker_done(&t.id, 0).unwrap();
+    coordinator::start_queued(&st, &st.sink()).await;
+    wait_session(&st, &child, "claude-session").await;
+    projects::stop(&st, &child).await.unwrap();
+}
