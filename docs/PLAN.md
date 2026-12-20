@@ -518,6 +518,8 @@ Settings is split into sections with a sticky save bar. Chats open at the bottom
 
 Sync: `backup.rs` tracks changes (`Store::change_count`), syncs 40 s after things go quiet (or every 5 min while busy) and on exit, and pulls newer data at start-up before the database opens (`sync_on_start`) when this computer has no unsynced changes; otherwise it records a conflict the user settles (`sync_resolve`). Per-computer settings (paths, Remote, devices, name) never travel.
 
+Approval policy: `auto_approve` and `github_confirm_writes` are decided on each computer. `redacted_settings` writes the defaults in their place, and `keep_local` (called by `apply_pending`, which every restore, start-up pull and "use the other computer's" goes through) keeps the values here (including "all") and ignores what older backups hold. Defaults apply only where no choice has been saved, as on a new computer; a settings file that can't be read is left as it is. Updates and restarts don't rewrite settings (`startup_settings`). A new setting that widens what runs without asking belongs in both functions.
+
 Devices: `devices.rs` + `node.rs`. A worker's folder on a device is `@device:path`; `git::git` runs git there through `council node` over SSH (BatchMode, ControlMaster), so Changes, delivery, reviews and PRs work unchanged. Workers start through `ssh … council node` with the CLI request as the first stdin line (read byte by byte, then `exec`); Council's MCP socket is forwarded with `ssh -R` to `/tmp/council-fwd-<thread>.sock`. `council node` starts only claude/codex/git/gh and reads files only under its home. Tested end to end with a stand-in ssh (tests/devices.rs).
 
 ## 14. Notes

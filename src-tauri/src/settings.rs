@@ -73,7 +73,8 @@ pub struct Settings {
     /// Dark theme used while following the system.
     pub theme_dark: String,
     pub github_enabled: bool,
-    /// Ask the user before the coordinator changes anything on GitHub.
+    /// Ask the user before the coordinator changes anything on GitHub. Per computer: never backed up or
+    /// synced (see backup::keep_local).
     pub github_confirm_writes: bool,
     pub notifications: bool,
     /// Branch name pattern per backend. `{ticket}` and `{slug}` are filled in.
@@ -151,6 +152,7 @@ pub struct Settings {
     /// Worker requests Council approves by itself: "off", "reads" (read-only commands), "routine" (also
     /// builds, tests, commits: what the coordinator may approve; never pushes, deletes, network or
     /// secrets) or "all" (every worker request; the user's choice). See projects::routine::auto_decision.
+    /// Per computer: never backed up or synced (see backup::keep_local).
     pub auto_approve: String,
     /// Ask models to answer in short, skimmable chunks (headings, bullets, bold key points).
     pub chunked_replies: bool,

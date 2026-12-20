@@ -13,6 +13,10 @@
 //! Restore checks a backup out into data/restore-pending and restarts Council; at start-up, before
 //! the database opens, the current data moves to data/before-restore-<time> and the backup takes its
 //! place. Blanked environment values are filled back in from the current settings.
+//!
+//! What Council may do without asking (`auto_approve`, `github_confirm_writes`) is decided on each
+//! computer: backups carry the defaults instead of the choice made here, and a restore or sync never
+//! changes it, whatever the backup says.
 
 use crate::paths::Paths;
 use crate::settings::Settings;
@@ -176,9 +180,13 @@ async fn has_ref(st: &AppState, d: &Path, r: &str) -> bool {
     git(st, d, &["rev-parse", "-q", "--verify", r], false).await.is_ok()
 }
 
-/// Settings as backed up: shared tools' environment values blanked.
+/// Settings as backed up: shared tools' environment values blanked, approval choices left at the
+/// defaults (they belong to this computer, see `keep_local`).
 fn redacted_settings(s: &Settings) -> Settings {
     let mut s = s.clone();
+    let defaults = Settings::default();
+    s.auto_approve = defaults.auto_approve;
+    s.github_confirm_writes = defaults.github_confirm_writes;
     for m in &mut s.mcp_servers {
         for v in m.env.values_mut() {
             v.clear();
@@ -239,7 +247,7 @@ fn prune(root: &Path, d: &Path, kept: &HashSet<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-const README: &str = "# Council backup\n\nMade by Council (Settings → Backup). Restore from Council: Settings → Backup → Restore.\n\n* `council.db`: the database (chats, projects, threads, decisions, Knowledge).\n* `settings.toml`: settings, with shared tools' environment values left blank.\n* `data/`: each project's files, visuals and artifacts.\n\nKeep this repository private.\n";
+const README: &str = "# Council backup\n\nMade by Council (Settings → Backup). Restore from Council: Settings → Backup → Restore.\n\n* `council.db`: the database (chats, projects, threads, decisions, Knowledge).\n* `settings.toml`: settings, with shared tools' environment values left blank and approval choices left at the defaults.\n* `data/`: each project's files, visuals and artifacts.\n\nKeep this repository private.\n";
 
 /// Write the data into the clone. Returns (files, bytes, skipped).
 fn export(st: &AppState, d: &Path) -> Result<(usize, u64, Vec<String>)> {
@@ -448,7 +456,8 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     for f in ["council.db", "council.db-wal", "council.db-shm"] {
         move_if_exists(&paths.data.join(f), &keep.join(f))?;
     }
-    let old_settings = Settings::load(&paths.settings_file()).unwrap_or_default();
+    // Defaults when there are none yet (a new computer); None when the file here can't be read.
+    let old_settings = Settings::load(&paths.settings_file()).ok();
     if paths.settings_file().exists() {
         fs::copy(paths.settings_file(), keep.join("settings.toml"))?;
     }
@@ -460,7 +469,9 @@ pub fn apply_pending(paths: &Paths) -> Result<Option<PathBuf>> {
     }
     // Backup in.
     fs::rename(pending.join("council.db"), paths.db())?;
-    if let Ok(mut s) = Settings::load(&pending.join("settings.toml")) {
+    // With settings here that can't be read, this computer's own choices are unknown: leave the file
+    // alone rather than replace them with defaults.
+    if let (Ok(mut s), Some(old_settings)) = (Settings::load(&pending.join("settings.toml")), old_settings) {
         // Fill blanked environment values back in from this computer's settings.
         for m in &mut s.mcp_servers {
             if let Some(old) = old_settings.mcp_servers.iter().find(|o| o.name == m.name) {
@@ -520,6 +531,9 @@ fn keep_local(s: &mut Settings, here: &Settings) {
     s.default_device = here.default_device.clone();
     s.visual_device = here.visual_device.clone();
     s.runner_units = here.runner_units.clone();
+    // Older backups hold the other computer's approval choices; they never apply here.
+    s.auto_approve = here.auto_approve.clone();
+    s.github_confirm_writes = here.github_confirm_writes;
 }
 
 /// This computer's name in sync messages ("laptop", "desktop"…): Settings, else the hostname.
@@ -742,6 +756,119 @@ mod tests {
         assert!(apply_pending(&p).unwrap().is_none());
     }
 
+    /// Every way a backup comes in (a restore, taking the other computer's side of a conflict, a sync
+    /// pull) leaves this computer's approval choices alone; without settings here, the defaults apply.
+    #[test]
+    fn approval_choices_never_come_from_a_backup() {
+        let locals: [(&str, Option<&str>, (&str, bool)); 4] = [
+            ("none", None, ("reads", true)),
+            ("older, without the keys", Some("user_name = \"Here\"\n"), ("reads", true)),
+            ("strict", Some("auto_approve = \"off\"\ngithub_confirm_writes = true\n"), ("off", true)),
+            ("permissive", Some("auto_approve = \"all\"\ngithub_confirm_writes = false\n"), ("all", false)),
+        ];
+        let backups = [
+            ("permissive", "auto_approve = \"all\"\ngithub_confirm_writes = false\n"),
+            ("strict", "auto_approve = \"off\"\ngithub_confirm_writes = true\n"),
+            ("without the keys", ""),
+        ];
+        let routes: [(&str, &[&str]); 3] = [("restore", &[]), ("conflict", &[".msg"]), ("sync", &[".msg", ".sync"])];
+        for (route, markers) in routes {
+            for (local, here, want) in locals {
+                for (backup, incoming) in backups {
+                    let case = format!("{route}: {local} here, {backup} backup");
+                    let t = tempfile::tempdir().unwrap();
+                    let p = Paths::under(t.path());
+                    p.ensure().unwrap();
+                    if let Some(h) = here {
+                        fs::write(p.settings_file(), h).unwrap();
+                    }
+                    let pend = pending_dir(&p);
+                    fs::create_dir_all(&pend).unwrap();
+                    fs::write(pend.join("council.db"), b"new").unwrap();
+                    fs::write(pend.join("settings.toml"), format!("user_name = \"Other\"\nmax_workers = 7\n{incoming}")).unwrap();
+                    for m in markers {
+                        fs::write(pend.join(m), "").unwrap();
+                    }
+
+                    apply_pending(&p).unwrap().unwrap();
+                    let s = Settings::load(&p.settings_file()).unwrap();
+                    assert_eq!((s.auto_approve.as_str(), s.github_confirm_writes), want, "{case}");
+                    assert_eq!((s.user_name.as_str(), s.max_workers), ("Other", 7), "{case}: other settings still come along");
+                }
+            }
+        }
+    }
+
+    /// "Everything", once chosen here, survives restarts (an update is one too), with or without a
+    /// stricter backup waiting to be applied. (A start-up sync: `start_up_pull_and_conflict`.)
+    #[test]
+    fn everything_survives_a_restart() {
+        let t = tempfile::tempdir().unwrap();
+        let p = Paths::under(t.path());
+        p.ensure().unwrap();
+        let mut here = Settings::default();
+        here.auto_approve = "all".into();
+        here.github_confirm_writes = false;
+        here.save(&p.settings_file()).unwrap();
+        let before = fs::read(p.settings_file()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(crate::startup_settings(&p), here);
+            assert_eq!(fs::read(p.settings_file()).unwrap(), before, "a plain restart doesn't rewrite settings");
+        }
+
+        let pend = pending_dir(&p);
+        fs::create_dir_all(&pend).unwrap();
+        fs::write(pend.join("council.db"), b"new").unwrap();
+        fs::write(pend.join("settings.toml"), "user_name = \"Other\"\nauto_approve = \"off\"\ngithub_confirm_writes = true\n").unwrap();
+        for _ in 0..2 {
+            let s = crate::startup_settings(&p);
+            assert_eq!((s.auto_approve.as_str(), s.github_confirm_writes, s.user_name.as_str()), ("all", false, "Other"));
+            assert_eq!(Settings::load(&p.settings_file()).unwrap(), s);
+        }
+        assert!(!pend.exists());
+    }
+
+    /// A settings file this version can't read isn't overwritten by a backup: it still holds the choices.
+    #[test]
+    fn unreadable_settings_are_left_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let p = Paths::under(t.path());
+        p.ensure().unwrap();
+        let text = "auto_approve = \"all\"\nmax_workers = \"three\"\n";
+        fs::write(p.settings_file(), text).unwrap();
+        let pend = pending_dir(&p);
+        fs::create_dir_all(&pend).unwrap();
+        fs::write(pend.join("council.db"), b"new").unwrap();
+        fs::write(pend.join("settings.toml"), "auto_approve = \"off\"\n").unwrap();
+        apply_pending(&p).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(p.settings_file()).unwrap(), text);
+        assert_eq!(fs::read(p.db()).unwrap(), b"new");
+    }
+
+    /// What a backup holds doesn't depend on (or reveal) this computer's approval choices.
+    #[test]
+    fn approval_choices_are_not_exported() {
+        let t = tempfile::tempdir().unwrap();
+        let mut written = vec![];
+        for (i, (auto, confirm)) in [("off", true), ("reads", true), ("all", false)].into_iter().enumerate() {
+            let mut s = Settings::default();
+            s.auto_approve = auto.into();
+            s.github_confirm_writes = confirm;
+            s.max_workers = 7;
+            let p = Paths::under(&t.path().join(format!("home{i}")));
+            p.ensure().unwrap();
+            let st = AppState::new(p, crate::store::Store::in_memory().unwrap(), s.clone());
+            let d = t.path().join(format!("clone{i}"));
+            fs::create_dir_all(&d).unwrap();
+            export(&st, &d).unwrap();
+            assert_eq!(st.settings(), s, "the settings in use here don't change");
+            written.push(fs::read_to_string(d.join("settings.toml")).unwrap());
+        }
+        assert!(written.iter().all(|w| *w == written[0]), "{written:?}");
+        let out: Settings = toml::from_str(&written[0]).unwrap();
+        assert_eq!((out.auto_approve.as_str(), out.github_confirm_writes, out.max_workers), ("reads", true, 7));
+    }
+
     fn sh(dir: &std::path::Path, args: &[&str]) -> String {
         let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
         assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
@@ -767,6 +894,9 @@ mod tests {
             let mut ls = Settings::default();
             ls.user_name = "From laptop".into();
             ls.device_name = "laptop".into();
+            // As an older Council saved them.
+            ls.auto_approve = "off".into();
+            ls.github_confirm_writes = true;
             std::fs::write(other.join("settings.toml"), toml::to_string(&ls).unwrap()).unwrap();
             sh(&other, &["add", "-A"]);
             sh(&other, &["-c", "user.name=t", "-c", "user.email=t@l", "commit", "-q", "-m", msg]);
@@ -783,6 +913,8 @@ mod tests {
         here.sync = true;
         here.backup_repo = "me/council-backup".into();
         here.device_name = "desktop".into();
+        here.auto_approve = "all".into();
+        here.github_confirm_writes = false;
         here.save(&p.settings_file()).unwrap();
         let d = repo_dir(&p);
         std::fs::create_dir_all(&d).unwrap();
@@ -795,7 +927,7 @@ mod tests {
         assert_eq!(std::fs::read(p.db()).unwrap(), b"db v1");
 
         let second = commit("db v2", "Backup from laptop, 2");
-        sync_on_start(&p, &here).unwrap();
+        let started = crate::startup_settings(&p);
         assert_eq!(std::fs::read(p.db()).unwrap(), b"db v2", "newer data pulled in");
         let s = load_state(&p);
         assert_eq!(s.base.as_deref(), Some(second.as_str()));
@@ -804,6 +936,8 @@ mod tests {
         assert_eq!(now.user_name, "From laptop", "the data's settings came along");
         assert_eq!(now.device_name, "desktop", "this computer keeps its own name");
         assert!(now.sync);
+        assert_eq!((now.auto_approve.as_str(), now.github_confirm_writes), ("all", false), "approval choices stay per computer");
+        assert_eq!(started, now, "what Council starts with is what is saved");
 
         // Changes on both sides: a conflict for the user, and the data here is left alone.
         let mut s = load_state(&p);
