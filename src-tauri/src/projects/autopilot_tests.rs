@@ -173,7 +173,8 @@ async fn milestone_review_correction_release_and_restart() {
     let release_latency = cli_started_at.unwrap().saturating_duration_since(parser_done_at.unwrap());
 
     // Council "crashes": handoffs stop and every in-memory event is lost while CLI finishes its turn.
-    h.st.settings.write().unwrap().autonomous_handoffs = false;
+    // Stop the old process's status loop: its events now go nowhere, as after a crash.
+    *h.st.status_tx.lock().unwrap() = None;
     until("CLI to finish its first turn", Duration::from_secs(20), || {
         (st.store.thread(&cli).unwrap().status == "idle").then_some(())
     })
@@ -216,7 +217,7 @@ async fn milestone_review_correction_release_and_restart() {
     assert_ne!(parser_reviews[0].1, parser_reviews[1].1, "the correction was reviewed at its new commit");
     let parser_head = current_head(&h2.st, &h2.st.store.thread(&parser).unwrap()).await.unwrap();
     assert_eq!(parser_reviews[1].1, parser_head);
-    let corrections = autopilot::history(&h2.st, &parser).unwrap().into_iter().filter(|(_, a, _)| a == "correct").count();
+    let corrections = autopilot::history(&h2.st, &parser).unwrap().into_iter().filter(|c| c.action == "correct").count();
     assert_eq!(corrections, 1);
     assert!(h2.st.store.items(&parser, None).unwrap().iter().any(|i| i.kind == "user" || i.text.contains("Empty input panics")),
         "the findings went back to the worker");

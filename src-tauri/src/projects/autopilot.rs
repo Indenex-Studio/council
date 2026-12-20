@@ -36,8 +36,11 @@ use std::sync::Arc;
 pub const ORIGIN: &str = "autopilot";
 /// Failed reviews a worker gets back to correct when its task sets no `max_retries`.
 pub const DEFAULT_CORRECTIONS: u32 = 2;
-/// A reviewer launch that saved no thread after this long was interrupted.
-const ABANDONED_LAUNCH_MS: i64 = 5 * 60_000;
+/// A claimed step still pending after this long was cut off (Council exited mid-step): the next
+/// pass may take it over and run it again.
+const STALE_CLAIM_MS: i64 = 5 * 60_000;
+/// A reviewer still waiting on someone (a question, a usage limit) this long counts as silent.
+const STUCK_REVIEWER_MS: i64 = 30 * 60_000;
 
 pub fn enabled(st: &AppState) -> bool {
     st.settings().autonomous_handoffs
@@ -47,20 +50,45 @@ fn init(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS autopilot_actions(
             thread_id TEXT NOT NULL, sha TEXT NOT NULL, action TEXT NOT NULL,
-            detail TEXT, created_at INTEGER NOT NULL,
+            detail TEXT, created_at INTEGER NOT NULL, completed INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(thread_id, sha, action))",
     )?;
     Ok(())
 }
 
-/// Claim a step once. Only the caller that inserts the row runs it.
+/// Claim a step once. Only the caller that inserts the row runs it, and marks it `complete` once
+/// its side effect has happened. A claim left pending past `STALE_CLAIM_MS` was cut off by an
+/// exit, so exactly one later caller takes it over.
 fn claim(st: &AppState, thread: &str, sha: &str, action: &str, detail: Option<&str>) -> Result<bool> {
     let c = st.store.conn();
     init(&c)?;
-    Ok(c.execute(
+    let now = now_ms();
+    if c.execute(
         "INSERT OR IGNORE INTO autopilot_actions(thread_id,sha,action,detail,created_at) VALUES(?1,?2,?3,?4,?5)",
-        params![thread, sha, action, detail, now_ms()],
+        params![thread, sha, action, detail, now],
+    )? == 1 {
+        return Ok(true);
+    }
+    Ok(c.execute(
+        "UPDATE autopilot_actions SET created_at=?4 WHERE thread_id=?1 AND sha=?2 AND action=?3 AND completed=0 AND created_at<?5",
+        params![thread, sha, action, now, now - STALE_CLAIM_MS],
     )? == 1)
+}
+
+fn complete(st: &AppState, thread: &str, sha: &str, action: &str) {
+    let _ = st.store.conn().execute(
+        "UPDATE autopilot_actions SET completed=1 WHERE thread_id=?1 AND sha=?2 AND action=?3",
+        params![thread, sha, action],
+    );
+}
+
+/// When a completed step was claimed, if it was.
+fn completed_at(st: &AppState, thread: &str, sha: &str, action: &str) -> Option<i64> {
+    st.store.conn().query_row(
+        "SELECT created_at FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action=?3 AND completed=1",
+        params![thread, sha, action],
+        |r| r.get(0),
+    ).ok()
 }
 
 /// Give a claim back when its step could not start, so the next pass can try again.
@@ -78,13 +106,59 @@ fn set_detail(st: &AppState, thread: &str, sha: &str, action: &str, detail: &str
     );
 }
 
-/// Steps already taken for a worker: (sha, action, detail).
-pub(crate) fn history(st: &AppState, thread: &str) -> Result<Vec<(String, String, Option<String>)>> {
+/// One claimed step.
+#[derive(Debug, Clone)]
+pub(crate) struct Claimed {
+    pub sha: String,
+    pub action: String,
+    pub detail: Option<String>,
+    pub created_at: i64,
+    pub completed: bool,
+}
+
+impl Claimed {
+    /// Done, or still plausibly running.
+    fn live(&self, now: i64) -> bool {
+        self.completed || self.created_at >= now - STALE_CLAIM_MS
+    }
+}
+
+/// Steps claimed for a worker, oldest first.
+pub(crate) fn history(st: &AppState, thread: &str) -> Result<Vec<Claimed>> {
     let c = st.store.conn();
     init(&c)?;
-    let mut q = c.prepare("SELECT sha,action,detail FROM autopilot_actions WHERE thread_id=? ORDER BY created_at, rowid")?;
-    let rows = q.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let mut q = c.prepare("SELECT sha,action,detail,created_at,completed FROM autopilot_actions WHERE thread_id=? ORDER BY rowid")?;
+    let rows = q.query_map([thread], |r| Ok(Claimed { sha: r.get(0)?, action: r.get(1)?, detail: r.get(2)?, created_at: r.get(3)?, completed: r.get(4)? }))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// The first moment handoffs were on, continuously, up to now. Workers started earlier stay
+/// with the coordinator and the user, so turning the setting on never sweeps existing work.
+fn enabled_since(st: &AppState) -> Result<i64> {
+    let c = st.store.conn();
+    init(&c)?;
+    c.execute(
+        "INSERT OR IGNORE INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES('','','enabled_since',?1,1)",
+        [now_ms()],
+    )?;
+    Ok(c.query_row("SELECT created_at FROM autopilot_actions WHERE thread_id='' AND action='enabled_since'", [], |r| r.get(0))?)
+}
+
+/// Record when handoffs were turned on, or forget it when they are off. Called at start-up and
+/// when settings are saved; the heartbeat keeps it in step too.
+pub fn sync_enabled(st: &AppState) {
+    if enabled(st) {
+        let _ = enabled_since(st);
+    } else {
+        disabled(st);
+    }
+}
+
+fn disabled(st: &AppState) {
+    let c = st.store.conn();
+    if init(&c).is_ok() {
+        let _ = c.execute("DELETE FROM autopilot_actions WHERE thread_id='' AND action='enabled_since'", []);
+    }
 }
 
 /// One recorded verdict on a worker, as `record_review` saved it.
@@ -193,9 +267,11 @@ pub(crate) fn decide(f: &Facts) -> Step {
     Step::Review { count: f.required - accounts.len() }
 }
 
-/// Workers this module drives: local edit workers with their own branch.
-fn eligible(t: &Thread) -> bool {
-    t.kind == "worker"
+/// Workers this module drives: local edit workers with their own branch, started while the
+/// setting was on.
+fn eligible(t: &Thread, since: i64) -> bool {
+    t.started_at.map_or(true, |at| at >= since)
+        && t.kind == "worker"
         && !t.cloud
         && !t.visual
         && t.created_by != ORIGIN
@@ -231,27 +307,19 @@ fn local_facts(st: &AppState, t: &Thread) -> Result<Facts> {
     let ahead = git::git(wt, &["rev-list", "--count", &format!("{base}..HEAD")])?.trim().parse::<u64>().unwrap_or(0) > 0;
     let dirty = git::is_dirty(wt)?;
     let items = st.store.items(&t.id, None)?;
-    // A reviewer claim whose launch never saved its thread (Council exited mid-launch) is given
-    // back, so it neither blocks the worker forever nor counts as a started reviewer.
-    let c = st.store.conn();
-    init(&c)?;
-    c.execute(
-        "DELETE FROM autopilot_actions WHERE thread_id=?1 AND action LIKE 'review:%' AND detail IS NULL AND created_at < ?2",
-        params![t.id, now_ms() - ABANDONED_LAUNCH_MS],
-    )?;
-    drop(c);
+    let now = now_ms();
     let done = history(st, &t.id)?;
-    let reviewer_ids: Vec<String> = done
-        .iter()
-        .filter(|(sha, action, _)| sha == &head && action.starts_with("review"))
-        .filter_map(|(_, _, d)| d.clone())
-        .collect();
+    // A reviewer launch cut off by an exit is neither started nor running: leave it out so the
+    // next pass takes its claim over.
+    let reviews: Vec<&Claimed> = done.iter().filter(|c| c.sha == head && c.action.starts_with("review:") && c.live(now)).collect();
     let verdicts = verdicts(&items);
-    let silent_reviewers = reviewer_ids
+    let silent_reviewers = reviews
         .iter()
-        .filter(|id| !verdicts.iter().any(|v| &v.by_thread == *id && v.sha == head))
-        .filter(|id| match st.store.thread(id) {
-            Ok(r) => matches!(r.status.as_str(), "done" | "failed" | "stopped"),
+        .filter_map(|c| c.detail.as_deref().map(|id| (id, c.created_at)))
+        .filter(|(id, _)| !verdicts.iter().any(|v| v.by_thread == *id && v.sha == head))
+        .filter(|(id, at)| match st.store.thread(id) {
+            Ok(r) => matches!(r.status.as_str(), "done" | "failed")
+                || (!matches!(r.status.as_str(), "working" | "starting" | "idle" | "queued" | "stopped") && *at < now - STUCK_REVIEWER_MS),
             Err(_) => true,
         })
         .count();
@@ -264,9 +332,9 @@ fn local_facts(st: &AppState, t: &Thread) -> Result<Facts> {
         ahead,
         dirty,
         verdicts,
-        reviewers: done.iter().filter(|(sha, a, _)| sha == &head && a.starts_with("review")).count(),
+        reviewers: reviews.len(),
         silent_reviewers,
-        corrections: done.iter().filter(|(_, a, _)| a == "correct").count() as u32,
+        corrections: done.iter().filter(|c| c.action == "correct").count() as u32,
         correction_limit,
         required: if critical { 2 } else { 1 },
     })
@@ -277,12 +345,13 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     if !enabled(st) {
         return;
     }
+    let Ok(since) = enabled_since(st) else { return };
     let Ok(t) = st.store.thread(thread_id) else { return };
     if let Some(target) = review_target(st, &t) {
         reviewer_finished(st, sink, &t, &target).await;
         return;
     }
-    if !eligible(&t) || t.status == "done" {
+    if !eligible(&t, since) || t.status == "done" {
         return;
     }
     if let Err(e) = advance_worker(st, sink, &t).await {
@@ -306,29 +375,46 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                     release(st, &t.id, &head, "commit");
                     return Err(e);
                 }
+                complete(st, &t.id, &head, "commit");
+            } else if answered_without_change(st, t, &head, "commit") {
+                return escalate(st, sink, t, &head, "it still has uncommitted changes after being asked to commit them").await;
             }
         }
         Step::Review { count } => {
             let project = st.store.project(&t.project_id)?;
             let used: Vec<String> = history(st, &t.id)?
                 .into_iter()
-                .filter(|(sha, a, _)| sha == &head && a.starts_with("review"))
-                .filter_map(|(_, _, d)| d)
+                .filter(|c| c.sha == head && c.action.starts_with("review:"))
+                .filter_map(|c| c.detail)
                 .filter_map(|id| st.store.thread(&id).ok().and_then(|r| r.account_id))
                 .collect();
             let accounts = match reviewer_accounts(st, &project, t, count, &used) {
                 Ok(a) => a,
                 Err(e) => return escalate(st, sink, t, &head, &format!("{e:#}")).await,
             };
-            let started = f.reviewers;
-            for (n, account) in accounts.into_iter().enumerate() {
-                let action = format!("review:{}", started + n + 1);
+            // Numbered slots: a slot whose launch was cut off is taken over under the same name.
+            let taken: Vec<String> = history(st, &t.id)?
+                .into_iter()
+                .filter(|c| c.sha == head && c.action.starts_with("review:") && c.live(now_ms()))
+                .map(|c| c.action)
+                .collect();
+            let mut slots = (1..).map(|n| format!("review:{n}")).filter(|a| !taken.contains(a));
+            for account in accounts {
+                let action = slots.next().context("No review slot")?;
                 if !claim(st, &t.id, &head, &action, None)? {
+                    continue;
+                }
+                // A launch that got as far as creating its reviewer before an exit is adopted,
+                // never started twice.
+                if let Some(orphan) = orphan_reviewer(st, t, &head)? {
+                    set_detail(st, &t.id, &head, &action, &orphan);
+                    complete(st, &t.id, &head, &action);
                     continue;
                 }
                 match start_reviewer(st, sink, &project, t, &head, &account).await {
                     Ok(reviewer) => {
                         set_detail(st, &t.id, &head, &action, &reviewer.id);
+                        complete(st, &t.id, &head, &action);
                         super::note(st, sink, &t.id, &format!("Council started an independent review of {} by thread {} ({}).", &head[..8], reviewer.number, account.name));
                     }
                     Err(e) => {
@@ -351,7 +437,10 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                     release(st, &t.id, &head, "correct");
                     return Err(e);
                 }
+                complete(st, &t.id, &head, "correct");
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" failed review at {}. Council sent the findings back for correction.", t.number, t.title, &head[..8])).await;
+            } else if answered_without_change(st, t, &head, "correct") {
+                return escalate(st, sink, t, &head, "it ended its turn without a new commit after the correction request").await;
             }
         }
         Step::Done => {
@@ -370,6 +459,7 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                     release(st, &t.id, &head, "done");
                     return escalate(st, sink, t, &head, &format!("it passed review but could not be marked done: {e:#}")).await;
                 }
+                complete(st, &t.id, &head, "done");
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" passed independent review at {} and is done. Work that depends on it can start.", t.number, t.title, &head[..8])).await;
             }
         }
@@ -384,21 +474,56 @@ async fn escalate(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, reaso
         super::note(st, sink, &t.id, &text);
         coordinator::note(st, sink, &t.project_id, format!("[Council] {text}")).await;
         coordinator::notify_desktop(st, "Work needs a decision", &text);
+        complete(st, &t.id, head, "escalate");
     }
     Ok(())
 }
 
+/// A request already went out for this head and the worker has since ended a turn without
+/// changing it. (Its status bumps `updated_at` when the request starts and ends that turn.)
+fn answered_without_change(st: &AppState, t: &Thread, head: &str, action: &str) -> bool {
+    completed_at(st, &t.id, head, action).is_some_and(|at| t.updated_at.is_some_and(|u| u > at))
+}
+
+/// A reviewer this module created for this worker and head that no claim records.
+fn orphan_reviewer(st: &AppState, t: &Thread, head: &str) -> Result<Option<String>> {
+    let known: Vec<String> = history(st, &t.id)?.into_iter().filter_map(|c| c.detail).collect();
+    let marker = format!("(id {}) at commit {head}", t.id);
+    Ok(st
+        .store
+        .threads(Some(&t.project_id))?
+        .into_iter()
+        .find(|r| r.created_by == ORIGIN && r.task.contains(&marker) && !known.contains(&r.id))
+        .map(|r| r.id))
+}
+
 /// A reviewer's turn ended. With a verdict it is done; without one it gets one reminder.
 async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: &str) {
+    let Ok(items) = st.store.items(target, None) else { return };
+    if r.status == "stopped" && !verdicts(&items).iter().any(|v| v.by_thread == r.id) {
+        // A restart cut the review off: continue it once instead of counting it as silent.
+        if claim(st, &r.id, "", "resume", None).unwrap_or(false) {
+            let message = "Council restarted while you were reviewing. Continue the review and record your verdict with record_review.";
+            if super::resume(st.clone(), sink.clone(), &r.id, Some(message.into())).await.is_ok() {
+                complete(st, &r.id, "", "resume");
+            } else {
+                let _ = super::mark_done(st, sink, &r.id).await;
+                complete(st, &r.id, "", "resume");
+                Box::pin(advance(st, sink, target)).await;
+            }
+        }
+        return;
+    }
     if r.status != "idle" {
         return;
     }
-    let Ok(items) = st.store.items(target, None) else { return };
     if verdicts(&items).iter().any(|v| v.by_thread == r.id) {
         if claim(st, &r.id, "", "done", None).unwrap_or(false) {
             if let Err(e) = super::mark_done(st, sink, &r.id).await {
                 release(st, &r.id, "", "done");
                 eprintln!("council: reviewer thread {} could not be marked done: {e:#}", r.number);
+            } else {
+                complete(st, &r.id, "", "done");
             }
         }
         Box::pin(advance(st, sink, target)).await;
@@ -408,10 +533,15 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
         let text = "You haven't recorded a verdict yet. Call record_review now with the worker id, the exact expected_sha you inspected, passed true or false, and a summary of your checks and findings.";
         if super::send(st.clone(), sink.clone(), &r.id, text, "Council").await.is_err() {
             release(st, &r.id, "", "remind");
+        } else {
+            complete(st, &r.id, "", "remind");
         }
-    } else if claim(st, &r.id, "", "silent", None).unwrap_or(false) {
+    } else if completed_at(st, &r.id, "", "remind").is_some_and(|at| r.updated_at.is_some_and(|u| u > at))
+        && claim(st, &r.id, "", "silent", None).unwrap_or(false)
+    {
         // Stop it, so the target sees a silent reviewer and gets another or escalates.
         let _ = super::mark_done(st, sink, &r.id).await;
+        complete(st, &r.id, "", "silent");
         Box::pin(advance(st, sink, target)).await;
     }
 }
@@ -462,6 +592,7 @@ async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store:
          Run read-only checks where they help. Do not change files.\n\n\
          The worker's task was:\n{task}\n\n\
          When you are done, call record_review with id \"{id}\", expected_sha \"{head}\", passed true or false, and a summary of what you checked. \
+         Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question. \
          For a failure, state exactly what must change.",
         number = t.number, title = t.title, id = t.id, task = t.task,
     );
@@ -501,12 +632,13 @@ async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store:
 /// after a restart or a missed status event.
 pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
     if !enabled(st) {
+        disabled(st);
         return;
     }
     let Ok(projects) = st.store.projects() else { return };
     for p in projects {
         let Ok(threads) = st.store.threads(Some(&p.id)) else { continue };
-        for t in threads.into_iter().filter(|t| t.kind == "worker" && t.status == "idle") {
+        for t in threads.into_iter().filter(|t| t.kind == "worker" && (t.status == "idle" || (t.status == "stopped" && is_reviewer(t)))) {
             advance(st, sink, &t.id).await;
         }
     }
@@ -605,6 +737,46 @@ mod tests {
         f.reviewers = 2;
         f.silent_reviewers = 2;
         assert!(matches!(decide(&f), Step::Escalate { .. }));
+    }
+
+    fn state() -> AppState {
+        let dir = std::env::temp_dir().join(format!("council-autopilot-{}", uuid::Uuid::new_v4()));
+        AppState::new(crate::paths::Paths::under(&dir), crate::store::Store::in_memory().unwrap(), Default::default())
+    }
+
+    #[test]
+    fn a_cut_off_step_is_taken_over_once_and_a_finished_one_never() {
+        let st = state();
+        let age = |st: &AppState| st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-?1", [STALE_CLAIM_MS + 1]).unwrap();
+        assert!(claim(&st, "w", "h", "done", None).unwrap());
+        assert!(!claim(&st, "w", "h", "done", None).unwrap(), "a running step is never repeated");
+        age(&st);
+        assert!(claim(&st, "w", "h", "done", None).unwrap(), "a step cut off by an exit is retried");
+        assert!(!claim(&st, "w", "h", "done", None).unwrap(), "by exactly one caller");
+        complete(&st, "w", "h", "done");
+        age(&st);
+        assert!(!claim(&st, "w", "h", "done", None).unwrap(), "a finished step stays finished");
+    }
+
+    #[test]
+    fn workers_started_before_handoffs_were_on_are_left_alone() {
+        let st = state();
+        st.settings.write().unwrap().autonomous_handoffs = true;
+        sync_enabled(&st);
+        let since = enabled_since(&st).unwrap();
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let mut t = st.store.create_thread(&p.id, "Fix", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        t.branch = Some("b".into());
+        t.worktree_path = Some("/w".into());
+        t.started_at = Some(since - 1);
+        assert!(!eligible(&t, since));
+        t.started_at = Some(since);
+        assert!(eligible(&t, since));
+        st.settings.write().unwrap().autonomous_handoffs = false;
+        sync_enabled(&st);
+        st.settings.write().unwrap().autonomous_handoffs = true;
+        sync_enabled(&st);
+        assert!(enabled_since(&st).unwrap() >= since, "turning it off and on again starts a new window");
     }
 
     #[test]

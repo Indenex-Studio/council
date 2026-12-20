@@ -126,6 +126,7 @@ pub async fn resume_interrupted(st: &Arc<AppState>) {
 
 /// Start the supervisor task. Call once (app start, or in tests).
 pub fn start_supervisor(st: Arc<AppState>) {
+    autopilot::sync_enabled(&st);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StatusChange>();
     *st.status_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     tokio::spawn(async move {
