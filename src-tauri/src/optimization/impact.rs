@@ -1,6 +1,11 @@
 //! Advisory impact over a bounded, caller-supplied snapshot. No filesystem,
 //! package manager, build evaluation or check selection. Edges point from a
 //! consumer to a local dependency. Propagation walks the reverse direction.
+//!
+//! T214 may use `affected` only to stably prioritize already-ready checks after
+//! fixing the plan, identities and exclusions. Preserve prerequisite order and
+//! all full checks. Keep impact out of plan/check IDs, cache keys and exclusion
+//! decisions. On fallback, retain the original order and ignore all graph data.
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -119,13 +124,23 @@ impl Graph {
             return Err(LIMIT);
         }
         let mut bytes = 0;
-        let mut unknown = false;
-        for &(path, data) in inputs {
-            canonical(path)?;
+        for &(_, data) in inputs {
             if data.len() > MAX_FILE_BYTES || data.len() > MAX_BYTES - bytes {
                 return Err(LIMIT);
             }
             bytes += data.len();
+        }
+        // Bound comparisons first. A stable traversal also gives a deterministic
+        // reason when different manifests fail for different reasons.
+        if inputs.iter().any(|(path, _)| path.len() > MAX_PATH) {
+            return Err(UNSAFE);
+        }
+        let mut ordered = inputs.to_vec();
+        ordered.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let inputs = ordered.as_slice();
+        let mut unknown = false;
+        for &(path, _) in inputs {
+            canonical(path)?;
             if !self.files.insert(path.to_owned()) {
                 return Err(AMBIGUOUS);
             }
@@ -157,10 +172,7 @@ impl Graph {
             match file {
                 "Cargo.toml" => cargo(self, &mut workspace, dir, data)?,
                 "package.json" | "tsconfig.json" => {
-                    let doc: Value = serde_json::from_str(data).map_err(|_| UNSUPPORTED)?;
-                    if !doc.is_object() {
-                        return Err(UNSUPPORTED);
-                    }
+                    let doc = json_manifest(data)?;
                     if file == "package.json" {
                         if let Some(value) = doc.get("name") {
                             let name = value.as_str().ok_or(UNSUPPORTED)?;
@@ -171,8 +183,16 @@ impl Graph {
                             }
                         }
                         if let Some(members) = doc.get("workspaces") {
-                            // An aggregator cannot claim orphan or shared sources.
-                            self.virtual_roots.insert(dir.to_owned());
+                            // Only a pure workspace aggregator can be ignored as an
+                            // ancestor. A co-located tsconfig may compile descendants.
+                            let aggregate = doc.as_object().is_some_and(|object| {
+                                object.keys().all(|k| {
+                                    matches!(k.as_str(), "workspaces" | "private" | "packageManager")
+                                })
+                            });
+                            if aggregate && !self.files.contains(&resolve(dir, "tsconfig.json")?) {
+                                self.virtual_roots.insert(dir.to_owned());
+                            }
                             if self.node_workspaces.insert(dir.into(), dir.into()).is_some() {
                                 return Err(AMBIGUOUS);
                             }
@@ -226,6 +246,15 @@ impl Graph {
                 {
                     return Err("shared or unknown change");
                 }
+                // A nested manifest does not prove its parent excludes the
+                // same sources. Check whole path components up to the root.
+                let mut parent = dir;
+                while parent != "." {
+                    parent = split(parent).0;
+                    if self.roots.contains_key(parent) && !self.virtual_roots.contains(parent) {
+                        return Err(AMBIGUOUS);
+                    }
+                }
                 return Ok(dir.to_owned());
             }
             if dir == "." {
@@ -248,8 +277,13 @@ impl Graph {
 
         // Process leaves first. A node is ready only once all its dependencies
         // are processed, so diamonds converge and a cycle cannot spin.
+        if changed.iter().any(|path| path.len() > MAX_PATH) {
+            return Err(UNSAFE);
+        }
+        let mut changes = changed.to_vec();
+        changes.sort_unstable();
         let mut affected = Roots::new();
-        for path in changed {
+        for path in changes {
             affected.insert(self.owner(path)?);
         }
         let mut pending: BTreeMap<&str, usize> =
@@ -296,6 +330,11 @@ pub fn impact(manifests: &[(&str, &str)], changed: &[&str], complete: bool) -> V
         }
         graph.propagate(changed)
     });
+    // Edges are publishable only as a complete set. A failed adapter may
+    // already have recorded a prefix of its references.
+    if result.is_err() {
+        graph.edges.clear();
+    }
     let roots: Vec<_> = graph.roots.keys().collect();
     let edges: Vec<_> = graph
         .edges
@@ -474,6 +513,41 @@ fn cargo(graph: &mut Graph, ws: &mut Workspace, dir: &str, data: &str) -> Result
         graph.virtual_roots.insert(dir.to_owned());
     }
     Ok(())
+}
+
+// serde_json keeps only one value for each decoded object key. In valid
+// JSON every colon outside a string represents one member. Any overwrite
+// strictly reduces the total, even for escaped keys or objects inside arrays.
+fn json_manifest(data: &str) -> Result<Value> {
+    fn members(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => map.len() + map.values().map(members).sum::<usize>(),
+            Value::Array(items) => items.iter().map(members).sum(),
+            _ => 0,
+        }
+    }
+
+    let doc: Value = serde_json::from_str(data).map_err(|_| UNSUPPORTED)?;
+    if !doc.is_object() {
+        return Err(UNSUPPORTED);
+    }
+    let mut bytes = data.bytes();
+    let mut quoted = false;
+    let mut count = 0;
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' if quoted => {
+                bytes.next().ok_or(UNSUPPORTED)?;
+            }
+            b'"' => quoted = !quoted,
+            b':' if !quoted => count += 1,
+            _ => {}
+        }
+    }
+    if count != members(&doc) {
+        return Err(AMBIGUOUS);
+    }
+    Ok(doc)
 }
 
 fn package_name(name: &str) -> bool {
@@ -784,5 +858,110 @@ missing = { workspace = true }"#),
         let doc = json!({"references":refs}).to_string();
         let files = [("ui/tsconfig.json", doc.as_str()), ("lib/tsconfig.json", "{}")];
         assert_eq!(impact(&files, &["lib/main.ts"], true)["reason"], LIMIT);
+    }
+
+    // Compare the entire report, including reason, roots and any leaked edges.
+    fn fallback_permutations(
+        files: [(&str, &str); 3],
+        change: &str,
+        roots: &[&str],
+        reason: &str,
+    ) {
+        let report = impact(&files, &[change], true);
+        assert_eq!(report["fallback"], true);
+        assert_eq!(report["reason"], reason);
+        assert_eq!(report["roots"], json!(roots));
+        assert_eq!(report["affected"], report["roots"]);
+        assert_eq!(report["edges"], json!([]));
+        assert_eq!(report["scope"], "full_project");
+        assert_eq!(report["requirements"], json!(["full"]));
+        assert_eq!(report["advisory_only"], true);
+        for [i, j, k] in [[0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let permuted = [files[i], files[j], files[k]];
+            assert_eq!(impact(&permuted, &[change], true), report);
+        }
+    }
+
+    #[test]
+    fn impact_regression_nested_owners() {
+        let dotnet = [
+            ("app/Host.csproj", "<Project />"),
+            ("app/lib/Lib.csproj", "<Project />"),
+            ("apple/Apple.csproj", "<Project />"),
+        ];
+        fallback_permutations(dotnet, "app/lib/Value.cs", &["app", "app/lib", "apple"], AMBIGUOUS);
+        check(&dotnet, "apple/Value.cs", &["apple"], None);
+
+        let cargo = [
+            ("Cargo.toml", "[package]\nname = 'parent'"),
+            ("crates/lib/Cargo.toml", "[package]\nname = 'child'"),
+            ("tools/Cargo.toml", "[package]\nname = 'tools'"),
+        ];
+        fallback_permutations(cargo, "crates/lib/src/lib.rs", &[".", "crates/lib", "tools"], AMBIGUOUS);
+
+        let node = [
+            ("package.json", r#"{"workspaces":["pkg"]}"#),
+            ("pkg/package.json", "{}"),
+            ("tsconfig.json", "{}"),
+        ];
+        fallback_permutations(node, "pkg/src/lib.ts", &[".", "pkg"], AMBIGUOUS);
+        // Removing the parent compiler leaves a pure workspace aggregator.
+        check(&node[..2], "pkg/src/lib.ts", &["pkg"], None);
+    }
+
+    #[test]
+    fn impact_regression_duplicate_json_keys() {
+        for manifest in [
+            r#"{"dependencies":{"lib":"file:../a","lib":"file:../b"}}"#,
+            r#"{"dependencies":{"lib":"file:../b","lib":"file:../a"}}"#,
+            r#"{"dependencies":{"lib":"file:../a","l\u0069b":"file:../b"}}"#,
+            r#"{"dependencies":{"lib":"file:../a"},"dependencies":{"lib":"file:../b"}}"#,
+            r#"{"dependencies":{"lib":"file:../a","lib":"file:../a"}}"#,
+        ] {
+            let files = [
+                ("app/package.json", manifest),
+                ("a/package.json", "{}"),
+                ("b/package.json", "{}"),
+            ];
+            fallback_permutations(files, "a/index.js", &["a", "app", "b"], AMBIGUOUS);
+        }
+        let mut ts = [
+            ("app/tsconfig.json", r#"{"references":[{"path":"../a","p\u0061th":"../b"}]}"#),
+            ("a/tsconfig.json", "{}"),
+            ("b/tsconfig.json", "{}"),
+        ];
+        fallback_permutations(ts, "a/index.ts", &["a", "app", "b"], AMBIGUOUS);
+        // Equal keys in separate objects and punctuation within escaped strings are valid.
+        ts[0].1 = r#"{"note":"\"key\":\\","references":[{"path":"../a"},{"path":"../b"}]}"#;
+        check(&ts, "b/main.ts", &["app", "b"], None);
+    }
+
+    #[test]
+    fn impact_regression_failed_resolution_permutations() {
+        let mut files = [
+            ("a/tsconfig.json", r#"{"references":[{"path":"../b"}]}"#),
+            ("b/tsconfig.json", "{}"),
+            ("z/tsconfig.json", r#"{"references":[{"path":"../missing"}]}"#),
+        ];
+        let roots = ["a", "b", "z"];
+        fallback_permutations(files, "b/index.ts", &roots, UNRESOLVED);
+
+        // Two distinct errors. The first is selected by manifest path.
+        files[1].1 = r#"{"references":[{"path":"../../escape"}]}"#;
+        fallback_permutations(files, "b/index.ts", &roots, UNSAFE);
+
+        // A failure inside one adapter must also discard its earlier edge.
+        files[1].1 = "{}";
+        files[2].1 = "{}";
+        files[0].1 = r#"{"references":[{"path":"../b"},{"path":"../missing"}]}"#;
+        fallback_permutations(files, "b/index.ts", &roots, UNRESOLVED);
+
+        files[0].1 = r#"{"references":[{"path":"../b"}]}"#;
+        let ok = impact(&files, &["b/index.ts"], true);
+        assert_eq!(ok["edges"], json!([{"from":"a","to":"b"}]));
+        let failed = impact(&files, &["orphan.ts", "b/package.json"], true);
+        assert_eq!(failed, impact(&files, &["b/package.json", "orphan.ts"], true));
+        assert_eq!(failed["edges"], json!([]));
+        assert_eq!(failed["affected"], json!(roots));
     }
 }
