@@ -16,10 +16,12 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+pub(super) const LAUNCHERS_DIR: &str = "cloud-launchers";
+
 pub fn launcher_dir(st: &AppState, project_id: &str, repo: &str, base: &str) -> PathBuf {
     // Retargeting a project must never reuse a clone from another origin or base.
     let key = Sha256::digest(format!("{repo}\0{base}").as_bytes());
-    st.paths.data.join("projects").join(project_id).join("cloud-launchers").join(format!("{key:x}"))
+    st.paths.data.join("projects").join(project_id).join(LAUNCHERS_DIR).join(format!("{key:x}"))
 }
 
 pub(super) fn check_launcher(dir: &std::path::Path, repo: &str) -> Result<()> {

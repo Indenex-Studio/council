@@ -194,18 +194,40 @@ fn cleanup_project_folder(dir: &Path) -> std::io::Result<()> {
     if !fs::symlink_metadata(dir)?.is_dir() {
         return Err(Error::new(ErrorKind::InvalidInput, "unexpected project folder type"));
     }
-    for name in ["files", "artifacts", "visuals", "scratch", "cloud-launcher"] {
-        let child = dir.join(name);
+    let (_project, root) = workspace::pinned(dir).map_err(Error::other)?;
+    if root.canonicalize()? != dir {
+        return Err(Error::new(ErrorKind::InvalidInput, "project folder resolves to another path"));
+    }
+    for name in ["files", "artifacts", "visuals", "scratch", "cloud-launcher", cloud::LAUNCHERS_DIR] {
+        let child = root.join(name);
         match fs::symlink_metadata(&child) {
-            Ok(meta) if meta.is_dir() => fs::remove_dir_all(child)?,
+            Ok(meta) if !meta.is_dir() => return Err(Error::new(ErrorKind::InvalidInput, "unexpected project content")),
+            Ok(_) if name == cloud::LAUNCHERS_DIR => cleanup_scoped_launchers(&child)?,
+            Ok(_) => fs::remove_dir_all(child)?,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
-            _ => return Err(Error::new(ErrorKind::InvalidInput, "unexpected project content")),
         }
     }
-    if let Err(e) = fs::remove_dir(dir.join("worktrees")) {
+    if let Err(e) = fs::remove_dir(root.join("worktrees")) {
         if e.kind() != ErrorKind::NotFound {
             return Err(Error::new(e.kind(), format!("worktrees preserved ({e})")));
+        }
+    }
+    fs::remove_dir(dir)
+}
+
+// Only the SHA-256 directories created by cloud::launcher_dir are disposable.
+// Pin their parent while scanning so a replacement symlink cannot redirect removal.
+fn cleanup_scoped_launchers(dir: &Path) -> std::io::Result<()> {
+    use std::fs;
+    let (_guard, pinned) = workspace::pinned(dir).map_err(std::io::Error::other)?;
+    for entry in fs::read_dir(pinned)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let key = name.as_encoded_bytes();
+        let scoped = key.len() == 64 && key.iter().all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if scoped && entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
         }
     }
     fs::remove_dir(dir)
@@ -1490,6 +1512,84 @@ mod tests {
     use crate::store::Store;
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
+
+    #[test]
+    fn cleanup_project_folder_removes_legacy_and_scoped_launchers() -> Result<()> {
+        use std::fs;
+        let tmp = tempfile::tempdir_in("/dev/shm")?;
+        let st = AppState::new(Paths::under(tmp.path()), Store::in_memory()?, Settings::default());
+        let root = st.paths.projects().join("demo");
+        let other = cloud::launcher_dir(&st, "other", "org/demo", "main");
+        fs::create_dir_all(&other)?;
+        fs::write(other.join("keep"), b"other project")?;
+        for cache in [
+            root.join("cloud-launcher"),
+            cloud::launcher_dir(&st, "demo", "org/demo", "main"),
+            cloud::launcher_dir(&st, "demo", "org/demo", "next"),
+        ] {
+            fs::create_dir_all(cache.join(".git"))?;
+            std::os::unix::fs::symlink(&other, cache.join("link"))?;
+        }
+        cleanup_project_folder(&root)?;
+        assert!(!root.exists());
+        assert_eq!(fs::read(other.join("keep"))?, b"other project");
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_project_folder_preserves_unrecognized_launcher_contents() -> Result<()> {
+        use std::fs;
+        let tmp = tempfile::tempdir_in("/dev/shm")?;
+        let root = tmp.path().join("demo");
+        let scopes = root.join("cloud-launchers");
+        let cache = scopes.join("a".repeat(64));
+        fs::create_dir_all(cache.join(".git"))?;
+        let keep = [
+            scopes.join("notes"), scopes.join("A".repeat(64)), scopes.join("a".repeat(63)),
+            root.join("worktrees/topic"), root.join("cloud-launchers-backup"),
+        ];
+        for dir in &keep {
+            fs::create_dir_all(dir)?;
+            fs::write(dir.join("keep"), b"retained")?;
+        }
+        let file = scopes.join("b".repeat(64));
+        fs::write(&file, b"file")?;
+        assert!(cleanup_project_folder(&root).is_err());
+        assert!(!cache.exists());
+        assert_eq!(fs::read(file)?, b"file");
+        for dir in keep {
+            assert_eq!(fs::read(dir.join("keep"))?, b"retained");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_project_folder_refuses_launcher_symlinks() -> Result<()> {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir_in("/dev/shm")?;
+        let key = "a".repeat(64);
+        let target = tmp.path().join("outside");
+        fs::create_dir_all(target.join(&key))?;
+        let sentinel = target.join(&key).join("keep");
+        fs::write(&sentinel, b"retained")?;
+        for name in ["cloud-launcher", "cloud-launchers", &format!("cloud-launchers/{key}")] {
+            let project = tempfile::tempdir_in(tmp.path())?;
+            let link = project.path().join(name);
+            fs::create_dir_all(link.parent().unwrap())?;
+            symlink(&target, &link)?;
+            assert!(cleanup_project_folder(project.path()).is_err());
+            assert!(link.is_symlink());
+            assert_eq!(fs::read(&sentinel)?, b"retained");
+        }
+        let alias = tmp.path().join("projects");
+        symlink(&target, &alias)?;
+        let cache = target.join(&key).join("cloud-launcher");
+        fs::create_dir(&cache)?;
+        assert!(cleanup_project_folder(&alias.join(&key)).is_err());
+        assert!(cache.is_dir());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn keeping_worktree_survives_thread_then_project_deletion() {
