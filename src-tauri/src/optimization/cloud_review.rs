@@ -365,3 +365,322 @@ impl ReviewSlot {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Barrier, Mutex};
+    use std::time::Duration;
+
+    // T199 mock/message.txt after message.build, including the final LF.
+    const DIGEST: &str = "sha256:3b09aeb6f5f5336beb205d7f720371bc927cd46c21922e334d47ba264acb5ba4";
+
+    fn assignment() -> Assignment {
+        let run = |id, provider| Run {
+            project_id: Uuid::from_u128(1),
+            thread_id: Uuid::from_u128(id),
+            account_id: format!("account-{id}"),
+            principal: format!("principal-{id}"),
+            provider,
+            generation: 7,
+            session_id: format!("session-{id}"),
+        };
+        let worker = run(2, Provider::Codex);
+        Assignment {
+            review_of: worker.thread_id,
+            worker,
+            reviewer: run(3, Provider::Claude),
+            reviewer_profile: "read_only".into(),
+            require_cross_provider: true,
+            repository: "example/message".into(),
+            branch: "codex/topic".into(),
+            base_branch: "main".into(),
+            source_revision: "a".repeat(40),
+            base_revision: "b".repeat(40),
+            integration_candidate: "c".repeat(40),
+            policy_revision: format!("sha256:{}", "1".repeat(64)),
+            artifacts: vec![
+                Artifact::verify("message.build", "message.upper", DIGEST, 6, b"HELLO\n").unwrap(),
+            ],
+        }
+    }
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    // Only the test fixture can produce a simulated authenticated response.
+    fn fixture() -> (ReviewSlot, Assignment, AuthenticatedReview) {
+        let mut slot = ReviewSlot::default();
+        let live = assignment();
+        let echo = slot.replace(live.clone(), deadline()).unwrap();
+        let event = AuthenticatedReview {
+            sender: live.reviewer.clone(),
+            echo,
+            verdict: Verdict {
+                passed: true,
+                summary: "Checked the generated message".into(),
+            },
+        };
+        (slot, live, event)
+    }
+
+    #[test]
+    fn rejects_self_review_aliases_and_ineligible_assignments() {
+        let changes: &[fn(&mut Assignment)] = &[
+            |a| a.reviewer.thread_id = a.worker.thread_id,
+            |a| a.reviewer.account_id = a.worker.account_id.clone(),
+            |a| a.reviewer.principal = a.worker.principal.clone(),
+            |a| a.reviewer.session_id = a.worker.session_id.clone(),
+            |a| a.reviewer.project_id = Uuid::from_u128(9),
+            |a| a.reviewer.provider = a.worker.provider,
+            |a| a.reviewer_profile = "edit_in_worktree".into(),
+            |a| a.review_of = a.reviewer.thread_id,
+            |a| a.worker.principal.clear(),
+            |a| a.reviewer.principal.clear(),
+            |a| a.reviewer.generation = 0,
+            |a| a.worker.session_id = " ".into(),
+        ];
+        for change in changes {
+            let mut a = assignment();
+            change(&mut a);
+            assert_eq!(a.validate(), Err(Reject::Ineligible));
+        }
+        let mut a = assignment();
+        a.require_cross_provider = false;
+        a.reviewer.provider = a.worker.provider;
+        assert_eq!(a.validate(), Ok(()));
+    }
+
+    #[test]
+    fn rejects_ambiguous_targets_and_unverified_artifacts() {
+        let changes: &[fn(&mut Assignment)] = &[
+            |a| a.repository = "example/../other".into(),
+            |a| a.branch = "topic..main".into(),
+            |a| a.base_branch = a.branch.clone(),
+            |a| a.source_revision = "A".repeat(40),
+            |a| a.source_revision = "a".repeat(64),
+            |a| a.base_revision.truncate(7),
+            |a| a.integration_candidate = "0".repeat(40),
+            |a| a.policy_revision = "1".repeat(64),
+        ];
+        for change in changes {
+            let mut a = assignment();
+            change(&mut a);
+            assert_eq!(a.validate(), Err(Reject::InvalidTarget));
+        }
+        for (size, bytes) in [(5, b"HELLO\n"), (6, b"OTHER\n")] {
+            let bad = Artifact::verify("message.build", "message.upper", DIGEST, size, bytes);
+            assert_eq!(bad.err(), Some(Reject::InvalidArtifact));
+        }
+        let mut a = assignment();
+        a.artifacts.push(a.artifacts[0].clone());
+        assert_eq!(a.validate(), Err(Reject::InvalidArtifact));
+    }
+
+    #[test]
+    fn advisory_cannot_supply_a_verdict_even_with_a_live_handoff() {
+        let (mut slot, live, event) = fixture();
+        assert_eq!(
+            slot.receive(Some(&live), Event::Advisory),
+            Err(Reject::FormalReviewRequired)
+        );
+        assert_eq!(
+            slot.with_proposal(Some(&live), &event.echo, |_| panic!()),
+            Err(Reject::Pending)
+        );
+    }
+
+    #[test]
+    fn sender_is_independent_of_an_exact_echo() {
+        let changes: &[fn(&mut Run)] = &[
+            |r| r.project_id = Uuid::from_u128(9),
+            |r| r.thread_id = Uuid::from_u128(9),
+            |r| r.principal.push('x'),
+            |r| r.account_id.push('x'),
+            |r| r.provider = Provider::Codex,
+            |r| r.generation += 1,
+            |r| r.session_id.push('x'),
+        ];
+        for change in changes {
+            let (mut slot, live, mut event) = fixture();
+            change(&mut event.sender);
+            assert_eq!(
+                slot.receive(Some(&live), Event::Authenticated(&event)),
+                Err(Reject::InvalidEvent)
+            );
+        }
+    }
+
+    #[test]
+    fn exact_evidence_at_receipt_and_again_at_proposal() {
+        let changes: &[fn(&mut Assignment)] = &[
+            |a| a.worker.project_id = Uuid::from_u128(9),
+            |a| a.worker.thread_id = Uuid::from_u128(9),
+            |a| a.worker.principal.push('x'),
+            |a| a.worker.generation += 1,
+            |a| a.worker.session_id.push('x'),
+            |a| a.reviewer.account_id.push('x'),
+            |a| a.reviewer.generation += 1,
+            |a| a.reviewer.session_id.push('x'),
+            |a| a.require_cross_provider = false,
+            |a| a.repository.push('x'),
+            |a| a.branch.push('x'),
+            |a| a.base_branch.push('x'),
+            |a| a.source_revision = "d".repeat(40),
+            |a| a.base_revision = "e".repeat(40),
+            |a| a.integration_candidate = "f".repeat(40),
+            |a| a.policy_revision = format!("sha256:{}", "2".repeat(64)),
+            |a| a.artifacts[0].check_id.push('x'),
+            |a| a.artifacts[0].id.push('x'),
+            |a| a.artifacts[0].digest = a.policy_revision.clone(),
+            |a| a.artifacts[0].size_bytes += 1,
+            |a| a.artifacts.clear(),
+        ];
+        for change in changes {
+            let (mut slot, live, mut event) = fixture();
+            change(&mut event.echo.assignment);
+            assert_eq!(
+                slot.receive(Some(&live), Event::Authenticated(&event)),
+                Err(Reject::InvalidEvent)
+            );
+
+            let (mut slot, live, event) = fixture();
+            slot.receive(Some(&live), Event::Authenticated(&event)).unwrap();
+            let mut moved = live.clone();
+            change(&mut moved);
+            assert_eq!(
+                slot.with_proposal(Some(&moved), &event.echo, |_| panic!()),
+                Err(Reject::Revoked)
+            );
+            assert_eq!(slot.observe(Some(&live)), Err(Reject::Revoked));
+        }
+    }
+
+    #[test]
+    fn pass_and_failure_map_once_to_the_target_worker_and_inspected_head() {
+        for passed in [false, true] {
+            let (mut slot, live, mut event) = fixture();
+            event.verdict.passed = passed;
+            let receive = |s: &mut ReviewSlot| s.receive(Some(&live), Event::Authenticated(&event));
+            receive(&mut slot).unwrap();
+            assert_eq!(receive(&mut slot), Err(Reject::Replay));
+            let mut calls = 0;
+            slot.with_proposal(Some(&live), &event.echo, |args| {
+                calls += 1;
+                assert_eq!(args.id, live.worker.thread_id.to_string());
+                assert_eq!(args.expected_sha, live.source_revision.as_str());
+                assert_eq!(args.passed, passed);
+                assert_eq!(args.summary, event.verdict.summary.as_str());
+            })
+            .unwrap();
+            assert_eq!(calls, 1);
+            assert_eq!(receive(&mut slot), Err(Reject::Revoked));
+            assert_eq!(
+                slot.with_proposal(Some(&live), &event.echo, |_| panic!()),
+                Err(Reject::Revoked)
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_or_malformed_replacement_never_exposes_an_older_pass() {
+        for summary in ["Different verdict".into(), " ".into(), "x\0".into(), "x".repeat(4097)] {
+            let (mut slot, live, mut event) = fixture();
+            slot.receive(Some(&live), Event::Authenticated(&event)).unwrap();
+            event.verdict.passed = false;
+            event.verdict.summary = summary;
+            assert!(matches!(
+                slot.receive(Some(&live), Event::Authenticated(&event)),
+                Err(Reject::Conflict | Reject::InvalidEvent)
+            ));
+            assert_eq!(slot.observe(Some(&live)), Err(Reject::Revoked));
+        }
+    }
+
+    #[test]
+    fn superseded_nonce_cannot_deliver_or_consume_the_next_result() {
+        let (mut slot, live, mut event) = fixture();
+        slot.receive(Some(&live), Event::Authenticated(&event)).unwrap();
+        let old = event.echo.clone();
+        let next = slot.replace(live.clone(), deadline()).unwrap();
+        assert_ne!(old.nonce, next.nonce);
+        assert_eq!(
+            slot.receive(Some(&live), Event::Authenticated(&event)),
+            Err(Reject::WrongHandoff)
+        );
+        event.echo = next;
+        event.verdict.passed = false;
+        slot.receive(Some(&live), Event::Authenticated(&event)).unwrap();
+        assert_eq!(
+            slot.with_proposal(Some(&live), &old, |_| panic!()),
+            Err(Reject::WrongHandoff)
+        );
+        slot.with_proposal(Some(&live), &event.echo, |p| assert!(!p.passed)).unwrap();
+    }
+
+    #[test]
+    fn lost_observation_expiry_or_invalid_reassignment_retires_results() {
+        for case in 0..3 {
+            let (mut slot, live, event) = fixture();
+            slot.receive(Some(&live), Event::Authenticated(&event)).unwrap();
+            match case {
+                0 => assert_eq!(slot.observe(None), Err(Reject::Revoked)),
+                1 => slot.active.as_mut().unwrap().expires_at = Instant::now(),
+                _ => {
+                    let mut bad = live.clone();
+                    bad.reviewer_profile.clear();
+                    assert_eq!(slot.replace(bad, deadline()).err(), Some(Reject::Ineligible));
+                }
+            }
+            assert_eq!(
+                slot.with_proposal(Some(&live), &event.echo, |_| panic!()),
+                Err(Reject::Revoked)
+            );
+        }
+    }
+
+    #[test]
+    fn stop_before_or_after_receipt_fences_both_runs_but_ignores_old_stop() {
+        for received in [false, true] {
+            let (mut slot, live, event) = fixture();
+            let run = if received { &live.reviewer } else { &live.worker };
+            slot.stop(run.thread_id, run.generation - 1);
+            slot.observe(Some(&live)).unwrap();
+            if received {
+                slot.receive(Some(&live), Event::Authenticated(&event)).unwrap();
+            }
+            slot.stop(run.thread_id, run.generation);
+            assert_eq!(
+                slot.receive(Some(&live), Event::Authenticated(&event)),
+                Err(Reject::Revoked)
+            );
+            assert_eq!(
+                slot.with_proposal(Some(&live), &event.echo, |_| panic!()),
+                Err(Reject::Revoked)
+            );
+        }
+    }
+
+    #[test]
+    fn head_change_racing_delivery_cannot_survive_a_rewind() {
+        let (slot, live, event) = fixture();
+        let slot = Mutex::new(slot);
+        let barrier = Barrier::new(2);
+        let mut moved = live.clone();
+        moved.source_revision = "d".repeat(40);
+        std::thread::scope(|scope| {
+            let delivery = scope.spawn(|| {
+                barrier.wait();
+                slot.lock().unwrap().receive(Some(&live), Event::Authenticated(&event))
+            });
+            barrier.wait();
+            assert_eq!(slot.lock().unwrap().observe(Some(&moved)), Err(Reject::Revoked));
+            assert!(matches!(delivery.join().unwrap(), Ok(()) | Err(Reject::Revoked)));
+        });
+        assert_eq!(
+            slot.into_inner().unwrap().with_proposal(Some(&live), &event.echo, |_| panic!()),
+            Err(Reject::Revoked)
+        );
+    }
+}
