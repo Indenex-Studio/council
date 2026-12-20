@@ -299,6 +299,9 @@ pub fn approval_result(allow: bool) -> Value {
 /// The answer to an approval request, from the decisions it offers (`availableDecisions`; e.g. input to
 /// a running terminal offers only accept and cancel).
 pub fn approval_decision(input: &Value, allow: bool, remember: bool) -> Value {
+    if input["_meta"]["codex_approval_kind"] == "mcp_tool_call" {
+        return if allow { json!({"action": "accept", "content": {}}) } else { json!({"action": "decline"}) };
+    }
     let offered: Vec<&str> = input["availableDecisions"].as_array().map(|a| a.iter().filter_map(|d| d.as_str()).collect()).unwrap_or_default();
     let has = |d: &str| offered.is_empty() || offered.contains(&d);
     let d = match (allow, remember) {
@@ -435,6 +438,13 @@ pub fn parse_appserver(v: &Value) -> Vec<BackendEvent> {
                 resets_at: r["primary"]["resetsAt"].as_i64(),
             }]
         }
+        // Codex asks before an MCP tool call from its own config (e.g. a browser bridge) as an
+        // elicitation; answered like any approval (accept/decline). Other elicitations stay refused.
+        "mcpServer/elicitation/request" if is_request && p["_meta"]["codex_approval_kind"] == "mcp_tool_call" => {
+            let server = p["serverName"].as_str().unwrap_or("a tool server");
+            let tool = p["_meta"]["tool_name"].as_str().unwrap_or("a tool");
+            vec![BackendEvent::ApprovalNeeded { id: v["id"].to_string(), tool: "mcpToolCall".into(), summary: format!("Use {server}: {tool}"), input: p.clone() }]
+        }
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/permissions/requestApproval" if is_request => {
             let summary = p["reason"].as_str().or(p["command"].as_str()).unwrap_or(method).to_string();
             vec![BackendEvent::ApprovalNeeded { id: v["id"].to_string(), tool: method.trim_start_matches("item/").trim_end_matches("/requestApproval").into(), summary, input: p.clone() }]
@@ -532,6 +542,18 @@ mod tests {
         assert!(t["config"]["permissions"]["council"]["filesystem"].get(":tmpdir").is_none());
         assert_eq!(t["config"]["permissions"]["council"]["filesystem"][":slash_tmp"], "deny");
         assert!(plan(&s).env_set.iter().any(|(k, v)| k == "TMPDIR" && v == "/w/.council-tmp"));
+    }
+
+    #[test]
+    fn mcp_tool_call_elicitations_are_approvals() {
+        let req = json!({"jsonrpc": "2.0", "id": 4, "method": "mcpServer/elicitation/request", "params": {"threadId": "t", "serverName": "claude-in-firefox", "mode": "form", "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "javascript_tool"}}});
+        let ev = parse_appserver(&req);
+        assert!(matches!(&ev[0], BackendEvent::ApprovalNeeded { tool, summary, .. } if tool == "mcpToolCall" && summary == "Use claude-in-firefox: javascript_tool"), "{ev:?}");
+        let p = &req["params"];
+        assert_eq!(approval_decision(p, true, true), json!({"action": "accept", "content": {}}));
+        assert_eq!(approval_decision(p, false, false), json!({"action": "decline"}));
+        let other = json!({"jsonrpc": "2.0", "id": 5, "method": "mcpServer/elicitation/request", "params": {"serverName": "x", "_meta": {}}});
+        assert!(parse_appserver(&other).is_empty(), "other elicitations stay refused");
     }
 
     #[test]

@@ -340,7 +340,7 @@ impl Ctx {
                         });
                         let short: String = cmd.chars().take(120).collect();
                         self.activity(&format!("Council allowed {what}: {short}"));
-                    } else if coordinator && self.st.settings().coordinator_delegates {
+                    } else if coordinator && self.st.settings().coordinator_delegates && tool != "mcpToolCall" {
                         let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {
                             let _ = super::answer(&st, &tid, &iid, false, false).await;

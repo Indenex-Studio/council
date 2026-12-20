@@ -165,7 +165,9 @@ pub fn stdin_routine(input: &Value) -> Option<String> {
 ///   coordinator's questions aren't approval requests, so they still come to the user.
 pub fn auto_decision(mode: &str, coordinator: bool, delegates: bool, tool: &str, summary: &str, input: &Value) -> Option<(&'static str, String)> {
     if mode == "all" {
-        if coordinator && delegates {
+        // A delegating coordinator's own commands and edits are declined, but using a tool (the
+        // browser bridge, Blender) isn't changing files itself.
+        if coordinator && delegates && tool != "mcpToolCall" {
             return None;
         }
         let what = input["command"].as_str().map(String::from).unwrap_or_else(|| if summary.trim().is_empty() { tool.to_string() } else { summary.to_string() });
@@ -322,6 +324,7 @@ mod tests {
         assert!(auto_decision("all", false, true, "mcp__blender__execute_blender_code", "", &json!({})).is_some());
         assert!(auto_decision("all", true, true, "Bash", "", &push).is_none(), "a delegating coordinator's own requests are still declined");
         assert!(auto_decision("all", true, false, "Bash", "", &push).is_some());
+        assert!(auto_decision("all", true, true, "mcpToolCall", "Use claude-in-firefox: tabs_context", &json!({})).is_some(), "a delegating coordinator may still use tools");
         assert!(auto_decision("routine", true, false, "Bash", "", &json!({"command": "ls"})).is_none());
     }
 
