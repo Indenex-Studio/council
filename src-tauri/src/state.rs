@@ -47,6 +47,8 @@ pub struct AppState {
     /// Serializes admission. A heartbeat can continue past a page of held workers.
     pub(crate) queue_lock: tokio::sync::Mutex<crate::optimization::admission::Cursor>,
     pub(crate) recovery_after: Mutex<Option<i64>>,
+    /// Transient scan positions and ready clocks for the heartbeat's diagnostics.
+    pub(crate) dispatch_health: Mutex<crate::projects::queue_health::State>,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
     pub selftest: Option<String>,
 }
@@ -80,6 +82,7 @@ impl AppState {
             interrupted: Default::default(),
             queue_lock: Default::default(),
             recovery_after: Default::default(),
+            dispatch_health: Default::default(),
             selftest: crate::selftest::mode(),
         }
     }

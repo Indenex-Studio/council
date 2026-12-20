@@ -1,7 +1,7 @@
 //! The store owns launch identities. A wakeup only requests a fresh planner
 //! check. Never reconstruct a task, resume an old run or replay a cloud turn.
-use super::{coordinator, dispatch, worker, AppState, Sink, Thread};
-use crate::optimization::admission;
+use super::{coordinator, dispatch, queue_health::Evidence, worker, AppState, Sink, Thread};
+use crate::optimization::{admission, notices};
 use crate::orchestration::{review_host, review_outbox::Launch};
 use serde_json::json;
 use std::sync::Arc;
@@ -13,8 +13,9 @@ pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
     drain(st, sink, false).await;
 }
 
-pub(super) async fn catch_up(st: &Arc<AppState>, sink: &Sink) {
-    drain(st, sink, true).await;
+/// Returns what this pass learned about waiting workers, for diagnostics only.
+pub(super) async fn catch_up(st: &Arc<AppState>, sink: &Sink) -> Option<Evidence> {
+    drain(st, sink, true).await
 }
 
 pub(super) fn stage(st: &AppState, sink: &Sink, t: &Thread) -> anyhow::Result<bool> {
@@ -59,11 +60,43 @@ pub(crate) fn eligible(st: &AppState, t: &Thread) -> bool {
     matches!(dispatch::hold(st, t), Ok(None))
 }
 
-async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
+/// A refused admission is a hold. Unreadable evidence says nothing either way.
+fn verdict(admitted: &anyhow::Result<bool>) -> Option<bool> {
+    match admitted {
+        Ok(ready) => Some(*ready),
+        Err(e) if e.is::<rusqlite::Error>() || e.is::<serde_json::Error>() => None,
+        Err(_) => Some(false),
+    }
+}
+
+/// Check workers the start budget left behind, using the claim's own evidence.
+/// The reservation always rolls back, so this cannot grant or use a send right.
+pub(crate) async fn probe(
+    st: &AppState,
+    rest: impl IntoIterator<Item = admission::Selection>,
+    evidence: &mut Evidence,
+) {
+    for selection in rest {
+        let (Some(t), Some(e)) = (selection.worker, selection.entry) else { continue };
+        // Only its one-use claim can verify a review's consent and checkout.
+        if review_host::assigned(&t) {
+            continue;
+        }
+        let registry = st.workers.lock().await;
+        if registry.contains_key(&t.id) {
+            continue;
+        }
+        if let Some(ready) = verdict(&admission::preflight_review(st, &t, Some(&e))) {
+            evidence.insert((e.task.project, e.task.id, e.generation), ready);
+        }
+    }
+}
+
+async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Evidence> {
     let mut cursor = st.queue_lock.lock().await;
     let enabled = st.settings().heartbeat_minutes > 0;
     if heartbeat && !enabled {
-        return;
+        return None;
     }
     let ready = if heartbeat {
         admission::recover(st)
@@ -71,7 +104,7 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
         admission::repair(st)
     };
     if ready.is_err() {
-        return;
+        return None;
     }
     let after = if heartbeat {
         *cursor
@@ -79,18 +112,25 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
         Default::default()
     };
     let Ok(page) = admission::page(&st.store, after, enabled) else {
-        return;
+        return None;
     };
+    let mut evidence = Evidence::new();
     let mut remaining = STARTS;
     let mut reported_limit = false;
     // Ordinary releases revisit the head without losing heartbeat progress.
     let advance = enabled && (heartbeat || *cursor == Default::default());
     let full = page.len() == admission::PAGE_SIZE;
     let mut next = Default::default();
-    for selection in page {
+    let mut page = page.into_iter();
+    for selection in page.by_ref() {
         next = selection.after;
         let Some(t) = selection.worker else { continue };
         let selected = selection.entry.as_ref();
+        let mut record = |ready: Option<bool>| {
+            if let (Some(e), Some(ready)) = (selected, ready) {
+                evidence.insert((e.task.project.clone(), e.task.id.clone(), e.generation), ready);
+            }
+        };
         let review = review_host::assigned(&t);
         if review && (!enabled || selected.is_none() || t.cloud) {
             continue;
@@ -134,18 +174,23 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
                         Ok(launch) => Some(launch),
                         Err(_) => {
                             eprintln!("council: local review held pending verified authorization or delivery");
+                            record(Some(false));
                             continue;
                         }
                     }
                 } else { None };
                 match admission::claim_selected(st, &t, selected) {
                     Ok(true) => intent,
-                    Err(e) if e.is::<admission::ContextLimit>() && !reported_limit => {
-                        eprintln!("council: {e}");
-                        reported_limit = true;
+                    refused => {
+                        record(verdict(&refused));
+                        if let Err(e) = refused {
+                            if e.is::<admission::ContextLimit>() && !reported_limit {
+                                eprintln!("council: {e}");
+                                reported_limit = true;
+                            }
+                        }
                         continue;
                     }
-                    _ => continue,
                 }
             };
             if t.cloud {
@@ -157,6 +202,8 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
             if enabled && remaining == 0 {
                 break;
             }
+        } else {
+            record(Some(false));
         }
     }
     if advance {
@@ -166,6 +213,10 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
             Default::default()
         };
     }
+    if heartbeat && notices::enabled(st) {
+        probe(st, page, &mut evidence).await;
+    }
+    Some(evidence)
 }
 
 async fn start_local(st: &Arc<AppState>, sink: &Sink, t: &Thread, review: Option<Launch>) {

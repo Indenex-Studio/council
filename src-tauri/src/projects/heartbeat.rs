@@ -99,10 +99,13 @@ fn observe_delivery(st: &AppState, t: &Thread) {
 pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     let s = st.settings();
     // One global pass per enabled tick, even without a seat or pending notes.
+    let mut evidence = None;
     if s.heartbeat_minutes > 0 {
-        super::queue::catch_up(st, sink).await;
+        evidence = super::queue::catch_up(st, sink).await;
     }
     let Ok(projects) = st.store.projects() else { return };
+    // Before this tick's wakes, so a wake missed since the last one is visible.
+    super::queue_health::sample(st, &projects, now, evidence).await;
     for p in projects {
         let Ok(Some(coord)) = st.store.seat_thread(&p.id, "coordinator") else { continue };
         let mut notes: Vec<String> = vec![];

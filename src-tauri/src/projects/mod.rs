@@ -13,6 +13,7 @@ pub(crate) mod workspace;
 pub mod heartbeat;
 pub(crate) mod queue;
 mod recovery;
+pub(crate) mod queue_health;
 mod publication;
 pub use publication::{open_pr, review_gate};
 pub(crate) use publication::publish_reviewed;

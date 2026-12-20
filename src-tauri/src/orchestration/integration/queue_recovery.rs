@@ -348,6 +348,74 @@ async fn heartbeat_continues_past_held_page() {
 }
 
 #[tokio::test]
+async fn dispatch_health_probe_never_reserves_or_starts_ready_work() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let parent = worker_row(&st, &projects[0], &account);
+    let ready = dependent(&st, &parent).await;
+    st.store.mark_worker_done(&parent.id, 0).unwrap();
+    let blocked = worker_row(&st, &projects[1], &account);
+    let held = dependent(&st, &blocked).await;
+    let page = admission::page(&st.store, Default::default(), true).unwrap();
+    assert_eq!(page.len(), 2);
+    let mut evidence = projects::queue_health::Evidence::new();
+    projects::queue::probe(&st, page, &mut evidence).await;
+    assert_eq!(evidence.len(), 2);
+    assert!(evidence[&(projects[0].clone(), ready.clone(), 0)]);
+    assert!(!evidence[&(projects[1].clone(), held, 0)]);
+    let untouched: bool = st
+        .store
+        .conn()
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM optimization_dispatch) AND NOT EXISTS(
+                SELECT 1 FROM optimization_work_queue WHERE phase<>'queued' OR generation<>0)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(untouched);
+    assert!(st.workers.lock().await.is_empty());
+    assert_eq!(st.store.thread(&ready).unwrap().status, "queued");
+    // The probe must leave the real claim available.
+    assert!(admission::claim(&st, &st.store.thread(&ready).unwrap()).unwrap());
+}
+
+#[tokio::test]
+async fn heartbeat_samples_holds_and_wakes_without_consuming_them() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    // A seat that is still starting. It cannot take a note yet.
+    let c = seat(&st, &projects[0]);
+    let blocked = worker_row(&st, &projects[0], &account);
+    dependent(&st, &blocked).await;
+    let failed = worker_row(&st, &projects[0], &account);
+    st.store
+        .set_turn_status(&failed.id, 0, "failed", None, Some("turn"))
+        .unwrap();
+    let initial = st.store.change_count();
+    heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), false).await;
+    assert_eq!(st.store.change_count(), initial);
+    assert!(notices::pending(&st, &projects[0]));
+    assert!(st.store.items(&c.id, None).unwrap().is_empty());
+    assert!(st.pending_notes.lock().unwrap().is_empty());
+    {
+        let state = st.dispatch_health.lock().unwrap();
+        let expected = crate::optimization::dispatch_health::DispatchHealth {
+            held_tasks: 1,
+            unacknowledged_wakes: 1,
+            held_wakes: 1,
+            ..Default::default()
+        };
+        assert_eq!(state.first_page(&projects[0]), Some(&expected));
+        assert_eq!(state.first_page(&projects[1]), Some(&Default::default()));
+    }
+    st.settings.write().unwrap().heartbeat_minutes = 0;
+    heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), false).await;
+    let state = st.dispatch_health.lock().unwrap();
+    assert!(state.first_page(&projects[0]).is_none(), "switched off");
+}
+
+#[tokio::test]
 async fn mixed_queue_resumes_after_partial_and_full_fifo_pages() {
     let root = tempfile::tempdir().unwrap();
     let (st, projects, account) = host(root.path());
