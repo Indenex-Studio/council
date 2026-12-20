@@ -11,6 +11,24 @@
 //! Only a successful, single-use [begin_launch] permits the host to send. Keep
 //! reservations until reconciled, including after timeouts and process restarts.
 //! This module neither authorizes external work nor performs it.
+//!
+//! # Host integration
+//!
+//! 1. Register `optimization::work_queue` only in the opting-in host. Implement
+//!    [Host] with T191's effective limits, T193's pure planner and the host's
+//!    current route, approval and resource checks. Keep review, retry and
+//!    publication authority with Council. Persist no positive gate decisions.
+//! 2. Account for existing workers and outstanding claims before admitting new
+//!    work. Under the registry lock call [claim_next], save the returned
+//!    [Entry::attempt] with the worker, then recheck with [begin_launch]. A
+//!    crash after that transaction requires provider evidence, even if the
+//!    actual send might never have started.
+//! 3. On verified success call [record_completion] with that original attempt
+//!    and a fresh input revision. On [Change::Applied] wake the scheduler.
+//!    Repeat [inspect] on recovery or gate changes. It derives readiness
+//!    directly from the committed rows, so a missing wakeup loses no work.
+//! 4. To disable, stop claiming and reconcile outstanding attempts. Leave
+//!    the table intact. Never feed unresolved work to a second dispatcher.
 
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
@@ -25,6 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Task {
     pub project: String,
     pub id: String,
+    /// Canonical, nonzero 40- or 64-character lowercase hex identifier.
     pub input_revision: String,
     pub owner: String,
     pub next_action: String,
@@ -115,6 +134,8 @@ fn canonical(s: &str) -> bool {
 /// immutable row rules out cycles, cross-project edges and missing parents.
 /// The host checks its own registry and runs T193 validation before commit.
 /// Include every implicit T193 integration prerequisite as a durable edge.
+/// Returns the number of new tasks. An identical replay preserves FIFO position,
+/// phase and generation. Any conflict or invalid project rolls back the batch.
 pub fn enqueue(db: &mut Connection, tasks: &[Task], host: &impl Host) -> Result<usize> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut added = 0;
@@ -311,8 +332,11 @@ pub trait Host {
 pub enum Status {
     /// Zero-based position in this project's T193 ready list.
     Ready(usize),
+    /// Missing owner, stale inputs or a host veto.
     Held(&'static str),
+    /// IDs of this project's remaining prerequisites.
     Waiting(Vec<String>),
+    /// T193 reason or a mismatched assignment.
     Blocked(String),
     Reserved(Phase),
     Stalled(&'static str),
@@ -768,6 +792,28 @@ mod tests {
     }
 
     #[test]
+    fn invalid_planner_inputs_and_implicit_edges_roll_back_the_batch() -> Result<()> {
+        let mut db = setup(&[task("p", "root", &[])])?;
+        let mut join = task("p", "join", &[]);
+        join.facts["task_kind"] = json!("integration");
+        for plan in [
+            json!({"blocked":[{"reason":"invalid_input"}]}),
+            json!({"blocked":[], "cycles":[["join","root"]]}),
+            json!({"blocked":[], "cycles":[], "integration_task":"join",
+                "briefs":{"join":{"dependencies":["root","extra"]}}}),
+        ] {
+            let host = Fake {
+                plan: Some(plan),
+                ..Default::default()
+            };
+            assert!(enqueue(&mut db, &[task("p", "extra", &[]), join.clone()], &host).is_err());
+            assert_eq!(entries(&db)?.len(), 1);
+        }
+        assert_eq!(claim(&mut db)?.id, "root");
+        Ok(())
+    }
+
+    #[test]
     fn gates_are_fresh_at_claim_and_send() -> Result<()> {
         let mut db = setup(&[task("p", "unit", &[])])?;
         let vetoes = [
@@ -912,7 +958,14 @@ mod tests {
             Change::Unchanged
         );
         assert!(!begin_launch(&mut db, &current, &host)?);
-        assert!(!matches!(inspect(&db, &host)?[0].status, Status::Ready(_)));
+        let view = inspect(&db, &host)?;
+        assert_eq!(
+            view.iter()
+                .find(|d| d.work.task.id == "first")
+                .unwrap()
+                .status,
+            Status::Reserved(Phase::Uncertain)
+        );
         assert_eq!(
             reconcile(&mut db, &current, Observation::Missing)?,
             Change::Stalled {
