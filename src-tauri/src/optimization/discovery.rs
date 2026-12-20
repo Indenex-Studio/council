@@ -1,8 +1,9 @@
 //! Local, advisory project discovery for Linux. No subprocesses, network or writes.
 
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::CString,
     fs::{self, File},
     io::{self, Read},
@@ -13,6 +14,7 @@ use std::{
     path::Path,
 };
 
+const VERSION: u64 = 1;
 const MAX_DEPTH: usize = 6;
 const MAX_DIRS: usize = 128;
 const MAX_ENTRIES: usize = 4096;
@@ -78,11 +80,14 @@ fn excluded(name: &str) -> bool {
             | "coverage"
             | "out"
             | "packages-cache"
-            | "private"
-            | "keys"
-            | "certs"
-            | "vault"
-            | "auth"
+    )
+}
+
+fn sensitive(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "private" | "keys" | "certs" | "vault" | "auth"
     ) || [
         "secret",
         "credential",
@@ -90,6 +95,10 @@ fn excluded(name: &str) -> bool {
         "token",
         "api_key",
         "apikey",
+        "ghp_",
+        "github_pat_",
+        "sk-proj-",
+        "glpat-",
     ]
     .iter()
     .any(|s| lower.contains(s))
@@ -270,6 +279,12 @@ impl Scan {
                     self.gaps.insert("file type unavailable");
                     continue;
                 };
+                if sensitive(name) {
+                    if signal.is_some() || ft.is_dir() {
+                        self.gaps.insert("private input skipped");
+                    }
+                    continue;
+                }
                 if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
                     self.gaps.insert("link or special file skipped");
                 } else if ft.is_dir() {
@@ -297,6 +312,18 @@ impl Scan {
                     }
                 } else if let Some(stack) = source_marker(name) {
                     self.sources.insert(stack);
+                    if [
+                        ".pb.go",
+                        ".g.cs",
+                        ".generated.ts",
+                        ".generated.rs",
+                        "_pb2.py",
+                    ]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+                    {
+                        self.sources.insert("generated-schemas");
+                    }
                 }
             }
             if self.entries == MAX_ENTRIES {
@@ -358,6 +385,483 @@ impl Scan {
         }
         format!("{:x}", hash.finalize())
     }
+}
+
+// Resolve only lexical references between roots already in the scan. Never
+// open, follow or report a path taken from a manifest.
+fn local_reference(dir: &str, line: &str, dotnet: bool) -> Option<String> {
+    let rhs = if dotnet {
+        line.split_once("<ProjectReference")?
+            .1
+            .split_once("Include")?
+            .1
+    } else {
+        line.split_once('{')?.1.split_once("path")?.1
+    };
+    let value = rhs.trim_start().strip_prefix('=')?.trim_start();
+    let quote = value.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let raw = value[1..].split_once(quote)?.0;
+    if raw.len() > MAX_PATH {
+        return None;
+    }
+    let path = raw.replace('\\', "/");
+    let path = if dotnet {
+        if !path.ends_with(".csproj") {
+            return None;
+        }
+        path.rsplit_once('/').map_or(".", |(parent, _)| parent)
+    } else {
+        &path
+    };
+    let mut parts: Vec<_> = dir.split('/').filter(|s| *s != ".").collect();
+    for part in path.split('/') {
+        match part {
+            "" => return None,
+            "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
+    })
+}
+
+type Recipe = (String, Vec<&'static str>);
+
+#[derive(Default)]
+struct Profile {
+    stack: Labels,
+    requirements: Labels,
+    caches: Labels,
+    unknowns: Labels,
+    reasons: Labels,
+    builds: BTreeSet<Recipe>,
+    checks: BTreeSet<Recipe>,
+    roots: BTreeSet<String>,
+    nodes: BTreeMap<String, Value>,
+    edges: BTreeSet<(String, String)>,
+}
+
+impl Profile {
+    fn inspect(&mut self, path: &str, kind: Kind, data: &[u8]) {
+        let (dir, name) = path.rsplit_once('/').unwrap_or((".", path));
+        match kind {
+            Kind::Hints => return self.hints(data),
+            Kind::Ci => {
+                self.reasons
+                    .insert("CI configuration found, jobs not evaluated");
+                self.requirements.insert("ci");
+                return;
+            }
+            Kind::Lock => {
+                self.reasons
+                    .insert("lockfiles contribute to cache invalidation");
+                return;
+            }
+            Kind::Schema => {
+                self.stack.insert("generated-schemas");
+                self.requirements.insert("schema");
+                self.reasons
+                    .insert("schema changes can affect generated consumers across roots");
+                return;
+            }
+            Kind::Manifest => {}
+        }
+
+        let mut build = |args: &[&'static str]| {
+            self.builds.insert((dir.to_owned(), args.to_vec()));
+        };
+        let mut check = |args: &[&'static str]| {
+            self.checks.insert((dir.to_owned(), args.to_vec()));
+        };
+        let mut stack = |label| {
+            self.stack.insert(label);
+        };
+        let mut cache = |label| {
+            self.caches.insert(label);
+        };
+        match name {
+            "Cargo.toml" => {
+                stack("rust");
+                cache("cargo registry");
+                build(&["cargo", "build"]);
+                check(&["cargo", "check"]);
+                check(&["cargo", "test"]);
+                if data
+                    .split(|&c| c == b'\n')
+                    .any(|line| line.trim_ascii() == b"[workspace]")
+                {
+                    stack("monorepo");
+                }
+            }
+            "package.json" => {
+                stack("javascript");
+                match serde_json::from_slice::<Value>(data) {
+                    Ok(pkg) if pkg.is_object() => {
+                        self.nodes.insert(dir.to_owned(), pkg);
+                    }
+                    _ => {
+                        self.unknowns.insert("invalid package.json");
+                    }
+                }
+            }
+            "tsconfig.json" => {
+                stack("typescript");
+                return;
+            }
+            "tauri.conf.json" => {
+                stack("tauri");
+                return;
+            }
+            "pnpm-workspace.yaml" | "nx.json" | "turbo.json" | "lerna.json" | "go.work" => {
+                stack("monorepo");
+                if name == "go.work" {
+                    stack("go");
+                }
+                return;
+            }
+            "Directory.Build.props" | "Directory.Packages.props" | "global.json" => {
+                stack("dotnet");
+                return;
+            }
+            "project.godot" => {
+                stack("godot");
+                check(&["godot", "--headless", "--import"]);
+                self.unknowns.insert("Godot export presets and test runner");
+            }
+            "go.mod" => {
+                stack("go");
+                cache("go module cache");
+                build(&["go", "build", "./..."]);
+                check(&["go", "test", "./..."]);
+            }
+            "pyproject.toml" | "requirements.txt" | "setup.cfg" | "Pipfile" => {
+                stack("python");
+                cache("python wheels");
+                if name == "pyproject.toml" {
+                    build(&["python", "-m", "build"]);
+                }
+                check(&["python", "-m", "pytest"]);
+                self.unknowns.insert("Python build backend and test runner");
+            }
+            "CMakeLists.txt" => {
+                stack("native");
+                cache("compiler cache");
+                build(&["cmake", "--build", "build"]);
+                check(&["ctest", "--test-dir", "build"]);
+                self.unknowns.insert("CMake build directory and generator");
+            }
+            "meson.build" => {
+                stack("native");
+                cache("compiler cache");
+                build(&["meson", "compile", "-C", "build"]);
+                check(&["meson", "test", "-C", "build"]);
+            }
+            "Makefile" => {
+                stack("make");
+                build(&["make"]);
+                self.unknowns.insert("Make targets");
+            }
+            "Dockerfile" | "Containerfile" => {
+                stack("containers");
+                cache("container layers");
+                if name == "Dockerfile" {
+                    build(&["docker", "build", "."]);
+                } else {
+                    build(&["podman", "build", "."]);
+                }
+                self.unknowns
+                    .insert("container context and build arguments");
+            }
+            "compose.yaml" | "compose.yml" | "docker-compose.yml" | "docker-compose.yaml" => {
+                stack("containers");
+                check(&["docker", "compose", "config", "--quiet"]);
+            }
+            _ if name.ends_with(".csproj") || name.ends_with(".sln") || name.ends_with(".slnx") => {
+                stack("dotnet");
+                if name.ends_with(".csproj") {
+                    stack("csharp");
+                }
+                cache("NuGet packages");
+                build(&["dotnet", "build"]);
+                check(&["dotnet", "test"]);
+            }
+            _ => return,
+        }
+        self.roots.insert(dir.to_owned());
+    }
+
+    // Only allow fixed labels. Hints cannot supply argv, remove detected
+    // requirements, narrow impact or assert that any validation has passed.
+    fn hints(&mut self, data: &[u8]) {
+        let Ok(hints) = serde_json::from_slice::<Value>(data) else {
+            self.unknowns.insert("malformed project hints");
+            return;
+        };
+        if hints["version"].as_u64() != Some(1) {
+            self.unknowns.insert("unsupported project hints version");
+            return;
+        }
+        self.reasons.insert("version 1 additive project hints");
+        for (key, values) in hints.as_object().unwrap() {
+            let (target, allowed): (_, &[&'static str]) = match key.as_str() {
+                "version" => continue,
+                "stack" => (
+                    &mut self.stack,
+                    &[
+                        "rust",
+                        "typescript",
+                        "javascript",
+                        "svelte",
+                        "tauri",
+                        "dotnet",
+                        "csharp",
+                        "godot",
+                        "go",
+                        "python",
+                        "native",
+                        "containers",
+                        "make",
+                        "generated-schemas",
+                        "monorepo",
+                    ],
+                ),
+                "requirements" => (
+                    &mut self.requirements,
+                    &[
+                        "build",
+                        "check",
+                        "test",
+                        "lint",
+                        "format",
+                        "typecheck",
+                        "integration",
+                        "security",
+                        "ci",
+                        "schema",
+                        "full",
+                    ],
+                ),
+                _ => {
+                    self.unknowns.insert("unrecognized project hint");
+                    continue;
+                }
+            };
+            let Some(values) = values.as_array() else {
+                self.unknowns.insert("invalid project hint");
+                continue;
+            };
+            for value in values {
+                if let Some(&label) = allowed.iter().find(|&&s| value == s) {
+                    target.insert(label);
+                } else {
+                    self.unknowns.insert("invalid project hint");
+                }
+            }
+        }
+    }
+
+    fn local_edges(&mut self, scan: &Scan) {
+        for (path, _, bytes) in &scan.inputs {
+            let (dir, name) = path.rsplit_once('/').unwrap_or((".", path));
+            let dotnet = name.ends_with(".csproj");
+            if !dotnet && name != "Cargo.toml" {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                self.unknowns.insert("unsupported manifest encoding");
+                continue;
+            };
+            for line in text.lines() {
+                if let Some(target) = local_reference(dir, line, dotnet) {
+                    if target != dir && self.roots.contains(&target) {
+                        if self.edges.len() >= MAX_INPUTS {
+                            self.unknowns.insert("dependency edge limit");
+                            return;
+                        }
+                        self.edges.insert((dir.to_owned(), target));
+                    }
+                }
+            }
+        }
+    }
+
+    fn javascript(&mut self, scan: &Scan) {
+        for (dir, pkg) in &self.nodes {
+            if pkg.get("workspaces").is_some() {
+                self.stack.insert("monorepo");
+            }
+            for section in [
+                "dependencies",
+                "devDependencies",
+                "optionalDependencies",
+                "peerDependencies",
+            ] {
+                let Some(deps) = pkg[section].as_object() else {
+                    continue;
+                };
+                for (dep, stack) in [
+                    ("typescript", "typescript"),
+                    ("svelte", "svelte"),
+                    ("@tauri-apps/api", "tauri"),
+                ] {
+                    if deps.contains_key(dep) {
+                        self.stack.insert(stack);
+                    }
+                }
+                for (target, manifest) in &self.nodes {
+                    if dir != target
+                        && manifest["name"]
+                            .as_str()
+                            .is_some_and(|name| deps.contains_key(name))
+                    {
+                        if self.edges.len() < MAX_INPUTS {
+                            self.edges.insert((dir.clone(), target.clone()));
+                        } else {
+                            self.unknowns.insert("dependency edge limit");
+                        }
+                    }
+                }
+            }
+
+            let declared = pkg["packageManager"]
+                .as_str()
+                .and_then(|s| s.split_once('@'))
+                .map(|v| v.0);
+            let lock = |name: &str| {
+                let local = format!("{dir}/{name}");
+                scan.inputs
+                    .iter()
+                    .any(|(path, _, _)| path == name || path == &local)
+            };
+            let manager = match declared {
+                Some("pnpm") => "pnpm",
+                Some("yarn") => "yarn",
+                Some("bun") => "bun",
+                Some("npm") => "npm",
+                None if lock("pnpm-lock.yaml") => "pnpm",
+                None if lock("yarn.lock") => "yarn",
+                None if lock("bun.lock") => "bun",
+                None if lock("package-lock.json") => "npm",
+                _ => {
+                    self.unknowns
+                        .insert("JavaScript package manager assumed npm");
+                    "npm"
+                }
+            };
+            self.caches.insert(manager);
+            // Never copy script bodies or arbitrary keys to the profile.
+            for script in ["build", "check", "test", "lint", "typecheck"] {
+                if pkg["scripts"][script].is_string() {
+                    let target = if script == "build" {
+                        &mut self.builds
+                    } else {
+                        &mut self.checks
+                    };
+                    target.insert((dir.clone(), vec![manager, "run", script]));
+                }
+            }
+        }
+    }
+}
+
+fn recipes(items: BTreeSet<Recipe>) -> Vec<Value> {
+    items
+        .into_iter()
+        .map(|(cwd, argv)| json!({"cwd":cwd,"argv":argv}))
+        .collect()
+}
+
+/// Read bounded local evidence and return a versioned JSON profile. Suggestions
+/// are advisory data, never authorization. Fingerprints cover input paths and
+/// bytes plus detected source languages, not source contents or build outputs.
+/// Root-only `.council/optimization.json` may add known labels, e.g.
+/// `{"version":1,"stack":["python"],"requirements":["integration"]}`.
+pub fn discover(root: &Path) -> Value {
+    let scan = Scan::run(root);
+    let mut profile = Profile::default();
+    profile.requirements.insert("full");
+    profile.stack.extend(&scan.sources);
+    if !scan.sources.is_empty() {
+        profile
+            .reasons
+            .insert("source extensions observed without reading source");
+    }
+    for (path, kind, data) in &scan.inputs {
+        profile.inspect(path, *kind, data);
+    }
+    profile.javascript(&scan);
+    profile.local_edges(&scan);
+    if !profile.edges.is_empty() {
+        profile
+            .reasons
+            .insert("local package names or project references match discovered roots");
+    }
+    if scan.sources.contains("generated-schemas") {
+        profile.requirements.insert("schema");
+        profile.reasons.insert("generated source filename");
+    }
+    if profile.roots.len() > 1 {
+        profile.stack.insert("monorepo");
+        profile.reasons.insert("multiple project roots");
+    }
+    if profile.roots.is_empty() {
+        profile.unknowns.insert("no recognized build root");
+    } else {
+        profile
+            .reasons
+            .insert("build roots inferred from manifests");
+    }
+    if profile.stack.is_empty() {
+        profile.stack.insert("unknown");
+    }
+    if !profile.builds.is_empty() {
+        profile.requirements.insert("build");
+    }
+    if !profile.checks.is_empty() {
+        profile.requirements.insert("check");
+    }
+    profile.unknowns.extend(&scan.gaps);
+    profile
+        .unknowns
+        .insert("transitive, dynamic and cross-language dependencies");
+    profile
+        .reasons
+        .insert("partial dependency evidence requires full project validation");
+    let manifests = scan.fingerprint(false);
+    let ci = scan.fingerprint(true);
+    let mut hash = Sha256::new();
+    hash.update(&manifests);
+    hash.update(&ci);
+    for source in &scan.sources {
+        hash.update(source);
+        hash.update([0]);
+    }
+    let edges: Vec<_> = profile
+        .edges
+        .iter()
+        .map(|(from, to)| json!({"from":from,"to":to}))
+        .collect();
+    json!({
+        "version": VERSION, "fingerprint": format!("{:x}",hash.finalize()),
+        "manifest_fingerprint": manifests, "ci_fingerprint": ci,
+        "complete": scan.gaps.is_empty(),
+        "stack": profile.stack, "requirements": profile.requirements,
+        "suggestions": {"build":recipes(profile.builds),"check":recipes(profile.checks)},
+        "cache_hints": profile.caches,
+        "dependencies":{"roots":profile.roots, "possible_local_edges":edges, "complete":false},
+        "impact":{"scope":"full_project","reason":"dependency coverage unproven"},
+        "limits":{"depth":MAX_DEPTH,"directories":MAX_DIRS,"entries":MAX_ENTRIES,
+            "inputs":MAX_INPUTS,"dependency_edges":MAX_INPUTS,"path_bytes":MAX_PATH,"file_bytes":MAX_FILE,"bytes":MAX_BYTES},
+        "usage":{"directories":scan.directories,"entries":scan.entries,
+            "inputs":scan.inputs.len(),"bytes":scan.bytes},
+        "gaps":scan.gaps, "unknowns":profile.unknowns, "reasons":profile.reasons
+    })
 }
 
 #[cfg(test)]
@@ -475,5 +979,171 @@ mod tests {
         let scan = Scan::run(&wide.0);
         assert_eq!(scan.entries, MAX_ENTRIES);
         assert!(scan.gaps.contains("entry limit"));
+    }
+
+    fn has(list: &Value, label: &str) -> bool {
+        list.as_array().unwrap().iter().any(|v| v == label)
+    }
+
+    #[test]
+    fn automatic_mixed_stack_uses_only_fixed_suggestions() {
+        let f = Fixture::new();
+        f.put("package.json", r#"{"scripts":{"build":"private-data","check":"private-data","test":"private-data","postinstall":"private-data"},"devDependencies":{"typescript":"private-data","svelte":"private-data"},"dependencies":{"@tauri-apps/api":"private-data"}}"#);
+        f.put("package-lock.json", "private-data");
+        f.put("src-tauri/Cargo.toml", "[package]\nname='private-data'");
+        f.put("src-tauri/Cargo.lock", "private-data");
+        f.put(".github/workflows/build.yml", "private-data");
+        let p = discover(&f.0);
+        assert_eq!(p["complete"], true);
+        assert_eq!(p["usage"]["inputs"], 5);
+        for label in [
+            "rust",
+            "typescript",
+            "javascript",
+            "tauri",
+            "svelte",
+            "monorepo",
+        ] {
+            assert!(has(&p["stack"], label));
+        }
+        for item in [
+            json!({"cwd":".","argv":["npm","run","check"]}),
+            json!({"cwd":"src-tauri","argv":["cargo","test"]}),
+        ] {
+            assert!(p["suggestions"]["check"]
+                .as_array()
+                .unwrap()
+                .contains(&item));
+        }
+        assert!(has(&p["cache_hints"], "cargo registry"));
+        assert!(has(&p["requirements"], "ci"));
+        assert!(!p.to_string().contains("private-data"));
+        for ignored in [
+            ".git/Cargo.toml",
+            ".env",
+            ".claude/credentials.json",
+            "target/go.mod",
+            "node_modules/example/package.json",
+            "build/Makefile",
+            "vendor/project.godot",
+        ] {
+            f.put(ignored, "private-data");
+        }
+        let again = discover(&f.0);
+        assert_eq!(p["fingerprint"], again["fingerprint"]);
+        assert_eq!(p["usage"]["bytes"], again["usage"]["bytes"]);
+        f.put("src-tauri/Cargo.toml", "[package]\nname='other'");
+        assert_ne!(p["fingerprint"], discover(&f.0)["fingerprint"]);
+    }
+
+    #[test]
+    fn unrelated_projects_and_unfamiliar_fallback() {
+        let started = std::time::Instant::now();
+        for (file, label) in [
+            ("lib.csproj", "csharp"),
+            ("App.sln", "dotnet"),
+            ("project.godot", "godot"),
+            ("go.mod", "go"),
+            ("pyproject.toml", "python"),
+            ("CMakeLists.txt", "native"),
+            ("Dockerfile", "containers"),
+            ("schema.proto", "generated-schemas"),
+            ("schema.prisma", "generated-schemas"),
+            ("main.ts", "typescript"),
+            ("index.js", "javascript"),
+            ("notes.xyz", "unknown"),
+        ] {
+            let f = Fixture::new();
+            f.put(file, "sample");
+            let p = discover(&f.0);
+            assert!(has(&p["stack"], label), "{file}");
+            assert_eq!(p["impact"]["scope"], "full_project");
+            if label == "unknown" {
+                assert_eq!(p["suggestions"], json!({"build":[], "check":[]}));
+                assert!(has(&p["unknowns"], "no recognized build root"));
+            }
+        }
+        eprintln!(
+            "12 synthetic roots including setup and cleanup: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn workspace_evidence_and_additive_hints_never_authorize_skips() {
+        let f = Fixture::new();
+        f.put("pnpm-workspace.yaml", "packages: [apps/*]");
+        f.put("pnpm-lock.yaml", "");
+        f.put(
+            "apps/ui/package.json",
+            r#"{"dependencies":{"lib":"workspace:*"},"scripts":{"test":"anything"}}"#,
+        );
+        f.put("apps/lib/package.json", r#"{"name":"lib"}"#);
+        f.put("shared/schema.proto", "");
+        let original = discover(&f.0);
+        assert_eq!(
+            original["dependencies"]["possible_local_edges"],
+            json!([{"from":"apps/ui","to":"apps/lib"}])
+        );
+        assert!(has(&original["cache_hints"], "pnpm"));
+        f.put(HINTS, r#"{"version":1,"stack":["python"],"requirements":["integration","skip-ci"],"remove":["schema"],"argv":["arbitrary"]}"#);
+        let p = discover(&f.0);
+        assert_ne!(original["fingerprint"], p["fingerprint"]);
+        assert_eq!(original["suggestions"], p["suggestions"]);
+        assert_eq!(original["impact"], p["impact"]);
+        assert!(has(&p["stack"], "python"));
+        for label in ["full", "schema", "integration", "check"] {
+            assert!(has(&p["requirements"], label));
+        }
+        assert!(!p.to_string().contains("arbitrary"));
+        assert!(!has(&p["requirements"], "skip-ci"));
+        for invalid in ["{", r#"{"version":2,"requirements":["integration"]}"#] {
+            f.put(HINTS, invalid);
+            assert_eq!(discover(&f.0)["requirements"], original["requirements"]);
+        }
+    }
+
+    #[test]
+    fn input_directory_and_privacy_limits_are_explicit() {
+        let f = Fixture::new();
+        f.put("credentials/package.json", "private-data");
+        f.put(".github/workflows/secret.yml", "private-data");
+        for i in 0..=MAX_INPUTS {
+            f.put(&format!("file{i}.proto"), "");
+        }
+        for i in 0..=MAX_DIRS {
+            f.put(&format!("dir{i}/index.ts"), "");
+        }
+        let p = discover(&f.0);
+        assert_eq!(p["complete"], false);
+        for gap in ["input limit", "directory limit", "private input skipped"] {
+            assert!(has(&p["gaps"], gap));
+        }
+        assert_eq!(p["usage"]["bytes"], 0);
+        assert_eq!(p["usage"]["inputs"], MAX_INPUTS);
+        assert_eq!(p["usage"]["directories"], MAX_DIRS);
+    }
+    #[test]
+    fn local_references_resolve_only_to_observed_roots() {
+        let f = Fixture::new();
+        f.put("apps/cli/Cargo.toml", "[dependencies]\ncommon = { path = '../../shared' }\nexternal = { path = '../../../outside' }");
+        f.put("shared/Cargo.toml", "[package]");
+        f.put(
+            "client/ui.csproj",
+            r#"<ProjectReference Include="..\models\lib.csproj" />"#,
+        );
+        f.put("models/lib.csproj", "<Project />");
+        let p = discover(&f.0);
+        assert_eq!(
+            p["dependencies"]["possible_local_edges"],
+            json!([
+                {"from":"apps/cli", "to":"shared"}, {"from":"client","to":"models"}
+            ])
+        );
+        f.put("models/types.g.cs", "not read");
+        let generated = discover(&f.0);
+        assert!(has(&generated["requirements"], "schema"));
+        assert_ne!(p["fingerprint"], generated["fingerprint"]);
+        assert_eq!(p["manifest_fingerprint"], generated["manifest_fingerprint"]);
     }
 }
