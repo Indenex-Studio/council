@@ -957,4 +957,374 @@ mod tests {
         );
         assert_eq!((r.ready, r.queued), (1, 0));
     }
+
+    // Test-only comparison. Keep the public allocator and its frozen FIFO control
+    // intact. One protection at a time, chosen by arrival then ID across projects.
+    // After AGING_MS, younger jobs must fit both now and alongside the protected
+    // job once pre-existing leases drain. No timing predictions or early release.
+    // This bounds bypass, not wall time: a stuck lease still requires reconciliation.
+    #[derive(Default)]
+    struct Guard<'a> {
+        id: Option<&'a str>,
+        draining: Set<&'a str>,
+    }
+
+    impl<'a> Guard<'a> {
+        fn decide(&mut self, s: &Snapshot<'a>, pending: &[Job<'a>]) -> Vec<Decision<'a>> {
+            // Synthetic jobs use independent outputs and unique attempt IDs.
+            assert!(pending.iter().all(|j| j.verification.is_none()));
+            let fifo = plan(s, pending, false);
+            let mut future = s.clone();
+            future.leases.clear();
+            let oldest = fifo.decisions.iter().find(|d| {
+                if d.wait_ms < AGING_MS || !matches!(d.action, Action::Defer(_)) {
+                    return false;
+                }
+                let j = pending.iter().find(|j| j.id == d.id).unwrap();
+                !s.leases.iter().any(|l| l.id == d.id) && plan(&future, &[*j], false).ready == 1
+            });
+            let Some(head) = oldest.cloned() else {
+                *self = Self::default();
+                return fifo.decisions;
+            };
+            if self.id != Some(head.id) {
+                self.id = Some(head.id);
+                self.draining = s.leases.iter().map(|l| l.id).collect();
+            }
+            let claim = |d: &Decision<'a>| Lease {
+                id: d.id,
+                request: d.request,
+                expires_ms: u64::MAX,
+                interrupted: false,
+            };
+            future.leases.push(claim(&head));
+            future.leases.extend(
+                s.leases
+                    .iter()
+                    .filter(|l| !self.draining.contains(l.id))
+                    .copied(),
+            );
+            let mut now = s.clone();
+            let mut after_head = false;
+            let mut result = Vec::new();
+            for d in fifo.decisions {
+                if d.id == head.id {
+                    after_head = true;
+                    result.push(d);
+                    continue;
+                }
+                if !after_head {
+                    if d.action == Action::Admit {
+                        now.leases.push(claim(&d));
+                    }
+                    result.push(d);
+                    continue;
+                }
+                // Recheck actual constraints after every veto so smaller compatible
+                // jobs can fill the gap. The future snapshot can only veto admissions.
+                let j = pending.iter().find(|j| j.id == d.id).unwrap();
+                let mut next = plan(&now, &[*j], false).decisions.remove(0);
+                if next.action == Action::Admit {
+                    if plan(&future, &[*j], false).ready == 1 {
+                        now.leases.push(claim(&next));
+                        future.leases.push(claim(&next));
+                    } else {
+                        next.action = Action::Defer(Block::AgingReservation);
+                    }
+                }
+                result.push(next);
+            }
+            result
+        }
+    }
+
+    #[test]
+    fn guard_tracks_backfill_across_ticks_and_honors_gates() {
+        let mut s = machine();
+        s.now_ms = AGING_MS;
+        s.max_workers = 4;
+        let mut large = build("old", "one", "");
+        large.request.needs.cpu_millis = 1500;
+        let mut small = Job {
+            ready_ms: s.now_ms,
+            project: "two",
+            ..job("small")
+        };
+        small.request.needs.cpu_millis = 500;
+        let held = Job {
+            state: State::Held,
+            ..job("held")
+        };
+        s.leases.push(Lease {
+            id: "prior",
+            request: job("prior").request,
+            expires_ms: 0,
+            interrupted: true,
+        });
+        let mut guard = Guard::default();
+        let actions = guard.decide(&s, &[large, held, small]);
+        assert_eq!(actions[0].action, Action::Skip(State::Held));
+        assert_eq!(actions[1].action, Action::Defer(Block::Cpu));
+        assert_eq!(actions[2].action, Action::Admit);
+        s.leases.push(Lease {
+            id: small.id,
+            request: small.request,
+            expires_ms: u64::MAX,
+            interrupted: false,
+        });
+        small.id = "later";
+        s.now_ms += 1;
+        assert_eq!(
+            guard.decide(&s, &[large, small])[1].action,
+            Action::Defer(Block::AgingReservation)
+        );
+        s.leases.remove(0);
+        assert_eq!(guard.decide(&s, &[large, small])[0].action, Action::Admit);
+        s.max_workers = 1;
+        assert!(guard
+            .decide(&s, &[large, small])
+            .iter()
+            .all(|d| d.action != Action::Admit));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Policy {
+        Fifo,
+        Frozen,
+        Guarded,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Trace {
+        Original,
+        Waves(u64),
+        Uneven,
+    }
+
+    // A separate holdout with staggered arrivals, asymmetric project volumes
+    // and variable service times. Tuples are (offset s, project, build, service s).
+    const UNEVEN: [(u64, &str, bool, u64); 7] = [
+        (0, "Council", true, 25),
+        (0, "Hearthwood", false, 10),
+        (5, "Council", false, 20),
+        (15, "Council", false, 10),
+        (35, "Hearthwood", true, 35),
+        (40, "Council", true, 15),
+        (55, "Hearthwood", false, 15),
+    ];
+
+    fn replay(trace: Trace, policy: Policy) {
+        let orig = trace == Trace::Original;
+        let n = match trace {
+            Trace::Original => 17,
+            Trace::Waves(_) => 80,
+            Trace::Uneven => UNEVEN.len() * 12,
+        };
+        // Alternate the leading project for simultaneous arrivals.
+        let names: Vec<_> = (0..n)
+            .map(|i| match trace {
+                Trace::Original if i == 16 => "wide".to_string(),
+                Trace::Waves(_) => format!(
+                    "{:03}-{}",
+                    i / 4,
+                    (i % 4) ^ if i / 4 % 2 == 1 { 2 } else { 0 }
+                ),
+                _ => format!("job-{i:03}"),
+            })
+            .collect();
+        let mut arrivals = Vec::new();
+        let mut durations = Map::new();
+        for (i, id) in names.iter().enumerate() {
+            let (ready, project, is_build, seconds) = match trace {
+                Trace::Original if i == 16 => (0, "build", false, 20),
+                Trace::Original => (
+                    i as u64 * 10,
+                    if i % 2 == 0 { "docs" } else { "check" },
+                    false,
+                    20,
+                ),
+                Trace::Waves(period) => (
+                    i as u64 / 4 * period,
+                    if i % 4 < 2 { "Council" } else { "Hearthwood" },
+                    i % 2 == 0,
+                    [20, 10, 30, 15][i % 4],
+                ),
+                Trace::Uneven => {
+                    let (offset, p, b, t) = UNEVEN[i % UNEVEN.len()];
+                    let cycle = i / UNEVEN.len();
+                    let start = (cycle / 3) * 210 + [0, 60, 145][cycle % 3];
+                    (start as u64 + offset, p, b, t)
+                }
+            };
+            let mut j = job(id);
+            j.project = project;
+            j.ready_ms = ready * 1000;
+            if orig {
+                if i == 16 {
+                    j.request.needs.cpu_millis = 2000;
+                }
+            } else {
+                j.critical_path_ms = seconds * 1000;
+                if is_build {
+                    j.request.needs.cpu_millis = if project == "Council" { 3000 } else { 3500 };
+                    j.request.needs.compile_slots = 1;
+                } else {
+                    j.request.needs.cpu_millis = 500;
+                    j.request.provider = Some(if project == "Council" { "p" } else { "q" });
+                }
+            }
+            arrivals.push(j);
+            durations.insert(id.as_str(), seconds * 1000);
+        }
+        let mut s = machine();
+        if orig {
+            s.leases.push(Lease {
+                id: "prior",
+                request: job("prior").request,
+                expires_ms: 10000,
+                interrupted: false,
+            });
+        } else {
+            s.devices.get_mut("").unwrap().capacity.cpu_millis = 4000;
+            s.max_workers = 3;
+            s.providers.insert("q", Some(1));
+        }
+        let mut guard = Guard::default();
+        let mut pending = vec![];
+        let mut waits: Map<&str, Vec<u64>> = Map::new();
+        let mut reasons = Map::new();
+        let mut seen = Set::new();
+        let mut finish = 0;
+        for t in (0..3000).step_by(if orig { 10 } else { 5 }) {
+            s.now_ms = t * 1000;
+            s.leases.retain(|l| l.expires_ms > s.now_ms);
+            pending.extend(arrivals.iter().filter(|j| j.ready_ms == s.now_ms).copied());
+            if pending.is_empty() {
+                continue;
+            }
+            let decisions = match policy {
+                Policy::Fifo => plan(&s, &pending, false).decisions,
+                Policy::Frozen => allocate(&s, &pending).decisions,
+                Policy::Guarded => guard.decide(&s, &pending),
+            };
+            assert_eq!(decisions.len(), pending.len());
+            for d in decisions {
+                match d.action {
+                    Action::Admit => {
+                        let j = pending.remove(pending.iter().position(|j| j.id == d.id).unwrap());
+                        assert!(seen.insert(j.id));
+                        assert_eq!(d.wait_ms, s.now_ms - j.ready_ms);
+                        for group in [
+                            "all",
+                            j.project,
+                            if orig {
+                                "untyped"
+                            } else if j.request.needs.compile_slots > 0 {
+                                "builds"
+                            } else {
+                                "reasoning"
+                            },
+                        ] {
+                            waits.entry(group).or_default().push(d.wait_ms / 1000);
+                        }
+                        let end = s.now_ms + durations[j.id];
+                        finish = finish.max(end / 1000);
+                        s.leases.push(Lease {
+                            id: j.id,
+                            request: j.request,
+                            expires_ms: end,
+                            interrupted: false,
+                        });
+                    }
+                    Action::Defer(reason) => *reasons.entry(reason).or_insert(0usize) += 1,
+                    _ => unreachable!(),
+                }
+            }
+            assert!(s.leases.len() <= s.max_workers);
+            assert!(
+                s.leases
+                    .iter()
+                    .map(|l| l.request.needs.cpu_millis)
+                    .sum::<u64>()
+                    <= s.devices[""].capacity.cpu_millis
+            );
+            assert!(
+                s.leases
+                    .iter()
+                    .map(|l| l.request.needs.compile_slots)
+                    .sum::<u64>()
+                    <= 1
+            );
+            for p in ["p", "q"] {
+                assert!(
+                    s.leases
+                        .iter()
+                        .filter(|l| l.request.provider == Some(p))
+                        .count()
+                        <= 1
+                );
+            }
+        }
+        assert_eq!(seen.len(), n);
+        let events = reasons.values().sum::<usize>();
+        println!(
+            "{trace:?} {policy:?} end={finish} rate={:.2} defer={events}/{} {reasons:?}",
+            n as f64 * 3600. / finish as f64,
+            events + n
+        );
+        // Pin the observed regression for this experiment, including the holdout.
+        // Both alternatives still delay reasoning with no throughput gain.
+        if matches!(trace, Trace::Waves(40) | Trace::Uneven) {
+            let long = waits["reasoning"].iter().filter(|&&w| w >= 30).count();
+            let uneven = trace == Trace::Uneven;
+            let expected = match policy {
+                Policy::Fifo => 0,
+                Policy::Frozen => {
+                    if uneven {
+                        21
+                    } else {
+                        29
+                    }
+                }
+                Policy::Guarded => {
+                    if uneven {
+                        7
+                    } else {
+                        5
+                    }
+                }
+            };
+            assert_eq!(long, expected);
+            assert_eq!(finish, if uneven { 910 } else { 1000 });
+        }
+        if orig && policy == Policy::Guarded {
+            assert_eq!(waits["build"], [40]);
+        }
+        for (k, mut v) in waits {
+            v.sort_unstable();
+            let n = v.len();
+            println!(
+                "{k} n={n} med={} p95={} max={} >=30={}",
+                (v[(n - 1) / 2] + v[n / 2]) as f64 / 2.,
+                v[(95 * n).div_ceil(100) - 1],
+                v[n - 1],
+                v.iter().filter(|&&w| w >= 30).count()
+            );
+        }
+    }
+
+    #[test]
+    fn compare_fifo_frozen_and_guarded() {
+        for trace in [
+            Trace::Original,
+            Trace::Waves(60),
+            Trace::Waves(50),
+            Trace::Waves(40),
+            Trace::Uneven,
+        ] {
+            for policy in [Policy::Fifo, Policy::Frozen, Policy::Guarded] {
+                replay(trace, policy);
+            }
+        }
+    }
 }
