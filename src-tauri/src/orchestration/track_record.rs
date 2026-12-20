@@ -74,7 +74,7 @@ fn record(c: &Connection, id: &str, project: &str, started: Option<i64>, now: i6
     let Some(model) = model else {
         return Ok(());
     };
-    if body["provider"].as_str().is_some_and(|p| p != provider) {
+    if body["mixed"] == true || body["provider"].as_str().is_some_and(|p| p != provider) {
         return Ok(());
     }
     let facts: Value = c
@@ -107,7 +107,8 @@ fn record(c: &Connection, id: &str, project: &str, started: Option<i64>, now: i6
             account,
             provider,
             model,
-            body["effort"].as_str(),
+            // What the provider reported beats what was asked; unknown stays unknown.
+            body["confirmed_effort"].as_str().or(body["effort"].as_str()),
             body["speed"].as_str().unwrap_or("standard"),
             text("task_kind"),
             text("stage"),
@@ -145,18 +146,16 @@ pub(crate) fn history(c: &Connection, project: &str, input: &Value, now: i64) ->
     }
     let mut out = Vec::new();
     for ((model, effort, speed), samples) in groups {
+        // The policy would count a run of unknown effort as evidence for every
+        // effort, so it could neither rank nor raise one fairly. Leave it out.
+        let Some(effort) = effort else { continue };
         if samples.len() < MIN_SAMPLES {
             continue;
         }
         for (first_pass, corrections) in samples {
-            let mut row = json!({"provider":provider, "model":model, "task_kind":kind,
-                "speed":speed, "elapsed_ms":first_pass, "corrections":corrections,
-                "accepted":true});
-            // A run on the CLI's own effort matches any effort, as it would in the policy.
-            if let Some(e) = &effort {
-                row["effort"] = json!(e);
-            }
-            out.push(row);
+            out.push(json!({"provider":provider, "model":model, "task_kind":kind,
+                "effort":effort, "speed":speed, "elapsed_ms":first_pass,
+                "corrections":corrections, "accepted":true}));
         }
     }
     Ok(Value::Array(out))
@@ -243,6 +242,32 @@ mod tests {
         record(&c, "x", "p", None, NOW).unwrap();
         let n: i64 = c.query_row("SELECT count(*) FROM orchestration_outcomes", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn switched_runs_are_skipped_and_confirmed_effort_wins() {
+        let c = db();
+        let run = |body: Value| {
+            c.execute("INSERT OR REPLACE INTO orchestration_runs VALUES('w',1,'p','acct','codex',?1)",
+                [body.to_string()]).unwrap();
+            c.execute("DELETE FROM orchestration_outcomes", []).unwrap();
+            record(&c, "w", "p", Some(NOW - 100_000), NOW).unwrap();
+            c.query_row("SELECT effort FROM orchestration_outcomes", [], |r| r.get::<_, Option<String>>(0))
+                .optional().unwrap()
+        };
+        let body = json!({"provider":"codex","requested_model":"a","effort":null,
+            "confirmed_effort":"high"});
+        assert_eq!(run(body.clone()), Some(Some("high".into())));
+        let mut mixed = body;
+        mixed["mixed"] = json!(true);
+        assert_eq!(run(mixed), None);
+        // Unknown effort is recorded but never offered to the policy.
+        assert_eq!(run(json!({"provider":"codex","requested_model":"a"})), Some(None));
+        for i in 0..3 {
+            c.execute("INSERT INTO orchestration_outcomes VALUES(?1,'p','acct','codex','a',NULL,
+                'standard','coding','',1000,0,?2)", params![format!("u{i}"), NOW]).unwrap();
+        }
+        assert_eq!(request(&c)["history"], json!([]));
     }
 
     #[test]

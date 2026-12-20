@@ -63,7 +63,22 @@ pub(crate) fn begin_in(
             |r| r.get(0),
         )?
     };
-    let body = json!({"thread_id":id,"project_id":project,"provider":account.kind.as_str(),"account_id":account.id,"generation":g,"requested_model":model,"confirmed_model":null,"effort":effort,"speed":"standard","reason":if model.is_some(){"Explicit request"}else{"CLI default"}});
+    let mut body = json!({"thread_id":id,"project_id":project,"provider":account.kind.as_str(),"account_id":account.id,"generation":g,"requested_model":model,"confirmed_model":null,"effort":effort,"speed":"standard","reason":if model.is_some(){"Explicit request"}else{"CLI default"}});
+    // This row replaces the previous run's. Remember a change of provider, model
+    // or effort so the thread's outcome is never credited to the last one alone.
+    let previous: Option<String> = c
+        .query_row("SELECT body FROM orchestration_runs WHERE id=?", [id], |r| r.get(0))
+        .optional()?;
+    if let Some(previous) = previous {
+        let p: Value = serde_json::from_str(&previous).unwrap_or_default();
+        if p["mixed"] == true
+            || ["provider", "requested_model", "effort"]
+                .iter()
+                .any(|k| p[*k] != body[*k])
+        {
+            body["mixed"] = json!(true);
+        }
+    }
     c.execute(
         "INSERT OR REPLACE INTO orchestration_runs VALUES(?,?,?,?,?,?)",
         params![
@@ -441,6 +456,24 @@ fn insert_usage(c: &rusqlite::Connection, account: &str, u: &Value) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_changed_model_or_effort_marks_the_run_mixed_for_good() {
+        let st = Store::in_memory().unwrap();
+        let a = st.add_account(BackendKind::Codex, "fake", None).unwrap();
+        let mixed = |model: &str, effort: &str| {
+            begin(&st, "w", None, &a, None, Some(model), Some(effort)).unwrap();
+            st.conn().query_row("SELECT json_extract(body,'$.mixed') FROM orchestration_runs WHERE id='w'",
+                [], |r| r.get::<_, Option<bool>>(0)).unwrap() == Some(true)
+        };
+        assert!(!mixed("m", "high"));
+        assert!(!mixed("m", "high"), "a resume on the same route stays attributable");
+        assert!(mixed("m", "medium"));
+        assert!(mixed("m", "medium"), "once mixed, always mixed");
+        st.conn().execute("DELETE FROM orchestration_runs", []).unwrap();
+        assert!(!mixed("m", "high"));
+        assert!(mixed("n", "high"));
+    }
+
     #[test]
     fn fake_transport_keeps_confirmation_separate_and_rejects_old_events() {
         let st = Store::in_memory().unwrap();

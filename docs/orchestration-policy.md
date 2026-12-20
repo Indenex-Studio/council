@@ -180,7 +180,9 @@ and effort it ran, its first pass (start to first review, or to done when
 unreviewed) as `elapsed_ms`, and its failed reviews as `corrections`. Rows are
 scoped to the project, provider, task kind and stage, kept for 30 days, at most
 the newest 20 per model, effort and speed, and a group with fewer than three is
-withheld. They are never scoped to an account, so accounts share what was
+withheld. A thread whose provider, model or effort changed between runs is
+not recorded, the provider's confirmed effort beats the requested one, and
+runs of unknown effort are never offered. They are never scoped to an account, so accounts share what was
 learned; capacity still comes from usage.
 
 With at least three matching samples at the automatically chosen effort and at
