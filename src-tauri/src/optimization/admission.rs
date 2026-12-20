@@ -7,13 +7,12 @@ use crate::{
     store::{Store, Thread},
 };
 use anyhow::{ensure, Context, Result};
-use queue::{Attempt, Eligibility, Entry, Observation, Task};
+pub(crate) use queue::PAGE_SIZE;
+use queue::{Attempt, Eligibility, Entry, Observation, Phase, Task, MAX_CONTEXT};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-
-const MAX_CONTEXT: usize = 256;
 
 pub(super) fn init(store: &Store) -> Result<()> {
     let c = store.conn();
@@ -24,8 +23,6 @@ pub(super) fn init(store: &Store) -> Result<()> {
             project TEXT NOT NULL, revision TEXT NOT NULL,
             attempt INTEGER NOT NULL, generation INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS optimization_work_reserved
-            ON optimization_work_queue(seq) WHERE phase NOT IN ('queued','done');
         CREATE TABLE IF NOT EXISTS optimization_result (
             id TEXT PRIMARY KEY REFERENCES optimization_dispatch(id) ON DELETE CASCADE,
             project TEXT NOT NULL, owner TEXT NOT NULL, attempt INTEGER NOT NULL,
@@ -63,11 +60,91 @@ pub(super) fn revision(t: &Thread, facts: &Value) -> String {
 }
 
 fn enrolled(store: &Store, project: &str, id: &str) -> Result<bool> {
-    Ok(store.conn().query_row(
-        "SELECT EXISTS(SELECT 1 FROM optimization_work_queue WHERE project=? AND id=?)",
-        params![project, id],
-        |r| r.get(0),
-    )?)
+    Ok(queue::lookup(&store.conn(), project, id)?.is_some())
+}
+
+/// The two positions belong to one FIFO pass. A held or deleted thread still
+/// consumes its place in the page. A slot release can revisit the head without
+/// resetting heartbeat progress.
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(crate) struct Cursor {
+    legacy: Option<(i64, i64)>,
+    enrolled: Option<i64>,
+}
+
+pub(crate) struct Selection {
+    pub worker: Option<Thread>,
+    pub entry: Option<Entry>,
+    pub after: Cursor,
+}
+
+/// Merge waiting pre-upgrade workers with the durable FIFO. Preserve T222's
+/// sequence order even when an abandoned unsent claim moves to the tail.
+pub(crate) fn page(store: &Store, mut cursor: Cursor, enabled: bool) -> Result<Vec<Selection>> {
+    let limit = if enabled { PAGE_SIZE as i64 } else { -1 };
+    let legacy = store.queued_page(cursor.legacy, limit, enabled)?;
+    let mut legacy = legacy.into_iter().peekable();
+    let mut selected = Vec::new();
+    if enabled {
+        let mut c = store.conn();
+        let tx = c.transaction()?;
+        let page = queue::queued_page(&tx, cursor.enrolled)?;
+        for entry in page.entries {
+            // Page.next alone would skip untouched rows at the eight-start
+            // stop or when legacy workers take part of the page.
+            let (seq, row): (i64, Option<i64>) = tx.query_row(
+                "SELECT q.seq,t.rowid FROM optimization_work_queue q
+                 LEFT JOIN threads t ON t.id=q.id AND t.project_id=q.project
+                    AND t.status='queued' AND t.kind='worker' AND t.generation=0
+                    AND t.session_id IS NULL AND (t.cloud=1 OR NOT EXISTS
+                        (SELECT 1 FROM orchestration_runs r WHERE r.id=t.id))
+                 WHERE q.project=? AND q.id=?",
+                params![entry.task.project, entry.task.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let worker = if let Some(row) = row {
+                let t = Store::thread_in(&tx, &entry.task.id)?;
+                let key = (t.updated_at.unwrap_or_default(), row);
+                while let Some((r, older)) =
+                    legacy.next_if(|(r, v)| (v.updated_at.unwrap_or_default(), *r) < key)
+                {
+                    cursor.legacy = Some((older.updated_at.unwrap_or_default(), r));
+                    selected.push(Selection {
+                        worker: Some(older),
+                        entry: None,
+                        after: cursor,
+                    });
+                    if selected.len() == PAGE_SIZE {
+                        return Ok(selected);
+                    }
+                }
+                Some(t)
+            } else {
+                None
+            };
+            cursor.enrolled = Some(seq);
+            selected.push(Selection {
+                worker,
+                entry: Some(entry),
+                after: cursor,
+            });
+            if selected.len() == PAGE_SIZE {
+                return Ok(selected);
+            }
+        }
+    }
+    for (row, worker) in legacy {
+        cursor.legacy = Some((worker.updated_at.unwrap_or_default(), row));
+        selected.push(Selection {
+            worker: Some(worker),
+            entry: None,
+            after: cursor,
+        });
+        if enabled && selected.len() == PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(selected)
 }
 
 /// Direct launches and pre-upgrade parents stay external. Their edges
@@ -215,6 +292,15 @@ impl queue::Host for Host {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ContextLimit;
+impl std::fmt::Display for ContextLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Queue held: candidate, prerequisites and reservations exceed the {MAX_CONTEXT}-entry limit")
+    }
+}
+impl std::error::Error for ContextLimit {}
+
 fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
     let t = st.store.thread(&selected.id)?;
     ensure!(
@@ -244,7 +330,10 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
         None,
     )?;
     let input = dispatch::planner_input(st, &t)?.unwrap_or_default();
-    let revision = revision(&t, &dispatch::facts(&st.store, &t.id)?);
+    let facts = dispatch::facts(&st.store, &t.id)?;
+    let revision = revision(&t, &facts);
+    let parents = facts["dependencies"].as_array().map_or(0, Vec::len);
+    ensure!(parents < MAX_CONTEXT, ContextLimit);
     let free_slots = if t.cloud {
         usize::MAX
     } else {
@@ -259,12 +348,13 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
             OR (t.cloud=1 AND q.phase IN ('uncertain','running','launch_unknown','worker_missing') AND t.status IN ('failed','stopped'))
          FROM optimization_work_queue q INDEXED BY optimization_work_reserved
          LEFT JOIN threads t ON t.id=q.id AND t.project_id=q.project
-         WHERE q.phase NOT IN ('queued','done') ORDER BY q.seq LIMIT ?"
-    )?.query_map([MAX_CONTEXT + 1], |r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?, r.get::<_,bool>(2)?)))?
+         WHERE q.phase NOT IN ('queued','done') AND NOT (q.project=? AND q.id=?)
+         ORDER BY q.seq LIMIT ?"
+    )?.query_map(params![t.project_id, t.id, MAX_CONTEXT - parents], |r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?, r.get::<_,bool>(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(
-        reservations.len() <= MAX_CONTEXT,
-        "Too many outstanding reservations"
+        1 + parents + reservations.len() <= MAX_CONTEXT,
+        ContextLimit
     );
     let unregistered = reservations
         .into_iter()
@@ -281,15 +371,20 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
 
 // A billing change after a crash must never turn uncertain delivery into
 // a definitive setup failure. The actual claim repeats this check.
-pub(crate) fn can_preflight(st: &AppState, t: &Thread) -> Result<bool> {
-    Ok(st.store.conn().query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM optimization_work_queue WHERE project=? AND id=? AND phase!='queued')",
-        params![t.project_id,t.id], |r| r.get(0))?)
+pub(crate) fn can_preflight(st: &AppState, t: &Thread, selected: Option<&Entry>) -> Result<bool> {
+    let current = queue::lookup(&st.store.conn(), &t.project_id, &t.id)?;
+    Ok(current.as_ref() == selected && current.map_or(true, |e| e.phase == Phase::Queued))
+}
+
+#[cfg(test)]
+pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
+    let candidate = queue::lookup(&st.store.conn(), &t.project_id, &t.id)?;
+    claim_selected(st, t, candidate.as_ref())
 }
 
 /// Called under queue_lock. A disabled host may still run ordinary T208
 /// launches, but must never bypass an outstanding durable reservation.
-pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
+pub(crate) fn claim_selected(st: &AppState, t: &Thread, selected: Option<&Entry>) -> Result<bool> {
     let store = &st.store;
     if st.settings().heartbeat_minutes == 0 {
         let c = store.conn();
@@ -298,28 +393,22 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
             [],
             |r| r.get(0),
         )?;
-        return Ok(!installed
-            || !c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM optimization_work_queue WHERE project=? AND id=?)",
-                params![t.project_id, t.id],
-                |r| r.get::<_, bool>(0),
-            )?);
+        return Ok(selected.is_none()
+            && (!installed || queue::lookup(&c, &t.project_id, &t.id)?.is_none()));
     }
-    // Enqueue validates the whole project graph. Do that only on initial
-    // submission. Pre-upgrade rows retain their native T208 generation and
-    // unsent-launch fences, without manufacturing a historical attempt.
-    if !enrolled(store, &t.project_id, &t.id)? {
-        return Ok(true);
-    }
-    if !can_preflight(st, t)? {
+    if !can_preflight(st, t, selected)? {
         return Ok(false);
     }
+    let Some(selected) = selected else {
+        // A pre-upgrade worker retains its original T208 guards.
+        return Ok(true);
+    };
     let facts = dispatch::facts(store, &t.id)?;
     let parents = facts["dependencies"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    ensure!(parents.len() < MAX_CONTEXT, "Queue context too large");
+    ensure!(parents.len() < MAX_CONTEXT, ContextLimit);
     for dep in parents {
         let parent = store.thread(dep.as_str().context("Invalid prerequisite")?)?;
         ensure!(
@@ -337,7 +426,7 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
     let attempt = {
         let mut c = store.conn();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let Some(entry) = queue::claim_next_in(&tx, &host)? else {
+        let Some(entry) = queue::claim_candidate_in(&tx, selected, &host)? else {
             return Ok(false);
         };
         let attempt = entry.attempt();
@@ -361,7 +450,29 @@ pub(crate) fn claim(st: &AppState, t: &Thread) -> Result<bool> {
     };
     let prepared = (|| -> Result<bool> {
         let fresh = evidence(st, t)?;
-        queue::begin_launch(&mut store.conn(), &attempt, &fresh)
+        let mut c = store.conn();
+        // Verify both generations. The queue counts reservations, whereas
+        // the thread counts registrations. Keep the store locked until the
+        // exact send right has been consumed.
+        let matches: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM optimization_dispatch d
+             JOIN threads t ON t.id=d.id AND t.project_id=d.project
+             WHERE d.project=? AND d.id=? AND d.revision=? AND d.attempt=? AND d.generation=?
+                AND t.kind='worker' AND t.status='queued' AND t.generation=?
+                AND t.account_id=? AND t.session_id IS NULL)",
+            params![
+                attempt.project,
+                attempt.id,
+                attempt.input_revision,
+                attempt.generation,
+                generation,
+                t.generation,
+                t.account_id
+            ],
+            |r| r.get(0),
+        )?;
+        ensure!(matches, "Worker generation or assignment changed");
+        queue::begin_launch_candidate(&mut c, &attempt, &fresh)
     })();
     if !matches!(prepared, Ok(true)) {
         // Only an unsent reservation can be released by this observation.
@@ -376,20 +487,33 @@ pub(crate) fn recover(st: &AppState) -> Result<()> {
     if st.settings().heartbeat_minutes == 0 {
         return Ok(());
     }
+    let mut after = st.recovery_after.lock().unwrap_or_else(|p| p.into_inner());
     let mut c = st.store.conn();
-    let pending = c.prepare(
-        "SELECT q.project,q.id,json_extract(q.definition,'$.input_revision'),q.generation,q.phase
-         FROM optimization_work_queue q INDEXED BY optimization_work_reserved
-         JOIN threads t ON t.id=q.id AND t.project_id=q.project
-         WHERE q.phase NOT IN ('queued','done') AND (
-           (t.status='queued' AND q.phase IN ('unsent','uncertain'))
-           OR (t.cloud=1 AND t.status IN ('failed','stopped') AND q.phase IN ('uncertain','running')
-               AND coalesce(json_extract(t.cloud_monitor,'$.state'),'')!='failed'))
-         ORDER BY q.seq LIMIT 32"
-    )?.query_map([], |r| Ok((Attempt {project:r.get(0)?,id:r.get(1)?,input_revision:r.get(2)?,generation:r.get(3)?},r.get::<_,String>(4)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (attempt, phase) in pending {
-        let observation = if phase == "unsent" {
+    let page = queue::entries_page(&c, *after)?;
+    for entry in page.entries {
+        if !matches!(
+            entry.phase,
+            Phase::Unsent | Phase::Uncertain | Phase::Running
+        ) {
+            continue;
+        }
+        let Some(t) = Store::thread_in(&c, &entry.task.id).optional()? else {
+            continue;
+        };
+        let interrupted = t.cloud
+            && matches!(t.status.as_str(), "failed" | "stopped")
+            && !t
+                .cloud_monitor
+                .as_ref()
+                .is_some_and(|m| m.state == "failed");
+        if t.project_id != entry.task.project
+            || !(t.status == "queued" && matches!(entry.phase, Phase::Unsent | Phase::Uncertain)
+                || interrupted && matches!(entry.phase, Phase::Uncertain | Phase::Running))
+        {
+            continue;
+        }
+        let attempt = entry.attempt();
+        let observation = if entry.phase == Phase::Unsent {
             Observation::AbandonedUnsent
         } else {
             // The interruption sweep runs before AppState exists. Save the
@@ -399,6 +523,7 @@ pub(crate) fn recover(st: &AppState) -> Result<()> {
         };
         queue::reconcile(&mut c, &attempt, observation)?;
     }
+    *after = page.next;
     Ok(())
 }
 

@@ -5,7 +5,6 @@ use crate::optimization::admission;
 use serde_json::json;
 use std::sync::Arc;
 
-const PAGE: i64 = 32;
 const STARTS: usize = 8;
 
 /// Startup and slot releases always start with the oldest waiter.
@@ -65,32 +64,31 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
     if heartbeat && admission::recover(st).is_err() {
         return;
     }
-    // With heartbeat disabled there is no continuation. Preserve the original
-    // startup/release pass in that case.
-    let limit = if enabled { PAGE } else { -1 };
-    let after = if heartbeat { *cursor } else { None };
-    let Ok(page) = st.store.queued_page(after, limit) else {
+    let after = if heartbeat {
+        *cursor
+    } else {
+        Default::default()
+    };
+    let Ok(page) = admission::page(&st.store, after, enabled) else {
         return;
     };
     let mut remaining = STARTS;
-    // Ordinary release scans revisit the head for FIFO, but must not erase
-    // the heartbeat's progress through a long prefix of held assignments.
-    let advance = heartbeat || cursor.is_none();
-    if advance {
-        *cursor = None;
-    }
-    let has_more = page.len() == PAGE as usize;
-    for (row, t) in page {
-        if advance && enabled && has_more {
-            *cursor = Some((t.updated_at.unwrap_or_default(), row));
-        }
+    let mut reported_limit = false;
+    // Ordinary releases revisit the head without losing heartbeat progress.
+    let advance = enabled && (heartbeat || *cursor == Default::default());
+    let full = page.len() == admission::PAGE_SIZE;
+    let mut next = Default::default();
+    for selection in page {
+        next = selection.after;
+        let Some(t) = selection.worker else { continue };
+        let selected = selection.entry.as_ref();
         // Replan after every reservation, including those made by another
         // project. The launch paths revalidate placement, billing and generation.
         if eligible(st, &t) {
             // Preserve T208's definitive local preflight failure path. No
             // external launch is possible on a rejected route.
             if !t.cloud && enabled {
-                if !matches!(admission::can_preflight(st, &t), Ok(true)) {
+                if !matches!(admission::can_preflight(st, &t, selected), Ok(true)) {
                     continue;
                 }
                 let Some(a) = t
@@ -115,8 +113,17 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
             }
             {
                 let registry = st.workers.lock().await;
-                if registry.contains_key(&t.id) || !matches!(admission::claim(st, &t), Ok(true)) {
+                if registry.contains_key(&t.id) {
                     continue;
+                }
+                match admission::claim_selected(st, &t, selected) {
+                    Ok(true) => {}
+                    Err(e) if e.is::<admission::ContextLimit>() && !reported_limit => {
+                        eprintln!("council: {e}");
+                        reported_limit = true;
+                        continue;
+                    }
+                    _ => continue,
                 }
             }
             if t.cloud {
@@ -126,13 +133,16 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) {
             }
             remaining = remaining.saturating_sub(1);
             if enabled && remaining == 0 {
-                // New capacity could make an older skipped row eligible.
-                if advance {
-                    *cursor = None;
-                }
                 break;
             }
         }
+    }
+    if advance {
+        *cursor = if full || remaining == 0 {
+            next
+        } else {
+            Default::default()
+        };
     }
 }
 

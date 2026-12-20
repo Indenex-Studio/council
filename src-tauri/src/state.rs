@@ -43,7 +43,8 @@ pub struct AppState {
     /// Threads that were running when Council last closed (resumed at start-up when the user asks).
     pub interrupted: Mutex<Vec<String>>,
     /// Serializes admission. A heartbeat can continue past a page of held workers.
-    pub queue_lock: tokio::sync::Mutex<Option<(i64, i64)>>,
+    pub(crate) queue_lock: tokio::sync::Mutex<crate::optimization::admission::Cursor>,
+    pub(crate) recovery_after: Mutex<Option<i64>>,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
     pub selftest: Option<String>,
 }
@@ -75,6 +76,7 @@ impl AppState {
             notice_timers: Default::default(),
             interrupted: Default::default(),
             queue_lock: Default::default(),
+            recovery_after: Default::default(),
             selftest: crate::selftest::mode(),
         }
     }

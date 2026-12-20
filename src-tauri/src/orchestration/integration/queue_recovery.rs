@@ -342,6 +342,110 @@ async fn heartbeat_continues_past_held_page() {
 }
 
 #[tokio::test]
+async fn recovery_pages_past_held_history_before_classifying_uncertain_delivery() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let blocked = worker_row(&st, &projects[0], &account);
+    for _ in 0..admission::PAGE_SIZE {
+        dependent(&st, &blocked).await;
+    }
+    let parent = worker_row(&st, &projects[1], &account);
+    let child = dependent(&st, &parent).await;
+    st.store.mark_worker_done(&parent.id, 0).unwrap();
+    assert!(admission::claim(&st, &st.store.thread(&child).unwrap()).unwrap());
+    for expected in ["uncertain", "launch_unknown", "launch_unknown"] {
+        heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), false).await;
+        let phase: String = st
+            .store
+            .conn()
+            .query_row(
+                "SELECT phase FROM optimization_work_queue WHERE id=?",
+                [&child],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, expected);
+        assert_eq!(st.store.thread(&child).unwrap().generation, 0);
+        assert!(st.workers.lock().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn changed_worker_or_binding_abandons_only_the_unsent_attempt() {
+    for table in ["threads", "optimization_dispatch"] {
+        let root = tempfile::tempdir().unwrap();
+        let (st, projects, account) = host(root.path());
+        let parent = worker_row(&st, &projects[0], &account);
+        let child = dependent(&st, &parent).await;
+        let later = dependent(&st, &parent).await;
+        st.store.mark_worker_done(&parent.id, 0).unwrap();
+        let page = admission::page(&st.store, Default::default(), true).unwrap();
+        let selected = &page[0];
+        let t = selected.worker.as_ref().unwrap();
+        assert_eq!(t.id, child);
+        st.store
+            .conn()
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER change_generation AFTER INSERT ON optimization_dispatch
+             BEGIN UPDATE {table} SET generation=generation+1 WHERE id=NEW.id; END;"
+            ))
+            .unwrap();
+        assert!(admission::claim_selected(&st, t, selected.entry.as_ref()).is_err());
+        let phase: (String, i64) = st
+            .store
+            .conn()
+            .query_row(
+                "SELECT phase,generation FROM optimization_work_queue WHERE id=?",
+                [&child],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(phase, ("queued".into(), 1));
+        assert!(!admission::claim_selected(&st, t, selected.entry.as_ref()).unwrap());
+        let next = admission::page(&st.store, Default::default(), true).unwrap();
+        assert_eq!(
+            next[0].worker.as_ref().unwrap().id,
+            later,
+            "requeue at tail"
+        );
+        assert!(st.workers.lock().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn candidate_counts_once_at_the_256_entry_limit_and_refuses_overflow() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let t = queued_web(&st, &projects[0], &account, "fixture/limit");
+    // No provider or live workers. Populate independent reservation evidence.
+    st.store
+        .conn()
+        .execute(
+            "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<256)
+         INSERT INTO optimization_work_queue(project,id,definition,generation,phase,starts)
+         SELECT ?1,'held-'||n,json_set(q.definition,'$.id','held-'||n,'$.project',?1),1,'running',1
+         FROM rows CROSS JOIN optimization_work_queue q WHERE q.id=?2",
+            [&projects[1], &t.id],
+        )
+        .unwrap();
+    let error = admission::claim(&st, &t).unwrap_err();
+    assert!(error.is::<admission::ContextLimit>() && error.to_string().contains("256"));
+    let unchanged: bool = st.store.conn().query_row(
+        "SELECT phase='queued' AND generation=0 AND NOT EXISTS(SELECT 1 FROM optimization_dispatch)
+         FROM optimization_work_queue WHERE id=?", [&t.id], |r| r.get(0)).unwrap();
+    assert!(unchanged);
+    st.store
+        .conn()
+        .execute(
+            "DELETE FROM optimization_work_queue WHERE id='held-256'",
+            [],
+        )
+        .unwrap();
+    assert!(admission::claim(&st, &t).unwrap());
+    assert!(!admission::claim(&st, &t).unwrap());
+}
+
+#[tokio::test]
 async fn committed_done_reaches_dispatch_without_a_coordinator_reply() {
     let root = tempfile::tempdir().unwrap();
     let (st, projects, account) = host(root.path());

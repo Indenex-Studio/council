@@ -37,6 +37,22 @@
 //!    dispatcher.
 //! 5. To disable, stop claiming and reconcile outstanding attempts. Leave
 //!    the table intact. Never feed unresolved work to a second dispatcher.
+//!
+//! # Bounded admission for T226
+//!
+//! Use [entries_page] for recovery. For dispatch scan [queued_page] or use
+//! [lookup] for a worker selected by the host FIFO. Under the registry lock
+//! verify the host's worker generation and route, then [claim_candidate_in]
+//! and persist the worker-to-attempt mapping together. Recheck live evidence
+//! at [begin_launch_candidate]. Queue generation counts reservations. Worker
+//! generation belongs to the host and may change on monitor reconnect.
+//!
+//! Page reads return up to 32 rows. Keyed admission uses [MAX_CONTEXT] rows
+//! including the candidate, direct prerequisites and all live reservations.
+//! Limits count rows, not bytes or work done by host callbacks. [entries],
+//! [inspect], [claim_next], [claim_next_in] and [begin_launch] still read the
+//! full inventory. [enqueue] validates each changed project's entire graph.
+//! Keep those global calls off a bounded heartbeat or recovery pass.
 
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
@@ -129,7 +145,11 @@ pub fn init(db: &Connection) -> Result<()> {
             phase TEXT NOT NULL DEFAULT 'queued',
             starts INTEGER NOT NULL DEFAULT 0 CHECK(starts BETWEEN 0 AND generation),
             UNIQUE(project, id)
-        ) STRICT;",
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS optimization_work_queued
+            ON optimization_work_queue(seq) WHERE phase='queued';
+        CREATE INDEX IF NOT EXISTS optimization_work_reserved
+            ON optimization_work_queue(seq) WHERE phase NOT IN ('queued','done');",
     )?;
     Ok(())
 }
@@ -273,7 +293,59 @@ fn entry(row: &rusqlite::Row<'_>) -> Result<Entry> {
 }
 
 const SELECT: &str =
-    "SELECT definition,project,id,generation,phase,starts FROM optimization_work_queue";
+    "SELECT definition,project,id,generation,phase,starts,seq FROM optimization_work_queue";
+
+/// One FIFO page. Pass `next` as the next call's `after`, including when
+/// every row was held. A full final page can be followed by an empty one.
+/// The cursor is a queue position, never a generation or an event sequence.
+pub struct Page {
+    pub entries: Vec<Entry>,
+    pub next: Option<i64>,
+}
+
+pub const PAGE_SIZE: usize = 32;
+
+/// Read a bounded slice of every phase, including uncertain reservations.
+/// For a stable recovery inventory read pages within one SQLite snapshot.
+/// Restart at None on a new pass. Requeues move to the tail.
+pub fn entries_page(db: &Connection, after: Option<i64>) -> Result<Page> {
+    page(db, after, false)
+}
+
+/// Scan only queued workers. Host holds are dynamic, so these are candidates,
+/// never send rights. Use [claim_candidate_in] for the actual eligibility check.
+pub fn queued_page(db: &Connection, after: Option<i64>) -> Result<Page> {
+    page(db, after, true)
+}
+
+fn page(db: &Connection, after: Option<i64>, queued: bool) -> Result<Page> {
+    let filter = if queued {
+        "INDEXED BY optimization_work_queued WHERE phase='queued' AND"
+    } else {
+        "WHERE"
+    };
+    let mut stmt = db.prepare(&format!(
+        "{SELECT} {filter} seq>? ORDER BY seq LIMIT {PAGE_SIZE}"
+    ))?;
+    let mut rows = stmt.query([after.unwrap_or(0)])?;
+    let mut entries = Vec::new();
+    let mut next = None;
+    while let Some(row) = rows.next()? {
+        entries.push(entry(row)?);
+        if entries.len() == PAGE_SIZE {
+            next = Some(row.get(6)?);
+        }
+    }
+    Ok(Page { entries, next })
+}
+
+/// Indexed point lookup for a host that already paged its own worker table.
+/// Use the stable worker ID in this project, never the display number.
+pub fn lookup(db: &Connection, project: &str, id: &str) -> Result<Option<Entry>> {
+    let mut stmt = db.prepare(&format!("{SELECT} WHERE project=? AND id=?"))?;
+    let mut rows = stmt.query([project, id])?;
+    rows.next()?.map(entry).transpose()
+}
 
 /// Durable state in FIFO order, including every live reservation. Requeued
 /// attempts move to the tail, behind other projects already waiting.
@@ -328,11 +400,17 @@ pub struct Eligibility {
 pub trait Host {
     fn known_owner(&self, project: &str, owner: &str) -> bool;
 
+    /// The bounded path supplies the candidate, its done parents and every
+    /// reservation across projects. Count each exactly once. The host still
+    /// owns external capacity, worker identity and worker generation checks.
     fn eligibility(&self, candidate: &Entry, queue: &[Entry]) -> Option<Eligibility>;
 
     /// Set `snapshot["tasks"] = Value::Array(tasks)` on this project's
     /// current T191 limits and external reservations, then return
     /// `orchestration::planner::plan(&snapshot)` unchanged. Do not cache waves.
+    /// For a single candidate, retain external dependencies and merge every
+    /// project reservation, including cloud and uncertain launches. Deduplicate
+    /// only confirmed matches with the host's live inventory.
     fn plan(&self, project: &str, tasks: Vec<Value>) -> Value;
 }
 
@@ -515,6 +593,96 @@ pub fn claim_next_in(tx: &Transaction<'_>, host: &impl Host) -> Result<Option<En
     Ok(Some(work))
 }
 
+/// Maximum number of distinct queue entries used for one targeted check.
+/// An overflow is an error. Keep the hold and reconcile or use a complete
+/// snapshot. A truncated set could make a busy worker or resource look free.
+pub const MAX_CONTEXT: usize = 256;
+
+/// T191 single-candidate check for the host's FIFO selection. Re-read the
+/// queued project, worker, generation, owner and revision. No other worker can
+/// be substituted. Ok(None) covers stale selections, holds and waiting rows.
+/// The caller must start an IMMEDIATE transaction, bind the returned attempt
+/// to the verified worker generation and commit before attempting a send.
+pub fn claim_candidate_in(
+    tx: &Transaction<'_>,
+    selected: &Entry,
+    host: &impl Host,
+) -> Result<Option<Entry>> {
+    let Some(mut work) = lookup(tx, &selected.task.project, &selected.task.id)? else {
+        return Ok(None);
+    };
+    if work.phase != Phase::Queued || work != *selected || !bounded_ready(tx, &work, host)? {
+        return Ok(None);
+    }
+    work.generation = save(tx, &work, Phase::Unsent, work.starts)?;
+    work.phase = Phase::Unsent;
+    Ok(Some(work))
+}
+
+/// Bounded [begin_launch] for the same single-candidate host. Only Ok(true)
+/// consumes a matching unsent reservation. On a hold, abandon an unsent claim
+/// explicitly. A missing response after commit is always uncertain.
+pub fn begin_launch_candidate(
+    db: &mut Connection,
+    attempt: &Attempt,
+    host: &impl Host,
+) -> Result<bool> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(work) = lookup(&tx, &attempt.project, &attempt.id)? else {
+        return Ok(false);
+    };
+    if work.phase != Phase::Unsent
+        || work.attempt() != *attempt
+        || !bounded_ready(&tx, &work, host)?
+    {
+        return Ok(false);
+    }
+    save(&tx, &work, Phase::Uncertain, work.starts)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+// Project-local done parents carry their full planner evidence. Other queued
+// workers do not compete in T191's single-candidate registration check.
+fn bounded_ready(tx: &Transaction<'_>, work: &Entry, host: &impl Host) -> Result<bool> {
+    ensure!(
+        work.task.dependencies.len() < MAX_CONTEXT,
+        "too many queue prerequisites"
+    );
+    let mut context = vec![work.clone()];
+    for dep in &work.task.dependencies {
+        let Some(parent) = lookup(tx, &work.task.project, dep)? else {
+            return Ok(false);
+        };
+        if parent.phase != Phase::Done {
+            return Ok(false);
+        }
+        context.push(parent);
+    }
+
+    // Force the partial index so a long history of unrelated completed or
+    // queued tasks cannot turn a keyed claim into a full scan. Read one
+    // extra row to detect overflow, excluding our own reservation at send.
+    let mut stmt = tx.prepare(&format!(
+        "{SELECT} INDEXED BY optimization_work_reserved
+         WHERE phase NOT IN ('queued','done') AND NOT (project=? AND id=?)
+         ORDER BY seq LIMIT ?"
+    ))?;
+    let mut rows = stmt.query(params![
+        work.task.project,
+        work.task.id,
+        MAX_CONTEXT + 1 - context.len()
+    ])?;
+    while let Some(row) = rows.next()? {
+        ensure!(
+            context.len() < MAX_CONTEXT,
+            "too many outstanding queue reservations"
+        );
+        context.push(entry(row)?);
+    }
+    Ok(can_register(host, work, &context))
+}
+
 /// Consume the send right *before* attempting any external launch. Only the
 /// caller receiving Ok(true) may send, and only once. On false or error do
 /// nothing. Reconcile an abandoned unsent claim or investigate uncertain
@@ -528,29 +696,33 @@ pub fn begin_launch(db: &mut Connection, attempt: &Attempt, host: &impl Host) ->
     else {
         return Ok(false);
     };
-    if hold(host, work, &all).is_some() {
-        return Ok(false);
-    }
-    // Repeat T191's single-candidate registration check, crediting our
-    // reservation but retaining all other active or uncertain workers.
-    let rows = all
-        .iter()
-        .filter(|w| w.task.project == attempt.project)
-        .map(|w| {
-            let mut row = planner_row(w, true);
-            if w.task.id == attempt.id {
-                row["status"] = json!("pending");
-            }
-            row
-        })
-        .collect();
-    let plan = host.plan(&attempt.project, rows);
-    if !matches!(proposed(&plan, &work.task), Status::Ready(_)) {
+    if !can_register(host, work, &all) {
         return Ok(false);
     }
     save(&tx, work, Phase::Uncertain, work.starts)?;
     tx.commit()?;
     Ok(true)
+}
+
+fn can_register(host: &impl Host, work: &Entry, all: &[Entry]) -> bool {
+    if hold(host, work, all).is_some() {
+        return false;
+    }
+    // Repeat T191's single-candidate registration check, crediting our
+    // reservation but retaining all other active or uncertain workers.
+    let rows = all
+        .iter()
+        .filter(|w| w.task.project == work.task.project)
+        .map(|w| {
+            let mut row = planner_row(w, true);
+            if w.task.id == work.task.id {
+                row["status"] = json!("pending");
+            }
+            row
+        })
+        .collect();
+    let plan = host.plan(&work.task.project, rows);
+    matches!(proposed(&plan, &work.task), Status::Ready(_))
 }
 
 /// Current, trusted observations for a particular generation. Never infer
@@ -608,13 +780,8 @@ fn reconcile_in(
     observed: Observation<'_>,
 ) -> Result<Change> {
     use Phase::*;
-    let work = {
-        let mut stmt = tx.prepare(&format!("{SELECT} WHERE project=? AND id=?"))?;
-        let mut rows = stmt.query(params![attempt.project, attempt.id])?;
-        let Some(row) = rows.next()? else {
-            return Ok(Change::Stale);
-        };
-        entry(row)?
+    let Some(work) = lookup(tx, &attempt.project, &attempt.id)? else {
+        return Ok(Change::Stale);
     };
     if work.attempt() != *attempt || attempt.generation <= 0 {
         return Ok(Change::Stale);
@@ -1177,6 +1344,234 @@ mod tests {
     }
 
     #[test]
+    fn handoff_consumption_and_child_claim_commit_together() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("handoff.sqlite");
+        let mut db = Connection::open(&path)?;
+        init(&db)?;
+        let host = Fake::default();
+        enqueue(
+            &mut db,
+            &[task("p", "parent", &[]), task("p", "child", &["parent"])],
+            &host,
+        )?;
+        let parent = claim(&mut db)?;
+        assert!(begin_launch(&mut db, &parent, &host)?);
+        // Simulate T224's version-checked consumption and T226's durable
+        // worker mapping without installing either host's schema.
+        db.execute_batch(
+            "CREATE TABLE fixture(version INTEGER, child_generation INTEGER);
+                          INSERT INTO fixture VALUES(42, NULL);",
+        )?;
+        let reader = Connection::open(&path)?;
+        let saved = || {
+            reader.query_row("SELECT version,child_generation FROM fixture", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+            })
+        };
+
+        for expected in [41, 42] {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            assert_eq!(record_completion_in(&tx, &parent, REV)?, Change::Applied);
+            let child = claim_next_in(&tx, &host)?.unwrap();
+            assert_eq!(child.task.id, "child");
+            assert_eq!(child.generation, 1);
+            let count = tx.execute(
+                "UPDATE fixture SET version=version+1, child_generation=? WHERE version=?",
+                params![child.generation, expected],
+            )?;
+
+            // No external observer can see a partial handoff.
+            assert_eq!(saved()?, (42, None));
+            let before = entries(&reader)?;
+            assert_eq!(before[0].phase, Phase::Uncertain);
+            assert_eq!(before[1].phase, Phase::Queued);
+            if expected == 41 {
+                assert_eq!(count, 0);
+                tx.rollback()?;
+                assert_eq!(entries(&reader)?, before);
+                assert!(!begin_launch(&mut db, &child.attempt(), &host)?);
+            } else {
+                assert_eq!(count, 1);
+                tx.commit()?;
+            }
+        }
+        assert_eq!(saved()?, (43, Some(1)));
+        let after = entries(&reader)?;
+        assert_eq!(after[0].phase, Phase::Done);
+        assert_eq!(after[1].phase, Phase::Unsent);
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        assert_eq!(record_completion_in(&tx, &parent, REV)?, Change::Unchanged);
+        assert!(claim_next_in(&tx, &host)?.is_none());
+        tx.commit()?;
+        assert!(begin_launch(&mut db, &after[1].attempt(), &host)?);
+        assert!(!begin_launch(&mut db, &after[1].attempt(), &host)?);
+        Ok(())
+    }
+
+    #[test]
+    fn completion_requires_original_attempt_and_current_input_after_reconnect() -> Result<()> {
+        let mut db = setup(&[task("p", "parent", &[]), task("p", "child", &["parent"])])?;
+        let host = Fake::default();
+        let a = claim(&mut db)?;
+        assert!(begin_launch(&mut db, &a, &host)?);
+        reconcile(&mut db, &a, Observation::Running)?;
+        reconcile(&mut db, &a, Observation::Missing)?;
+        reconcile(&mut db, &a, Observation::Running)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Neither a queued worker's zero generation nor a new monitor's
+        // generation identifies the original claim. OTHER is the output SHA.
+        for generation in [0, 42] {
+            let worker = Attempt {
+                generation,
+                ..a.clone()
+            };
+            assert_eq!(record_completion_in(&tx, &worker, REV)?, Change::Stale);
+        }
+        assert_eq!(record_completion_in(&tx, &a, OTHER)?, Change::Stale);
+        assert!(claim_next_in(&tx, &host)?.is_none());
+        assert_eq!(entries(&tx)?[0].starts, 1);
+        assert_eq!(record_completion_in(&tx, &a, REV)?, Change::Applied);
+        tx.commit()?;
+        assert_eq!(claim(&mut db)?.id, "child");
+        Ok(())
+    }
+
+    fn reserve(db: &mut Connection, candidate: &Entry, host: &Fake) -> Result<Option<Entry>> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reserved = claim_candidate_in(&tx, candidate, host)?;
+        tx.commit()?;
+        Ok(reserved)
+    }
+
+    #[test]
+    fn bounded_claim_rechecks_identity_holds_and_single_use_send() -> Result<()> {
+        let mut db = setup(&[task("a", "same", &[]), task("b", "same", &[])])?;
+        let host = Fake::default();
+        let selected = lookup(&db, "b", "same")?.unwrap();
+        let paused = Fake {
+            plan: Some(json!({"ready":[],"blocked":[{"id":"same","reason":"parallel_limit"}]})),
+            ..Default::default()
+        };
+        let revoked = Fake {
+            veto: "approval",
+            ..Default::default()
+        };
+        for gate in [&paused, &revoked] {
+            assert!(reserve(&mut db, &selected, gate)?.is_none());
+        }
+        let mut stale = selected.clone();
+        stale.task.input_revision = OTHER.into();
+        assert!(reserve(&mut db, &stale, &host)?.is_none());
+        let claimed = reserve(&mut db, &selected, &host)?.unwrap();
+        assert_eq!(claimed.task.project, "b");
+        let old = claimed.attempt();
+        assert_eq!(
+            reconcile(&mut db, &old, Observation::AbandonedUnsent)?,
+            Change::Applied
+        );
+        assert!(reserve(&mut db, &selected, &host)?.is_none());
+        let fresh = lookup(&db, "b", "same")?.unwrap();
+        let attempt = reserve(&mut db, &fresh, &host)?.unwrap().attempt();
+        assert_eq!(attempt.generation, old.generation + 1);
+        assert!(!begin_launch_candidate(&mut db, &old, &host)?);
+        for gate in [&paused, &revoked] {
+            assert!(!begin_launch_candidate(&mut db, &attempt, gate)?);
+        }
+        assert!(begin_launch_candidate(&mut db, &attempt, &host)?);
+        assert!(!begin_launch_candidate(&mut db, &attempt, &host)?);
+        assert!(reserve(&mut db, &fresh, &host)?.is_none());
+        let page = queued_page(&db, None)?;
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].task.project, "a");
+        // The uncertain send in b still consumes a global slot despite the
+        // matching worker ID in a. A missed launch report never frees it.
+        let capped = Fake {
+            veto: "one_slot",
+            ..Default::default()
+        };
+        assert!(reserve(&mut db, &page.entries[0], &capped)?.is_none());
+        reconcile(&mut db, &attempt, Observation::Missing)?;
+        assert!(reserve(&mut db, &page.entries[0], &capped)?.is_none());
+        assert_eq!(record_completion(&mut db, &attempt, REV)?, Change::Applied);
+        assert!(reserve(&mut db, &page.entries[0], &capped)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_context_never_truncates_reservations() -> Result<()> {
+        let mut tasks: Vec<_> = (0..MAX_CONTEXT)
+            .map(|n| task("busy", &format!("w-{n}"), &[]))
+            .collect();
+        tasks.push(task("other", "target", &[]));
+        let mut db = setup(&tasks)?;
+        db.execute("UPDATE optimization_work_queue SET phase='uncertain',generation=1 WHERE project='busy'",[])?;
+        let host = Fake::default();
+        let target = lookup(&db, "other", "target")?.unwrap();
+        assert!(reserve(&mut db, &target, &host)
+            .unwrap_err()
+            .to_string()
+            .contains("too many outstanding"));
+        assert_eq!(lookup(&db, "other", "target")?.unwrap(), target);
+        let released = lookup(&db, "busy", "w-0")?.unwrap().attempt();
+        assert_eq!(record_completion(&mut db, &released, REV)?, Change::Applied);
+        let attempt = reserve(&mut db, &target, &host)?.unwrap().attempt();
+        assert!(begin_launch_candidate(&mut db, &attempt, &host)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_of_waiting_tasks_does_not_hide_another_projects_release() -> Result<()> {
+        let mut tasks = vec![task("a", "root", &[])];
+        for n in 0..32 {
+            tasks.push(task("a", &format!("child-{n}"), &["root"]));
+        }
+        tasks.extend([task("b", "root", &[]), task("b", "child-0", &["root"])]);
+        let mut db = setup(&tasks)?;
+        let host = Fake::default();
+        let waiting_on = claim(&mut db)?;
+        assert_eq!(waiting_on.project, "a");
+        assert!(begin_launch(&mut db, &waiting_on, &host)?);
+        let ready = claim(&mut db)?;
+        assert_eq!(ready.project, "b");
+        assert!(begin_launch(&mut db, &ready, &host)?);
+        // The host committed success but lost the notification.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        assert_eq!(record_completion_in(&tx, &ready, REV)?, Change::Applied);
+        tx.commit()?;
+        let first = entries_page(&db, None)?;
+        assert_eq!(first.entries.len(), PAGE_SIZE);
+        let second = entries_page(&db, first.next)?;
+        assert_eq!(second.next, None);
+        assert_eq!([first.entries, second.entries].concat(), entries(&db)?);
+
+        let waiting = queued_page(&db, None)?;
+        assert_eq!(waiting.entries.len(), PAGE_SIZE);
+        for candidate in &waiting.entries {
+            assert!(reserve(&mut db, candidate, &host)?.is_none());
+        }
+        let next = queued_page(&db, waiting.next)?;
+        assert_eq!(next.entries.len(), 1);
+        assert_eq!(next.next, None);
+        let child = reserve(&mut db, &next.entries[0], &host)?
+            .unwrap()
+            .attempt();
+        assert_eq!(
+            (child.project.as_str(), child.id.as_str()),
+            ("b", "child-0")
+        );
+        assert!(claim_next(&mut db, &host)?.is_none());
+        assert_eq!(
+            inspect(&db, &host)?
+                .iter()
+                .filter(|d| matches!(d.status, Status::Waiting(_)))
+                .count(),
+            32
+        );
+        Ok(())
+    }
+
+    #[test]
     fn duplicate_concurrent_wakeups_have_one_winner_per_transition() -> Result<()> {
         use std::{sync::Barrier, thread, time::Instant};
         const N: usize = 8;
@@ -1212,9 +1607,10 @@ mod tests {
             })
         };
         let start = Instant::now();
-        let claims = race(&|db| Ok(claim_next(db, &host)?.is_some()));
+        let selected = lookup(&db, "p", "root")?.unwrap();
+        let claims = race(&|db| Ok(reserve(db, &selected, &host)?.is_some()));
         let attempt = entries(&db)?[0].attempt();
-        let sends = race(&|db| begin_launch(db, &attempt, &host));
+        let sends = race(&|db| begin_launch_candidate(db, &attempt, &host));
         let completions = race(&|db| Ok(record_completion(db, &attempt, REV)? == Change::Applied));
         let children = race(&|db| Ok(claim_next(db, &host)?.is_some()));
         let winners = [claims, sends, completions, children];
