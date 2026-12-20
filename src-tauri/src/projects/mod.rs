@@ -602,7 +602,7 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, optio
                 let dir = launch::local_worktree(&st, &project.id, &branch, &worktree_dir(&st, &project.id, &branch))?;
                 if let Some(source) = &n.start_from {
                     workspace::check_branch(source)?;
-                    workspace::add_from_commit(Path::new(repo), &dir, &branch, |root| {
+                    workspace::add_local_from_commit(Path::new(repo), &dir, &branch, |root| {
                         let _ = workspace::git(root, &["--git-dir=.git", "fetch", "-q", "origin", source]);
                         Ok(format!("origin/{source}"))
                     })?;
