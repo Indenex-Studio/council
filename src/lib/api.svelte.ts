@@ -480,13 +480,18 @@ export function visualUrl(id: string): string {
 
 async function chatImageRead(id: string, scope: ImageScope, signal: AbortSignal): Promise<Blob> {
   if (!validImageId(id)) throw Error("Invalid image ID");
-  if (!isRemote) return imageBlob(await invoke<ArrayBuffer | number[]>("chat_image_read", { id, scope }));
+  if (!isRemote) {
+    const bytes = await invoke<ArrayBuffer | number[]>("chat_image_read", { id, scope });
+    signal.throwIfAborted();
+    return imageBlob(bytes);
+  }
 
   const response = await fetch("/api/chat-image", {
     method: "POST", mode: "same-origin", redirect: "error", cache: "no-store", signal,
     headers: { "content-type": "application/json", "x-council": "1" },
     body: JSON.stringify({ id, scope }),
   });
+  signal.throwIfAborted();
   if (response.status === 401) {
     remoteState.unpaired = true;
     forgetHistory(null);

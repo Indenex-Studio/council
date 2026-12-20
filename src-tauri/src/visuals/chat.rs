@@ -43,7 +43,7 @@ fn shared(st: &AppState, id: &str, project: &str, thread: &str, mime: Option<&se
     let (ext, _) = IMAGE_TYPES.into_iter().find(|(_, m)| *m == v.mime.as_str())?;
     let file = format!("{id}.{ext}");
     if !canonical_id(project) || v.project_id != project || v.thread_id.as_deref() != Some(thread)
-        || v.file != file || mime.is_some_and(|m| m.as_str() != Some(v.mime.as_str()))
+        || v.file != file || mime.is_some_and(|m| !m.is_null() && m.as_str() != Some(v.mime.as_str()))
     {
         return None;
     }
@@ -208,6 +208,8 @@ mod tests {
         })));
         let row = item(&worker, "image");
         assert_eq!(read(&p, &worker, &row), Some((GIF.to_vec(), v.mime.clone())));
+        let legacy = st.store.add_item(&worker, "image", "", "", Some(&json!({"visual": v.id, "mime": null})), None, None).unwrap();
+        assert!(read(&p, &worker, &legacy.id).is_some());
         assert!(read(&p, &seat, &row).is_none());
         assert!(read(&p, &seat, &item(&seat, "image")).is_none());
         assert!(read(&p, &worker, &item(&worker, "note")).is_none());

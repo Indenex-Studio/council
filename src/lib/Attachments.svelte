@@ -1,11 +1,11 @@
 <script lang="ts">
   import type { ImageDraft } from "./images.svelte";
-  let { draft }: { draft: ImageDraft } = $props();
+  let { draft, canAttach }: { draft: ImageDraft; canAttach: boolean } = $props();
 </script>
 
-{#if draft.pending.length || draft.adding || draft.imageError}
+{#if (canAttach && draft.pending.length) || draft.adding || draft.imageError}
   <div class="pending">
-    {#each draft.pending as p (p.id)}
+    {#each canAttach ? draft.pending : [] as p (p.id)}
       <span class="thumb">
         {#if p.failed}
           <button class="ghost small" onclick={() => p.failed = false}>Retry preview</button>

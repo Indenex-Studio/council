@@ -381,7 +381,7 @@
   {#if projects.error}<div class="error-box small">{projects.error}</div>{/if}
 
   <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
-    <Attachments {draft} />
+    <Attachments {draft} {canAttach} />
     <textarea rows="3" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={project.coordinator_account_id ? "What should get done? (paste or drop images too)" : "Pick the coordinator's account first"} aria-label="Message" disabled={!project.coordinator_account_id}></textarea>
     <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line{project.reviewer_account_id ? " · @reviewer for the second seat" : ""}</span><AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} disabled={!project.coordinator_account_id} /><button class="primary" onclick={send} disabled={!timeline.canAct || (!draft.text.trim() && !draft.pending.length) || draft.sending || draft.blocked || !project.coordinator_account_id}>Send</button></div>
   </div>

@@ -39,10 +39,11 @@ export function mountImage(node: HTMLImageElement, { load, settled }: Options) {
     try {
       const blob = await load(signal);
       if (signal.aborted) return;
-      url = URL.createObjectURL(blob);
-      node.addEventListener("load", () => settled(url!), { signal });
+      const src = URL.createObjectURL(blob);
+      url = src;
+      node.addEventListener("load", () => settled(src), { signal });
       node.addEventListener("error", () => settled(null), { signal });
-      node.src = url;
+      node.src = src;
     } catch {
       if (!signal.aborted) settled(null);
     }

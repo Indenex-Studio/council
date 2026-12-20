@@ -934,6 +934,62 @@ it.each(["coordinator", "worker", "ask", "group", "project group"])("pastes, rem
   }
 });
 
+it("drops delayed history images on switch, retries failed reads and decodes, and revalidates on return", async () => {
+  const view = (id: string) => ({
+    chat: { id, project_id: null, association_generation: 0, kind: "ask" }, seats: [], revision: id,
+    messages: [{ id: "row-" + id, chat_id: id, speaker: "user", exchange: 0, text: "", images: [historical] }],
+  } as unknown as ChatView);
+  const get = vi.spyOn(api, "chatGet").mockImplementation(async id => view(id));
+  const image = new Blob([pngBytes], { type: "image/png" });
+  const late = deferred<Blob>();
+  const read = vi.spyOn(api, "chatImageRead").mockResolvedValue(image)
+    .mockReturnValueOnce(late.promise).mockRejectedValueOnce(Error("private diagnostic"));
+  const urls = imageUrls();
+  const img = () => target.querySelector<HTMLImageElement>('img[alt="Pasted"]');
+  await chat.open("A");
+  const component = mount(Ask, { target });
+  try {
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    draftFor("ask:A").pending.push({ id: "unsent", url: "data:image/png;base64," + pngData });
+    const signal = read.mock.calls[0][2];
+    await chat.open("B");
+    await vi.waitFor(() => expect(action("Retry image")).toBeTruthy());
+    expect(signal.aborted).toBe(true);
+    expect(target.textContent).not.toContain("private diagnostic");
+    late.resolve(image);
+    await tick();
+    expect(img()).toBeNull();
+    expect(urls.blobs).toHaveLength(0);
+    action("Retry image").click();
+    await vi.waitFor(() => expect(img()?.src).toBe("blob:fixture-1"));
+    img()!.dispatchEvent(new Event("error"));
+    await tick();
+    expect(urls.revoke).toHaveBeenCalledWith("blob:fixture-1");
+    action("Retry image").click();
+    await vi.waitFor(() => expect(img()?.src).toBe("blob:fixture-2"));
+    img()!.dispatchEvent(new Event("load"));
+    await tick();
+    expect(img()!.closest("button")?.disabled).toBe(false);
+
+    const verifying = deferred<ChatView>();
+    get.mockReturnValueOnce(verifying.promise);
+    const back = chat.open("A");
+    await tick();
+    expect(img()).toBeNull();
+    expect(target.querySelector('img[alt="To send"]')).toBeNull();
+    expect(urls.revoke).toHaveBeenCalledWith("blob:fixture-2");
+    expect(read).toHaveBeenCalledTimes(4);
+    verifying.resolve({ ...view("A"), messages: [], unchanged: true });
+    await back;
+    await vi.waitFor(() => expect(img()?.src).toBe("blob:fixture-3"));
+    expect(target.querySelector('img[alt="To send"]')?.getAttribute("src")).toBe("data:image/png;base64," + pngData);
+    expect(read.mock.calls.map(([, scope]) => scope.kind === "chat" && scope.chatId)).toEqual(["A", "B", "B", "B", "A"]);
+  } finally {
+    await unmount(component);
+    urls.restore();
+  }
+});
+
 it("keeps async paste private across Ask navigation, failure, retry and cancellation", async () => {
   const accounts = app.accounts;
   app.accounts = [{ id: "seat", kind: "claude", name: "Test" } as typeof accounts[number]];

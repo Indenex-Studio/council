@@ -145,7 +145,7 @@
           </label>
         {/each}
       </div>
-      <Attachments {draft} />
+      <Attachments {draft} {canAttach} />
     <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} aria-label="Prompt"></textarea>
       <div class="row">
         <span class="grow small muted">Enter to send · Shift+Enter for a new line · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>

@@ -194,7 +194,7 @@
     {#if draft.pending.length || v.messages.some(m => m.images?.length)}
       <div class="small muted">Rounds and summaries include up to 10 images totaling 20 MiB, newest messages first. Older images may be omitted.</div>
     {/if}
-    <Attachments {draft} />
+    <Attachments {draft} {canAttach} />
     <textarea rows="2" placeholder="Join in… (sending starts a round when nothing is running)" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} aria-label="Message"></textarea>
     <div class="row">
       <span class="grow small muted">Enter to send · Shift+Enter for a new line · @name for one model</span>
