@@ -41,8 +41,8 @@ pub struct AppState {
     pub pending_notes: Mutex<HashMap<String, Vec<String>>>,
     /// Threads that were running when Council last closed (resumed at start-up when the user asks).
     pub interrupted: Mutex<Vec<String>>,
-    /// Serializes starting queued workers.
-    pub queue_lock: tokio::sync::Mutex<()>,
+    /// Serializes admission. A heartbeat can continue past a page of held workers.
+    pub queue_lock: tokio::sync::Mutex<Option<(i64, i64)>>,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
     pub selftest: Option<String>,
 }

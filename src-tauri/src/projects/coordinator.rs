@@ -1,7 +1,7 @@
 //! The project chat: a coordinator (and optionally a second "reviewer" seat), notes from workers,
 //! the worker cap and its queue, and desktop notifications.
 
-use super::{status, worker::{emit, emit_item}};
+use super::{status, worker::emit_item};
 use crate::backends::{Account, BackendKind};
 use crate::chats::Sink;
 use crate::state::AppState;
@@ -389,37 +389,7 @@ pub fn running_workers(st: &AppState, except: Option<&str>) -> usize {
     st.store.threads(None).unwrap_or_default().iter().filter(|t| t.kind == "worker" && !t.cloud && Some(t.id.as_str()) != except && status::RUNNING.contains(&t.status.as_str())).count()
 }
 
-/// Start queued workers while there is room under the cap.
-pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
-    let _guard = st.queue_lock.lock().await;
-    loop {
-        let full = running_workers(st, None) >= st.settings().max_workers as usize;
-        let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().find(|t|
-            (t.cloud || !full) && matches!(crate::orchestration::dispatch::hold(st,t), Ok(None))) else { return };
-        if t.cloud {
-            // A failed claim must not overwrite another supervisor's result.
-            if super::dispatch_cloud_queue(st, sink, &t).await.is_err()
-                && st.store.thread(&t.id).is_ok_and(|row| row.status == "queued") {
-                return;
-            }
-            continue;
-        }
-        let started = async {
-            let spec = super::worker_spec(st, &t).await?;
-            super::worker::spawn_queued(st.clone(), sink.clone(), &t, spec).await
-        }
-        .await;
-        if let Err(e) = started {
-            let msg = format!("Couldn't start from the queue: {e:#}");
-            if st.store.fail_local_start(&t, &msg).unwrap_or(false) {
-                super::status_changed(st, &t.id, "queued", "failed");
-                emit(sink, &t.id, "status", json!({"status": "failed", "error": msg, "generation": t.generation, "project_id": t.project_id}));
-            } else {
-                return;
-            }
-        }
-    }
-}
+pub use super::queue::start_queued;
 
 #[derive(Serialize)]
 pub struct ChatView {

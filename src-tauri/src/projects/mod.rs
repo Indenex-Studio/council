@@ -6,6 +6,7 @@ pub mod coordinator;
 pub mod files;
 pub mod git;
 pub mod heartbeat;
+pub(crate) mod queue;
 mod publication;
 pub use publication::{open_pr, review_gate};
 pub(crate) use publication::publish_reviewed;

@@ -1017,14 +1017,22 @@ impl Store {
         self.set_thread(id, "status", &"queued")
     }
 
-    /// Workers waiting for a free slot, oldest first.
+    #[cfg(test)]
     pub fn queued_threads(&self) -> Result<Vec<Thread>> {
+        Ok(self.queued_page(None, -1)?.into_iter().map(|(_, t)| t).collect())
+    }
+
+    /// Only initial launches. In particular, a pending follow-up is never a new job.
+    pub(crate) fn queued_page(&self, after: Option<(i64, i64)>, limit: i64) -> Result<Vec<(i64, Thread)>> {
         let c = self.conn();
-        let mut st = c.prepare(&format!("SELECT {THREAD_COLS} FROM threads WHERE status = 'queued' AND kind = 'worker'
+        let mut st = c.prepare(&format!("SELECT {THREAD_COLS},rowid AS queue_row FROM threads
+            WHERE status = 'queued' AND kind = 'worker'
             AND (cloud=1 OR (generation=0 AND session_id IS NULL
                  AND NOT EXISTS (SELECT 1 FROM orchestration_runs r WHERE r.id=threads.id)))
-            ORDER BY updated_at, rowid"))?;
-        let rows = st.query_map([], thread_row)?;
+            AND (coalesce(updated_at,0),rowid) > (?1,?2)
+            ORDER BY coalesce(updated_at,0),rowid LIMIT ?3"))?;
+        let (at, row) = after.unwrap_or((i64::MIN, i64::MIN));
+        let rows = st.query_map(params![at,row,limit], |r| Ok((r.get("queue_row")?, thread_row(r)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

@@ -80,6 +80,10 @@ pub fn findings(workers: &[(Thread, Option<String>, i64)], now: i64, stall_minut
 
 pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     let s = st.settings();
+    // Queue recovery is independent of chat seats, scheduled notes and GitHub.
+    if full && s.heartbeat_minutes > 0 {
+        super::queue::catch_up(st, sink).await;
+    }
     let Ok(projects) = st.store.projects() else { return };
     for p in projects {
         let Ok(Some(coord)) = st.store.seat_thread(&p.id, "coordinator") else { continue };
