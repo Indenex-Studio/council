@@ -29,6 +29,7 @@ enum Family {
     Cargo,
     Node,
     Dotnet,
+    Go,
 }
 
 fn split(path: &str) -> (&str, &str) {
@@ -147,6 +148,7 @@ impl Graph {
             let (dir, file) = split(path);
             let family = match file {
                 "Cargo.toml" => Family::Cargo,
+                "go.mod" | "go.work" => Family::Go,
                 "package.json" | "tsconfig.json" => Family::Node,
                 _ if file.ends_with(".csproj") => Family::Dotnet,
                 _ => {
@@ -155,8 +157,9 @@ impl Graph {
                 }
             };
             if let Some(old) = self.roots.insert(dir.to_owned(), family) {
-                // A package.json and its tsconfig share a single owner.
-                if old != family || family != Family::Node {
+                // A package and tsconfig, or a Go module and workspace, can
+                // share a directory. Exact duplicate filenames failed above.
+                if old != family || !matches!(family, Family::Node | Family::Go) {
                     return Err(AMBIGUOUS);
                 }
             }
@@ -166,11 +169,13 @@ impl Graph {
             return Err("unknown manifest");
         }
         let mut workspace = Workspace::default();
+        let mut go = GoSnapshot::default();
         let mut js = Vec::new();
         for &(path, data) in inputs {
             let (dir, file) = split(path);
             match file {
                 "Cargo.toml" => cargo(self, &mut workspace, dir, data)?,
+                "go.mod" | "go.work" => go.read(self, dir, file == "go.work", data)?,
                 "package.json" | "tsconfig.json" => {
                     let doc = json_manifest(data)?;
                     if file == "package.json" {
@@ -212,6 +217,7 @@ impl Graph {
             }
         }
         // Resolve inheritance and package names after indexing every project.
+        go.connect(self)?;
         for (dir, name) in workspace.uses {
             let root = workspace.members.get(&dir).ok_or(UNRESOLVED)?;
             let dep = workspace.paths.get(&(root.clone(), name)).ok_or(UNRESOLVED)?;
@@ -236,6 +242,7 @@ impl Graph {
                     Family::Cargo => extension == "rs" && file != "build.rs",
                     Family::Node => matches!(extension, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"),
                     Family::Dotnet => extension == "cs",
+                    Family::Go => extension == "go" && !file.ends_with(".pb.go"),
                 };
                 if !source
                     || self.virtual_roots.contains(dir)
@@ -322,6 +329,8 @@ impl Graph {
 /// (both names for renames). Supply only safely pinned inputs and set complete
 /// false on scan gaps. The returned affected roots are for ordering full checks
 /// only. On fallback even the root inventory can be partial. Never skip checks.
+/// Go edges cover declared requirements only. Supply `go.mod` and `go.work`
+/// text, with `go.sum` and `go.work.sum` changes in `changed`.
 pub fn impact(manifests: &[(&str, &str)], changed: &[&str], complete: bool) -> Value {
     let mut graph = Graph::default();
     let result = graph.load(manifests).and_then(|()| {
@@ -350,6 +359,198 @@ pub fn impact(manifests: &[(&str, &str)], changed: &[&str], complete: bool) -> V
         "limits": {"manifests": MAX_FILES, "bytes": MAX_BYTES, "file_bytes": MAX_FILE_BYTES,
                    "path_bytes": MAX_PATH, "references": MAX_REFS, "changes": MAX_CHANGES}
     })
+}
+
+// Go module names are exact identities (including any /vN suffix). A use
+// directive supplies membership. A replace directive redirects resolution.
+// Neither alone establishes a dependency.
+#[derive(Default)]
+struct GoSnapshot {
+    modules: BTreeMap<String, String>, // module path -> directory
+    members: BTreeMap<String, String>, // module directory -> workspace directory
+    requires: BTreeSet<(String, String)>,
+    module_replaces: BTreeMap<(String, String), String>,
+    work_replaces: BTreeMap<(String, String), String>,
+}
+
+fn go_name(name: &str) -> Result<String> {
+    if name.len() > MAX_PATH
+        || name.split('/').any(|s| {
+            s.is_empty()
+                || s.starts_with('.')
+                || s.ends_with('.')
+                || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    {
+        return Err(UNSAFE);
+    }
+    Ok(name.to_owned())
+}
+
+// Numeric Go releases and plain vX.Y.Z requirements only. For major
+// versions 2 and above the module path must carry the same /vN suffix.
+fn go_version(version: &str, module: Option<&str>) -> bool {
+    let mut count = 0;
+    for part in version.split('.') {
+        if part.is_empty()
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        count += 1;
+    }
+    let Some(name) = module else {
+        return count == 2 || count == 3;
+    };
+    let suffix = name
+        .rsplit_once('/')
+        .and_then(|(_, tail)| tail.strip_prefix('v'))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    count == 3 && match version.split('.').next() {
+        Some("0" | "1") => suffix.is_none(),
+        major => suffix == major,
+    }
+}
+
+// Both use and replace designate directories, never a manifest filename.
+// Require an exact go.mod in the supplied snapshot, even for unused replaces.
+fn go_dir(graph: &Graph, base: &str, raw: &str) -> Result<String> {
+    let dir = resolve(base, raw)?;
+    if !graph.files.contains(&resolve(&dir, "go.mod")?) {
+        return Err(UNRESOLVED);
+    }
+    Ok(dir)
+}
+
+impl GoSnapshot {
+    fn read(&mut self, graph: &mut Graph, dir: &str, work: bool, data: &str) -> Result<()> {
+        if work && !graph.files.contains(&resolve(dir, "go.mod")?) {
+            graph.virtual_roots.insert(dir.to_owned());
+        }
+        let mut block = None;
+        let mut declared = false;
+        let mut has_go_version = false;
+        for raw in data.lines() {
+            // Accept line comments, including "// indirect", without treating
+            // a doubled separator inside a path as the start of a comment.
+            let line = match raw.split_once("//") {
+                Some((s, _)) if s.is_empty() || s.ends_with(char::is_whitespace) => s,
+                Some(_) => return Err(UNSAFE),
+                None => raw,
+            };
+            // The longest supported statement is four tokens. Keep one more
+            // to reject extra arguments without collecting an entire line.
+            let words: Vec<_> = line.split_ascii_whitespace().take(5).collect();
+            if words.is_empty() {
+                continue;
+            }
+            let (directive, args) = if let Some(kind) = block {
+                if matches!(words.as_slice(), [")"]) {
+                    block = None;
+                    continue;
+                }
+                (kind, words.as_slice())
+            } else {
+                let (&kind, args) = words.split_first().ok_or(UNSUPPORTED)?;
+                if matches!(args, ["("]) && matches!(kind, "use" | "require" | "replace") {
+                    if (kind == "use" && !work) || (kind == "require" && work) {
+                        return Err(UNSUPPORTED);
+                    }
+                    block = Some(kind);
+                    continue;
+                }
+                (kind, args)
+            };
+            match (directive, args) {
+                ("go", [version]) if !has_go_version && go_version(version, None) => {
+                    has_go_version = true;
+                }
+                ("module", [name]) if !work => {
+                    if declared || self.modules.insert(go_name(name)?, dir.into()).is_some() {
+                        return Err(AMBIGUOUS);
+                    }
+                    declared = true;
+                }
+                ("use", [path]) if work => {
+                    graph.charge()?;
+                    let member = go_dir(graph, dir, path)?;
+                    if self.members.insert(member, dir.into()).is_some() {
+                        return Err(AMBIGUOUS);
+                    }
+                    declared = true;
+                }
+                ("require", [name, version]) if !work => {
+                    graph.charge()?;
+                    let v = version.strip_prefix('v').ok_or(UNSUPPORTED)?;
+                    if !go_version(v, Some(name)) {
+                        return Err(UNSUPPORTED);
+                    }
+                    if !self.requires.insert((dir.into(), go_name(name)?)) {
+                        return Err(AMBIGUOUS);
+                    }
+                }
+                ("replace", [name, "=>", path]) => {
+                    graph.charge()?;
+                    if !matches!(*path, "." | "..")
+                        && !path.starts_with("./")
+                        && !path.starts_with("../")
+                    {
+                        return Err(UNSAFE);
+                    }
+                    let target = go_dir(graph, dir, path)?;
+                    let rules = if work {
+                        &mut self.work_replaces
+                    } else {
+                        &mut self.module_replaces
+                    };
+                    if rules.insert((dir.into(), go_name(name)?), target).is_some() {
+                        return Err(AMBIGUOUS);
+                    }
+                }
+                // No network, version selection, quoted paths or evaluation.
+                _ => return Err(UNSUPPORTED),
+            }
+        }
+        if block.is_some() || !declared {
+            return Err(UNSUPPORTED);
+        }
+        Ok(())
+    }
+
+    fn connect(&self, graph: &mut Graph) -> Result<()> {
+        // Resolve only after seeing every module. A replacement must match
+        // the named module, regardless of the order of the input files.
+        for ((_, name), target) in self.module_replaces.iter().chain(&self.work_replaces) {
+            if self.modules.get(name) != Some(target) {
+                return Err(UNRESOLVED);
+            }
+        }
+        // A workspace cannot replace one of its own main modules at
+        // all versions. Conflicting or version-specific rules need Go.
+        for ((owner, _), target) in &self.work_replaces {
+            if self.members.get(target) == Some(owner) {
+                return Err(AMBIGUOUS);
+            }
+        }
+        for (consumer, name) in &self.requires {
+            let target = self.modules.get(name).ok_or(UNRESOLVED)?;
+            let local = self
+                .module_replaces
+                .contains_key(&(consumer.clone(), name.clone()));
+            let workspace = self.members.get(consumer).is_some_and(|owner| {
+                self.members.get(target) == Some(owner)
+                    || self
+                        .work_replaces
+                        .contains_key(&(owner.clone(), name.clone()))
+            });
+            if !local && !workspace {
+                return Err(UNRESOLVED);
+            }
+            graph.edge(consumer, target.clone());
+        }
+        Ok(())
+    }
 }
 
 // A deliberately small Cargo subset. Members are exact directories. Inherited
@@ -963,5 +1164,152 @@ missing = { workspace = true }"#),
         assert_eq!(failed, impact(&files, &["b/package.json", "orphan.ts"], true));
         assert_eq!(failed["edges"], json!([]));
         assert_eq!(failed["affected"], json!(roots));
+    }
+
+    const GO_WORK: &[(&str, &str)] = &[
+        ("suite/go.work", r#"go 1.22
+use (
+    ./app
+    ./api
+    ./extra
+)
+replace (
+    example.test/core/v2 => ../core
+)"#),
+        ("suite/app/go.mod", r#"module example.test/app
+go 1.22
+require example.test/api v1.0.0"#),
+        ("suite/api/go.mod", r#"module example.test/api
+require (
+    example.test/core/v2 v2.0.0 // indirect
+)"#),
+        ("suite/extra/go.mod", r#"module example.test/extra"#),
+        ("core/go.mod", r#"module example.test/core/v2"#),
+    ];
+
+    const GO_LOCAL: &[(&str, &str)] = &[
+        ("client/go.mod", r#"module example.test/client
+go 1.21.0
+require example.test/lib v0.0.0
+replace example.test/lib => ../lib
+replace example.test/other => ../other"#),
+        ("lib/go.mod", r#"module example.test/lib"#),
+        ("other/go.mod", r#"module example.test/other"#),
+    ];
+
+    #[test]
+    fn impact_go_workspace_transitive() {
+        let changes = ["core/src/shared.go"];
+        let report = impact(GO_WORK, &changes, true);
+        assert_eq!(report["fallback"], false, "{report}");
+        assert_eq!(report["affected"], json!(["core", "suite/api", "suite/app"]));
+        assert_eq!(report["edges"], json!([
+            {"from":"suite/api","to":"core"},
+            {"from":"suite/app","to":"suite/api"}
+        ]));
+        assert_eq!(report["requirements"], json!(["full"]));
+        assert_eq!(report["advisory_only"], true);
+        let mut reversed = GO_WORK.to_vec();
+        reversed.reverse();
+        assert_eq!(report, impact(&reversed, &changes, true));
+        check(GO_WORK, "suite/app/main.go", &["suite/app"], None);
+        check(GO_WORK, "suite/extra/main.go", &["suite/extra"], None);
+
+        let mut mismatch = GO_WORK.to_vec();
+        mismatch[2].1 = "module example.test/api\nrequire example.test/core/v2 v1.0.0";
+        let failed = impact(&mismatch, &changes, true);
+        assert_eq!(failed["reason"], UNSUPPORTED);
+        assert_eq!(failed["edges"], json!([]));
+    }
+
+    #[test]
+    fn impact_go_local_replacements() {
+        check(GO_LOCAL, "lib/code_test.go", &["client", "lib"], None);
+        check(GO_LOCAL, "other/lib.go", &["other"], None);
+        let files = [("go.work", "go 1.22\nuse ."), ("go.mod", "module example.test/app")];
+        check(&files, "main.go", &["."], None);
+    }
+
+    #[test]
+    fn impact_go_unresolved_replacements() {
+        for (rule, reason) in [
+            ("replace example.test/lib => ../missing", UNRESOLVED),
+            ("replace example.test/lib => ../other", UNRESOLVED),
+            ("replace example.test/lib => ../../outside", UNSAFE),
+            ("replace example.test/lib => ../*", UNSAFE),
+            ("replace example.test/lib => $ROOT/lib", UNSAFE),
+            ("replace example.test/lib => example.test/new v1.0.0", UNSUPPORTED),
+            ("replace example.test/lib v1.0.0 => ../lib", UNSUPPORTED),
+        ] {
+            // Even an unused replacement must resolve without ambiguity.
+            let data = format!("module example.test/client\n{rule}");
+            let files = [("client/go.mod", data.as_str()), GO_LOCAL[1], GO_LOCAL[2]];
+            fallback_permutations(files, "lib/code.go", &["client", "lib", "other"], reason);
+        }
+        // A matching module name alone cannot link an unrelated checkout.
+        let files = [
+            ("go.work", "go 1.22\nuse ./client"),
+            ("client/go.mod", "module example.test/client\nrequire example.test/lib v0.0.0"),
+            GO_LOCAL[1],
+        ];
+        fallback_permutations(files, "lib/code.go", &[".", "client", "lib"], UNRESOLVED);
+        let mut work = GO_WORK.to_vec();
+        work[0].1 = "go 1.22\nuse ./app\nreplace example.test/api => ./missing";
+        let failed = impact(&work, &["core/lib.go"], true);
+        assert_eq!(failed["reason"], UNRESOLVED);
+        assert_eq!(failed["edges"], json!([]));
+    }
+
+    #[test]
+    fn impact_go_ambiguous_roots() {
+        let duplicate = [GO_LOCAL[1], GO_LOCAL[2], ("copy/go.mod", "module example.test/lib")];
+        fallback_permutations(duplicate, "lib/x.go", &["copy", "lib", "other"], AMBIGUOUS);
+        let nested = [GO_LOCAL[1], GO_LOCAL[2], ("lib/sub/go.mod", "module example.test/sub")];
+        fallback_permutations(nested, "lib/sub/x.go", &["lib", "lib/sub", "other"], AMBIGUOUS);
+        let overlap = [
+            ("go.work", "go 1.22\nuse ./lib"),
+            ("suite/go.work", "go 1.22\nuse ../lib"),
+            GO_LOCAL[1],
+        ];
+        fallback_permutations(overlap, "lib/x.go", &[".", "lib", "suite"], AMBIGUOUS);
+        let conflict = [
+            ("go.work", "go 1.22\nuse ./lib\nreplace example.test/lib => ./lib"),
+            GO_LOCAL[1],
+            GO_LOCAL[2],
+        ];
+        fallback_permutations(conflict, "lib/x.go", &[".", "lib", "other"], AMBIGUOUS);
+    }
+
+    #[test]
+    fn impact_go_workspace_cycle() {
+        let cycle = [
+            ("go.work", r#"go 1.22
+use ./a
+use ./b"#),
+            ("a/go.mod", r#"module example.test/a
+require example.test/b v1.0.0"#),
+            ("b/go.mod", r#"module example.test/b
+require example.test/a v1.0.0"#),
+        ];
+        fallback_permutations(cycle, "a/x.go", &[".", "a", "b"], "dependency cycle");
+    }
+
+    #[test]
+    fn impact_go_changed_manifests_and_limits() {
+        for changed in ["suite/go.work", "suite/go.work.sum", "core/go.mod", "core/go.sum"] {
+            let report = impact(GO_WORK, &[changed, "core/lib.go"], true);
+            assert_eq!(report["reason"], "shared or unknown change", "{changed}");
+            assert_eq!(report["affected"], report["roots"]);
+            assert_eq!(report["edges"], json!([]));
+            assert_eq!(report["scope"], "full_project");
+            assert_eq!(report["requirements"], json!(["full"]));
+        }
+        let mut data = String::from("module example.test/app\nrequire (\n");
+        for n in 0..=MAX_REFS {
+            data.push_str(&format!("example.test/dep{n} v0.0.0\n"));
+        }
+        data.push(')');
+        let files = [("go.mod", data.as_str())];
+        assert_eq!(impact(&files, &["app.go"], true)["reason"], LIMIT);
     }
 }
