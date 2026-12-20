@@ -531,8 +531,12 @@ fn snapshot(c: &rusqlite::Connection, input: &Value, replacement: Option<&Value>
         (!input["thread_id"].is_string() || input["thread_id"] == v["thread_id"])
             && (!input["project_id"].is_string() || input["project_id"] == v["project_id"])
     });
+    let track_record = match input["project_id"].as_str() {
+        Some(p) => track_record::summary(c, p, crate::store::now_ms())?,
+        None => json!([]),
+    };
     Ok(
-        json!({"cloud":input["cloud"]==true,"inherited_effort":inherited_effort,"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","allowed","denied","account_id","provider_caps","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"constraints":constraints,"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
+        json!({"track_record":track_record,"cloud":input["cloud"]==true,"inherited_effort":inherited_effort,"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","allowed","denied","account_id","provider_caps","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"constraints":constraints,"policy":policy,"agents":agents,"models":models,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
     )
 }
 

@@ -752,6 +752,8 @@ interface Runner { provider: Provider; account_id: string }
 export interface OrchestrationState {
   cloud?: boolean;
   inherited_effort?: boolean;
+  /** Per model and effort in this project over 30 days: tasks accepted, mean first pass and corrections. */
+  track_record?: { provider: string; model: string; effort: string | null; task_kind: string; tasks: number; mean_first_pass_ms: number; mean_corrections: number }[];
   constraints?: OrchestrationPolicy | null;
   supported_policy_fields?: string[];
   benchmark?: { status: string; rows: import("./orchestration").BenchmarkRow[] };
