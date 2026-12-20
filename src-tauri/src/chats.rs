@@ -3,6 +3,7 @@
 
 use crate::backends::{turn, turn::TurnStatus, Account, BackendEvent, BackendKind, InputMode, LaunchSpec};
 use crate::groupchat;
+use crate::orchestration::events;
 use crate::paths;
 use crate::setup;
 use crate::state::AppState;
@@ -119,15 +120,18 @@ async fn codex_disable_list(st: &AppState, program: &std::path::Path) -> Vec<Str
 
 /// Launch spec for a chat seat: no tools, its own empty folder, the user's model choice.
 pub async fn seat_spec(st: &AppState, account: &Account, cwd: std::path::PathBuf) -> Result<LaunchSpec> {
+    scoped_seat_spec(st, account, cwd, None, None).await
+}
+
+async fn scoped_seat_spec(st: &AppState, account: &Account, cwd: std::path::PathBuf, project: Option<&str>, seat: Option<&str>) -> Result<LaunchSpec> {
     let s = st.settings();
     let program = setup::find_cli(account.kind, &s, &st.paths.home)?;
     let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd);
     spec.input = InputMode::OneShot;
-    spec.model = match account.kind {
-        BackendKind::Claude => Some(s.claude_model.clone()),
-        BackendKind::Codex => Some(s.codex_model.clone()),
-    }
-    .filter(|m| !m.is_empty());
+    let choice = crate::orchestration::launch(&st.store, &s, &account, project, seat, None, None)?;
+    spec.model = choice.model;
+    spec.effort = choice.effort;
+    spec.route_reason = Some(choice.reason);
     if account.kind == BackendKind::Codex {
         spec.disable_features = codex_disable_list(st, &program).await;
     }
@@ -153,7 +157,8 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
     let chat_id = seat.chat_id.clone();
     let result: Result<turn::TurnOutcome> = async {
         let account = st.store.account(&seat.account_id).context("This seat's account was removed in Settings")?;
-        let mut spec = seat_spec(&st, &account, seat_dir(&st, &seat.id)?).await?;
+        let chat = st.store.chat(&chat_id)?;
+        let mut spec = scoped_seat_spec(&st, &account, seat_dir(&st, &seat.id)?, chat.project_id.as_deref(), Some(&seat.id)).await?;
         if st.settings().chunked_replies {
             spec.system_append = Some(CHUNKED_REPLIES.to_string());
         }
@@ -175,9 +180,16 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
             },
             Mode::Fresh => spec.ephemeral = true,
         }
+        let generation = events::begin_spec(&st.store, &seat.id, chat.project_id.as_deref(), None, &spec)?;
+        let mut observation_error = None;
         let mut raw = Vec::new();
         let (app2, chat2, msg2) = (app.clone(), chat_id.clone(), message_id.clone());
         let out = turn::run_prompt(&spec, &prompt, cancel, TURN_TIMEOUT, |line, events| {
+            if let Ok(v) = serde_json::from_str(line) {
+                if let Err(e) = events::observe(&st.store, &seat.id, generation, &v) {
+                    observation_error = Some(e);
+                }
+            }
             raw.push(line.to_string());
             for e in events {
                 match e {
@@ -189,6 +201,7 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
         })
         .await?;
         let _ = st.store.add_events("seat", &seat.id, &raw);
+        if let Some(e) = observation_error { return Err(e); }
         // Keep the session only once a turn really happened, so a failed first turn never leaves a
         // session id that can't be resumed.
         if matches!(mode, Mode::Ask) && out.status == TurnStatus::Done {
@@ -198,8 +211,8 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
             }
         }
         let limited = out.status == TurnStatus::UsageLimit;
-        if limited || out.status == TurnStatus::Done {
-            set_limit(&st, &app, &account.id, limited, out.resets_at);
+        if limited {
+            set_limit(&st, &app, &account.id, true, out.resets_at);
         }
         if let Some(p) = out.used_pct {
             set_usage(&st, &app, &account.id, p, out.usage_resets_at);
@@ -232,8 +245,13 @@ async fn run_reply(st: Arc<AppState>, app: Sink, seat: Seat, message_id: String,
 
 pub(crate) fn set_limit(st: &AppState, app: &Sink, account_id: &str, limited: bool, resets_at: Option<i64>) {
     let mut l = st.limits.lock().unwrap_or_else(|p| p.into_inner());
-    let changed = l.get(account_id).map(|x| x.limited) != Some(limited);
     let prev = l.get(account_id).cloned();
+    // A second window must never shorten an existing hold.
+    let resets_at = match prev.as_ref().filter(|p| limited && p.limited) {
+        Some(p) => p.resets_at.max(resets_at.filter(|r| *r > 0)),
+        None => resets_at.filter(|r| *r > 0),
+    };
+    let changed = prev.as_ref().map(|x| (x.limited, x.resets_at)) != Some((limited, resets_at));
     let info = AccountLimit { account_id: account_id.to_string(), limited, resets_at, used_pct: prev.as_ref().and_then(|p| p.used_pct), usage_resets_at: prev.as_ref().and_then(|p| p.usage_resets_at), checked_at: prev.and_then(|p| p.checked_at) };
     l.insert(account_id.to_string(), info.clone());
     if changed {
@@ -244,10 +262,19 @@ pub(crate) fn set_limit(st: &AppState, app: &Sink, account_id: &str, limited: bo
 /// The CLI said how much of the account's usage is gone (Claude Code's rate-limit events while it
 /// works; Codex's `account/rateLimits`).
 pub(crate) fn set_usage(st: &AppState, app: &Sink, account_id: &str, used_pct: f64, resets_at: Option<i64>) {
+    if !(0.0..=100.0).contains(&used_pct) { return; }
+    let now = crate::store::now_ms();
+    let renewed = used_pct < 100.0 && resets_at.is_some_and(|r| r > now / 1000);
     let mut l = st.limits.lock().unwrap_or_else(|p| p.into_inner());
     let e = l.entry(account_id.to_string()).or_insert_with(|| AccountLimit { account_id: account_id.to_string(), limited: false, resets_at: None, used_pct: None, usage_resets_at: None, checked_at: None });
-    e.used_pct = Some(used_pct.clamp(0.0, 100.0));
-    e.usage_resets_at = resets_at.or(e.usage_resets_at);
+    // A clock tick, token sample or undated balance cannot establish recovery.
+    if renewed && e.limited && e.resets_at.is_some_and(|r| r > 0 && r <= now / 1000)
+        && matches!(crate::orchestration::has_exhausted_window(&st.store, account_id), Ok(false)) {
+        e.limited = false;
+        e.resets_at = None;
+    }
+    e.used_pct = Some(used_pct);
+    e.usage_resets_at = resets_at;
     e.checked_at = Some(crate::store::now_ms());
     send(app, "account-limit", e.clone());
 }
@@ -259,13 +286,13 @@ pub async fn refresh_codex_usage(st: &Arc<AppState>) {
     let s = st.settings();
     let Ok(program) = crate::setup::find_cli(crate::backends::BackendKind::Codex, &s, &st.paths.home) else { return };
     for a in accounts.into_iter().filter(|a| a.kind == crate::backends::BackendKind::Codex) {
-        if let Ok(Some((pct, resets))) = codex_usage(&program, &a).await {
+        if let Ok(Some((pct, resets))) = codex_usage(&program, &a, Some(&st.store)).await {
             set_usage(st, &st.sink(), &a.id, pct, resets);
         }
     }
 }
 
-async fn codex_usage(program: &std::path::Path, account: &crate::backends::Account) -> Result<Option<(f64, Option<i64>)>> {
+async fn codex_usage(program: &std::path::Path, account: &crate::backends::Account, store: Option<&crate::store::Store>) -> Result<Option<(f64, Option<i64>)>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let (env_set, env_remove) = crate::backends::account_env(account);
     let mut c = tokio::process::Command::new(program);
@@ -283,26 +310,58 @@ async fn codex_usage(program: &std::path::Path, account: &crate::backends::Accou
         crate::backends::codex::rpc_request(1, "initialize", crate::backends::codex::initialize_params()),
         crate::backends::codex::rpc_notification("initialized", serde_json::json!({})),
         crate::backends::codex::rpc_request(2, "account/rateLimits/read", serde_json::Value::Null),
+        crate::backends::codex::rpc_request(3, "model/list", serde_json::json!({"limit":100})),
     ];
     for m in msgs {
         stdin.write_all(format!("{m}\n").as_bytes()).await?;
     }
     stdin.flush().await?;
+    let mut limits = None;
     let read = async {
+        let mut listed = false;
+        let mut models = Vec::new();
+        let mut list_id = 3u64;
+        let mut received = false;
         while let Some(l) = lines.next_line().await? {
             let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_default();
-            if v["id"] == 2 {
-                let r = &v["result"]["rateLimits"];
-                let windows: Vec<&serde_json::Value> = [&r["primary"], &r["secondary"]].into_iter().filter(|w| w["usedPercent"].is_number()).collect();
-                let top = windows.into_iter().max_by(|a, b| a["usedPercent"].as_f64().partial_cmp(&b["usedPercent"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
-                return Ok::<_, anyhow::Error>(top.map(|w| (w["usedPercent"].as_f64().unwrap_or(0.0), w["resetsAt"].as_i64())));
+            if !listed && v["id"] == list_id {
+                listed = true;
+                if let Some(page) = v["result"]["data"].as_array() {
+                    models.extend(page.iter().cloned());
+                    if let Some(cursor) = v["result"]["nextCursor"].as_str().filter(|s| !s.is_empty()) {
+                        if list_id < 22 {
+                            list_id += 1;
+                            let request = crate::backends::codex::rpc_request(list_id, "model/list", serde_json::json!({"limit":100,"cursor":cursor}));
+                            stdin.write_all(format!("{request}\n").as_bytes()).await?;
+                            listed = false;
+                        }
+                    } else if let Some(store) = store {
+                        let _ = events::catalog(store, &account.id, &serde_json::json!({"data":models}));
+                    }
+                }
             }
+            if v["id"] == 2 {
+                received = true;
+                let r = &v["result"]["rateLimits"];
+                if let Some(store) = store {
+                    let _ = events::limits(store, &account.id, r);
+                }
+                let windows: Vec<_> = [&r["primary"], &r["secondary"]].into_iter().filter(|w| !w.is_null()).collect();
+                // A partial or invalid window cannot certify that the account recovered.
+                let complete = r["spendControlReached"] != true && windows.iter().all(|w| w["usedPercent"].as_f64().is_some_and(|n| (0.0..=100.0).contains(&n))
+                    && w["resetsAt"].as_i64().is_some_and(|t| t > 0)
+                    && matches!(w["windowDurationMins"].as_i64(), Some(300 | 10080)));
+                let windows: Vec<_> = windows.into_iter().filter(|w| w["usedPercent"].is_number()).collect();
+                let top = windows.into_iter().max_by(|a, b| a["usedPercent"].as_f64().partial_cmp(&b["usedPercent"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
+                limits = top.map(|w| (w["usedPercent"].as_f64().unwrap_or(0.0), w["resetsAt"].as_i64().filter(|_| complete)));
+            }
+            if listed && received { break; }
         }
-        Ok(None)
+        Ok::<(), anyhow::Error>(())
     };
-    let out = tokio::time::timeout(std::time::Duration::from_secs(30), read).await.unwrap_or(Ok(None));
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), read).await;
     let _ = child.kill().await;
-    out
+    Ok(limits)
 }
 
 pub fn limits(st: &AppState) -> Vec<AccountLimit> {
@@ -730,13 +789,38 @@ pub type Replies = tokio::sync::Mutex<HashMap<String, CancellationToken>>;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn orchestration_fake_discovery_is_account_scoped() {
+        use crate::orchestration::{get, preview};
+        use serde_json::json;
+        let store = Store::in_memory().unwrap();
+        let account = store.add_account(BackendKind::Codex, "fake", None).unwrap();
+        let program = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/fake_codex_appserver.py");
+        assert_eq!(codex_usage(&program, &account, Some(&store)).await.unwrap(), Some((15.0, Some(42))));
+        let snapshot = get(&store, &json!({"scope":"global"})).unwrap();
+        assert_eq!(snapshot["usage"][0]["remaining_pct"], 85.0);
+        assert_eq!(snapshot["usage"][0]["reset_at_ms"], 42000);
+        assert_eq!(snapshot["models"][0]["id"], "fixture-model");
+        let mut input = json!({"scope":"provider","provider":"codex","account_id":account.id,
+            "policy":{"pinned":true,"model":"fixture-model","effort":"medium"}});
+        let status = |v: &serde_json::Value| preview(&store, &Settings::default(), v).unwrap()["status"].clone();
+        assert_eq!(status(&input), "blocked");
+        crate::orchestration::subscription::set(&store,&json!({"action":"confirm","account_id":account.id,"provider":"codex","model":"fixture-model","transport":"local","subscription_only":true,"expires_at_ms":crate::store::now_ms()+60000})).unwrap();
+        assert_eq!(status(&input), "selected");
+        input["policy"]["effort"] = json!("high");
+        assert_eq!(status(&input), "blocked");
+        input["policy"]["effort"] = json!("medium");
+        input["account_id"] = json!("other");
+        assert_eq!(status(&input), "blocked");
+    }
+
     /// Real (the user's default Codex sign-in): read its usage %.
     #[tokio::test]
     #[ignore]
     async fn real_codex_usage() {
         let prog = crate::paths::which("codex").expect("codex on PATH");
         let a = crate::backends::Account { id: "x".into(), kind: crate::backends::BackendKind::Codex, name: "c".into(), folder: None };
-        let u = codex_usage(&prog, &a).await.unwrap();
+        let u = codex_usage(&prog, &a, None).await.unwrap();
         println!("USAGE {u:?}");
         assert!(u.is_some_and(|(p, _)| (0.0..=100.0).contains(&p)));
     }

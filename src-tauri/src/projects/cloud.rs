@@ -22,6 +22,15 @@ pub fn launcher_dir(st: &AppState, project_id: &str, repo: &str, base: &str) -> 
     st.paths.data.join("projects").join(project_id).join("cloud-launchers").join(format!("{key:x}"))
 }
 
+pub(super) fn check_launcher(dir: &std::path::Path, repo: &str) -> Result<()> {
+    let origin = super::git::git(dir, &["remote", "get-url", "origin"])
+        .map_err(|_| anyhow::anyhow!("Cannot verify cached Codex launcher origin"))?;
+    if origin.trim() != format!("https://github.com/{repo}.git") {
+        bail!("Cached Codex launcher has a different origin");
+    }
+    Ok(())
+}
+
 fn gh_helper(st: &AppState) -> Result<String> {
     let gh = crate::github::gh_program(st)?;
     Ok(format!("credential.helper=!{} auth git-credential", gh.display()))
@@ -29,14 +38,16 @@ fn gh_helper(st: &AppState) -> Result<String> {
 
 /// A shallow clone of the project's GitHub repo on its base branch, up to date with GitHub.
 pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBuf> {
+    #[cfg(test)]
+    if st.selftest.as_deref() == Some("offline-cloud-queue") {
+        // Use the disposable fixture repository without cloning or fetching.
+        return Ok(PathBuf::from(project.repo_path.as_ref().context("Missing fake repo")?));
+    }
     let repo = project.github_repo.clone().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let dir = launcher_dir(st, &project.id, &repo, &base);
     if dir.join(".git").exists() {
-        let origin = super::git::git(&dir, &["remote", "get-url", "origin"])?;
-        if origin.trim() != format!("https://github.com/{repo}.git") {
-            bail!("Cached Codex launcher has a different origin");
-        }
+        check_launcher(&dir, &repo)?;
     }
     let helper = gh_helper(st)?;
     let run = |args: Vec<String>, cwd: Option<PathBuf>| async move {

@@ -378,7 +378,22 @@ export interface ProjectInput {
 export type ThreadStatus = "cloud_pending" | "queued" | "starting" | "working" | "waiting_for_you" | "idle" | "done" | "failed" | "stopped" | "usage_limit";
 export type Profile = "read_only" | "edit_in_worktree" | "edit_and_push";
 
+export interface CloudMonitor {
+  state: "connecting" | "live" | "busy" | "unknown" | "stale" | "completed" | "failed" | "unsupported" | "unavailable";
+  passive?: boolean;
+  since: number;
+  last_event: number | null;
+  last_activity: number | null;
+  activity: string | null;
+  last_busy: number | null;
+  last_check: number | null;
+  transport_error: number | null;
+  warned: boolean;
+  disconnected: boolean;
+}
+
 export interface Thread {
+  cloud_monitor?: CloudMonitor | null;
   id: string;
   project_id: string;
   number: number;
@@ -568,6 +583,7 @@ export interface WorkerRow {
 }
 
 export type ThreadEvent = { generation?: number; project_id?: string; account_id?: string | null; thread_kind?: Thread["kind"] } & (
+  | { thread_id: string; kind: "cloud_monitor"; monitor: CloudMonitor; session_id: string | null }
   | { thread_id: string; kind: "pr"; url: string }
   | { thread_id: string; kind: "process"; generation: number; running: boolean }
   | { thread_id: string; kind: "item" | "item_updated"; item: Item }
@@ -673,7 +689,78 @@ export interface DeviceHello { ok: boolean; version: string; host: string; home:
 export interface RunnerUnit { unit: string; state: string; user: boolean }
 export interface ComputerRunners { device: string; label: string; runners: RunnerUnit[]; error: string | null }
 
+export type Provider = "claude" | "codex";
+export interface OrchestrationPolicy {
+  profile?: "balanced" | "quality" | "performance" | "conservation" | "custom";
+  provider?: Provider;
+  model?: string;
+  effort?: string;
+  speed?: "standard";
+  pinned?: boolean;
+  preferred?: string[];
+  fallbacks?: string[];
+  denied?: string[];
+  allowed?: string[];
+  account_id?: string;
+  provider_caps?: Partial<Record<Provider, number>>;
+  role_defaults?: Partial<Record<"coordinator" | "reviewer" | "worker", { model?: string; effort?: string }>>;
+  cross_provider_review?: "off" | "prefer" | "require";
+  max_parallel?: number;
+  max_retries?: number;
+}
+export interface OrchestrationTask {
+  task_kind?: string;
+  review_of?: string;
+  dependencies?: string[];
+  files?: string[];
+  acceptance?: string;
+  risk?: "routine" | "standard" | "low" | "medium" | "high" | "critical";
+  complexity?: "low" | "medium" | "high" | "critical";
+  blocking?: boolean;
+  context_tokens?: number;
+  max_retries?: number;
+}
+export interface OrchestrationInput {
+  preview_kind?: "policy";
+  cloud?: boolean;
+  task?: OrchestrationTask & { visual?: boolean };
+  account_id?: string;
+  scope: "global" | "provider" | "project" | "agent";
+  provider?: Provider;
+  project_id?: string;
+  thread_id?: string;
+  policy?: OrchestrationPolicy;
+}
+interface Runner { provider: Provider; account_id: string }
+export interface OrchestrationState {
+  cloud?: boolean;
+  inherited_effort?: boolean;
+  constraints?: OrchestrationPolicy | null;
+  supported_policy_fields?: string[];
+  benchmark?: { status: string; rows: import("./orchestration").BenchmarkRow[] };
+  policy: OrchestrationPolicy;
+  models: (Runner & { id: string; capability_sources?: Record<string, string>; effort_source?: string; context_source?: string; evidence_ref?: string; can_confirm?: boolean; superseded?: boolean; source?: string; observed_at_ms?: number; billing_source?: string; generation_source?: string; expires_at_ms?: number; transport?: "local" | "cloud"; billing?: string; auto?: boolean; verified?: boolean; account_available?: boolean; available: boolean; efforts: string[]; speeds: string[]; context_window: number | null; capabilities: string[] })[];
+  usage: (Runner & { remaining_pct: number | null; weekly_remaining_pct: number | null; reset_at_ms: number | null; weekly_reset_at_ms: number | null; observed_at_ms: number; input_tokens: number | null; output_tokens: number | null })[];
+  agents: (Runner & { thread_id: string; generation: number; requested_model: string | null; confirmed_model: string | null; confirmed_effort?: string; effort: string | null; speed: string; reason: string })[];
+}
+export interface OrchestrationPreview {
+  effort_source?: "provider_managed" | "requested";
+  account_id?: string | null;
+  status: "selected" | "blocked" | "unverified";
+  provider: Provider | null;
+  model: string | null;
+  effort: string | null;
+  speed: string | null;
+  reason: string;
+}
+
 export const api = {
+  orchestrationSubscription: (input: { account_id: string; provider: Provider; model: string; transport: "local" | "cloud" } &
+    ({ action: "confirm"; subscription_only: true; expires_at_ms: number; current_generation?: boolean; capabilities?: string[]; efforts?: string[]; context_window?: number; evidence_ref?: string } | { action: "revoke" })) =>
+    inTauri ? tauriInvoke<{ action: "confirm" | "revoke" }>("orchestration_subscription", { input }) : Promise.reject(DESKTOP_ONLY),
+  orchestrationGet: (input: OrchestrationInput) => invoke<OrchestrationState>("orchestration_get", { input }),
+  orchestrationSet: (input: OrchestrationInput & { policy: OrchestrationPolicy }) => invoke<OrchestrationState>("orchestration_set", { input }),
+  orchestrationPreview: (input: OrchestrationInput) => invoke<OrchestrationPreview>("orchestration_preview", { input }),
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
   settingsSet: (settings: Settings) => invoke<Settings>("settings_set", { settings }),
@@ -799,12 +886,14 @@ export const api = {
   fileRead: (projectId: string, name: string) => invoke<{ kind: string; content: string; truncated: boolean }>("file_read", { projectId, name }),
   fileDelete: (projectId: string, name: string) => invoke<void>("file_delete", { projectId, name }),
   fileOpenExternal: (projectId: string, name: string) => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<void>("file_open_external", { projectId, name }),
-  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
+  threadCreate: (req: { project_id: string; title: string; task: string; account_id: string; profile: Profile; model: string | null; orchestration_task?: OrchestrationTask; effort?: string; speed?: "standard"; issue?: number | null; visual?: boolean; cloud?: boolean; device?: string | null }) =>
     invoke<Thread>("thread_create", { req }),
   threadsList: (projectId: string) => invoke<Thread[]>("threads_list", { projectId }),
   // Header reads may target a reserved assistant ID. Page reads validate a revision.
   threadGet: (id: string, limit?: number, key?: string | string[]) => invoke<ThreadView>("thread_get",
     Array.isArray(key) ? { id, limit, messageIds: key } : limit === 0 ? { id, limit, messageId: key } : { id, limit, known: key }),
+  threadCloudRecover: (id: string, generation: number, itemId: string, expected: string) =>
+    invoke<void>("thread_cloud_recover", { id, generation, itemId, expected }),
   threadSend: (id: string, text: string, images?: string[], expectedAccount?: string, sendId?: string) => invoke<void>("thread_send", { id, text, images, expectedAccount, sendId }),
   threadAllowSite: (id: string, itemId: string, generation: number, site: string) =>
     invoke<void>("thread_allow_site", { id, itemId, generation, site }),

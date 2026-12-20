@@ -16,12 +16,15 @@
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
-  import { projects, statusInfo, profileLabel, elapsed } from "../lib/projects.svelte";
+  import { projects, workerStatus, cloudProgressAge, profileLabel, elapsed } from "../lib/projects.svelte";
   import { api, type FileChange, type Item } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
   import VisualThumb from "../lib/VisualThumb.svelte";
+  import RoutingDialog from "../lib/RoutingDialog.svelte";
+  import WorkerModel from "../lib/WorkerModel.svelte";
+  import { canAcknowledgeHistory, isCodexHistory, lastCodexTurn } from "../lib/codexHistory";
 
   let { id }: { id: string } = $props();
 
@@ -50,7 +53,26 @@
   }
   let switchTo = $state("");
   let switchModel = $state("");
+  let switchBlocked = $state(false);
   const items = $derived(timeline.view?.items ?? []);
+  const deliveryLabels: Record<string, string> = {
+    cloud_pending: "Pending · not sent",
+    cloud_queued: "Queued",
+    cloud_sending: "Sending · delivery unconfirmed",
+    cloud_retry: "Busy · rejected, retry scheduled",
+    cloud_rejected: "Rejected as busy · not sent",
+    cloud_uncertain: "Delivery uncertain · check the Codex task before continuing",
+    cloud_acknowledged: "Delivery uncertainty acknowledged · no resend",
+    cloud_sent: "Delivered",
+    cloud_failed: "Turn failed",
+  };
+  const outbox = $derived(items.filter(i => i.kind === "user" &&
+    ["cloud_pending", "cloud_queued", "cloud_sending", "cloud_retry", "cloud_rejected", "cloud_uncertain"].includes(i.status ?? "")));
+  const recovery: Record<string, string> = {
+    cloud_uncertain: "Acknowledge without resending",
+    cloud_rejected: "Retry rejected message",
+    cloud_pending: "Send pending message",
+  };
   const blocks = $derived(groupItems(items));
   let scroller: HTMLElement | undefined = $state();
   let prOpen = $state(false);
@@ -58,10 +80,11 @@
   let prCloses = $state(false);
   let pr = $state<{ state: string; url: string } | null>(null);
   const prUrl = $derived(timeline.view?.thread.pr_url);
+  const historyOnly = $derived(isCodexHistory(timeline.view?.thread));
   $effect(() => {
     let active = true;
     pr = null;
-    if (prUrl && app.settings?.github_enabled) {
+    if (!historyOnly && prUrl && app.settings?.github_enabled) {
       void api.threadPrState(id).then(x => { if (active) pr = x; }).catch(() => {});
     }
     return () => { active = false; };
@@ -87,6 +110,8 @@
     if (ok !== undefined) parked[i.id] = true;
   }
   const t = $derived(v?.thread);
+  const cloud = $derived(t?.cloud && t.backend === "codex" ? t.cloud_monitor : null);
+  const observed = (time: number | null) => time ? new Date(time).toLocaleString() : "none";
   const account = $derived(app.accounts.find((a) => a.id === t?.account_id));
   const claudeWeb = $derived(t?.cloud && t.backend === "claude");
   const busy = $derived(!!t && ["starting", "working", "waiting_for_you"].includes(t.status));
@@ -112,7 +137,7 @@
   });
 
   async function send() {
-    if (!timeline.canAct || (claudeWeb && !t?.session_id) || draft.posting || (draft.blocked || (!draft.text.trim() && !draft.pending.length)) || !t || t.status === "done") return;
+    if (!t || !canSend) return;
     const m = draft.text;
     const images = draft.snapshot(m, t.account_id);
     const revision = draft.revision;
@@ -157,7 +182,7 @@
     }
   }
   async function doSwitch() {
-    if (!switchTo) return;
+    if (!switchTo || switchBlocked) return;
     const ok = await timeline.mutate(() => api.threadSwitch(id, switchTo, switchModel.trim() || null));
     if (ok !== undefined) switching = false;
   }
@@ -184,7 +209,10 @@
     if (!host || !t || t.generation === undefined || !timeline.canApprove(i)) return;
     await api.threadAllowSite(id, i.id, t.generation, host);
   }
-  const canAttach = $derived(timeline.canAct && !!t && t.status !== "done");
+  const canAttach = $derived(timeline.canAct && !!t && !t.cloud && t.status !== "done");
+  const canSend = $derived(!!t && !historyOnly && timeline.canAct && t.status !== "done" &&
+    (!claudeWeb || !!t.session_id) && !draft.posting && !draft.blocked &&
+    (draft.pending.length ? canAttach : !!draft.text.trim()));
   const scope = $derived(JSON.stringify([projectId, t?.account_id]));
 </script>
 
@@ -198,16 +226,54 @@
         <BackendMark kind={t.backend} size={20} />
         <h1 class="grow title">{t.title}</h1>
         {#if t.cloud}<span class="chip cloud">☁ {claudeWeb ? "Claude web" : "Codex cloud"}</span>{/if}
-        <span class="status row small"><span class="dot {statusInfo[t.status]?.dot}"></span>{statusInfo[t.status]?.label ?? t.status}</span>
-        <span class="small muted">{elapsed(t.started_at, chat.now)}</span>
+        <span class="status row small"><span class="dot {workerStatus(t)?.dot}"></span>{workerStatus(t)?.label ?? t.status}</span>
+        {#if !historyOnly}<span class="small muted">{elapsed(t.started_at, chat.now)}</span>{/if}
       </div>
       <div class="row small muted meta">
         <span>{account?.name ?? "removed account"}{t.model ? ` · ${t.model}` : ""}</span>
+        {#if !t.cloud}<RoutingDialog projectId={t.project_id} targets={[t]} disabled={!timeline.canAct} />{/if}
         <span>· {profileLabel[t.profile]}</span>
         {#if t.branch}<span>· <span class="mono">{t.branch}</span> from <span class="mono">{t.base}</span>{#if v.delivery}{#if v.delivery.uncommitted || v.delivery.unpushed > 0}<span class="warn-text"> · {[v.delivery.uncommitted ? "uncommitted changes" : "", v.delivery.unpushed > 0 ? `${v.delivery.unpushed} commit${v.delivery.unpushed === 1 ? "" : "s"} ${v.delivery.pushed ? "not pushed" : "not on GitHub yet"}` : ""].filter(Boolean).join(", ")}</span>{:else if v.delivery.commits > 0} · all on GitHub{/if}{/if}</span>{#if t.cloud && project?.github_repo}<span>· <button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/tree/${t.branch}`)}>branch on GitHub ↗</button></span>{/if}{:else}<span>· scratch folder</span>{/if}
         {#if t.issue}<span>· {#if project?.github_repo}<button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/issues/${t.issue}`)}>issue #{t.issue} ↗</button>{:else}issue #{t.issue}{/if}</span>{/if}
         {#if t.pr_url}<span>· <button class="ghost link" onclick={() => api.openGithub(t.pr_url!)}>PR{pr ? ` (${pr.state.toLowerCase()})` : ""} ↗</button></span>{/if}
       </div>
+      {#if historyOnly}
+        <div class="small history">
+          <div>{#if t.session_id}Codex task <span class="mono">{t.session_id}</span>{:else}Task ID unavailable{/if}</div>
+          <div>{lastCodexTurn(t)}{#if cloud?.last_event && (cloud.state === "completed" || cloud.state === "failed")} · {observed(cloud.last_event)}{/if}</div>
+          <div class="muted">{cloudProgressAge(t, chat.now)}{#if cloud?.last_activity} · {observed(cloud.last_activity)}{/if}</div>
+          <div class="muted">Current status unknown. This read-only history stays local. Sending and retries are disabled.</div>
+        </div>
+      {:else if t.cloud && t.backend === "codex" && !cloud}
+        <div class="small muted">{cloudProgressAge(t, chat.now)}</div>
+      {:else if cloud}
+        <div class="small muted">
+          {#if t.session_id}Task <span class="mono">{t.session_id}</span> · {/if}
+          {#if outbox.length}
+            <div class="warn-text">{outbox.length} unresolved {outbox.length === 1 ? "message" : "messages"} · {deliveryLabels[outbox[0].status!]}
+              {#if recovery[outbox[0].status!]}
+                {v.running ? "Resolve the oldest message below first." : "Restore the monitor to resolve the queue."}
+              {/if}
+            </div>
+          {/if}
+          {cloudProgressAge(t, chat.now)}{#if cloud.last_activity} · {observed(cloud.last_activity)}{/if}
+          {#if cloud.activity} ({cloud.activity}){/if}
+          · Last Codex event {observed(cloud.last_event)}
+          {#if cloud.last_busy} · Busy confirmed {observed(cloud.last_busy)}{/if}
+          {#if cloud.transport_error} · Last stream loss {observed(cloud.transport_error)}{/if}
+          · Local CLI help checked {observed(cloud.last_check)}
+          {#if cloud.disconnected || cloud.state === "stale" || (t.status === "stopped" && cloud.state !== "completed")}
+            <div class="warn-text">
+              Status unknown. No passive reconnect or replay. Check this task at chatgpt.com/codex.
+              {#if t.session_id && t.status !== "done"}
+                <button class="ghost link" disabled={!!draft.text || draft.posting} onclick={() => draft.text = "Please summarize the previous turn, including checks, pushed branch and last commit. Do not make further changes."}>Draft summary request</button>
+                Sending starts a new turn.
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+      {#if !historyOnly}
       <div class="row actions">
         {#if claudeWeb}
           {#if t.session_id}
@@ -220,7 +286,7 @@
           <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
           <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadStop(id))} title="Stop the process">Stop</button>
         {:else if timeline.runningKnown && !v.running && t.status !== "done"}
-          <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>Resume</button>
+          <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>{t.cloud && t.backend === "codex" ? "Restore monitor" : "Resume"}</button>
         {/if}
         {#if !t.cloud}<button class="ghost" disabled={!timeline.canAct} onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>{/if}
         <button class="ghost" class:on={!!shown} onclick={toggleInstructions} title="Everything this worker is told before its task">Instructions</button>
@@ -230,7 +296,8 @@
         <span class="grow"></span>
         <button class="ghost danger" onclick={remove} disabled={!timeline.canAct || !timeline.gitReady || (claudeWeb && busy)}>Remove</button>
       </div>
-      {#if prOpen && timeline.canAct}
+      {/if}
+      {#if !historyOnly && prOpen && timeline.canAct}
         <div class="card switch row">
           <input type="text" class="grow" bind:value={prTitle} aria-label="PR title" />
           {#if t.issue}<label class="row small"><input type="checkbox" bind:checked={prCloses} /> Closes #{t.issue} (else “Part of”)</label>{/if}
@@ -251,10 +318,12 @@
           <span class="small">Stop and continue on</span>
           <select bind:value={switchTo} aria-label="Account">
             <option value="">choose…</option>
-            {#each app.accounts.filter((a) => a.id !== t.account_id && app.accountHealth(a.id) !== "signed_out") as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
+            {#each app.accounts.filter((a) => app.accountHealth(a.id) !== "signed_out") as a (a.id)}<option value={a.id}>{a.name}{a.id === t.account_id ? " (current)" : ""}</option>{/each}
           </select>
-          <input type="text" placeholder="model (optional)" bind:value={switchModel} class="model" aria-label="Model" />
-          <button class="primary" disabled={!timeline.canAct || !switchTo} onclick={doSwitch}>Switch</button>
+          {#key JSON.stringify([t.id, t.account_id, t.generation])}
+            <WorkerModel projectId={t.project_id} threadId={id} accountId={switchTo} bind:model={switchModel} bind:blocked={switchBlocked} />
+          {/key}
+          <button class="primary" disabled={!timeline.canAct || !switchTo || switchBlocked} onclick={doSwitch}>Switch</button>
           <span class="small muted grow">Sessions can't move between accounts, so the new one starts with a summary of the work so far.</span>
         </div>
       {/if}
@@ -284,7 +353,20 @@
           {:else}
           {@const i = b.item}
           {#if i.kind === "user"}
-            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><DeliveryStatus item={i} /><MessageImages ids={i.data?.images} /><Markdown text={i.text} /></div>
+            <div class="user" data-item={i.id}>
+              <div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>
+              {#if !i.status?.startsWith("cloud_")}<DeliveryStatus item={i} />{/if}
+              <MessageImages ids={i.data?.images} />
+              <Markdown text={i.text} />
+              {#if t.cloud && i.status && deliveryLabels[i.status]}
+                <div class="small muted">{deliveryLabels[i.status]}
+                  {#if outbox[0]?.id === i.id && recovery[i.status] && t.generation !== undefined &&
+                    (historyOnly ? timeline.runningKnown && !v.running && canAcknowledgeHistory(t, i) : v.running)}
+                    <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadCloudRecover(id, t.generation!, i.id, i.status!))}>{recovery[i.status]}</button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
           {:else if i.kind === "assistant"}
             <div class="assistant" data-item={i.id} data-seat={i.thread_id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={!timeline.canAct || parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}
@@ -307,7 +389,7 @@
               <div class="small muted">{i.status === "open" ? `${account?.name ?? "The worker"} wants to do something outside its permissions` : i.status === "approved_for_thread" ? "Approved for this thread" : `Request ${i.status}`}</div>
               <div><b>{i.text}</b></div>
               {#if inputText(i)}<pre class="io">{inputText(i)}</pre>{/if}
-              {#if timeline.canApprove(i)}
+              {#if !historyOnly && timeline.canApprove(i)}
                 <div class="row">
                   <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadAnswer(id, i.id, true))}>Approve</button>
                   <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadAnswer(id, i.id, true, true))} title={t.backend === "codex" ? "Codex won't ask again for this kind of action in this session" : "Allow exactly this command for this thread from now on"}>Allow for this thread</button>
@@ -320,7 +402,9 @@
             <div class="approval card">
               <div class="small muted">Blocked by the “{profileLabel[t.profile]}” profile</div>
               <pre class="io">{i.text}</pre>
-              {#if i.status === "denied"}<button class="small" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadRerunDenied(id, i.id))}>Re-run with approval</button>{:else}<span class="small muted">Approved and re-run.</span>{/if}
+              {#if !historyOnly}
+                {#if i.status === "denied"}<button class="small" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadRerunDenied(id, i.id))}>Re-run with approval</button>{:else}<span class="small muted">Approved and re-run.</span>{/if}
+              {/if}
             </div>
           {:else if i.kind === "image"}
             <div class="card imgitem">
@@ -349,7 +433,7 @@
         {/each}
         {#if (timeline.live[id] ?? "")}
           <div class="assistant live" data-seat={id}><Markdown streaming text={(timeline.live[id] ?? "")} /><div class="mact" inert><CopyButton text="" /><button class="ghost tiny" disabled>Park</button></div></div>
-        {:else if t.status === "working"}
+        {:else if t.status === "working" && !(t.cloud && t.backend === "codex")}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}
         <JumpNav {scroller} reveal={() => v?.has_older && timeline.older(true)} key={"thread:" + id} mine=".user" />
@@ -374,16 +458,19 @@
       </div>
     {/if}
 
+    {#if !historyOnly}
     {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
     <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
       <Attachments {draft} />
-      <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
-      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!timeline.canAct || (claudeWeb && !t?.session_id) || draft.posting || (draft.blocked || (!draft.text.trim() && !draft.pending.length)) || t.status === "done"}>Send</button></div>
+      <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!canSend}>Send</button></div>
     </div>
+    {/if}
   </div>
 {/if}
 
 <style>
+  .history { display: grid; gap: 3px; overflow-wrap: anywhere; }
   .warn-text { color: var(--warn, #c98a1b); }
   .instr { margin-top: 8px; padding: 10px 12px; max-height: 50vh; overflow: auto; }
   .instr pre { white-space: pre-wrap; margin: 6px 0 10px; }
@@ -394,7 +481,7 @@
   .meta { flex-wrap: wrap; gap: 4px; }
   .actions { gap: 4px; flex-wrap: wrap; }
   .switch { flex-wrap: wrap; padding: 8px 10px; }
-  .switch select, .model { width: auto; }
+  .switch select { width: auto; }
   .link { padding: 0 2px; color: var(--accent); }
   .plan { list-style: none; margin: 4px 0; padding: 6px 10px; background: var(--hover); border-radius: 6px; }
   .plan li { display: flex; gap: 6px; }

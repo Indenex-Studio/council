@@ -12,6 +12,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src-tauri
 # Desktop-only: they touch this computer's screen, files outside Council, accounts, updates or
 # Remote itself. A paired device can't call them.
 DESKTOP_ONLY = {
+    "orchestration_subscription", "orchestration_get", "orchestration_set", "orchestration_preview",
     "clipboard_image", "account_add", "account_remove", "artifact_export", "artifact_open_external", "pane_popout",
     "selftest_mode", "selftest_artifact", "selftest_probe", "selftest_report", "file_open_external",
     "open_github", "open_claude_cloud", "update_install", "update_check", "visual_upload",

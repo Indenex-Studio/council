@@ -316,14 +316,79 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE decisions ADD COLUMN signoff_sha TEXT;",
     // 22: Only explicitly scoped scratch requests may lack a commit.
     "ALTER TABLE decisions ADD COLUMN concept_workspace TEXT;",
+    // 23: Before cloud_phase, only Codex could queue. Registration always
+    // advanced generation before spawning. Never infer unsent from a
+    // missing receipt alone, or replay a queued message on a sent session.
+    r#"
+    UPDATE threads SET cloud_phase='pending'
+      WHERE cloud=1 AND kind='worker' AND backend='codex' AND status='queued'
+        AND cloud_phase='' AND generation=0 AND session_id IS NULL
+        AND started_at IS NOT NULL AND error IS NULL AND visual=0
+        AND profile IN ('edit_in_worktree','edit_and_push')
+        AND length(trim(branch))>0 AND length(trim(base))>0
+        AND length(trim(account_id))>0 AND length(trim(reserved_repo))>0
+        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.owner_kind='thread' AND e.owner_id=threads.id)
+        AND NOT EXISTS (SELECT 1 FROM thread_items i WHERE i.thread_id=threads.id
+                        AND i.kind IN ('assistant','tool'));
+    UPDATE threads SET status='failed', error='Cloud delivery uncertain. Check provider before retrying.'
+      WHERE cloud=1 AND status='queued' AND cloud_phase!='pending';
+    "#,
+    // 24: T186 used 23 for this column and T198 used it for consent.
+    // Reconcile both layouts with T191's launch conversion in one transaction.
+    "ALTER TABLE threads ADD COLUMN cloud_monitor TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
     reconcile_image_preview(conn)?;
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+    // Standalone monitoring builds used slot 20 before branch reservations.
+    // An interrupted upgrade can also have the monitor column at 21 or 22.
+    let has = |name: &str| conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name=?1)",
+        [name], |r| r.get::<_, bool>(0),
+    );
+    let monitor = has("cloud_monitor")?;
+    let start = if current == 20 && monitor && !has("reserved_repo")? {
+        19 // first missing entry is PR #2 migration 20
+    } else {
+        current as usize
+    };
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(start) {
         let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(sql)?;
+        let version = i + 1;
+        if version == 24 {
+            let drafts = tx.table_exists(None, "auto_merge_draft")?;
+            if !monitor {
+                tx.execute_batch(sql)?;
+            }
+            if current == 23 && (monitor || drafts) {
+                // Both standalone builds skipped T191's conversion. Reuse
+                // the exact migration, including the prior-run veto below.
+                tx.execute_batch(MIGRATIONS[22])?;
+            }
+            if drafts {
+                // A draft contradicts a first launch regardless of attempt
+                // state. Leave T198's consent, drafts and trigger untouched.
+                tx.execute("UPDATE threads SET status='failed',cloud_phase='',
+                    error='Prior draft found. Check provider before retrying.'
+                    WHERE cloud=1 AND status='queued' AND id IN (SELECT worker FROM auto_merge_draft)", [])?;
+            }
+            // Standalone/interrupted upgrades may already have classified
+            // generation-zero rows at 23 despite contradictory outbox data.
+            tx.execute(&format!("UPDATE threads SET status='failed',cloud_phase='',
+                error='Cloud delivery uncertain. Check provider before retrying.'
+                WHERE cloud=1 AND status='queued' AND
+                    (cloud_phase!='pending' OR ({}) IS NOT TRUE)", super::projects::UNSENT_LAUNCH), [])?;
+        } else {
+            tx.execute_batch(sql)?;
+        }
+        // T191 kept run history outside the numbered schema. A run record
+        // contradicts generation zero even if the provider never sent a receipt.
+        if matches!(version, 23 | 24) && tx.table_exists(None, "orchestration_runs")? {
+            tx.execute("UPDATE threads SET status='failed',cloud_phase='',
+                error='Prior cloud run found. Check provider before retrying.'
+                WHERE cloud_phase='pending' AND id IN (SELECT id FROM orchestration_runs)", [])?;
+        }
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }
@@ -474,11 +539,401 @@ mod tests {
     }
 
     #[test]
+    fn combined_reopen_release_and_pr2() {
+        for version in [19usize,22] {
+            let tmp=tempfile::tempdir().unwrap();
+            let file=tmp.path().join("source.sqlite");
+            let c=rusqlite::Connection::open(&file).unwrap();
+            for sql in &super::MIGRATIONS[..19] { c.execute_batch(sql).unwrap(); }
+            c.pragma_update(None,"user_version",19i64).unwrap();
+            c.execute_batch("INSERT INTO projects(id,name,created_at,github_repo) VALUES('p','Test',1,'org/demo');
+                INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,branch,base,cloud,session_id,generation,cloud_env,account_id,started_at)
+                VALUES('t','p','Worker','test','codex','edit_in_worktree','idle','user','topic','main',1,'original',9,'env','a',1);").unwrap();
+            if version==22 {
+                for sql in &super::MIGRATIONS[19..22] { c.execute_batch(sql).unwrap(); }
+                c.pragma_update(None,"user_version",22i64).unwrap();
+                assert_eq!(c.query_row("PRAGMA user_version",[],|r|r.get::<_,usize>(0)).unwrap(),version);
+                c.execute_batch("UPDATE projects SET github_repo='org/other' WHERE id='p';").unwrap();
+            }
+            drop(c);
+            for _ in 0..2 {
+                let store=crate::store::Store::open(&file).unwrap();
+                let t=store.thread("t").unwrap();
+                assert_eq!(t.generation,9);
+                assert_eq!(t.session_id.as_deref(),Some("original"));
+                assert_eq!(t.cloud_env.as_deref(),Some("env"));
+                assert!(store.conn().query_row("SELECT reserved_repo='org/demo' AND cloud_phase='sent' AND NOT EXISTS(SELECT 1 FROM orchestration_subscription) FROM threads WHERE id='t'",[],|r|r.get::<_,bool>(0)).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn cloud_queue_upgrade_only_claims_unsent_codex_once() {
+        for version in [19usize, 22, 23] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("old.sqlite");
+            let c = rusqlite::Connection::open(&path).unwrap();
+            for sql in &super::MIGRATIONS[..19] {
+                c.execute_batch(sql).unwrap();
+            }
+            c.execute_batch(
+                "INSERT INTO projects(id,name,github_repo,created_at) VALUES('p','P','org/demo',1);
+                INSERT INTO accounts(id,kind,name,created_at) VALUES('a','codex','A',1);",
+            )
+            .unwrap();
+            for id in [
+                "unsent", "attempt", "receipt", "missing", "events", "output", "other", "run", "sent", "outbox", "observed",
+            ] {
+                c.execute(
+                    "INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,
+                    branch,base,cloud,cloud_env,account_id,started_at) VALUES(?1,'p','T','task','codex',
+                    'edit_in_worktree','queued','user',?1,'main',1,'original','a',1)",
+                    [id],
+                )
+                .unwrap();
+            }
+            c.execute_batch(
+                "UPDATE threads SET generation=1 WHERE id='attempt';
+                UPDATE threads SET session_id='prior' WHERE id='receipt';
+                UPDATE threads SET started_at=NULL WHERE id='missing';
+                UPDATE threads SET backend='claude' WHERE id='other';
+                INSERT INTO events(owner_kind,owner_id,seq,ts,raw) VALUES('thread','events',1,1,'{}');
+                INSERT INTO thread_items(id,thread_id,kind,created_at,status) VALUES('f','outbox','user',1,'cloud_uncertain');
+                INSERT INTO thread_items(id,thread_id,kind,created_at) VALUES('i','output','assistant',1);",
+            )
+            .unwrap();
+            crate::orchestration::init(&c).unwrap();
+            c.execute("INSERT INTO orchestration_runs(id) VALUES('run')", [])
+                .unwrap();
+            if version >= 22 {
+                for sql in &super::MIGRATIONS[19..22] {
+                    c.execute_batch(sql).unwrap();
+                }
+                c.execute("UPDATE threads SET cloud_phase='sent' WHERE id='sent'", [])
+                    .unwrap();
+            } else {
+                c.execute("UPDATE threads SET generation=2 WHERE id='sent'", [])
+                    .unwrap();
+            }
+            if version == 23 {
+                c.execute_batch("ALTER TABLE threads ADD COLUMN cloud_monitor TEXT;
+                    UPDATE threads SET cloud_monitor='{}' WHERE id='observed';").unwrap();
+            } else {
+                c.execute("UPDATE threads SET generation=2 WHERE id='observed'", []).unwrap();
+            }
+            c.pragma_update(None, "user_version", version as i64).unwrap();
+            drop(c);
+            for _ in 0..2 {
+                let opened = crate::store::Store::open(&path).unwrap();
+                let queued = opened.queued_threads().unwrap();
+                assert_eq!(queued.len(), 1);
+                assert_eq!(queued[0].id, "unsent");
+                assert_eq!(opened.cloud_head("outbox").unwrap().unwrap().id, "f");
+            }
+            let store = crate::store::Store::open(&path).unwrap();
+            let peer = crate::store::Store::open(&path).unwrap();
+            for id in [
+                "attempt", "receipt", "missing", "events", "output", "other", "run", "sent", "outbox", "observed",
+            ] {
+                assert_eq!(peer.thread(id).unwrap().status, "failed");
+                assert!(store.claim_cloud_queue(id).unwrap().is_none(), "{id}");
+            }
+            let gate = std::sync::Barrier::new(2);
+            let claim = |s: &crate::store::Store| {
+                gate.wait();
+                s.claim_cloud_queue("unsent").unwrap()
+            };
+            let mut winners = std::thread::scope(|scope| {
+                let a = scope.spawn(|| claim(&store));
+                let b = claim(&peer);
+                [a.join().unwrap(), b].into_iter().flatten().collect::<Vec<_>>()
+            });
+            assert_eq!(winners.len(), 1);
+            let t = winners.pop().unwrap();
+            assert_eq!(t.cloud_env.as_deref(), Some("original"));
+            assert!(peer.claim_cloud_queue("unsent").unwrap().is_none());
+            assert!(store.begin_codex_run(&t.id, "a", 0, false).is_err());
+            store.begin_codex_run(&t.id, "a", 0, true).unwrap();
+            drop((store, peer));
+            let reopened = crate::store::Store::open(&path).unwrap();
+            reopened.mark_threads_interrupted().unwrap();
+            assert_eq!(reopened.thread("unsent").unwrap().status, "failed");
+            assert!(reopened.claim_cloud_queue("unsent").unwrap().is_none());
+            assert!(reopened.begin_codex_run("unsent", "a", 1, true).is_err());
+        }
+    }
+
+    #[test]
+    fn combined_cloud_monitor_upgrade_paths() {
+        use crate::store::Store;
+        // Standalone 20 had only the monitor. Versions 21 and 22 may be
+        // interrupted upgrades with that column before the ownership fields.
+        for (version, monitor) in [
+            (19, false), (20, false), (21, false), (22, false),
+            (20, true), (21, true), (22, true), (23, true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("monitor.sqlite");
+            let c = rusqlite::Connection::open(&path).unwrap();
+            for sql in &super::MIGRATIONS[..19] {
+                c.execute_batch(sql).unwrap();
+            }
+            c.execute_batch("
+                INSERT INTO projects(id,name,created_at,github_repo) VALUES ('p','P',1,'org/demo');
+                INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,
+                                    branch,base,cloud,session_id,generation,account_id,cloud_env,started_at)
+                    VALUES ('t','p','T','Test','codex','edit_in_worktree','working','user',
+                            'topic','main',1,'fixture',7,'a','original',1);
+            ").unwrap();
+            let observation = r#"{"state":"stale","last_activity":1234,"warned":true,"future":17}"#;
+            if monitor && version < 23 {
+                c.execute_batch("ALTER TABLE threads ADD COLUMN cloud_monitor TEXT;").unwrap();
+            }
+            if !(monitor && version == 20) {
+                for sql in &super::MIGRATIONS[19..version.min(22)] {
+                    c.execute_batch(sql).unwrap();
+                }
+            }
+            if version == 23 {
+                // T186 added the column *after* Studio's 20–22.
+                c.execute_batch("ALTER TABLE threads ADD COLUMN cloud_monitor TEXT;").unwrap();
+            }
+            if monitor {
+                c.execute("UPDATE threads SET cloud_monitor=?1", [observation]).unwrap();
+                c.execute_batch(r#"
+                    INSERT INTO thread_items(id,thread_id,kind,status,text,created_at,data)
+                    VALUES ('z','t','user','cloud_sending','first',4,'{"session":"fixture","account":"a","env":"original"}'),
+                           ('a','t','user','cloud_queued','second',3,'{"session":"fixture","account":"a","env":"original"}');
+                "#).unwrap();
+            }
+            c.pragma_update(None, "user_version", version as i64).unwrap();
+            drop(c);
+
+            for pass in 0..2 {
+                let store = Store::open(&path).unwrap();
+                let t = store.thread("t").unwrap();
+                assert_eq!(t.generation, 7);
+                assert_eq!(t.session_id.as_deref(), Some("fixture"));
+                assert_eq!(t.cloud_env.as_deref(), Some("original"));
+                assert_eq!(t.cloud_monitor.and_then(|m| m.last_activity), monitor.then_some(1234));
+                {
+                    let c = store.conn();
+                    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 24);
+                    c.prepare("SELECT signoff_sha, concept_workspace FROM decisions").unwrap();
+                    let saved = c.query_row("SELECT cloud_monitor FROM threads WHERE id='t'
+                        AND reserved_repo='org/demo' AND cloud_phase='sent'",
+                        [], |r| r.get::<_, Option<String>>(0)).unwrap();
+                    assert_eq!(saved.as_deref(), monitor.then_some(observation));
+                }
+                if pass == 0 && monitor {
+                    assert_eq!(store.cloud_head("t").unwrap().unwrap().status.as_deref(), Some("cloud_sending"));
+                }
+                let interrupted = store.mark_threads_interrupted().unwrap();
+                assert_eq!(interrupted.len(), usize::from(pass == 0));
+                if monitor {
+                    let rows = store.timeline("t", 1, false, None).unwrap().0;
+                    assert_eq!(rows.iter().map(|i| (i.id.as_str(), i.text.as_str(), i.status.as_deref())).collect::<Vec<_>>(),
+                        [("z", "first", Some("cloud_uncertain")), ("a", "second", Some("cloud_pending"))]);
+                    assert_eq!(store.cloud_head("t").unwrap().unwrap().id, "z");
+                    assert!(store.cloud_transition("t", 7, "a", "cloud_pending", "cloud_queued").is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn t191_v23_keeps_native_launch_reservations_and_evidence() {
+        use crate::store::Store;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("orchestration.sqlite");
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &super::MIGRATIONS[..23] {
+            c.execute_batch(sql).unwrap();
+        }
+        crate::orchestration::init(&c).unwrap();
+        c.execute_batch("
+            INSERT INTO projects(id,name,github_repo,repo_path,created_at) VALUES('p','P','org/repo','/source',1);
+            INSERT INTO accounts(id,kind,name,created_at) VALUES('a','codex','A',1),('b','claude','B',1);
+            INSERT INTO threads(id,project_id,title,task,backend,account_id,profile,status,created_by,
+                branch,base,cloud,cloud_env,reserved_repo,reserved_path,cloud_phase)
+            VALUES ('code','p','C','first','codex','a','edit_in_worktree','queued','user',
+                    'codex/c','main',1,'env','org/repo','/source','pending'),
+                   ('web','p','W','second','claude','b','edit_in_worktree','queued','user',
+                    'claude/w','main',1,NULL,'org/repo','/source','pending'),
+                   ('prior','p','R','third','codex','a','edit_in_worktree','idle','user',
+                    'codex/r','main',1,'env','org/repo','/source','sent');
+            UPDATE threads SET generation=3,session_id='remote',started_at=1 WHERE id='prior';
+            INSERT INTO thread_items(id,thread_id,kind,text,created_at)
+                SELECT id,id,'user',task,1 FROM threads WHERE status='queued';
+            INSERT INTO orchestration_tasks(id,body,attempts) VALUES('code',json_object('priority',4),2);
+            INSERT INTO orchestration_runs VALUES('prior',3,'p','a','codex',json_object('confirmed_model','fixture'));
+            INSERT INTO orchestration_subscription VALUES('a','codex','fixture','cloud',0,9000,1);
+            PRAGMA user_version=23;
+        ").unwrap();
+        drop(c);
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.queued_threads().unwrap().len(), 2);
+            for (id, branch) in [("code", "codex/c"), ("web", "claude/w")] {
+                let t = store.thread(id).unwrap();
+                assert_eq!(t.branch.as_deref(), Some(branch));
+                assert!(t.started_at.is_none() && t.cloud_monitor.is_none());
+                assert_eq!(store.items(id, None).unwrap().len(), 1);
+                store.check_worker_target(&t, Some("org/repo")).unwrap();
+                assert!(store.cloud_head(id).unwrap().is_none());
+            }
+            let c = store.conn();
+            assert!(c.query_row("SELECT (SELECT count(*) FROM threads WHERE cloud_phase='pending')=2
+                AND EXISTS(SELECT 1 FROM orchestration_tasks WHERE id='code' AND attempts=2 AND json_extract(body,'$.priority')=4)
+                AND EXISTS(SELECT 1 FROM orchestration_runs WHERE id='prior' AND generation=3 AND json_extract(body,'$.confirmed_model')='fixture')
+                AND EXISTS(SELECT 1 FROM orchestration_subscription WHERE model='fixture' AND expires=9000)",
+                [], |r| r.get::<_, bool>(0)).unwrap());
+            assert!(c.execute("UPDATE threads SET branch='other' WHERE id='web'", []).is_err());
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.claim_cloud_queue("code").unwrap().unwrap().cloud_env.as_deref(), Some("env"));
+        assert_eq!(store.claim_cloud_queue("web").unwrap().unwrap().backend, "claude");
+    }
+
+    // Standalone v23 from 66b0e94f. Only synthetic fixtures create these objects.
+    const T198_V23: &str = "
+        CREATE TABLE auto_merge_consent(
+            project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+            epoch TEXT UNIQUE NOT NULL
+        );
+        CREATE TRIGGER reset_auto_merge AFTER UPDATE OF github_repo, base_branch, repo_path ON projects
+        WHEN OLD.github_repo IS NOT NEW.github_repo OR OLD.base_branch IS NOT NEW.base_branch
+            OR OLD.repo_path IS NOT NEW.repo_path
+        BEGIN DELETE FROM auto_merge_consent WHERE project=NEW.id; END;
+        CREATE TABLE auto_merge_draft(
+            worker TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+            epoch TEXT NOT NULL REFERENCES auto_merge_consent(epoch) ON DELETE CASCADE,
+            url TEXT NOT NULL, sha TEXT NOT NULL, review TEXT NOT NULL, signoff TEXT,
+            attempted INTEGER NOT NULL DEFAULT 0
+        );
+    ";
+
+    #[test]
+    fn t198_v23_keeps_consent_and_drafts_inert_across_reopens() {
+        use crate::store::Store;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("consent.sqlite");
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &super::MIGRATIONS[..22] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(T198_V23).unwrap();
+        c.execute_batch("
+            PRAGMA user_version=23;
+            INSERT INTO projects(id,name,github_repo,created_at)
+                VALUES('p','P','org/repo',1),('other','Other','org/other',1);
+            INSERT INTO accounts(id,kind,name,created_at) VALUES('a','codex','A',1);
+            INSERT INTO threads(id,project_id,title,task,backend,account_id,profile,status,created_by,
+                                branch,base,cloud,reserved_repo,started_at)
+                SELECT value,'p','T','work','codex','a','edit_in_worktree','queued','user',
+                       value,'main',1,'org/repo',1
+                FROM json_each(json_array('unsent','attempt','draft','published'));
+            UPDATE threads SET generation=1 WHERE id='attempt';
+            UPDATE threads SET generation=3,session_id='remote',status='idle',cloud_phase='sent',
+                pr_url='pr2' WHERE id='published';
+            INSERT INTO auto_merge_consent VALUES('p','epoch');
+            INSERT INTO auto_merge_draft VALUES
+                ('draft','epoch','pr1','sha1','review1',NULL,0),
+                ('published','epoch','pr2','sha2','review2','signoff',1);
+        ").unwrap();
+        drop(c);
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            assert!(store.mark_threads_interrupted().unwrap().is_empty());
+            let queued = store.queued_threads().unwrap();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].id, "unsent");
+            assert!(queued[0].cloud_monitor.is_none());
+            for id in ["attempt", "draft"] {
+                assert_eq!(store.thread(id).unwrap().status, "failed");
+                assert!(store.claim_cloud_queue(id).unwrap().is_none());
+            }
+            let published = store.thread("published").unwrap();
+            assert_eq!(published.pr_url.as_deref(), Some("pr2"));
+            assert!(store.items("published", None).unwrap().is_empty());
+            assert!(store.cloud_head("published").unwrap().is_none());
+            let c = store.conn();
+            assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 24);
+            assert!(c.query_row("SELECT
+                (SELECT count(*) FROM auto_merge_consent)=1
+                AND EXISTS(SELECT 1 FROM auto_merge_consent WHERE project='p' AND epoch='epoch')
+                AND (SELECT count(*) FROM auto_merge_draft)=2
+                AND EXISTS(SELECT 1 FROM auto_merge_draft WHERE worker='draft' AND epoch='epoch'
+                    AND url='pr1' AND sha='sha1' AND review='review1' AND signoff IS NULL AND attempted=0)
+                AND EXISTS(SELECT 1 FROM auto_merge_draft WHERE worker='published' AND epoch='epoch'
+                    AND url='pr2' AND sha='sha2' AND review='review2' AND signoff='signoff' AND attempted=1)
+                AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='reset_auto_merge')
+                AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)
+                AND NOT EXISTS(SELECT 1 FROM orchestration_runs)",
+                [], |r| r.get::<_, bool>(0)).unwrap());
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(store.claim_cloud_queue("unsent").unwrap().is_some());
+        assert!(store.claim_cloud_queue("unsent").unwrap().is_none());
+    }
+
+    #[test]
+    fn interrupted_v24_rolls_back_before_retrying_each_v23_layout() {
+        use crate::store::Store;
+        for (sql, monitor, phase) in [
+            (super::MIGRATIONS[22], false, "pending"),
+            ("ALTER TABLE threads ADD COLUMN cloud_monitor TEXT;", true, ""),
+            (T198_V23, false, ""),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("interrupted.sqlite");
+            let c = rusqlite::Connection::open(&path).unwrap();
+            for sql in &super::MIGRATIONS[..22] {
+                c.execute_batch(sql).unwrap();
+            }
+            c.execute_batch(sql).unwrap();
+            c.execute_batch("
+                INSERT INTO projects(id,name,github_repo,created_at) VALUES('p','P','org/demo',1);
+                INSERT INTO threads(id,project_id,title,task,backend,account_id,profile,status,created_by,
+                    branch,base,cloud,reserved_repo,started_at)
+                VALUES ('ok','p','T','task','codex','a','edit_in_worktree','queued','user',
+                        'codex/ok','main',1,'org/demo',1),
+                       ('bad','p','T','task','codex','a','edit_in_worktree','queued','user',
+                        'codex/bad','main',1,'org/demo',1);
+                UPDATE threads SET generation=1 WHERE id='bad';
+                CREATE TRIGGER interrupt BEFORE UPDATE OF status ON threads WHEN NEW.status='failed'
+                    BEGIN SELECT RAISE(ABORT,'simulated interruption'); END;
+                PRAGMA user_version=23;
+            ").unwrap();
+            c.execute("UPDATE threads SET cloud_phase=?", [phase]).unwrap();
+            drop(c);
+            let err = Store::open(&path).err().expect("injected failure");
+            assert!(err.to_string().contains("simulated interruption"));
+            let c = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 23);
+            assert_eq!(c.query_row("SELECT count(*) FROM pragma_table_info('threads') WHERE name='cloud_monitor'",
+                [], |r| r.get::<_, usize>(0)).unwrap(), usize::from(monitor));
+            assert_eq!(c.query_row("SELECT cloud_phase FROM threads WHERE id='ok'",
+                [], |r| r.get::<_, String>(0)).unwrap(), phase);
+            c.execute_batch("DROP TRIGGER interrupt;").unwrap();
+            drop(c);
+            for _ in 0..2 {
+                let store = Store::open(&path).unwrap();
+                assert_eq!(store.thread("bad").unwrap().status, "failed");
+                assert!(store.claim_cloud_queue("bad").unwrap().is_none());
+                assert_eq!(store.thread("ok").unwrap().status, "queued");
+            }
+        }
+    }
+
+    #[test]
     fn migrations_are_idempotent() {
         let c = rusqlite::Connection::open_in_memory().unwrap();
         super::migrate(&c).unwrap();
         super::migrate(&c).unwrap();
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v as usize, super::MIGRATIONS.len());
+        assert!(!c.table_exists(None, "auto_merge_consent").unwrap());
+        assert!(!c.table_exists(None, "auto_merge_draft").unwrap());
     }
 }

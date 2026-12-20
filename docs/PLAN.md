@@ -432,9 +432,15 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   `codex exec --cloud --json [--env]` from a shallow "launcher" clone of the project's GitHub repo on its
   base branch (never from an unpushed local branch). No local worktree; the brief tells them to push
   branch `codex/<ticket>-<slug>` and not open a PR. The stream often ends while the cloud workspace boots
-  ("Cloud stream ended"): the task keeps running, so Council checks back every 2 minutes with
-  `exec resume --cloud <id>` + a check-in asking for a summary ("active turn" = still busy, try later).
-  Follow-ups use the same resume. When a turn ends, Council notes the branch's commit on GitHub. Reviews,
+  ("Cloud stream ended"). The task may continue. Council preserves the last observations and warns
+  once after 45 minutes without progress. Restart restores local monitoring without submitting work.
+  Only explicit messages use `exec resume --cloud <id> <prompt>`. Council retries an explicit busy
+  rejection up to three times at two-minute intervals, keeping the same message first in line.
+  After exhaustion, the rejected message and all later messages remain visible in the timeline.
+  Restore the monitor and retry the oldest rejected message or send the oldest pending message.
+  Resolve uncertain delivery by checking Codex and acknowledging without resending. Each held
+  message needs its own action. Restart never sends a prompt or reconstructs a queue from history.
+  When a turn ends, Council notes the branch's commit on GitHub. Reviews,
   sign-offs and `open_pr` use that remote commit (`current_head`); the PR is created for the pushed
   branch. Cloud workers don't count toward the local worker limit, can't use Council's tools or local
   apps, and graphical work can't run in the cloud. Verified for Codex (`real_cloud`) in about six minutes.

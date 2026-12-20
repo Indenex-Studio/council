@@ -4,8 +4,10 @@
   import { joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { projects, profileLabel } from "../lib/projects.svelte";
-  import { api, type Profile, type Project } from "../lib/api.svelte";
+  import { api as council, type Profile, type Project } from "../lib/api.svelte";
+  import { workerApi } from "../lib/orchestration";
   import BackendMark from "../lib/BackendMark.svelte";
+  import WorkerModel from "../lib/WorkerModel.svelte";
 
   let { project, issue = null }: { project: Project; issue?: number | null } = $props();
 
@@ -25,18 +27,20 @@
     device = (visual ? app.settings?.visual_device : app.settings?.default_device) ?? "";
   });
   const isCodex = $derived(app.accounts.find((a) => a.id === accountId)?.kind === "codex");
-  let cloud = $derived(isCodex ? project.worker_tools.cloud_default : project.worker_tools.claude_cloud_default);
+  let cloud = $derived(!visual && (isCodex ? project.worker_tools.cloud_default : !!project.worker_tools.claude_cloud_default));
   const cloudError = $derived(profile === "read_only" ? "Read-only cloud execution is unsupported. Choose On this computer for local review." :
     !project.github_repo ? "Cloud requires a GitHub repository." : visual ? "Choose local for graphical work." :
     !isCodex && (!app.settings?.github_enabled || profile !== "edit_in_worktree" || model.trim()) ? "Claude cloud requires GitHub features, Edit in worktree and an empty model override." : "");
   // svelte-ignore state_referenced_locally
   let issueNo = $state<string>(issue ? String(issue) : "");
   $effect(() => {
-    if (issue && !title) api.githubIssue(project.id, issue).then((i) => { title ||= i.title; task ||= `GitHub issue #${i.number}: ${i.title}\n${i.url}\n\n${i.body ?? ""}`; }).catch(() => {});
+    if (issue && !title) council.githubIssue(project.id, issue).then((i) => { title ||= i.title; task ||= `GitHub issue #${i.number}: ${i.title}\n${i.url}\n\n${i.body ?? ""}`; }).catch(() => {});
   });
   let err = $state<string | null>(null);
   autoClear(() => err, () => (err = null));
   let starting = $state(false);
+  let effort = $state("");
+  let blocked = $state(false);
 
   const profiles: { id: Profile; help: string }[] = [
     { id: "read_only", help: "Read files and run read-only commands." },
@@ -45,6 +49,11 @@
   ];
 
   async function start() {
+    if (blocked || (cloud && cloudError)) {
+      err = "Resolve the model selection before starting a worker.";
+      return;
+    }
+    const api = workerApi(council, effort);
     err = null;
     starting = true;
     try {
@@ -106,12 +115,12 @@
     <label class="check top"><input type="checkbox" bind:checked={visual} /> <span>Concept art first, progress images as it goes, and your visual sign-off before its PR <span class="small muted block">For models, textures, animation, UI art and levels.</span></span></label>
     <label for="ti">GitHub issue<span class="small muted block">Optional. Goes into the branch name; with GitHub features on, Council claims it.</span></label>
     <input id="ti" type="text" class="narrow" inputmode="numeric" bind:value={issueNo} placeholder="e.g. 5671" />
-    <label for="tm">Model<span class="small muted block">Optional. Empty = the default from Settings.</span></label>
-    <input id="tm" type="text" class="narrow" bind:value={model} placeholder="e.g. opus" />
+    <label for="tm">Model<span class="small muted block">Optional. An explicit choice overrides routing defaults.</span></label>
+    <WorkerModel {visual} projectId={project.id} {accountId} {cloud} bind:model bind:effort bind:blocked />
   </div>
   {#if err}<div class="error-box small">{err}</div>{/if}
   <div class="row actions">
-    <button class="primary" onclick={start} disabled={starting || (cloud && !!cloudError) || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
+    <button class="primary" onclick={start} disabled={blocked || starting || (cloud && !!cloudError) || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
     <button class="ghost" onclick={() => (app.view = { kind: "project", id: project.id, section: "chat" })}>Cancel</button>
   </div>
 </div>

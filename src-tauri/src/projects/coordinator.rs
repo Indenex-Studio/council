@@ -69,7 +69,7 @@ pub fn prompt(st: &AppState, project: &Project, kind: &str) -> String {
         out.push_str("\n\nWeb research: you can search the web and read pages yourself with your web search tool (docs, release notes, error messages, libraries, prices, how others solved something). Use it whenever an answer depends on facts outside the repo or may have changed recently, and cite the pages you used. For a bigger research question, start a read_only worker to dig in; read_only workers can search the web too.");
     }
     if kind == "coordinator" {
-        out.push_str("\n\nReview before PRs: when a worker's work is ready, start a read_only worker (usually Codex) whose task is to review that worker's branch against its base; have it capture the full SHA before review, inspect that exact commit and supply the SHA as expected_sha to record_review. If it fails, send the findings to the worker with message_worker and review again after the fix. When the latest review passed on the branch's current commit, call open_pr for that worker (or tell the worker to). Council refuses open_pr without a passing review of the current commit. Prefer edit_in_worktree for workers: edit_and_push lets them open PRs without review, and the repo may auto-merge PRs once CI passes.\n\nGraphical work (models, textures, animation, UI art, levels): start those workers with visual=true. They make concept art first and ask the user to approve it, post progress images as they go, and need the user's visual sign-off on the finished look as well as a passing review before open_pr works. You can share images too (share_media with the worker's id) and ask for sign-off (request_visual_signoff). Don't approve visuals yourself: only the user does.\n\nCloud workers: use backend=claude or codex with cloud=true for branch work. Read-only cloud execution is unsupported. Set cloud=false explicitly for reviews, visual work and local tools. Never change a review to an editing profile to run it in the cloud. Claude Code on the web requires edit_in_worktree and the project base. Omit device. Send only cloud-safe task text, never local files or secrets. A Claude launch or message receipt tells you nothing about completion. Use read_worker for the verified GitHub SHA. Ask the user to check claude.ai/code for replies, completion or stop. Never relaunch on uncertainty or silently switch to local. Give the local reviewer the exact SHA to inspect and pass as expected_sha to record_review. Codex workers can run as Codex cloud tasks (spawn_worker cloud=true; the project may make it the default). They build and test on OpenAI's machines instead of this computer, so prefer them for coding and testing. They can't use Council's tools or the user's local apps (Blender, Gaea, Cascadeur, Tripo in the browser), so graphical and local-tool work runs on this computer. A cloud worker pushes its branch; Council notes the branch and commit when it finishes. Review it with a read_only worker on this computer (it can read the pushed branch as origin/<branch> after `git fetch origin <branch>` if allowed, or ask the user), then open_pr.");
+        out.push_str("\n\nReview before PRs: when a worker's work is ready, start a read_only worker (usually Codex) whose task is to review that worker's branch against its base; have it capture the full SHA before review, inspect that exact commit and supply the SHA as expected_sha to record_review. If it fails, send the findings to the worker with message_worker and review again after the fix. When the latest review passed on the branch's current commit, call open_pr for that worker (or tell the worker to). Council refuses open_pr without a passing review of the current commit. Prefer edit_in_worktree for workers: edit_and_push lets them open PRs without review, and the repo may auto-merge PRs once CI passes.\n\nGraphical work (models, textures, animation, UI art, levels): start those workers with visual=true. They make concept art first and ask the user to approve it, post progress images as they go, and need the user's visual sign-off on the finished look as well as a passing review before open_pr works. You can share images too (share_media with the worker's id) and ask for sign-off (request_visual_signoff). Don't approve visuals yourself: only the user does.\n\nCloud workers: use backend=claude or codex with cloud=true for branch work. Read-only cloud execution is unsupported. Set cloud=false explicitly for reviews, visual work and local tools. Never change a review to an editing profile to run it in the cloud. Claude Code on the web requires edit_in_worktree and the project base. Omit device. Send only cloud-safe task text, never local files or secrets. A Claude launch or message receipt tells you nothing about completion. Use read_worker for the verified GitHub SHA. Ask the user to check claude.ai/code for replies, completion or stop. Never relaunch on uncertainty or silently switch to local. Give the local reviewer the exact SHA to inspect and pass as expected_sha to record_review. Codex workers can run as Codex cloud tasks (spawn_worker cloud=true; the project may make it the default). They build and test on OpenAI's machines instead of this computer, so prefer them for coding and testing. They can't use Council's tools or the user's local apps (Blender, Gaea, Cascadeur, Tripo in the browser), so graphical and local-tool work runs on this computer. For Codex cloud, local_status describes the Council monitor. Check cloud_monitor and provider_progress_age_minutes for observed progress. Unknown or stale means progress cannot be verified. Never send a message just to check status, as that starts another turn. A cloud worker pushes its branch; Council notes the branch and commit when it finishes. Review it with a read_only worker on this computer (it can read the pushed branch as origin/<branch> after `git fetch origin <branch>` if allowed, or ask the user), then open_pr.");
     }
     // Only replace the built-in cloud-review fallback, never the project's prompt.
     let fetch_hint = " (it can read the pushed branch as origin/<branch> after `git fetch origin <branch>` if allowed, or ask the user), then open_pr.";
@@ -177,18 +177,19 @@ pub fn seat(st: &AppState, project: &Project, kind: &str) -> Result<Thread> {
 }
 
 /// Queue acceptance is the delivery boundary. Recheck the actual runner
-/// under the registry lock, or let begin_local_run claim that exact runner.
+/// under the registry lock, or let begin_prepared_run claim that exact runner.
 pub(super) async fn enqueue(st: &Arc<AppState>, sink: &Sink, t: &Thread, sent: crate::backends::Prompt) -> Result<()> {
-    {
-        let workers = st.workers.lock().await;
-        crate::outgoing::authorize(&st.store, &t.id, t.account_id.as_deref().unwrap_or_default())?;
-        if let Some(entry) = workers.get(&t.id) {
-            return entry.send_for_generation(t.generation, super::worker::Cmd::Send(sent));
-        }
-    }
     if t.cloud {
         if !sent.images.is_empty() { bail!("Cloud workers cannot receive images"); }
+        if !super::claude_cloud::applies(t) { bail!("Codex follow-ups require the durable queue"); }
         return super::start_cloud(st.clone(), sink.clone(), t, Some(sent.text)).await;
+    }
+    {
+        let workers = st.workers.lock().await;
+        if let Some(entry) = workers.get(&t.id) {
+            return super::send_local_registered(st, t, entry, sent);
+        }
+        crate::outgoing::authorize(&st.store, &t.id, t.account_id.as_deref().unwrap_or_default())?;
     }
     let spec = super::worker_spec(st, t).await?;
     super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(sent)).await
@@ -372,7 +373,9 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
     }
     match t.kind.as_str() {
         "worker" => {
-            if was_running && !is_running {
+            let released = (was_running || ch.old == "cloud_pending")
+                && !is_running && ch.new != "cloud_pending";
+            if released || ch.new == "done" {
                 start_queued(st, sink).await;
             }
             let what = match ch.new.as_str() {
@@ -435,10 +438,17 @@ pub fn running_workers(st: &AppState, except: Option<&str>) -> usize {
 pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
     let _guard = st.queue_lock.lock().await;
     loop {
-        if running_workers(st, None) >= st.settings().max_workers as usize {
-            return;
+        let full = running_workers(st, None) >= st.settings().max_workers as usize;
+        let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().find(|t|
+            (t.cloud || !full) && matches!(crate::orchestration::dispatch::hold(st,t), Ok(None))) else { return };
+        if t.cloud {
+            // A failed claim must not overwrite another supervisor's result.
+            if super::dispatch_cloud_queue(st, sink, &t).await.is_err()
+                && st.store.thread(&t.id).is_ok_and(|row| row.status == "queued") {
+                return;
+            }
+            continue;
         }
-        let Some(t) = st.store.queued_threads().unwrap_or_default().into_iter().next() else { return };
         let started = async {
             let spec = super::worker_spec(st, &t).await?;
             super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(t.task.clone().into())).await
