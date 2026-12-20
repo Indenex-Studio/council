@@ -4,13 +4,13 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const MAX_PROJECTS: usize = 32;
-const MAX_RESOURCES: usize = 32;
+pub(super) const MAX_RESOURCES: usize = 32;
 const LOCAL_SAMPLE_MAX_MS: u64 = 30_000;
 const MAX_REASONS: usize = 16;
 const MAX_ATTEMPTS: usize = 256;
 const MAX_KEY: usize = 128;
-const MAX_PUBLIC_MODELS: usize = 128;
-const MAX_BATCH_BYTES: usize = 64 * 1024;
+pub(super) const MAX_PUBLIC_MODELS: usize = 128;
+pub(super) const MAX_BATCH_BYTES: usize = 64 * 1024;
 
 /// A private, in-memory T200 replay for one host-identified project. It is
 /// separate from the serializable dashboard. No scan, recipe or write is
@@ -110,6 +110,8 @@ pub struct OptimizationSnapshot {
     projects: Vec<ProjectDiagnostics>,
     devices: Option<Vec<DeviceResources>>,
     providers: Option<Vec<ProviderUsage>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<Vec<comparisons::VerificationAggregate>>,
 }
 
 #[derive(Serialize)]
@@ -218,6 +220,7 @@ pub fn snapshot(host: &Host<'_>) -> Option<OptimizationSnapshot> {
         freshness: freshness(host, captured_at_ms),
         projects,
         devices: devices(host),
+        verification: comparisons::verification(host),
         providers: host
             .providers
             .filter(|p| p.len() <= MAX_RESOURCES)
@@ -317,7 +320,7 @@ fn device(host: &Host<'_>, d: &DeviceSample) -> DeviceResources {
     }
 }
 
-fn public_model(model: &str) -> bool {
+pub(super) fn public_model(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 64
         && model

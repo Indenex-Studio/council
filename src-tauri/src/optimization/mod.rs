@@ -5,7 +5,8 @@
 //!
 //! `snapshot(&host)` returns a serializable T206 snapshot, or None when the
 //! project list is ambiguous or exceeds 32 entries. See the synthetic two-project
-//! example in mixed-project.snapshot.json and its exact replay in tests.rs.
+//! example in mixed-project.snapshot.json and the separate comparison windows
+//! in verification.snapshot.json. Both have exact replays in tests.rs.
 //! The host may omit any optional observations. Budget per project is 64 KiB
 //! for T203 and 16 reasons per list. A replay accepts up to 256 jobs, 256 leases,
 //! 256 pressure samples, 32 devices and 32 providers. Keys are at most 128 bytes.
@@ -14,13 +15,14 @@
 //! - T200 discovery.rs af7f8bc56c54c121db3165ae45f3e5464674b0a8
 //! - T201 scheduler.rs ea4e360082447bb4020b0ced2e3ab5d67d93d10a
 //! - T203 metrics.rs 2031e3a13fc6bdb95cb13cd02ef39ca6876102c3
-//! - T199 docs/verification/v1 34b3b5a9440ffba50761a0fc9e416a100e2837d1 (reference)
+//! - T199 docs/verification/v1 8190d326fa1348724210f754a79a8094839ee63b (shadow only)
 //! - T206 src/lib/optimization/types.ts a4395c6d75a31773cb975a8e094b5df8af950686
-//! - T206 Dashboard.svelte and unchanged types.ts c2f093128ab7ce492992205745a4829f5f612183
+//! - T206 verification dashboard and types.ts 221b7d4cf9172dba6b2396f0384edb2fd66994f7
 //! - T207 resources.rs 8752971de089cec401746afddf6a2886ea6e9464
 
 mod bridge;
 pub mod catalog;
+mod comparisons;
 /// T200 host API. The observation bridge uses only its pure refresh decision.
 pub mod discovery;
 mod metrics;
@@ -52,6 +54,11 @@ pub struct Host<'a> {
     /// Independently observed devices. Do not repeat the local report here.
     pub devices: Option<&'a [DeviceSample]>,
     pub providers: Option<&'a [ProviderSample<'a>]>,
+    /// Up to eight T203 task requests (64 KiB each), one per evidence kind
+    /// and comparison window. The host supplies provenance and unique JSON
+    /// keys. All rows must belong to listed projects. These windows are
+    /// independent of project throughput, account usage and T199 assessments.
+    pub verification: Option<&'a [&'a str]>,
     /// Omit to roll back all advice without changing any observations.
     pub simulation: Option<Simulation<'a>>,
 }

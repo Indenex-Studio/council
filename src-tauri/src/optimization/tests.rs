@@ -21,6 +21,7 @@ fn host<'a>(projects: &'a [Project<'a>]) -> Host<'a> {
         local_resources: None,
         devices: None,
         providers: None,
+        verification: None,
         simulation: None,
     }
 }
@@ -774,4 +775,132 @@ fn discovery_rejects_excess_input_or_output_without_losing_the_checkpoint() {
     candidate["notes"] = nested;
     assert!(!small.observe(&project, Refresh::Active(Some(&candidate))));
     assert!(small.state().is_null());
+}
+
+#[test]
+fn verification_windows_match_the_dashboard_fixture_without_changing_live_fields() {
+    let projects = [project(A, 7), project(B, 12)];
+    let mut input = host(&projects);
+    input.providers = Some(&[ProviderSample {
+        provider: Provider::Codex,
+        account_alias: None,
+        confirmed_model: None,
+        public_models: &["demo-model"],
+        observed_quota: None,
+    }]);
+    let before = render(&input);
+
+    // Repeated pair IDs across projects must still yield four separate pairs.
+    let mut observed = batch(A);
+    let mut second = batch(B);
+    observed["rows"]
+        .as_array_mut()
+        .unwrap()
+        .append(second["rows"].as_array_mut().unwrap());
+    for row in observed["rows"].as_array_mut().unwrap() {
+        row["expenditure_usd_micros"] = json!(0);
+    }
+    let mut simulated = batch(A);
+    simulated["compare_models"] = json!(true);
+    for row in simulated["rows"].as_array_mut().unwrap() {
+        row["kind"] = json!("simulated");
+        if row["side"] == "candidate" {
+            row["model"] = json!("private-variant");
+        }
+    }
+    let mut projected = batch(B);
+    for row in projected["rows"].as_array_mut().unwrap() {
+        row["kind"] = json!("projected");
+    }
+    projected["rows"][1]["model"] = json!("default");
+    let windows = [observed, simulated, projected].map(|v| v.to_string());
+    let batches = windows.each_ref().map(String::as_str);
+    input.verification = Some(&batches);
+    let mut result = render(&input);
+    let expected: Value = serde_json::from_str(include_str!("verification.snapshot.json")).unwrap();
+    assert_eq!(result, expected);
+    let reports = &result["verification"];
+    assert_eq!(reports[0]["matched_merges"], 4);
+    assert_eq!(reports[0]["candidate"]["expenditure_usd_micros"], 0);
+    assert_eq!(reports[1]["compare_models"], true);
+    assert_eq!(reports[1]["target_30_pct_met"], false);
+    assert!(reports[1]["candidate"]["expenditure_usd_micros"].is_null());
+    assert_eq!(reports[2]["matched_merges"], 1);
+    assert!(reports[2]["compute_per_merge_savings_pct"].is_null());
+    assert_eq!(
+        reports[2]["unconfirmed_models"],
+        json!([{"id":"Pair 1","side":"candidate","reported_model":null}])
+    );
+    assert!(!result.to_string().contains("private"));
+    result.as_object_mut().unwrap().remove("verification");
+    assert_eq!(result, before);
+}
+
+#[test]
+fn verification_preserves_t203_vetoes_losses_and_unmatched_unknowns() {
+    let projects = [project(A, 1), project(B, 2)];
+    let compare = |batch: Value| {
+        let serialized = batch.to_string();
+        let batches = [serialized.as_str()];
+        let mut input = host(&projects);
+        input.verification = Some(&batches);
+        render(&input)["verification"][0].take()
+    };
+    let mut failing = batch(A);
+    failing["rows"][1]["checks"]["private-unit"] = json!("fail");
+    let report = compare(failing);
+    assert_eq!(report["regressions"], json!(["failed_check", "first_pass"]));
+    assert_eq!(report["target_30_pct_met"], false);
+    assert_eq!(report["compute_per_merge_savings_pct"], 50.0);
+    assert!(report.get("pairs").is_none());
+    let mut loss = batch(A);
+    for row in loss["rows"].as_array_mut().unwrap() {
+        row["provider"] = json!("private-provider");
+        if row["side"] == "candidate" {
+            row["attempt_ms"] = json!([125]);
+        }
+    }
+    let report = compare(loss);
+    assert_eq!(report["compute_per_merge_savings_pct"], -25.0);
+    assert!(!report.to_string().contains("private"));
+    let mut unmatched = batch(A);
+    for row in unmatched["rows"].as_array_mut().unwrap() {
+        if row["side"] == "candidate" {
+            row["project"] = json!(B);
+        }
+    }
+    let report = compare(unmatched);
+    assert_eq!(report["matched_merges"], 0);
+    assert_eq!(report["insufficient_coverage"], true);
+    assert_eq!(report["cohorts"], json!([]));
+    assert!(report["baseline"]["accepted_per_hour"].is_null());
+    assert!(report["candidate"]["compute_ms_per_merge"].is_null());
+}
+
+#[test]
+fn verification_refuses_invalid_windows_without_cherry_picking_or_publishing_v1() {
+    let projects = [project(A, 1)];
+    let render_windows = |batches: &[&str]| {
+        let mut input = host(&projects);
+        input.verification = Some(batches);
+        render(&input)
+    };
+    let absent = render(&host(&projects));
+    assert_eq!(render_windows(&[])["verification"], json!([]));
+    let valid = batch(A).to_string();
+    let mut mixed = batch(A);
+    mixed["rows"][0]["kind"] = json!("projected");
+    let mut audit = batch(A);
+    audit["verification_v1"] = json!({"decision":{"reasons":["private"]}});
+    for bad in [
+        "[]",
+        "{",
+        &mixed.to_string(),
+        &batch(B).to_string(),
+        &audit.to_string(),
+        &format!("{valid}{}", " ".repeat(64 * 1024)),
+    ] {
+        assert_eq!(render_windows(&[&valid, bad]), absent);
+    }
+    assert_eq!(render_windows(&[valid.as_str(); 9]), absent);
 }

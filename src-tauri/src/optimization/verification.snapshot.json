@@ -1,0 +1,159 @@
+{
+  "captured_at_ms": 1760000000000,
+  "devices": null,
+  "freshness": "fresh",
+  "projects": [
+    {
+      "bottlenecks": null,
+      "cohort": null,
+      "evidence": null,
+      "project_id": "project-7",
+      "project_name": "Project 7",
+      "queue_reasons": null,
+      "queued": null,
+      "recent": null,
+      "recommendations": null,
+      "running": null
+    },
+    {
+      "bottlenecks": null,
+      "cohort": null,
+      "evidence": null,
+      "project_id": "project-12",
+      "project_name": "Project 12",
+      "queue_reasons": null,
+      "queued": null,
+      "recent": null,
+      "recommendations": null,
+      "running": null
+    }
+  ],
+  "providers": [
+    {
+      "account": null,
+      "confirmed_model": null,
+      "observed_quota": null,
+      "provider": "Codex"
+    }
+  ],
+  "verification": [
+    {
+      "baseline": {
+        "accepted_per_hour": 2.0,
+        "compute_ms_per_merge": 100.0,
+        "expenditure_usd_micros": 0,
+        "merges_per_hour": 2.0
+      },
+      "candidate": {
+        "accepted_per_hour": 4.0,
+        "compute_ms_per_merge": 50.0,
+        "expenditure_usd_micros": 0,
+        "merges_per_hour": 4.0
+      },
+      "cohorts": [
+        {
+          "baseline_model": "demo-model",
+          "candidate_model": "demo-model",
+          "cohort": "Cohort 1",
+          "concurrency": 2,
+          "project": "Project 12",
+          "provider": "codex",
+          "subscription": "Plan 1",
+          "task": "Task 1"
+        },
+        {
+          "baseline_model": "demo-model",
+          "candidate_model": "demo-model",
+          "cohort": "Cohort 1",
+          "concurrency": 2,
+          "project": "Project 7",
+          "provider": "codex",
+          "subscription": "Plan 1",
+          "task": "Task 1"
+        }
+      ],
+      "compare_models": false,
+      "compute_per_merge_savings_pct": 50.0,
+      "insufficient_coverage": false,
+      "kind": "observed",
+      "matched_merges": 4,
+      "regressions": [],
+      "target_30_pct_met": true,
+      "unconfirmed_models": []
+    },
+    {
+      "baseline": {
+        "accepted_per_hour": 1.0,
+        "compute_ms_per_merge": 100.0,
+        "expenditure_usd_micros": null,
+        "merges_per_hour": 1.0
+      },
+      "candidate": {
+        "accepted_per_hour": 2.0,
+        "compute_ms_per_merge": 50.0,
+        "expenditure_usd_micros": null,
+        "merges_per_hour": 2.0
+      },
+      "cohorts": [
+        {
+          "baseline_model": "demo-model",
+          "candidate_model": "Model 1",
+          "cohort": "Cohort 1",
+          "concurrency": 2,
+          "project": "Project 7",
+          "provider": "codex",
+          "subscription": "Plan 1",
+          "task": "Task 1"
+        }
+      ],
+      "compare_models": true,
+      "compute_per_merge_savings_pct": 50.0,
+      "insufficient_coverage": false,
+      "kind": "simulated",
+      "matched_merges": 2,
+      "regressions": [],
+      "target_30_pct_met": false,
+      "unconfirmed_models": []
+    },
+    {
+      "baseline": {
+        "accepted_per_hour": 0.5,
+        "compute_ms_per_merge": 100.0,
+        "expenditure_usd_micros": null,
+        "merges_per_hour": 0.5
+      },
+      "candidate": {
+        "accepted_per_hour": 1.0,
+        "compute_ms_per_merge": 50.0,
+        "expenditure_usd_micros": null,
+        "merges_per_hour": 1.0
+      },
+      "cohorts": [
+        {
+          "baseline_model": "demo-model",
+          "candidate_model": "demo-model",
+          "cohort": "Cohort 1",
+          "concurrency": 2,
+          "project": "Project 12",
+          "provider": "codex",
+          "subscription": "Plan 1",
+          "task": "Task 1"
+        }
+      ],
+      "compare_models": false,
+      "compute_per_merge_savings_pct": null,
+      "insufficient_coverage": true,
+      "kind": "projected",
+      "matched_merges": 1,
+      "regressions": [],
+      "target_30_pct_met": false,
+      "unconfirmed_models": [
+        {
+          "id": "Pair 1",
+          "reported_model": null,
+          "side": "candidate"
+        }
+      ]
+    }
+  ]
+}
