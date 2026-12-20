@@ -101,6 +101,8 @@ pub fn run() {
                 backup::start(st.clone());
                 backup::watch_changes(st.clone());
                 projects::resume_interrupted(&st).await;
+                // Instructions to local workers that Council closed before they were read.
+                projects::instructions::reconcile(&st, &st.sink()).await;
                 // Workers queued before a restart start again when there's room.
                 let sink = st.sink();
                 projects::coordinator::start_queued(&st, &sink).await;

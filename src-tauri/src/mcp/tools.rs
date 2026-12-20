@@ -80,7 +80,18 @@ pub fn list(owner: Owner) -> Vec<Value> {
         ));
     }
     if owner == Owner::Coordinator {
-        t.push(tool("message_worker", "Send a coordinator message. This starts a new cloud turn. Never use it to check status.", json!({"id": id, "text": {"type": "string"}}), &["id", "text"]));
+        t.push(tool(
+            "message_worker",
+            "Send a coordinator message. This starts a new cloud turn. Never use it to check status. For a local worker Council keeps the message until the worker reads it, survives restarts and retries a few times.",
+            json!({
+                "id": id,
+                "text": {"type": "string"},
+                "key": {"type": "string", "description": "Optional topic, e.g. review-findings. A newer message with the same key replaces older ones the worker has not read yet."},
+                "request_id": {"type": "string", "description": "Optional. Reuse it when retrying the same message, so it is delivered once."},
+                "for_commit": {"type": "string", "description": "Optional full commit SHA. Drop the message if the worker's branch has moved past it before delivery."}
+            }),
+            &["id", "text"],
+        ));
         t.push(tool("stop_worker", "Stop a local worker process. For Codex cloud this only stops local monitoring.", json!({"id": id}), &["id"]));
         t.push(tool(
             "schedule_followup",
@@ -408,6 +419,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         }
         "message_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
+            if !t.cloud && t.kind == "worker" {
+                return message_local_worker(st, &sink, &t, args).await;
+            }
             projects::send(st.clone(), sink, &t.id, s(args, "text")?, "Coordinator").await?;
             if t.cloud && t.backend == "codex" {
                 return Ok(format!("Queued a follow-up turn for thread {} ({}). Delivery is unconfirmed. Council retries explicit busy rejections up to three times.", t.number, t.title));
@@ -834,6 +848,36 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         n if crate::verify::tool::NAMES.contains(&n) => crate::verify::tool::call(st, g, n, args).await,
         _ => bail!("unknown tool {name:?}"),
     }
+}
+
+/// A durable instruction to a local worker (see `projects::instructions`).
+async fn message_local_worker(st: &Arc<AppState>, sink: &crate::chats::Sink, t: &Thread, args: &Value) -> Result<String> {
+    use projects::instructions::{issue, Request};
+    let req = Request {
+        sender: "Coordinator",
+        text: s(args, "text")?,
+        key: args["key"].as_str(),
+        request_id: args["request_id"].as_str(),
+        for_commit: args["for_commit"].as_str(),
+        max_attempts: None,
+    };
+    let (issued, now) = issue(st, sink, t, &req).await?;
+    let mut out = match now.phase.as_str() {
+        "handed" | "consumed" => format!("Sent to thread {} ({}).", t.number, t.title),
+        "pending" if now.attempts == 0 => format!("Queued for thread {} ({}). Council delivers it when the worker can take it.", t.number, t.title),
+        "pending" => format!("Not delivered yet to thread {} ({}): {}. Council retries {} more time(s), even after a restart.",
+            t.number, t.title, now.last_error.as_deref().unwrap_or("unknown error"), now.max_attempts - now.attempts),
+        "superseded" => format!("Dropped: {}.", now.last_error.as_deref().unwrap_or("a newer message replaced it")),
+        "cancelled" => format!("Not sent: {}.", now.last_error.as_deref().unwrap_or("the worker can't receive it")),
+        _ => format!("Not delivered to thread {} ({}): {}.", t.number, t.title, now.last_error.as_deref().unwrap_or("failed")),
+    };
+    if issued.replay {
+        out = format!("Already received this message ({}). {out}", now.id);
+    }
+    if !issued.superseded.is_empty() {
+        out.push_str(&format!(" Replaced {} older unread message(s) with the same key.", issued.superseded.len()));
+    }
+    Ok(out)
 }
 
 fn repo_of(st: &AppState, g: &Grant) -> Result<String> {
