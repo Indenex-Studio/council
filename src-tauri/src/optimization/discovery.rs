@@ -864,6 +864,90 @@ pub fn discover(root: &Path) -> Value {
     })
 }
 
+/// One project at a time. Ask with `Active(None)` before doing I/O, then pass
+/// the result of `discover` as `Active(Some(&profile))`.
+pub enum Refresh<'a> {
+    Inactive,
+    Offline,
+    Active(Option<&'a Value>),
+    Rollback,
+}
+
+fn identity(profile: &Value) -> Option<(u64, &str)> {
+    let version = profile["version"].as_u64()?;
+    let digest = profile["fingerprint"].as_str()?;
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some((version, digest))
+}
+
+/// Pure, per-project refresh decision. Start with null or an object and persist
+/// the returned `state` atomically on adopt, refresh or rollback. Resume by
+/// passing that state back. Only `profile`, `previous` and `held` are managed.
+/// User `overrides` and other caller fields stay separate and unchanged.
+/// Rollback holds the rejected (version, fingerprint) until inputs or version change.
+pub fn refresh_decision(saved: &Value, event: Refresh<'_>) -> Value {
+    let keep =
+        |action: &str, reason: &str| json!({"action":action, "reason":reason, "state":saved});
+    if !saved.is_null() && !saved.is_object() {
+        return keep("defer", "invalid saved state");
+    }
+    let current = &saved["profile"];
+    let old = identity(current);
+    if !current.is_null() && old.is_none() {
+        return keep("defer", "invalid saved profile");
+    }
+    if old.is_some_and(|(version, _)| version > VERSION) {
+        return keep("defer", "newer saved version");
+    }
+
+    let candidate = match event {
+        Refresh::Inactive => return keep("defer", "inactive"),
+        Refresh::Offline => return keep("defer", "offline"),
+        Refresh::Active(None) => return keep("discover", "active and available"),
+        Refresh::Active(Some(profile)) => profile,
+        Refresh::Rollback => {
+            let (Some((version, fingerprint)), Some(previous)) = (old, saved.get("previous"))
+            else {
+                return keep("unchanged", "no rollback checkpoint");
+            };
+            if !previous.is_null() && !identity(previous).is_some_and(|(v, _)| v <= VERSION) {
+                return keep("defer", "invalid rollback checkpoint");
+            }
+            let mut state = saved.clone();
+            state["held"] = json!({"version":version, "fingerprint":fingerprint});
+            if let Some(fields) = state.as_object_mut() {
+                let restored = fields.remove("previous").unwrap_or_default();
+                fields.insert("profile".into(), restored);
+            }
+            return json!({"action":"rollback","reason":"restore checkpoint","state":state});
+        }
+    };
+    let Some(key) = identity(candidate) else {
+        return keep("defer", "invalid discovery result");
+    };
+    if key.0 != VERSION {
+        return keep("defer", "unsupported discovery version");
+    }
+    if candidate["complete"] != true {
+        return keep("defer", "incomplete discovery");
+    }
+    if identity(&saved["held"]) == Some(key) {
+        return keep("unchanged", "rollback hold");
+    }
+    if old == Some(key) {
+        return keep("unchanged", "same version and fingerprint");
+    }
+    let (action, reason) = match old {
+        None => ("adopt", "first discovery"),
+        Some((v, _)) if v != VERSION => ("refresh", "version changed"),
+        _ => ("refresh", "fingerprint changed"),
+    };
+    let mut state = saved.clone();
+    state["previous"] = state["profile"].take();
+    state["profile"] = candidate.clone();
+    state["held"] = Value::Null;
+    json!({"action":action,"reason":reason,"state":state})
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,5 +1229,91 @@ mod tests {
         assert!(has(&generated["requirements"], "schema"));
         assert_ne!(p["fingerprint"], generated["fingerprint"]);
         assert_eq!(p["manifest_fingerprint"], generated["manifest_fingerprint"]);
+    }
+
+    #[test]
+    fn resume_after_deferral_and_replay_without_writing_or_losing_overrides() {
+        let f = Fixture::new();
+        f.put("go.mod", "module sample");
+        let profile = discover(&f.0);
+        let saved = json!({"overrides":{"checks":["custom"],"local":true},"other":42});
+        for event in [Refresh::Inactive, Refresh::Offline] {
+            let result = refresh_decision(&saved, event);
+            assert_eq!(result["action"], "defer");
+            assert_eq!(result["state"], saved);
+        }
+        let pending = refresh_decision(&saved, Refresh::Active(None));
+        assert_eq!(pending["action"], "discover");
+        let first = refresh_decision(&pending["state"], Refresh::Active(Some(&profile)));
+        assert_eq!(first["action"], "adopt");
+        let resumed: Value = serde_json::from_str(&first["state"].to_string()).unwrap();
+        assert_eq!(resumed["overrides"], saved["overrides"]);
+        assert_eq!(resumed["other"], 42);
+        let again = refresh_decision(&resumed, Refresh::Active(Some(&profile)));
+        assert_eq!(again["action"], "unchanged");
+        assert_eq!(again["state"], resumed);
+        let rollback = refresh_decision(&resumed, Refresh::Rollback);
+        assert!(rollback["state"]["profile"].is_null());
+        assert_eq!(rollback["state"]["overrides"], saved["overrides"]);
+        let retry = refresh_decision(&rollback["state"], Refresh::Active(Some(&profile)));
+        assert_eq!(retry["state"], rollback["state"]);
+    }
+
+    #[test]
+    fn refresh_version_or_input_and_rollback_once() {
+        let f = Fixture::new();
+        f.put("Cargo.toml", "[package]");
+        let a = discover(&f.0);
+        let mut legacy = json!({"profile":a,"overrides":{"tool":"local"}});
+        legacy["profile"]["version"] = json!(VERSION - 1);
+        let updated = refresh_decision(&legacy, Refresh::Active(Some(&a)));
+        assert_eq!(updated["reason"], "version changed");
+        assert_eq!(updated["state"]["profile"], a);
+        assert_eq!(updated["state"]["previous"], legacy["profile"]);
+
+        f.put(".github/workflows/check.yml", "name: check");
+        let b = discover(&f.0);
+        let mut next = refresh_decision(&updated["state"], Refresh::Active(Some(&b)));
+        assert_eq!(next["reason"], "fingerprint changed");
+        assert_eq!(next["state"]["previous"], a);
+        next["state"]["overrides"]["tool"] = json!("edited");
+        let rollback = refresh_decision(&next["state"], Refresh::Rollback);
+        assert_eq!(rollback["action"], "rollback");
+        let restored = &rollback["state"];
+        assert_eq!(restored["profile"], a);
+        assert_eq!(restored["overrides"]["tool"], "edited");
+        for event in [Refresh::Rollback, Refresh::Active(Some(&b))] {
+            let replay = refresh_decision(restored, event);
+            assert_eq!(replay["state"], *restored);
+            assert_eq!(replay["action"], "unchanged");
+        }
+        f.put("Cargo.toml", "[workspace]");
+        assert_eq!(
+            refresh_decision(restored, Refresh::Active(Some(&discover(&f.0))))["action"],
+            "refresh"
+        );
+    }
+
+    #[test]
+    fn incomplete_or_newer_profiles_never_replace_a_good_snapshot() {
+        let f = Fixture::new();
+        f.put("go.mod", "module sample");
+        let current = discover(&f.0);
+        let adopted = refresh_decision(&Value::Null, Refresh::Active(Some(&current)));
+        assert_eq!(adopted["action"], "adopt");
+        let good = &adopted["state"];
+        f.put("Cargo.lock", vec![0; MAX_FILE + 1]);
+        let partial = discover(&f.0);
+        let mut future = current.clone();
+        future["version"] = json!(VERSION + 1);
+        for candidate in [&partial, &future, &Value::Null] {
+            let result = refresh_decision(good, Refresh::Active(Some(candidate)));
+            assert_eq!(result["action"], "defer");
+            assert_eq!(result["state"], *good);
+        }
+        let saved = json!({"profile":future});
+        let result = refresh_decision(&saved, Refresh::Active(Some(&current)));
+        assert_eq!(result["action"], "defer");
+        assert_eq!(result["state"], saved);
     }
 }
