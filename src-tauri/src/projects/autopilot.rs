@@ -492,10 +492,10 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         Step::Wait => {}
         Step::Commit => {
             if claim(st, &t.id, &head, "commit", None)? {
-                if !take_slot(st, sink, t) {
+                let Some(_slot) = take_slot(st, sink, t).await else {
                     release(st, &t.id, &head, "commit");
                     return Ok(());
-                }
+                };
                 let text = "Your turn ended with uncommitted changes. Commit the finished work on this branch (or discard what doesn't belong) so Council can send it for independent review.";
                 if let Err(e) = super::send(st.clone(), sink.clone(), &t.id, text, "Council").await {
                     release(st, &t.id, &head, "commit");
@@ -556,10 +556,10 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         }
         Step::Correct { findings } => {
             if claim(st, &t.id, &head, "correct", None)? {
-                if !take_slot(st, sink, t) {
+                let Some(_slot) = take_slot(st, sink, t).await else {
                     release(st, &t.id, &head, "correct");
                     return Ok(());
-                }
+                };
                 let mut text = if t.cloud {
                     format!(
                         "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, commit, and push to `{}`. Council will send the pushed commit for review again.\n",
@@ -640,9 +640,9 @@ async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str,
         _ => {}
     }
     // Within the local worker limit, ahead of new work. The next slot release retries.
-    if !take_slot(st, sink, t) {
+    let Some(_slot) = take_slot(st, sink, t).await else {
         return Ok(());
-    }
+    };
     if !claim(st, &t.id, head, &action, t.error.as_deref())? {
         return Ok(());
     }
@@ -727,10 +727,10 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     if r.status == "stopped" && !verdicts(&items).iter().any(|v| v.by_thread == r.id) {
         // A restart cut the review off: continue it once instead of counting it as silent.
         if claim(st, &r.id, "", "resume", None).unwrap_or(false) {
-            if !take_slot(st, sink, r) {
+            let Some(_slot) = take_slot(st, sink, r).await else {
                 release(st, &r.id, "", "resume");
                 return;
-            }
+            };
             let message = "Council restarted while you were reviewing. Continue the review and record your verdict with record_review.";
             if super::resume(st.clone(), sink.clone(), &r.id, Some(message.into())).await.is_ok() {
                 complete(st, &r.id, "", "resume");
@@ -758,10 +758,10 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
         return;
     }
     if claim(st, &r.id, "", "remind", None).unwrap_or(false) {
-        if !take_slot(st, sink, r) {
+        let Some(_slot) = take_slot(st, sink, r).await else {
             release(st, &r.id, "", "remind");
             return;
-        }
+        };
         let text = "You haven't recorded a verdict yet. Call record_review now with the worker id, the exact expected_sha you inspected, passed true or false, and a summary of your checks and findings.";
         if super::send(st.clone(), sink.clone(), &r.id, text, "Council").await.is_err() {
             release(st, &r.id, "", "remind");
@@ -1114,54 +1114,97 @@ fn still_waiting(st: &AppState, id: &str) -> bool {
     })
 }
 
-fn waiters(st: &AppState) -> std::sync::MutexGuard<'_, Vec<String>> {
-    let mut w = st.slot_waiters.lock().unwrap_or_else(|p| p.into_inner());
-    w.retain(|id| still_waiting(st, id));
-    w
+/// Council turns waiting for a local slot (oldest first), and turns granted one that haven't
+/// started yet.
+#[derive(Default)]
+pub(crate) struct SlotBook {
+    waiting: Vec<String>,
+    granted: Vec<String>,
+}
+
+fn book(st: &AppState) -> std::sync::MutexGuard<'_, SlotBook> {
+    let mut b = st.slot_waiters.lock().unwrap_or_else(|p| p.into_inner());
+    b.waiting.retain(|id| still_waiting(st, id));
+    // Once its turn runs, `running_workers` counts it instead.
+    b.granted.retain(|id| still_waiting(st, id));
+    b
+}
+
+/// A slot granted to a Council turn. It stays reserved until the turn has started (or its send
+/// failed), so nothing else can take it in between.
+pub(crate) struct Slot {
+    st: Arc<AppState>,
+    id: String,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut b = self.st.slot_waiters.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(i) = b.granted.iter().position(|x| x == &self.id) {
+            b.granted.remove(i);
+        }
+    }
 }
 
 /// Council's own turns (a commit request, a correction, a crash resume, a reviewer's reminder)
 /// respect `max_workers`, but go ahead of new work. A turn that finds no free local slot waits
 /// (in arrival order), the queue counts it as a reserved slot, and the next slot release runs it
-/// before starting anything new (`run_waiting`). Returns whether `t` may start its turn now.
-fn take_slot(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> bool {
+/// before starting anything new (`run_waiting`). Returns the slot to hold until the turn starts,
+/// or None to wait.
+///
+/// Checked and granted under the worker registry lock, the lock queue registration checks
+/// eligibility under, so a grant and a queued start can't both take the last slot.
+async fn take_slot(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Option<Slot> {
     if t.cloud {
-        return true;
+        // Cloud turns use no local slot; nothing to reserve.
+        return Some(Slot { st: st.clone(), id: String::new() });
     }
+    let registry = st.workers.lock().await;
     let max = st.settings().max_workers as usize;
     let running = coordinator::running_workers(st, Some(&t.id));
-    let mut w = waiters(st);
-    let ahead = w.iter().position(|id| id == &t.id).unwrap_or(w.len());
-    if running + ahead < max {
-        w.retain(|id| id != &t.id);
-        return true;
+    let mut b = book(st);
+    let granted = b.granted.iter().filter(|id| *id != &t.id).count();
+    let ahead = b.waiting.iter().position(|id| id == &t.id).unwrap_or(b.waiting.len());
+    if running + granted + ahead < max {
+        b.waiting.retain(|id| id != &t.id);
+        if !b.granted.contains(&t.id) {
+            b.granted.push(t.id.clone());
+        }
+        return Some(Slot { st: st.clone(), id: t.id.clone() });
     }
-    if !w.contains(&t.id) {
-        w.push(t.id.clone());
-        drop(w);
-        super::note(st, sink, &t.id, "Every local worker slot is busy (max workers). Council's next message to this worker waits for the next free slot, ahead of new work.");
+    let first = !b.waiting.contains(&t.id);
+    if first {
+        b.waiting.push(t.id.clone());
     }
-    false
+    drop(b);
+    drop(registry);
+    if first {
+        super::note(st, sink, &t.id, "Every local worker slot is busy (max workers). Council's next step for this worker waits for the next free slot, ahead of new work.");
+    }
+    None
 }
 
-/// Local slots promised to waiting Council turns. New local work counts them as taken.
+/// Local slots promised to Council turns, waiting or granted. New local work counts them as taken.
 pub(crate) fn reserved_slots(st: &AppState) -> usize {
-    waiters(st).len()
+    let b = book(st);
+    b.waiting.len() + b.granted.len()
 }
 
 /// Run waiting Council turns, oldest first, while local slots are free. Called on every slot
-/// release before the queue starts new work.
+/// release and heartbeat pass, before the queue starts new work.
 pub(crate) async fn run_waiting(st: &Arc<AppState>, sink: &Sink) {
     let mut tried = std::collections::HashSet::new();
     loop {
         let max = st.settings().max_workers as usize;
         let next = {
-            let w = waiters(st);
-            w.iter().enumerate().find(|(_, id)| !tried.contains(*id)).map(|(i, id)| (i, id.clone()))
+            let b = book(st);
+            let busy = b.granted.len();
+            b.waiting.iter().enumerate().find(|(_, id)| !tried.contains(*id)).map(|(i, id)| (i + busy, id.clone()))
         };
         let Some((ahead, id)) = next else { return };
         if !enabled(st) {
-            st.slot_waiters.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            let mut b = st.slot_waiters.lock().unwrap_or_else(|p| p.into_inner());
+            b.waiting.clear();
             return;
         }
         if coordinator::running_workers(st, None) + ahead >= max {
@@ -1169,13 +1212,52 @@ pub(crate) async fn run_waiting(st: &Arc<AppState>, sink: &Sink) {
         }
         tried.insert(id.clone());
         Box::pin(advance(st, sink, &id)).await;
-        // A slot was free for it. If it's still listed, its pass no longer needed the turn (or
+        // A slot was free for it. If it's still waiting, its pass no longer needed the turn (or
         // failed for another reason, which the heartbeat reconcile retries): stop reserving.
-        let mut w = waiters(st);
-        if let Some(i) = w.iter().position(|x| x == &id) {
-            if coordinator::running_workers(st, None) + i < max {
-                w.remove(i);
+        let mut b = book(st);
+        let busy = b.granted.len();
+        if let Some(i) = b.waiting.iter().position(|x| x == &id) {
+            if coordinator::running_workers(st, None) + busy + i < max {
+                b.waiting.remove(i);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    use crate::backends::BackendKind;
+
+    /// A granted slot counts until its turn starts, so a second turn (or new work) can't take it
+    /// in between; a waiting turn reserves a slot too, oldest first.
+    #[tokio::test]
+    async fn a_granted_slot_stays_reserved_until_the_turn_starts() {
+        let root = tempfile::tempdir().unwrap();
+        let h = super::super::autopilot_tests::host(root.path(), &root.path().join("c.db"), &root.path().join("claude"));
+        let st = h.st.clone();
+        st.settings.write().unwrap().max_workers = 1;
+        let account = st.store.add_account(BackendKind::Claude, "a", Some(&root.path().join("acct"))).unwrap();
+        let project = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let idle = |title: &str| {
+            let t = st.store.create_thread(&project.id, title, "task", "claude", &account.id, None, "read_only", "user").unwrap();
+            st.store.set_thread_status(&t.id, "idle", None).unwrap();
+            st.store.thread(&t.id).unwrap()
+        };
+        let (x, y) = (idle("X"), idle("Y"));
+        let sink = st.sink();
+        let slot = take_slot(&st, &sink, &x).await.expect("the free slot");
+        assert!(take_slot(&st, &sink, &y).await.is_none(), "the slot granted to X is still reserved");
+        assert_eq!(reserved_slots(&st), 2, "X granted, Y waiting");
+        drop(slot);
+        // X's send failed, so its slot is free again; Y is first in line.
+        assert_eq!(reserved_slots(&st), 1);
+        assert!(take_slot(&st, &sink, &x).await.is_none(), "Y waits ahead of X");
+        let slot = take_slot(&st, &sink, &y).await.expect("Y's turn");
+        st.store.set_thread_status(&y.id, "working", None).unwrap();
+        drop(slot);
+        assert_eq!(reserved_slots(&st), 1, "only X waits now; Y counts as running");
+        st.store.set_thread_status(&y.id, "done", None).unwrap();
+        assert!(take_slot(&st, &sink, &x).await.is_some());
     }
 }
