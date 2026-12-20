@@ -379,6 +379,11 @@
       <label class="check"><input type="checkbox" bind:checked={draft.resume_after_restart} /> Resume the workers Council was running when it closed (otherwise they wait for you to press Resume)</label>
       <span>Handoffs</span>
       <label class="check"><input type="checkbox" bind:checked={draft.autonomous_handoffs} /> Hand off finished work by itself: an independent read-only reviewer checks each finished commit, failed reviews go back to the worker to fix (up to 2 times, or the task's retry limit), and passed work is marked done so the work waiting on it starts. Council asks the coordinator and you only when it runs out of corrections or reviewers. Local and Codex cloud workers (cloud work is reviewed on this computer); approvals, publishing and visual sign-offs are unchanged</label>
+      <span>Cloud overflow</span>
+      <div class="col">
+        <label class="check"><input type="checkbox" bind:checked={draft.cloud_overflow} /> When every worker slot on this computer is busy, move waiting work to a Codex cloud task instead of letting it wait. Only new, writable work in a project on GitHub moves (not reviews, graphical work, work with a chosen model or another computer); it keeps its branch and is reviewed and handed off like any cloud worker</label>
+        <div class="row small">At most <input type="number" min="1" max="32" bind:value={draft.cloud_overflow_limit} class="narrow" disabled={!draft.cloud_overflow} /> cloud tasks at once per Codex account</div>
+      </div>
       <span>Coordinator</span>
       <label class="check"><input type="checkbox" bind:checked={draft.coordinator_delegates} /> The coordinator delegates: decline its own requests to change files or run commands (it starts a worker for that) instead of asking me</label>
       <label for="aa">Approve by itself<span class="small muted block">Requests from a worker's CLI that Council answers without asking you. "Read-only" and "routine" judge the command's text and try to leave pushes, deletions, network use and sudo to you. That is a best-effort check, not a sandbox: it can miss things, including secrets a command reads, and it doesn't look inside the scripts, builds or tests a command runs. What the CLI allows or refuses by itself never comes to Council for approval.</span></label>

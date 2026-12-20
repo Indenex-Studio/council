@@ -254,6 +254,51 @@ fn canonical(s: &str) -> bool {
     !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control)
 }
 
+/// Move work that was never claimed to another owner and provider, in the
+/// host's transaction. The one exception to immutable definitions: no attempt,
+/// send right or reservation exists yet, so nothing can be correlated with the
+/// old revision. Its place in the FIFO, prerequisites and other facts stay.
+pub fn reassign_in(
+    tx: &Transaction<'_>,
+    project: &str,
+    id: &str,
+    owner: &str,
+    input_revision: &str,
+    provider: &str,
+) -> Result<()> {
+    ensure!(canonical(owner), "unknown owner");
+    ensure!(matches!(provider, "claude" | "codex"), "unknown provider");
+    ensure!(
+        matches!(input_revision.len(), 40 | 64)
+            && input_revision
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && !input_revision.bytes().all(|b| b == b'0'),
+        "expected an exact input revision"
+    );
+    let mut stmt = tx.prepare(&format!("{SELECT} WHERE project=? AND id=?"))?;
+    let mut rows = stmt.query([project, id])?;
+    let Some(row) = rows.next()? else { return Ok(()) };
+    let current = entry(row)?;
+    drop(rows);
+    ensure!(
+        current.phase == Phase::Queued && current.generation == 0 && current.starts == 0,
+        "claimed work cannot change owner"
+    );
+    let mut task = current.task;
+    task.owner = owner.to_owned();
+    task.input_revision = input_revision.to_owned();
+    task.facts["provider"] = json!(provider);
+    let definition = serde_json::to_string(&task)?;
+    let changed = tx.execute(
+        "UPDATE optimization_work_queue SET definition=? WHERE project=? AND id=?
+         AND phase='queued' AND generation=0 AND starts=0",
+        params![definition, project, id],
+    )?;
+    ensure!(changed == 1, "claimed work cannot change owner");
+    Ok(())
+}
+
 /// Insert a batch atomically. Requiring each edge to point to an existing
 /// immutable row rules out cycles, cross-project edges and missing parents.
 /// The host checks its own registry and runs T193 validation before commit.
