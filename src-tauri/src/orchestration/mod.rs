@@ -418,7 +418,7 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
         )
     })();
     match decision.and_then(|mut c| {
-        if let Some(thread) = t.as_ref().filter(|t| t.cloud) {
+        if let Some(thread) = t.as_ref().filter(|t| t.cloud && t.backend=="codex") {
             let model = events::cloud_model(store, thread, c)?;
             c = Choice {
                 model,
@@ -516,7 +516,7 @@ fn snapshot(c: &rusqlite::Connection, input: &Value, replacement: Option<&Value>
     };
     let mut models = rows("SELECT body FROM orchestration_models ORDER BY account,model")?;
     for m in &mut models {
-        let cloud = input["cloud"] == true && m["provider"] == "codex";
+        let cloud = input["cloud"] == true;
         subscription::apply(c, m, cloud)?;
     }
     let mut agents = rows("SELECT r.body FROM orchestration_runs r WHERE EXISTS(SELECT 1 FROM threads t WHERE t.id=r.id AND t.generation=r.generation) OR EXISTS(SELECT 1 FROM seats s WHERE s.id=r.id)")?;

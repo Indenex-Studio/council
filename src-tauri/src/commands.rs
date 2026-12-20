@@ -1043,6 +1043,16 @@ pub async fn from_issue(st: State<'_, Shared>, project_id: String, number: i64, 
     projects::coordinator::chat_send(st.inner().clone(), sink, &project_id, &msg).await.map_err(err)
 }
 
+/// Open a validated Claude web session in the user's browser.
+#[tauri::command]
+pub fn open_claude_cloud(session: String) -> R<()> {
+    if !crate::backends::claude::cloud::valid_id(&session) {
+        return Err("Invalid Claude session".into());
+    }
+    std::process::Command::new("xdg-open").arg(format!("https://claude.ai/code/{session}")).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(err)?;
+    Ok(())
+}
+
 /// Open a GitHub page in the user's browser (only github.com links).
 #[tauri::command]
 pub fn open_github(url: String) -> R<()> {

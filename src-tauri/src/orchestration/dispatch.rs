@@ -133,7 +133,7 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
                 r.id != t.id
                     && r.project_id == t.project_id
                     && r.kind == "worker"
-                    && RUNNING.contains(&r.status.as_str())
+                    && (RUNNING.contains(&r.status.as_str()) || r.status=="cloud_pending")
             }) {
                 if store.conn().query_row(
                     "SELECT EXISTS(SELECT 1 FROM orchestration_tasks WHERE id=?)",
@@ -174,7 +174,7 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
         }
     }
     for peer in all.iter().filter(|r| r.kind == "worker" && r.id != t.id) {
-        let active = RUNNING.contains(&peer.status.as_str());
+        let active = RUNNING.contains(&peer.status.as_str()) || peer.status=="cloud_pending";
         if active && !peer.cloud {
             other_local += 1
         }

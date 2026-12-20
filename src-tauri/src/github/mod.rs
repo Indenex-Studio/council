@@ -3,12 +3,13 @@
 //! for either, and a test checks every command built here.
 
 pub mod board;
+pub(crate) mod publication;
 
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Labels and words Council must never apply or run.
@@ -51,6 +52,7 @@ pub async fn gh(st: &AppState, args: &[String]) -> Result<String> {
     let program = gh_program(st)?;
     let mut c = tokio::process::Command::new(program);
     c.args(args)
+        .env("GH_HOST", "github.com")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("NO_COLOR", "1")
@@ -148,11 +150,17 @@ pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
 }
 
 /// Make sure these labels exist in the repo (creating missing ones), so `--add-label` can't fail.
-async fn ensure_labels(st: &AppState, repo: &str, labels: &[String]) -> Result<()> {
+async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&str, &str)>, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> {
     let have: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
     let have = names(&have, "name");
     for l in labels {
         if !have.iter().any(|h| h.eq_ignore_ascii_case(l)) {
+            if let Some((branch, commit)) = publication {
+                if branch_head(st, repo, branch).await?.as_deref() != Some(commit) {
+                    bail!("Remote branch changed during label lookup");
+                }
+            }
+            check()?;
             gh(st, &a(&["label", "create", l, "--repo", repo, "--color", "5319e7", "--description", "Used by Council"])).await?;
         }
     }
@@ -202,11 +210,18 @@ impl IssueChange {
 
 /// Labels, assignees, a comment, closing. All through `gh issue edit/comment/close`.
 pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChange) -> Result<()> {
+    update_issue_checked(st, repo, number, ch, &|| Ok(())).await
+}
+
+// Each gh process is a separate write. An earlier successful edit does not
+// authorize a later comment if the project or its reservation has changed.
+pub(crate) async fn update_issue_checked(st: &AppState, repo: &str, number: i64, ch: &IssueChange, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> {
+    check()?;
     enabled(st)?;
     check_repo(repo)?;
     let n = number.to_string();
     if !ch.add_labels.is_empty() {
-        ensure_labels(st, repo, &ch.add_labels).await?;
+        ensure_labels(st, repo, &ch.add_labels, None, check).await?;
     }
     let mut args = a(&["issue", "edit", &n, "--repo", repo]);
     let before = args.len();
@@ -223,12 +238,15 @@ pub async fn update_issue(st: &AppState, repo: &str, number: i64, ch: &IssueChan
         args.extend(["--remove-assignee".into(), u.clone()]);
     }
     if args.len() > before {
+        check()?;
         gh(st, &args).await?;
     }
     if let Some(c) = ch.comment.as_deref().filter(|c| !c.trim().is_empty()) {
+        check()?;
         gh(st, &a(&["issue", "comment", &n, "--repo", repo, "--body", c])).await?;
     }
     if ch.close {
+        check()?;
         gh(st, &a(&["issue", "close", &n, "--repo", repo])).await?;
     }
     Ok(())
@@ -244,19 +262,19 @@ pub async fn create_issue(st: &AppState, repo: &str, title: &str, body: &str) ->
 }
 
 /// The claim protocol: labels `claimed` + `lane: <backend>`, assignee @me, and a CLAIM comment.
-pub async fn claim(st: &AppState, repo: &str, number: i64, backend: &str, branch: &str, next: &str) -> Result<()> {
+pub async fn claim(st: &AppState, repo: &str, number: i64, backend: &str, branch: &str, next: &str, check: impl Fn() -> Result<()> + Sync) -> Result<()> {
     let ch = IssueChange {
         add_labels: vec!["claimed".into(), lane_label(backend)],
         add_assignees: vec!["@me".into()],
         comment: Some(format!("CLAIM lane:{backend} branch:{branch} next:{}", one_line(next))),
         ..Default::default()
     };
-    update_issue(st, repo, number, &ch).await
+    update_issue_checked(st, repo, number, &ch, &check).await
 }
 
-pub async fn release(st: &AppState, repo: &str, number: i64, backend: &str, where_: &str) -> Result<()> {
+pub async fn release(st: &AppState, repo: &str, number: i64, backend: &str, where_: &str, check: impl Fn() -> Result<()> + Sync) -> Result<()> {
     let ch = IssueChange { remove_labels: vec!["claimed".into(), lane_label(backend)], comment: Some(format!("RELEASE {}", one_line(where_))), ..Default::default() };
-    update_issue(st, repo, number, &ch).await
+    update_issue_checked(st, repo, number, &ch, &check).await
 }
 
 fn one_line(s: &str) -> String {
@@ -274,15 +292,51 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
     b
 }
 
-/// Push the worker's branch (with the user's git credentials through `gh`) and open a PR.
-/// The PR for a branch that's already on GitHub (a cloud worker pushed it). Never merges.
-pub async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
+/// GitHub accepts a mutable branch, with no expected-SHA precondition on PR creation.
+/// Keep the PR a draft even after verification. Council never marks it ready.
+pub(crate) async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, reviewed: &str, check: impl Fn() -> Result<()> + Sync) -> Result<String> {
     enabled(st)?;
     check_repo(repo)?;
     let lane = lane_label(backend);
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
+    publication::check_open_prs(st, repo, branch, base, None).await?;
+    if branch_head(st, repo, branch).await?.as_deref() != Some(reviewed) {
+        bail!("Remote branch changed before label setup");
+    }
+    check()?;
+    ensure_labels(st, repo, std::slice::from_ref(&lane), Some((branch, reviewed)), &check).await?;
+    if branch_head(st, repo, branch).await?.as_deref() != Some(reviewed) {
+        bail!("The remote branch no longer matches the reviewed commit");
+    }
+    check()?;
+    let out = gh(st, &a(&["pr", "create", "--draft", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
+    let url = out.lines().last().unwrap_or("").trim();
+    publication::check_open_prs(st, repo, branch, base, Some(url)).await?;
+    verify_pr(st, repo, branch, base, url, reviewed).await
+        .with_context(|| format!("Draft verification failed. Inspect {repo} on GitHub before retrying"))?;
+    Ok(url.into())
+}
+
+pub(crate) fn check_pr_url(repo: &str, url: &str) -> Result<()> {
+    check_repo(repo)?;
+    let prefix = format!("https://github.com/{repo}/pull/");
+    if !url.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(&prefix))
+        || !url[prefix.len()..].bytes().all(|c| c.is_ascii_digit())
+        || !url[prefix.len()..].parse::<u64>().is_ok_and(|n| n > 0) {
+        bail!("Unexpected GitHub pull request URL");
+    }
+    Ok(())
+}
+
+pub(crate) async fn verify_pr(st: &AppState, repo: &str, branch: &str, base: &str, url: &str, reviewed: &str) -> Result<()> {
+    enabled(st)?;
+    check_pr_url(repo, url)?;
+    let fields = "url,state,isDraft,isCrossRepository,headRefName,baseRefName,headRefOid";
+    let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "view", url, "--json", fields])).await?)?;
+    if v["url"] != url || v["state"] != "OPEN" || v["isDraft"] != true || v["isCrossRepository"] != false
+        || v["headRefName"] != branch || v["baseRefName"] != base || v["headRefOid"] != reviewed {
+        bail!("PR {url} does not match the expected publication target or reviewed commit. Inspect it manually.");
+    }
+    Ok(())
 }
 
 /// The latest commit of a branch on GitHub, if it exists.
@@ -297,35 +351,6 @@ pub async fn branch_head(st: &AppState, repo: &str, branch: &str) -> Result<Opti
         Err(e) if e.to_string().contains("Branch not found") || e.to_string().contains("404") => Ok(None),
         Err(e) => Err(e),
     }
-}
-
-pub async fn open_pr(st: &AppState, repo: &str, worktree: &Path, branch: &str, base: &str, title: &str, body: &str, backend: &str) -> Result<String> {
-    enabled(st)?;
-    check_repo(repo)?;
-    push_branch(st, worktree, branch).await?;
-    let lane = lane_label(backend);
-    ensure_labels(st, repo, std::slice::from_ref(&lane)).await?;
-    let url = gh(st, &a(&["pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    Ok(url.lines().last().unwrap_or("").trim().to_string())
-}
-
-/// Push a worker's branch with the user's gh sign-in (never forced: a rewritten history is refused).
-pub async fn push_branch(st: &AppState, worktree: &Path, branch: &str) -> Result<()> {
-    enabled(st)?;
-    let gh_path = gh_program(st)?;
-    let helper = format!("!{} auth git-credential", gh_path.display());
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["-c", "credential.helper=", "-c", &format!("credential.helper={helper}"), "push", "-u", "origin", branch])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await?;
-    if !out.status.success() {
-        bail!("git push failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
 }
 
 // ---- Read-only views for the coordinator and workers (PRs, checks, Actions runs and logs, releases) ----
@@ -555,8 +580,8 @@ pub(crate) mod fake_gh_tests {
         let _one = FAKE_GH.lock().unwrap_or_else(|p| p.into_inner());
         let t = tempfile::tempdir().unwrap();
         let (st, log) = state_with_fake_gh(t.path());
-        claim(&st, "X/H", 5671, "claude", "claude/hw-5671-grip", "Fix the grip").await.unwrap();
-        release(&st, "X/H", 5671, "claude", "Stopped halfway; branch claude/hw-5671-grip").await.unwrap();
+        claim(&st, "X/H", 5671, "claude", "claude/hw-5671-grip", "Fix the grip", || Ok(())).await.unwrap();
+        release(&st, "X/H", 5671, "claude", "Stopped halfway; branch claude/hw-5671-grip", || Ok(())).await.unwrap();
         let b = board::fetch(&st, "p1", "X/1").await.unwrap();
         board::set_status(&st, &b, "PVTI_a", "In Progress").await.unwrap();
         assert!(board::set_status(&st, &b, "PVTI_a", "Nope").await.is_err());

@@ -293,6 +293,29 @@ const MIGRATIONS: &[&str] = &[
         UPDATE chats SET association_generation = association_generation + 1 WHERE id = new.id;
     END;
     "#,
+    // 20: Snapshot branch ownership independently of editable project settings.
+    r#"
+    ALTER TABLE threads ADD COLUMN reserved_repo TEXT COLLATE NOCASE;
+    ALTER TABLE threads ADD COLUMN reserved_path TEXT;
+    ALTER TABLE threads ADD COLUMN cloud_phase TEXT NOT NULL DEFAULT '';
+    UPDATE threads SET
+        reserved_repo=CASE WHEN cloud=1 AND backend='claude' AND instr(cloud_env,'@')>1
+            THEN substr(cloud_env,1,instr(cloud_env,'@')-1)
+            ELSE (SELECT github_repo FROM projects WHERE id=threads.project_id) END,
+        reserved_path=(SELECT repo_path FROM projects WHERE id=threads.project_id),
+        cloud_phase=CASE WHEN cloud=1 AND length(session_id)>0 AND length(base)>0
+            THEN 'sent' ELSE '' END
+        WHERE branch IS NOT NULL;
+    CREATE INDEX threads_branch_owner ON threads(branch, reserved_repo);
+    CREATE TRIGGER immutable_worker_branch BEFORE UPDATE OF branch, base, reserved_repo, reserved_path ON threads
+    WHEN OLD.branch IS NOT NULL AND (NEW.branch IS NOT OLD.branch OR NEW.base IS NOT OLD.base
+        OR NEW.reserved_repo IS NOT OLD.reserved_repo OR NEW.reserved_path IS NOT OLD.reserved_path)
+    BEGIN SELECT RAISE(ABORT,'Cannot change a reserved worker branch'); END;
+    "#,
+    // 21: Existing unpinned visual requests expire without granting approval.
+    "ALTER TABLE decisions ADD COLUMN signoff_sha TEXT;",
+    // 22: Only explicitly scoped scratch requests may lack a commit.
+    "ALTER TABLE decisions ADD COLUMN concept_workspace TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -337,6 +360,68 @@ mod tests {
         assert_eq!(c.execute("UPDATE messages SET status='done' WHERE id='m' AND status='running' AND text='Partial'", []).unwrap(), 1);
         super::migrate(&c).unwrap();
         assert_eq!(revisions(), (1, 1));
+    }
+
+    #[test]
+    fn upgrade_from_0_1_46_keeps_performance_state_and_pins_existing_workers() {
+        const RELEASE: usize = 19;
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in &super::MIGRATIONS[..RELEASE] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", RELEASE as i64).unwrap();
+        c.execute_batch("
+            INSERT INTO projects(id, name, created_at, repo_path, github_repo)
+                VALUES ('p', 'Project', 1, '/original', 'org/repo');
+            INSERT INTO threads(id, project_id, title, task, backend, profile, status, created_by,
+                                branch, base, cloud, session_id, generation)
+                VALUES ('t', 'p', 'Worker', 'Test', 'codex', 'edit_in_worktree', 'idle', 'user',
+                        'topic', 'main', 1, 'cloud-id', 9);
+            INSERT INTO thread_items(id, thread_id, kind, status, text, created_at)
+                VALUES ('a', 't', 'review', 'passed', 'Review', 1);
+            INSERT INTO decisions(id, chat_id, project_id, thread_id, question, options, ts, signoff_for)
+                VALUES ('d', 'c', 'p', 't', 'Approve?', '[]', 1, 't');
+        ").unwrap();
+        super::migrate(&c).unwrap();
+        super::migrate(&c).unwrap();
+        c.execute_batch("
+            UPDATE projects SET repo_path='/new', github_repo='org/other' WHERE id='p';
+            UPDATE thread_items SET status='stale' WHERE id='a';
+        ").unwrap();
+        assert!(c.query_row("SELECT generation=9 AND history_rev=2 AND reserved_repo='org/repo'
+            AND reserved_path='/original' AND cloud_phase='sent' AND session_id='cloud-id'
+            FROM threads WHERE id='t'", [], |r| r.get::<_, bool>(0)).unwrap());
+        assert!(c.execute("UPDATE threads SET branch='changed' WHERE id='t'", []).is_err());
+        assert!(c.query_row("SELECT signoff_sha IS NULL AND concept_workspace IS NULL
+            FROM decisions WHERE id='d'", [], |r| r.get::<_, bool>(0)).unwrap());
+    }
+
+    #[test]
+    fn combined_reopen_release_and_pr2() {
+        for version in [19usize,22] {
+            let tmp=tempfile::tempdir().unwrap();
+            let file=tmp.path().join("source.sqlite");
+            let c=rusqlite::Connection::open(&file).unwrap();
+            for sql in &super::MIGRATIONS[..19] { c.execute_batch(sql).unwrap(); }
+            c.pragma_update(None,"user_version",19i64).unwrap();
+            c.execute_batch("INSERT INTO projects(id,name,created_at,github_repo) VALUES('p','Test',1,'org/demo');
+                INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,branch,base,cloud,session_id,generation,cloud_env,account_id,started_at)
+                VALUES('t','p','Worker','test','codex','edit_in_worktree','idle','user','topic','main',1,'original',9,'env','a',1);").unwrap();
+            if version==22 {
+                super::migrate(&c).unwrap();
+                assert_eq!(c.query_row("PRAGMA user_version",[],|r|r.get::<_,usize>(0)).unwrap(),version);
+                c.execute_batch("UPDATE projects SET github_repo='org/other' WHERE id='p';").unwrap();
+            }
+            drop(c);
+            for _ in 0..2 {
+                let store=crate::store::Store::open(&file).unwrap();
+                let t=store.thread("t").unwrap();
+                assert_eq!(t.generation,9);
+                assert_eq!(t.session_id.as_deref(),Some("original"));
+                assert_eq!(t.cloud_env.as_deref(),Some("env"));
+                assert!(store.conn().query_row("SELECT reserved_repo='org/demo' AND cloud_phase='sent' AND NOT EXISTS(SELECT 1 FROM orchestration_subscription) FROM threads WHERE id='t'",[],|r|r.get::<_,bool>(0)).unwrap());
+            }
+        }
     }
 
     #[test]

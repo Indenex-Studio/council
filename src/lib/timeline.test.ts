@@ -1178,3 +1178,21 @@ it("replaces live text once in an expanded project before the next snapshot", as
   expect(timeline.view?.items).toEqual([item]);
   timeline.active = false;
 });
+
+it("binds a Claude web receipt to the verified account and generation without a history reload", async () => {
+  const worker = {
+    thread: { id: "W", project_id: "P", account_id: "A", backend: "claude", cloud: true, generation: 3, status: "starting", session_id: null },
+    items: [], running: false,
+  } as unknown as ThreadView;
+  vi.mocked(api.threadGet).mockResolvedValueOnce(worker).mockResolvedValueOnce(worker);
+  const timeline = new Timeline<ThreadView>("W", true, () => undefined);
+  await timeline.refresh();
+  const event = { kind: "status", thread_id: "W", status: "cloud_pending", session_id: "session_12345678",
+    project_id: "P", account_id: "A", generation: 3 } as const;
+  timeline.event({ ...event, generation: 2 });
+  timeline.event({ ...event, account_id: "B" });
+  expect(timeline.view?.thread.session_id).toBeNull();
+  timeline.event(event);
+  expect(timeline.view?.thread).toMatchObject({ status: "cloud_pending", session_id: event.session_id });
+  expect(timeline.view?.running).toBe(false);
+});

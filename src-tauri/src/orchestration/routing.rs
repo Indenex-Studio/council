@@ -209,7 +209,7 @@ pub(super) fn select(
     let cloud = thread
         .as_ref()
         .map_or_else(|| options.is_some_and(|o| o["cloud"] == true), |t| t.cloud);
-    ensure!(!cloud || provider == "codex", "Cloud requires Codex");
+
     let facts = if let Some(t) = thread.as_ref() {
         dispatch::facts(store, &t.id)?
     } else {
@@ -277,8 +277,13 @@ pub(super) fn select(
     if cloud {
         ensure!(
             input["effort"].is_null() && pin["effort"].is_null() && facts["effort"].is_null(),
-            "Codex cloud cannot enforce requested or inherited effort"
+            "Cloud cannot enforce requested or inherited effort"
         );
+    }
+    if cloud && provider=="claude" {
+        ensure!(!enabled && !review && facts["visual"] != true && explicit.is_none()
+            && s.claude_model.is_empty() && input["speed"]=="standard" && !policies.iter().any(|p|p["pinned"]==true),
+            "Claude web sessions cannot enforce model, effort, speed or routing policy");
     }
     if !enabled {
         return legacy_choice(s, kind, explicit, options, &policies)?.check(store, account, kind);
@@ -496,9 +501,7 @@ pub fn delegate(
         if fixed.is_some_and(|p| p != provider) {
             continue;
         }
-        if args["cloud"] == true && provider != "codex" {
-            continue;
-        }
+
         let first = pick_account(st, project, provider, named.map(|a| a.id.as_str())).ok();
         let mut candidates: Vec<_> = all
             .iter()
@@ -524,10 +527,7 @@ pub fn delegate(
                     task[k] = v.clone();
                 }
             }
-            let cloud = provider == "codex"
-                && args["cloud"]
-                    .as_bool()
-                    .unwrap_or(project.worker_tools.cloud_default);
+            let cloud = args["cloud"].as_bool().unwrap_or(if provider=="claude" { project.worker_tools.claude_cloud_default } else { project.worker_tools.cloud_default });
             for k in ["complexity", "context_tokens"] {
                 if let Some(v) = args.get(k) {
                     task[k] = v.clone();

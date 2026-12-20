@@ -985,7 +985,9 @@ fn t197_failed_save_leaves_original_after_reopen() {
 
 #[tokio::test]
 async fn t197_catalog_to_cloud_argv_and_expiring_owner_evidence() {
-    let (st, _, p, a, _) = fixture();
+    let (st, mut config, p, a, _) = fixture();
+    config.github_repo=Some("fake/repo".into());
+    st.store.update_project(&p,&config).unwrap();
     st.store
         .conn()
         .execute("DELETE FROM orchestration_subscription", [])
@@ -1052,7 +1054,7 @@ async fn t197_catalog_to_cloud_argv_and_expiring_owner_evidence() {
         title: "cloud".into(),
         task: "probe".into(),
         account_id: a.id.clone(),
-        profile: "read_only".into(),
+        profile: "edit_in_worktree".into(),
         model: Some("fixture-codex".into()),
         created_by: "user".into(),
         issue: None,
@@ -1071,6 +1073,8 @@ async fn t197_catalog_to_cloud_argv_and_expiring_owner_evidence() {
     assert_eq!(preview(&q)["status"], "blocked");
     ipc::set_state(&st, json!({"scope":"global","policy":{}})).unwrap();
     let t = projects::prepare_thread(&st, &n, json!({})).unwrap();
+    st.store.reserve_branch(&t.id,&st.store.project(&p).unwrap(),"fake","main").unwrap();
+    st.store.set_thread_started(&t.id).unwrap();
     st.store
         .set_thread_cloud(&t.id, Some("fake-env"), "fake", "main")
         .unwrap();
@@ -1098,7 +1102,7 @@ async fn t197_catalog_to_cloud_argv_and_expiring_owner_evidence() {
             env: Some("fake-env".into()),
             model,
         },
-        Some("cloud probe".into()),
+        Some("cloud probe".into()),true,
     )
     .await
     .unwrap();
@@ -1158,15 +1162,18 @@ async fn t197_critical_publication_requires_current_independent_verdicts() {
             )),
         )
         .unwrap();
+    let root=tempfile::tempdir().unwrap();
+    let dir=root.path();
+    for args in [&["init","-b","fixture"][..],&["-c","user.name=Fixture","-c","user.email=test@example.invalid","commit","--allow-empty","-m","test"],&["remote","add","origin","https://github.com/fake/repo.git"]] {
+        projects::git::git(dir,args).unwrap();
+    }
+    let mut cfg=ProjectInput{name:"Fake".into(),short:"fk".into(),..Default::default()};
+    cfg.repo_path=Some(dir.to_str().unwrap().into());
+    cfg.github_repo=Some("fake/repo".into());
+    let project=st.store.update_project(&p,&cfg).unwrap();
     let target = worker_row(&st, &p, &a);
-    st.store
-        .set_thread_worktree(
-            &target.id,
-            env!("CARGO_MANIFEST_DIR"),
-            Some("fixture"),
-            Some("main"),
-        )
-        .unwrap();
+    st.store.reserve_branch(&target.id,&project,"fixture","main").unwrap();
+    st.store.set_thread_worktree(&target.id, dir.to_str().unwrap(),Some("fixture"),Some("main")).unwrap();
     let t = st.store.thread(&target.id).unwrap();
     let head = projects::current_head(&st, &t).await.unwrap();
     assert!(!dispatch::critical(&st.store, &t).unwrap());
@@ -1190,10 +1197,10 @@ async fn t197_critical_publication_requires_current_independent_verdicts() {
     let one = grant(&b);
     let two = grant(&c);
     let args =
-        |passed: bool| json!({"id":t.id,"passed":passed,"commit":head,"summary":"offline verdict"});
+        |passed: bool| json!({"id":t.id,"passed":passed,"expected_sha":head,"summary":"offline verdict"});
     let pass = args(true);
     let mut stale = pass.clone();
-    stale["commit"] = json!("old");
+    stale["expected_sha"] = json!("old");
     assert!(tools::call(&st, &one, "record_review", &stale)
         .await
         .is_err());
@@ -1205,12 +1212,7 @@ async fn t197_critical_publication_requires_current_independent_verdicts() {
     }
     assert!(projects::open_pr(&st, &st.sink(), &t.id, "blocked", false)
         .await
-        .unwrap_err()
-        .to_string()
-        .contains("two independent"));
-    assert!(projects::update_pr(&st, &st.sink(), &t.id, "blocked")
-        .await
-        .unwrap_err()
+        .err().unwrap()
         .to_string()
         .contains("two independent"));
     tools::call(&st, &two, "record_review", &pass)
@@ -1227,7 +1229,7 @@ async fn t197_critical_publication_requires_current_independent_verdicts() {
         .unwrap();
     assert!(projects::review_gate(&st, &t)
         .await
-        .unwrap_err()
+        .err().unwrap()
         .to_string()
         .contains("failed review"));
     tools::call(&st, &one, "record_review", &pass)
@@ -1235,13 +1237,13 @@ async fn t197_critical_publication_requires_current_independent_verdicts() {
         .unwrap();
     check().unwrap();
     // Exercise the unchanged visual and clean-tree gates in a clean checkout.
-    if !projects::git::is_dirty(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap() {
-        assert_eq!(projects::review_gate(&st, &t).await.unwrap(), head);
+    if !projects::git::is_dirty(dir).unwrap() {
+        assert_eq!(projects::review_gate(&st, &t).await.unwrap().commit, head);
         let mut visual = t.clone();
         visual.visual = true;
         assert!(projects::review_gate(&st, &visual)
             .await
-            .unwrap_err()
+            .err().unwrap()
             .to_string()
             .contains("visuals"));
     }

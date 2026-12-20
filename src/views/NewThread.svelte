@@ -19,8 +19,7 @@
   let profile = $state<Profile>("edit_in_worktree");
   let model = $state("");
   let visual = $state(false);
-  // svelte-ignore state_referenced_locally
-  let cloud = $state(project.worker_tools.cloud_default);
+
   // Which computer: starts at the default from Settings → Devices.
   let device = $state(app.settings?.default_device ?? "");
   // Graphical work has its own default computer.
@@ -28,8 +27,10 @@
     device = (visual ? app.settings?.visual_device : app.settings?.default_device) ?? "";
   });
   const isCodex = $derived(app.accounts.find((a) => a.id === accountId)?.kind === "codex");
-  const canCloud = $derived(isCodex && !!project.github_repo && !visual);
-  const useCloud = $derived(canCloud && cloud);
+  let cloud = $derived(!visual && (isCodex ? project.worker_tools.cloud_default : !!project.worker_tools.claude_cloud_default));
+  const cloudError = $derived(profile === "read_only" ? "Read-only cloud execution is unsupported. Choose On this computer for local review." :
+    !project.github_repo ? "Cloud requires a GitHub repository." : visual ? "Choose local for graphical work." :
+    !isCodex && (!app.settings?.github_enabled || profile !== "edit_in_worktree" || model.trim()) ? "Claude cloud requires GitHub features, Edit in worktree and an empty model override." : "");
   // svelte-ignore state_referenced_locally
   let issueNo = $state<string>(issue ? String(issue) : "");
   $effect(() => {
@@ -48,7 +49,7 @@
   ];
 
   async function start() {
-    if (blocked) {
+    if (blocked || (cloud && cloudError)) {
       err = "Resolve the model selection before starting a worker.";
       return;
     }
@@ -56,7 +57,7 @@
     err = null;
     starting = true;
     try {
-      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual, cloud: useCloud, device: useCloud ? null : device });
+      const t = await api.threadCreate({ project_id: project.id, title, task, account_id: accountId, profile, model: model.trim() || null, issue: issueNo.trim() ? Number(issueNo) : null, visual, cloud, device: cloud ? null : device });
       await projects.loadWorkers();
       app.view = { kind: "thread", id: t.id, projectId: project.id };
     } catch (e) {
@@ -98,13 +99,10 @@
     </div>
     <span>Runs</span>
     <div class="accts">
-      {#if canCloud}
-        <label class="check"><input type="radio" name="where" value={true} bind:group={cloud} /> <span><b>In the cloud</b> <span class="small muted">Codex cloud task: builds and tests on OpenAI's machines; pushes its branch</span></span></label>
-        <label class="check"><input type="radio" name="where" value={false} bind:group={cloud} /> <span><b>On this computer</b> <span class="small muted">its own worktree; can use your apps and Council's image tools</span></span></label>
-      {:else}
-        <span class="small muted">Locally{!isCodex ? " (cloud workers are Codex for now)" : !project.github_repo ? " (cloud needs the project's GitHub repo)" : " (graphical work runs on your computers)"}</span>
-      {/if}
-      {#if !(canCloud && cloud) && (app.settings?.devices ?? []).length}
+      <label class="check"><input type="radio" name="where" value={true} bind:group={cloud} /> <span><b>In the cloud</b> <span class="small muted">{isCodex ? "Codex cloud task" : "Claude Code on the web · sends your brief, project instructions and house rules. Read replies and stop on claude.ai/code."}</span></span></label>
+      <label class="check"><input type="radio" name="where" value={false} bind:group={cloud} /> <span><b>On this computer</b> <span class="small muted">its own worktree; can use your apps and Council's image tools</span></span></label>
+      {#if cloud && cloudError}<span class="small warn-text">{cloudError}</span>{/if}
+      {#if !cloud && (app.settings?.devices ?? []).length}
         <label class="row small dev"><span class="muted">Computer</span>
           <select bind:value={device} aria-label="Which computer runs it">
             <option value="">this computer</option>
@@ -118,11 +116,11 @@
     <label for="ti">GitHub issue<span class="small muted block">Optional. Goes into the branch name; with GitHub features on, Council claims it.</span></label>
     <input id="ti" type="text" class="narrow" inputmode="numeric" bind:value={issueNo} placeholder="e.g. 5671" />
     <label for="tm">Model<span class="small muted block">Optional. An explicit choice overrides routing defaults.</span></label>
-    <WorkerModel {visual} projectId={project.id} {accountId} cloud={useCloud} bind:model bind:effort bind:blocked />
+    <WorkerModel {visual} projectId={project.id} {accountId} {cloud} bind:model bind:effort bind:blocked />
   </div>
   {#if err}<div class="error-box small">{err}</div>{/if}
   <div class="row actions">
-    <button class="primary" onclick={start} disabled={blocked || starting || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
+    <button class="primary" onclick={start} disabled={blocked || starting || (cloud && !!cloudError) || !title.trim() || !task.trim() || !accountId}>{starting ? "Starting…" : "Start worker"}</button>
     <button class="ghost" onclick={() => (app.view = { kind: "project", id: project.id, section: "chat" })}>Cancel</button>
   </div>
 </div>

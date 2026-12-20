@@ -3,6 +3,7 @@
 mod chats;
 mod projects;
 mod schema;
+mod signoff;
 mod visuals;
 mod devices;
 mod followups;

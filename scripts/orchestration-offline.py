@@ -82,7 +82,7 @@ code += """
     input["task"]=json!({});
     input["policy"]["effort"]=json!("medium");
     assert_eq!(preview(&input)["status"],"blocked");
-    let mut req=json!({"project_id":project.id,"title":"held","task":"no launch","model":"fixture","cloud":true,"effort":"medium","account_id":a.id,"profile":"read_only"});
+    let mut req=json!({"project_id":project.id,"title":"held","task":"no launch","model":"fixture","cloud":true,"effort":"medium","account_id":a.id,"profile":"edit_in_worktree"});
     assert!(thread_create(State(&state),AppHandle,serde_json::from_value(req.clone()).unwrap()).await.unwrap_err().contains("effort"));
     req.as_object_mut().unwrap().remove("effort");
     input["policy"]=json!({"effort":"medium","pinned":true});

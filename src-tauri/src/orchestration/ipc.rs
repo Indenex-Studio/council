@@ -9,7 +9,7 @@ fn destination(st: &AppState, mut input: Value) -> Result<Value> {
     if let Some(cloud) = input.get("cloud") {
         ensure!(cloud.is_boolean(), "Expected boolean cloud");
     }
-    if input["scope"] == "project" && input["provider"] != "claude" {
+    if input["scope"] == "project" {
         if input["task"]["visual"] == true {
             input["cloud"] = json!(false);
         } else if input.get("cloud").is_none() {
@@ -17,7 +17,7 @@ fn destination(st: &AppState, mut input: Value) -> Result<Value> {
                 .store
                 .project(input["project_id"].as_str().context("Missing project")?)?;
             input["cloud"] = json!(
-                project.worker_tools.cloud_default
+                (if input["provider"]=="claude" {project.worker_tools.claude_cloud_default} else {project.worker_tools.cloud_default})
                     && project
                         .github_repo
                         .is_some_and(|repo| !repo.trim().is_empty())
