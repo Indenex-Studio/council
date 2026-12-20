@@ -690,10 +690,10 @@ enum Change<'a> {
 /// Synchronous adapter for a trusted, exclusive SQLite writer. Enable durable
 /// commits on a host-owned shadow DB. Never use Council's production store.
 /// A storage error quarantines this handle. The host must also quarantine the
-/// scope across crashes, reconcile uncertain commits and redeliver unacknowledged
-/// invalidations before recovery. Missing/rolled-back storage or unreliable
-/// generation tracking requires the existing formal path. SQLite alone cannot
-/// detect replacement of the whole database with an older snapshot.
+/// scope across crashes. Independently verify continuity before opening the
+/// journal, reconcile uncertain commits and redeliver pending Stops and ref
+/// changes before admitting new work. SQLite cannot detect a restored snapshot.
+/// Missing storage or unreliable tracking requires the existing formal path.
 pub struct ReviewHost<'db> {
     db: &'db mut Connection,
     scope: Scope,
@@ -847,21 +847,55 @@ impl<'db> ReviewHost<'db> {
         self.update(Change::Update, |slot| slot.receive(live, event))
     }
 
-    /// T225 eligibility.rs 469a6f05: inside this callback only, project the
-    /// assignment into Target (project UUID as canonical text), and pass id,
-    /// expected_sha and passed to eligibility::Proposal. Omit summary. Never
-    /// map a proposal or storage error to a formal review, approval or confirmed
-    /// failure. Keep T225's separate prediction/failure journal authoritative.
+    /// Inspect the four record_review arguments synchronously. No tool call,
+    /// grant or vote. Consumption commits even if delivery subsequently fails.
     pub fn with_proposal(
         &mut self,
         live: Option<&Assignment>,
         handoff: &Handoff,
         inspect: impl FnOnce(&Assignment, Proposal<'_>),
     ) -> Result<(), Reject> {
-        let verdict = self.update(Change::Consume, |slot| slot.take(live, handoff))?;
+        let (verdict, expires_at) = self.update(Change::Consume, |slot| {
+            let State::Active(active) = &slot.state else {
+                return Err(Reject::Revoked);
+            };
+            let expires_at = active.expires_at;
+            Ok((slot.take(live, handoff)?, expires_at))
+        })?;
+        if Instant::now() >= expires_at {
+            return Err(Reject::Revoked);
+        }
         inspect(&handoff.assignment, verdict.proposal(handoff));
         Ok(())
     }
+
+    /// T225 eligibility.rs 1ef457e5. Project the assignment into Target inside
+    /// this callback (use canonical UUID text for project). Recheck Host under
+    /// the same lock. T225 owns its own independent checkpoints, reviews and
+    /// failure journal. No storage error or advisory is a ConfirmedFailure.
+    pub fn with_eligibility(
+        &mut self,
+        live: Option<&Assignment>,
+        handoff: &Handoff,
+        inspect: impl FnOnce(Advisory<'_>),
+    ) -> Result<(), Reject> {
+        self.with_proposal(live, handoff, |target, p| {
+            inspect(Advisory {
+                target,
+                id: &p.id,
+                expected_sha: p.expected_sha,
+                passed: p.passed,
+            });
+        })
+    }
+}
+
+/// Borrowed projection for eligibility::Proposal only. No summary or nonce.
+pub struct Advisory<'a> {
+    pub target: &'a Assignment,
+    pub id: &'a str,
+    pub expected_sha: &'a str,
+    pub passed: bool,
 }
 
 #[cfg(test)]
@@ -1243,6 +1277,251 @@ mod tests {
         assert_eq!(
             slot.into_inner().unwrap().with_proposal(Some(&live), &event.echo, |_| panic!()),
             Err(Reject::Revoked)
+        );
+    }
+
+    fn journal() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(JOURNAL_V1).unwrap();
+        db
+    }
+
+    fn scope(a: &Assignment) -> Scope {
+        Scope {
+            project: a.worker.project_id,
+            trust_domain: a.trust_domain.clone(),
+            repository: a.repository.clone(),
+            worker: a.worker.thread_id,
+        }
+    }
+
+    fn offer(host: &mut ReviewHost<'_>, live: &Assignment) -> Result<AuthenticatedReview, Reject> {
+        let request = host.reserve(&live.worker, &live.reviewer, deadline())?;
+        Ok(AuthenticatedReview {
+            sender: live.reviewer.clone(),
+            echo: host.issue(request, Some(live.clone()))?,
+            verdict: Verdict {
+                passed: true,
+                summary: "Synthetic advisory review".into(),
+            },
+        })
+    }
+
+    fn phase(db: &Connection, echo: &Handoff) -> String {
+        let key = fingerprint("nonce", &[&echo.nonce.to_string()]);
+        db.query_row(
+            "SELECT phase FROM shadow_review_nonce_v1 WHERE nonce=?1",
+            [key],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn journal_restart_retires_preparation_issued_and_received() {
+        let a = assignment();
+        let mut db = journal();
+        let mut host = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+        let request = host.reserve(&a.worker, &a.reviewer, deadline()).unwrap();
+        drop(host);
+        let mut host = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+        assert_eq!(host.issue(request, Some(a.clone())).err(), Some(Reject::Revoked));
+        drop(host);
+
+        for received in [false, true] {
+            let mut host = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+            let event = offer(&mut host, &a).unwrap();
+            if received {
+                host.receive(Some(&a), Event::Authenticated(&event)).unwrap();
+            }
+            drop(host);
+            let mut restarted = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+            assert_eq!(phase(restarted.db, &event.echo), "revoked");
+            assert_eq!(
+                restarted.receive(Some(&a), Event::Authenticated(&event)),
+                Err(Reject::Revoked)
+            );
+            assert_eq!(
+                restarted.with_proposal(Some(&a), &event.echo, |_, _| panic!()),
+                Err(Reject::Revoked)
+            );
+            let fresh = offer(&mut restarted, &a).unwrap();
+            assert_ne!(event.echo.nonce, fresh.echo.nonce);
+            assert_eq!(
+                restarted.receive(Some(&a), Event::Authenticated(&event)),
+                Err(Reject::WrongHandoff)
+            );
+            restarted.observe(Some(&a)).unwrap();
+        }
+    }
+
+    #[test]
+    fn journal_duplicate_and_failed_delivery_consume_only_once() {
+        let mut db = journal();
+        let live = assignment();
+        let mut host = ReviewHost::recover(&mut db, scope(&live)).unwrap();
+        let mut event = offer(&mut host, &live).unwrap();
+        event.verdict.passed = false;
+        let receive = |h: &mut ReviewHost<'_>| h.receive(Some(&live), Event::Authenticated(&event));
+        receive(&mut host).unwrap();
+        assert_eq!(receive(&mut host), Err(Reject::Replay));
+        let mut calls = 0;
+        host.with_eligibility(Some(&live), &event.echo, |p| {
+            calls += 1;
+            assert!(p.target == &live);
+            assert_eq!(p.id, live.worker.thread_id.to_string().as_str());
+            assert_eq!(p.expected_sha, live.source_revision.as_str());
+            assert!(!p.passed);
+            // Simulate a downstream observer that did not save its prediction.
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(phase(host.db, &event.echo), "consumed");
+        drop(host);
+        let mut restarted = ReviewHost::recover(&mut db, scope(&live)).unwrap();
+        assert_eq!(receive(&mut restarted), Err(Reject::Revoked));
+        assert_eq!(
+            restarted.with_proposal(Some(&live), &event.echo, |_, _| panic!()),
+            Err(Reject::Revoked)
+        );
+        assert_eq!(phase(restarted.db, &event.echo), "consumed");
+    }
+
+    #[test]
+    fn journal_stop_is_scoped_to_run_session_and_generation_after_restart() {
+        for worker in [false, true] {
+            let mut db = journal();
+            let mut a = assignment();
+            let mut host = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+            let event = offer(&mut host, &a).unwrap();
+            host.receive(Some(&a), Event::Authenticated(&event)).unwrap();
+            let stopped = if worker { a.worker.clone() } else { a.reviewer.clone() };
+            let mut stale = stopped.clone();
+            stale.session_id.push('x');
+            assert_eq!(host.stop(&stale), Err(Reject::Revoked));
+            host.observe(Some(&a)).unwrap();
+            host.stop(&stopped).unwrap();
+            host.stop(&stopped).unwrap();
+            drop(host);
+
+            let mut other = a.clone();
+            other.trust_domain.push('x');
+            let mut separate = ReviewHost::recover(&mut db, scope(&other)).unwrap();
+            offer(&mut separate, &other).unwrap();
+            drop(separate);
+
+            let mut host = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+            assert_eq!(phase(host.db, &event.echo), "revoked");
+            assert_eq!(offer(&mut host, &a).err(), Some(Reject::Revoked));
+            let run = if worker { &mut a.worker } else { &mut a.reviewer };
+            run.session_id.push('x');
+            assert_eq!(offer(&mut host, &a).err(), Some(Reject::Revoked));
+            let run = if worker { &mut a.worker } else { &mut a.reviewer };
+            run.generation += 1;
+            offer(&mut host, &a).unwrap();
+            assert_eq!(host.stop(&stopped), Err(Reject::Revoked));
+            host.observe(Some(&a)).unwrap();
+        }
+    }
+
+    #[test]
+    fn journal_rewind_needs_a_new_head_generation_and_the_exact_plan() {
+        let mut db = journal();
+        let mut a = assignment();
+        let mut host = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+        let event = offer(&mut host, &a).unwrap();
+        host.retire_head(a.head_generation).unwrap();
+        drop(host);
+
+        let mut host = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+        assert_eq!(offer(&mut host, &a).err(), Some(Reject::Revoked));
+        let request = host.reserve(&a.worker, &a.reviewer, deadline()).unwrap();
+        assert_eq!(host.retire_head(a.head_generation), Err(Reject::Revoked));
+        a.head_generation += 1;
+        let new = host.issue(request, Some(a.clone())).unwrap();
+        assert_ne!(new.nonce, event.echo.nonce);
+        let mut changed = a.clone();
+        changed.plan_binding = format!("sha256:{}", "3".repeat(64));
+        assert_eq!(host.observe(Some(&changed)), Err(Reject::Revoked));
+        assert_eq!(phase(host.db, &new), "revoked");
+        a.source_revision = "d".repeat(40);
+        assert_eq!(offer(&mut host, &a).err(), Some(Reject::Revoked));
+    }
+
+    #[test]
+    fn journal_commit_failure_quarantines_and_never_calls_the_observer() {
+        for failing_phase in ["received", "consumed"] {
+            let mut db = journal();
+            // A deferred foreign-key violation fails COMMIT, after successful UPDATE.
+            db.execute_batch(&format!(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE fault(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER fail_commit AFTER UPDATE ON shadow_review_nonce_v1
+                 WHEN NEW.phase='{failing_phase}' BEGIN INSERT INTO fault VALUES(1); END;"
+            ))
+            .unwrap();
+            let a = assignment();
+            let mut host = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+            let event = offer(&mut host, &a).unwrap();
+            let result = host.receive(Some(&a), Event::Authenticated(&event));
+            if failing_phase == "received" {
+                assert_eq!(result, Err(Reject::Storage));
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                host.with_proposal(Some(&a), &event.echo, |_, _| panic!()),
+                Err(Reject::Storage)
+            );
+            assert_eq!(host.observe(Some(&a)), Err(Reject::Storage));
+            drop(host);
+            let mut restarted = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+            assert_eq!(phase(restarted.db, &event.echo), "revoked");
+            assert_eq!(
+                restarted.receive(Some(&a), Event::Authenticated(&event)),
+                Err(Reject::Revoked)
+            );
+        }
+    }
+
+    #[test]
+    fn journal_failed_stop_requires_redelivery_before_new_work() {
+        let mut db = journal();
+        let a = assignment();
+        let mut host = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+        let event = offer(&mut host, &a).unwrap();
+        host.receive(Some(&a), Event::Authenticated(&event)).unwrap();
+        host.db.execute_batch(
+            "CREATE TEMP TRIGGER reject_stop BEFORE UPDATE ON shadow_review_epoch_v1
+             WHEN NEW.stopped=1 BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
+        ).unwrap();
+        assert_eq!(host.stop(&a.reviewer), Err(Reject::Storage));
+        assert_eq!(
+            host.with_eligibility(Some(&a), &event.echo, |_| panic!()),
+            Err(Reject::Storage)
+        );
+        drop(host);
+        db.execute_batch("DROP TRIGGER reject_stop").unwrap();
+        let mut host = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+        host.stop(&a.reviewer).unwrap();
+        assert_eq!(phase(host.db, &event.echo), "revoked");
+        assert_eq!(offer(&mut host, &a).err(), Some(Reject::Revoked));
+    }
+
+    #[test]
+    fn journal_missing_storage_or_changed_fence_never_yields_a_proposal() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let a = assignment();
+        assert_eq!(ReviewHost::recover(&mut db, scope(&a)).err(), Some(Reject::Storage));
+        db.execute_batch(JOURNAL_V1).unwrap();
+        let mut host = ReviewHost::recover(&mut db, scope(&a)).unwrap();
+        let event = offer(&mut host, &a).unwrap();
+        host.receive(Some(&a), Event::Authenticated(&event)).unwrap();
+        host.db.execute("UPDATE shadow_review_epoch_v1 SET stopped=1", []).unwrap();
+        assert_eq!(
+            host.with_proposal(Some(&a), &event.echo, |_, _| panic!()),
+            Err(Reject::Storage)
         );
     }
 }
