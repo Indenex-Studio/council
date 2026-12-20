@@ -1064,6 +1064,36 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_publication_with_auto_merge_off_after_unrelated_version_upgrade() {
+        use super::super::{auto_merge, schema};
+        let s = Store::in_memory().unwrap();
+        let p = s.create_project(&input("Test")).unwrap();
+        let repo = p.github_repo.as_deref().unwrap();
+        let w = s.create_thread(&p.id, "Worker", "test", "codex", "a1", None, "edit_in_worktree", "user").unwrap();
+        s.reserve_branch(&w.id, &p, "codex/test", "main").unwrap();
+        let t = s.thread(&w.id).unwrap();
+        let sha = "a".repeat(40);
+        let review = s.add_item(&t.id, "review", "Reviewer", "passed",
+            Some(&serde_json::json!({"commit":sha,"expected_sha":sha,"passed":true,"branch":t.branch})),
+            Some("passed"), None).unwrap();
+        {
+            let c = s.conn();
+            c.execute_batch("DROP TRIGGER reset_auto_merge; DROP TABLE auto_merge_draft;
+                DROP TABLE auto_merge_consent; PRAGMA user_version=23;").unwrap();
+            schema::migrate(&c).unwrap();
+        }
+        let consent = auto_merge::consent(&s.conn(), &p.id).unwrap();
+        assert!(consent.is_none());
+        s.publication_checkpoint(&t, repo, &review, None, None, consent.as_deref(), false).unwrap();
+        let url = "https://github.com/Indenex-Studio/Hearthwood/pull/7";
+        s.publication_checkpoint(&t, repo, &review, None, Some((url, "verified", true)),
+            consent.as_deref(), false).unwrap().unwrap();
+        assert_eq!(s.thread(&w.id).unwrap().pr_url.as_deref(), Some(url));
+        assert!(auto_merge::candidate(&s.conn(), &w.id, url).unwrap().is_none());
+        assert!(auto_merge::pending(&s.conn()).unwrap().is_empty());
+    }
+
+    #[test]
     fn auto_merge_claim_revalidates_publication_atomically() {
         use super::super::auto_merge;
         for race in ["signoff", "review", "revoked", "stable"] {

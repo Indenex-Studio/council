@@ -3,6 +3,30 @@
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
+/// Caller owns the transaction and user_version. Safe to repeat on the
+/// original T198 schema or a database that has never had these tables.
+pub(crate) fn ensure_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS auto_merge_consent(
+            project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+            epoch TEXT UNIQUE NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS reset_auto_merge AFTER UPDATE OF github_repo, base_branch, repo_path ON projects
+        WHEN OLD.github_repo IS NOT NEW.github_repo OR OLD.base_branch IS NOT NEW.base_branch
+            OR OLD.repo_path IS NOT NEW.repo_path
+        BEGIN DELETE FROM auto_merge_consent WHERE project=NEW.id; END;
+        CREATE TABLE IF NOT EXISTS auto_merge_draft(
+            worker TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+            epoch TEXT NOT NULL REFERENCES auto_merge_consent(epoch) ON DELETE CASCADE,
+            url TEXT NOT NULL, sha TEXT NOT NULL, review TEXT NOT NULL, signoff TEXT,
+            attempted INTEGER NOT NULL DEFAULT 0
+        );
+        "#,
+    )?;
+    Ok(())
+}
+
 /// Strip device-local authority from a staged database before exporting it
 /// or replacing the live DB. Older snapshots can contain unused tickets even
 /// after the user has submitted or cancelled them on another timeline.

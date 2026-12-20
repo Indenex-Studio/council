@@ -316,23 +316,6 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE decisions ADD COLUMN signoff_sha TEXT;",
     // 22: Only explicitly scoped scratch requests may lack a commit.
     "ALTER TABLE decisions ADD COLUMN concept_workspace TEXT;",
-    // 23: Desktop-only consent, deliberately outside editable project input.
-    r#"
-    CREATE TABLE auto_merge_consent(
-        project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
-        epoch TEXT UNIQUE NOT NULL
-    );
-    CREATE TRIGGER reset_auto_merge AFTER UPDATE OF github_repo, base_branch, repo_path ON projects
-    WHEN OLD.github_repo IS NOT NEW.github_repo OR OLD.base_branch IS NOT NEW.base_branch
-        OR OLD.repo_path IS NOT NEW.repo_path
-    BEGIN DELETE FROM auto_merge_consent WHERE project=NEW.id; END;
-    CREATE TABLE auto_merge_draft(
-        worker TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
-        epoch TEXT NOT NULL REFERENCES auto_merge_consent(epoch) ON DELETE CASCADE,
-        url TEXT NOT NULL, sha TEXT NOT NULL, review TEXT NOT NULL, signoff TEXT,
-        attempted INTEGER NOT NULL DEFAULT 0
-    );
-    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -343,6 +326,11 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }
+    // Standalone T198 only. The combined migration must call this helper
+    // after T208's versioned upgrades and recovery checks.
+    let tx = conn.unchecked_transaction()?;
+    super::auto_merge::ensure_schema(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -411,6 +399,31 @@ mod tests {
         assert!(c.execute("UPDATE threads SET branch='changed' WHERE id='t'", []).is_err());
         assert!(c.query_row("SELECT signoff_sha IS NULL AND concept_workspace IS NULL
             FROM decisions WHERE id='d'", [], |r| r.get::<_, bool>(0)).unwrap());
+    }
+
+    #[test]
+    fn auto_merge_helper_preserves_version_and_existing_tickets() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in super::MIGRATIONS {
+            c.execute_batch(sql).unwrap();
+        }
+        // Simulate a separately numbered DB with no enrollment schema.
+        c.pragma_update(None, "user_version", 23).unwrap();
+        super::migrate(&c).unwrap();
+        c.execute_batch("
+            INSERT INTO projects(id,name,github_repo,created_at) VALUES('p','Project','org/demo',1);
+            INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by)
+                VALUES('w','p','Worker','Task','codex','edit_in_worktree','idle','user');
+            INSERT INTO auto_merge_consent(project,epoch) VALUES('p','e');
+            INSERT INTO auto_merge_draft(worker,epoch,url,sha,review,attempted)
+                VALUES('w','e','url','sha','review',1);
+        ").unwrap();
+        super::migrate(&c).unwrap();
+        assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_,i64>(0)).unwrap(), 23);
+        assert!(c.query_row("SELECT attempted FROM auto_merge_draft WHERE worker='w'", [],
+            |r| r.get::<_,bool>(0)).unwrap());
+        c.execute("UPDATE projects SET github_repo='changed/repo'", []).unwrap();
+        assert!(super::super::auto_merge::consent(&c, "p").unwrap().is_none());
     }
 
     #[test]

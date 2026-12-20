@@ -1776,6 +1776,8 @@ mod tests {
                 if mode == "stable" {
                     assert_eq!(result.unwrap(), "https://github.com/org/demo/pull/7");
                     assert!(saved.pr_url.is_some());
+                    assert!(crate::store::auto_merge::pending(&st.store.conn()).unwrap().is_empty());
+                    assert!(auto_merge_status(&st, &t.id).await.unwrap().is_none());
                 } else {
                     assert!(result.is_err(), "accepted a {mode} race on {kind:?}");
                     assert!(saved.pr_url.is_none());
