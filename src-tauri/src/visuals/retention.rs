@@ -70,20 +70,26 @@ const UNRESOLVED_RECEIPT: &str = r#"
 
 // NULL data is normal for text-only worker prompts. Object keys are checked
 // before extraction so a new payload shape or duplicate "images" cannot be
-// silently treated as an empty list. Never filter by status or collapse seats.
+// silently treated as an empty list. SQLite JSON functions can accept the
+// prefix before a raw NUL. Reject it explicitly in every JSON source.
 const UNKNOWN_ITEM: &str = r#"
     SELECT EXISTS (
         SELECT 1 FROM main.thread_items i
         WHERE kind NOT IN ('user','image','signoff','assistant','tool','approval',
                            'denied','error','system','review','note')
-           OR (data IS NOT NULL AND (typeof(data)!='text' OR NOT json_valid(data)
-                                     OR json_type(data)!='object'))
+           OR (data IS NOT NULL AND (typeof(data)!='text' OR instr(data,char(0))>0
+                                     OR NOT json_valid(data) OR json_type(data)!='object'))
            OR (kind='signoff' AND coalesce(json_array_length(data,'$.images'),0)=0)
            OR (kind='image' AND json_type(data,'$.visual') IS NOT 'text')
+           OR (kind='user' AND data IS NOT NULL
+               AND json_type(data,'$.images') IS NULL
+               AND json_type(data,'$.chat') IS NOT 'text'
+               AND json_type(data,'$.session') IS NOT 'text')
            OR (kind='user' AND data IS NOT NULL AND EXISTS (
                SELECT 1 FROM json_each(i.data)
                WHERE key NOT IN ('images','chat','delivery','session','account','env')
-                  OR (key NOT IN ('images','delivery') AND type NOT IN ('text','null'))
+                  OR (key='env' AND type NOT IN ('text','null'))
+                  OR (key IN ('chat','session','account') AND type!='text')
                   OR (key='delivery' AND type!='object')
            ))
            OR EXISTS (
@@ -121,7 +127,8 @@ const IMAGE_IDS: &str = r#"
         UNION ALL SELECT CASE WHEN type='array' THEN value END FROM fields WHERE key='images'
     )
     SELECT NULL FROM lists
-        WHERE typeof(ids)!='text' OR NOT json_valid(ids) OR json_type(ids)!='array'
+        WHERE typeof(ids)!='text' OR instr(ids,char(0))>0
+           OR NOT json_valid(ids) OR json_type(ids)!='array'
     UNION ALL SELECT CASE WHEN j.type='text' THEN j.value END FROM lists, json_each(ids) j
     UNION ALL SELECT CASE WHEN type='text' THEN value END FROM fields WHERE key='visual'
     UNION ALL SELECT CASE WHEN substr(file,1,length(id)+1)=id||'.' AND instr(file,'/')=0
@@ -264,4 +271,230 @@ pub(crate) fn dry_run(
     ensure!(live().as_ref() == Some(&snapshot), "Live image references changed");
     ensure!(before == version(conn)?, "Delivery history changed");
     Ok(files.into_keys().filter(|id| !keep.contains(id)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::chat_dir;
+    use super::*;
+    use crate::store::Store;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    const SEED: &str = "
+        INSERT INTO projects(id,name,created_at) VALUES('p','Project',1);
+        INSERT INTO chats(id,kind,created_at) VALUES('ask','ask',1),('group','group',1);
+        INSERT INTO threads(id,project_id,kind,title,task,backend,profile,status,created_by)
+        VALUES('lead','p','coordinator','','','claude','read_only','idle','user'),
+              ('second','p','reviewer','','','codex','read_only','idle','user'),
+              ('worker','p','worker','','','claude','read_only','idle','user');
+    ";
+
+    fn fixture() -> Result<(TempDir, Store)> {
+        let root = tempfile::Builder::new()
+            .prefix("council-test-")
+            .tempdir_in("/dev/shm")?;
+        fs::create_dir(chat_dir(root.path()))?;
+        let store = Store::open(&root.path().join("fixture.db"))?;
+        store.conn().execute_batch(SEED)?;
+        Ok((root, store))
+    }
+
+    fn image(data: &Path) -> Result<Uuid> {
+        let id = Uuid::new_v4();
+        fs::write(chat_dir(data).join(format!("{id}.png")), b"\x89PNG\r\n\x1a\n")?;
+        Ok(id)
+    }
+
+    fn complete() -> LiveReferences {
+        LiveReferences {
+            revision: 1,
+            drafts: vec![],
+            sends: vec![],
+            transfers: vec![],
+        }
+    }
+
+    fn scan(conn: &Connection, data: &Path) -> Result<Vec<Uuid>> {
+        dry_run(conn, data, || Some(complete()))
+    }
+
+    #[test]
+    fn shared_history_and_receipts_survive_one_owner_detaching() -> Result<()> {
+        let (root, store) = fixture()?;
+        let data = root.path();
+        let conn = store.conn();
+        let shared = image(data)?.to_string();
+        let worker = image(data)?.to_string();
+        let project = image(data)?.to_string();
+        let orphan = image(data)?;
+        conn.execute_batch("
+            INSERT INTO send_routes VALUES('send-ask',zeroblob(32)),('send-project',zeroblob(32)),
+                                          ('send-worker',zeroblob(32));
+        ")?;
+        conn.execute(
+            "INSERT INTO messages(id,chat_id,speaker,text,created_at,images,prompt_id,trimmed_from_context)
+             VALUES('send-ask','ask','user','',1,json_array(?1),NULL,1),
+                   ('reply','ask','seat','',2,'[]','send-ask',0),
+                   ('copy','group','user','',3,json_array(?1),NULL,0)",
+            [&shared],
+        )?;
+        conn.execute(
+            "INSERT INTO thread_items(id,thread_id,kind,data,ref,status,created_at)
+             VALUES('one','lead','user',json_object('images',json_array(?1),'chat','send-project',
+                     'delivery',json_object('coordinator','sent','reviewer','failed')),'send-project','sent',1),
+                   ('two','second','user',json_object('images',json_array(?1)),'send-project','failed',1),
+                   ('three','worker','user',json_object('images',json_array(?2)),'send-worker','sending',1)",
+            [&project, &worker],
+        )?;
+        assert_eq!(scan(&conn, data)?, [orphan]);
+        conn.execute("UPDATE messages SET images='[]' WHERE id='copy'", [])?;
+        assert_eq!(scan(&conn, data)?, [orphan]);
+        conn.execute("UPDATE messages SET images=json_array(?1) WHERE id='copy'", [&shared])?;
+        conn.execute("UPDATE messages SET images='[]' WHERE id='send-ask'", [])?;
+        conn.execute_batch("PRAGMA query_only=ON")?;
+        let before = conn.total_changes();
+        assert_eq!(scan(&conn, data)?, [orphan]);
+        assert_eq!(conn.total_changes(), before);
+        assert_eq!(fs::read_dir(chat_dir(data))?.count(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_decisions_signoffs_drafts_sends_and_prompt_paths() -> Result<()> {
+        let (root, store) = fixture()?;
+        let data = root.path();
+        let conn = store.conn();
+        conn.execute(
+            "INSERT INTO decisions(id,chat_id,question,options,ts,images,signoff_for,answer)
+             VALUES('d','','?','[]',1,json_array(?1),'worker','Approve')",
+            [image(data)?.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO thread_items(id,thread_id,kind,data,created_at)
+             VALUES('s','worker','signoff',json_object('images',json_array(?1)),1),
+                   ('v','worker','image',json_object('visual',?2),2),
+                   ('t','worker','tool',json_object('input',json_object('images',json_array(?3))),3)",
+            [image(data)?.to_string(), image(data)?.to_string(), image(data)?.to_string()],
+        )?;
+        let draft = image(data)?;
+        let send = image(data)?;
+        let transfer = image(data)?;
+        let orphan = image(data)?;
+        let path = chat_dir(data).join(format!("{transfer}.png"));
+        assert!(dry_run(&conn, data, || None).is_err());
+        let report = dry_run(&conn, data, || Some(LiveReferences {
+            drafts: vec![draft.to_string()],
+            sends: vec![send.to_string()],
+            transfers: vec![path.clone()],
+            ..complete()
+        }))?;
+        assert_eq!(report, [orphan]);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_references_veto_the_whole_report() -> Result<()> {
+        let (root, store) = fixture()?;
+        let conn = store.conn();
+        let orphan = image(root.path())?;
+        conn.execute("INSERT INTO thread_items(id,thread_id,kind,created_at)
+                      VALUES('msg','worker','user',1)", [])?;
+        assert_eq!(scan(&conn, root.path())?, [orphan]);
+        for bad in [
+            "{",
+            "null",
+            "{}",
+            "{\"images\":[]}\0{}",
+            r#"{"images":{}}"#,
+            r#"{"images":[0]}"#,
+            r#"{"images":["../x"]}"#,
+            r#"{"images":[],"images":[]}"#,
+            r#"{"attachments":[]}"#,
+            r#"{"delivery":{"images":[]}}"#,
+        ] {
+            conn.execute("UPDATE thread_items SET data=?1", [bad])?;
+            assert!(scan(&conn, root.path()).is_err(), "{bad}");
+        }
+        conn.execute("UPDATE thread_items SET data=NULL", [])?;
+        conn.execute("INSERT INTO send_routes VALUES('send-pending',zeroblob(32))", [])?;
+        assert!(scan(&conn, root.path()).is_err());
+        conn.execute("UPDATE thread_items SET ref='send-pending',status='sent'", [])?;
+        assert_eq!(scan(&conn, root.path())?, [orphan]);
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN future_attachments TEXT")?;
+        assert!(scan(&conn, root.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_send_invalidates_a_previously_empty_snapshot() -> Result<()> {
+        let (root, store) = fixture()?;
+        let data = root.path();
+        let path = data.join("fixture.db");
+        let conn = store.conn();
+        let id = image(data)?;
+        assert_eq!(scan(&conn, data)?, [id]);
+
+        let mut revision = 0;
+        let changed = dry_run(&conn, data, || {
+            revision += 1;
+            Some(LiveReferences { revision, ..complete() })
+        });
+        assert!(changed.is_err());
+        assert_eq!(revision, 2);
+
+        // Interleave a commit from another connection after the history read,
+        // before reporting. The provisional orphan is now a group attachment.
+        let mut pass = 0;
+        let stale = dry_run(&conn, data, || {
+            pass += 1;
+            if pass == 2 {
+                let writer = Connection::open(&path).unwrap();
+                writer.execute(
+                    "INSERT INTO messages(id,chat_id,speaker,text,created_at,images)
+                     VALUES('post','group','user','',1,json_array(?1))",
+                    [id.to_string()],
+                ).unwrap();
+            }
+            Some(complete())
+        });
+        assert_eq!(pass, 2);
+        assert!(stale.is_err());
+        assert!(scan(&conn, data)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_traversal_links_and_ambiguous_names_without_touching_targets() -> Result<()> {
+        let (root, store) = fixture()?;
+        let data = root.path();
+        let conn = store.conn();
+        let dir = chat_dir(data);
+        let outside = data.join("outside.png");
+        fs::write(&outside, b"private")?;
+        symlink(&outside, dir.join(format!("{}.png", Uuid::new_v4())))?;
+        fs::hard_link(&outside, dir.join(format!("{}.jpg", Uuid::new_v4())))?;
+        fs::create_dir(dir.join(format!("{}.png", Uuid::new_v4())))?;
+        fs::write(dir.join("draft.png"), b"unknown")?;
+        let duplicate = image(data)?;
+        fs::write(dir.join(format!("{duplicate}.gif")), b"GIF89a")?;
+        let orphan = image(data)?;
+        assert_eq!(scan(&conn, data)?, [orphan]);
+
+        let traversal = dir.join("../chat-images").join(format!("{orphan}.png"));
+        assert!(dry_run(&conn, data, || Some(LiveReferences {
+            transfers: vec![traversal.clone()],
+            ..complete()
+        })).is_err());
+        assert!(scan(&conn, &dir.join("..")).is_err());
+        let alias = data.join("alias");
+        symlink(data, &alias)?;
+        assert!(scan(&conn, &alias).is_err());
+        let other = data.join("other");
+        fs::create_dir(&other)?;
+        symlink(&dir, chat_dir(&other))?;
+        assert!(scan(&conn, &other).is_err());
+        assert_eq!(fs::read(outside)?.as_slice(), b"private");
+        Ok(())
+    }
 }
