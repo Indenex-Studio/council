@@ -81,7 +81,9 @@ utilization. It is the first thing Workstream E (throughput) should take on.
    crashed local edit worker is resumed by itself after a backoff (15 s, then 30 s), within the
    planner's retry budget (`max_retries`: 1 for balanced/performance, 2 for quality, 0 for
    conservation), `max_workers`, and a hard cap of `CRASH_RESUMES` (2) per commit and
-   `CRASH_RESUMES_TOTAL` (6) in all; then Council escalates once. See `autopilot::resume_crashed`.
+   `CRASH_RESUMES_TOTAL` (6) in all; then Council escalates once. Only a CLI that started (has a
+   session) and failed in the last 10 minutes counts: launch and queue failures, and failures
+   from before a restart, stay with the coordinator and the user. See `autopilot::resume_crashed`.
 4. **A crashed reviewer is only noticed by the heartbeat reconcile**, every 30 s in Council, not
    by its status change.
 5. **Running workers briefly exceeded `max_workers`** (4 of 3, seen once before the graph was
