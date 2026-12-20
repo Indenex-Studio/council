@@ -523,8 +523,8 @@ struct ResultDoc {
     outputs: BTreeMap<String, (String, u64)>,
 }
 
-// Validate every record before looking up trust or reading any artifact. Otherwise
-// an invalid sibling could leave a partially reusable batch.
+// Validate each record before assessing its applicability. Batch validity also
+// gates every form of reuse, including local component hints.
 fn result_doc(raw: &[u8], scope: Scope<'_>) -> Option<ResultDoc> {
     let r = document(raw)?;
     let start = utc(&r["completed_at"])?;
@@ -558,7 +558,7 @@ fn result_doc(raw: &[u8], scope: Scope<'_>) -> Option<ResultDoc> {
             Some("passed" | "failed" | "interrupted" | "unknown")
         )
         || r["duration_ms"].as_u64().is_none()
-        || !(r["failure"].is_null() || nonblank(&r["failure"]))
+        || !(r["failure"].is_null() || (r["outcome"] != "passed" && nonblank(&r["failure"])))
         || start >= end
     {
         return None;
@@ -756,32 +756,61 @@ impl Report {
     }
 }
 
+struct Batch {
+    docs: BTreeMap<String, ResultDoc>,
+    errors: BTreeSet<&'static str>,
+}
+
 fn index_results(
     results: &[&[u8]],
     checks: &BTreeMap<&str, Check<'_>>,
-    scope: Scope<'_>,
-) -> Result<BTreeMap<String, ResultDoc>, &'static str> {
-    if results.len() > checks.len() {
-        return Err("Unexpected or ambiguous result");
+    trust: &Trust<'_>,
+) -> Result<Batch, &'static str> {
+    // Allow extra records through the scan, but bound even a flood of empty records.
+    if results.len() > 2 * MAX_CHECKS {
+        return Err("Result batch too large");
     }
     let mut docs = BTreeMap::new();
+    let mut errors = BTreeSet::new();
     let mut remaining = 8 * MAX_DOCUMENT;
     for raw in results {
+        if raw.len() > MAX_DOCUMENT {
+            errors.insert("Invalid result document");
+            continue;
+        }
         remaining = remaining
             .checked_sub(raw.len())
             .ok_or("Result batch too large")?;
-        let doc = result_doc(raw, scope).ok_or("Invalid result document")?;
+        let Some(doc) = result_doc(raw, trust.scope) else {
+            errors.insert("Invalid result document");
+            continue;
+        };
         let id = text(&doc.value["check_id"]).ok_or("Invalid result document")?;
-        if !checks.contains_key(id) || docs.insert(id.to_owned(), doc).is_some() {
-            return Err("Unexpected or ambiguous result");
+        if !checks.contains_key(id) {
+            errors.insert("Unexpected or ambiguous result");
+            continue;
         }
+        if docs.contains_key(id) {
+            // Even identical duplicates forbid reuse. Retain the independently
+            // bound record for failure assessment regardless of arrival order.
+            errors.insert("Unexpected or ambiguous result");
+            if !trust
+                .runs
+                .get(id)
+                .is_some_and(|run| run.result_binding == doc.binding)
+            {
+                continue;
+            }
+        }
+        docs.insert(id.to_owned(), doc);
     }
-    Ok(docs)
+    Ok(Batch { docs, errors })
 }
 
 /// One raw JSON plan and at most one raw result per required check. A malformed
 /// plan cannot yield a v1 decision. Other failures yield non-ready decisions.
-/// Bounded to 1 MiB/document, 4096 checks and 8 MiB of results.
+/// At most 4096 checks, 8192 records, 1 MiB/document and 8 MiB parsed results.
+/// Invalid batches can establish applicable failures but cannot authorize reuse.
 pub fn evaluate(
     plan: &[u8],
     results: &[&[u8]],
@@ -801,7 +830,7 @@ pub fn evaluate(
         report.reject(None, problem);
         Ok(report.finish(&plan_value))
     };
-    let Some(sorted) = order(&plan_value, &checks) else {
+    let Some(mut sorted) = order(&plan_value, &checks) else {
         return reject(Blocked(
             "Contradictory selection or invalid dependency graph",
         ));
@@ -824,10 +853,30 @@ pub fn evaluate(
     if checks.is_empty() {
         return reject(Invalid("No checks or no reliable time"));
     }
-    let docs = match index_results(results, &checks, trust.scope) {
-        Ok(docs) => docs,
+    let Batch { docs, errors } = match index_results(results, &checks, trust) {
+        Ok(batch) => batch,
         Err(reason) => return reject(Invalid(reason)),
     };
+    if !errors.is_empty() {
+        // Check only potential failures and their prerequisites. The normal
+        // evaluation below still verifies the full chain, age and exact heads.
+        let mut needed = BTreeSet::new();
+        for &id in sorted.iter().rev() {
+            if docs.get(id).is_some_and(|doc| {
+                doc.value["outcome"] == "failed"
+                    && trust
+                        .runs
+                        .get(id)
+                        .is_some_and(|run| run.result_binding == doc.binding)
+            }) {
+                needed.insert(id);
+            }
+            if needed.contains(id) {
+                needed.extend(checks[id].dependencies.iter().copied());
+            }
+        }
+        sorted.retain(|id| needed.contains(id));
+    }
     let mut report = Report::default();
     for id in sorted {
         let Some(doc) = docs.get(id) else {
@@ -861,6 +910,17 @@ pub fn evaluate(
         if let Ok(key) = result {
             report.components.insert(id.into(), key);
         }
+    }
+    if !errors.is_empty() {
+        // A verified failure takes precedence over the batch errors. Discard
+        // any prerequisite keys used to establish that failure.
+        report.reasons.extend(errors);
+        report.components.clear();
+        report.missing.clear();
+        report
+            .invalidated
+            .extend(checks.keys().map(|s| s.to_string()));
+        return Ok(report.finish(&plan_value));
     }
     if report.components.len() == checks.len() && report.invalidated.is_empty() {
         let runs: BTreeMap<_, _> = docs.iter().map(|(id, doc)| (id, &doc.binding)).collect();
@@ -1465,6 +1525,110 @@ mod tests {
     }
 
     #[test]
+    fn mixed_batch_preserves_only_applicable_failure_in_either_order() {
+        let mut f = Fixture::new();
+        f.add("another", BTreeMap::new());
+        let pass = f.results[0].clone();
+        let mut failure = pass.clone();
+        failure["outcome"] = json!("failed");
+        failure["failure"] = json!("private detail");
+        let mut malformed = f.results[1].clone();
+        malformed["duration_ms"] = json!(false);
+        f.results = vec![failure.clone(), malformed.clone()];
+        f.rejected("requires_verification"); // original pass is still attested
+        f.attest_core();
+        for sibling in [
+            malformed.clone(),
+            json!(null),
+            failure.clone(),
+            pass,
+            json!({"private":true}),
+        ] {
+            f.results = vec![failure.clone(), sibling];
+            for _ in 0..2 {
+                let ev = f.eval();
+                assert_eq!(ev.decision["status"], "blocked");
+                assert_eq!(ev.decision["invalidated"], json!(["core.test", "another"]));
+                assert_eq!(ev.decision["reused"], json!([]));
+                assert!(ev.aggregate.is_none() && ev.components.is_empty());
+                assert!(!ev.decision.to_string().contains("private"));
+                f.results.reverse();
+            }
+        }
+        for (field, value) in [
+            ("integration_candidate", json!("d".repeat(40))),
+            ("valid_until", json!("2026-12-19T10:30:00Z")),
+            ("input_fingerprint", json!(E)),
+        ] {
+            f.results = vec![failure.clone(), malformed.clone()];
+            f.results[0][field] = value;
+            f.attest_core();
+            f.rejected("requires_verification");
+        }
+    }
+
+    #[test]
+    fn duplicate_pass_never_authorizes_reuse_or_hides_a_dependent_failure() {
+        let mut f = Fixture::new();
+        let deps = f.eval().components;
+        f.add("consumer", deps);
+        f.approve();
+        f.results.push(f.results[0].clone());
+        f.rejected("requires_verification");
+        f.results[1]["outcome"] = json!("failed");
+        f.trust.runs.get_mut("consumer").unwrap().result_binding = binding(&f.results[1]);
+        f.rejected("blocked");
+        f.trust
+            .runs
+            .get_mut("consumer")
+            .unwrap()
+            .dependencies
+            .clear();
+        f.rejected("requires_verification");
+    }
+
+    #[test]
+    fn utc_fraction_is_optional_and_exact_to_six_digits() {
+        for suffix in ["Z", "+00:00"] {
+            for (fraction, micros) in [
+                ("", 0),
+                (".1", 100000),
+                (".12", 120000),
+                (".123", 123000),
+                (".1234", 123400),
+                (".12345", 123450),
+                (".123456", 123456),
+                (".000001", 1),
+            ] {
+                let stamp = format!("1970-01-01T00:00:00{fraction}{suffix}");
+                assert_eq!(
+                    utc(&json!(stamp)),
+                    Some(UNIX_EPOCH + Duration::from_micros(micros))
+                );
+            }
+            for invalid in [".", ".1234567", ".1x"] {
+                assert!(utc(&json!(format!("1970-01-01T00:00:00{invalid}{suffix}"))).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_plan_or_unmeasured_result_cannot_retain_approval() {
+        let mut f = Fixture::new();
+        f.approve();
+        for missing in [Value::Null, json!(""), json!("sha256:abc")] {
+            let mut plan = f.plan.clone();
+            plan["required_checks"][0]["input_fingerprint"] = missing;
+            assert!(evaluate(plan.to_string().as_bytes(), &[], &f.trust, &mut f.cache).is_err());
+        }
+        f.results.clear();
+        let ev = f.eval();
+        assert_eq!(ev.decision["status"], "requires_verification");
+        assert_eq!(ev.decision["missing"], json!(["core.test"]));
+        assert!(ev.aggregate.is_none());
+    }
+
+    #[test]
     fn malformed_sibling_invalidates_the_whole_batch_before_reuse() {
         let mut f = Fixture::new();
         f.add("another", BTreeMap::new());
@@ -1478,6 +1642,8 @@ mod tests {
                 json!({"executor":"fixture","run_id":"run-1","trusted":true}),
             ),
             ("outcome", json!("success")),
+            ("failure", json!("contradictory pass")),
+            ("input_fingerprint", Value::Null),
             ("completed_at", json!("2026-12-19T10:00:00.0000001Z")),
             ("valid_until", valid["completed_at"].clone()),
         ] {
