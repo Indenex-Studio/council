@@ -21,7 +21,7 @@ mod recovery;
 pub(crate) mod queue_health;
 mod publication;
 pub use publication::{open_pr, review_gate};
-pub(crate) use publication::publish_reviewed;
+pub(crate) use publication::{local_completion_gate, publish_reviewed};
 pub mod routine;
 pub mod status;
 pub mod worker;
@@ -1752,6 +1752,7 @@ impl Account {
 #[cfg(test)]
 mod tests {
     mod publication_tests;
+    mod cloud_autopilot_tests;
     mod dispatch_tests;
     use super::*;
     use crate::paths::Paths;

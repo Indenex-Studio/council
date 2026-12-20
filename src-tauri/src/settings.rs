@@ -163,7 +163,7 @@ pub struct Settings {
     pub auto_approve: String,
     /// Ask models to answer in short, skimmable chunks (headings, bullets, bold key points).
     pub chunked_replies: bool,
-    /// Hand off finished local work by itself: start an independent reviewer for each finished
+    /// Hand off finished local and Codex cloud work by itself: start an independent reviewer for each finished
     /// commit, send failed reviews back for correction, and mark passed work done so dependent work
     /// starts (see projects::autopilot). Independent of `auto_approve`.
     pub autonomous_handoffs: bool,
@@ -271,9 +271,46 @@ impl Settings {
         }
     }
 
+    /// Settings from `path`, keeping every value that can still be read, and the names of those that
+    /// can't. A strict `load` fails on one bad value (a file from a newer or older Council whose field
+    /// changed type, or a hand edit), and starting from the defaults then would turn the user's own
+    /// choices, such as "Approve by itself: Everything", back into the defaults, for good at the next
+    /// save. Here only the unreadable values take their defaults. Fails only when the file can't be read
+    /// or isn't TOML at all. Never writes.
+    pub fn load_lenient(path: &Path) -> Result<(Self, Vec<String>)> {
+        let text = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Self::default(), vec![])),
+            Err(e) => return Err(e.into()),
+        };
+        if let Ok(s) = toml::from_str::<Self>(&text) {
+            return Ok((s, vec![]));
+        }
+        let table: toml::Table = toml::from_str(&text)?;
+        let mut kept = toml::Table::new();
+        let mut dropped = vec![];
+        for (k, v) in table {
+            // Every field has a default, so each key can be tried on its own.
+            let one = toml::Table::from_iter([(k.clone(), v.clone())]);
+            if toml::Value::Table(one).try_into::<Self>().is_ok() {
+                kept.insert(k, v);
+            } else {
+                dropped.push(k);
+            }
+        }
+        Ok((toml::Value::Table(kept).try_into()?, dropped))
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
+        }
+        // A file this version can't read in full (see `load_lenient`) is kept beside the new one, so
+        // the values it couldn't read aren't lost.
+        if let Ok(old) = fs::read_to_string(path) {
+            if toml::from_str::<Self>(&old).is_err() {
+                fs::write(path.with_extension("toml.unreadable"), old)?;
+            }
         }
         let tmp = path.with_extension("toml.tmp");
         fs::write(&tmp, toml::to_string_pretty(self)?)?;
@@ -444,6 +481,93 @@ mod tests {
         assert_eq!(s.theme, "system");
         assert_eq!(s.theme_light, "paper");
         assert_eq!(s.theme_dark, "navy");
+    }
+
+    fn everything() -> Settings {
+        Settings { auto_approve: "all".into(), github_confirm_writes: false, ..Settings::default() }
+    }
+
+    /// One value this version can't read (a hand edit, a downgrade) leaves the rest, Everything
+    /// included, as the user set them; the file itself is not touched by loading.
+    #[test]
+    fn lenient_load_keeps_readable_values() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("settings.toml");
+        let text = "auto_approve = \"all\"\ngithub_confirm_writes = false\nmax_workers = \"three\"\ntheme = \"dark\"\n";
+        fs::write(&f, text).unwrap();
+        assert!(Settings::load(&f).is_err());
+        let (s, dropped) = Settings::load_lenient(&f).unwrap();
+        assert_eq!((s.auto_approve.as_str(), s.github_confirm_writes, s.theme.as_str()), ("all", false, "dark"));
+        assert_eq!(s.max_workers, Settings::default().max_workers);
+        assert_eq!(dropped, ["max_workers"]);
+        assert_eq!(fs::read_to_string(&f).unwrap(), text, "loading never writes");
+
+        assert_eq!(Settings::load_lenient(&t.path().join("none.toml")).unwrap(), (Settings::default(), vec![]));
+        fs::write(&f, "auto_approve = \"all\"\nthis is not toml").unwrap();
+        assert!(Settings::load_lenient(&f).is_err(), "not TOML at all: the caller decides");
+    }
+
+    /// Saving over a file this version couldn't read in full keeps the original beside it.
+    #[test]
+    fn save_keeps_an_unreadable_file() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("settings.toml");
+        let text = "auto_approve = \"all\"\nmax_workers = { future = 1 }\n";
+        fs::write(&f, text).unwrap();
+        let (mut s, _) = Settings::load_lenient(&f).unwrap();
+        s.user_name = "Justin".into();
+        s.save(&f).unwrap();
+        let copy = t.path().join("settings.toml.unreadable");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), text);
+        assert_eq!(Settings::load(&f).unwrap(), s);
+        assert_eq!(Settings::load(&f).unwrap().auto_approve, "all");
+        // A readable file is simply replaced; the earlier copy stays as it was.
+        s.save(&f).unwrap();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), text);
+    }
+
+    /// Upgrades: a file saved by an older Council lacks newer keys, whichever they are. Each missing key
+    /// takes its default and every other value, Everything included, loads as saved.
+    #[test]
+    fn older_files_without_any_newer_key_keep_everything() {
+        let mut saved = everything();
+        saved.max_workers = 9;
+        let full: toml::Table = toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();
+        for key in full.keys().filter(|k| !["auto_approve", "github_confirm_writes", "max_workers"].contains(&k.as_str())) {
+            let mut older = full.clone();
+            older.remove(key);
+            let s: Settings = toml::Value::Table(older).try_into().unwrap_or_else(|e| panic!("without {key}: {e}"));
+            assert_eq!((s.auto_approve.as_str(), s.github_confirm_writes, s.max_workers), ("all", false, 9), "without {key}");
+        }
+        // The first files with approval choices had only the mode.
+        let s: Settings = toml::from_str("auto_approve = \"all\"\n").unwrap();
+        assert_eq!(s.auto_approve, "all");
+        // Before approval choices existed: the defaults.
+        let s: Settings = toml::from_str("user_name = \"Old\"\n").unwrap();
+        assert_eq!((s.auto_approve.as_str(), s.github_confirm_writes), ("reads", true));
+    }
+
+    /// Downgrades and sync with a newer computer: a newer Council may add keys or change the type of
+    /// any other key. Unknown keys are ignored, and with any one other value unreadable the approval
+    /// choices still load as saved.
+    #[test]
+    fn newer_files_keep_everything() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("settings.toml");
+        let full: toml::Table = toml::from_str(&toml::to_string(&everything()).unwrap()).unwrap();
+        let mut newer = full.clone();
+        newer.insert("approval_profiles".into(), toml::Value::Table(toml::Table::from_iter([("mode".to_string(), toml::Value::from("all"))])));
+        newer.insert("future_flag".into(), toml::Value::from(true));
+        let s: Settings = toml::Value::Table(newer).try_into().unwrap();
+        assert_eq!(s, everything(), "unknown keys are ignored");
+        for key in full.keys().filter(|k| !["auto_approve", "github_confirm_writes"].contains(&k.as_str())) {
+            let mut changed = full.clone();
+            changed.insert(key.clone(), toml::Value::Table(toml::Table::from_iter([("v2".to_string(), toml::Value::from(1))])));
+            fs::write(&f, toml::to_string(&changed).unwrap()).unwrap();
+            let (s, dropped) = Settings::load_lenient(&f).unwrap();
+            assert_eq!((s.auto_approve.as_str(), s.github_confirm_writes), ("all", false), "{key} changed type");
+            assert_eq!(dropped, [key.clone()]);
+        }
     }
 
     #[test]
