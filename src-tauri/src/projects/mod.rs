@@ -11,6 +11,7 @@ pub mod git;
 mod launch;
 pub(crate) mod workspace;
 pub mod heartbeat;
+pub mod instructions;
 pub(crate) mod queue;
 mod recovery;
 pub(crate) mod queue_health;
@@ -1262,6 +1263,13 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
 }
 
 pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String], expected_account: Option<&str>, send_id: Option<&str>) -> Result<()> {
+    send_marked(st, sink, thread_id, text, from, images, expected_account, send_id, None).await
+}
+
+/// As [send_with], with a marker appended to what the local CLI receives but not to the timeline.
+/// Durable instructions use it to recognize the CLI's echo (see `instructions`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_marked(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String], expected_account: Option<&str>, send_id: Option<&str>, marker: Option<&str>) -> Result<()> {
     let mut thread = st.store.thread(thread_id)?;
     if expected_account.is_some() && thread.account_id.as_deref() != expected_account {
         bail!("Worker account changed. Check the recipient before attaching images again.");
@@ -1303,6 +1311,7 @@ pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &st
     } else {
         let data = (!images.is_empty()).then(|| json!({"images": images}));
         if from == "Coordinator" { prompt.text = format!("[Coordinator]: {text}"); }
+        if let Some(m) = marker { prompt.text = format!("{}\n\n{m}", prompt.text); }
         let delivered = attempt.deliver(&st.store, &sink, thread_id, from, text, data.as_ref(),
             coordinator::enqueue(&st, &sink, &thread, prompt)).await?;
         if !delivered { return Ok(()); }

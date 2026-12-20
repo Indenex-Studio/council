@@ -103,6 +103,8 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     if s.heartbeat_minutes > 0 {
         pass = super::queue::catch_up(st, sink).await;
     }
+    // Instructions a restart, crash or exit left unread, and retries that are due.
+    super::instructions::reconcile(st, sink).await;
     let Ok(projects) = st.store.projects() else { return };
     // Before this tick's wakes, so a wake missed since the last one is visible.
     super::queue_health::sample(st, &projects, now, pass).await;
