@@ -914,7 +914,7 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
             }
         }
     }
-    if entry.tx.send(cmd).is_err() {
+    if entry.send(cmd).is_err() {
         if let Some(t) = reserved { st.store.set_run_status(thread_id, t.generation, &t.status, t.error.as_deref())?; }
         bail!("This worker has stopped");
     }

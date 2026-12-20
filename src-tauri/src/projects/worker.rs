@@ -33,13 +33,20 @@ pub enum Cmd {
 
 pub struct Registration {
     generation: i64,
-    pub(super) tx: mpsc::UnboundedSender<Cmd>,
+    tx: mpsc::UnboundedSender<Cmd>,
+    // Per generation. A queued Stop can otherwise sit behind a wakeup
+    // throughout help, launcher preparation and process creation.
+    stopped: Arc<StdMutex<bool>>,
 }
 
 impl Registration {
+    fn new(generation: i64, tx: mpsc::UnboundedSender<Cmd>) -> Self {
+        Self { generation, tx, stopped: Default::default() }
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(generation: i64, tx: mpsc::UnboundedSender<Cmd>) -> Self {
-        Self { generation, tx }
+        Self::new(generation, tx)
     }
 
     pub(super) fn check_generation(&self, generation: i64) -> Result<()> {
@@ -51,7 +58,18 @@ impl Registration {
 
     pub(crate) fn send_for_generation(&self, generation: i64, cmd: Cmd) -> Result<()> {
         self.check_generation(generation)?;
-        self.tx.send(cmd).map_err(|_| anyhow::anyhow!("This seat has stopped"))
+        self.send(cmd)
+    }
+
+    pub(super) fn send(&self, cmd: Cmd) -> Result<()> {
+        let sent = if matches!(cmd, Cmd::Stop) {
+            let mut stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            self.tx.send(cmd)
+        } else {
+            self.tx.send(cmd)
+        };
+        sent.map_err(|_| anyhow::anyhow!("This seat has stopped"))
     }
 }
 
@@ -115,7 +133,7 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
         st.store.begin_codex_run(id, account, expected_generation, create)?
     };
     let generation = thread.generation;
-    entries.insert(id.to_owned(), Registration { generation, tx });
+    entries.insert(id.to_owned(), Registration::new(generation, tx));
     drop(entries);
     emit(sink, id, "process", json!({"generation": generation, "running": true}));
     Ok(thread)
@@ -1019,7 +1037,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         }
         monitor.state = "connecting".into();
         publish(&ctx, &monitor)?;
-        let result = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await?;
+        let Some(result) = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await? else {
+            break;
+        };
         if ctx.codex_thread.is_none() && !matches!(result, CloudTurn::Stopped) {
             detached(&ctx, &mut monitor, true)?;
             bail!("No cloud task ID received. Verify the task in Codex before creating another worker.");
@@ -1179,11 +1199,22 @@ async fn supports_cloud(launch: &CloudLaunch, resume: bool) -> bool {
     out.status.success() && ["--cloud", "--json"].iter().all(|flag| help.split_whitespace().any(|word| word == *flag))
 }
 
-async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, monitor: &mut CloudMonitor, item: Option<&Item>) -> Result<CloudTurn> {
+/// None means Stop won before spawn. Only a spawned prompt can have
+/// uncertain delivery. The caller pauses any remaining unsent FIFO rows.
+async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, monitor: &mut CloudMonitor, item: Option<&Item>) -> Result<Option<CloudTurn>> {
+    let stopped = {
+        let workers = ctx.st.workers.lock().await;
+        let entry = workers.get(&ctx.thread_id).context("Cloud monitor stopped")?;
+        entry.check_generation(ctx.generation)?;
+        entry.stopped.clone()
+    };
+    let stop_guard = || stopped.lock().unwrap_or_else(|e| e.into_inner());
+    if *stop_guard() { return Ok(None); }
     let current = ctx.st.store.thread(&ctx.thread_id)?;
     if current.generation != ctx.generation { bail!("Stale cloud launch"); }
     let resume = ctx.codex_thread.is_some();
     let supported = supports_cloud(launch, resume).await;
+    if *stop_guard() { return Ok(None); }
     monitor.last_check = Some(now_ms());
     if !supported {
         monitor.state = "unsupported".into();
@@ -1214,8 +1245,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         if launch.cwd != super::cloud::launcher_dir(&ctx.st, &project.id, repo, base) {
             bail!("Cloud launcher destination changed before dispatch");
         }
-        super::cloud::prepare_launcher(&ctx.st, &project).await
-            .map_err(|_| anyhow::anyhow!("Could not prepare the cloud launcher. No prompt sent."))?;
+        let prepared = super::cloud::prepare_launcher(&ctx.st, &project).await;
+        if *stop_guard() { return Ok(None); }
+        prepared.map_err(|_| anyhow::anyhow!("Could not prepare the cloud launcher. No prompt sent."))?;
     }
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
     let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
@@ -1232,13 +1264,25 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 bail!("Cloud follow-up claim changed before dispatch");
             }
         }
-        origin
+        origin?;
+        // Keep only this registration's lock through the OS spawn. All
+        // launcher, route and FIFO checks above can run while Stop arrives.
+        let guard = stop_guard();
+        if *guard { bail!("Stopped before cloud dispatch"); }
+        Ok(guard)
     }).await {
         Ok(child) => child,
         Err(error) => {
+            let cancelled = *stop_guard();
             if let Some(it) = item {
-                delivery(ctx, it, "cloud_sending", "cloud_pending")?;
+                let next = if cancelled && it.status.as_deref() == Some("cloud_retry") {
+                    "cloud_rejected"
+                } else {
+                    "cloud_pending"
+                };
+                delivery(ctx, it, "cloud_sending", next)?;
             }
+            if cancelled { return Ok(None); }
             monitor.state = "unavailable".into();
             publish(ctx, monitor)?;
             return Err(error);
@@ -1350,7 +1394,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     terminate(pid);
                     let _ = child.wait().await;
                     ctx.flush_raw();
-                    return Ok(CloudTurn::Stopped);
+                    return Ok(Some(CloudTurn::Stopped));
                 }
                 Some(Cmd::Interrupt) => {
                     ctx.add("system", "Council", "A running cloud task can't be interrupted from Council; open it on chatgpt.com/codex to stop it.", None, None, None);
@@ -1369,20 +1413,20 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     ctx.flush_raw();
     let err = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if done {
-        return Ok(CloudTurn::Done);
+        return Ok(Some(CloudTurn::Done));
     }
     if resume && !started && !failed && (busy || rejected_busy(&err)) {
-        return Ok(CloudTurn::Busy);
+        return Ok(Some(CloudTurn::Busy));
     }
     if failed && !stream_error(&err) {
         monitor.last_event = Some(now_ms());
         monitor.state = "failed".into();
         publish(ctx, monitor)?;
-        return Ok(CloudTurn::Failed("Codex reported a failed cloud turn. Check the task view for details.".into()));
+        return Ok(Some(CloudTurn::Failed("Codex reported a failed cloud turn. Check the task view for details.".into())));
     }
     // EOF, transport errors and unrecognised diagnostics are ambiguous.
     // Never resubmit a possibly accepted prompt or echo raw stderr.
-    Ok(CloudTurn::Dropped)
+    Ok(Some(CloudTurn::Dropped))
 }
 
 #[cfg(test)]

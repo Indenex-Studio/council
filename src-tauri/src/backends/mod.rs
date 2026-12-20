@@ -196,12 +196,19 @@ impl CommandPlan {
         self.spawn_checked(|| Ok(())).await
     }
 
-    pub async fn spawn_checked(&self, check: impl Fn() -> anyhow::Result<()>) -> anyhow::Result<tokio::process::Child> {
+    /// A guard returned by the check serializes the actual spawn with Stop.
+    /// Release it before any I/O or retry delay and reacquire on each attempt.
+    pub async fn spawn_checked<G>(&self, check: impl Fn() -> anyhow::Result<G>) -> anyhow::Result<tokio::process::Child> {
         use std::process::Stdio;
         let mut tries = 0;
         loop {
-            check()?;
-            match self.to_command().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            let mut command = self.to_command();
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let spawned = {
+                let _guard = check()?;
+                command.spawn()
+            };
+            match spawned {
                 Err(e) if e.raw_os_error() == Some(26) && tries < 20 => {
                     tries += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
