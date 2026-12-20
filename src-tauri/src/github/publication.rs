@@ -125,10 +125,10 @@ pub(crate) async fn check_open_prs(
             let same_repo = |side: &str| pr[side]["repo"]["full_name"].as_str()
                 .is_some_and(|name| name.eq_ignore_ascii_case(repo));
             ensure!(
-                pr["html_url"] == url && pr["state"] == "open" && pr["draft"] == true
+                pr["html_url"] == url && pr["state"] == "open"
                 && same_repo("head") && same_repo("base")
                 && pr["head"]["ref"] == branch && pr["base"]["ref"] == base,
-                "The open pull request is not the approved draft destination"
+                "The open pull request is not the approved destination"
             );
             Ok(())
         }
