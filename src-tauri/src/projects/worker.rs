@@ -7,6 +7,7 @@
 //!
 //! Local CLI output is stored raw. Cloud transport diagnostics are excluded from history.
 
+use super::codex_progress::{CodexProgress, Observation};
 use super::status;
 use crate::orchestration::{events, review_host, review_outbox::Launch};
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec, Prompt};
@@ -1350,16 +1351,18 @@ async fn supports_cloud(launch: &CloudLaunch, resume: bool) -> bool {
 }
 
 /// One signed-in exec invocation. The CLI can reuse item IDs on a new
-/// explicit turn. Within a stream a duplicate phase never renews evidence.
+/// explicit turn. Within a stream only new item progress ends silence.
 #[derive(Default)]
 struct CloudStream {
     matched: bool,
     started: bool,
-    seen: std::collections::HashSet<(String, bool)>,
+    progress: CodexProgress,
 }
 
 impl CloudStream {
     // The caller verifies every receipt against the pinned session first.
+    // The return value gates timeline delivery, including results that
+    // must not refresh either the progress clock or connectivity.
     fn observe(&mut self, m: &mut CloudMonitor, v: &Value, generation: i64, now: i64) -> bool {
         let kind = v["type"].as_str().unwrap_or_default();
         match kind {
@@ -1372,26 +1375,23 @@ impl CloudStream {
                 m.disconnected = false;
                 m.state = if m.quiet(now) { "stale" } else { "live" }.into();
             }
-            "item.started" | "item.completed" => {
-                let Some(id) = v["item"]["id"].as_str().filter(|s| !s.trim().is_empty()) else { return false };
-                let Some(ty) = v["item"]["type"].as_str().filter(|s| !s.trim().is_empty()) else { return false };
-                let completed = kind == "item.completed";
-                if self.seen.contains(&(id.to_owned(), true)) || !self.seen.insert((id.to_owned(), completed)) {
-                    return false;
-                }
+            "item.started" | "item.updated" | "item.completed" => {
+                let label = match self.progress.observe(v) {
+                    Observation::Ignore => return false,
+                    Observation::TimelineOnly => {
+                        // Even a failed tool result rules out a safe busy retry.
+                        self.started = true;
+                        return true;
+                    }
+                    Observation::Progress(label) => label,
+                };
                 self.started = true;
                 m.disconnected = false;
                 m.state = "live".into();
                 m.since = now;
                 m.last_activity = Some(now);
                 m.warned = false;
-                m.activity = Some(match ty {
-                    "agent_message" => "Assistant message",
-                    "command_execution" => "Command",
-                    "file_change" => "File change",
-                    "todo_list" => "Plan",
-                    _ => "Task activity",
-                }.into());
+                m.activity = Some(label.into());
             }
             "turn.completed" => {
                 m.state = "completed".into();
@@ -1672,6 +1672,68 @@ mod registry_tests {
         assert!(!stream.observe(&mut m, &reordered, 3, late + 4));
         assert_eq!((m.since, m.last_event, m.last_activity), (late + 2, Some(late + 2), Some(late + 2)));
         assert_eq!(m.status(3, late + 2 + 65 * 60_000).provider_progress_age_minutes, Some(65));
+    }
+
+    #[test]
+    fn cloud_plan_changes_renew_progress_but_replays_and_errors_keep_the_old_age() {
+        let at = 1_000_000;
+        let late = at + 65 * 60_000;
+        let receipt = json!({"type":"thread.started","thread_id":"pinned"});
+        let plan = |phase: &str, completed: bool| json!({"type":phase,"item":{
+            "id":"plan","type":"todo_list","items":[{"text":"Test","completed":completed}]}});
+        let first = plan("item.started", false);
+        let update = plan("item.updated", true);
+        let mut stream = CloudStream::default();
+        let mut m = CloudMonitor::default();
+        assert!(!stream.observe(&mut m, &update, 3, at));
+        assert!(stream.observe(&mut m, &receipt, 3, at));
+        assert!(stream.observe(&mut m, &first, 3, at));
+        m.warned = true;
+        m.detach(late);
+        let stale = m.clone();
+        for ignored in [
+            plan("item.updated", false),
+            json!({"type":"item.updated","item":{"id":"plan","type":"todo_list","items":[]}}),
+            json!({"type":"item.completed","item":{"id":"diag","type":"error","message":"reconnecting"}}),
+            json!({"type":"item.started","item":{"id":"unknown","type":"diagnostic"}}),
+        ] {
+            assert!(!stream.observe(&mut m, &ignored, 3, late));
+        }
+        assert_eq!(m, stale);
+        assert_eq!(m.status(3, late).provider_progress_age_minutes, Some(65));
+        assert!(stream.observe(&mut m, &update, 3, late));
+        assert_eq!(m.activity.as_deref(), Some("Plan"));
+        assert_eq!(m.status(3, late).connectivity, "confirmed");
+        assert_eq!(m.progress_age_minutes(late), Some(0));
+        assert!(!m.warned);
+
+        let later = late + 65 * 60_000;
+        m.warned = true;
+        let prior = m.clone();
+        assert!(!stream.observe(&mut m, &update, 3, later));
+        assert!(!stream.observe(&mut m, &plan("item.updated", false), 3, later));
+        let final_plan = plan("item.completed", true);
+        assert!(stream.observe(&mut m, &final_plan, 3, later));
+        assert!(!stream.observe(&mut m, &final_plan, 3, later));
+        assert_eq!(m, prior);
+        assert_eq!(m.status(3, later).connectivity, "unknown");
+        assert_eq!(m.progress_age_minutes(later), Some(65));
+    }
+
+    #[test]
+    fn cloud_failed_tool_is_delivered_once_without_reconnecting_or_allowing_retry() {
+        let mut stream = CloudStream::default();
+        let mut m = CloudMonitor { last_activity: Some(1), warned: true, disconnected: true, ..Default::default() };
+        let receipt = json!({"type":"thread.started","thread_id":"pinned"});
+        let failed = json!({"type":"item.completed","item":{"id":"cmd","type":"command_execution","exit_code":1}});
+        let late = 1 + 65 * 60_000;
+        assert!(stream.observe(&mut m, &receipt, 3, 1));
+        let prior = m.clone();
+        assert!(stream.observe(&mut m, &failed, 3, late));
+        assert!(stream.started);
+        assert!(!stream.observe(&mut m, &failed, 3, late));
+        assert_eq!(m, prior);
+        assert_eq!(m.progress_age_minutes(late), Some(65));
     }
 
     #[test]

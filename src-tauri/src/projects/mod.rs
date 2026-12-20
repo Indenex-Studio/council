@@ -2,6 +2,7 @@
 
 pub mod cloud;
 pub mod claude_cloud;
+mod codex_progress;
 pub mod coordinator;
 pub(crate) mod delivery_notices;
 pub mod files;
