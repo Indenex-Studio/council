@@ -6,32 +6,88 @@
 //! * a follow-up the coordinator scheduled is due;
 //! * notes are waiting while the coordinator isn't running (e.g. a worker finished after a restart).
 //! Each stall or delivery state is reported once, until it changes.
+//!
+//! T208 owns Codex cloud silence warnings and their durable flags. Keep its
+//! cloud_silence helper when integrating, and exclude Codex cloud workers here.
+//! Local delivery history requires no schema change.
+
+mod delivery;
 
 use super::{coordinator, status, Thread};
 use crate::chats::Sink;
 use crate::state::AppState;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-/// What has been reported, so a state is only reported once: thread id → key.
-fn reported() -> &'static Mutex<HashMap<String, String>> {
-    static R: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
+struct Reports {
+    delivery: delivery::History,
+    // Stalls and verified web pushes retain their independent, per-session behavior.
+    transient: HashMap<String, String>,
 }
 
-/// Report `key` for `thread` unless it was the last thing reported for it.
-fn first_time(thread: &str, key: &str) -> bool {
-    let mut r = reported().lock().unwrap_or_else(|p| p.into_inner());
-    if r.get(thread).map(|k| k == key).unwrap_or(false) {
-        return false;
+impl Reports {
+    fn open(data: &Path, project: &str) -> Self {
+        Self { delivery: delivery::History::open(data, project), transient: HashMap::new() }
     }
-    r.insert(thread.to_string(), key.to_string());
-    true
+
+    fn first_time(&mut self, thread: &str, key: &str) -> bool {
+        if self.transient.get(thread).is_some_and(|last| last == key) {
+            return false;
+        }
+        self.transient.insert(thread.into(), key.into());
+        true
+    }
+
+    fn local_notes(&mut self, findings: Vec<Finding<'_>>, snapshot: impl Fn(&Thread) -> Option<String>) -> Vec<String> {
+        let mut notes = Vec::new();
+        let mut fresh = Vec::new();
+        for finding in findings {
+            match finding {
+                Finding::Stall(t, last, text) => {
+                    if self.first_time(&t.id, &format!("stall:{last}")) {
+                        notes.push(text);
+                    }
+                }
+                Finding::Delivery(t, summary) => {
+                    let branch = t.branch.as_deref().unwrap_or_default();
+                    if self.delivery.changed(&t.id, branch, summary, snapshot(t).as_deref()) {
+                        fresh.push(format!("T{} ({}): {summary}", t.number, t.status));
+                    }
+                }
+            }
+        }
+        if !fresh.is_empty() {
+            let workers = if fresh.len() == 1 { "worker" } else { "workers" };
+            notes.push(format!(
+                "[Council] New or changed unpublished work on {} {workers}.\n{}\nCheck list_workers and review the affected work. Only contact the user if a decision is needed.",
+                fresh.len(), fresh.join("\n")
+            ));
+        }
+        notes
+    }
+}
+
+// Porcelain v2 includes the branch HEAD even when the unpushed count hasn't
+// changed. No fetch, diff contents or timestamps enter the fingerprint.
+fn git_snapshot(t: &Thread) -> Option<String> {
+    let wt = Path::new(t.worktree_path.as_deref()?);
+    super::git::git(wt, &["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-z"]).ok()
+}
+
+pub(super) enum Finding<'a> {
+    Stall(&'a Thread, i64, String),
+    Delivery(&'a Thread, &'a str),
+}
+
+fn can_report_delivery(t: &Thread) -> bool {
+    !t.cloud && !status::RUNNING.contains(&t.status.as_str()) && !matches!(t.status.as_str(), "queued" | "done")
 }
 
 pub fn start(st: Arc<AppState>) {
     tokio::spawn(async move {
+        let mut reports = HashMap::new();
         let mut last = std::time::Instant::now();
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -42,33 +98,38 @@ pub fn start(st: Arc<AppState>) {
                 last = std::time::Instant::now();
             }
             let sink = st.sink();
-            tick(&st, &sink, crate::store::now_ms(), full).await;
+            tick_with(&st, &sink, crate::store::now_ms(), full, &mut reports).await;
         }
     });
 }
 
 /// The notes this heartbeat has for one project's coordinator (pure, for tests).
-pub fn findings(workers: &[(Thread, Option<String>, i64)], now: i64, stall_minutes: u32) -> Vec<(String, String, String)> {
+pub(super) fn findings(workers: &[(Thread, Option<String>, i64)], now: i64, stall_minutes: u32) -> Vec<Finding<'_>> {
     let mut out = vec![];
     for (t, delivery, last_progress) in workers {
         let idle_for = (now - last_progress) / 60_000;
         if t.status == "working" && !t.cloud && idle_for >= stall_minutes as i64 {
-            out.push((
-                t.id.clone(),
-                format!("stall:{last_progress}"),
+            out.push(Finding::Stall(
+                t,
+                *last_progress,
                 format!("[Council] Thread {} \"{}\" has shown no progress for {idle_for} minutes (last: {}). Check it with read_worker; message it, or stop it if it's stuck.", t.number, t.title, t.last_activity.clone().unwrap_or_else(|| "nothing".into())),
             ));
         }
         if let Some(d) = delivery {
-            if !status::RUNNING.contains(&t.status.as_str()) && t.status != "queued" {
-                out.push((t.id.clone(), format!("delivery:{d}"), format!("[Council] Thread {} \"{}\" is {} with work not on GitHub: {d}. Get it reviewed and published (open_pr), or tell the worker to commit/finish.", t.number, t.title, t.status)));
+            if can_report_delivery(t) {
+                out.push(Finding::Delivery(t, d));
             }
         }
     }
     out
 }
 
+#[cfg(test)]
 pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
+    tick_with(st, sink, now, full, &mut HashMap::new()).await;
+}
+
+async fn tick_with(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool, reports: &mut HashMap<String, Reports>) {
     let s = st.settings();
     let Ok(projects) = st.store.projects() else { return };
     for p in projects {
@@ -79,16 +140,28 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
             notes.push(format!("[Council] Follow-up you scheduled is due: {}", f.note));
         }
         if full {
+            let report = reports.entry(p.id.clone()).or_insert_with(|| Reports::open(&st.paths.data, &p.id));
             let workers: Vec<(Thread, Option<String>, i64)> = st
                 .store
                 .threads(Some(&p.id))
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|t| t.kind == "worker" && t.status != "done")
+                .filter(|t| t.kind == "worker" && t.status != "done" && !(t.cloud && t.backend == "codex"))
                 .map(|t| {
-                    let last_item = st.store.items(&t.id, None).ok().and_then(|i| i.last().map(|i| i.created_at)).unwrap_or(0);
-                    let last = last_item.max(t.updated_at.unwrap_or(0));
-                    let d = super::delivery_of(&t).and_then(|d| d.summary());
+                    let mut last = t.updated_at.unwrap_or(0);
+                    if !t.cloud && t.status == "working" {
+                        let last_item = st.store.items(&t.id, None).ok().and_then(|i| i.last().map(|i| i.created_at)).unwrap_or(0);
+                        last = last.max(last_item);
+                    }
+                    let mut d = None;
+                    if can_report_delivery(&t) {
+                        if let Ok(Some(info)) = super::checked_delivery(&t) {
+                            d = info.summary();
+                            if d.is_none() {
+                                report.delivery.resolved(&t.id);
+                            }
+                        }
+                    }
                     (t, d, last)
                 })
                 .collect();
@@ -96,7 +169,7 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
             for (t, _, _) in &workers {
                 if s.github_enabled && t.status == "cloud_pending" && super::claude_cloud::applies(t) {
                     if let Ok(Some(head)) = super::claude_cloud::delivery(st, &p, t).await {
-                        if first_time(&t.id, &head) {
+                        if report.first_time(&t.id, &head) {
                             let text = format!("[Council] Claude web thread {} pushed {} at {head}. This may be a checkpoint. Confirm completion on Claude before review.", t.number, t.branch.as_deref().unwrap_or_default());
                             super::note(st, sink, &t.id, &text);
                             notes.push(text);
@@ -104,19 +177,22 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
                     }
                 }
             }
-            for (thread, key, text) in findings(&workers, now, s.stall_minutes) {
-                if first_time(&thread, &key) {
-                    notes.push(text);
-                }
-            }
+            notes.extend(report.local_notes(findings(&workers, now, s.stall_minutes), git_snapshot));
         }
         for n in notes {
             coordinator::note(st, sink, &p.id, n).await;
         }
-        // Wake a coordinator that isn't running when notes are waiting for it (only one the user has
-        // already used, so a project nobody talks to never starts spending usage).
-        if full || st.pending_notes.lock().map(|m| m.get(&p.id).is_some_and(|v| !v.is_empty())).unwrap_or(false) {
+        // Include pending approvals, failures and other notes from outside this tick.
+        let pending = || st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).get(&p.id).is_some_and(|v| !v.is_empty());
+        if pending() {
             coordinator::wake(st, sink, &coord).await;
+        }
+        // A busy seat or a failed start leaves notes in a volatile queue.
+        // Deduplicate in memory until the queue drains, even on a short tick.
+        if !pending() {
+            if let Some(report) = reports.get_mut(&p.id) {
+                let _ = report.delivery.save();
+            }
         }
     }
 }
@@ -145,12 +221,13 @@ mod tests {
             (th("d", "idle", false), Some("1 commit, branch never pushed".to_string()), now),
             (th("e", "working", false), Some("uncommitted changes".to_string()), now),
         ];
-        let f = findings(&w, now, 20);
-        let ids: Vec<(&str, &str)> = f.iter().map(|(i, k, _)| (i.as_str(), k.split(':').next().unwrap())).collect();
-        assert_eq!(ids, [("a", "stall"), ("d", "delivery")], "running work isn't reported as unpublished; cloud workers don't stall");
-        assert!(f[0].2.contains("no progress for 25 minutes"));
-        assert!(first_time("x", "k1"));
-        assert!(!first_time("x", "k1"), "once per state");
-        assert!(first_time("x", "k2"), "again when it changes");
+        let dir = tempfile::tempdir().unwrap();
+        let mut reports = Reports::open(dir.path(), "demo");
+        let notes = reports.local_notes(findings(&w, now, 20), |_| Some("head".into()));
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("no progress for 25 minutes"));
+        assert!(notes[1].contains("1 commit, branch never pushed"));
+        assert!(!notes[1].contains("uncommitted changes"));
+        assert!(reports.local_notes(findings(&w, now, 20), |_| Some("head".into())).is_empty());
     }
 }
