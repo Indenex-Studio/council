@@ -1,0 +1,130 @@
+[
+  {
+    "origin": "github-check-runs",
+    "repository": "Indenex-Studio/council",
+    "source_revision": "ae45653d96e633608c93f4172c44df9ec47e765c",
+    "base_revision": "5e27a567649e5e0b0af1f81963b48d8fab366190",
+    "integration_candidate": "62900709047897025c5278ef9d5281cce4d428d9",
+    "changed_path_witnesses": [
+      "scripts/gen-remote-dispatch.py",
+      "src-tauri/Cargo.toml"
+    ],
+    "check_runs": [
+      {
+        "app": "github-advanced-security",
+        "completed_at": "2026-12-20T04:38:22Z",
+        "conclusion": "failure",
+        "head_sha": "ae45653d96e633608c93f4172c44df9ec47e765c",
+        "id": 156076283030,
+        "name": "CodeQL",
+        "started_at": "2026-12-20T04:38:20Z",
+        "status": "completed"
+      },
+      {
+        "app": "github-actions",
+        "completed_at": "2026-12-20T04:38:29Z",
+        "conclusion": "success",
+        "head_sha": "ae45653d96e633608c93f4172c44df9ec47e765c",
+        "id": 156076145476,
+        "name": "Analyze (python)",
+        "started_at": "2026-12-20T04:37:54Z",
+        "status": "completed"
+      },
+      {
+        "app": "github-actions",
+        "completed_at": "2026-12-20T04:38:36Z",
+        "conclusion": "success",
+        "head_sha": "ae45653d96e633608c93f4172c44df9ec47e765c",
+        "id": 156076145365,
+        "name": "Analyze (actions)",
+        "started_at": "2026-12-20T04:37:57Z",
+        "status": "completed"
+      },
+      {
+        "app": "github-actions",
+        "completed_at": "2026-12-20T04:45:21Z",
+        "conclusion": "success",
+        "head_sha": "ae45653d96e633608c93f4172c44df9ec47e765c",
+        "id": 156076145360,
+        "name": "Analyze (rust)",
+        "started_at": "2026-12-20T04:37:56Z",
+        "status": "completed"
+      },
+      {
+        "app": "github-actions",
+        "completed_at": "2026-12-20T04:39:04Z",
+        "conclusion": "success",
+        "head_sha": "ae45653d96e633608c93f4172c44df9ec47e765c",
+        "id": 156076145254,
+        "name": "Analyze (javascript-typescript)",
+        "started_at": "2026-12-20T04:37:56Z",
+        "status": "completed"
+      }
+    ],
+    "total_count": 5
+  },
+  {
+    "origin": "github-check-runs",
+    "repository": "Indenex-Studio/council",
+    "source_revision": "b1dfb2c0c1a6e9ed0bbdbdc510c558392688cdba",
+    "base_revision": "5e27a567649e5e0b0af1f81963b48d8fab366190",
+    "integration_candidate": "c3c98b56ace85d2be12d2ef9e172ea5fa4e88a34",
+    "changed_path_witnesses": [
+      "scripts/gen-remote-dispatch.py",
+      "src-tauri/Cargo.toml"
+    ],
+    "check_runs": [
+      {
+        "app": "github-advanced-security",
+        "completed_at": "2026-12-20T04:53:22Z",
+        "conclusion": "success",
+        "head_sha": "b1dfb2c0c1a6e9ed0bbdbdc510c558392688cdba",
+        "id": 156080180191,
+        "name": "CodeQL",
+        "started_at": "2026-12-20T04:53:21Z",
+        "status": "completed"
+      },
+      {
+        "app": "github-actions",
+        "completed_at": "2026-12-20T04:53:30Z",
+        "conclusion": "success",
+        "head_sha": "b1dfb2c0c1a6e9ed0bbdbdc510c558392688cdba",
+        "id": 156080041733,
+        "name": "Analyze (actions)",
+        "started_at": "2026-12-20T04:52:55Z",
+        "status": "completed"
+      },
+      {
+        "app": "github-actions",
+        "completed_at": "2026-12-20T04:58:47Z",
+        "conclusion": "success",
+        "head_sha": "b1dfb2c0c1a6e9ed0bbdbdc510c558392688cdba",
+        "id": 156080041709,
+        "name": "Analyze (rust)",
+        "started_at": "2026-12-20T04:52:55Z",
+        "status": "completed"
+      },
+      {
+        "app": "github-actions",
+        "completed_at": "2026-12-20T04:53:57Z",
+        "conclusion": "success",
+        "head_sha": "b1dfb2c0c1a6e9ed0bbdbdc510c558392688cdba",
+        "id": 156080041668,
+        "name": "Analyze (javascript-typescript)",
+        "started_at": "2026-12-20T04:52:56Z",
+        "status": "completed"
+      },
+      {
+        "app": "github-actions",
+        "completed_at": "2026-12-20T04:53:29Z",
+        "conclusion": "success",
+        "head_sha": "b1dfb2c0c1a6e9ed0bbdbdc510c558392688cdba",
+        "id": 156080041516,
+        "name": "Analyze (python)",
+        "started_at": "2026-12-20T04:52:55Z",
+        "status": "completed"
+      }
+    ],
+    "total_count": 5
+  }
+]

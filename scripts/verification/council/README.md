@@ -277,9 +277,72 @@ planning and JSON serialization with synthetic profile pins. Excludes
 interpreter startup, check execution, schema validation and authentication.
 These figures cannot predict CI savings.
 
+## Offline comparison of historical checks
+
+Use a reviewed copy of this directory, including the unchanged adapter
+from `b76e2847bddefb11c1a93e49c3d2d0476e58f96d`. Run from the checkout root.
+
+```sh
+timeout 10s python3 -I -B scripts/verification/council/compare.py scripts/verification/council/examples/pr4-checks.json
+timeout 10s python3 -I -B scripts/verification/council/test_compare.py -v
+```
+
+[The PR #4 snapshot](examples/pr4-checks.json) contains the five GitHub check
+runs reported for each head by the commit check-runs endpoint with all
+attempts requested. The run IDs, app slugs, names, times and conclusions are
+historical metadata. No job was launched or replayed. Both heads used base
+`5e27a567649e5e0b0af1f81963b48d8fab366190`.
+
+| PR #4 head | Candidate | Analyze jobs | Advanced Security CodeQL verdict |
+| --- | --- | --- | --- |
+| `ae45653d96e633608c93f4172c44df9ec47e765c` | Preview `62900709047897025c5278ef9d5281cce4d428d9` | 4 successful | [Failure, 156076283030](https://github.com/Indenex-Studio/council/runs/156076283030) |
+| `b1dfb2c0c1a6e9ed0bbdbdc510c558392688cdba` | Merge `c3c98b56ace85d2be12d2ef9e172ea5fa4e88a34` | 4 successful | [Success, 156080180191](https://github.com/Indenex-Studio/council/runs/156080180191) |
+
+The Actions, JavaScript/TypeScript, Python and Rust analysis jobs ran
+successfully on both heads. Only the separate `github-advanced-security`
+check named `CodeQL` supplies its verdict. The adapter has no dedicated
+CodeQL recipe. The earlier failure remains in `unmatched_failure_ids`.
+Neither `security.review` nor a successful Rust analysis establishes
+equivalence to another check. The later verdict belongs to its own head.
+
+### Reading the comparison
+
+* With complete local objects, `compare.py` calls the adapter's existing
+  revision inspection and selection. The PR #4 objects were absent here.
+  Both heads touched the generator and Cargo manifest, recorded from the
+  earlier PR comparison and the merged PR file list. Those paths alone
+  trigger all ten recipes. `full_catalogue_from_reported_paths` labels
+  that projection. Partial paths can never establish exclusions.
+  If they cannot establish the full catalogue, selection is `unknown`.
+* No GitHub job matched a planned recipe ID. The comparison records only
+  literal job-name overlap for `github-actions`. Even a matching name says
+  nothing about argv, environment, artifacts or a different candidate.
+  All ten recipe outcomes are unknown here. Missing local Git objects,
+  trusted profile and policy pins, and authenticated candidate results
+  prevent an exact v1 comparison. No plan, reuse or decision is issued.
+* Grouping uses one head, app and exact check name. Any failure, timeout
+  or startup failure survives retries. Success requires all reported
+  attempts to be completed successes. Missing, skipped, pending or
+  otherwise inconclusive checks remain unknown. The synthetic regression
+  gives every planned name a success and adds a different app's CodeQL
+  success. The failed verdict remains visible.
+
+### Supplying other local observations
+
+Use the example's JSON array format, one entry per Studio head. Keep full
+40-character repository pins, include all attempts and preserve the run's
+own `head_sha`. Use `[]` for unavailable path witnesses and set both
+`total_count` and `check_runs` to null for unavailable checks. Keep
+`synthetic` and `github-check-runs` origins in separate files. The origin
+is a caller declaration, never authentication. The CLI accepts up to 16
+entries in 256 KiB and rejects mismatched heads, duplicate run IDs within
+a head and count mismatches. Exit 0 means the comparison ran, even with
+observed failures. Exit 2 means the snapshot could not be compared.
+
 ## Rollback
 
-To disable the comparison, stop invoking `advisory` and discard its output.
+To disable historical comparison, stop invoking `compare.py`. To disable the
+separate input comparison, stop invoking `advisory` and discard its output.
 To disable the entire pilot, stop invoking the adapter and discard shadow
 output. Earlier revisions lack the blob and Markdown safeguards. There is
 no persistent state, scheduler, CI configuration or approval change to undo. If removal
