@@ -426,7 +426,9 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
     let facts = crate::orchestration::dispatch::facts(&st.store, &t.id).unwrap_or(Value::Null);
     let correction_limit = facts["max_retries"].as_u64().map(|n| n as u32).unwrap_or(DEFAULT_CORRECTIONS);
     let critical = crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(false);
-    let resumes = |at_head: bool| done.iter().filter(|c| c.action.starts_with("resume:") && (!at_head || c.sha == head) && c.live(now)).count() as u32;
+    // Only finished resumes count. An attempt cut off by an exit keeps its number, so the next pass
+    // waits for it (while it may still be running) and then takes over the same claim.
+    let resumes = |at_head: bool| done.iter().filter(|c| c.action.starts_with("resume:") && (!at_head || c.sha == head) && c.completed).count() as u32;
     let last_resume = done.iter().filter(|c| c.action.starts_with("resume:")).map(|c| c.created_at).max().unwrap_or(0);
     Ok(Facts {
         idle,
@@ -447,17 +449,37 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
 }
 
 /// Send a handoff message (commit request, correction, reminder). Sending starts the thread's
-/// next turn, so the planner holds it while every worker slot is taken. That is not a failure:
-/// the thread is remembered and advanced again on the next slot release (`take_held`), instead
-/// of waiting for a heartbeat reconcile.
-async fn send_step(st: &Arc<AppState>, sink: &Sink, id: &str, text: &str) -> Result<()> {
+/// next turn, so the planner refuses it while every worker slot is taken. That is not a failure:
+/// once the caller's claim is released (`undo`, so a retry can claim again), the thread is
+/// remembered and advanced again on the next slot release (`take_held`), instead of waiting for
+/// a heartbeat reconcile. Other refusals keep the old path (the heartbeat).
+async fn send_step(st: &Arc<AppState>, sink: &Sink, id: &str, text: &str, undo: impl FnOnce()) -> Result<()> {
+    // Ask the planner first: a refused send still leaves a failed copy of the message in the
+    // thread, and a parked step may be retried on several releases before a slot is free.
+    let thread = st.store.thread(id)?;
+    if crate::orchestration::dispatch::hold(st, &thread)?.as_deref() == Some("parallel_limit") {
+        undo();
+        hold(st, sink, id);
+        let blocked = json!([{"id": id, "reason": "parallel_limit"}]).to_string();
+        return Err(crate::orchestration::dispatch::Held(blocked).into());
+    }
     let sent = super::send(st.clone(), sink.clone(), id, text, "Council").await;
     if let Err(e) = &sent {
-        if held_by_planner(e) {
+        undo();
+        if slot_hold(e, id) {
             hold(st, sink, id);
         }
     }
     sent
+}
+
+/// The planner refused this thread only because every worker slot was taken.
+fn slot_hold(e: &anyhow::Error, id: &str) -> bool {
+    e.chain().filter_map(|c| c.downcast_ref::<crate::orchestration::dispatch::Held>()).any(|h| {
+        serde_json::from_str::<Value>(&h.0).ok().and_then(|v| {
+            v.as_array()?.iter().find(|b| b["id"] == id).map(|b| b["reason"] == "parallel_limit")
+        }).unwrap_or(false)
+    })
 }
 
 /// Remember a held thread for the next slot release. A slot that freed between the planner's
@@ -486,10 +508,6 @@ fn hold(st: &Arc<AppState>, sink: &Sink, id: &str) {
 pub(crate) struct Held {
     waiting: std::collections::HashSet<String>,
     retried: std::collections::HashSet<String>,
-}
-
-fn held_by_planner(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.is::<crate::orchestration::dispatch::Held>())
 }
 
 /// Threads whose handoff message waited for a slot, to advance now that one is free.
@@ -526,7 +544,7 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
         return;
     }
     if let Err(e) = advance_worker(st, sink, &t).await {
-        if held_by_planner(&e) {
+        if slot_hold(&e, &t.id) {
             eprintln!("council: autonomous handoff for thread {} waits for a free worker slot", t.number);
         } else {
             eprintln!("council: autonomous handoff for thread {} skipped: {e:#}", t.number);
@@ -554,10 +572,7 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                     return Ok(());
                 };
                 let text = "Your turn ended with uncommitted changes. Commit the finished work on this branch (or discard what doesn't belong) so Council can send it for independent review.";
-                if let Err(e) = send_step(st, sink, &t.id, text).await {
-                    release(st, &t.id, &head, "commit");
-                    return Err(e);
-                }
+                send_step(st, sink, &t.id, text, || release(st, &t.id, &head, "commit")).await?;
                 complete(st, &t.id, &head, "commit");
             } else if answered_without_change(st, t, &head, "commit") {
                 return escalate(st, sink, t, &head, "it still has uncommitted changes after being asked to commit them").await;
@@ -581,11 +596,25 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 .filter(|c| c.sha == head && c.action.starts_with("review:") && c.live(now_ms()))
                 .map(|c| c.action)
                 .collect();
+            // Another pass (a status event, a heartbeat) claimed a reviewer slot since these facts
+            // were read, so the live claim count changed. The next pass decides on current facts.
+            if taken.len() != f.reviewers {
+                return Ok(());
+            }
             let mut slots = (1..).map(|n| format!("review:{n}")).filter(|a| !taken.contains(a));
             for account in accounts {
                 let action = slots.next().context("No review slot")?;
                 if !claim(st, &t.id, &head, &action, None)? {
                     continue;
+                }
+                // Another pass is still launching a reviewer in a live slot. The thread it may have
+                // created is not an orphan yet: adopting it here would count one reviewer twice.
+                let launching = history(st, &t.id)?
+                    .into_iter()
+                    .any(|c| c.sha == head && c.action.starts_with("review:") && c.action != action && !c.completed && c.live(now_ms()));
+                if launching {
+                    release(st, &t.id, &head, &action);
+                    return Ok(());
                 }
                 // A launch that got as far as creating its reviewer before an exit is adopted,
                 // never started twice.
@@ -632,10 +661,7 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 for finding in &findings {
                     text.push_str(&format!("\n- {finding}"));
                 }
-                if let Err(e) = send_step(st, sink, &t.id, &text).await {
-                    release(st, &t.id, &head, "correct");
-                    return Err(e);
-                }
+                send_step(st, sink, &t.id, &text, || release(st, &t.id, &head, "correct")).await?;
                 complete(st, &t.id, &head, "correct");
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" failed review at {}. Council sent the findings back for correction.", t.number, t.title, &head[..8])).await;
             } else if answered_without_change(st, t, &head, "correct") {
@@ -822,9 +848,7 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
             return;
         };
         let text = "You haven't recorded a verdict yet. Call record_review now with the worker id, the exact expected_sha you inspected, passed true or false, and a summary of your checks and findings.";
-        if send_step(st, sink, &r.id, text).await.is_err() {
-            release(st, &r.id, "", "remind");
-        } else {
+        if send_step(st, sink, &r.id, text, || release(st, &r.id, "", "remind")).await.is_ok() {
             complete(st, &r.id, "", "remind");
         }
     } else if completed_at(st, &r.id, "", "remind").is_some_and(|at| r.updated_at.is_some_and(|u| u > at))
@@ -1069,6 +1093,20 @@ mod tests {
         assert!(crashed(&t, 1_000_000 + 60_000, 1_000_000 + RESUME_WINDOW_MS + 1), "a resume sequence under way continues");
         t.status = "stopped".into();
         assert!(!crashed(&t, 0, 1_000_000), "a stopped worker is never resumed");
+    }
+
+    #[test]
+    fn a_resume_cut_off_by_an_exit_keeps_its_attempt_number() {
+        let st = state();
+        assert!(claim(&st, "w", "h", "resume:1", None).unwrap());
+        // Council exits before the restart: the attempt isn't spent, and nobody takes a second one.
+        let counted = |st: &AppState| history(st, "w").unwrap().iter().filter(|c| c.action.starts_with("resume:") && c.completed).count();
+        assert_eq!(counted(&st), 0);
+        assert!(!claim(&st, "w", "h", "resume:1", None).unwrap(), "a recent claim may still be running");
+        st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-?1", [STALE_CLAIM_MS + 1]).unwrap();
+        assert!(claim(&st, "w", "h", "resume:1", None).unwrap(), "then the same attempt is taken over");
+        complete(&st, "w", "h", "resume:1");
+        assert_eq!(counted(&st), 1);
     }
 
     #[test]

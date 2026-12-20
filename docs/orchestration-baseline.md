@@ -97,9 +97,10 @@ added slot contention, so those changes were not kept.
 started. A correction starts the worker's next turn, and the planner refuses it while every slot is
 busy (`dispatch::Held`). Autopilot released its claim and only the 30 s heartbeat reconcile would
 try again, so in Council each occurrence cost about 30 s. Now a handoff message (commit request,
-correction or reviewer reminder) that is held remembers its thread, and the next slot release
-advances it ahead of the queue. If a slot freed between the refusal and that note, it retries once
-straight away. `a_correction_held_by_a_full_pool_is_sent_when_a_slot_frees` reproduces it with
+correction or reviewer reminder) that the planner refuses only for lack of a slot
+(`parallel_limit`) remembers its thread, and the next local slot release advances it again. If a
+slot freed between the refusal and that note, it retries once straight away. Other refusals keep
+the heartbeat path. `a_correction_held_by_a_full_pool_is_sent_when_a_slot_frees` reproduces it with
 the heartbeat off: it fails 2 of 3 runs without the fix and passed 13 of 13 with it.
 
 Running workers seemed to exceed `max_workers` briefly (peak 4 or 5 of 3, `over_limit_ms` 60 to

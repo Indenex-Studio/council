@@ -17,6 +17,7 @@ mod launch;
 pub(crate) mod overflow;
 pub(crate) mod workspace;
 pub mod heartbeat;
+pub mod instructions;
 pub(crate) mod queue;
 mod recovery;
 pub(crate) mod queue_health;
@@ -25,6 +26,7 @@ pub use publication::{open_pr, review_gate};
 pub(crate) use publication::{local_completion_gate, publish_reviewed};
 pub mod routine;
 pub mod status;
+pub(crate) mod throughput;
 pub mod worker;
 mod review;
 use review::GITHUB_REVIEW;
@@ -362,6 +364,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
             "  For a GitHub review, use only Council's pinned GitHub reads above, even when running locally. Never fall back to shell commands or request network access for these reads.\n",
             "  For a local worktree review, inspect the diff from the merge base to the pinned head and read files at that exact commit.\n",
             "  Run only read-only checks against the reviewed snapshot. If required evidence is unavailable, report the gap and leave the review pending.\n",
+            "  To build or test the reviewed commit, call Council's `verify` tool with its full SHA as commit: it runs in Council's own clean checkout and reuses a passing result for exactly that tree.\n",
             "  Recheck both refs immediately before your verdict. If either moved, review again.\n",
             "  For a completed review, call `record_review` once with the target worker id, the reviewed head's full lowercase 40-character SHA as expected_sha, passed true/false and a short summary. For a failure, state exactly what must change.\n",
         ));
@@ -398,6 +401,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
             s.push_str("  3. Finish: share the final look as kind \"final\", get the code review, then call `request_visual_signoff` on the finished work. Your PR can only open after both.\n");
         }
     }
+    s.push_str("- Build, test and lint with Council's `verify` tool (e.g. command \"cargo test --lib\", dir \"src-tauri\") rather than running them in the shell: Council runs compilers one at a time on this computer, joins an identical run already in progress and reuses a passing result for the same files, so nobody waits behind duplicate builds.\n");
     s.push_str("- To read GitHub (pull requests, CI checks, Actions runs and their logs, releases, issues), use Council's github_* tools instead of `gh` or curl: they work without network access or approval.\n");
     s.push_str("- Scratch files go in $TMPDIR (your own temp folder; Council empties it when you finish), never straight into /tmp. If you create anything else outside your worktree, delete it before you finish.\n");
     // Only local launches prepare this folder; on a device there is none.
@@ -840,6 +844,8 @@ async fn dispatch_cloud_queue(st: &Arc<AppState>, sink: &Sink, queued: &Thread) 
     // checking capacity. Never repeat that external write on upgrade.
     let claim_issue = queued.started_at.is_none();
     let Some(thread) = st.store.claim_cloud_queue(id)? else { return Ok(()) };
+    // The claim moves the row to starting without a status change report.
+    throughput::observe(st, &thread, "queued", "starting");
     let result = launch_cloud_queue(st.clone(), sink.clone(), &thread, claim_issue).await;
     if let Err(e) = &result {
         let msg = format!("Cloud launch failed: {e:#}");
@@ -1298,6 +1304,13 @@ pub async fn send(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
 }
 
 pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String], expected_account: Option<&str>, send_id: Option<&str>) -> Result<()> {
+    send_marked(st, sink, thread_id, text, from, images, expected_account, send_id, None).await
+}
+
+/// As [send_with], with a marker appended to what the local CLI receives but not to the timeline.
+/// Durable instructions use it to recognize the CLI's echo (see `instructions`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_marked(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String], expected_account: Option<&str>, send_id: Option<&str>, marker: Option<&str>) -> Result<()> {
     let mut thread = st.store.thread(thread_id)?;
     if expected_account.is_some() && thread.account_id.as_deref() != expected_account {
         bail!("Worker account changed. Check the recipient before attaching images again.");
@@ -1339,6 +1352,7 @@ pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &st
     } else {
         let data = (!images.is_empty()).then(|| json!({"images": images}));
         if from == "Coordinator" { prompt.text = format!("[Coordinator]: {text}"); }
+        if let Some(m) = marker { prompt.text = format!("{}\n\n{m}", prompt.text); }
         let delivered = attempt.deliver(&st.store, &sink, thread_id, from, text, data.as_ref(),
             coordinator::enqueue(&st, &sink, &thread, prompt)).await?;
         if !delivered { return Ok(()); }

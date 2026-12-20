@@ -90,6 +90,7 @@
           <button class="item sub" class:active={app.view.kind === "project" && app.view.section === "group" && app.view.chat === g.id} onclick={() => (app.view = { kind: "project", id: p.id, section: "group", chat: g.id })} title={g.title}><span class="icon small">⁂</span> <span class="t">{g.title.replace(/^.*?: /, "") || "Group chat"}</span></button>
         {/each}
         {#if p.board}<button class="item sub" class:active={sec === "board"} onclick={() => (app.view = { kind: "project", id: p.id, section: "board" })}><span class="icon small">▦</span> Board</button>{/if}
+        <button class="item sub" class:active={sec === "orchestration"} onclick={() => (app.view = { kind: "project", id: p.id, section: "orchestration" })}><span class="icon small">⎇</span> Orchestration</button>
         <button class="item sub" class:active={sec === "parking"} onclick={() => (app.view = { kind: "project", id: p.id, section: "parking" })}><span class="icon small">🅿</span> <span class="grow">Parking lot</span>{#if projects.parkedCount[p.id]}<span class="count small">{projects.parkedCount[p.id]}</span>{/if}</button>
         <button class="item sub" class:active={sec === "knowledge"} onclick={() => (app.view = { kind: "project", id: p.id, section: "knowledge" })}><span class="icon small">✦</span> Knowledge</button>
         <button class="item sub" class:active={sec === "visuals"} onclick={() => (app.view = { kind: "project", id: p.id, section: "visuals" })}><span class="icon small">🖼</span> Visuals</button>

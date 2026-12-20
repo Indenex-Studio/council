@@ -503,6 +503,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
     }
     match t.kind.as_str() {
         "worker" => {
+            super::throughput::observe(st, &t, &ch.old, &ch.new);
             if matches!(ch.new.as_str(), "failed" | "idle" | "working" | "cloud_pending") {
                 let _ = crate::optimization::admission::observe(st, &t);
             }
