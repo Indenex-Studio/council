@@ -16,6 +16,7 @@
 //! Studio pins for the unchanged modules and reference contracts
 //! - T200 discovery.rs af7f8bc56c54c121db3165ae45f3e5464674b0a8
 //! - T201 scheduler.rs ea4e360082447bb4020b0ced2e3ab5d67d93d10a
+//! - T202 evidence.rs 9860ec139f35c56f5e17843d5cb32c72f8b026c5
 //! - T203 metrics.rs 2031e3a13fc6bdb95cb13cd02ef39ca6876102c3
 //! - T199 docs/verification/v1 8190d326fa1348724210f754a79a8094839ee63b (shadow only)
 //! - T206 src/lib/optimization/types.ts a4395c6d75a31773cb975a8e094b5df8af950686
@@ -27,6 +28,8 @@ pub mod catalog;
 mod comparisons;
 /// T200 host API. The observation bridge uses only its pure refresh decision.
 pub mod discovery;
+/// T202 trust types and pure evaluator. Approval belongs to the host authority.
+pub mod evidence;
 mod metrics;
 /// Standalone host sampler. Snapshot composition never calls these entry points.
 pub mod resources;
