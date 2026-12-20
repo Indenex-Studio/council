@@ -79,14 +79,10 @@ again before opening the store. A remaining marker blocks startup, pending
 restore and sync. No recovery path is executed from the marker contents.
 An interruption just after publishing all files can still require inspection.
 
-**Manual recovery** — Keep Council closed. Preserve the current data and
-config roots, the previous data folder, pending checkout and both staging
-folders listed in the marker. Some files may still be in their original
-locations. Inspect the staged `previous`, `previous-sync` and `consumed`
-folders as applicable. Reconcile one consistent database, settings, media
-and backup state, including the sync base. Set aside any pending checkout
-to prevent replay. Only then archive the marker outside the data root.
-An older interruption predating this marker cannot be detected reliably.
+**Startup blocked?** Follow the [interrupted restore runbook](RECOVERY.md)
+to preserve both generations and check for replay risks. Leave the marker
+in place during diagnosis. An older interruption predating this marker
+cannot be detected reliably.
 
 No device power loss, Git checkout, settings serialization, full app
 startup or double filesystem failure is simulated. The
