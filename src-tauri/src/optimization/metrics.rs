@@ -27,6 +27,21 @@
 //! and after it. Effectiveness is caught / (caught + escaped). Missing counters
 //! and empty denominators yield null. No token, pricing or usage estimates.
 //! Use unique JSON keys. Windows cover the whole batch, including failed work.
+//!
+//! Verification v1 projection (audit only)
+//!
+//! After upstream schema validation and evaluation, pass one exchange as
+//! `json!({"kind":"simulated","verification_v1":{"plan":plan,"results":[result],"decision":decision}})`
+//! serialized to a string. Supply the kind separately from the wire documents.
+//! Use simulated for T199 examples. Never mix this envelope with task rows.
+//! plan.repository → project, integration_candidate → id, required_checks[].check_id
+//! → required. Each result contributes its check_id, literal outcome and duration_ms
+//! once to reported_checks and the outcome counts. The duration sum is reported
+//! check time only. decision is copied verbatim, including missing and invalidated.
+//! A reported pass does not establish reuse. Missing evidence in a decision does
+//! not establish a skipped execution. No planned selection, task outcome, attempts,
+//! compute, windows, model usage or costs are inferred. Both task summaries stay null.
+//! Limits per exchange are 64 requirements and 64 result records.
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -329,7 +344,70 @@ impl<'a> Stats<'a> {
     }
 }
 
-/// Aggregate up to 512 rows in 1 MiB. Each ID pairs one baseline with one
+// Check the join keys only. The verifier owns policy, validity and attestation.
+fn verification_report(kind: &Value, exchange: &Value) -> Result<Value> {
+    let kind = evidence_kind(kind)?;
+    let plan = &exchange["plan"];
+    let decision = &exchange["decision"];
+    let results = exchange["results"]
+        .as_array()
+        .filter(|v| v.len() <= 64)
+        .ok_or("invalid v1 results")?;
+    for doc in [plan, decision].into_iter().chain(results) {
+        if doc["schema_version"] != 1 {
+            return Err("expected verification v1");
+        }
+        for key in [
+            "repository",
+            "integration_candidate",
+            "source_revision",
+            "base_revision",
+            "policy_revision",
+        ] {
+            if label(&doc[key])? != label(&plan[key])? {
+                return Err("mixed v1 exchange");
+            }
+        }
+    }
+    let required = plan["required_checks"]
+        .as_array()
+        .filter(|v| v.len() <= 64)
+        .ok_or("invalid v1 requirements")?
+        .iter()
+        .map(|c| label(&c["check_id"]))
+        .collect::<Result<Vec<_>>>()?;
+    let mut checks = Vec::new();
+    let mut counts = BTreeMap::new();
+    let mut duration = 0_u64;
+    for result in results {
+        let check_id = label(&result["check_id"])?;
+        let outcome = label(&result["outcome"])?;
+        let ms = number(&result["duration_ms"])?;
+        duration += ms;
+        *counts.entry(outcome).or_insert(0_usize) += 1;
+        checks.push(json!({"check_id":check_id,"outcome":outcome,"duration_ms":ms}));
+    }
+    Ok(json!({
+        "kind":kind,"baseline":null,"candidate":null,"cohorts":[],
+        "insufficient_coverage":true,"compute_per_merge_savings_pct":null,"target_30_pct_met":false,
+        "verification_v1":{
+            "project":plan["repository"],"id":plan["integration_candidate"],"required":required,
+            "reported_checks":checks,"outcome_counts":counts,
+            "reported_duration_sum_ms":(!results.is_empty()).then_some(duration),
+            "decision":decision
+        }
+    }))
+}
+
+fn evidence_kind(v: &Value) -> Result<&str> {
+    let kind = label(v)?;
+    if !matches!(kind, "observed" | "projected" | "simulated") {
+        return Err("invalid evidence kind");
+    }
+    Ok(kind)
+}
+
+/// Aggregate one verification v1 exchange (see module docs) or up to 512 rows in 1 MiB. Each ID pairs one baseline with one
 /// candidate, with identical dimensions and requirements. Only matched pairs
 /// enter totals. Use "unknown" for missing matching dimensions to block
 /// a target claim. A complete batch with at least two matched merges is the
@@ -340,6 +418,12 @@ pub fn aggregate(input: &str) -> Result<Value> {
         return Err("batch too large");
     }
     let request: Value = serde_json::from_str(input).map_err(|_| "invalid JSON")?;
+    if let Some(exchange) = request.get("verification_v1") {
+        if request.as_object().map(|o| o.len()) != Some(2) {
+            return Err("expected kind and verification_v1 only");
+        }
+        return verification_report(&request["kind"], exchange);
+    }
     let bw = number(&request["baseline_window_ms"])?;
     let cw = number(&request["candidate_window_ms"])?;
     if bw == 0 || cw == 0 {
@@ -349,10 +433,7 @@ pub fn aggregate(input: &str) -> Result<Value> {
         .as_array()
         .filter(|a| (1..=512).contains(&a.len()))
         .ok_or("invalid row count")?;
-    let kind = label(&rows[0]["kind"])?;
-    if !matches!(kind, "observed" | "projected" | "simulated") {
-        return Err("invalid evidence kind");
-    }
+    let kind = evidence_kind(&rows[0]["kind"])?;
     let mut pairs = BTreeMap::new();
     for v in rows {
         if v["kind"] != kind {
@@ -518,6 +599,128 @@ pub fn aggregate(input: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Verbatim docs/verification/v1/examples/{plan,result,decision}.json
+    // from Studio 34b3b5a9440ffba50761a0fc9e416a100e2837d1.
+    fn v1_fixture() -> Value {
+        let plan:Value=serde_json::from_str(r#"{
+  "schema_version": 1,
+  "repository": "example/project",
+  "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "integration_candidate": "cccccccccccccccccccccccccccccccccccccccc",
+  "policy_revision": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "required_checks": [
+    {
+      "check_id": "core.test",
+      "input_fingerprint": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "recipe_version": "1",
+      "platform": "linux-x86_64",
+      "dependencies": [],
+      "required_artifacts": [],
+      "selection_reason": "Core source changed"
+    }
+  ],
+  "exclusions": []
+}
+"#).unwrap();
+        let result: Value = serde_json::from_str(
+            r#"{
+  "schema_version": 1,
+  "repository": "example/project",
+  "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "integration_candidate": "cccccccccccccccccccccccccccccccccccccccc",
+  "policy_revision": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "check_id": "core.test",
+  "input_fingerprint": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "recipe_version": "1",
+  "platform": "linux-x86_64",
+  "actual_inputs": {
+    "source_tree": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "dependencies": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "environment": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "toolchain": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "flags": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "recipe": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "provenance": {
+    "executor": "fixture",
+    "run_id": "run-1"
+  },
+  "outcome": "passed",
+  "artifacts": [],
+  "duration_ms": 120,
+  "completed_at": "2026-12-19T10:00:00Z",
+  "valid_until": "2026-12-19T11:00:00Z",
+  "failure": null
+}
+"#,
+        )
+        .unwrap();
+        let decision: Value = serde_json::from_str(
+            r#"{
+  "schema_version": 1,
+  "repository": "example/project",
+  "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "integration_candidate": "cccccccccccccccccccccccccccccccccccccccc",
+  "policy_revision": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "status": "requires_verification",
+  "reasons": [
+    "No independent executor attestation"
+  ],
+  "reused": [],
+  "invalidated": [],
+  "missing": [
+    "core.test"
+  ]
+}
+"#,
+        )
+        .unwrap();
+        json!({"kind":"simulated","verification_v1":{"plan":plan,"results":[result],"decision":decision}})
+    }
+
+    #[test]
+    fn pinned_v1_exchange_reports_only_supplied_evidence() {
+        let input = v1_fixture();
+        let exchange = &input["verification_v1"];
+        let r = report(&input);
+        let audit = &r["verification_v1"];
+        assert_eq!(r["kind"], "simulated");
+        assert_eq!(audit["project"], "example/project");
+        assert_eq!(audit["id"], exchange["plan"]["integration_candidate"]);
+        assert_eq!(audit["required"], json!(["core.test"]));
+        assert_eq!(
+            audit["reported_checks"],
+            json!([{"check_id":"core.test","outcome":"passed","duration_ms":120}])
+        );
+        assert_eq!(audit["outcome_counts"], json!({"passed":1}));
+        assert_eq!(audit["reported_duration_sum_ms"], 120);
+        assert_eq!(audit["decision"], exchange["decision"]);
+        assert_eq!(audit["decision"]["status"], "requires_verification");
+        assert_eq!(audit["decision"]["missing"], json!(["core.test"]));
+        assert_eq!(r["insufficient_coverage"], true);
+        assert_eq!(r["target_30_pct_met"], false);
+        assert_eq!(r["cohorts"], json!([]));
+        for key in ["candidate", "baseline", "compute_per_merge_savings_pct"] {
+            assert_eq!(r.get(key), Some(&Value::Null));
+        }
+    }
+
+    #[test]
+    fn v1_rejects_mixed_inputs_and_preserves_absence() {
+        let mut v = v1_fixture();
+        v["rows"] = json!([]);
+        assert!(aggregate(&v.to_string()).is_err());
+        v.as_object_mut().unwrap().remove("rows");
+        v["verification_v1"]["results"][0]["source_revision"] =
+            json!("dddddddddddddddddddddddddddddddddddddddd");
+        assert_eq!(aggregate(&v.to_string()), Err("mixed v1 exchange"));
+        v["verification_v1"]["results"] = json!([]);
+        assert!(report(&v)["verification_v1"]["reported_duration_sum_ms"].is_null());
+    }
 
     fn batch(n: usize) -> Value {
         let mut rows = Vec::new();

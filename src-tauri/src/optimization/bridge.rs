@@ -226,6 +226,11 @@ fn throughput(project: &Project<'_>) -> Option<(Throughput, Throughput)> {
         .observed_metrics
         .filter(|s| s.len() <= MAX_BATCH_BYTES)?;
     let batch: Value = serde_json::from_str(input).ok()?;
+    // T203's verification exchange is a separate audit. Even a mixed envelope
+    // with otherwise valid task rows cannot contribute to dashboard rates.
+    if batch.get("verification_v1").is_some() {
+        return None;
+    }
     let rows = batch["rows"].as_array()?;
     if batch["compare_models"] == true
         || rows.iter().any(|row| {

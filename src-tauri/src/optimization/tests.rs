@@ -170,8 +170,28 @@ fn mixed_project_replay_matches_t206_fixture_and_rolls_back() {
             critical_path_ms: 10,
             ..job("private-b", B)
         },
+        Job {
+            state: State::Held,
+            ..job("private-dependency", A)
+        },
     ];
-    input.simulation = Some(simulation(&jobs));
+    // Account for the running reasoning worker as well as both queued A jobs.
+    let leases = [Lease {
+        id: "private-running",
+        request: Request {
+            needs: Resources {
+                cpu_millis: 500,
+                ..Default::default()
+            },
+            ..jobs[0].request
+        },
+        expires_ms: NOW + 1_000,
+        interrupted: false,
+    }];
+    input.simulation = Some(Simulation {
+        leases: &leases,
+        ..simulation(&jobs)
+    });
     let mut replay = render(&input);
     let expected: Value =
         serde_json::from_str(include_str!("mixed-project.snapshot.json")).unwrap();
@@ -356,6 +376,45 @@ fn repeated_task_ids_are_local_and_a_bad_batch_cannot_poison_its_neighbor() {
 }
 
 #[test]
+fn verification_v1_is_a_private_audit_even_alongside_valid_task_rows() {
+    // T203 checks only the join fields. Even a joined "ready" report cannot
+    // mint task outcomes, publish decision text or override host evidence.
+    let binding = json!({
+        "schema_version": 1, "repository": A, "integration_candidate": "private-candidate",
+        "source_revision": "private-head", "base_revision": "private-base",
+        "policy_revision": "private-policy"
+    });
+    let mut plan = binding.clone();
+    plan["required_checks"] = json!([{"check_id":"private-check"}]);
+    let mut result = binding.clone();
+    result["check_id"] = json!("private-check");
+    result["outcome"] = json!("passed");
+    result["duration_ms"] = json!(120);
+    let mut decision = binding;
+    decision["status"] = json!("ready");
+    decision["reasons"] = json!(["private-reason"]);
+    let exchange = json!({"plan":plan, "results":[result], "decision":decision});
+    let audit = json!({"kind":"observed","verification_v1":exchange}).to_string();
+    let report = metrics::aggregate(&audit).unwrap();
+    assert_eq!(report["verification_v1"]["reported_duration_sum_ms"], 120);
+    assert!(report["candidate"].is_null());
+    let mut mixed = batch(A);
+    mixed["verification_v1"] = exchange;
+
+    let observe = |observed_metrics: Option<&str>| {
+        render(&host(&[Project {
+            observed_metrics,
+            evidence: Some(EvidenceHealth::Missing),
+            ..project(A, 1)
+        }]))
+    };
+    let expected = observe(None);
+    assert_eq!(expected["projects"][0]["evidence"]["health"], "missing");
+    assert_eq!(observe(Some(&audit)), expected);
+    assert_eq!(observe(Some(&mixed.to_string())), expected);
+}
+
+#[test]
 fn hypothetical_sharing_is_project_local_and_leader_ids_stay_private() {
     let projects = [project(A, 1), project(B, 2)];
     let verify = |id, key| Job {
@@ -448,7 +507,12 @@ fn incomplete_recovery_or_excess_input_suppresses_the_whole_simulation() {
 #[test]
 fn reject_ambiguous_or_unbounded_project_lists_instead_of_truncating() {
     assert!(snapshot(&host(&[project(A, 1), project(A, 2)])).is_none());
-    assert!(snapshot(&host(&[project(A, 1), project(B, 1)])).is_none());
+    // An unavailable snapshot serializes as the null branch of T206's prop.
+    let ambiguous = [project(A, 1), project(B, 1)];
+    assert_eq!(
+        serde_json::to_value(snapshot(&host(&ambiguous))).unwrap(),
+        Value::Null
+    );
     let keys: Vec<_> = (0..33).map(|i| format!("private-{i}")).collect();
     let projects: Vec<_> = keys
         .iter()

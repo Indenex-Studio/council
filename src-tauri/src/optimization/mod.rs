@@ -9,10 +9,11 @@
 //! 256 pressure samples, 32 devices and 32 providers. Keys are at most 128 bytes.
 //!
 //! Studio pins for the unchanged modules and reference contracts
-//! - T201 scheduler.rs c2165ca86de23d4c6f6d183e8a3b1b050bcc0f37
-//! - T203 metrics.rs 448f08d2f6e0b01608052ab916e96c9794621d79
+//! - T201 scheduler.rs ea4e360082447bb4020b0ced2e3ab5d67d93d10a
+//! - T203 metrics.rs 2031e3a13fc6bdb95cb13cd02ef39ca6876102c3
 //! - T199 docs/verification/v1 34b3b5a9440ffba50761a0fc9e416a100e2837d1 (reference)
 //! - T206 src/lib/optimization/types.ts a4395c6d75a31773cb975a8e094b5df8af950686
+//! - T206 Dashboard.svelte and unchanged types.ts c2f093128ab7ce492992205745a4829f5f612183
 
 mod bridge;
 mod metrics;
@@ -55,7 +56,8 @@ pub struct Project<'a> {
     pub evidence: Option<EvidenceHealth>,
     /// T203 request for this project only, with observed baseline and recent
     /// candidate windows. Serialize with unique keys. The host authenticates
-    /// provenance and model confirmations.
+    /// provenance and model confirmations. Verification v1 exchanges are
+    /// audit-only and cannot supply task metrics or an evidence assessment.
     pub observed_metrics: Option<&'a str>,
 }
 
