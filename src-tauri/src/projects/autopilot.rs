@@ -1198,9 +1198,23 @@ pub(crate) struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut b = self.st.slot_waiters.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(i) = b.granted.iter().position(|x| x == &self.id) {
-            b.granted.remove(i);
+        let unused = {
+            let mut b = self.st.slot_waiters.lock().unwrap_or_else(|p| p.into_inner());
+            match b.granted.iter().position(|x| x == &self.id) {
+                Some(i) => {
+                    b.granted.remove(i);
+                    still_waiting(&self.st, &self.id)
+                }
+                None => false,
+            }
+        };
+        // The turn didn't start (its send failed or was held), so no release will follow: hand
+        // the slot to the next waiter or queued worker now.
+        if unused {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let st = self.st.clone();
+                rt.spawn(async move { super::queue::start_queued(&st, &st.sink()).await });
+            }
         }
     }
 }
@@ -1211,13 +1225,16 @@ impl Drop for Slot {
 /// before starting anything new (`run_waiting`). Returns the slot to hold until the turn starts,
 /// or None to wait.
 ///
-/// Checked and granted under the worker registry lock, the lock queue registration checks
-/// eligibility under, so a grant and a queued start can't both take the last slot.
+/// Checked and granted under the queue lock (held by a new start from its capacity check to its
+/// registration) and the worker registry lock (held by queue registration's eligibility check),
+/// so a grant and a new or queued start can't both take the last slot.
 async fn take_slot(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Option<Slot> {
     if t.cloud {
         // Cloud turns use no local slot; nothing to reserve.
         return Some(Slot { st: st.clone(), id: String::new() });
     }
+    // The queue lock first: a new start checks capacity under it and keeps it until registered.
+    let queue = st.queue_lock.lock().await;
     let registry = st.workers.lock().await;
     let max = st.settings().max_workers as usize;
     let running = coordinator::running_workers(st, Some(&t.id));
@@ -1237,6 +1254,7 @@ async fn take_slot(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Option<Slot> 
     }
     drop(b);
     drop(registry);
+    drop(queue);
     if first {
         super::note(st, sink, &t.id, "Every local worker slot is busy (max workers). Council's next step for this worker waits for the next free slot, ahead of new work.");
     }
@@ -1318,5 +1336,26 @@ mod slot_tests {
         assert_eq!(reserved_slots(&st), 1, "only X waits now; Y counts as running");
         st.store.set_thread_status(&y.id, "done", None).unwrap();
         assert!(take_slot(&st, &sink, &x).await.is_some());
+    }
+
+    /// A new start holds the queue lock from its capacity check to its registration. A grant
+    /// waits for it, so the two can't both take the last slot.
+    #[tokio::test]
+    async fn a_grant_waits_for_a_new_start_in_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let h = super::super::autopilot_tests::host(root.path(), &root.path().join("c.db"), &root.path().join("claude"));
+        let st = h.st.clone();
+        let account = st.store.add_account(BackendKind::Claude, "a", Some(&root.path().join("acct"))).unwrap();
+        let project = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let x = st.store.create_thread(&project.id, "X", "task", "claude", &account.id, None, "read_only", "user").unwrap();
+        st.store.set_thread_status(&x.id, "idle", None).unwrap();
+        let x = st.store.thread(&x.id).unwrap();
+        let starting = st.queue_lock.lock().await;
+        let (st2, x2) = (st.clone(), x.clone());
+        let grant = tokio::spawn(async move { take_slot(&st2, &st2.sink(), &x2).await.is_some() });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!grant.is_finished(), "no grant while a start holds the queue lock");
+        drop(starting);
+        assert!(grant.await.unwrap());
     }
 }
