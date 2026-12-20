@@ -143,10 +143,7 @@ pub(crate) fn commit(
     if before.status == "done" && (proof.is_none() || phase.as_deref() == Some("done")) {
         return Ok(false);
     }
-    tx.execute(
-        "UPDATE optimization_notice SET current=0 WHERE worker=? AND current=1",
-        [&t.id],
-    )?;
+    notices::invalidate_outcome(tx, &t.id)?;
     let Some(phase) = phase else {
         return Ok(before.status != "done");
     };

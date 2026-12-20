@@ -5,6 +5,7 @@ use crate::optimization::{admission, completion, notices};
 use crate::projects::{coordinator, heartbeat, StatusChange};
 use std::time::Instant;
 
+mod delivery_receipts;
 mod review_delivery;
 
 fn host(root: &Path) -> (Arc<AppState>, [String; 2], Account) {
@@ -285,6 +286,7 @@ async fn proof_guard_rolls_back_result_and_rejects_changed_input() {
     assert_eq!(state(), ("uncertain".into(), 0));
     assert!(notices::take(&st, &st.sink(), &c)
         .unwrap()
+        .prompt
         .contains("output verification"));
     // Even an immediately submitted worker must see the outstanding hold.
     let later = dependent(&st, &st.store.thread(&parent).unwrap()).await;
@@ -628,7 +630,7 @@ async fn crash_after_send_right_is_never_a_retry() {
     admission::recover(&restarted).unwrap();
     admission::recover(&restarted).unwrap();
     let batch = notices::take(&restarted, &restarted.sink(), &c).unwrap();
-    assert!(batch.contains("uncertain delivery"));
+    assert!(batch.prompt.contains("uncertain delivery"));
     assert!(!notices::pending(&restarted, &projects[0]));
     subscription::set(
         &restarted.store,
@@ -950,7 +952,7 @@ async fn journal_ack_is_bounded_and_rolls_back_with_the_coordinator_note() {
         .unwrap();
     for (size, through) in [(32, 32), (1, 33)] {
         let note = notices::take(&st, &st.sink(), &c).unwrap();
-        assert_eq!(note.matches("failed").count(), size);
+        assert_eq!(note.prompt.matches("failed").count(), size);
         assert_eq!(consumed(), through);
         let pending: i64 = st
             .store
@@ -1129,7 +1131,7 @@ async fn interrupted_cloud_keeps_conflicting_work_reserved() {
     admission::recover(&st).unwrap();
     assert!(!admission::claim(&st, &conflict).unwrap());
     let batch = notices::take(&st, &st.sink(), &c).unwrap();
-    assert_eq!(batch.matches("failed").count(), 1);
+    assert_eq!(batch.prompt.matches("failed").count(), 1);
     assert!(!notices::pending(&st, &projects[0]));
     assert_eq!(st.store.thread(&conflict.id).unwrap().status, "queued");
 }

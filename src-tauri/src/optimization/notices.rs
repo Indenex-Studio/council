@@ -3,7 +3,7 @@
 use super::{admission, handoff as h};
 use crate::{
     chats::Sink,
-    projects::worker,
+    projects::{delivery_notices as delivery, worker},
     state::AppState,
     store::{Store, Thread},
 };
@@ -34,6 +34,18 @@ pub(crate) fn configure(store: &Store, enabled: bool) -> Result<()> {
                 UPDATE optimization_cursor SET wake_through=high WHERE high>consumed;")?;
         }
         tx.execute_batch("CREATE INDEX IF NOT EXISTS optimization_pending ON optimization_cursor(project) WHERE wake_through IS NOT NULL")?;
+        delivery::configure(&tx)?;
+        // T220 allocates high and inserts the observation together. This
+        // host also needs a durable wake for delivery-only and retry pages.
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS optimization_delivery_wake
+             AFTER INSERT ON optimization_notice WHEN NEW.status='unpublished'
+             BEGIN
+               UPDATE optimization_cursor SET wake_through=NEW.seq
+               WHERE project=NEW.project AND owner=NEW.owner AND high=NEW.seq;
+               SELECT CASE WHEN changes()!=1 THEN RAISE(ABORT,'Delivery cursor changed') END;
+             END;",
+        )?;
         tx.commit()?;
     }
     store.handoffs.store(enabled, Ordering::Release);
@@ -94,6 +106,36 @@ pub(crate) fn identity(tx: &rusqlite::Connection, t: &Thread) -> Result<(String,
     Ok((revision, attempt))
 }
 
+/// The Git reads are complete. Recheck the same assignment while holding
+/// the writer lock. The caller wakes the seat after the project scan.
+pub(crate) fn record_delivery(
+    st: &AppState,
+    t: &Thread,
+    summary: Option<&str>,
+    snapshot: Option<&str>,
+) -> Result<bool> {
+    if !enabled(st) || !delivery::eligible(t) {
+        return Ok(false);
+    }
+    let mut db = st.store.conn();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if Store::thread_in(&tx, &t.id).optional()?.as_ref() != Some(t) {
+        return Ok(false);
+    }
+    let (revision, attempt) = identity(&tx, t)?;
+    let changed = delivery::observe(&tx, t, &revision, attempt, summary, snapshot)?;
+    tx.commit()?;
+    Ok(changed)
+}
+
+pub(super) fn invalidate_outcome(tx: &Transaction<'_>, worker: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE optimization_notice SET current=0 WHERE worker=? AND current=1 AND status<>?",
+        params![worker, delivery::STATUS],
+    )?;
+    Ok(())
+}
+
 /// Runs inside the generation-checked source write. Plain idle (including
 /// startup, an interruption or a passive cloud restore) is never a result.
 pub(crate) fn capture(tx: &Transaction<'_>, t: &Thread, turn: Option<&str>) -> Result<()> {
@@ -102,10 +144,7 @@ pub(crate) fn capture(tx: &Transaction<'_>, t: &Thread, turn: Option<&str>) -> R
     if !t.cloud && t.status == "stopped" {
         return Ok(());
     }
-    tx.execute(
-        "UPDATE optimization_notice SET current=0 WHERE worker=? AND current=1",
-        [&t.id],
-    )?;
+    invalidate_outcome(tx, &t.id)?;
 
     if !(matches!(t.status.as_str(), "failed" | "usage_limit")
         || t.status == "idle" && turn.is_some())
@@ -125,8 +164,8 @@ pub(super) fn interrupted(
         && matches!(t.status.as_str(), "queued" | "stopped" | "failed")
         && identity(&tx, &t)? == (a.input_revision.clone(), a.generation)
         && !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM optimization_notice WHERE worker=? AND current=1)",
-            [&a.id],
+            "SELECT EXISTS(SELECT 1 FROM optimization_notice WHERE worker=? AND current=1 AND status<>?)",
+            params![a.id, delivery::STATUS],
             |r| r.get::<_, bool>(0),
         )?
     {
@@ -253,10 +292,28 @@ pub(super) fn append(tx: &Transaction<'_>, t: &Thread, turn: Option<&str>) -> Re
     Ok(())
 }
 
+/// A one-use receipt for the current attempt. Dropping it after acceptance
+/// or an ambiguous send leaves the observations consumed.
+pub(crate) struct Dispatch {
+    pub(crate) prompt: String,
+    item: Option<String>,
+    delivery: delivery::Batch,
+}
+
+impl Dispatch {
+    pub(crate) fn known_unsent(self, st: &AppState) -> Result<()> {
+        let mut db = st.store.conn();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.delivery.known_unsent(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 /// Consume and persist one coalesced timeline item in the same transaction.
 /// There is no gap between cursor advancement and durable consumption. An
 /// ambiguous later channel send must not generate another coordinator turn.
-fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
+fn consume(st: &AppState, c: &Thread) -> Result<Option<Dispatch>> {
     let mut db = st.store.conn();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let valid: bool = tx.query_row(
@@ -269,6 +326,7 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
         return Ok(None);
     }
     let mut notes = vec![];
+    let mut delivery = delivery::Batch::default();
     let mut stmt = tx.prepare(
         "SELECT n.owner,seq,worker,generation,turn,status,revision,attempt,seat,recipient,current,
                 c.consumed,c.high,c.wake_through
@@ -312,7 +370,11 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
                 && row.get::<_, String>(8)? == c.id
                 && row.get::<_, Option<String>>(9)? == c.account_id
                 && t.generation == generation
-                && (t.status == status || (!t.cloud && t.status == "stopped" && status == "idle"))
+                && (if status == delivery::STATUS {
+                    delivery::eligible(t)
+                } else {
+                    t.status == status || (!t.cloud && t.status == "stopped" && status == "idle")
+                })
                 && t.project_id == c.project_id
                 && t.account_id.as_deref() == Some(&owner)
                 && t.kind == "worker"
@@ -323,6 +385,10 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
         let Some(t) = thread.as_ref().filter(|_| current) else {
             continue;
         };
+        if status == delivery::STATUS {
+            delivery.include(&tx, c, t, seq)?;
+            continue;
+        }
         let (task, event) = observation(t, seq, &revision, attempt, turn.as_deref(), &status);
         let Some(proposal) = h::inspect(task, event.key, event.signal) else {
             continue;
@@ -349,17 +415,20 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
     }
     drop(rows);
     drop(stmt);
+    notes.extend(delivery.fresh());
+    let mut prompt = String::new();
     let item = if notes.is_empty() {
         None
     } else {
         let id = uuid::Uuid::new_v4().to_string();
-        let text = format!("[Council] {}", notes.join("\n"));
+        prompt = format!("[Council] {}", notes.join("\n"));
         tx.execute(
             "INSERT INTO thread_items(id,thread_id,kind,label,text,created_at) VALUES(?,?,'note','Council',?,?)",
-            params![id,c.id,text,crate::store::now_ms()],
+            params![id,c.id,prompt,crate::store::now_ms()],
         )?;
         Some(id)
     };
+    delivery.bind(&tx, item.as_deref())?;
     // A rollback leaves the journal and its exact pending wake intact.
     for (owner, p) in cursors {
         let scope = h::Scope {
@@ -378,7 +447,13 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<String>> {
         )?;
     }
     tx.commit()?;
-    Ok(item)
+    if let Some(retry) = delivery.retry() {
+        if !prompt.is_empty() {
+            prompt.push('\n');
+        }
+        prompt.push_str(&retry);
+    }
+    Ok((!prompt.is_empty()).then_some(Dispatch { prompt, item, delivery }))
 }
 
 // Compare the original wake and both watermarks. A partial page retains
@@ -418,7 +493,7 @@ pub(super) fn advance(
     Ok(())
 }
 
-pub(crate) fn take(st: &AppState, sink: &Sink, c: &Thread) -> Option<String> {
+pub(crate) fn take(st: &AppState, sink: &Sink, c: &Thread) -> Option<Dispatch> {
     if !pending(st, &c.project_id) {
         return None;
     }
@@ -454,10 +529,11 @@ pub(crate) fn take(st: &AppState, sink: &Sink, c: &Thread) -> Option<String> {
             false,
         )
         .ok()?;
-    let id = consume(st, c).ok()??;
-    let item = st.store.item(&id).ok()?;
-    worker::emit_item(sink, &item);
-    Some(item.text)
+    let page = consume(st, c).ok()??;
+    if let Some(item) = page.item.as_deref().and_then(|id| st.store.item(id).ok()) {
+        worker::emit_item(sink, &item);
+    }
+    Some(page)
 }
 
 /// Delay only the chat notification, never queue admission. At most one

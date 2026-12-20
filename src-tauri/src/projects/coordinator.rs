@@ -275,25 +275,15 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     if notes.is_empty() && !notices::pending(st, &t.project_id) {
         return;
     }
+    let mut page = None;
     let started = async {
         let spec = super::worker_spec(st, &t).await?;
-        let mut messages = notes.clone();
-        if let Some(batch) = notices::take(st, sink, &t) {
-            messages.push(batch);
-        }
-        if messages.is_empty() { return Ok(()) }
-        for n in &notes {
-            let it = st.store.add_item(&t.id, "note", "Council", n, None, None, None)?;
-            emit_item(sink, &it);
-        }
-        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(messages.join("\n"))).await
+        page = notices::take(st, sink, &t);
+        let Some(prompt) = combined_prompt(&notes, &page) else { return Ok(()) };
+        super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(prompt)).await
     }
     .await;
-    if let Err(e) = started {
-        eprintln!("council: couldn't wake the coordinator: {e:#}");
-        // Keep the notes for next time.
-        st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(t.project_id.clone()).or_default().extend(notes);
-    }
+    finish_notes(st, sink, &t, notes, page, started);
 }
 
 async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
@@ -302,17 +292,43 @@ async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
     if !st.store.thread(&coordinator.id).is_ok_and(|t| t.generation == coordinator.generation && t.status == "idle") {
         return;
     }
-    let mut notes = take_notes(st, &coordinator.project_id);
-    for n in &notes {
-        if let Ok(it) = st.store.add_item(&coordinator.id, "note", "Council", n, None, None, None) {
+    let notes = take_notes(st, &coordinator.project_id);
+    let page = notices::take(st, sink, coordinator);
+    let Some(prompt) = combined_prompt(&notes, &page) else { return };
+    let sent = seat.send_for_generation(coordinator.generation, super::worker::Cmd::Send(prompt));
+    finish_notes(st, sink, coordinator, notes, page, sent);
+}
+
+fn combined_prompt(notes: &[String], page: &Option<notices::Dispatch>) -> Option<String> {
+    if notes.is_empty() && page.is_none() {
+        return None;
+    }
+    Some(notes.iter().chain(page.iter().map(|p| &p.prompt)).map(String::as_str).collect::<Vec<_>>().join("\n"))
+}
+
+// Both registration and channel send return errors only before acceptance.
+// Cancellation, a lost reply or a later process failure cannot prove rejection.
+fn finish_notes(st: &AppState, sink: &Sink, c: &Thread, mut notes: Vec<String>, page: Option<notices::Dispatch>, sent: Result<()>) {
+    if let Err(e) = sent {
+        eprintln!("council: couldn't wake the coordinator: {e:#}");
+        if let Some(page) = page {
+            if let Err(e) = page.known_unsent(st) {
+                eprintln!("council: couldn't requeue delivery notices: {e:#}");
+            }
+        }
+        if !notes.is_empty() {
+            let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+            let later = pending.entry(c.project_id.clone()).or_default();
+            notes.append(later);
+            *later = notes;
+        }
+        return;
+    }
+    // The durable page already has a receipt. Only ordinary notes need one.
+    for n in notes {
+        if let Ok(it) = st.store.add_item(&c.id, "note", "Council", &n, None, None, None) {
             emit_item(sink, &it);
         }
-    }
-    if let Some(batch) = notices::take(st, sink, coordinator) {
-        notes.push(batch);
-    }
-    if !notes.is_empty() {
-        let _ = seat.send_for_generation(coordinator.generation, super::worker::Cmd::Send(notes.join("\n")));
     }
 }
 

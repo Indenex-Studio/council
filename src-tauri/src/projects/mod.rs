@@ -3,6 +3,7 @@
 pub mod cloud;
 pub mod claude_cloud;
 pub mod coordinator;
+pub(crate) mod delivery_notices;
 pub mod files;
 pub mod git;
 pub mod heartbeat;
@@ -1754,7 +1755,7 @@ mod tests {
             let t = st.store.thread(id).unwrap();
             let warnings = st.store.items(id, None).unwrap().into_iter().filter(|i| i.text.starts_with("No new cloud progress")).count();
             assert_eq!(warnings, usize::from(n < 4));
-            assert!(heartbeat::findings(&[(t, None, 0)], now_ms(), 5).is_empty());
+            assert!(heartbeat::findings(&[(t, 0)], now_ms(), 5).is_empty());
         }
         // Resolve only the first rejected message. Other workers stay paused.
         std::fs::write(cwd.join("ready"), "").unwrap();
