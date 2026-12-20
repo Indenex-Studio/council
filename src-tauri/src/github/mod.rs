@@ -302,10 +302,8 @@ pub fn pr_body(backend: &str, issue: Option<i64>, closes: bool, summary: &str) -
 /// GitHub accepts a mutable branch, with no expected-SHA precondition on PR creation.
 /// Keep the PR a draft even after verification. Council never marks it ready.
 pub(crate) async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, base: &str, title: &str, body: &str, backend: &str, reviewed: &str, check: impl Fn() -> Result<()> + Sync) -> Result<String> {
-    enabled(st)?;
-    check_repo(repo)?;
     let lane = lane_label(backend);
-    publication::check_open_prs(st, repo, branch, base, None).await?;
+    let target = publication::DraftTarget::preflight(st, repo, branch, base).await?;
     if branch_head(st, repo, branch).await?.as_deref() != Some(reviewed) {
         bail!("Remote branch changed before label setup");
     }
@@ -316,11 +314,8 @@ pub(crate) async fn open_pr_for_pushed(st: &AppState, repo: &str, branch: &str, 
     }
     check()?;
     let out = gh(st, &a(&["pr", "create", "--draft", "--repo", repo, "--head", branch, "--base", base, "--title", title, "--body", body, "--label", &lane])).await?;
-    let url = out.lines().last().unwrap_or("").trim();
-    publication::check_open_prs(st, repo, branch, base, Some(url)).await?;
-    verify_pr(st, repo, branch, base, url, reviewed).await
-        .with_context(|| format!("Draft verification failed. Inspect {repo} on GitHub before retrying"))?;
-    Ok(url.into())
+    target.readback(st, reviewed, &out).await
+        .with_context(|| format!("Draft verification failed. Inspect {repo} on GitHub before retrying"))
 }
 
 pub(crate) fn check_pr_url(repo: &str, url: &str) -> Result<()> {

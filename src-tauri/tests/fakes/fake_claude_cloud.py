@@ -84,7 +84,7 @@ elif a[:2]==['api','repos/'+configured]:
 elif a[:2]==['api','user']:
     assert a[2:]==['--method','GET','--jq','.id']
     print(42)
-elif a[0]=='api' and a[1] in (f'repos/{configured}/pulls', f'repos/{canonical}/pulls'):
+elif a[:2]==['api',f'repos/{configured}/pulls']:
     assert a[2:7]==['--method','GET','-f','state=open','-f']
     assert a[8:]==['-f','per_page=2']
     (root/'queried').write_text(a[7])
@@ -101,7 +101,9 @@ elif a[0]=='api' and a[1] in (f'repos/{configured}/pulls', f'repos/{canonical}/p
             head=dict(repo=repo,ref=(root/'created').read_text(),sha=(root/'head').read_text()),
             base=dict(repo=repo,ref='main'))
         if (root/'race').read_text()=='duplicate':
-            print(json.dumps([pr,dict(pr,number=8,base=dict(repo=repo,ref='release'))]))
+            other = dict(pr,number=8,html_url=f'https://github.com/{canonical}/pull/8',
+                         base=dict(repo=repo,ref='release'))
+            print(json.dumps([pr,other]))
         else:
             print(json.dumps([pr]))
     else:
