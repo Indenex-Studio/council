@@ -244,10 +244,10 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
             let mut sent = prompt.clone();
             if t.kind == "coordinator" {
                 let mut notes = PendingNotes { st: &st, project: project_id, lines: take_notes(&st, project_id) };
-                if !notes.lines.is_empty() { sent.text = format!("{}\n\n{text}", notes.lines.join("\n")); }
+                if !notes.lines.is_empty() { sent.text = format!("{}\n\n{text}", joined(&notes.lines)); }
                 enqueue(&st, &sink, t, sent).await?;
                 for note in std::mem::take(&mut notes.lines) {
-                    if let Ok(it) = st.store.add_item(&t.id, "note", "Council", &note, None, None, None) {
+                    if let Ok(it) = st.store.add_item(&t.id, "note", "Council", &note.text, None, None, None) {
                         emit_item(&sink, &it);
                     }
                 }
@@ -269,11 +269,51 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
     Ok(())
 }
 
+/// One request a worker waits on. It stands for exactly this request in this run, not for whatever
+/// the worker happens to wait on later.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitingRequest {
+    pub thread_id: String,
+    pub generation: i64,
+    /// The approval's timeline item, or the `ask_user` decision.
+    pub id: String,
+    pub decision: bool,
+}
+
+impl WaitingRequest {
+    /// Does it still need an answer? An approval dies with its turn (its card expires) and its run; a
+    /// question can still be answered after the worker stopped.
+    fn open(&self, st: &AppState) -> bool {
+        if self.decision {
+            return st.store.decision(&self.id).is_ok_and(|d| d.thread_id == self.thread_id && d.answer.is_none());
+        }
+        st.store.thread(&self.thread_id).is_ok_and(|t| t.generation == self.generation && status::RUNNING.contains(&t.status.as_str()))
+            && st.store.item(&self.id).is_ok_and(|i| i.thread_id == self.thread_id && i.kind == "approval" && i.status.as_deref() == Some("open"))
+    }
+}
+
+/// A note held for the coordinator. One about a request is dropped if that was settled meanwhile.
+#[derive(Debug, Clone)]
+pub struct PendingNote {
+    text: String,
+    request: Option<WaitingRequest>,
+}
+
+impl PendingNote {
+    fn current(&self, st: &AppState) -> bool {
+        self.request.as_ref().is_none_or(|r| r.open(st))
+    }
+}
+
+fn joined(notes: &[PendingNote]) -> String {
+    notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n")
+}
+
 // A failed or cancelled enqueue returns the reserved notes ahead of newer ones.
 struct PendingNotes<'a> {
     st: &'a AppState,
     project: &'a str,
-    lines: Vec<String>,
+    lines: Vec<PendingNote>,
 }
 
 impl Drop for PendingNotes<'_> {
@@ -287,14 +327,27 @@ impl Drop for PendingNotes<'_> {
     }
 }
 
-fn take_notes(st: &AppState, project_id: &str) -> Vec<String> {
-    st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id).unwrap_or_default()
+/// The waiting notes, without those about requests that no longer need an answer.
+fn take_notes(st: &AppState, project_id: &str) -> Vec<PendingNote> {
+    let mut notes = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id).unwrap_or_default();
+    notes.retain(|n| n.current(st));
+    notes
 }
 
 /// Tell the coordinator something happened. Delivered now if it is idle, otherwise held until it is.
 pub async fn note(st: &Arc<AppState>, sink: &Sink, project_id: &str, text: String) {
+    hold_note(st, sink, project_id, PendingNote { text, request: None }).await;
+}
+
+async fn hold_note(st: &Arc<AppState>, sink: &Sink, project_id: &str, note: PendingNote) {
     let Ok(Some(c)) = st.store.seat_thread(project_id, "coordinator") else { return };
-    st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(project_id.to_string()).or_default().push(text);
+    {
+        let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+        let held = pending.entry(project_id.to_string()).or_default();
+        if note.request.is_none() || !held.iter().any(|n| n.request == note.request) {
+            held.push(note);
+        }
+    }
     if c.status == "idle" && super::is_running(st, &c.id).await {
         flush_notes(st, sink, &c).await;
     }
@@ -316,13 +369,15 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     if t.session_id.is_none() || st.settings().heartbeat_minutes == 0 || !matches!(t.status.as_str(), "idle" | "stopped") {
         return;
     }
-    let notes = take_notes(st, &t.project_id);
+    let mut notes = take_notes(st, &t.project_id);
     if notes.is_empty() && !notices::pending(st, &t.project_id) {
         return;
     }
     let mut page = None;
     let started = async {
         let spec = super::worker_spec(st, &t).await?;
+        // Preparing takes a while: a request may have been answered meanwhile.
+        notes.retain(|n| n.current(st));
         page = notices::take(st, sink, &t);
         let Some(prompt) = combined_prompt(&notes, &page) else { return Ok(()) };
         super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(prompt.into())).await
@@ -344,16 +399,16 @@ async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
     finish_notes(st, sink, coordinator, notes, page, sent);
 }
 
-fn combined_prompt(notes: &[String], page: &Option<notices::Dispatch>) -> Option<String> {
+fn combined_prompt(notes: &[PendingNote], page: &Option<notices::Dispatch>) -> Option<String> {
     if notes.is_empty() && page.is_none() {
         return None;
     }
-    Some(notes.iter().chain(page.iter().map(|p| &p.prompt)).map(String::as_str).collect::<Vec<_>>().join("\n"))
+    Some(notes.iter().map(|n| n.text.as_str()).chain(page.iter().map(|p| p.prompt.as_str())).collect::<Vec<_>>().join("\n"))
 }
 
 // Both registration and channel send return errors only before acceptance.
 // Cancellation, a lost reply or a later process failure cannot prove rejection.
-fn finish_notes(st: &AppState, sink: &Sink, c: &Thread, mut notes: Vec<String>, page: Option<notices::Dispatch>, sent: Result<()>) {
+fn finish_notes(st: &AppState, sink: &Sink, c: &Thread, mut notes: Vec<PendingNote>, page: Option<notices::Dispatch>, sent: Result<()>) {
     if let Err(e) = sent {
         eprintln!("council: couldn't wake the coordinator: {e:#}");
         if let Some(page) = page {
@@ -371,7 +426,7 @@ fn finish_notes(st: &AppState, sink: &Sink, c: &Thread, mut notes: Vec<String>, 
     }
     // The durable page already has a receipt. Only ordinary notes need one.
     for n in notes {
-        if let Ok(it) = st.store.add_item(&c.id, "note", "Council", &n, None, None, None) {
+        if let Ok(it) = st.store.add_item(&c.id, "note", "Council", &n.text, None, None, None) {
             emit_item(sink, &it);
         }
     }
@@ -391,9 +446,37 @@ fn last_said(st: &AppState, thread_id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The supervisor: reacts to every thread status change.
+/// A worker waits on this request: tell the coordinator and the user, unless it's settled already.
+async fn on_request(st: &Arc<AppState>, sink: &Sink, t: &Thread, r: &WaitingRequest) {
+    if t.kind != "worker" || !r.open(st) {
+        return;
+    }
+    let what = if r.decision {
+        let Ok(d) = st.store.decision(&r.id) else { return };
+        format!("is waiting for the user: {}", d.question.chars().take(200).collect::<String>())
+    } else {
+        let Ok(i) = st.store.item(&r.id) else { return };
+        let delegated = st.store.project(&t.project_id).map(|p| p.worker_tools.coordinator_approves).unwrap_or(false);
+        match approval_routine(t, &i) {
+            Some(cmd) if delegated => format!(
+                "asks to run `{cmd}`. This is routine (no push, delete, network or sudo), so you may decide: call approve_worker_request with worker {} and request \"{}\", allow true or false, and a short reason. Approve only what its task needs; the user can still answer it themselves.",
+                t.number, i.id
+            ),
+            None if delegated => format!("is waiting for the user: {} (not routine, so only the user can answer it)", i.text),
+            _ => format!("is waiting for the user: {}", i.text),
+        }
+    };
+    let text = format!("[Council] Thread {} \"{}\" {what}", t.number, t.title);
+    hold_note(st, sink, &t.project_id, PendingNote { text, request: Some(r.clone()) }).await;
+    notify_desktop(st, "Worker needs you", &format!("{}: {}", t.title, t.last_activity.clone().unwrap_or_default()));
+}
+
+/// The supervisor: reacts to every thread status change and to requests that need an answer.
 pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange) {
     let Ok(t) = st.store.thread(&ch.thread_id) else { return };
+    if let Some(r) = &ch.request {
+        return on_request(st, sink, &t, r).await;
+    }
     let was_running = status::RUNNING.contains(&ch.old.as_str());
     let is_running = status::RUNNING.contains(&ch.new.as_str());
     if was_running && ch.new == "idle" && (t.kind == "worker" || t.kind == "coordinator") && !t.cloud {
@@ -426,21 +509,6 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 }
                 "failed" => Some(format!("failed: {}", t.error.clone().unwrap_or_else(|| last_said(st, &t.id)))),
                 "usage_limit" => Some("hit its account's usage limit. Switch it to another account, or wait.".to_string()),
-                "waiting_for_you" if ch.old != "waiting_for_you" => {
-                    let open = st.store.items(&t.id, None).unwrap_or_default().into_iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open"));
-                    let delegated = st.store.project(&t.project_id).map(|p| p.worker_tools.coordinator_approves).unwrap_or(false);
-                    match open {
-                        Some(i) if delegated => match approval_routine(&t, &i) {
-                            Some(cmd) => Some(format!(
-                                "asks to run `{cmd}`. This is routine (no push, delete, network or sudo), so you may decide: call approve_worker_request with worker {} and request \"{}\", allow true or false, and a short reason. Approve only what its task needs; the user can still answer it themselves.",
-                                t.number, i.id
-                            )),
-                            None => Some(format!("is waiting for the user: {} (not routine, so only the user can answer it)", i.text)),
-                        },
-                        Some(i) => Some(format!("is waiting for the user: {}", i.text)),
-                        None => Some("is waiting for the user".into()),
-                    }
-                }
                 "stopped" if was_running => Some("was stopped.".into()),
                 _ => None,
             };
@@ -452,12 +520,11 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 } else {
                     note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" {w}", t.number, t.title)).await;
                 }
-                if matches!(ch.new.as_str(), "idle" | "failed" | "waiting_for_you" | "usage_limit") {
+                if matches!(ch.new.as_str(), "idle" | "failed" | "usage_limit") {
                     let head = match ch.new.as_str() {
                         "idle" if codex_cloud => "Codex turn completed",
                         "failed" if codex_cloud => "Codex cloud error",
                         "idle" => "Worker finished",
-                        "waiting_for_you" => "Worker needs you",
                         "usage_limit" => "Worker hit a usage limit",
                         _ => "Worker failed",
                     };
@@ -616,6 +683,146 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        st: Arc<AppState>,
+        sink: Sink,
+        project: String,
+        coordinator: String,
+        worker: Thread,
+        sent: tokio::sync::mpsc::UnboundedReceiver<super::super::worker::Cmd>,
+    }
+
+    /// A running worker, and a running coordinator whose messages land in `sent`.
+    async fn fixture() -> Fixture {
+        let (tmp, st, sink, _, p) = super::super::tests::setup(false);
+        st.settings.write().unwrap().notifications = false;
+        let c = st.store.create_thread_kind(&p.id, "Coordinator", "chat", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+        st.store.set_thread_status(&c.id, "idle", None).unwrap();
+        let w = st.store.create_thread(&p.id, "Fix", "task", "claude", "a", None, "read_only", "user").unwrap();
+        let worker = st.store.begin_local_run(&w.id, "a", w.generation).unwrap();
+        st.store.set_run_status(&w.id, worker.generation, "waiting_for_you", None).unwrap();
+        let (tx, sent) = tokio::sync::mpsc::unbounded_channel();
+        st.workers.lock().await.insert(c.id.clone(), super::super::worker::Registration::fixture(c.generation, tx));
+        Fixture { _tmp: tmp, st, sink, project: p.id, coordinator: c.id, worker, sent }
+    }
+
+    impl Fixture {
+        fn ask(&self, text: &str) -> WaitingRequest {
+            let data = json!({"tool": "Bash", "input": {"command": text}});
+            let i = self.st.store.add_item(&self.worker.id, "approval", "Bash", text, Some(&data), Some("open"), Some("r")).unwrap();
+            WaitingRequest { thread_id: self.worker.id.clone(), generation: self.worker.generation, id: i.id, decision: false }
+        }
+
+        async fn report(&self, r: &WaitingRequest) {
+            let status = "waiting_for_you".to_string();
+            on_status(&self.st, &self.sink, &super::super::StatusChange { thread_id: r.thread_id.clone(), old: status.clone(), new: status, request: Some(r.clone()) }).await;
+        }
+
+        fn coordinator_is(&self, status: &str) {
+            self.st.store.set_thread_status(&self.coordinator, status, None).unwrap();
+        }
+
+        async fn flush(&self) {
+            self.coordinator_is("idle");
+            flush_notes(&self.st, &self.sink, &self.st.store.thread(&self.coordinator).unwrap()).await;
+        }
+
+        fn delivered(&mut self) -> Vec<String> {
+            let mut out = vec![];
+            while let Ok(super::super::worker::Cmd::Send(p)) = self.sent.try_recv() {
+                out.extend(p.text.lines().map(String::from));
+            }
+            out
+        }
+    }
+
+    #[tokio::test]
+    async fn settled_requests_are_not_reported() {
+        let mut f = fixture().await;
+        // Settled before the supervisor looks, e.g. answered automatically.
+        for status in ["approved", "denied", "expired"] {
+            let r = f.ask("git push a");
+            f.st.store.update_item(&r.id, None, None, Some(status)).unwrap();
+            f.report(&r).await;
+        }
+        assert!(f.delivered().is_empty());
+        // Settled while the note is held for a busy coordinator; the other request still needs the user.
+        f.coordinator_is("working");
+        let (answered, open) = (f.ask("git push b"), f.ask("git push c"));
+        f.report(&answered).await;
+        f.report(&open).await;
+        assert!(f.delivered().is_empty());
+        f.st.store.update_item(&answered.id, None, None, Some("approved")).unwrap();
+        note(&f.st, &f.sink, &f.project, "[Council] other news".into()).await;
+        f.flush().await;
+        let got = f.delivered();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].ends_with("is waiting for the user: git push c"), "{got:?}");
+        assert_eq!(got[1], "[Council] other news");
+        let shown = f.st.store.items(&f.coordinator, None).unwrap();
+        assert_eq!(shown.iter().filter(|i| i.kind == "note").count(), 2, "the chat shows what was delivered");
+    }
+
+    #[tokio::test]
+    async fn a_restart_drops_the_old_run_but_reports_its_new_request() {
+        let mut f = fixture().await;
+        f.coordinator_is("working");
+        // A crash can leave the old card open; only the run tells them apart.
+        let old = f.ask("git push");
+        f.report(&old).await;
+        f.worker = f.st.store.begin_local_run(&f.worker.id, "a", f.worker.generation).unwrap();
+        f.st.store.set_run_status(&f.worker.id, f.worker.generation, "waiting_for_you", None).unwrap();
+        f.report(&old).await;
+        let new = f.ask("git push");
+        f.report(&new).await;
+        f.flush().await;
+        let got = f.delivered();
+        assert_eq!(got.len(), 1, "same text, but only the current run's request: {got:?}");
+        // A stopped worker waits for nothing.
+        f.st.store.set_run_status(&f.worker.id, f.worker.generation, "stopped", None).unwrap();
+        f.report(&new).await;
+        assert!(f.delivered().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_same_request_is_held_once_and_distinct_ones_are_kept() {
+        let mut f = fixture().await;
+        f.coordinator_is("working");
+        let (a, b) = (f.ask("git push"), f.ask("git push"));
+        for r in [&a, &a, &b, &a] {
+            f.report(r).await;
+        }
+        f.flush().await;
+        assert_eq!(f.delivered().len(), 2);
+        f.flush().await;
+        assert!(f.delivered().is_empty(), "delivered once");
+        // Reporting changes nothing about the requests themselves.
+        for r in [&a, &b] {
+            assert_eq!(f.st.store.item(&r.id).unwrap().status.as_deref(), Some("open"));
+        }
+    }
+
+    #[tokio::test]
+    async fn questions_are_reported_until_answered() {
+        let mut f = fixture().await;
+        f.coordinator_is("working");
+        let ask = |q: &str| {
+            let d = f.st.store.add_decision(&f.project, &f.worker.id, "Fix", q, &[], None).unwrap();
+            WaitingRequest { thread_id: f.worker.id.clone(), generation: f.worker.generation, id: d.id, decision: true }
+        };
+        let (answered, open) = (ask("Tabs?"), ask("Spaces?"));
+        f.report(&answered).await;
+        f.report(&open).await;
+        f.st.store.answer_decision(&answered.id, "Yes").unwrap();
+        // The question outlives the run: its answer is sent as a message.
+        f.st.store.set_run_status(&f.worker.id, f.worker.generation, "stopped", None).unwrap();
+        f.flush().await;
+        let got = f.delivered();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].ends_with("is waiting for the user: Spaces?"), "{got:?}");
+    }
 
     #[test]
     fn mentions() {

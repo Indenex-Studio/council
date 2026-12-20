@@ -897,6 +897,7 @@ async fn wait_answer(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, q
     if st.store.set_run_status(&g.thread_id, seat.generation, "waiting_for_you", None).unwrap_or(false) {
         emit(&sink, &g.thread_id, "status", json!({"status": "waiting_for_you", "generation": seat.generation, "project_id": seat.project_id}));
         projects::status_changed(st, &g.thread_id, &seat.status, "waiting_for_you");
+        projects::request_opened(st, projects::coordinator::WaitingRequest { thread_id: g.thread_id.clone(), generation: seat.generation, id: d.id.clone(), decision: true });
     }
     sink("decision", json!({"decision": d}));
     projects::coordinator::notify_desktop(st, if d.signoff_for.is_some() { "Council needs your visual sign-off" } else { "Council needs a decision" }, question);

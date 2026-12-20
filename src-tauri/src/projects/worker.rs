@@ -542,6 +542,10 @@ impl Ctx {
                     // Codex: the JSON-RPC id, kept in its original type.
                     BackendKind::Codex => serde_json::from_str(&id).unwrap_or(json!(id)),
                 };
+                // The CLI repeated a request that is still open: it already has a card and a note.
+                if self.approvals.values().any(|(r, i)| *r == req_id && *i == input) {
+                    return;
+                }
                 if let Some(it) = self.add("approval", &tool, &summary, Some(json!({"tool": tool, "input": input})), Some("open"), Some(&id)) {
                     self.approvals.insert(it.id.clone(), (req_id, input.clone()));
                     if self.st.store.thread(&self.thread_id).is_ok_and(|t| review_host::assigned(&t)) {
@@ -573,6 +577,9 @@ impl Ctx {
                         self.activity("Asked to change something itself; Council declined it (the coordinator delegates to workers)");
                     } else {
                         self.activity(&format!("Waiting for you: {summary}"));
+                        super::request_opened(&self.st, super::coordinator::WaitingRequest {
+                            thread_id: self.thread_id.clone(), generation: self.generation, id: it.id.clone(), decision: false,
+                        });
                     }
                 }
             }
@@ -605,10 +612,9 @@ impl Ctx {
                 self.add("error", &self.label.clone(), &message, None, None, None);
             }
             BackendEvent::TurnDone { ok, message, error, .. } => {
-                if !self.approvals.is_empty() {
-                    self.approvals.clear();
-                    let _ = self.st.store.close_open_approvals(&self.thread_id);
-                }
+                // Always, so "open" means this turn even if an earlier update of a card failed.
+                self.approvals.clear();
+                let _ = self.st.store.close_open_approvals(&self.thread_id);
                 if !ok && !self.interrupting {
                     let m = message.unwrap_or_else(|| "The turn failed".into());
                     self.add("error", &self.label.clone(), &m, Some(json!({"error": error})), None, None);
@@ -2291,6 +2297,46 @@ mod worker_tests {
         assert!(ctx.approvals.is_empty());
         assert_eq!(ctx.status, "working");
         assert!(st.settings().allowed_sites.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_requests_left_for_the_user_are_reported_once_each() {
+        let (state, thread, spec) = fixture();
+        let st = Arc::new(state);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *st.status_tx.lock().unwrap() = Some(tx);
+        let mut reported = || {
+            let mut ids = vec![];
+            while let Ok(ch) = rx.try_recv() { ids.extend(ch.request.map(|r| r.id)); }
+            ids
+        };
+        let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+        let ask = |ctx: &mut Ctx, id: &str, command: &str| ctx.apply(BackendEvent::ApprovalNeeded {
+            id: id.into(), tool: "Bash".into(), summary: command.into(), input: json!({"command": command}),
+        });
+        let open = || st.store.open_approvals().unwrap().into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+
+        st.settings.write().unwrap().auto_approve = "all".into();
+        ask(&mut ctx, "auto", "git push");
+        assert_eq!(ctx.status, "waiting_for_you");
+        assert!(reported().is_empty(), "Council answers this one itself");
+        ctx.apply(BackendEvent::TurnDone { ok: true, text: None, error: None, message: None });
+        assert!(open().is_empty());
+
+        st.settings.write().unwrap().auto_approve = "off".into();
+        ask(&mut ctx, "one", "git push");
+        ask(&mut ctx, "one", "git push");
+        assert_eq!(reported(), open(), "the saved request, once");
+        assert_eq!(open().len(), 1);
+        // Same command, new request, while already waiting.
+        ask(&mut ctx, "two", "git push");
+        assert_eq!(reported(), open()[1..]);
+        assert_eq!(open().len(), 2);
+
+        // A card that no longer has a live request still ends with its turn.
+        ctx.approvals.clear();
+        ctx.apply(BackendEvent::TurnDone { ok: true, text: None, error: None, message: None });
+        assert!(open().is_empty());
     }
 
     #[test]

@@ -42,6 +42,8 @@ pub struct StatusChange {
     pub thread_id: String,
     pub old: String,
     pub new: String,
+    /// Set when this reports a request only the user (or a delegated coordinator) can answer.
+    pub request: Option<coordinator::WaitingRequest>,
 }
 
 /// Report a status change to the supervisor (coordinator notes, the queue, notifications).
@@ -58,7 +60,16 @@ pub fn status_changed(st: &AppState, thread_id: &str, old: &str, new: &str) {
 /// `status_changed` without the cleanup, for a turn that ended while the CLI may already be in the next.
 fn report_status(st: &AppState, thread_id: &str, old: &str, new: &str) {
     if let Some(tx) = st.status_tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-        let _ = tx.send(StatusChange { thread_id: thread_id.into(), old: old.into(), new: new.into() });
+        let _ = tx.send(StatusChange { thread_id: thread_id.into(), old: old.into(), new: new.into(), request: None });
+    }
+}
+
+/// Report one saved request that needs an answer. Separate from the status change: a worker can ask
+/// again while it already waits, and requests Council answers by itself are never reported.
+pub fn request_opened(st: &AppState, request: coordinator::WaitingRequest) {
+    if let Some(tx) = st.status_tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        let status = "waiting_for_you".to_string();
+        let _ = tx.send(StatusChange { thread_id: request.thread_id.clone(), old: status.clone(), new: status, request: Some(request) });
     }
 }
 
