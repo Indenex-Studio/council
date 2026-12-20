@@ -36,6 +36,8 @@ pub mod evidence;
 mod metrics;
 /// Standalone host sampler. Snapshot composition never calls these entry points.
 pub mod resources;
+/// T208 projection for an authorized desktop capture. No store or IPC access.
+pub mod routing;
 mod scheduler;
 mod scheduling;
 

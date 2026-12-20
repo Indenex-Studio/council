@@ -6,6 +6,7 @@ import Settings from "../../views/Settings.svelte";
 // desktop_fixture_is_read_only_redacted_and_sampled_once checks the exact
 // serialized value against the production Rust adapter and in-memory SQLite.
 import fixture from "../../../src-tauri/src/optimization/desktop.snapshot.json";
+import routing from "../../../src-tauri/src/optimization/routing.snapshot.json";
 
 vi.hoisted(() => { Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true }); });
 vi.mock("@tauri-apps/api/core", async original => ({
@@ -58,6 +59,36 @@ it("renders exact desktop bridge observations only on request and expires withou
   vi.advanceTimersByTime(30_001);
   flushSync();
   expect(table("Project summary")).toBeNull();
+  expect(target.textContent).toContain("Snapshot expired");
+  expect(ipc).toHaveBeenCalledTimes(1);
+});
+
+it("shows the T208 model and shared account window until the original observation expires", async () => {
+  ipc.mockResolvedValueOnce(routing);
+  await refresh();
+  expect(cells("Providers")).toEqual(["Codex", "Account 4", "fixture-codex", expect.stringMatching(/^37\.5%.*Fresh/s)]);
+  expect(cells("Providers", 1)).toEqual(["Claude", "Account 5", "Unknown", "Not observed"]);
+  expect(target.textContent).toContain("five-hour account usage");
+  expect(target.innerHTML).not.toMatch(/private-|fixture-claude|requested_model/);
+  flushSync(() => button("Project 12").click());
+  expect(cells("Providers")[2]).toBe("fixture-codex");
+  vi.advanceTimersByTime(routing.provider_expires_at_ms - Date.now() - 1);
+  flushSync();
+  expect(table("Providers")).not.toBeNull();
+  vi.advanceTimersByTime(1);
+  flushSync();
+  expect(table("Providers")).toBeNull();
+  expect(ipc.mock.calls).toEqual([["optimization_snapshot"]]);
+});
+
+it("rejects a delayed T208 reply at the account reset even while the capture is fresh", async () => {
+  const reset = Date.now() + 150;
+  ipc.mockImplementationOnce(async () => {
+    vi.setSystemTime(reset);
+    return { ...routing, provider_expires_at_ms: reset };
+  });
+  await refresh();
+  expect(table("Providers")).toBeNull();
   expect(target.textContent).toContain("Snapshot expired");
   expect(ipc).toHaveBeenCalledTimes(1);
 });

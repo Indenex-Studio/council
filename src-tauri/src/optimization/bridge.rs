@@ -110,6 +110,9 @@ pub struct OptimizationSnapshot {
     projects: Vec<ProjectDiagnostics>,
     devices: Option<Vec<DeviceResources>>,
     providers: Option<Vec<ProviderUsage>>,
+    /// Optional desktop deadline for T208 observations, exclusive of the reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) provider_expires_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     verification: Option<Vec<comparisons::VerificationAggregate>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +232,7 @@ pub(super) fn snapshot_since(
         devices: devices(host),
         verification: comparisons::verification(host),
         scheduling: report.as_ref().map(|r| scheduling::present(host, r)),
+        provider_expires_at_ms: None,
         providers: host
             .providers
             .filter(|p| p.len() <= MAX_RESOURCES)
@@ -240,7 +244,7 @@ fn reasons(items: Option<&[Reason]>) -> Option<Vec<Reason>> {
     items.filter(|r| r.len() <= MAX_REASONS).map(<[_]>::to_vec)
 }
 
-fn timestamp(host: &Host<'_>, ms: Option<u64>) -> Option<u64> {
+pub(super) fn timestamp(host: &Host<'_>, ms: Option<u64>) -> Option<u64> {
     ms.filter(|&t| {
         t > 0
             && t <= host.now_ms

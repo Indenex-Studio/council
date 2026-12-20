@@ -13,6 +13,8 @@
 
 #[path = "evidence_tests.rs"]
 mod evidence_tests;
+#[path = "routing_tests.rs"]
+mod routing_tests;
 
 use super::*;
 use serde_json::{json, Value};

@@ -4,7 +4,9 @@
   import Dashboard from "./Dashboard.svelte";
   import type { OptimizationSnapshot } from "./types";
 
-  let snapshot = $state.raw<OptimizationSnapshot | null>(null);
+  // Optional T208 deadline also covers a balance reset before the usual TTL.
+  type DesktopSnapshot = OptimizationSnapshot & { provider_expires_at_ms?: number };
+  let snapshot = $state.raw<DesktopSnapshot | null>(null);
   let loading = $state(false);
   let message = $state("");
   let generation = 0;
@@ -31,7 +33,7 @@
     snapshot = null;
     expiry = setTimeout(expire, expiresAfterMs);
     try {
-      const next = await api.optimizationSnapshot();
+      const next: DesktopSnapshot | null = await api.optimizationSnapshot();
       if (request !== generation || !next) return;
       // A delayed response cannot extend the original request deadline.
       // Older observations can only shorten it.
@@ -41,7 +43,9 @@
       const oldest = (next.devices ?? []).reduce((time, device) =>
         device.freshness === "fresh" && device.observed_at_ms != null
           ? Math.min(time, device.observed_at_ms) : time, Math.min(started, captured));
-      const remaining = oldest + expiresAfterMs - now;
+      const deadline = next.provider_expires_at_ms ?? oldest + expiresAfterMs;
+      if (!Number.isSafeInteger(deadline)) return expire();
+      const remaining = Math.min(deadline, oldest + expiresAfterMs) - now;
       if (remaining <= 0 || next.freshness === "stale") return expire();
       // The pending timer may have paused during suspend. Schedule only
       // the time left until the original (or earlier) absolute deadline.
@@ -76,6 +80,12 @@
     </button>
   </div>
   {#if message}<p class="small muted" role="status">{message}</p>{/if}
+  {#if snapshot?.providers?.length && snapshot.provider_expires_at_ms != null}
+    <p class="small muted">
+      A model appears only when all visible runs on the account confirm the same public model.
+      Quota shows five-hour account usage shared across projects.
+    </p>
+  {/if}
   <Dashboard {snapshot} />
 {/if}
 
