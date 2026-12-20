@@ -47,6 +47,28 @@
   let err = $state<string | null>(null);
   autoClear(() => err, () => (err = null));
   let saving = $state(false);
+  let enrollment = $state<boolean | null>(null);
+  let configuring = $state(false);
+  $effect(() => {
+    if (!isRemote && start?.github_repo) {
+      void api.autoMergeEnabled(start.id).then(on => enrollment = on).catch(e => err = String(e));
+    }
+  });
+  async function configureEnrollment() {
+    if (!start?.github_repo || enrollment === null || configuring) return;
+    const on = !enrollment;
+    const base = start.base_branch || "main";
+    if (on && !confirm(`Allow GitHub auto-merge for future eligible Council drafts in ${start.github_repo} into ${base}? After enrollment, GitHub can merge later pushes without another Council review or visual sign-off.`)) return;
+    configuring = true;
+    try {
+      await api.autoMergeConfigure(start.id, start.github_repo, base, on);
+      enrollment = on;
+    } catch (e) {
+      err = String(e);
+    } finally {
+      configuring = false;
+    }
+  }
 
   // Suggest a short code from the name (new projects only).
   $effect(() => {
@@ -140,6 +162,16 @@
     <input id="pb" type="text" class="narrow mono" bind:value={f.base_branch} placeholder="main" />
     <label for="pg">GitHub repo<span class="small muted block">Optional, owner/repo. For issues, PRs, cloud workers, and cloning the repo.</span></label>
     <input id="pg" type="text" class="mono" bind:value={f.github_repo} placeholder="Indenex-Studio/Hearthwood" />
+    {#if !isRemote && start?.github_repo}
+      <span>GitHub auto-merge</span>
+      <div>
+        <button class="small" disabled={configuring || enrollment === null || (!enrollment && (!app.settings?.github_enabled || start.github_repo !== f.github_repo || (start.base_branch || "main") !== (f.base_branch || "main")))} onclick={configureEnrollment}>
+          {enrollment === null ? "Checking…" : enrollment ? "Turn off" : "Turn on"}
+        </button>
+        <span class="small">{enrollment === null ? "" : enrollment ? "On" : "Off"} · {start.github_repo} → {start.base_branch || "main"}</span>
+        <div class="small muted">Applies immediately to future confirmed Council drafts. Mark ready yourself on GitHub. Council checks every three minutes while running. Requires GitHub features, squash auto-merge, fresh reviews and strict checks. Later pushes can stay enrolled. Turning this off stops pending requests. Cancel existing enrollments on GitHub.</div>
+      </div>
+    {/if}
     <label for="pbd">GitHub board<span class="small muted block">Optional, owner/number, shown as the project's Board.</span></label>
     <div>
       <div class="row"><input id="pbd" type="text" class="narrow2 mono" bind:value={f.board} placeholder="Indenex-Studio/1" /><button class="ghost small" onclick={findBoards} disabled={!f.github_repo}>Find boards</button></div>

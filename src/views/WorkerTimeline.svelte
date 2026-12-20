@@ -12,7 +12,7 @@
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
   import { projects, statusInfo, profileLabel, elapsed } from "../lib/projects.svelte";
-  import { api, type FileChange, type Item } from "../lib/api.svelte";
+  import { api, isRemote, type FileChange, type Item } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
@@ -52,6 +52,33 @@
   let prTitle = $state("");
   let prCloses = $state(false);
   let pr = $state<{ state: string; url: string } | null>(null);
+  let enrollment = $state<string | null>(null);
+  let checking = $state(false);
+  let refresh = $state(0);
+  $effect(() => {
+    void refresh;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    enrollment = null;
+    if (prUrl && !isRemote && app.settings?.github_enabled) {
+      async function check() {
+        checking = true;
+        try {
+          const status = await api.autoMergeStatus(id);
+          if (active) enrollment = status;
+        } catch (e) {
+          if (active) enrollment = "Blocked · " + String(e);
+        } finally {
+          if (active) {
+            checking = false;
+            if (enrollment) timer = setTimeout(check, 180000);
+          }
+        }
+      }
+      void check();
+    }
+    return () => { active = false; clearTimeout(timer); };
+  });
   const prUrl = $derived(timeline.view?.thread.pr_url);
   $effect(() => {
     let active = true;
@@ -63,7 +90,16 @@
   });
   const project = $derived(projects.list.find((p) => p.id === v?.thread.project_id));
   async function openPr() {
-    const url = await timeline.mutate(() => api.threadOpenPr(id, prTitle, prCloses));
+    const url = await timeline.mutate(async () => {
+      if (t && !isRemote && await api.autoMergeEnabled(t.project_id)) {
+        const sha = [...items].reverse().find(i => i.kind === "review")?.data?.expected_sha;
+        const repo = project?.github_repo;
+        if (!repo || !t.branch || !t.base || !sha) throw new Error("A current review and GitHub destination are required.");
+        if (!confirm(`Open a draft in ${repo} from ${t.branch} at ${sha} into ${t.base} and authorize GitHub auto-merge after you mark ready? Later pushes can stay enrolled.`)) return null;
+        return api.autoMergeDraft(id, prTitle, prCloses, repo, t.branch, t.base, sha);
+      }
+      return api.threadOpenPr(id, prTitle, prCloses);
+    });
     if (url) prOpen = false;
   }
   async function release() {
@@ -195,6 +231,12 @@
         {#if t.issue}<span>· {#if project?.github_repo}<button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/issues/${t.issue}`)}>issue #{t.issue} ↗</button>{:else}issue #{t.issue}{/if}</span>{/if}
         {#if t.pr_url}<span>· <button class="ghost link" onclick={() => api.openGithub(t.pr_url!)}>PR{pr ? ` (${pr.state.toLowerCase()})` : ""} ↗</button></span>{/if}
       </div>
+      {#if enrollment && (!pr || pr.state === "OPEN")}
+        <div class="row small" aria-live="polite">
+          <span>GitHub auto-merge · {enrollment}</span>
+          <button class="ghost small" disabled={checking} onclick={() => refresh++}>{checking ? "Checking…" : "Recheck"}</button>
+        </div>
+      {/if}
       <div class="row actions">
         {#if claudeWeb}
           {#if t.session_id}

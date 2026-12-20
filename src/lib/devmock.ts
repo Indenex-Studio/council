@@ -3,6 +3,8 @@
 import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
 
 let arts: (Artifact & { contents: string[] })[] = [];
+const autoMergeProjects = new Set<string>();
+const pendingDrafts = new Set<string>();
 const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, claude_cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
 const baseThread = { generation: 0, kind: "worker" as const, visual: false, cloud: false, cloud_env: null, project_id: "p1", model: null, session_id: "s", base: "main", issue: null as number | null, pr_url: null, updated_at: Date.now(), created_by: "user", error: null, extra_allow: [] as string[] };
 const mockThreads: Thread[] = [
@@ -365,6 +367,17 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "github_issue": { const c = mockBoard.cards.find((x) => x.number === args.number)!; return { number: c.number, title: c.title, state: "OPEN", url: c.url, labels: c.labels, assignees: c.assignees, body: "Make the grip follow the haft for every race.\n\n- [ ] Dwarf\n- [ ] Elf", comments: [{ author: "Indenex", body: "Starting with dwarves.", created_at: new Date().toISOString() }], updated_at: null }; }
       case "github_issues": return mockBoard.cards.map((c) => ({ number: c.number, title: c.title, state: "OPEN", url: c.url, labels: c.labels, assignees: c.assignees, body: null, comments: [], updated_at: null }));
       case "github_issue_update": case "from_issue": case "open_claude_cloud": case "open_github": case "thread_release": return null;
+      case "auto_merge_enabled": return autoMergeProjects.has(String(args.id));
+      case "auto_merge_configure":
+        if (args.on) autoMergeProjects.add(String(args.id));
+        else autoMergeProjects.delete(String(args.id));
+        return null;
+      case "auto_merge_draft": {
+        const t = mockThreads.find(t => t.id === args.id)!;
+        pendingDrafts.add(t.id);
+        return t.pr_url = `https://github.com/${args.repo}/pull/7`;
+      }
+      case "auto_merge_status": return pendingDrafts.has(String(args.id)) ? "Pending · Draft" : null;
       case "thread_pr_state": return null;
       case "repo_check": return "/home/user/Hearthwood · on main";
       case "thread_running": return mockThreads.some(t => t.id === args.id && ["working", "waiting_for_you"].includes(t.status));
