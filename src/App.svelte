@@ -21,6 +21,7 @@
   import ThreadView from "./views/ThreadView.svelte";
   import Files from "./views/Files.svelte";
   import BoardView from "./views/BoardView.svelte";
+  import OrchestrationView from "./views/OrchestrationView.svelte";
   import ProjectGroup from "./views/ProjectGroup.svelte";
   import Visuals from "./views/Visuals.svelte";
   import Knowledge from "./views/Knowledge.svelte";
@@ -120,6 +121,7 @@
         {#if app.view.section === "settings"}<ProjectForm project={currentProject} />
         {:else if app.view.section === "new_thread"}<NewThread project={currentProject} issue={app.view.issue ?? null} />
         {:else if app.view.section === "board"}<BoardView project={currentProject} />
+        {:else if app.view.section === "orchestration"}<OrchestrationView project={currentProject} />
         {:else if app.view.section === "group" && app.view.chat}<ProjectGroup chatId={app.view.chat} />
         {:else if app.view.section === "visuals"}<Visuals project={currentProject} />
         {:else if app.view.section === "knowledge"}<Knowledge project={currentProject} />

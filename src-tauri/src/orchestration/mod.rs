@@ -1,4 +1,5 @@
 //! Local routing and dispatch. CLI defaults remain authoritative without opt-in.
+pub mod dashboard;
 pub mod dispatch;
 pub mod events;
 #[cfg(test)]

@@ -1773,6 +1773,12 @@ pub fn orchestration_set(st: State<'_, Shared>, input: serde_json::Value) -> R<s
     Ok(result)
 }
 
+/// Live orchestration dashboard: a read-only snapshot of one project.
+#[tauri::command]
+pub fn orchestration_dashboard(st: State<'_, Shared>, project_id: String) -> R<crate::orchestration::dashboard::Snapshot> {
+    crate::orchestration::dashboard::for_project(&st, &project_id).map_err(err)
+}
+
 /// Worker slot utilization, idle slots and launch latency over the last `window_minutes`.
 #[tauri::command]
 pub fn orchestration_throughput(st: State<'_, Shared>, window_minutes: Option<u32>) -> R<serde_json::Value> {
