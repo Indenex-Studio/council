@@ -138,3 +138,71 @@ See `example()` in the importer tests for the complete constructed protocol.
 No actual usage is represented. The CLI caps input at 1 MiB, 1,024 terminal
 records and agent snapshots each, 512 unique runs, 256 paired IDs, two
 attempts and 64 meter intervals per attempt.
+
+## T226 transition timings
+
+From this directory run `python3 -B journal.py < redacted.json` or call
+`journal.report(batch)`. Run `timeout 10s python3 -B test_journal.py -v` for
+the in-memory fixtures. The source pin is Studio Council
+`4a28bde38bdede390808875a9717a19c0de8e65f`. The fixtures exercise state
+transitions only. They provide no measured Council performance evidence.
+
+### Source and missing evidence
+
+At this pin, `optimization_notice` records identity and sequence, without
+event time. Consumption deletes covered rows. The review source and registered
+receipt establish causality but lack interval endpoints. A database snapshot
+alone cannot reconstruct these durations. This reader accepts a redacted
+projection of committed transitions with independent source timestamps.
+It does not open a store or add instrumentation. A host integration must
+capture original timestamps before deletion, preserving them across replay.
+
+Use the T203 `kind`, `expected_ids` and `rows` envelope, one row per task and
+side. See `test_journal.fixture()` for the complete shape. Timings can be
+read independently of worker compute, aggregate windows and acceptance.
+Each row carries the existing matching dimensions, outcome and requirements,
+plus these fields.
+
+- `dispatch` contains the implementation's opaque `owner`, worker `id`,
+  `revision`, queue `attempt`, worker `generation` and `queue_seq` saved at
+  admission. These are distinct identities. Use one selected dispatch per
+  task and side. Do not combine retries or generations into a single duration.
+- `target` selects a specific output `head`, review source `version` and
+  registered reviewer thread `receipt`. Preserve the target across reviewer
+  events. Never export the launch token. Multiple reviewers require an
+  explicitly selected receipt common in role to both sides.
+- `transitions` contains committed facts. Each has `event`, `committed: true`,
+  `project`, `owner`, `worker`, `revision`, `attempt`, `generation`, `epoch`
+  and `at_ms`. Use monotonic milliseconds and a stable identifier for the
+  clock domain. Mark a new epoch on clock discontinuity. The identity on
+  review events is the implementation source, not the reviewer dispatch.
+
+| Metric | Start and end facts |
+| --- | --- |
+| queue_delay_ms | `queued` at T222 enqueue or requeue joined by FIFO `queue_seq` instead of the later attempt and generation, through the first committed `running` transition in admission::observe. Reservation or recovery poll time cannot substitute. |
+| worker_idle_ms | Union of explicit current `notice` idle starts from notices::capture with nonempty turn and matching `resumed` events carrying `idle_seq`. |
+| implementation_to_review_ms | `implemented` at completion::apply and review_host::completed_in with applied output head and version, through `registered` at review_host::registered_in for that head, version and receipt. |
+| review_to_acceptance_ms | Authenticated registration through the independent `accepted` event with `verified: true` for the same target and an accepted or merged task. |
+| verdict_to_acceptance_ms | Committed `reviewed` verdict from record_review with `passed: true` through that acceptance. |
+| queue_to_acceptance_ms | Direct subtraction of queue entry from verified acceptance, including intermediate work and waits. |
+
+An idle notice must carry `status: "idle"`, `current: 1`, `turn` and the
+original owner-scoped `seq`. Supply `idle_seqs` as an independent complete list
+of eligible starts for the selected worker generation. An explicit empty
+list certifies zero. Missing coverage, an open interval or a missing notice
+leaves idle unknown. Other workers and Git findings may share the owner's
+sequence space, so numeric adjacency cannot establish coverage.
+
+Only source facts count. Lost wakes do not erase facts. Replayed records
+collapse and conflicting timestamps fail closed. Delivery, acknowledgment,
+Git retry, heartbeat and restart signals supply no timings. A missing,
+backwards or cross-epoch endpoint pair yields null. Each unrelated interval
+retains its own coverage. An implementation marked done cannot by itself
+establish subsequent independent acceptance.
+
+The report keeps per-task timings and side-specific known counts. Each median
+and nearest-rank p95 uses only dimension-matched pairs with both endpoints
+known on both sides for that metric. `comparable_pairs` belongs to the labeled
+evidence kind. Only observed inputs contribute to `observed_pairs`. No
+speedup decision is made. Limits are 1 MiB on stdin, 256 task IDs, 512 rows,
+256 transitions per row and 64 idle starts per dispatch.
