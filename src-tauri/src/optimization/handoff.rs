@@ -1,6 +1,24 @@
 //! Coordinator handoff proposals. Pure, bounded and independent of Tauri.
 //!
-//! Integration contract for Studio c3c98b56, T208 c81fa71 and T222 7d1b4956
+//! # Output contract for T222 and the integration owner
+//!
+//! `inspect` returns one optional `Proposal`. `catch_up` returns a `Page` with
+//! at most 32 `(event_sequence, Proposal)` pairs, in source order. Persist
+//! each pair once under `(project_id, owner_id, event_sequence)`. Values
+//! borrow the host snapshot. Copy the fields before releasing that snapshot.
+//!
+//! | Proposal field | Source and meaning |
+//! | --- | --- |
+//! | `key.scope.project_id`, `key.task_id` | Saved T222 `Attempt.project`, `Attempt.id` |
+//! | `key.scope.owner_id` | `Entry.task.owner` checked against the project's current owner registry |
+//! | `key.attempt_generation`, `key.input_revision` | Saved `Attempt.generation`, `Attempt.input_revision` from `Entry::attempt()` |
+//! | `key.worker` | Target `Thread.id`, `account_id`, `generation`, `branch` and `Ctx::stream_turn` as `turn_id` when present |
+//! | `key.sha` | Independently verified full output commit, or `None` when unknown |
+//! | `expected_version` | Host `Task.version` for compare-and-set, separate from both generations and FIFO position |
+//! | `transition` | Proposed handling below. T222 retains all claim authority |
+//! | `missing_next_action` | Independent flag on any proposal. Request a current task-linked next step from the named owner |
+//!
+//! ## Host event hooks (Studio c3c98b56, T208 c81fa71)
 //!
 //! * Capture the queue owner, project and task at the write site, and the
 //!   target worker's Thread and Ctx::stream_turn. Use the registered generation
@@ -13,6 +31,8 @@
 //!   Capture failed/usage_limit in Ctx::set_status and finish. Also capture
 //!   projects::start_thread's set_thread_kind_status_queued, finish_cloud_launch
 //!   and coordinator::start_queued's failure. Some bypass status_changed.
+//!   T208 also writes queued and failed cloud state in Store::queue_cloud_launch
+//!   and Store::fail_cloud_start. Capture the committed reservation there.
 //!   Use projects::mark_done's successful Store::mark_worker_done for "done".
 //!   T226 (3d82f87a) moves queued start failures to queue::start_local
 //!   and Store::fail_local_start.
@@ -25,14 +45,34 @@
 //!   review Item. On publication::invalidate journal the stale item and a
 //!   Reconcile for the current target. Keep review_gate, independent
 //!   reviewer, signoff and publication checks in Council.
-//! * Bind work_queue::Entry::attempt() at reservation, retaining task.owner.
-//!   Only RecordCompletion proposes work_queue::record_completion. Pass the
-//!   saved Attempt and freshly verified INPUT revision, never the output SHA.
-//!   RecheckDependents requests a fresh inspect of the queue. Failed and
-//!   Unavailable require host reconciliation before WorkerDied or Missing.
-//!   work_queue.rs owns reconcile, claim_next and begin_launch. Only a new
-//!   Change::Applied completion should signal scheduling. Repeat the queue
-//!   inspection at recovery even if that signal was lost.
+//!
+//! ## Integration owner and T222 (7d1b4956)
+//!
+//! Save the original attempt and owner at reservation. Project `Phase::Done`
+//! as `Work::Closed`. For `Phase::Queued` use `Work::pending` with the current
+//! action. A requeue retains its generation and may have no assigned worker.
+//! Keep the worker identity on loss of contact. Only supply verified completion
+//! for `Running`, `Uncertain`, `LaunchUnknown` or `WorkerMissing` with independent
+//! evidence for this exact attempt, worker, current input and output.
+//!
+//! | Transition | Host action |
+//! | --- | --- |
+//! | `RecordCompletion` | Revalidate and call `work_queue::record_completion` with the saved attempt and fresh **input** revision. Never pass the output SHA as input |
+//! | `RecheckDependents`, `Queued` | Request fresh `work_queue::inspect`. Leave `claim_next` and `begin_launch` to T222 |
+//! | `TurnFinished`, `CheckOutput`, `ReconcileStatus` | Check delivery and current status. A finished turn or a push alone cannot release dependents |
+//! | `ReviewPassed`, `ReviewFailed`, `ReviewStale` | Recheck the latest target verdict and existing gates. No publication authority |
+//! | `Failed`, `Blocked(Unavailable)` | Preserve the reservation. Only use `reconcile` with `WorkerDied` or `Missing` after independent host confirmation |
+//! | Other `Blocked` reasons | Surface the reason. Preserve profile, account and placement. Never retry or raise authority |
+//! | `MissingFollowUp` | Request a next action from the owner. No implied dispatch |
+//!
+//! Only `Change::Applied` on completion signals the scheduler. `Unchanged`
+//! and `Stale` are quiet. For `Stalled { owner, action }` surface the remedy
+//! once to that owner. On recovery repeat queue inspection even if a signal
+//! was lost. T222 owns its transactions. Consume persisted proposals after
+//! committing the host page, rechecking the original key and version first.
+//!
+//! ## Host journal and coordinator wakeups
+//!
 //! * The host must supply a change journal and cursor. T222 seq is mutable
 //!   FIFO order and cannot track updates. Append compact observations with
 //!   the source mutation, deduplicated by source identity, with a dense
@@ -167,7 +207,7 @@ pub struct Task<'a> {
     pub profile: &'a str,
     /// False for a missing or unusable assignment, including an unavailable
     /// cloud monitor. A normally finished process need not still be running.
-    /// A queued task may be waiting for its first assignment.
+    /// A queued task may be waiting for its first or a subsequent assignment.
     pub available: bool,
     /// Independent host confirmation for the original attempt, current input
     /// and verified result. No worker event or reviewer can supply this.
@@ -252,9 +292,9 @@ impl<'a> Task<'a> {
         match self.profile {
             "read_only" if self.cloud => Some(Block::CloudReadOnly),
             "read_only" | "edit_in_worktree" | "edit_and_push" => {
-                let unassigned = self.status == "queued"
-                    && self.key.attempt_generation == 0
-                    && matches!(self.work, Work::Pending { .. });
+                // T222 advances generation when reserving, never on requeue.
+                let unassigned =
+                    self.status == "queued" && matches!(self.work, Work::Pending { .. });
                 (!self.available || (self.key.worker.is_none() && !unassigned))
                     .then_some(Block::Unavailable)
             }
@@ -419,11 +459,14 @@ impl<'a> Cursor<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Page<'a> {
+    /// Persist through and wake_through atomically with the scoped proposals.
     pub cursor: Cursor<'a>,
+    /// (Event.sequence, proposal). Gaps here can represent superseded events.
     pub proposals: Vec<(u64, Proposal<'a>)>,
     /// A single edge for the whole burst, even across pages. Receiver reads
     /// the latest pending() before consuming. Lost edges leave that debt intact.
     pub notify: bool,
+    /// Continue from cursor.through against this high water mark after commit.
     pub more: bool,
 }
 
@@ -938,7 +981,30 @@ mod tests {
             Some(Blocked(Block::Unavailable))
         );
         t.available = true;
-        t.key.attempt_generation = 1;
+        t.work = Work::Active;
+        assert_eq!(
+            change(t, Signal::Reconcile),
+            Some(Blocked(Block::Unavailable))
+        );
+    }
+
+    #[test]
+    fn t222_requeue_retains_generation_without_retaining_assignment() {
+        let mut t = task("retry", "queued");
+        let old = t.key;
+        t.key.worker = None;
+        // T222 returns to Queued after AbandonedUnsent, NeverLaunched or
+        // RetryCleared. The old worker and its action cannot cover this row.
+        assert_eq!(t.key.attempt_generation, 2);
+        t.work = Work::pending(&old, "Check the previous attempt");
+        let queued = inspect(t, t.key, Signal::Status("queued")).unwrap();
+        assert_eq!(queued.transition, Queued);
+        assert!(queued.missing_next_action);
+        assert_eq!(inspect(t, old, FINISHED), None);
+        let current = t.key;
+        t.work = Work::pending(&current, "Review the change");
+        assert_eq!(change(t, Signal::Reconcile), None);
+        t.available = false;
         assert_eq!(
             change(t, Signal::Reconcile),
             Some(Blocked(Block::Unavailable))
@@ -955,12 +1021,12 @@ mod tests {
             Some(Blocked(Block::CloudReadOnly))
         );
         t.cloud = false;
+        t.available = false;
         assert_eq!(
             change(t, Signal::Reconcile),
             Some(Blocked(Block::Unavailable))
         );
         t.key.worker = task("review", "queued").key.worker;
-        t.available = false;
         assert_eq!(
             change(t, Signal::Status("queued")),
             Some(Blocked(Block::Unavailable))
