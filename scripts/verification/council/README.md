@@ -18,6 +18,8 @@ The integration boundary is one UTF-8 JSON document.
   an earlier plan. Recompute with complete, independently pinned inputs.
 * `recipes` describes the fixed definitions separately. It is outside v1.
   A null argv means an external requirement with no worker command.
+* `advisory` takes exactly the same pins as `plan`. It emits a local
+  comparison document, outside v1. Never submit it to the observer.
 
 The fixture pins Studio PR #3, base `7c9a347`, head `5d08f5ff`, merge
 `6100034d`, tree `4f58fd8f`. Divergence selects the whole catalogue.
@@ -87,8 +89,8 @@ Exclusions describe shadow selection only.
 | Changed input | Required coverage before prerequisite expansion |
 | --- | --- |
 | Rust backend | Integration, native build and security review |
-| Store, backup or paths | Backend plus migration tests and frontend build |
-| Remote service, client or service worker | Dispatch, integration, frontend and native builds, security review |
+| Store, except signoff | Backend plus migration tests and frontend build |
+| Access and execution boundaries, including workers, signoff, Remote, backup, paths, Markdown rendering and the service worker | Full catalogue |
 | Frontend runtime or public assets | Frontend and native builds, security review |
 | Frontend tests | Type checks, Vitest and security review |
 | Rust tests, fakes or embedded JSONL samples | Integration and security review |
@@ -101,7 +103,8 @@ updates. Security review covers process launch, worker permissions, MCP,
 GitHub writes, Remote pairing, rendering, storage and update boundaries.
 
 Divergence, empty comparisons, additions, deletions, renames, mode changes,
-changed links/gitlinks and unusual path bytes also require full verification.
+changed links/gitlinks, executable docs and unusual path bytes also require
+full verification.
 Only changes confined to the four listed prose files in `select_checks`
 can yield an empty plan. T199 cannot report that selection ready.
 Classification uses paths and tree metadata. It cannot infer new semantic
@@ -162,6 +165,64 @@ Expected inputs cannot substitute for actual run measurements. T199 still
 requires independent result authentication and artifact digest and size
 checks. Keep generic evaluation and trust providers outside this directory.
 
+## Advisory comparison
+
+Run `advisory` in place of `plan` separately for each exact candidate.
+Compare `aggregate` (H of the complete plan, resolved git_tree and profile)
+and `required_checks` first. Only compare `independent_input_keys` by ID
+when both sides supply a key. Missing keys offer no evidence of equality.
+Nothing in this output can suppress a requirement or authorize reuse.
+
+All ten **v1** input fingerprints include the full revision tuple and tree.
+The version bump moved base and candidate, changing every source_tree digest.
+Gate fingerprints also propagate changes through dependencies. The local
+comparison leaves those v1 fields and the exact aggregate intact.
+
+Only standalone `remote.dispatch` has a separate advisory key. Static
+inspection of the generators at `6100034d` and `ae45653d` found the same
+read set under `--check`. The latter adds clipboard_image to the desktop-only
+list. Each imports os, re and sys and reads commands.rs and remote/dispatch.rs.
+The advisory source hashes all three raw blobs by SHA-256 with their exact
+paths, regular 100644 modes, repository and scope version. All other inputs
+still bind the recipe, flags, platform, policy and complete profile.
+The adapter reads the blobs from Git only for this optional comparison.
+Unrecognized generator bytes, missing entries, links, submodules, tracked
+attributes or unsupported invocation shapes suppress the key. Failed Git
+reads defer the diagnostic.
+
+This assumes isolated materialization of raw Git bytes, no filters or
+untracked overlays, and identical pinned interpreter, standard library,
+site configuration, locale and encoding. None is attested here. The other
+nine recipes can involve project-controlled build code, tests, dynamic
+imports, review or release inputs. Their independence is unproven. Even
+a matching generator key leaves those requirements and the standalone
+check outstanding. No result reuse was attempted.
+
+### Bounded comparison after 571eadd5
+
+The following observations used one fixed synthetic profile. Each row had
+a distinct aggregate. The letters label equal standalone Remote keys in
+this sample only.
+
+| Candidate | Selected | Remote key | Advisory median |
+| --- | ---: | --- | ---: |
+| PR #4 `ae45653d` on `6100034d`, tree `a31c8d4c` | 10 | A | 32.20 ms |
+| Same head on `5e27a567`, tree `6d579b9d` | 10 | A | 34.64 ms |
+| PR #3 merge `6100034d` on `7c9a347` | 10 | B | 40.10 ms |
+| T199 `8190d326` on `7c9a347` | 10 | B | 33.92 ms |
+| Prose paragraph added to existing docs/MEETINGS.md | 0 | Excluded | 18.99 ms |
+| New docs/overview.md with a heading and one sentence | 10 | B | 30.55 ms |
+
+The last two rows were temporary local trees over `6100034d`, with both
+base and head pinned there. A new Markdown path still triggers structural
+fallback. The existing README edit at `77bd4e9` also selects zero.
+T199 adds 13 files including Python, so it remains fully selected.
+PR #4 changed five version files across its two candidate trees. Its later
+tree matched the merge preview. All ten exact fingerprints changed, and
+one advisory key matched conditional on the same profile. Missing trusted
+pins defer planning. No observed check savings follow from these timings
+(one warmup, ten timed calls including planning and blob inspection).
+
 ## Reproduction and measurements
 
 From the reviewed checkout root, with Studio history already local, run
@@ -174,7 +235,7 @@ timeout 15s python3 -I -B scripts/verification/council/test_adapter.py --measure
 Tests use in-memory records and read-only Git metadata. The optional
 schema test uses an existing jsonschema installation and the exact T199
 Git object. It reads the schema as data and skips if unavailable.
-All 12 tests ran here, including that test with jsonschema 4.26.0.
+All 18 tests ran here, including that test with jsonschema 4.26.0.
 No packages were installed. No application tests, generators or builds ran.
 
 Studio main and PR #3 merge were both
@@ -188,8 +249,8 @@ profile inputs.
 
 | Studio observation | Required / total | Median | p95 |
 | --- | ---: | ---: | ---: |
-| PR #3 with actual merge | 10 / 10 | 28.54 ms | 31.14 ms |
-| Markdown.svelte edit `f8bc1d3` → `75728d9` | 7 / 10 | 24.13 ms | 29.95 ms |
+| PR #3 with actual merge | 10 / 10 | 29.72 ms | 33.66 ms |
+| Ask UI edit `5b401fa` → `67c8cb6` | 7 / 10 | 23.91 ms | 26.71 ms |
 
 Measured with Python 3.12.14, two warmups and 20 timed observations per
 case, nearest-rank p95. Includes argument parsing, local Git subprocesses,
@@ -199,6 +260,9 @@ These figures cannot predict CI savings.
 
 ## Rollback
 
-Stop invoking this adapter and discard shadow output. There is no persistent
+To disable the comparison, stop invoking `advisory` and discard its output.
+For the original pilot use the reviewed adapter at `571eadd5` with its
+corresponding external pins. To disable the entire pilot, stop invoking
+this adapter and discard shadow output. There is no persistent
 state, scheduler, CI configuration or approval change to undo. If removal
 is desired, revert only the changes under `scripts/verification/council/`.
