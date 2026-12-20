@@ -430,7 +430,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                     let open = st.store.items(&t.id, None).unwrap_or_default().into_iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open"));
                     let delegated = st.store.project(&t.project_id).map(|p| p.worker_tools.coordinator_approves).unwrap_or(false);
                     match open {
-                        Some(i) if delegated => match approval_routine(&i) {
+                        Some(i) if delegated => match approval_routine(&t, &i) {
                             Some(cmd) => Some(format!(
                                 "asks to run `{cmd}`. This is routine (no push, delete, network or sudo), so you may decide: call approve_worker_request with worker {} and request \"{}\", allow true or false, and a short reason. Approve only what its task needs; the user can still answer it themselves.",
                                 t.number, i.id
@@ -471,9 +471,9 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
 }
 
 /// The command, when this open approval is one the coordinator may decide.
-pub fn approval_routine(i: &crate::store::Item) -> Option<String> {
+pub fn approval_routine(t: &Thread, i: &crate::store::Item) -> Option<String> {
     let d = i.data.as_ref()?;
-    super::routine::routine(d["tool"].as_str()?, &d["input"])
+    super::routine::routine(d["tool"].as_str()?, &d["input"], super::folder_of(t).as_deref())
 }
 
 /// Workers using a slot under the cap (not counting `except`, the one being started).

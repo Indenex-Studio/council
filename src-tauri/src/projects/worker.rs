@@ -553,9 +553,11 @@ impl Ctx {
                     }
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
                     // its requests to change things are declined for it instead of waiting for the user.
-                    let coordinator = self.st.store.thread(&self.thread_id).map(|t| t.kind == "coordinator").unwrap_or(false);
+                    let thread = self.st.store.thread(&self.thread_id).ok();
+                    let coordinator = thread.as_ref().is_some_and(|t| t.kind == "coordinator");
+                    let folder = thread.as_ref().and_then(super::folder_of);
                     let s = self.st.settings();
-                    let auto = super::routine::auto_decision(&s.auto_approve, coordinator, s.coordinator_delegates, &tool, &summary, &input);
+                    let auto = super::routine::auto_decision(&s.auto_approve, coordinator, s.coordinator_delegates, &tool, &summary, &input, folder.as_deref());
                     if let Some((what, cmd)) = auto {
                         let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
                         tokio::spawn(async move {

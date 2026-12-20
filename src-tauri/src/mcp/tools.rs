@@ -679,7 +679,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if it.status.as_deref() != Some("open") {
                 bail!("That request was already answered");
             }
-            let cmd = projects::coordinator::approval_routine(&it).context("That request isn't routine (it may push, delete, use the network or need privileges); only the user can answer it")?;
+            let cmd = projects::coordinator::approval_routine(&t, &it).context("That request isn't routine (it may push, delete, use the network or need privileges); only the user can answer it")?;
             projects::answer(st, &t.id, &it.id, allow, false).await?;
             let why = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(|r| format!(": {r}")).unwrap_or_default();
             projects::note(st, &sink, &t.id, &format!("The coordinator {} `{cmd}`{why}", if allow { "allowed" } else { "denied" }));

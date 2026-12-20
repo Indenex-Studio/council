@@ -385,6 +385,12 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
     s
 }
 
+/// The folder a thread works in, as its own computer names it.
+fn folder_of(t: &Thread) -> Option<PathBuf> {
+    let p = t.worktree_path.as_deref()?;
+    Some(PathBuf::from(crate::devices::split(p).map(|(_, dir)| dir).unwrap_or(p)))
+}
+
 /// Launch spec for a worker on its account, in its folder, with its permission profile.
 pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     if thread.cloud { bail!("Cloud workers cannot run locally"); }
