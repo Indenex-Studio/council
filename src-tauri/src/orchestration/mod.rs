@@ -1,25 +1,21 @@
-//! Explicit launch settings. Automatic planning stays disconnected until sibling integration.
+//! Local routing and dispatch. CLI defaults remain authoritative without opt-in.
+pub mod dispatch;
 pub mod events;
+mod routing;
 use crate::{backends::BackendKind, settings::Settings, store::Store};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
-pub mod policy {
-    pub fn route(_: &serde_json::Value) -> serde_json::Value {
-        serde_json::json!({"status":"blocked","provider":null,"model":null,"effort":null,"speed":null,"reason":"Automatic routing unavailable"})
-    }
-}
-pub mod planner {
-    pub fn plan(_: &serde_json::Value) -> serde_json::Value {
-        serde_json::json!({"ready":[],"blocked":[],"reviews":[],"reason":"Planner unavailable"})
-    }
-}
+pub mod bench;
+pub mod planner;
+pub mod policy;
 
 pub fn init(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS orchestration_policy (scope TEXT PRIMARY KEY, body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS orchestration_runs (id TEXT PRIMARY KEY, generation INTEGER, project TEXT, account TEXT, provider TEXT, body TEXT);
  CREATE TABLE IF NOT EXISTS orchestration_models (account TEXT, model TEXT, body TEXT, PRIMARY KEY(account,model));
+ CREATE TABLE IF NOT EXISTS orchestration_tasks (id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE, body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS orchestration_usage (account TEXT, body TEXT);")?;
     Ok(())
 }
@@ -92,6 +88,30 @@ fn validate(v: &Value, provider: Option<&str>) -> Result<()> {
                     provider.is_none() || provider == x.as_str(),
                     "Provider conflicts with account"
                 )
+            }
+            "max_parallel" => ensure!(
+                x.as_u64().is_some_and(|n| n <= 64),
+                "Parallel limit must be 0–64"
+            ),
+            "max_retries" => ensure!(x.is_u64(), "Expected nonnegative retry limit"),
+            "cross_provider_review" => ensure!(
+                matches!(x.as_str(), Some("off" | "prefer" | "require")),
+                "Invalid review policy"
+            ),
+            "role_defaults" => {
+                for (role, route) in x.as_object().context("Expected roles")? {
+                    ensure!(
+                        matches!(role.as_str(), "coordinator" | "reviewer" | "worker"),
+                        "Unknown role"
+                    );
+                    ensure!(
+                        route.as_object().is_some_and(|o| o
+                            .keys()
+                            .all(|k| matches!(k.as_str(), "model" | "effort"))),
+                        "Invalid role default"
+                    );
+                    validate(route, provider)?;
+                }
             }
             "profile" => ensure!(
                 matches!(
@@ -257,10 +277,15 @@ pub fn launch(
     explicit: Option<&str>,
     options: Option<&Value>,
 ) -> Result<Choice> {
-    resolve(store, s, account.kind, project, agent, explicit, options)?.check(
+    routing::select(
         store,
-        Some(&account.id),
+        s,
         account.kind,
+        Some(&account.id),
+        project,
+        agent,
+        explicit,
+        options,
     )
 }
 
@@ -296,15 +321,14 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
         .as_ref()
         .and_then(|seat| store.chat(&seat.chat_id).ok());
     let project = project.or_else(|| chat.as_ref()?.project_id.as_deref());
-    let account = t
-        .as_ref()
-        .filter(|t| t.backend == kind.as_str())
-        .and_then(|t| t.account_id.as_deref())
-        .or_else(|| seat.as_ref().map(|s| s.account_id.as_str()))
-        .or(input["account_id"].as_str());
-    match resolve(store, s, kind, project, id, explicit, Some(input))
-        .and_then(|c| c.check(store, account, kind))
-        .and_then(|mut c| {
+    let account = input["account_id"].as_str().or_else(|| {
+        t.as_ref()
+            .filter(|t| t.backend == kind.as_str())
+            .and_then(|t| t.account_id.as_deref())
+            .or_else(|| seat.as_ref().map(|s| s.account_id.as_str()))
+    });
+    match routing::select(store, s, kind, account, project, id, explicit, Some(input)).and_then(
+        |mut c| {
             if let Some(thread) = t.as_ref().filter(|t| t.cloud) {
                 let model = events::cloud_model(store, thread, c)?;
                 c = Choice {
@@ -314,15 +338,30 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
                 };
             }
             Ok(c)
-        }) {
+        },
+    ) {
         Ok(c) if c.model.is_some() => Ok(
             json!({"status":"selected","provider":kind.as_str(),"model":c.model,"effort":c.effort,"speed":"standard","reason":"Explicit model"}),
         ),
-        Ok(_) => Ok(policy::route(input)),
+        Ok(_) => Ok(
+            json!({"status":"blocked","provider":null,"model":null,"effort":null,"speed":null,"reason":"CLI default, no verified selection"}),
+        ),
         Err(e) => Ok(
             json!({"status":"blocked","provider":kind.as_str(),"model":null,"effort":null,"speed":"standard","reason":e.to_string()}),
         ),
     }
+}
+
+fn baseline() -> &'static Value {
+    static REPORT: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    REPORT.get_or_init(|| {
+        bench::report(
+            &serde_json::from_str(include_str!(
+                "../../../scripts/orchestration-bench/baseline.json"
+            ))
+            .expect("checked benchmark fixture"),
+        )
+    })
 }
 
 pub fn get(store: &Store, input: &Value) -> Result<Value> {
@@ -346,7 +385,7 @@ pub fn get(store: &Store, input: &Value) -> Result<Value> {
             && (!input["project_id"].is_string() || input["project_id"] == v["project_id"])
     });
     Ok(
-        json!({"policy":policy,"agents":agents,"models":rows("SELECT body FROM orchestration_models ORDER BY account,model")?,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
+        json!({"supported_policy_fields":["profile","provider","model","effort","speed","pinned","preferred","fallbacks","denied","role_defaults","cross_provider_review","max_parallel","max_retries"],"benchmark":baseline(),"policy":policy,"agents":agents,"models":rows("SELECT body FROM orchestration_models ORDER BY account,model")?,"usage":rows("SELECT body FROM orchestration_usage ORDER BY rowid DESC")?}),
     )
 }
 

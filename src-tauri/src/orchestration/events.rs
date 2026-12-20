@@ -83,7 +83,7 @@ pub fn cloud_model(
 }
 
 fn row(account: &str, provider: &str, id: &str) -> Value {
-    json!({"account_id":account,"provider":provider,"id":id,"available":true,"efforts":[],"speeds":["standard"],"context_window":null,"capabilities":[]})
+    json!({"account_id":account,"provider":provider,"id":id,"verified":true,"account_available":true,"billing":"unknown","auto":false,"available":false,"efforts":[],"speeds":["standard"],"context_window":null,"capabilities":[]})
 }
 
 pub fn catalog(store: &Store, account: &str, result: &Value) -> Result<()> {
@@ -106,7 +106,39 @@ pub fn catalog(store: &Store, account: &str, result: &Value) -> Result<()> {
             continue;
         };
         let mut v = row(account, "codex", id);
-        v["available"] = json!(entry["hidden"] != true && entry["available"] != false);
+        v["account_available"] = json!(entry["hidden"] != true && entry["available"] != false);
+        // Visibility alone (including successful init) is not a billing attestation.
+        v["billing"] = json!(entry["billing"].as_str().unwrap_or("unknown"));
+        for (src, dst) in [
+            ("paid", "paid"),
+            ("requiresCredits", "requires_credits"),
+            ("extraUsage", "extra_usage"),
+            ("requiresExtraUsage", "requires_extra_usage"),
+            ("subscriptionIncluded", "subscription_included"),
+            ("legacy", "legacy"),
+            ("current", "current"),
+            ("fable", "fable"),
+        ] {
+            if let Some(flag) = entry.get(src) {
+                v[dst] = flag.clone();
+            }
+        }
+        v["available"] = json!(
+            v["account_available"] == true
+                && v["billing"] == "subscription"
+                && entry["subscriptionIncluded"] != false
+                && [
+                    "paid",
+                    "requires_credits",
+                    "extra_usage",
+                    "requires_extra_usage",
+                    "fable"
+                ]
+                .iter()
+                .all(|key| v.get(*key).map_or(true, |x| x == false))
+        );
+        v["auto"] =
+            json!(entry["current"] == true && entry["legacy"] != true && entry["auto"] != false);
         v["efforts"] = json!(entry["supportedReasoningEfforts"]
             .as_array()
             .into_iter()
@@ -114,9 +146,9 @@ pub fn catalog(store: &Store, account: &str, result: &Value) -> Result<()> {
             .filter_map(|e| e["reasoningEffort"].as_str())
             .collect::<Vec<_>>());
         v["context_window"] = json!(entry["contextWindow"].as_u64());
-        v["capabilities"] = json!(entry["inputModalities"]
-            .as_array()
+        v["capabilities"] = json!([&entry["inputModalities"], &entry["capabilities"]]
             .into_iter()
+            .filter_map(|x| x.as_array())
             .flatten()
             .filter_map(Value::as_str)
             .collect::<Vec<_>>());

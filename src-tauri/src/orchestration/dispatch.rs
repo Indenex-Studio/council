@@ -1,0 +1,233 @@
+use super::*;
+pub fn facts(store: &Store, id: &str) -> Result<Value> {
+    let body: Option<String> = store
+        .conn()
+        .query_row(
+            "SELECT body FROM orchestration_tasks WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(serde_json::from_str(body.as_deref().unwrap_or("{}"))?)
+}
+
+use crate::{projects::status::RUNNING, state::AppState, store::Thread};
+
+pub fn validate_task(
+    store: &Store,
+    project: &str,
+    profile: &str,
+    cloud: bool,
+    v: &Value,
+) -> Result<()> {
+    for k in v.as_object().context("Expected task metadata")?.keys() {
+        ensure!(
+            matches!(
+                k.as_str(),
+                "dependencies"
+                    | "files"
+                    | "acceptance"
+                    | "priority"
+                    | "task_kind"
+                    | "risk"
+                    | "complexity"
+                    | "review_of"
+                    | "context_tokens"
+                    | "blocking"
+                    | "max_retries"
+            ),
+            "Unsupported task field {k}"
+        );
+    }
+    if let Some(deps) = v.get("dependencies") {
+        for d in deps.as_array().context("Expected dependency IDs")? {
+            let dep = store.thread(d.as_str().context("Expected thread ID")?)?;
+            ensure!(
+                dep.project_id == project && dep.kind == "worker",
+                "Expected a worker in this project"
+            );
+        }
+    }
+    if let Some(target) = v.get("review_of") {
+        let target = store.thread(target.as_str().context("Expected review target")?)?;
+        ensure!(
+            target.project_id == project && target.kind == "worker",
+            "Invalid review target"
+        );
+    }
+    if v.get("review_of").is_some()
+        || matches!(
+            v["task_kind"].as_str(),
+            Some("review" | "code_review" | "design_review")
+        )
+    {
+        ensure!(
+            !cloud && profile == "read_only",
+            "Review needs a local read-only worker"
+        );
+    }
+    let mut probe = v.clone();
+    probe["id"] = json!("candidate");
+    let plan = planner::plan(&json!({"tasks":[probe]}));
+    ensure!(
+        plan["blocked"][0]["reason"] != "invalid_input",
+        "{}",
+        plan["reason"]
+    );
+    Ok(())
+}
+
+pub fn attach(store: &Store, t: &Thread, task: &Value) -> Result<()> {
+    if task != &json!({}) {
+        store.conn().execute(
+            "INSERT INTO orchestration_tasks(id,body) VALUES(?,?)",
+            params![t.id, task.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn review_mode(store: &Store, t: &Thread) -> Result<String> {
+    let mut mode = "prefer".to_owned();
+    for p in routing::layers(store, &t.backend, Some(&t.project_id), Some(&t.id), None)? {
+        if let Some(m) = p["cross_provider_review"].as_str() {
+            mode = m.into();
+            if m == "require" {
+                break;
+            }
+        }
+    }
+    Ok(mode)
+}
+
+/// Use Council's persisted thread state as the authority. Only the candidate
+/// competes in this snapshot; the queue re-evaluates after each reservation.
+pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
+    if t.kind != "worker" {
+        return Ok(None);
+    }
+    let store = &st.store;
+    let task = facts(store, &t.id)?;
+    let mut config = json!({});
+    for p in routing::layers(store, &t.backend, Some(&t.project_id), Some(&t.id), None)? {
+        for k in ["profile", "max_parallel", "max_retries"] {
+            if !p[k].is_null() {
+                config[k] = p[k].clone()
+            }
+        }
+    }
+    if config == json!({}) && task == json!({}) {
+        return Ok(None);
+    }
+    let mut tasks = vec![];
+    let mut other_local = 0usize;
+    let mut dependencies = std::collections::HashSet::new();
+    for dep in task["dependencies"].as_array().into_iter().flatten() {
+        dependencies.insert(dep.as_str().context("Invalid dependency")?.to_string());
+    }
+    let all = store.threads(None)?;
+    // Include transitive dependencies. Never trust status, provider or attempts from MCP.
+    loop {
+        let n = dependencies.len();
+        for dep in &all {
+            if dep.project_id == t.project_id && dependencies.contains(&dep.id) {
+                for child in facts(store, &dep.id)?["dependencies"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    dependencies.insert(child.as_str().context("Invalid dependency")?.to_string());
+                }
+            }
+        }
+        if dependencies.len() == n {
+            break;
+        }
+    }
+    for peer in all.iter().filter(|r| r.kind == "worker" && r.id != t.id) {
+        let active = RUNNING.contains(&peer.status.as_str());
+        if active && !peer.cloud {
+            other_local += 1
+        }
+        if peer.project_id != t.project_id || (!active && !dependencies.contains(&peer.id)) {
+            continue;
+        }
+        let mut row = facts(store, &peer.id)?;
+        row["id"] = json!(peer.id);
+        row["provider"] = json!(peer.backend);
+        row["status"] = json!(if active {
+            "active"
+        } else if peer.status == "done" {
+            "done"
+        } else {
+            "hold"
+        });
+        if active && row["files"].is_null() && peer.profile != "read_only" {
+            row["files"] = json!(["."])
+        }
+        tasks.push(row);
+    }
+    let mut candidate = task;
+    candidate["id"] = json!(t.id);
+    candidate["provider"] = json!(t.backend);
+    candidate["visual"] = json!(t.visual);
+    candidate["objective"] = json!(t.task);
+    candidate["status"] = json!(if t.status == "failed" {
+        "failed"
+    } else {
+        "pending"
+    });
+    if candidate["files"].is_null() && t.profile != "read_only" {
+        candidate["files"] = json!(["."])
+    }
+    let attempts: i64 = store
+        .conn()
+        .query_row(
+            "SELECT attempts FROM orchestration_tasks WHERE id=?",
+            [&t.id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    candidate["attempts"] = json!(attempts);
+    tasks.push(candidate);
+    config["tasks"] = Value::Array(tasks);
+    if !t.cloud && other_local >= st.settings().max_workers as usize {
+        config["max_parallel"] = json!(0)
+    }
+    let p = planner::plan(&config);
+    ensure!(
+        p["blocked"][0]["reason"] != "invalid_input",
+        "Planner: {}",
+        p["reason"]
+    );
+    Ok(Some(p))
+}
+
+pub fn hold(st: &AppState, t: &Thread) -> Result<Option<String>> {
+    let Some(plan) = snapshot(st, t)? else {
+        return Ok(None);
+    };
+    if plan["ready"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|v| v == &t.id))
+        && plan["assignments"][&t.id] == t.backend
+    {
+        return Ok(None);
+    }
+    let reason = plan["blocked"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|v| v["id"] == t.id)
+        .and_then(|v| v["reason"].as_str())
+        .unwrap_or("not ready");
+    Ok(Some(reason.into()))
+}
+
+pub fn require_ready(st: &AppState, t: &Thread) -> Result<()> {
+    if let Some(reason) = hold(st, t)? {
+        bail!("Planner held worker: {reason}")
+    }
+    Ok(())
+}
