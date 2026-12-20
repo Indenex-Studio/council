@@ -82,12 +82,19 @@ export interface ProviderUsage {
 }
 
 /**
- * Displayed subset of metrics::aggregate at 640b6e4. Pass the returned JSON
- * directly. Pair audits do not establish provider identity or model confirmation.
- * target_30_pct_met is descriptive even when true for two matched merges.
+ * Displayed subset of metrics::aggregate at 448f08d. Pass the returned JSON
+ * directly. Only matched cohorts identify models within their evidence kind.
+ * Reported labels and simulated comparisons never establish live account usage.
  */
 export interface VerificationAggregate {
   kind: "observed" | "projected" | "simulated";
+  compare_models: boolean;
+  cohorts: readonly VerificationCohort[];
+  unconfirmed_models: readonly {
+    id: string;
+    side: "baseline" | "candidate";
+    reported_model: string | null;
+  }[];
   matched_merges: number;
   baseline: VerificationTotals;
   candidate: VerificationTotals;
@@ -95,6 +102,17 @@ export interface VerificationAggregate {
   regressions: readonly string[];
   compute_per_merge_savings_pct: number | null;
   target_30_pct_met: boolean;
+}
+
+export interface VerificationCohort {
+  project: string;
+  cohort: string;
+  task: string;
+  concurrency: number;
+  provider: string;
+  subscription: string;
+  baseline_model: string;
+  candidate_model: string;
 }
 
 export interface VerificationTotals {

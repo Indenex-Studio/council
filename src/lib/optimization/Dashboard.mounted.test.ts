@@ -168,33 +168,48 @@ it("renders untrusted labels and reasons as text", () => {
   expect(target.querySelector("img")).toBeNull();
 });
 
-// Reconstructed from metrics.rs at 640b6e4, tests::report(&batch(2)).
-// Keep the complete output shape, including the positive target flag.
+// Final T203 output at 448f08d, tests::batch(2) and simulated_sol_vs_sonnet.
+// Both reports carry a 30% compute difference. Only the observed fixture has a target hit.
+const dimensions = {
+  project: "p", cohort: "small", task: "fix", concurrency: 2, provider: "vendor", subscription: "plan",
+};
 const audit = {
-  required: ["lint", "unit"], planned: null, checks: { lint: "pass", unit: "pass" },
+  ...dimensions, required: ["lint", "unit"], planned: null, checks: { lint: "pass", unit: "pass" },
   false_omissions: [], failed_checks: [], unknown_checks: [], unknown_outcome: false,
-  insufficient_coverage: false, outcome: "merged", retries: 0, project: "p",
-  cohort: "small", model: "m", provider: "vendor", subscription: "plan",
+  insufficient_coverage: false, outcome: "merged", retries: 0, model_confirmed: true,
 };
 const totals = {
   tasks: 2, accepted: 2, merges: 2, failures: 0, retries: 0,
   latency_median_ms: 200, latency_p95_ms: 200, queue_median_ms: 10, queue_p95_ms: 10,
-  interventions: 0, first_pass_rate: 1, accepted_per_hour: 120, merges_per_hour: 120,
+  interventions: 0, first_pass_rate: 1, first_pass_count: 2, corrections: 0,
+  review_caught: 4, review_escaped: 0, review_effectiveness: 1, idle_ms: 10, queue_ms: 20,
+  accepted_per_day: 2880, merges_per_day: 2880, accepted_per_hour: 120, merges_per_hour: 120,
   expenditure_usd_micros: 20, projects: 1, adopted_projects: ["p"], duplicates: 0,
   artifact_hits: 2, restore_ms: 10, bottlenecks: { queue: 2 },
 };
+const baseline = { ...totals, compute_ms: 200, compute_ms_per_accepted: 100, compute_ms_per_merge: 100 };
+const candidate = { ...totals, compute_ms: 140, compute_ms_per_accepted: 70, compute_ms_per_merge: 70 };
+function matchedModels(baseline_model: string, candidate_model: string) {
+  return {
+    matched_merges: 2, unconfirmed_models: [], baseline, candidate,
+    cohorts: [{ ...dimensions, baseline_model, candidate_model, baseline, candidate }],
+    pairs: ["0", "1"].map(id => ({ id, matched: true,
+      baseline: { ...audit, model: baseline_model, reported_model: baseline_model, compute_ms: 100 },
+      candidate: { ...audit, model: candidate_model, reported_model: candidate_model, compute_ms: 70 },
+    })),
+    insufficient_coverage: false, regressions: [], compute_per_merge_savings_pct: 30,
+  };
+}
 const twoMerges = {
-  kind: "observed", matched_merges: 2,
-  pairs: ["0", "1"].map(id => ({ id, matched: true,
-    baseline: { ...audit, compute_ms: 100 }, candidate: { ...audit, compute_ms: 70 },
-  })),
-  baseline: { ...totals, compute_ms: 200, compute_ms_per_accepted: 100, compute_ms_per_merge: 100 },
-  candidate: { ...totals, compute_ms: 140, compute_ms_per_accepted: 70, compute_ms_per_merge: 70 },
-  insufficient_coverage: false, regressions: [], compute_per_merge_savings_pct: 30, target_30_pct_met: true,
+  ...matchedModels("m", "m"), kind: "observed", compare_models: false, target_30_pct_met: true,
+} as const;
+const simulated = {
+  ...matchedModels("Sonnet", "Sol"), kind: "simulated", compare_models: true, target_30_pct_met: false,
 } as const;
 
 const comparison: VerificationAggregate = {
-  kind: "observed", matched_merges: 3,
+  kind: "observed", matched_merges: 3, compare_models: false, unconfirmed_models: [],
+  cohorts: [{ ...dimensions, baseline_model: "m", candidate_model: "m" }],
   baseline: { accepted_per_hour: 4, merges_per_hour: 3, compute_ms_per_merge: 100, expenditure_usd_micros: 0 },
   candidate: { accepted_per_hour: 4, merges_per_hour: 3, compute_ms_per_merge: 70, expenditure_usd_micros: 0 },
   insufficient_coverage: false, regressions: [], compute_per_merge_savings_pct: 30, target_30_pct_met: true,
@@ -207,7 +222,8 @@ it("treats T203's two-merge target hit as exploratory and keeps audits out of li
   expect(cells(name).slice(1, 6)).toEqual(["Exploratory only", "Baseline", "120", "120", "100"]);
   expect(cells(name, 1)).toEqual(["Candidate", "120", "120", "70", expect.stringMatching(/^0[.,]00002$/)]);
   expect(target.textContent).toContain("cannot justify retiring CI checks");
-  expect(target.textContent).not.toMatch(/30%|savings|target met|vendor|adopted/i);
+  expect(target.textContent).not.toMatch(/30%|savings|target met|adopted/i);
+  expect(table("Providers")).toBeNull();
 });
 
 it("keeps synthetic, projected and observed batches separate from project throughput", () => {
@@ -222,9 +238,49 @@ it("keeps synthetic, projected and observed batches separate from project throug
     expect.stringContaining("Observed"),
   ]);
   expect(groups[0].textContent).not.toContain("Observed");
+  expect(groups[0].textContent).toContain("Simulated (synthetic) · 30% lower");
+  expect(groups[1].textContent).toContain("Projected (estimate) · 30% lower");
   expect(groups[2].textContent).toContain("30% lower");
   expect(cells("Verification comparisons", 1)).toEqual(["Candidate", "4", "3", "70", "0"]);
   expect(cells("Project summary").slice(3, 5)).toEqual(["Unknown", "Unknown"]);
+});
+
+it("keeps the simulated Sonnet to Sol cohort out of observed results and account usage", () => {
+  const update = render({ ...snapshot, verification: [simulated, twoMerges] });
+  const [synthetic, observed] = table("Verification comparisons").tBodies;
+  expect(synthetic.textContent).toContain("Simulated (synthetic)");
+  expect(synthetic.textContent).toContain("Descriptive model comparison only");
+  expect(synthetic.textContent).toContain("Exploratory only");
+  expect(synthetic.querySelector("li")?.textContent).toContain("fix · Concurrency 2");
+  expect(synthetic.querySelector("li")?.textContent).toContain("Baseline Sonnet → Candidate Sol");
+  expect(observed.textContent).not.toMatch(/Sonnet|Sol|synthetic/);
+  expect(table("Providers").textContent).not.toMatch(/Sonnet|Sol/);
+  expect(cells("Providers", 1)[2]).toBe("Unknown");
+  update({ ...empty, verification: [{ ...comparison, compare_models: true, target_30_pct_met: false,
+    cohorts: [{ ...dimensions, baseline_model: "one", candidate_model: "two" }] }] });
+  expect(target.textContent).toContain("Descriptive model comparison only");
+  expect(target.textContent).not.toContain("30%");
+});
+
+it("counts excluded model rows without promoting reported labels to confirmed usage", () => {
+  // unconfirmed_labels_do_not_establish_usage leaves just one matched pair.
+  const side = { accepted_per_hour: 60, merges_per_hour: 60, expenditure_usd_micros: 10 };
+  const partial: VerificationAggregate = {
+    ...comparison, matched_merges: 1, insufficient_coverage: true, target_30_pct_met: false,
+    compute_per_merge_savings_pct: null,
+    baseline: { ...side, compute_ms_per_merge: 100 }, candidate: { ...side, compute_ms_per_merge: 70 },
+    unconfirmed_models: [
+      { id: "0", side: "baseline", reported_model: "requested-only" },
+      { id: "0", side: "candidate", reported_model: "requested-only" },
+      { id: "1", side: "candidate", reported_model: null },
+    ],
+  };
+  render({ ...snapshot, verification: [partial] });
+  expect(table("Verification comparisons").textContent).toContain("Rows excluded for unconfirmed models · 3");
+  expect(table("Verification comparisons").textContent).toContain("Insufficient data");
+  expect(cells("Verification comparisons", 1)[1]).toBe("60");
+  expect(cells("Providers", 1)[2]).toBe("Unknown");
+  expect(target.textContent).not.toMatch(/requested-only|30%/);
 });
 
 it("distinguishes missing expenditure telemetry from measured zero despite a positive target flag", () => {
@@ -248,7 +304,7 @@ it("prioritizes a safety override even with lower compute or insufficient covera
 
 it("shows insufficient data for an unmatched batch without inventing zero throughput", () => {
   const side = { accepted_per_hour: null, merges_per_hour: null, compute_ms_per_merge: null, expenditure_usd_micros: null };
-  render({ ...empty, verification: [{ ...comparison, matched_merges: 0, baseline: side, candidate: side,
+  render({ ...empty, verification: [{ ...comparison, matched_merges: 0, cohorts: [], baseline: side, candidate: side,
     insufficient_coverage: true, compute_per_merge_savings_pct: null, target_30_pct_met: false }] });
   expect(cells("Verification comparisons", 1)).toEqual(["Candidate", "Unknown", "Unknown", "Unknown", "Unknown"]);
   expect(target.textContent).toContain("Insufficient data");

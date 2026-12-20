@@ -82,13 +82,17 @@
     if (report.insufficient_coverage || !Number.isSafeInteger(matched_merges) || matched_merges < 2 || !Number.isFinite(change)) {
       notes.push("Insufficient data");
     }
+    if (report.unconfirmed_models.length) {
+      notes.push(`Rows excluded for unconfirmed models · ${report.unconfirmed_models.length}`);
+    }
+    if (report.compare_models) notes.push("Descriptive model comparison only");
     if (matched_merges === 2) notes.push("Exploratory only");
     if ([report.baseline, report.candidate].some(side => side.expenditure_usd_micros == null)) {
       notes.push("Expenditure telemetry missing");
     }
     if (notes.length || change == null) return { source, notes, difference: null };
     const difference = change === 0 ? "No change" : `${numbers.format(Math.abs(change))}% ${change > 0 ? "lower" : "higher"}`;
-    return { source, notes, difference };
+    return { source, notes, difference: kind === "observed" ? difference : `${source} · ${difference}` };
   }
 
   function workload(value: Workload | null) {
@@ -279,6 +283,24 @@
                   <td>{side.expenditure_usd_micros == null ? "Unknown" : metric(side.expenditure_usd_micros / 1_000_000)}</td>
                 </tr>
               {/each}
+              {#if report.cohorts.length}
+                <tr>
+                  <td colspan="7">
+                    <details class="small">
+                      <summary>{view.source} · Matched cohorts ({report.cohorts.length})</summary>
+                      <ul>
+                        {#each report.cohorts as group}
+                          <li>
+                            {label(group.project)} · {label(group.cohort)} · {label(group.task)} · Concurrency {count(group.concurrency)}
+                            · {label(group.provider)} ({label(group.subscription)})
+                            · Baseline {label(group.baseline_model)} → Candidate {label(group.candidate_model)}
+                          </li>
+                        {/each}
+                      </ul>
+                    </details>
+                  </td>
+                </tr>
+              {/if}
             </tbody>
           {/each}
         </table>
@@ -370,6 +392,7 @@
   .details { margin-top: 8px; padding: 10px 12px; }
   .reasons { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr)); gap: 8px; margin: 6px 0 10px; }
   strong { display: block; }
+  summary { cursor: pointer; }
   ul { padding-left: 18px; margin: 0; }
   .status { text-transform: capitalize; }
   .stale, .warning { color: var(--warn); font-weight: 600; }
