@@ -27,7 +27,15 @@
 //!    and a fresh input revision. On [Change::Applied] wake the scheduler.
 //!    Repeat [inspect] on recovery or gate changes. It derives readiness
 //!    directly from the committed rows, so a missing wakeup loses no work.
-//! 4. To disable, stop claiming and reconcile outstanding attempts. Leave
+//! 4. For T224, a recheck proposal is a hint. Match the project, owner,
+//!    task, current version and registered worker before accepting verified
+//!    success. Keep the original queue attempt across worker reconnects. The
+//!    worker generation, journal sequence and output SHA never substitute for
+//!    the queue generation or input revision. Use [record_completion_in] or
+//!    [claim_next_in] when the host needs to commit related state atomically.
+//!    Signal only after commit. T226 must exclude these tasks from its other
+//!    dispatcher.
+//! 5. To disable, stop claiming and reconcile outstanding attempts. Leave
 //!    the table intact. Never feed unresolved work to a second dispatcher.
 
 use anyhow::{ensure, Result};
@@ -478,7 +486,17 @@ pub fn inspect(db: &Connection, host: &impl Host) -> Result<Vec<Decision>> {
 /// [begin_launch]. A duplicate wakeup must call this again with fresh evidence.
 pub fn claim_next(db: &mut Connection, host: &impl Host) -> Result<Option<Entry>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let decisions = inspect(&tx, host)?;
+    let claim = claim_next_in(&tx, host)?;
+    tx.commit()?;
+    Ok(claim)
+}
+
+/// Host-transaction variant of [claim_next]. Start an IMMEDIATE transaction
+/// under the registry lock. Persist the returned attempt with the host worker
+/// in the same transaction. Discard it on rollback or commit failure. Call
+/// [begin_launch] only after commit, never from within this transaction.
+pub fn claim_next_in(tx: &Transaction<'_>, host: &impl Host) -> Result<Option<Entry>> {
+    let decisions = inspect(tx, host)?;
     let mut heads = BTreeMap::new();
     for (i, decision) in decisions.iter().enumerate() {
         if let Status::Ready(rank) = decision.status {
@@ -492,9 +510,8 @@ pub fn claim_next(db: &mut Connection, host: &impl Host) -> Result<Option<Entry>
         return Ok(None);
     };
     let mut work = decisions[i].work.clone();
-    work.generation = save(&tx, &work, Phase::Unsent, work.starts)?;
+    work.generation = save(tx, &work, Phase::Unsent, work.starts)?;
     work.phase = Phase::Unsent;
-    tx.commit()?;
     Ok(Some(work))
 }
 
@@ -579,8 +596,18 @@ pub fn reconcile(
     attempt: &Attempt,
     observed: Observation<'_>,
 ) -> Result<Change> {
-    use Phase::*;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let change = reconcile_in(&tx, attempt, observed)?;
+    tx.commit()?;
+    Ok(change)
+}
+
+fn reconcile_in(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    observed: Observation<'_>,
+) -> Result<Change> {
+    use Phase::*;
     let work = {
         let mut stmt = tx.prepare(&format!("{SELECT} WHERE project=? AND id=?"))?;
         let mut rows = stmt.query(params![attempt.project, attempt.id])?;
@@ -619,8 +646,7 @@ pub fn reconcile(
     let first_start = matches!(work.phase, Uncertain | LaunchUnknown)
         && matches!(phase, Running | WorkerDied | Done);
     let starts = work.starts + i64::from(first_start);
-    save(&tx, &work, phase, starts)?;
-    tx.commit()?;
+    save(tx, &work, phase, starts)?;
     Ok(match phase.remedy() {
         Some(action) => Change::Stalled {
             owner: work.task.owner,
@@ -641,6 +667,19 @@ pub fn record_completion(
     current_revision: &str,
 ) -> Result<Change> {
     reconcile(db, attempt, Observation::Completed { current_revision })
+}
+
+/// Host-transaction variant of [record_completion]. Use an IMMEDIATE
+/// transaction to persist verified success with the matching source mutation
+/// or durable handoff consumption. Revalidate the source identity and version
+/// in that transaction. On error roll back. [Change::Applied] is provisional
+/// until commit and [Change::Stale] must never release a dependent.
+pub fn record_completion_in(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    current_revision: &str,
+) -> Result<Change> {
+    reconcile_in(tx, attempt, Observation::Completed { current_revision })
 }
 
 #[cfg(test)]
