@@ -37,6 +37,38 @@ supply pins. The existing [host bridge](SHADOW.md) can use the pinned
 request once independent controls are available. Keep existing CI and
 review authoritative.
 
+## In-process host inputs
+
+Use the reviewed `pr5` module as the preflight interface for the
+[T217 exporter at 1ebf8a45](https://github.com/Indenex-Studio/council/blob/1ebf8a45d9d6030d57c1700262d967df6f293d5a/scripts/verification/runner-measurements/README.md).
+Call `pr5.fingerprints(repo)` for this preview. Bind the independently
+issued policy using `pr5.binding(host, facts, "policy_revision", None)`.
+Pass that same module and the policy-only host to T217. A T229 binding
+or a head-only binding is invalid even with identical tree bytes.
+
+After export, refresh the trusted time and supply the inputs separately.
+
+```python
+report = pr5.inventory(repo, host=current_policy_host, runner_records=exported.records)
+```
+
+The host's record map must contain only `policy_revision`. The separate
+runner map must contain exactly `environment`, `toolchain` and `dependencies`.
+The [existing verifiers](PREFLIGHT.md#host-boundary) must independently
+authenticate the release and each complete runner record for one snapshot.
+Unsigned exporter output alone cannot supply pins. The consumer recomputes
+the source facts and forwards all four verified digests or none. Even with
+an exact plan, all eleven evidence IDs stay missing and CI remains required.
+There is no CLI trust input, enrollment or execution path.
+
+The interoperability test uses the cached T217 source and T223 collector
+`a1689f48380da228fd17f99fff0199e8115cf6c3`, disposable RAM files and
+synthetic verifiers. It compares the complete plan with direct adapter output.
+
+```sh
+timeout 25s python3 -I -B scripts/verification/council/test_pr5_host.py -v
+```
+
 ## Smallest safe next steps
 
 1. Authenticate the current policy release, runner environment, toolchain

@@ -65,6 +65,12 @@ def fingerprints(repo):
     """Source observations only. Never interpret a candidate file as policy."""
     if adapter.git(repo, "rev-list", "-1", "--parents", HEAD).decode().split() != [HEAD, BASE]:
         raise adapter.Deferred("Unexpected published parent.")
+    return source_fingerprints(repo, TARGET)
+
+
+def source_fingerprints(repo, target):
+    """Measure declarations for an independently inspected, host-pinned target."""
+    base, head, candidate, tree = (target[key] for key in shadow.GIT_PINS)
     host_files = {}
     for name in ("adapter.py", "compare.py", "shadow.py"):
         raw = adapter.git(repo, "cat-file", "blob",
@@ -75,9 +81,10 @@ def fingerprints(repo):
         host_files[name] = sha(raw)
 
     # Compare regular-file Git entries, including modes, before reading base bytes.
-    entries = adapter.git(repo, "ls-tree", "-rz", BASE, "--", *DECLARATIONS)
+    entries = adapter.git(repo, "ls-tree", "-rz", base, "--", *DECLARATIONS)
     if (entries.count(b"\0") != len(DECLARATIONS)
-            or entries != adapter.git(repo, "ls-tree", "-rz", HEAD, "--", *DECLARATIONS)):
+            or any(entries != adapter.git(repo, "ls-tree", "-rz", pin, "--", *DECLARATIONS)
+                   for pin in dict.fromkeys((head, candidate)))):
         raise adapter.Deferred("Declaration drift.")
     declarations = {}
     for line in entries.rstrip(b"\0").split(b"\0"):
@@ -85,14 +92,14 @@ def fingerprints(repo):
         name = path.decode("ascii")
         if not meta.startswith(b"100644 blob ") or name not in DECLARATIONS:
             raise adapter.Deferred("Unexpected declaration type.")
-        declarations[name] = sha(adapter.git(repo, "cat-file", "blob", f"{BASE}:{name}",
+        declarations[name] = sha(adapter.git(repo, "cat-file", "blob", f"{base}:{name}",
                                              limit=256 * 1024))
     if declarations.keys() != set(DECLARATIONS):
         raise adapter.Deferred("Missing declaration.")
     return {
         "host_revision": HOST_REVISION, "host_files": host_files,
         "recipe_definitions": adapter.digest({k: asdict(v) for k, v in adapter.RECIPES.items()}),
-        "source_tree": adapter.digest({"base": BASE, "head": HEAD, "candidate": HEAD, "git_tree": TREE}),
+        "source_tree": adapter.digest({"base": base, "head": head, "candidate": candidate, "git_tree": tree}),
         "declarations": declarations,
     }
 
@@ -122,15 +129,15 @@ class Host:
     verify_runner: Callable[[Record], str | None]
 
 
-def binding(host, facts, key, policy):
+def binding(host, facts, key, policy, *, target=TARGET):
     return adapter.digest({
-        "contract": CONTRACT, "target": TARGET, "observations": facts, "input": key,
+        "contract": CONTRACT, "target": dict(target), "observations": facts, "input": key,
         "policy_revision": policy, "project": host.project, "trust_domain": host.trust_domain,
         "runner": host.runner, "snapshot": host.snapshot, "head_generation": host.head_generation,
     })
 
 
-def control_inputs(host, facts):
+def control_inputs(host, facts, *, target=TARGET):
     """Hash only independently approved bytes. Policy must precede runner evidence."""
     pins = {}
     status = dict.fromkeys(shadow.CONTROL_PINS, "missing")
@@ -154,7 +161,8 @@ def control_inputs(host, facts):
         elif (type(record) is not Record or type(record.manifest) is not bytes
               or not 0 < len(record.manifest) <= 1024 * 1024
               or type(record.observed_at) is not int or type(record.expires_at) is not int
-              or type(record.binding) is not str or record.binding != binding(host, facts, key, policy)):
+              or type(record.binding) is not str
+              or record.binding != binding(host, facts, key, policy, target=target)):
             status[key] = "invalid_record"
         elif (not 0 <= record.observed_at <= host.now < record.expires_at < 2**63
               or host.now - record.observed_at > host.max_age):
