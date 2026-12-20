@@ -40,7 +40,7 @@ pub struct AppState {
     /// Worker status changes for the supervisor (notes, queue, notifications).
     pub status_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::projects::StatusChange>>>,
     /// Threads whose autonomous handoff message found no free worker slot. Advanced again on
-    /// the next slot release, ahead of the queue.
+    /// each local slot release, after that release's queue pass (no priority over queued work).
     pub(crate) autopilot_held: Mutex<crate::projects::autopilot::Held>,
     /// Notes for each project's coordinator, held until it can take them.
     pub pending_notes: Mutex<HashMap<String, Vec<crate::projects::coordinator::PendingNote>>>,

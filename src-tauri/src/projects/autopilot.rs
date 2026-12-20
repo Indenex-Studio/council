@@ -454,6 +454,15 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
 /// remembered and advanced again on the next slot release (`take_held`), instead of waiting for
 /// a heartbeat reconcile. Other refusals keep the old path (the heartbeat).
 async fn send_step(st: &Arc<AppState>, sink: &Sink, id: &str, text: &str, undo: impl FnOnce()) -> Result<()> {
+    // Ask the planner first: a refused send still leaves a failed copy of the message in the
+    // thread, and a parked step may be retried on several releases before a slot is free.
+    let thread = st.store.thread(id)?;
+    if crate::orchestration::dispatch::hold(st, &thread)?.as_deref() == Some("parallel_limit") {
+        undo();
+        hold(st, sink, id);
+        let blocked = json!([{"id": id, "reason": "parallel_limit"}]).to_string();
+        return Err(crate::orchestration::dispatch::Held(blocked).into());
+    }
     let sent = super::send(st.clone(), sink.clone(), id, text, "Council").await;
     if let Err(e) = &sent {
         undo();
