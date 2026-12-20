@@ -2,14 +2,57 @@
 import { api, isRemote, onEvent, type Artifact, type ArtifactKind } from "./api.svelte";
 import { Flash } from "./flash.svelte";
 import { app } from "./state.svelte";
-import { chat } from "./chat.svelte";
+import { chat, chatAccessLost } from "./chat.svelte";
+import { onForget } from "./historyCache";
 import { codeBlocks } from "./markdown";
+
+// Webview memory only. Keep the base revision with the user's input, even
+// when a newer revision arrives while the preview is unmounted.
+export class ArtifactDraft {
+  mode = $state<"edit" | "ask" | null>(null);
+  version = 0;
+  text = $state<string | null>(null);
+  note = $state("");
+  request = $state("");
+  revoked = $state(false);
+
+  constructor(readonly id: string, readonly chatId: string | null, readonly projectId: string | null) {}
+
+  revoke() {
+    this.revoked = true;
+    this.text = null;
+    this.mode = null;
+    this.note = this.request = "";
+  }
+}
+
+type PendingChange = {
+  owner: ArtifactDraft; chatId: string; generation: number;
+  seatId: string; accountId: string; reading?: boolean; again?: boolean;
+};
+
+// Use the same checked chat snapshot as the timeline. The cursor plus refresh
+// fetches this exact message even if it predates the visible history window.
+async function sourceReply(chatId: string, id: string) {
+  const view = await api.chatGet(chatId, 1, undefined, id, [id]);
+  const reply = view.messages.find(m => m.id === id && m.chat_id === chatId && m.speaker === "seat");
+  const seat = view.seats.find(s => s.id === reply?.seat_id && s.chat_id === chatId && s.role === "ask");
+  if (view.chat.id !== chatId || !reply) {
+    throw new Error("Mismatched chat or reply for this artifact.");
+  }
+  if (view.chat.kind !== "ask" || view.chat.project_id !== null || !seat) {
+    throw new Error("The chat seat that made this artifact can't take follow-ups any more.");
+  }
+  return { reply, seat, generation: view.chat.association_generation };
+}
 
 class ArtifactStore {
   // artifacts_list(null) is the standalone catalog, not a union of all projects.
   list = $state.raw<Artifact[]>([]);
   #project = $state.raw<{ id: string; rows: Artifact[] } | null>(null);
-  #selected = $state<string | null>(null);
+  #selected = $state<Record<string, string>>({});
+  #drafts = new Map<string, ArtifactDraft>();
+  #pending = new Map<string, PendingChange>();
   #globalRequest = 0;
   #projectRequest = 0;
   #action = 0;
@@ -22,8 +65,42 @@ class ArtifactStore {
   set error(v: string | null) {
     this.#err.set(v);
   }
-  /** Reply message id → artifact id: when that reply finishes, its code becomes a new version. */
-  pendingChanges = $state<Record<string, string>>({});
+
+  constructor() {
+    chat.onReply = (chatId, id) => void this.onReplyFinished(chatId, id);
+    chat.onAccessLost = id => this.revoke(d => d.chatId === id);
+    onForget(removal => {
+      if (!removal) this.reset();
+      else if (removal.kind === "chat") this.revoke(d => d.chatId === removal.id);
+      else if (removal.kind === "project") {
+        this.revoke(d => d.projectId === removal.id);
+        if (this.projectId === removal.id) this.switchProject(null);
+      }
+    });
+  }
+
+  private revoke(matches: (draft: ArtifactDraft) => boolean) {
+    for (const [key, draft] of this.#drafts) {
+      if (!matches(draft)) continue;
+      draft.revoke();
+      this.#drafts.delete(key);
+    }
+    for (const [id, change] of this.#pending) if (change.owner.revoked) this.#pending.delete(id);
+  }
+
+  forgetArtifact(id: string) {
+    this.revoke(d => d.id === id);
+  }
+
+  private reset() {
+    this.revoke(() => true);
+    this.#globalRequest++;
+    this.#projectRequest++;
+    this.#action++;
+    this.#selected = {};
+    this.list = [];
+    this.#project = null;
+  }
 
   get projectId() {
     const v = app.view;
@@ -38,7 +115,7 @@ class ArtifactStore {
 
   get chatId() {
     const v = app.view;
-    const c = chat.contextReady && chat.view?.chat;
+    const c = chat.verifiedChat;
     if (!c) return null;
     if (v.kind === "ask" && !c.project_id) return c.id;
     if (v.kind === "project" && v.section === "group" && v.chat === c.id && v.id === c.project_id) return c.id;
@@ -56,9 +133,25 @@ class ArtifactStore {
     return v.kind === "artifacts" ? this.list : [];
   }
 
+  get previewScope() {
+    const c = this.chatId ? chat.verifiedChat : null;
+    return JSON.stringify([this.projectId, c?.id, c?.association_generation]);
+  }
+
+  draftFor(a: Artifact) {
+    const key = JSON.stringify([this.previewScope, a.project_id, a.chat_id, a.id]);
+    let draft = this.#drafts.get(key);
+    if (!draft) {
+      draft = new ArtifactDraft(a.id, a.chat_id, a.project_id ?? this.projectId);
+      this.#drafts.set(key, draft);
+    }
+    return draft;
+  }
+
   get openId() {
     const rows = this.choices;
-    return rows.find(a => a.id === this.#selected)?.id ?? rows[0]?.id ?? null;
+    const selected = this.#selected[this.previewScope];
+    return rows.find(a => a.id === selected)?.id ?? rows[0]?.id ?? null;
   }
 
   listen() {
@@ -67,6 +160,7 @@ class ArtifactStore {
       if (stopped) return;
       void this.load(null);
       if (this.projectId) void this.load(this.projectId);
+      for (const [id, change] of this.#pending) void this.onReplyFinished(change.chatId, id);
     };
     const subscriptions = [
       onEvent<Pick<Artifact, "id" | "project_id">>("artifact-changed", ({ project_id }) => {
@@ -91,12 +185,7 @@ class ArtifactStore {
       void ready.then(results => {
         for (const result of results) if (result.status === "fulfilled") result.value();
       });
-      this.#globalRequest++;
-      this.#projectRequest++;
-      this.#action++;
-      this.#selected = null;
-      this.list = [];
-      this.#project = null;
+      this.reset();
     };
   }
 
@@ -118,12 +207,23 @@ class ArtifactStore {
       if (project) this.#project = { id: project, rows: scoped };
       else this.list = scoped;
     } catch (e) {
-      if (current()) this.error = String(e);
+      if (!current()) return;
+      if (chatAccessLost(e)) {
+        if (project) {
+          this.revoke(d => d.projectId === project);
+          this.#project = null;
+        } else {
+          const ids = new Set(this.list.map(a => a.id));
+          this.revoke(d => ids.has(d.id));
+          this.list = [];
+        }
+      }
+      this.error = String(e);
     }
   }
 
   select(id: string) {
-    this.#selected = id;
+    this.#selected[this.previewScope] = id;
   }
 
   show(id: string) {
@@ -160,35 +260,58 @@ class ArtifactStore {
    * its first code block (or the whole reply) becomes the artifact's next version.
    */
   async askToChange(a: Artifact, version: number, note: string) {
-    if (!a.chat_id || !a.source_id) throw new Error("Only artifacts that came from a chat reply can be sent back for changes yet.");
-    const route = app.view, chatId = this.chatId, action = this.#action;
-    const view = await api.chatGet(a.chat_id);
-    const msg = view.messages.find((m) => m.id === a.source_id);
-    const seat = view.seats.find((s) => s.id === msg?.seat_id);
-    if (!seat || view.chat.kind !== "ask") throw new Error("The chat seat that made this artifact can't take follow-ups any more.");
+    if (a.project_id || a.source_kind !== "message" || !a.chat_id || !a.source_id) {
+      throw new Error("Only artifacts that came from a chat reply can be sent back for changes yet.");
+    }
+    const chatId = a.chat_id;
+    const owner = this.draftFor(a);
+    const { seat, generation } = await sourceReply(chatId, a.source_id);
+    if (owner.revoked) return;
     const content = await api.artifactRead(a.id, version);
+    if (owner.revoked) return;
     const fence = "`".repeat(Math.max(3, longestRun(content) + 1));
     const prompt = `Please change the artifact “${a.title}” (version ${version}) as follows:\n\n${note}\n\nHere is the current content:\n\n${fence}${a.lang ?? a.kind}\n${content}\n${fence}\n\nReply with the complete updated content in a single code block.`;
-    await api.askSend(a.chat_id, prompt, [seat.account_id]);
-    const after = await api.chatGet(a.chat_id);
-    const reply = [...after.messages].reverse().find((m) => m.seat_id === seat.id && m.status === "running");
-    if (reply) this.pendingChanges[reply.id] = a.id;
-    if (action !== this.#action || route !== app.view || chatId !== this.chatId) return;
-    app.view = { kind: "ask" };
-    await chat.open(a.chat_id);
+    const sent = await api.askSend(chatId, prompt, [seat.account_id]);
+    if (owner.revoked) return;
+    if (sent.chat_id !== chatId || sent.reply_ids?.length !== 1) throw new Error("Missing artifact reply ID");
+    const [id] = sent.reply_ids;
+    this.#pending.set(id, { owner, chatId, generation, seatId: seat.id, accountId: seat.account_id });
+    // A fast reply may already have finished before ask_send returned its ID.
+    void this.onReplyFinished(chatId, id);
   }
 
-  /** Called when a chat reply finishes. */
-  async onReplyFinished(messageId: string) {
-    const artifactId = this.pendingChanges[messageId];
-    if (!artifactId) return;
-    delete this.pendingChanges[messageId];
-    const view = chat.view;
-    const m = view?.messages.find((x) => x.id === messageId);
-    if (!m || m.status !== "done") return;
-    const blocks = codeBlocks(m.text);
-    const content = blocks.length ? blocks[0].code : m.text;
-    await api.artifactSave(artifactId, content, "Changed on request", m.label);
+  private async onReplyFinished(chatId: string, id: string) {
+    const change = this.#pending.get(id);
+    if (!change || change.chatId !== chatId) return;
+    if (change.reading) {
+      change.again = true;
+      return;
+    }
+    change.reading = true;
+    try {
+      const { reply, seat, generation } = await sourceReply(chatId, id);
+      if (change.owner.revoked || this.#pending.get(id) !== change) return;
+      if (generation !== change.generation || seat.id !== change.seatId || seat.account_id !== change.accountId) {
+        throw new Error("Mismatched chat association or seat");
+      }
+      if (reply.status === "running") return;
+      // Claim a terminal reply before awaiting the write. Duplicate events
+      // must never append another version, even while a save is in flight.
+      this.#pending.delete(id);
+      if (reply.status !== "done") return;
+      const content = codeBlocks(reply.text)[0]?.code ?? reply.text;
+      await api.artifactSave(change.owner.id, content, "Changed on request", reply.label);
+    } catch (e) {
+      if (change.owner.revoked) return;
+      if (chatAccessLost(e)) this.revoke(d => d.chatId === chatId);
+      this.error = String(e);
+    } finally {
+      change.reading = false;
+      if (change.again && this.#pending.get(id) === change) {
+        change.again = false;
+        void this.onReplyFinished(chatId, id);
+      }
+    }
   }
 }
 
@@ -199,7 +322,6 @@ function longestRun(s: string): number {
 }
 
 export const artifacts = new ArtifactStore();
-chat.onFinished = (id) => void artifacts.onReplyFinished(id);
 
 export const kindLabel: Record<ArtifactKind, string> = {
   html: "HTML page",

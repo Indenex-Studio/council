@@ -3,9 +3,9 @@
   import { autoClear } from "./flash.svelte";
   import { save } from "@tauri-apps/plugin-dialog";
   import { api, isRemote, type Artifact, type ArtifactVersion } from "./api.svelte";
-  import { artifacts, kindLabel } from "./artifacts.svelte";
+  import { ArtifactDraft, artifacts, kindLabel } from "./artifacts.svelte";
   import { app } from "./state.svelte";
-  import { chat } from "./chat.svelte";
+  import { chat, chatAccessLost } from "./chat.svelte";
   import BackendMark from "./BackendMark.svelte";
   import Markdown from "./Markdown.svelte";
   import CodeView from "./CodeView.svelte";
@@ -20,11 +20,11 @@
   let loaded = $state(0);
   const ready = $derived(n > 0 && loaded === n);
   let url = $state<string | null>(null);
-  let mode = $state<"preview" | "source" | "diff" | "edit" | "ask">("preview");
+  let display = $state<"preview" | "source" | "diff">("preview");
+  let draft = $state.raw(new ArtifactDraft("", null, null));
+  const mode = $derived(draft.mode ?? display);
   let diffFrom = $state(0);
   let diff = $state("");
-  let draft = $state("");
-  let note = $state("");
   let msg = $state<string | null>(null);
   let err = $state<string | null>(null);
   autoClear(() => (a ? err : null), () => (err = null));
@@ -33,6 +33,14 @@
   const latest = $derived(listed?.latest);
   const title = $derived(listed?.title);
   let metadataRequest = 0;
+  let destroyed = false;
+  function loadError(e: unknown) {
+    if (chatAccessLost(e) || /no artifact with id|mismatched artifact/i.test(String(e))) {
+      artifacts.forgetArtifact(id);
+      a = null;
+    }
+    err = String(e);
+  }
   async function load() {
     const target = id;
     const request = ++metadataRequest;
@@ -44,11 +52,14 @@
           listed.chat_id !== v.artifact.chat_id))) throw new Error("Mismatched artifact");
       if (a && a.latest > v.artifact.latest) return;
       // Follow the latest version without displacing history, a diff or a draft.
-      if (!a || (n === a.latest && (mode === "preview" || mode === "source"))) n = v.artifact.latest;
+      if (!a) {
+        draft = artifacts.draftFor(v.artifact);
+        n = draft.mode ? draft.version : v.artifact.latest;
+      } else if (n === a.latest && (mode === "preview" || mode === "source")) n = v.artifact.latest;
       a = v.artifact;
       versions = v.versions;
     } catch (e) {
-      if (request === metadataRequest && target === id) err = String(e);
+      if (request === metadataRequest && target === id) loadError(e);
     }
   }
   // Depend on the listed revision, never on the result of artifactGet. A
@@ -66,7 +77,7 @@
     const target = id, version = n;
     let active = true;
     const current = () => active && id === target && n === version;
-    const failed = (e: unknown) => { if (current()) err = String(e); };
+    const failed = (e: unknown) => { if (current()) loadError(e); };
     loaded = 0;
     content = "";
     url = null;
@@ -82,9 +93,22 @@
     return () => { active = false; };
   });
 
+  function show(next: typeof display) {
+    draft.mode = null;
+    display = next;
+  }
+  function begin(next: "edit" | "ask") {
+    if (draft.version !== n) {
+      draft.text = null;
+      draft.request = draft.note = "";
+      draft.version = n;
+    }
+    if (next === "edit") draft.text ??= content;
+    draft.mode = next;
+  }
   function pickVersion(v: number) {
     n = v;
-    mode = "preview";
+    show("preview");
   }
   async function showDiff() {
     if (!a) return;
@@ -92,7 +116,7 @@
     const result = await api.artifactDiff(target, from, to);
     if (id !== target || n !== to || diffFrom !== from || mode !== previous) return;
     diff = result;
-    mode = "diff";
+    show("diff");
   }
   async function copy() {
     await navigator.clipboard?.writeText(content);
@@ -115,20 +139,27 @@
     await run(() => api.artifactExport(a!.id, n, path), "Saved");
   }
   async function saveEdit() {
-    if (!a) return;
+    const { text, note, version } = draft;
+    if (!a || text === null) return;
     await run(async () => {
-      n = await api.artifactSave(a!.id, draft, note.trim() || "Edited by hand");
-      note = "";
-      mode = "preview";
-      await load();
+      const saved = await api.artifactSave(a!.id, text, note.trim() || "Edited by hand");
+      if (draft.revoked || draft.version !== version || draft.text !== text || draft.note !== note) return;
+      draft.text = null;
+      draft.note = "";
+      if (mode !== "edit") return;
+      n = saved;
+      show("preview");
+      if (!destroyed) await load();
     }, "Saved as a new version");
   }
   async function askChange() {
-    if (!a || !note.trim()) return;
+    if (!a || !draft.request.trim()) return;
+    const { request, version } = draft;
     await run(async () => {
-      await artifacts.askToChange(a!, n, note);
-      note = "";
-      mode = "preview";
+      await artifacts.askToChange(a!, n, request);
+      if (draft.revoked || draft.version !== version || draft.request !== request) return;
+      draft.request = "";
+      if (mode === "ask") show("preview");
     }, "Sent. The reply becomes the next version.");
   }
   async function run(f: () => Promise<unknown>, ok: string) {
@@ -137,7 +168,7 @@
       await f();
       flash(ok);
     } catch (e) {
-      err = String(e);
+      loadError(e);
     }
   }
   function flash(t: string) {
@@ -145,7 +176,7 @@
     setTimeout(() => (msg = null), 2000);
   }
   let sourceRequest = 0;
-  onDestroy(() => { sourceRequest++; });
+  onDestroy(() => { destroyed = true; sourceRequest++; });
   async function openSource() {
     if (!a?.chat_id || a.id !== id) return;
     const source = a.chat_id;
@@ -172,7 +203,7 @@
 
 {#if err && !a}
   <div class="error-box small">{err}</div>
-{:else if a}
+{:else if a && !draft.revoked}
   <div class="art">
     <div class="head">
       <div class="row">
@@ -188,11 +219,11 @@
         {#if versions.find((v) => v.n === n)?.note}<span>· {versions.find((v) => v.n === n)?.note}</span>{/if}
       </div>
       <div class="row tools small">
-        <button class="ghost" class:on={mode === "preview"} onclick={() => (mode = "preview")}>Preview</button>
-        {#if a.kind !== "code" && a.kind !== "csv"}<button class="ghost" class:on={mode === "source"} onclick={() => (mode = "source")}>Source</button>{/if}
+        <button class="ghost" class:on={mode === "preview"} onclick={() => show("preview")}>Preview</button>
+        {#if a.kind !== "code" && a.kind !== "csv"}<button class="ghost" class:on={mode === "source"} onclick={() => show("source")}>Source</button>{/if}
         {#if versions.length > 1}<button class="ghost" class:on={mode === "diff"} onclick={showDiff}>Changes</button>{/if}
-        <button class="ghost" class:on={mode === "edit"} disabled={!ready} onclick={() => { draft = content; mode = "edit"; }}>Edit</button>
-        {#if a.source_kind === "message"}<button class="ghost" class:on={mode === "ask"} onclick={() => (mode = "ask")}>Ask to change…</button>{/if}
+        <button class="ghost" class:on={mode === "edit"} disabled={!ready} onclick={() => begin("edit")}>Edit</button>
+        {#if a.source_kind === "message"}<button class="ghost" class:on={mode === "ask"} disabled={!ready} onclick={() => begin("ask")}>Ask to change…</button>{/if}
         <span class="grow"></span>
         <button class="ghost" disabled={!ready} onclick={copy} title="Copy">Copy</button>
         <button class="ghost" disabled={!ready} onclick={download} title="Save a copy">Download</button>
@@ -230,16 +261,16 @@
         </div>
         <pre class="diff">{#each diff.split("\n") as line, i (i)}<span class:add={line.startsWith("+") && !line.startsWith("+++")} class:del={line.startsWith("-") && !line.startsWith("---")} class:hunk={line.startsWith("@@")}>{line}
 </span>{/each}</pre>
-      {:else if mode === "edit"}
-        <textarea class="editor mono" bind:value={draft} aria-label="Artifact content" spellcheck="false"></textarea>
+      {:else if mode === "edit" && ready}
+        <textarea class="editor mono" bind:value={draft.text} aria-label="Artifact content" spellcheck="false"></textarea>
         <div class="row">
-          <input type="text" class="grow" placeholder="What changed (optional)" bind:value={note} aria-label="Change note" />
-          <button class="primary" onclick={saveEdit} disabled={draft === content}>Save as v{a.latest + 1}</button>
+          <input type="text" class="grow" placeholder="What changed (optional)" bind:value={draft.note} aria-label="Change note" />
+          <button class="primary" onclick={saveEdit} disabled={draft.text === content}>Save as v{a.latest + 1}</button>
         </div>
-      {:else if mode === "ask"}
+      {:else if mode === "ask" && ready}
         <p class="small muted">Your note and this version go back to {a.author_label} in the chat it came from. When it replies, the code in its answer becomes v{a.latest + 1}.</p>
-        <textarea rows="4" bind:value={note} placeholder="e.g. Make the header sticky and use a dark theme" aria-label="Requested change"></textarea>
-        <div class="row"><span class="grow"></span><button class="primary" onclick={askChange} disabled={!note.trim()}>Send</button></div>
+        <textarea rows="4" bind:value={draft.request} placeholder="e.g. Make the header sticky and use a dark theme" aria-label="Requested change"></textarea>
+        <div class="row"><span class="grow"></span><button class="primary" onclick={askChange} disabled={!draft.request.trim()}>Send</button></div>
       {/if}
     </div>
   </div>

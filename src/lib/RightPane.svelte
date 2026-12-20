@@ -84,7 +84,7 @@
         </select>
       {/if}
       {#if openId}
-        {#key openId}<ArtifactPreview id={openId} />{/key}
+        {#key JSON.stringify([artifacts.previewScope, openId])}<ArtifactPreview id={openId} />{/key}
       {:else}
         <p class="muted small">Open an artifact to preview it here: use “Open as artifact” on a reply, or pick one from Artifacts in the sidebar.</p>
       {/if}

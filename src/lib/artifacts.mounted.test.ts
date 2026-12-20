@@ -247,3 +247,164 @@ it("does not reopen an Ask artifact over a different chat after a delayed creati
   await chat.open("first");
   await rendered("Private body 1");
 });
+
+function askView(id: string, status: "running" | "done" = "done"): ChatView {
+  const message = { chat_id: id, seat_id: "seat", speaker: "seat", label: "Seat", status: "done",
+    created_at: 1, elapsed_ms: null, error: null } as const;
+  return {
+    chat: { id, project_id: null, kind: "ask", association_generation: 0, title: id, created_at: 1, updated_at: 1 },
+    seats: [{ id: "seat", chat_id: id, account_id: "account", role: "ask", backend: "claude", label: "Seat", session_id: null }],
+    messages: [
+      { ...message, id: "source", exchange: 1, text: "Original" },
+      { ...message, id: "reserved", exchange: 2, text: "Updated", status },
+      { ...message, id: "other", exchange: 3, text: "Unrelated" },
+    ],
+    has_answer: true, running_group: false, revision: "", unchanged: false, has_older: false, latest_summary: null,
+  };
+}
+const field = (name: string) => pane()?.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${name}"]`);
+function typeIn(name: string, text: string) {
+  const input = field(name)!;
+  input.value = text;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  return input;
+}
+async function openAskArtifact() {
+  const { publish, list } = catalog();
+  vi.spyOn(api, "accountLimits").mockResolvedValue([]);
+  vi.spyOn(api, "chatsRecent").mockResolvedValue([]);
+  const get = vi.spyOn(api, "chatGet").mockImplementation(async id => askView(id));
+  await chat.init();
+  await chat.open("A");
+  start({ kind: "ask" });
+  await vi.waitFor(() => expect(list).toHaveBeenCalledWith(null));
+  const row: Artifact = { ...artifact("Plan"), project_id: null, chat_id: "A", source_kind: "message", source_id: "source" };
+  publish(row);
+  await rendered("Plan body 1");
+  return { get, publish, row };
+}
+
+it.each(["before", "during", "after"])("saves one offscreen version when finished arrives %s the acknowledgement lookup", async when => {
+  const { get } = await openAskArtifact();
+  const sent = deferred<{ chat_id: string; reply_ids: string[] }>();
+  const send = vi.spyOn(api, "askSend").mockReturnValue(sent.promise);
+  const save = vi.spyOn(api, "artifactSave").mockResolvedValue(2);
+  button("Ask to change…").click();
+  await tick();
+  typeIn("Requested change", "Update the plan");
+  await tick();
+  pane()!.querySelector<HTMLButtonElement>(".art .primary")!.click();
+  await vi.waitFor(() => expect(send).toHaveBeenCalledWith("A", expect.stringContaining("Update the plan"), ["account"]));
+  expect(get).toHaveBeenCalledWith("A", 1, undefined, "source", ["source"]);
+  await chat.open("B");
+  app.rightOpen = false;
+  await tick();
+  const prompt = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Prompt"]')!;
+  prompt.focus();
+  const first = deferred<ChatView>();
+  if (when !== "before") get.mockReturnValueOnce(first.promise);
+  const finish = (chat_id = "A", message_id = "reserved") => fire("chat-event", { kind: "finished", chat_id, message_id });
+  if (when === "before") finish();
+  sent.resolve({ chat_id: "A", reply_ids: ["reserved"] });
+  await vi.waitFor(() => expect(get).toHaveBeenCalledWith("A", 1, undefined, "reserved", ["reserved"]));
+  if (when !== "before") {
+    finish("foreign");
+    finish("A", "other");
+    if (when === "after") {
+      first.resolve(askView("A", "running"));
+      await tick();
+      expect(save).not.toHaveBeenCalled();
+    }
+    finish();
+    finish();
+    if (when === "during") first.resolve(askView("A", "running"));
+  }
+  await vi.waitFor(() => expect(save).toHaveBeenCalledWith("Plan", "Updated", "Changed on request", "Seat"));
+  finish();
+  await tick();
+  expect(save).toHaveBeenCalledOnce();
+  expect(chat.view?.chat.id).toBe("B");
+  expect(app.rightOpen).toBe(false);
+  expect(document.activeElement).toBe(prompt);
+});
+
+it("keeps the verified editor on refresh failure and restores scoped drafts only after revalidation", async () => {
+  const { get, publish, row } = await openAskArtifact();
+  button("Edit").click();
+  await tick();
+  typeIn("Artifact content", "Private draft");
+  const note = typeIn("Change note", "Private note");
+  note.focus();
+  get.mockRejectedValueOnce(Error("offline"));
+  await chat.reload(true);
+  await tick();
+  expect(chat.contextReady).toBe(false);
+  expect(document.activeElement).toBe(note);
+  expect(field("Artifact content")?.value).toBe("Private draft");
+  await chat.open("B");
+  publish({ ...row, id: "B plan", chat_id: "B" });
+  await rendered("B plan body 1");
+  expect(field("Change note")).toBeFalsy();
+  publish({ ...row, latest: 2 });
+  publish({ ...row, id: "Newer" });
+  const verify = deferred<ChatView>();
+  get.mockReturnValueOnce(verify.promise);
+  const returning = chat.open("A");
+  await tick();
+  expect(field("Artifact content")).toBeFalsy();
+  verify.resolve(askView("A"));
+  await returning;
+  await vi.waitFor(() => expect(field("Change note")?.value).toBe("Private note"));
+  expect(field("Artifact content")?.value).toBe("Private draft");
+  expect(version().value).toBe("1");
+  button("Ask to change…").click();
+  await tick();
+  typeIn("Requested change", "Private request");
+  app.rightOpen = false;
+  await tick();
+  app.rightOpen = true;
+  await vi.waitFor(() => expect(field("Requested change")?.value).toBe("Private request"));
+  get.mockRejectedValueOnce(Error("forbidden"));
+  await chat.reload(true);
+  await tick();
+  expect(pane()?.querySelector(".art")).toBeNull();
+  await chat.open("A");
+  await rendered("Plan body 2");
+  button("Edit").click();
+  await tick();
+  expect(field("Artifact content")?.value).toBe("Plan body 2");
+  expect(field("Change note")?.value).toBe("");
+  button("Ask to change…").click();
+  await tick();
+  expect(field("Requested change")?.value).toBe("");
+});
+
+it("discards an in-flight version and private notes on artifact denial", async () => {
+  const { get, publish, row } = await openAskArtifact();
+  const reply = deferred<ChatView>();
+  get.mockImplementation(async (id, _limit, _known, after) => after === "reserved" ? reply.promise : askView(id));
+  vi.spyOn(api, "askSend").mockResolvedValue({ chat_id: "A", reply_ids: ["reserved"] });
+  const save = vi.spyOn(api, "artifactSave").mockResolvedValue(2);
+  button("Ask to change…").click();
+  await tick();
+  typeIn("Requested change", "Make a version");
+  await tick();
+  pane()!.querySelector<HTMLButtonElement>(".art .primary")!.click();
+  await vi.waitFor(() => expect(get).toHaveBeenCalledWith("A", 1, undefined, "reserved", ["reserved"]));
+  button("Edit").click();
+  await tick();
+  typeIn("Change note", "Private");
+  vi.mocked(api.artifactGet).mockRejectedValueOnce(Error("403 forbidden"));
+  publish({ ...row, latest: 2 });
+  await vi.waitFor(() => expect(pane()?.textContent).toContain("403 forbidden"));
+  expect(field("Change note")).toBeFalsy();
+  reply.resolve(askView("A"));
+  app.rightOpen = false;
+  await tick();
+  app.rightOpen = true;
+  await rendered("Plan body 2");
+  expect(save).not.toHaveBeenCalled();
+  button("Edit").click();
+  await tick();
+  expect(field("Change note")?.value).toBe("");
+});

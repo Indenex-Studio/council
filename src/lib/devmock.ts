@@ -439,14 +439,17 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         }
         const ex = messages.filter((m) => m.chat_id === chat!.id && m.speaker === "user").length;
         addMsg({ chat_id: chat.id, speaker: "user", label: settings.user_name, text: String(args.prompt), images: args.images as string[] | undefined, exchange: ex });
+        const reply_ids: string[] = [];
         for (const id of args.accountIds as string[]) {
           const a = accounts.find((x) => x.id === id)!;
           let seat = seats.find((s) => s.chat_id === chat!.id && s.account_id === id && s.role === "ask");
           if (!seat) { seat = { id: crypto.randomUUID(), chat_id: chat.id, account_id: id, backend: a.kind, label: a.name, session_id: null, role: "ask" }; seats.push(seat); }
-          stream(addMsg({ chat_id: chat.id, seat_id: seat.id, speaker: "seat", label: a.name, status: "running", exchange: ex }));
+          const reply = addMsg({ chat_id: chat.id, seat_id: seat.id, speaker: "seat", label: a.name, status: "running", exchange: ex });
+          reply_ids.push(reply.id);
+          stream(reply);
         }
         chat.updated_at = Date.now();
-        return { chat_id: chat.id };
+        return { chat_id: chat.id, reply_ids };
       }
       case "reply_stop": {
         const m = messages.find((x) => x.id === args.messageId)!;

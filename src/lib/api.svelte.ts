@@ -714,7 +714,7 @@ export const api = {
   chatRename: (id: string, title: string) => invoke<void>("chat_rename", { id, title }),
   chatDelete: (id: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("chat_delete", { id, expectedProject, expectedGeneration }).then(result => { forgetHistory({ kind: "chat", id }); return result; }),
   askSend: (chatId: string | null, prompt: string, accountIds: string[], images?: string[], sendId?: string) =>
-    invoke<{ chat_id: string }>("ask_send", { chatId, prompt, accountIds, images, sendId }),
+    invoke<{ chat_id: string; reply_ids?: string[] }>("ask_send", { chatId, prompt, accountIds, images, sendId }),
   replyStop: (messageId: string, expectedProject: string | null, expectedGeneration: number) => invoke<void>("reply_stop", { messageId, expectedProject, expectedGeneration }),
   replyRetry: (messageId: string) => invoke<void>("reply_retry", { messageId }),
   groupStart: (chatId: string) => invoke<void>("group_start", { chatId }),
