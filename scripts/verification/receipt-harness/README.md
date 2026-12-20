@@ -78,7 +78,49 @@ timeout 30s python3 -B scripts/verification/receipt-harness/test_run.py -v
 These tests create a tiny local Git tree and simulate Cargo and libtest.
 They check cleanup, failure and zero-test handling without compiling Rust.
 
-## Isolated eligibility interoperability fixture
+## Current T225 checkpoint contract
+
+The superseding eligibility pin is commit
+`1ef457e53618244563b11cb239f9a64f2848966b`, blob
+`b9050610d609822c01a855e45ec354589fac88fe`. Both eligibility revisions use
+application lock blob `ff5bf64ff8acae75d7ca167daeb8c24dbf7bd85c`.
+The execution, evidence and harness dependency pins above still apply.
+
+Check only the local sources, selected cases and mock checkpoint data with
+
+```sh
+python3 -B scripts/verification/receipt-harness/interop.py --checkpoint --check-only
+```
+
+The shared Rust run uses
+
+```sh
+python3 -B scripts/verification/receipt-harness/interop.py --checkpoint
+```
+
+Both commands accept `--repo /path/to/council.git`. The current profile stages
+only `checkpoint.rs` as the storage adapter. Its report identifies the contract,
+commit and blob. It requires four distinct checkpoint test names and 58 filtered
+tests. A missing pin stops preparation. Historical summaries and the Python
+`fixture_consistent` result cannot satisfy the Rust check.
+
+| Boundary | Expected behavior |
+| --- | --- |
+| Scope continuity | `checkpoint.json` supplies independent host and journal records for the same project, trust domain, repository, nonzero epoch and revision. Missing or divergent records block storage. Only an enrolled intact scope can report `Unseen`. |
+| Commit and acknowledgement | T225 runs its transition once on the prior state. The simulated write advances the revision once. Only a matching acknowledgement for that scope, epoch and next revision can yield a prediction, even for a previously predicted row. |
+| Lost history or response | Conflicting rows, pending failures and uncertain writes block prediction. A lost or stale acknowledgement may follow a committed mock write. That observation must still block. |
+| Fresh evidence | Every scenario starts a new T217 pilot and re-evaluates T202 within the handoff. Only the final ready result reaches prediction. Previous history cannot replace approval, a valid lease or intact artifact bytes. |
+
+The Python check rejects ten altered checkpoint inputs. The Rust adapter models
+one synthetic target in memory. It cannot establish durable commits, independent
+production authentication, restart recovery or failure redelivery. After any wait
+or restart a real host would need to reauthenticate the entire batch and reconcile
+uncertain storage and outstanding failures before attempting another prediction.
+
+## Frozen eligibility interoperability fixture
+
+The original command below retains T225 `469a6f05` for historical comparison.
+Its results apply only to the frozen storage interface.
 
 Run only the four T217 → T202 → T225 cases from a checkout containing the pinned
 Git objects and the offline prerequisites above.
