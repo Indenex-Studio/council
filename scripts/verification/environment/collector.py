@@ -71,10 +71,11 @@ def _approved(scope, approval):
             and matches(HEX, scope.policy_sha256)
             and type(approval.valid_from) is int and type(approval.expires_at) is int
             and 0 <= approval.valid_from < approval.expires_at < 2**63
-            and type(approval.tools) is dict
-            and approval.tools.keys() == TOOL_NAMES[scope.kind]):
+            and type(approval.tools) is dict and len(approval.tools) == len(TOOL_NAMES[scope.kind])):
         return None
     pins = approval.tools.copy()
+    if pins.keys() != TOOL_NAMES[scope.kind]:
+        return None
     return pins if all(_valid_pin(k, p) for k, p in pins.items()) else None
 
 
@@ -206,13 +207,16 @@ def collect(scope, *, approval=None, clock=time.time):
     if pins is None:
         return _encode({"status": "unknown", "reason": "not_approved"})
     started = _now(clock)
-    if started is None or not approval.valid_from <= started < approval.expires_at:
+    if (started is None or not approval.valid_from <= started < approval.expires_at
+            or pins != approval.tools):
         return _encode({"status": "unknown", "reason": "not_current"})
     deadline = time.monotonic() + MAX_SECONDS
     observations = {}
     snapshots = {}
     budget = MAX_TOTAL
     for name in sorted(pins):
+        if pins != approval.tools:
+            return _encode({"status": "unknown", "reason": "not_current"})
         if time.monotonic() >= deadline:
             return _encode({"status": "unknown", "reason": "timeout"})
         observations[name], budget, snapshots[name] = _observe(pins[name], budget, deadline)
