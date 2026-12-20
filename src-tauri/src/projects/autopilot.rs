@@ -520,6 +520,11 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 .filter(|c| c.sha == head && c.action.starts_with("review:") && c.live(now_ms()))
                 .map(|c| c.action)
                 .collect();
+            // Another pass (a status event, a heartbeat) claimed a reviewer since these facts were
+            // read. Its slot is not ours to add to: the next pass decides with current facts.
+            if taken.len() != f.reviewers {
+                return Ok(());
+            }
             let mut slots = (1..).map(|n| format!("review:{n}")).filter(|a| !taken.contains(a));
             for account in accounts {
                 let action = slots.next().context("No review slot")?;
