@@ -21,6 +21,7 @@ const MAX_ENTRIES: usize = 4096;
 const MAX_INPUTS: usize = 128;
 const MAX_PATH: usize = 240;
 const MAX_FILE: usize = 256 * 1024;
+const MAX_HINT_BYTES: usize = 8192;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const HINTS: &str = ".council/optimization.json";
 
@@ -87,12 +88,13 @@ fn sensitive(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "private" | "keys" | "certs" | "vault" | "auth"
+        "private" | "keys" | "certs" | "vault" | "token" | "tokens"
     ) || [
         "secret",
         "credential",
         "password",
-        "token",
+        "access_token",
+        "api_token",
         "api_key",
         "apikey",
         "ghp_",
@@ -107,14 +109,13 @@ fn sensitive(name: &str) -> bool {
 fn visible(parent: &str, name: &str) -> bool {
     match parent {
         ".github" => name == "workflows",
-        ".council" => name == "optimization.json",
         ".circleci" => name == "config.yml",
         _ => {
             !name.starts_with('.')
                 || (parent.is_empty()
                     && matches!(
                         name,
-                        ".github" | ".gitlab-ci.yml" | ".circleci" | ".council" | ".travis.yml"
+                        ".github" | ".gitlab-ci.yml" | ".circleci" | ".travis.yml"
                     ))
         }
     }
@@ -131,9 +132,6 @@ enum Kind {
 
 fn kind(path: &str, name: &str) -> Option<Kind> {
     use Kind::*;
-    if path == HINTS {
-        return Some(Hints);
-    }
     if path.starts_with(".github/workflows/") {
         return (name.ends_with(".yml") || name.ends_with(".yaml")).then_some(Ci);
     }
@@ -228,7 +226,14 @@ struct Scan {
 impl Scan {
     fn run(path: &Path) -> Self {
         let mut scan = Self::default();
-        if path.as_os_str().len() > libc::PATH_MAX as usize {
+        if path.as_os_str().len() > libc::PATH_MAX as usize
+            || path.iter().any(|part| {
+                matches!(
+                    part.to_str(),
+                    Some(".claude" | ".codex" | ".git" | ".ssh" | ".aws" | ".gnupg")
+                )
+            })
+        {
             scan.gaps.insert("invalid root");
         } else if let Ok(root) = pin(None, path) {
             scan.walk(&root);
@@ -334,8 +339,23 @@ impl Scan {
             queue.extend(children);
         }
         paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        // A direct, optional probe last keeps the hints tree out of the walk.
+        // It can consume only unused input and byte budgets.
+        paths.push((HINTS.to_owned(), Kind::Hints));
         for (path, kind) in paths {
-            match self.read(root, Path::new(&path)) {
+            let file = match pin(Some(root), Path::new(&path)) {
+                Ok(file) => file,
+                Err(e) if kind == Kind::Hints && e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    self.gaps.insert("input unavailable or unsafe");
+                    continue;
+                }
+            };
+            if self.inputs.len() >= MAX_INPUTS {
+                self.gaps.insert("input limit");
+                break;
+            }
+            match self.read(file, kind) {
                 Ok(data) => self.inputs.push((path, kind, data)),
                 Err(reason) => {
                     self.gaps.insert(reason);
@@ -344,12 +364,14 @@ impl Scan {
         }
     }
 
-    fn read(&mut self, root: &File, path: &Path) -> Result<Vec<u8>, &'static str> {
+    fn read(&mut self, pin: File, kind: Kind) -> Result<Vec<u8>, &'static str> {
         let unavailable = "input unavailable or unsafe";
-        let pin = pin(Some(root), path).map_err(|_| unavailable)?;
         let meta = pin.metadata().map_err(|_| unavailable)?;
         if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o111 != 0 {
             return Err(unavailable);
+        }
+        if kind == Kind::Hints && meta.len() > MAX_HINT_BYTES as u64 {
+            return Err("project hints size limit");
         }
         if meta.len() > MAX_FILE as u64 {
             return Err("file size limit");
@@ -439,6 +461,7 @@ struct Profile {
     requirements: Labels,
     caches: Labels,
     unknowns: Labels,
+    gaps: Labels,
     reasons: Labels,
     builds: BTreeSet<Recipe>,
     checks: BTreeSet<Recipe>,
@@ -506,7 +529,7 @@ impl Profile {
                         self.nodes.insert(dir.to_owned(), pkg);
                     }
                     _ => {
-                        self.unknowns.insert("invalid package.json");
+                        self.gaps.insert("invalid package.json");
                     }
                 }
             }
@@ -599,16 +622,16 @@ impl Profile {
     // Only allow fixed labels. Hints cannot supply argv, remove detected
     // requirements, narrow impact or assert that any validation has passed.
     fn hints(&mut self, data: &[u8]) {
-        let Ok(hints) = serde_json::from_slice::<Value>(data) else {
-            self.unknowns.insert("malformed project hints");
+        let Ok(Value::Object(hints)) = serde_json::from_slice::<Value>(data) else {
+            self.gaps.insert("malformed project hints");
             return;
         };
-        if hints["version"].as_u64() != Some(1) {
-            self.unknowns.insert("unsupported project hints version");
+        if hints.get("version").and_then(Value::as_u64) != Some(1) {
+            self.gaps.insert("unsupported project hints version");
             return;
         }
         self.reasons.insert("version 1 additive project hints");
-        for (key, values) in hints.as_object().unwrap() {
+        for (key, values) in &hints {
             let (target, allowed): (_, &[&'static str]) = match key.as_str() {
                 "version" => continue,
                 "stack" => (
@@ -653,14 +676,14 @@ impl Profile {
                 }
             };
             let Some(values) = values.as_array() else {
-                self.unknowns.insert("invalid project hint");
+                self.gaps.insert("invalid project hint");
                 continue;
             };
             for value in values {
                 if let Some(&label) = allowed.iter().find(|&&s| value == s) {
                     target.insert(label);
                 } else {
-                    self.unknowns.insert("invalid project hint");
+                    self.gaps.insert("invalid project hint");
                 }
             }
         }
@@ -692,6 +715,21 @@ impl Profile {
     }
 
     fn javascript(&mut self, scan: &Scan) {
+        let locks: BTreeMap<_, _> = scan
+            .inputs
+            .iter()
+            .filter_map(|(path, _, _)| {
+                let (dir, name) = path.rsplit_once('/').unwrap_or((".", path));
+                let manager = match name {
+                    "pnpm-lock.yaml" => "pnpm",
+                    "package-lock.json" => "npm",
+                    "bun.lock" => "bun",
+                    "yarn.lock" => "yarn",
+                    _ => return None,
+                };
+                Some((dir, manager))
+            })
+            .collect();
         for (dir, pkg) in &self.nodes {
             if pkg.get("workspaces").is_some() {
                 self.stack.insert("monorepo");
@@ -733,26 +771,26 @@ impl Profile {
                 .as_str()
                 .and_then(|s| s.split_once('@'))
                 .map(|v| v.0);
-            let lock = |name: &str| {
-                let local = format!("{dir}/{name}");
-                scan.inputs
-                    .iter()
-                    .any(|(path, _, _)| path == name || path == &local)
-            };
             let manager = match declared {
                 Some("pnpm") => "pnpm",
                 Some("yarn") => "yarn",
                 Some("bun") => "bun",
                 Some("npm") => "npm",
-                None if lock("pnpm-lock.yaml") => "pnpm",
-                None if lock("yarn.lock") => "yarn",
-                None if lock("bun.lock") => "bun",
-                None if lock("package-lock.json") => "npm",
-                _ => {
-                    self.unknowns
-                        .insert("JavaScript package manager assumed npm");
-                    "npm"
-                }
+                _ => Path::new(dir)
+                    .ancestors()
+                    .find_map(|p| {
+                        let key = if p.as_os_str().is_empty() {
+                            "."
+                        } else {
+                            p.to_str()?
+                        };
+                        locks.get(key).copied()
+                    })
+                    .unwrap_or_else(|| {
+                        self.unknowns
+                            .insert("JavaScript package manager assumed npm");
+                        "npm"
+                    }),
             };
             self.caches.insert(manager);
             // Never copy script bodies or arbitrary keys to the profile.
@@ -778,12 +816,15 @@ fn recipes(items: BTreeSet<Recipe>) -> Vec<Value> {
 }
 
 /// Read bounded local evidence and return a versioned JSON profile. Suggestions
-/// are advisory data, never authorization. Fingerprints cover input paths and
-/// bytes plus detected source languages, not source contents or build outputs.
+/// in `suggestions.{build,check}` are fixed argv with relative working directories.
+/// They grant no execution or cache reuse rights. The fingerprint covers input
+/// paths and bytes plus source languages. It is unsuitable as a build cache key.
+/// `complete` covers the bounded scan only. Dependency edges are heuristic and
+/// impact always retains full validation. Requires Linux openat2 and procfs.
 /// Root-only `.council/optimization.json` may add known labels, e.g.
 /// `{"version":1,"stack":["python"],"requirements":["integration"]}`.
 pub fn discover(root: &Path) -> Value {
-    let scan = Scan::run(root);
+    let mut scan = Scan::run(root);
     let mut profile = Profile::default();
     profile.requirements.insert("full");
     profile.stack.extend(&scan.sources);
@@ -826,6 +867,7 @@ pub fn discover(root: &Path) -> Value {
     if !profile.checks.is_empty() {
         profile.requirements.insert("check");
     }
+    scan.gaps.append(&mut profile.gaps);
     profile.unknowns.extend(&scan.gaps);
     profile
         .unknowns
@@ -851,16 +893,21 @@ pub fn discover(root: &Path) -> Value {
         "version": VERSION, "fingerprint": format!("{:x}",hash.finalize()),
         "manifest_fingerprint": manifests, "ci_fingerprint": ci,
         "complete": scan.gaps.is_empty(),
-        "stack": profile.stack, "requirements": profile.requirements,
-        "suggestions": {"build":recipes(profile.builds),"check":recipes(profile.checks)},
+        "stack": profile.stack, "source_signals":scan.sources, "requirements": profile.requirements,
+        "suggestions": {"build": recipes(profile.builds), "check": recipes(profile.checks)},
         "cache_hints": profile.caches,
-        "dependencies":{"roots":profile.roots, "possible_local_edges":edges, "complete":false},
-        "impact":{"scope":"full_project","reason":"dependency coverage unproven"},
-        "limits":{"depth":MAX_DEPTH,"directories":MAX_DIRS,"entries":MAX_ENTRIES,
-            "inputs":MAX_INPUTS,"dependency_edges":MAX_INPUTS,"path_bytes":MAX_PATH,"file_bytes":MAX_FILE,"bytes":MAX_BYTES},
-        "usage":{"directories":scan.directories,"entries":scan.entries,
-            "inputs":scan.inputs.len(),"bytes":scan.bytes},
-        "gaps":scan.gaps, "unknowns":profile.unknowns, "reasons":profile.reasons
+        "dependencies": {"roots": profile.roots, "possible_local_edges": edges, "complete": false},
+        "impact": {"scope": "full_project", "reason": "dependency coverage unproven"},
+        "limits": {
+            "depth": MAX_DEPTH, "directories": MAX_DIRS, "entries": MAX_ENTRIES,
+            "inputs": MAX_INPUTS, "dependency_edges": MAX_INPUTS, "path_bytes": MAX_PATH,
+            "file_bytes": MAX_FILE, "hint_bytes": MAX_HINT_BYTES, "bytes": MAX_BYTES
+        },
+        "usage": {
+            "directories": scan.directories, "entries": scan.entries,
+            "inputs": scan.inputs.len(), "bytes": scan.bytes
+        },
+        "gaps": scan.gaps, "unknowns": profile.unknowns, "reasons": profile.reasons
     })
 }
 
@@ -1039,7 +1086,10 @@ mod tests {
             "go.mod",
             "../Cargo.toml",
         ] {
-            assert!(Scan::default().read(&root, Path::new(path)).is_err());
+            let result = pin(Some(&root), Path::new(path))
+                .map_err(|_| "unsafe")
+                .and_then(|file| Scan::default().read(file, Kind::Manifest));
+            assert!(result.is_err());
         }
     }
 
@@ -1105,7 +1155,7 @@ mod tests {
         for ignored in [
             ".git/Cargo.toml",
             ".env",
-            ".claude/credentials.json",
+            ".hidden/Cargo.toml",
             "target/go.mod",
             "node_modules/example/package.json",
             "build/Makefile",
@@ -1232,6 +1282,57 @@ mod tests {
     }
 
     #[test]
+    fn hints_never_displace_real_inputs_or_follow_a_private_link() {
+        let f = Fixture::new();
+        f.put("go.mod", "module sample");
+        for i in 1..MAX_INPUTS {
+            f.put(&format!("{i}.proto"), "");
+        }
+        let original = discover(&f.0);
+        assert_eq!(original["complete"], true);
+        f.put(HINTS, r#"{"version":1,"requirements":["lint"]}"#);
+        let limited = discover(&f.0);
+        assert!(has(&limited["gaps"], "input limit"));
+        assert_eq!(original["requirements"], limited["requirements"]);
+        assert_eq!(original["suggestions"], limited["suggestions"]);
+
+        let large = Fixture::new();
+        large.put(HINTS, vec![0; MAX_HINT_BYTES + 1]);
+        let p = discover(&large.0);
+        assert!(has(&p["gaps"], "project hints size limit"));
+        assert_eq!(p["usage"]["bytes"], 0);
+
+        let link = Fixture::new();
+        symlink(f.0.join(".council"), link.0.join(".council")).unwrap();
+        let p = discover(&link.0);
+        assert_eq!(p["usage"]["bytes"], 0);
+        assert_eq!(p["complete"], false);
+    }
+
+    #[test]
+    fn scripts_use_declared_or_nearest_package_manager() {
+        let f = Fixture::new();
+        f.put("pnpm-lock.yaml", "");
+        f.put("tools/package-lock.json", "");
+        f.put(
+            "tools/ui/package.json",
+            r#"{"scripts":{"build":"anything"}}"#,
+        );
+        f.put(
+            "tools/lib/package.json",
+            r#"{"packageManager":"yarn@4","scripts":{"build":"anything"}}"#,
+        );
+        let p = discover(&f.0);
+        assert_eq!(
+            p["suggestions"]["build"],
+            json!([
+                {"cwd":"tools/lib","argv":["yarn","run","build"]},
+                {"cwd":"tools/ui","argv":["npm","run","build"]}
+            ])
+        );
+    }
+
+    #[test]
     fn resume_after_deferral_and_replay_without_writing_or_losing_overrides() {
         let f = Fixture::new();
         f.put("go.mod", "module sample");
@@ -1315,5 +1416,24 @@ mod tests {
         let result = refresh_decision(&saved, Refresh::Active(Some(&current)));
         assert_eq!(result["action"], "defer");
         assert_eq!(result["state"], saved);
+    }
+
+    #[test]
+    fn broken_json_cannot_replace_existing_requirements() {
+        let f = Fixture::new();
+        f.put("package.json", r#"{"scripts":{"test":"ignored"}}"#);
+        f.put(HINTS, r#"{"version":1,"requirements":["integration"]}"#);
+        let initial = discover(&f.0);
+        assert!(has(&initial["requirements"], "integration"));
+        let saved = json!({"profile":initial});
+        for file in ["package.json", HINTS] {
+            f.put(file, "{");
+            let partial = discover(&f.0);
+            assert_eq!(partial["complete"], false);
+            let result = refresh_decision(&saved, Refresh::Active(Some(&partial)));
+            assert_eq!(result["action"], "defer");
+            assert_eq!(result["state"], saved);
+            f.put(file, "{}");
+        }
     }
 }
