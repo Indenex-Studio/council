@@ -277,8 +277,14 @@ pub fn publish_in(tx: &Transaction<'_>, i: &Instruction) -> Result<Publication> 
     let inserted = tx.execute(
         INSERT,
         params![
-            i.item, t.project, t.worker, t.generation, t.assignment,
-            i.supersession_key, i.revision, i.binding
+            i.item,
+            t.project,
+            t.worker,
+            t.generation,
+            t.assignment,
+            i.supersession_key,
+            i.revision,
+            i.binding
         ],
     )?;
     if inserted == 0 {
@@ -312,8 +318,14 @@ pub fn begin_send_in(tx: &Transaction<'_>, live: &Target, i: &Instruction) -> Re
     Ok(tx.execute(
         BEGIN_SEND,
         params![
-            i.item, live.project, live.worker, live.generation, live.assignment,
-            i.supersession_key, i.revision, i.binding
+            i.item,
+            live.project,
+            live.worker,
+            live.generation,
+            live.assignment,
+            i.supersession_key,
+            i.revision,
+            i.binding
         ],
     )? == 1)
 }
@@ -337,8 +349,15 @@ pub fn observe_in(
     Ok(tx.execute(
         OBSERVE,
         params![
-            i.item, t.project, t.worker, t.generation, t.assignment,
-            i.supersession_key, i.revision, i.binding, phase
+            i.item,
+            t.project,
+            t.worker,
+            t.generation,
+            t.assignment,
+            i.supersession_key,
+            i.revision,
+            i.binding,
+            phase
         ],
     )? == 1)
 }
@@ -390,4 +409,313 @@ pub fn revalidate_in(
         "worker directions changed during verification"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::TransactionBehavior::Immediate;
+    use std::{sync::Barrier, thread};
+
+    fn direction(item: &str, key: Option<&str>, revision: i64, binding: &str) -> Instruction {
+        Instruction {
+            target: Target {
+                project: "studio".into(),
+                worker: "T226".into(),
+                generation: 2,
+                assignment: "queue-integration".into(),
+            },
+            item: item.into(),
+            supersession_key: key.map(String::from),
+            revision,
+            binding: binding.into(),
+        }
+    }
+
+    fn pin(item: &str, revision: i64) -> Instruction {
+        direction(item, Some("T222"), revision, item)
+    }
+
+    fn memory() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        init(&db)?;
+        Ok(db)
+    }
+
+    fn publish(db: &mut Connection, i: &Instruction) -> Result<Publication> {
+        let tx = db.transaction_with_behavior(Immediate)?;
+        let outcome = publish_in(&tx, i)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    fn send(db: &mut Connection, i: &Instruction) -> Result<bool> {
+        let tx = db.transaction_with_behavior(Immediate)?;
+        let won = begin_send_in(&tx, &i.target, i)?;
+        tx.commit()?;
+        Ok(won)
+    }
+
+    fn observe(db: &mut Connection, i: &Instruction, evidence: Observation) -> Result<bool> {
+        let tx = db.transaction_with_behavior(Immediate)?;
+        let changed = observe_in(&tx, i, evidence)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    fn deliver(db: &mut Connection, i: &Instruction) -> Result<()> {
+        assert!(send(db, i)?);
+        assert!(observe(db, i, Observation::ConfirmedDelivery)?);
+        Ok(())
+    }
+
+    #[test]
+    fn t226_stale_pin_rollback_and_recheck_during_acceptance() -> Result<()> {
+        // Studio 951007b pinned the bounded queue. f36757d advanced the
+        // handoff while restoring the earlier queue. b4a2552 fixed the latter.
+        let stale = direction(
+            "late",
+            Some("T222"),
+            1,
+            "17b4f818228d9a02e574bb3eb657c514cf563aa9",
+        );
+        let queue = direction(
+            "bounded",
+            Some("T222"),
+            2,
+            "696d83983cdf0ff23148abe962c760c20783c79a",
+        );
+        let initial = direction(
+            "initial",
+            Some("T224"),
+            1,
+            "58a0a39cfec5c245a643737bd8c2bdefd885cdb4",
+        );
+        let handoff = direction(
+            "advance",
+            Some("T224"),
+            2,
+            "b8e03b438e06e37bcc7a9218854bbebbe5365cd5",
+        );
+        let latest = direction(
+            "final",
+            Some("T224"),
+            3,
+            "242a0ddf38694bd2a9c68400a8a1ec33345ffa1c",
+        );
+        let t = &queue.target;
+        let mut db = memory()?;
+        assert!(!enrolled(&db, t)?);
+        for i in [&queue, &initial] {
+            publish(&mut db, i)?;
+            deliver(&mut db, i)?;
+        }
+        let checked = requirements(&db, t)?;
+        assert_eq!(
+            publish(&mut db, &stale)?,
+            Publication::Inserted {
+                retired: vec![stale.item.clone()]
+            }
+        );
+        assert!(!send(&mut db, &stale)?);
+        assert_eq!(publish(&mut db, &stale)?, Publication::Replay);
+        publish(&mut db, &handoff)?;
+        assert!(requirements(&db, t).is_err());
+        deliver(&mut db, &handoff)?;
+        assert_eq!(requirements(&db, t)?, vec![queue.clone(), handoff]);
+        publish(&mut db, &latest)?;
+        deliver(&mut db, &latest)?;
+        let current = requirements(&db, t)?;
+        assert_eq!(current, vec![queue.clone(), latest]);
+        let tx = db.transaction_with_behavior(Immediate)?;
+        assert!(revalidate_in(&tx, t, &checked).is_err());
+        assert!(revalidate_in(&tx, t, &current[..1]).is_err());
+        revalidate_in(&tx, t, &current)?;
+        tx.commit()?;
+
+        // A later decision can explicitly restore identical content, but a
+        // check against the old revision must still fail.
+        let restored = direction("again", Some("T222"), 3, &queue.binding);
+        publish(&mut db, &restored)?;
+        deliver(&mut db, &restored)?;
+        let tx = db.transaction_with_behavior(Immediate)?;
+        assert!(revalidate_in(&tx, t, &current).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_fifo_and_history_survive_replacement_and_rollback() -> Result<()> {
+        let mut db = memory()?;
+        let a = pin("old", 1);
+        let b = pin("new", 2);
+        let note = direction("note", None, 0, "unkeyed");
+        let review = direction("review", Some("review"), 1, "independent");
+        let other = direction("other", None, 0, "unkeyed");
+        for i in [&a, &note, &review, &other] {
+            publish(&mut db, i)?;
+        }
+        let tx = db.transaction_with_behavior(Immediate)?;
+        publish_in(&tx, &b)?;
+        assert_eq!(lookup(&tx, &a.item)?.unwrap().phase, Phase::Retired);
+        tx.rollback()?;
+        assert_eq!(head(&db, "studio", "T226")?.unwrap().instruction, a);
+        let tx = db.transaction_with_behavior(Immediate)?;
+        assert!(begin_send_in(&tx, &a.target, &a)?);
+        tx.rollback()?;
+        assert_eq!(
+            publish(&mut db, &b)?,
+            Publication::Inserted {
+                retired: vec![a.item.clone()]
+            }
+        );
+        assert!(!send(&mut db, &a)?);
+        assert!(!send(&mut db, &b)?);
+        for i in [&note, &review, &other, &b] {
+            assert_eq!(head(&db, "studio", "T226")?.unwrap().instruction, *i);
+            deliver(&mut db, i)?;
+        }
+        assert!(head(&db, "studio", "T226")?.is_none());
+        let retired = lookup(&db, &a.item)?.unwrap();
+        assert_eq!(retired.instruction, a);
+        assert_eq!(retired.retired_by, Some(b.item));
+        Ok(())
+    }
+
+    #[test]
+    fn exact_scope_and_payload_are_required() -> Result<()> {
+        let mut db = memory()?;
+        let first = pin("a", 1);
+        publish(&mut db, &first)?;
+        for n in 0..5 {
+            let mut other = pin(&format!("isolated-{n}"), 2);
+            match n {
+                0 => other.target.project = "other".into(),
+                1 => other.target.worker = "other".into(),
+                2 => other.target.generation += 1,
+                3 => other.target.assignment = "other".into(),
+                _ => other.supersession_key = Some("other".into()),
+            }
+            assert_eq!(publish(&mut db, &other)?, Publication::Inserted { retired: vec![] });
+        }
+        assert_eq!(lookup(&db, "a")?.unwrap().phase, Phase::Unsent);
+        let mut wrong = first.clone();
+        wrong.binding = "different".into();
+        assert!(publish(&mut db, &wrong).is_err());
+        assert!(!send(&mut db, &wrong)?);
+        assert!(publish(&mut db, &pin("other-id", 1)).is_err());
+        assert!(publish(&mut db, &direction("bad", Some(" "), 2, "x")).is_err());
+        assert!(publish(&mut db, &direction("bad", None, 2, "x")).is_err());
+        let mut replacement = first.target.clone();
+        replacement.generation += 1;
+        let tx = db.transaction_with_behavior(Immediate)?;
+        assert!(!begin_send_in(&tx, &replacement, &first)?);
+        assert!(observe_in(&tx, &first, Observation::AbandonedUnsent)?);
+        assert!(!begin_send_in(&tx, &first.target, &first)?);
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn uncertain_send_holds_through_two_restarts() -> Result<()> {
+        let dir = tempfile::tempdir_in("/dev/shm")?;
+        let path = dir.path().join("restart.sqlite");
+        let a = pin("sent-once", 1);
+        let b = pin("pending", 2);
+        let c = pin("latest", 3);
+        let mut db = Connection::open(&path)?;
+        init(&db)?;
+        publish(&mut db, &a)?;
+        assert!(send(&mut db, &a)?);
+        publish(&mut db, &b)?;
+        assert_eq!(head(&db, "studio", "T226")?.unwrap().phase, Phase::InFlight);
+        drop(db);
+
+        let mut db = Connection::open(&path)?;
+        init(&db)?;
+        assert!(!send(&mut db, &a)?);
+        assert!(!send(&mut db, &b)?);
+        assert!(!observe(&mut db, &a, Observation::AbandonedUnsent)?);
+        assert!(observe(&mut db, &a, Observation::Uncertain)?);
+        assert_eq!(
+            publish(&mut db, &c)?,
+            Publication::Inserted {
+                retired: vec![b.item.clone()]
+            }
+        );
+        drop(db);
+
+        let mut db = Connection::open(&path)?;
+        init(&db)?;
+        assert_eq!(head(&db, "studio", "T226")?.unwrap().phase, Phase::Uncertain);
+        assert!(!send(&mut db, &c)?);
+        assert!(!observe(&mut db, &a, Observation::Uncertain)?);
+        assert!(!observe(&mut db, &a, Observation::AbandonedUnsent)?);
+        assert!(observe(&mut db, &a, Observation::ConfirmedDelivery)?);
+        assert!(!observe(&mut db, &a, Observation::ConfirmedNonDelivery)?);
+        assert!(requirements(&db, &a.target).is_err());
+        deliver(&mut db, &c)?;
+        assert_eq!(requirements(&db, &a.target)?, vec![c]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_highest_revision_survives_every_arrival_order() -> Result<()> {
+        fn visit(order: &mut [i64], start: usize) -> Result<()> {
+            if start < order.len() {
+                for n in start..order.len() {
+                    order.swap(n, start);
+                    visit(order, start + 1)?;
+                    order.swap(n, start);
+                }
+                return Ok(());
+            }
+            let mut db = memory()?;
+            for &revision in order.iter() {
+                publish(&mut db, &pin(&revision.to_string(), revision))?;
+            }
+            let winner = pin("5", 5);
+            assert_eq!(head(&db, "studio", "T226")?.unwrap().instruction, winner);
+            deliver(&mut db, &winner)?;
+            assert!(head(&db, "studio", "T226")?.is_none());
+            for n in 1..5 {
+                assert_eq!(lookup(&db, &n.to_string())?.unwrap().phase, Phase::Retired);
+            }
+            Ok(())
+        }
+
+        visit(&mut [1, 2, 3, 4, 5], 0)
+    }
+
+    #[test]
+    fn replacement_races_the_send_right() -> Result<()> {
+        let dir = tempfile::tempdir_in("/dev/shm")?;
+        let path = dir.path().join("race.sqlite");
+        let mut sender = Connection::open(&path)?;
+        let mut writer = Connection::open(&path)?;
+        init(&sender)?;
+        let a = pin("old", 1);
+        let b = pin("new", 2);
+        publish(&mut writer, &a)?;
+        let barrier = Barrier::new(2);
+        let (sent, publication) = thread::scope(|scope| {
+            let s = scope.spawn(|| {
+                barrier.wait();
+                send(&mut sender, &a)
+            });
+            barrier.wait();
+            let p = publish(&mut writer, &b);
+            (s.join().unwrap(), p)
+        });
+        if sent? {
+            assert_eq!(publication?, Publication::Inserted { retired: vec![] });
+            assert!(!send(&mut sender, &b)?);
+            assert!(observe(&mut sender, &a, Observation::ConfirmedNonDelivery)?);
+        } else {
+            assert_eq!(publication?, Publication::Inserted { retired: vec![a.item.clone()] });
+            assert_eq!(lookup(&writer, &a.item)?.unwrap().phase, Phase::Retired);
+        }
+        assert!(!send(&mut sender, &a)?);
+        deliver(&mut sender, &b)?;
+        Ok(())
+    }
 }
