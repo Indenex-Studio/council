@@ -145,9 +145,20 @@ const COLS: &str = "a.id, a.project_id, a.title, a.kind, a.lang, a.source_kind, 
 pub struct Artifacts<'a> {
     pub store: &'a Store,
     pub data: &'a Path,
+    pub sink: Option<&'a crate::chats::Sink>,
 }
 
 impl<'a> Artifacts<'a> {
+    // MCP, desktop commands and Remote all write here. Only send identifiers
+    // across the event stream. The receiver reads the current scoped list.
+    fn changed(&self, a: &Artifact) {
+        if let Some(sink) = self.sink {
+            sink("artifact-changed", serde_json::json!({
+                "id": a.id, "project_id": a.project_id, "chat_id": a.chat_id,
+            }));
+        }
+    }
+
     fn dir(&self, a: &Artifact) -> PathBuf {
         match &a.project_id {
             Some(p) => self.data.join("projects").join(p).join("artifacts").join(&a.id),
@@ -211,6 +222,9 @@ impl<'a> Artifacts<'a> {
             params![id, n, path.to_string_lossy(), note, author, t],
         )?;
         c.execute("UPDATE artifacts SET updated_at = ?1 WHERE id = ?2", params![t, id])?;
+        drop(c);
+        // Creation also goes through here for v1.
+        self.changed(&a);
         Ok(n)
     }
 
@@ -234,6 +248,7 @@ impl<'a> Artifacts<'a> {
         let a = self.get(id)?;
         validate(title, &a.kind, a.lang.as_deref(), "")?;
         self.store.conn().execute("UPDATE artifacts SET title = ?1 WHERE id = ?2", params![title.trim(), id])?;
+        self.changed(&a);
         Ok(())
     }
 
@@ -265,7 +280,7 @@ mod tests {
     fn versioning() {
         let t = tempfile::tempdir().unwrap();
         let store = Store::in_memory().unwrap();
-        let arts = Artifacts { store: &store, data: t.path() };
+        let arts = Artifacts { store: &store, data: t.path(), sink: None };
         let a = arts.create(new("Page", "html"), "<p>one</p>").unwrap();
         assert_eq!(a.latest, 1);
         assert_eq!(arts.add_version(&a.id, "<p>two</p>\n", Some("edit"), Some("You")).unwrap(), 2);
@@ -288,7 +303,7 @@ mod tests {
     fn validation_and_limits() {
         let t = tempfile::tempdir().unwrap();
         let store = Store::in_memory().unwrap();
-        let arts = Artifacts { store: &store, data: t.path() };
+        let arts = Artifacts { store: &store, data: t.path(), sink: None };
         assert!(arts.create(new("", "html"), "x").is_err());
         assert!(arts.create(new("x", "exe"), "x").is_err());
         let mut n = new("x", "code");
@@ -303,7 +318,7 @@ mod tests {
     fn tampered_paths_are_refused() {
         let t = tempfile::tempdir().unwrap();
         let store = Store::in_memory().unwrap();
-        let arts = Artifacts { store: &store, data: t.path() };
+        let arts = Artifacts { store: &store, data: t.path(), sink: None };
         let a = arts.create(new("x", "md"), "hi").unwrap();
         std::fs::write(t.path().join("secret.txt"), "s").unwrap();
         store.conn().execute("UPDATE artifact_versions SET path = ?1", params![t.path().join("secret.txt").to_string_lossy()]).unwrap();

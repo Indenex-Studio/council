@@ -7,6 +7,10 @@ import { projects } from "./projects.svelte";
 import { refreshLinkedGroups, type Relink } from "./groupLists";
 import { Flash } from "./flash.svelte";
 
+export function chatAccessLost(error: unknown) {
+  return /no chat with id|mismatched chat|chat changed projects|not paired|isn.t paired|forbidden|unauthorized|access revoked|(?:access|permission) denied|\b(?:401|403)\b/i.test(String(error));
+}
+
 class ChatStore {
   recent = $state<Chat[]>([]);
   view = $state.raw<ChatView | null>(null);
@@ -25,8 +29,11 @@ class ChatStore {
     this.#err.set(v);
   }
   now = $state(Date.now());
-  /** Called after a reply finishes and the chat has reloaded (artifact "Ask to change" uses it). */
+  /** Called after a reply finishes and the visible chat has reloaded. */
   onFinished: ((messageId: string) => void) | null = null;
+  /** Completion belongs to the originating chat, including while it is offscreen. */
+  onReply: ((chatId: string, messageId: string) => void) | null = null;
+  onAccessLost: ((chatId: string) => void) | null = null;
   private started = false;
   private sidebar?: { again: boolean; done: Promise<void>; relinked: Set<string> };
   private recentTimer?: ReturnType<typeof setTimeout>;
@@ -46,6 +53,13 @@ class ChatStore {
   }
 
   contextReady = $state(false);
+  // Only a verified snapshot from this visit can keep an existing preview
+  // through a failed refresh. Cached previews and send permissions stay separate.
+  #verified = $state.raw<Chat | null>(null);
+  get verifiedChat() {
+    const c = this.view?.chat;
+    return c && (this.contextReady || this.#verified === c) ? c : null;
+  }
   verificationFailed = $state(false);
   private visit = 0;
   private request = 0;
@@ -117,6 +131,7 @@ class ChatStore {
       if (e.project_id) this.recent = this.recent.filter(c => c.id !== e.chat_id);
       this.queueRecent();
       if (generation !== undefined && this.view?.chat.id === e.chat_id && this.view.chat.association_generation >= generation) return;
+      this.onAccessLost?.(e.chat_id);
       for (const [id, owner] of this.streamOwners) {
         if (owner.chat !== e.chat_id) continue;
         if (owner.retired) this.streamOwners.delete(id);
@@ -193,6 +208,7 @@ class ChatStore {
   }
 
   async open(id: string | null, projectId: string | null = null) {
+    this.#verified = null;
     this.verificationFailed = false;
     this.expectedProject = projectId;
     this.contextReady = false;
@@ -221,6 +237,7 @@ class ChatStore {
     const visit = this.visit;
     this.relinking.add(id);
     this.request++;
+    this.#verified = null;
     this.contextReady = false;
     this.view = null;
     this.loading = true;
@@ -228,6 +245,7 @@ class ChatStore {
     let failure: string | undefined;
     try {
       await api.chatSetProject(id, project, from, generation);
+      this.onAccessLost?.(id);
     } catch (e) {
       failure = String(e);
     } finally {
@@ -260,8 +278,7 @@ class ChatStore {
     const scope = this.expectedProject ?? "";
     const request = ++this.request;
     this.followup = false;
-    // Only a read started after completion can deliver the final text to
-    // artifact callbacks. Keep later completions for the trailing request.
+    // Keep completions that arrive during this read for the trailing request.
     const expansion = this.expansion;
     const expanded = this.expanded;
     const prior = expanded && this.view;
@@ -318,6 +335,7 @@ class ChatStore {
       this.limit = limit ?? PAGE;
       this.expansion = undefined;
       this.view = v;
+      this.#verified = v.chat;
       this.contextReady = true;
       for (const m of received) {
         const owner = this.streamOwners.get(m.id);
@@ -342,7 +360,9 @@ class ChatStore {
         this.expansion = undefined;
         if (expanded) expanded.runningAfter = undefined;
         this.error = String(e);
-        if (/no chat with id|mismatched chat|chat changed projects|not paired|isn.t paired|forbidden|unauthorized/i.test(String(e))) {
+        if (chatAccessLost(e)) {
+          this.#verified = null;
+          this.onAccessLost?.(id);
           this.followup = false;
           this.expanded = undefined;
           historyCache.drop("chat", id);
@@ -420,7 +440,10 @@ class ChatStore {
     if (this.removedChats.has(e.chat_id)) return;
     // Running retries may be older than the window and vanish from the next
     // snapshot. Finish them by ID, before any delayed reload can race a retry.
-    if (e.kind === "finished") this.clearStream(e.message_id);
+    if (e.kind === "finished") {
+      this.clearStream(e.message_id);
+      this.onReply?.(e.chat_id, e.message_id);
+    }
     if (e.kind === "delta" || e.kind === "activity") {
       const owner = this.streamOwners.get(e.message_id);
       // A newly opened association can receive deltas before its initial

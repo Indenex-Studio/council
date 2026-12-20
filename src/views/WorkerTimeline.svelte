@@ -21,7 +21,7 @@
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
-  import VisualThumb from "../lib/VisualThumb.svelte";
+  import SharedMedia from "../lib/SharedMedia.svelte";
 
   let { id }: { id: string } = $props();
 
@@ -284,7 +284,14 @@
           {:else}
           {@const i = b.item}
           {#if i.kind === "user"}
-            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><DeliveryStatus item={i} /><MessageImages ids={i.data?.images} /><Markdown text={i.text} /></div>
+            <div class="user" data-item={i.id}>
+              <div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>
+              <DeliveryStatus item={i} />
+              {#if timeline.canAct}
+                <MessageImages ids={i.data?.images} scope={{ kind: "item", projectId: t.project_id, threadId: id, itemId: i.id }} />
+              {/if}
+              <Markdown text={i.text} />
+            </div>
           {:else if i.kind === "assistant"}
             <div class="assistant" data-item={i.id} data-seat={i.thread_id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={!timeline.canAct || parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}
@@ -322,12 +329,8 @@
               <pre class="io">{i.text}</pre>
               {#if i.status === "denied"}<button class="small" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadRerunDenied(id, i.id))}>Re-run with approval</button>{:else}<span class="small muted">Approved and re-run.</span>{/if}
             </div>
-          {:else if i.kind === "image"}
-            <div class="card imgitem">
-              <div class="small muted">{i.label} shared {i.data?.kind === "concept" ? "concept art" : i.data?.kind === "final" ? "the final result" : "a progress update"}</div>
-              <VisualThumb id={String(i.data?.visual)} mime={i.data?.mime ?? null} caption={i.text} size={320} />
-              {#if i.text}<div class="small">{i.text}</div>{/if}
-            </div>
+          {:else if i.kind === "image" && timeline.canAct}
+            <SharedMedia item={i} projectId={t.project_id} />
           {:else if i.kind === "signoff"}
             <div class="approval card review" class:passed={i.status === "approved"} class:failed={i.status === "changes"}>
               <div class="small muted">Visual sign-off · {i.status === "approved" ? "approved" : "changes requested"}</div>
@@ -376,7 +379,7 @@
 
     {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
     <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
-      <Attachments {draft} />
+      <Attachments {draft} {canAttach} />
       <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
       <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!timeline.canAct || (claudeWeb && !t?.session_id) || draft.posting || (draft.blocked || (!draft.text.trim() && !draft.pending.length)) || t.status === "done"}>Send</button></div>
     </div>
@@ -417,7 +420,6 @@
   .approval { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; }
   .approval.open { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn); }
   .chip.cloud { border: 1px solid var(--accent); color: var(--accent); border-radius: 999px; padding: 0 8px; font-size: 12px; }
-  .imgitem { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; align-items: flex-start; }
   .review.passed { border-left: 3px solid var(--ok, #2a9d55); }
   .review.failed { border-left: 3px solid var(--danger, #c33); }
   .system { text-align: center; }

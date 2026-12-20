@@ -66,3 +66,17 @@ it("cancels a pending drop on account switch and rejects excess images before up
     expect(draft.imageError).toContain("Recipients changed");
   } finally { action.destroy(); }
 });
+
+it("uses only the preview returned by the explicit GTK paste and sends just its ID", async () => {
+  const previous = api.clipboardImage;
+  const url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4AWN8DQQMQAAAF/ADrvmDcqsAAAAASUVORK5CYII=";
+  const read = vi.spyOn(api, "chatImageRead");
+  api.clipboardImage = async () => ["shot", url];
+  try {
+    const draft = new ImageDraft();
+    await draft.attach("clipboard");
+    expect(draft.pending).toEqual([{ id: "shot", url }]);
+    expect(draft.snapshot("").ids).toEqual(["shot"]);
+    expect(read).not.toHaveBeenCalled();
+  } finally { api.clipboardImage = previous; }
+});

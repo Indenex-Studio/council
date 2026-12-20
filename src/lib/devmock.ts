@@ -1,6 +1,7 @@
 // Dev-only stand-in for the Rust side, so `npm run dev` renders in a normal browser for UI work.
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
 import type { Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
+import type { ImageScope } from "./chatImage";
 
 let arts: (Artifact & { contents: string[] })[] = [];
 const mockProjects: Project[] = [{ id: "p1", name: "Hearthwood", short: "hw", instructions: "Godot 4 game. Keep PRs small.", coordinator_rules: "", repo_path: "/home/user/Hearthwood", base_branch: "main", github_repo: "Indenex-Studio/Hearthwood", coordinator_backend: "claude", coordinator_account_id: "a1", default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, claude_cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }, coordinator_prompt: "", reviewer_account_id: "a3", both_reply: false, board: "Indenex-Studio/1", created_at: 0, updated_at: 0 }];
@@ -32,6 +33,9 @@ function artView(a: Artifact & { contents: string[] }): Artifact {
   const { contents, ...rest } = a;
   return { ...rest, latest: contents.length };
 }
+function artifactChanged({ id, project_id, chat_id }: Artifact) {
+  fire("artifact-changed", { id, project_id, chat_id });
+}
 
 // ---- fake event bus and chat engine --------------------------------------------------------------
 const listeners = new Map<string, Set<(p: unknown) => void>>();
@@ -46,6 +50,7 @@ export function fire(name: string, payload: unknown) {
 let chats: Chat[] = [];
 let seats: Seat[] = [];
 let messages: Message[] = [];
+const chatImages = new Map<string, ArrayBuffer>();
 const timers = new Map<string, number>();
 const SAMPLE = [
   "Here's a short answer with some **Markdown**.\n\n",
@@ -316,13 +321,14 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "chat_delete": chats = chats.filter((c) => c.id !== args.id); return null;
       case "chat_rename": return null;
       case "account_limits": return [];
-      case "artifacts_list": return arts.map(artView).sort((a, b) => b.updated_at - a.updated_at);
+      case "artifacts_list": return arts.filter(a => a.project_id === (args.projectId ?? null)).map(artView).sort((a, b) => b.updated_at - a.updated_at);
       case "artifact_create": {
         const r = args.req as { title: string; kind: Artifact["kind"]; lang: string | null; content: string; message_id: string | null };
         const m = messages.find((x) => x.id === r.message_id);
         const seat = seats.find((s) => s.id === m?.seat_id);
         const a = { id: crypto.randomUUID(), project_id: null, title: r.title, kind: r.kind, lang: r.lang, source_kind: m ? "message" : "user", source_id: r.message_id, chat_id: m?.chat_id ?? null, author_backend: seat?.backend ?? "user", author_label: m?.label ?? "You", created_at: Date.now(), updated_at: Date.now(), latest: 1, contents: [r.content] } as Artifact & { contents: string[] };
         arts.push(a);
+        artifactChanged(a);
         return artView(a);
       }
       case "artifact_get": {
@@ -330,10 +336,22 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         return { artifact: artView(a), versions: a.contents.map((_, i) => ({ n: i + 1, note: i ? "Edited by hand" : "Created", author: "You", created_at: Date.now() })) };
       }
       case "artifact_read": return arts.find((x) => x.id === args.id)!.contents[Number(args.n) - 1];
-      case "artifact_save": { const a = arts.find((x) => x.id === args.id)!; a.contents.push(String(args.content)); a.updated_at = Date.now(); return a.contents.length; }
+      case "artifact_save": {
+        const a = arts.find((x) => x.id === args.id)!;
+        a.contents.push(String(args.content));
+        a.updated_at = Date.now();
+        artifactChanged(a);
+        return a.contents.length;
+      }
+      case "artifact_rename": {
+        const a = arts.find((x) => x.id === args.id)!;
+        a.title = String(args.title).trim();
+        artifactChanged(a);
+        return null;
+      }
       case "artifact_diff": { const a = arts.find((x) => x.id === args.id)!; const x = a.contents[Number(args.a) - 1].split("\n"), y = a.contents[Number(args.b) - 1].split("\n"); return [`--- v${args.a}`, `+++ v${args.b}`, "@@ mock @@", ...x.filter((l) => !y.includes(l)).map((l) => "-" + l), ...y.filter((l) => !x.includes(l)).map((l) => "+" + l)].join("\n"); }
       case "artifact_preview_url": { const a = arts.find((x) => x.id === args.id)!; const c = a.contents[Number(args.n) - 1]; return a.kind === "svg" ? "data:image/svg+xml;charset=utf-8," + encodeURIComponent(c) : "data:text/html;charset=utf-8," + encodeURIComponent(a.kind === "mermaid" ? "<pre>" + c + "</pre><p>(Mermaid renders in the real app)</p>" : c); }
-      case "artifact_export": case "artifact_open_external": case "artifact_rename": case "pane_popout": return null;
+      case "artifact_export": case "artifact_open_external": case "pane_popout": return null;
       case "selftest_mode": return null;
       case "projects_list": return mockProjects;
       case "project_create": { const pr = { id: crypto.randomUUID(), ...(args.project as object), coordinator_backend: "claude", created_at: Date.now(), updated_at: Date.now() } as unknown as Project; mockProjects.push(pr); return pr; }
@@ -357,7 +375,23 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         ]),
         decisions: mockDecisions.filter(d => d.project_id === args.projectId && (!args.limit || !d.answer)),
       };
-      case "chat_image_add": return crypto.randomUUID();
+      case "chat_image_add": {
+        const id = crypto.randomUUID();
+        const bytes = Uint8Array.from(atob(String(args.data).split(",")[1]), c => c.charCodeAt(0));
+        chatImages.set(id, bytes.buffer);
+        return id;
+      }
+      case "chat_image_read": {
+        const scope = args.scope as ImageScope;
+        const id = String(args.id);
+        const bytes = chatImages.get(id);
+        if (bytes && scope.kind === "chat" &&
+            chats.some(c => c.id === scope.chatId && c.project_id === scope.projectId && c.association_generation === scope.generation) &&
+            messages.some(m => m.chat_id === scope.chatId && m.id === scope.messageId && m.speaker === "user" && m.images?.includes(id))) return bytes;
+        if (bytes && scope.kind === "item" && scope.projectId === "p1" &&
+            mockItems.some(i => i.thread_id === scope.threadId && i.id === scope.itemId && i.kind === "user" && i.data?.images?.includes(id))) return bytes;
+        throw Error("Image unavailable");
+      }
       case "project_chat_send":
       case "thread_send": {
         const thread_id = cmd === "project_chat_send" ? "c1" : String(args.id);
@@ -405,14 +439,17 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         }
         const ex = messages.filter((m) => m.chat_id === chat!.id && m.speaker === "user").length;
         addMsg({ chat_id: chat.id, speaker: "user", label: settings.user_name, text: String(args.prompt), images: args.images as string[] | undefined, exchange: ex });
+        const reply_ids: string[] = [];
         for (const id of args.accountIds as string[]) {
           const a = accounts.find((x) => x.id === id)!;
           let seat = seats.find((s) => s.chat_id === chat!.id && s.account_id === id && s.role === "ask");
           if (!seat) { seat = { id: crypto.randomUUID(), chat_id: chat.id, account_id: id, backend: a.kind, label: a.name, session_id: null, role: "ask" }; seats.push(seat); }
-          stream(addMsg({ chat_id: chat.id, seat_id: seat.id, speaker: "seat", label: a.name, status: "running", exchange: ex }));
+          const reply = addMsg({ chat_id: chat.id, seat_id: seat.id, speaker: "seat", label: a.name, status: "running", exchange: ex });
+          reply_ids.push(reply.id);
+          stream(reply);
         }
         chat.updated_at = Date.now();
-        return { chat_id: chat.id };
+        return { chat_id: chat.id, reply_ids };
       }
       case "reply_stop": {
         const m = messages.find((x) => x.id === args.messageId)!;

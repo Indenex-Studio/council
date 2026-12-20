@@ -67,6 +67,31 @@ it("uploads from the Remote client and passes only image IDs on every send", asy
   }
 });
 
+it("only reads scoped images from the paired origin without following redirects or falling back on denial", async () => {
+  vi.stubEnv("DEV", false);
+  const id = "c56b4fbc-6ced-4d40-853f-9839b7114932";
+  const scope = { kind: "item", projectId: "P", threadId: "W", itemId: "row" } as const;
+  const signal = new AbortController().signal;
+  const gif = Uint8Array.from(atob("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs="), c => c.charCodeAt(0));
+  const fetchImage = vi.fn().mockResolvedValueOnce({ ok: true, status: 200, arrayBuffer: async () => gif.buffer })
+    .mockResolvedValueOnce({ ok: false, status: 404 });
+  vi.stubGlobal("fetch", fetchImage);
+  try {
+    const { api } = await import("./api.svelte");
+    for (const invalid of ["https://example.invalid/x", "../file", id + "%2F..", id + "#x"]) {
+      await expect(api.chatImageRead(invalid, scope, signal)).rejects.toThrow();
+    }
+    expect(fetchImage).not.toHaveBeenCalled();
+    expect((await api.chatImageRead(id, scope, signal)).type).toBe("image/gif");
+    expect(fetchImage).toHaveBeenCalledExactlyOnceWith("/api/chat-image", {
+      method: "POST", mode: "same-origin", redirect: "error", cache: "no-store", signal,
+      headers: { "content-type": "application/json", "x-council": "1" }, body: JSON.stringify({ id, scope }),
+    });
+    await expect(api.chatImageRead(id, { ...scope, projectId: "foreign" }, signal)).rejects.toThrow("Image unavailable");
+    expect(fetchImage).toHaveBeenCalledTimes(2);
+  } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
+});
+
 it("sends a synthetic paste from a mounted Remote coordinator without host clipboard access", async () => {
   vi.stubEnv("DEV", false);
   vi.stubGlobal("EventSource", class extends EventTarget {});

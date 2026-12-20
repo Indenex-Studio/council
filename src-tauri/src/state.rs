@@ -75,7 +75,7 @@ impl AppState {
     }
 
     pub fn artifacts(&self) -> crate::artifacts::Artifacts<'_> {
-        crate::artifacts::Artifacts { store: &self.store, data: &self.paths.data }
+        crate::artifacts::Artifacts { store: &self.store, data: &self.paths.data, sink: self.sink_cell.get() }
     }
 
     pub fn sink(&self) -> crate::chats::Sink {

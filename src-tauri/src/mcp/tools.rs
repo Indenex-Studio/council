@@ -685,7 +685,6 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 },
                 args["content"].as_str().context("`content` is required")?,
             )?;
-            sink("artifact-changed", json!({"id": a.id, "project_id": g.project_id}));
             Ok(json!({"id": a.id, "version": 1}).to_string())
         }
         "update_artifact" => {
@@ -696,7 +695,6 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let (_, label) = author(st, g);
             let n = st.artifacts().add_version(id, args["content"].as_str().context("`content` is required")?, args["note"].as_str(), Some(&label))?;
-            sink("artifact-changed", json!({"id": id, "project_id": g.project_id}));
             Ok(json!({"id": id, "version": n}).to_string())
         }
         "list_artifacts" => {
@@ -813,6 +811,44 @@ async fn wait_answer(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, q
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn artifact_writes_notify_once_in_the_persisted_scope() {
+        let t = tempfile::tempdir().unwrap();
+        let st = Arc::new(AppState::new(
+            crate::paths::Paths::under(t.path()), crate::store::Store::in_memory().unwrap(), Default::default(),
+        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(st.sink_cell.set(Arc::new(move |name, payload| {
+            tx.send((name.to_string(), payload)).unwrap();
+        })).is_ok());
+
+        let g = Grant { owner: Owner::Coordinator, project_id: "p".into(), thread_id: "coord".into() };
+        let created = call(&st, &g, "create_artifact", &json!({"title":"Plan", "kind":"md", "content":"one"})).await.unwrap();
+        let id = serde_json::from_str::<Value>(&created).unwrap()["id"].as_str().unwrap().to_owned();
+        let event = ("artifact-changed".to_owned(), json!({"id":id, "project_id":"p", "chat_id":null}));
+        assert_eq!(rx.try_recv().unwrap(), event);
+        assert_eq!(st.artifacts().list(Some("p")).unwrap()[0].latest, 1);
+        let update = json!({"id":id, "content":"two"});
+        let other = Grant { project_id: "other".into(), ..g.clone() };
+        assert!(call(&st, &other, "update_artifact", &update).await.is_err());
+        assert!(rx.try_recv().is_err());
+        call(&st, &g, "update_artifact", &update).await.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), event);
+        assert_eq!(st.artifacts().read(&id, 2).unwrap(), "two");
+
+        let reply = st.artifacts().create(NewArtifact {
+            project_id: None, title: "Reply", kind: "md", lang: None, source_kind: "message",
+            source_id: Some("m"), chat_id: Some("chat"), author_backend: None, author_label: "Seat",
+        }, "text").unwrap();
+        let event = ("artifact-changed".to_owned(), json!({"id":reply.id, "project_id":null, "chat_id":"chat"}));
+        assert_eq!(rx.try_recv().unwrap(), event);
+        st.artifacts().add_version(&reply.id, "edited", None, None).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), event);
+        st.artifacts().rename(&reply.id, "Renamed").unwrap();
+        assert_eq!(rx.try_recv().unwrap(), event);
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn tool_sets_per_owner() {
