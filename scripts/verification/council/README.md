@@ -9,6 +9,9 @@ Its offline command reconstructs the pinned T208 input in RAM or inspects
 an existing local Git object. It separates the v1 plan, external gates,
 missing evidence and synthetic harness observations.
 
+For the published T229 commit, the [host preflight](PREFLIGHT.md) traces
+the four control inputs and maps reported test scope to outstanding checks.
+
 ## T199 handoff
 
 Target [Verification v1 at 8190d326](https://github.com/Indenex-Studio/council/tree/8190d326fa1348724210f754a79a8094839ee63b/docs/verification/v1).
