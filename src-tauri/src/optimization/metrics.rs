@@ -13,6 +13,8 @@
 //! the last counts as a retry cost. Optional expenditure_usd_micros is all-in.
 //! Outcomes: merged, accepted (unmerged), failed, unknown. Check outcomes: pass,
 //! fail, skipped or unknown. Missing and skipped required checks are omissions.
+//! Optional planned names describe a shadow selection. A required check absent
+//! from that selection is flagged even if it ran in the full verification run.
 //! Use unique JSON keys. Windows cover the whole batch, including failed work.
 
 use serde_json::{json, Value};
@@ -31,6 +33,18 @@ fn number(v: &Value) -> Result<u64> {
     v.as_u64()
         .filter(|n| *n <= 100_000_000_000)
         .ok_or("invalid count or duration")
+}
+
+fn names(v: &Value) -> Result<BTreeSet<&str>> {
+    let list = v
+        .as_array()
+        .filter(|a| a.len() <= 64)
+        .ok_or("invalid check list")?;
+    let set = list.iter().map(label).collect::<Result<BTreeSet<_>>>()?;
+    if list.len() != set.len() {
+        return Err("duplicate check name");
+    }
+    Ok(set)
 }
 
 struct Row<'a> {
@@ -62,14 +76,8 @@ impl<'a> Row<'a> {
         }
         label(&v["bottleneck"])?;
         v["adopted"].as_bool().ok_or("expected adoption flag")?;
-        let names = v["required"]
-            .as_array()
-            .filter(|a| a.len() <= 64)
-            .ok_or("invalid requirements")?;
-        let required = names.iter().map(label).collect::<Result<BTreeSet<_>>>()?;
-        if required.len() != names.len() {
-            return Err("duplicate requirement");
-        }
+        let required = names(&v["required"])?;
+        let planned = v.get("planned").map(names).transpose()?;
         let checks = v["checks"]
             .as_object()
             .filter(|m| m.len() <= 64)
@@ -77,7 +85,11 @@ impl<'a> Row<'a> {
         let omissions = required
             .iter()
             .copied()
-            .filter(|name| !checks.contains_key(*name) || checks[*name] == "skipped")
+            .filter(|name| {
+                planned.as_ref().is_some_and(|set| !set.contains(*name))
+                    || !checks.contains_key(*name)
+                    || checks[*name] == "skipped"
+            })
             .collect();
         let mut failed = Vec::new();
         let mut unknown = Vec::new();
@@ -141,7 +153,7 @@ impl<'a> Row<'a> {
     }
 
     fn audit(&self) -> Value {
-        json!({"required":self.required,"checks":self.raw["checks"],"false_omissions":self.omissions,
+        json!({"required":self.required,"planned":self.raw["planned"],"checks":self.raw["checks"],"false_omissions":self.omissions,
             "failed_checks":self.failed,"unknown_checks":self.unknown,"unknown_outcome":self.unknown_outcome,
             "insufficient_coverage":self.incomplete(),"outcome":self.raw["outcome"],"retries":self.retries,
             "compute_ms":self.compute,"project":self.raw["project"],"cohort":self.raw["cohort"],
@@ -238,7 +250,8 @@ impl<'a> Stats<'a> {
 
 /// Aggregate up to 512 rows in 1 MiB. Each ID pairs one baseline with one
 /// candidate, with identical dimensions and requirements. Only matched pairs
-/// enter totals. A complete batch with at least two matched merges is the
+/// enter totals. Use "unknown" for missing matching dimensions to block
+/// a target claim. A complete batch with at least two matched merges is the
 /// minimum descriptive comparison. Only observed evidence can meet the target.
 /// Results never authorize changing checks or policy.
 pub fn aggregate(input: &str) -> Result<Value> {
@@ -283,7 +296,10 @@ pub fn aggregate(input: &str) -> Result<Value> {
     let mut matched_merges = 0;
     for (id, (base, candidate)) in pairs {
         let matched = base.as_ref().zip(candidate.as_ref()).filter(|(x, y)| {
-            x.required == y.required && MATCH_FIELDS.iter().all(|&f| x.raw[f] == y.raw[f])
+            x.required == y.required
+                && MATCH_FIELDS
+                    .iter()
+                    .all(|&f| x.raw[f] != "unknown" && x.raw[f] == y.raw[f])
         });
         audits.push(json!({"id":id,"matched":matched.is_some(),
             "baseline":base.as_ref().map(Row::audit),"candidate":candidate.as_ref().map(Row::audit)}));
@@ -347,11 +363,194 @@ pub fn aggregate(input: &str) -> Result<Value> {
     // Cross multiply for an exact inclusive 30% threshold.
     let old = b.compute as u128 * c.merges as u128;
     let new = c.compute as u128 * b.merges as u128;
-    let saving = (!insufficient).then(|| 100. * (1. - new as f64 / old as f64));
+    let saving = (!insufficient).then(|| 100. * (old as f64 - new as f64) / old as f64);
     let met = kind == "observed" && !insufficient && regressions.is_empty() && 10 * new <= 7 * old;
     Ok(
         json!({"kind":kind,"pairs":audits,"matched_merges":matched_merges,
         "baseline":b.report(bw),"candidate":c.report(cw),"insufficient_coverage":insufficient,
         "regressions":regressions,"compute_per_merge_savings_pct":saving,"target_30_pct_met":met}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn batch(n: usize) -> Value {
+        let mut rows = Vec::new();
+        for id in 0..n {
+            for (side, ms) in [("baseline", 100), ("candidate", 70)] {
+                rows.push(json!({"id":id.to_string(),"kind":"observed","side":side,
+                    "project":"p","cohort":"small","provider":"vendor","model":"m",
+                    "subscription":"plan","required":["unit","lint"],
+                    "checks":{"unit":"pass","lint":"pass"},"outcome":"merged",
+                    "attempt_ms":[ms],"latency_ms":200,"queue_ms":10,
+                    "interventions":0,"duplicates":0,"artifact_hits":1,"restore_ms":5,
+                    "adopted":true,"bottleneck":"queue","expenditure_usd_micros":10}));
+            }
+        }
+        json!({"baseline_window_ms":60000,"candidate_window_ms":60000,"rows":rows})
+    }
+
+    fn report(v: &Value) -> Value {
+        aggregate(&v.to_string()).unwrap()
+    }
+
+    #[test]
+    fn inclusive_thirty_percent_and_regression_vetoes() {
+        let mut v = batch(2);
+        assert_eq!(report(&v)["target_30_pct_met"], true);
+        v["rows"][1]["attempt_ms"] = json!([71]);
+        assert_eq!(report(&v)["target_30_pct_met"], false);
+        v["rows"][1]["attempt_ms"] = json!([10]);
+        for (field, value) in [
+            ("latency_ms", json!(201)),
+            ("queue_ms", json!(11)),
+            ("interventions", json!(1)),
+            ("duplicates", json!(1)),
+            ("expenditure_usd_micros", json!(11)),
+            ("attempt_ms", json!([5, 5])),
+            ("outcome", json!("failed")),
+            ("checks", json!({"unit":"fail","lint":"pass"})),
+        ] {
+            let mut w = v.clone();
+            w["rows"][1][field] = value;
+            let r = report(&w);
+            assert_eq!(r["target_30_pct_met"], false, "{field}");
+            assert!(!r["regressions"].as_array().unwrap().is_empty(), "{field}");
+        }
+        v["candidate_window_ms"] = json!(60001);
+        assert_eq!(report(&v)["regressions"], json!(["throughput"]));
+    }
+
+    #[test]
+    fn shadow_plan_cannot_hide_behind_a_passing_full_run() {
+        let mut v = batch(2);
+        v["rows"][1]["planned"] = json!(["lint"]);
+        let r = report(&v);
+        assert_eq!(
+            r["pairs"][0]["candidate"]["false_omissions"],
+            json!(["unit"])
+        );
+        assert_eq!(r["regressions"], json!(["false_omission"]));
+        assert_eq!(r["target_30_pct_met"], false);
+        v["rows"][1]["planned"] = json!(["unit", "lint"]);
+        assert_eq!(report(&v)["target_30_pct_met"], true);
+        for row in v["rows"].as_array_mut().unwrap() {
+            row["subscription"] = json!("unknown");
+        }
+        assert_eq!(report(&v)["insufficient_coverage"], true);
+        assert_eq!(report(&v)["candidate"]["tasks"], 0);
+    }
+
+    #[test]
+    fn audit_preserves_missing_skipped_unknown_and_failed() {
+        let mut v = batch(3);
+        v["rows"][1]["checks"] = json!({"unit":"skipped","extra":"fail","other":null});
+        v["rows"][1]["outcome"] = Value::Null;
+        let r = report(&v);
+        let a = &r["pairs"][0]["candidate"];
+        assert_eq!(a["false_omissions"], json!(["lint", "unit"]));
+        assert_eq!(a["failed_checks"], json!(["extra"]));
+        assert_eq!(a["unknown_checks"], json!(["other"]));
+        assert_eq!(a["unknown_outcome"], true);
+        assert_eq!(r["insufficient_coverage"], true);
+        assert!(r["compute_per_merge_savings_pct"].is_null());
+        assert_eq!(r["target_30_pct_met"], false);
+    }
+
+    #[test]
+    fn failed_and_retried_work_is_charged_once() {
+        let mut v = batch(4);
+        for i in [4, 5] {
+            v["rows"][i]["outcome"] = json!("accepted");
+        }
+        for i in [6, 7] {
+            v["rows"][i]["outcome"] = json!("failed");
+        }
+        v["rows"][7]["attempt_ms"] = json!([50, 40]);
+        v["rows"][7]["expenditure_usd_micros"] = Value::Null;
+        let r = report(&v);
+        let c = &r["candidate"];
+        assert_eq!(c["compute_ms_per_accepted"], 100.);
+        assert_eq!(c["compute_ms_per_merge"], 150.);
+        assert_eq!(c["failures"], 1);
+        assert_eq!(c["retries"], 1);
+        assert_eq!(c["first_pass_rate"], 0.75);
+        assert_eq!(c["merges_per_hour"], 120.);
+        assert_eq!(c["accepted_per_hour"], 180.);
+        assert_eq!(c["artifact_hits"], 4);
+        assert_eq!(c["restore_ms"], 20);
+        assert_eq!(c["bottlenecks"]["queue"], 4);
+        assert_eq!(c["adopted_projects"], json!(["p"]));
+        assert!(c["expenditure_usd_micros"].is_null());
+        assert_eq!(r["baseline"]["expenditure_usd_micros"], 40);
+        assert_eq!(distribution((1..=20).rev().collect()), Some((10.5, 19)));
+    }
+
+    #[test]
+    fn unmatched_or_sparse_batches_cannot_claim_savings() {
+        for field in MATCH_FIELDS.into_iter().chain(["id", "required"]) {
+            let mut v = batch(3);
+            v["rows"][1][field] = if field == "required" {
+                json!(["unit"])
+            } else {
+                json!("different")
+            };
+            let r = report(&v);
+            assert_eq!(r["candidate"]["tasks"], 2);
+            assert_eq!(r["target_30_pct_met"], false);
+            assert_eq!(r["insufficient_coverage"], true);
+        }
+        let mut v = batch(1);
+        assert_eq!(report(&v)["insufficient_coverage"], true);
+        v["rows"].as_array_mut().unwrap().pop();
+        let r = report(&v);
+        assert!(r["baseline"]["compute_ms_per_merge"].is_null());
+        assert!(r["candidate"]["latency_p95_ms"].is_null());
+    }
+
+    #[test]
+    fn evidence_isolation() {
+        for kind in ["simulated", "projected"] {
+            let mut v = batch(2);
+            v["rows"][0]["kind"] = json!(kind);
+            assert!(aggregate(&v.to_string()).is_err());
+            for row in v["rows"].as_array_mut().unwrap() {
+                row["kind"] = json!(kind);
+            }
+            let r = report(&v);
+            assert_eq!(r["kind"], kind);
+            assert_eq!(r["target_30_pct_met"], false);
+        }
+    }
+
+    #[test]
+    fn bounds_and_determinism() {
+        assert!(aggregate(&" ".repeat(1_048_577)).is_err());
+        for attempts in [
+            json!([]),
+            json!([-1]),
+            json!([100_000_000_001_u64]),
+            json!(vec![1; 33]),
+        ] {
+            let mut v = batch(1);
+            v["rows"][1]["attempt_ms"] = attempts;
+            assert!(aggregate(&v.to_string()).is_err());
+        }
+        let mut v = batch(2);
+        v["rows"][1]["side"] = json!("baseline");
+        assert!(aggregate(&v.to_string()).is_err());
+        let mut v = batch(256);
+        let input = v.to_string();
+        let start = std::time::Instant::now();
+        let r = aggregate(&input).unwrap();
+        eprintln!("512 rows, {} bytes, {:?}", input.len(), start.elapsed());
+        assert_eq!(r["matched_merges"], 256);
+        let rows = v["rows"].as_array_mut().unwrap();
+        rows.reverse();
+        assert_eq!(r, report(&v));
+        v["rows"].as_array_mut().unwrap().push(Value::Null);
+        assert_eq!(aggregate(&v.to_string()), Err("invalid row count"));
+    }
 }
