@@ -161,8 +161,14 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
     if review_host::assigned(&candidate) != matches!(run, Run::Review(_)) {
         bail!("Review requires its original intent");
     }
-    if matches!(run, Run::Queued | Run::Review(_)) && (candidate.status != "queued" || !super::queue::eligible(st, &candidate)) {
-        bail!("Queued worker changed before registration");
+    if matches!(run, Run::Queued | Run::Review(_)) {
+        if candidate.status != "queued" {
+            bail!("Queued worker changed before registration");
+        }
+        if !super::queue::eligible(st, &candidate) {
+            // Another start took the slot after the queue chose this worker. Nothing launched.
+            return Err(crate::orchestration::dispatch::Held("no free slot at registration".into()).into());
+        }
     }
     if let Run::Local(Some(target)) = run {
         if target.generation!=candidate.generation || target.session_id.is_some() && target.session_id!=candidate.session_id {

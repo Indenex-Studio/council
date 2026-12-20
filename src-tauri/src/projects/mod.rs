@@ -761,11 +761,27 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
         emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
         return st.store.thread(&thread.id);
     }
+    #[cfg(test)]
+    test_hooks::admitted(&thread);
     let result = async {
         let spec = worker_spec(&st, &thread).await?;
-        worker::spawn(st.clone(), sink, thread.id.clone(), thread.generation, spec, Some(thread.task.clone().into())).await
+        worker::spawn(st.clone(), sink.clone(), thread.id.clone(), thread.generation, spec, Some(thread.task.clone().into())).await
     }.await;
     if let Err(e)=result {
+        // A correction, reminder or reviewer started outside the queue lock can take the slot
+        // between the check above and registration. Nothing launched, so wait in the queue.
+        if dispatch::held(&e) && st.store.thread(&thread.id)?.generation == thread.generation {
+            st.store.set_thread_kind_status_queued(&thread.id)?;
+            if !queue::stage(&st, &sink, &thread)? { return st.store.thread(&thread.id); }
+            let reason = dispatch::hold(&st, &thread)?.unwrap_or_else(|| "worker limit reached".into());
+            note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
+            emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
+            // The slot may have been released while this launch was preparing, before the entry
+            // existed. Check again once this start lets go of the queue lock.
+            let (st2, sink2) = (st.clone(), sink.clone());
+            tokio::spawn(async move { queue::start_queued(&st2, &sink2).await });
+            return st.store.thread(&thread.id);
+        }
         if st.store.fail_local_start(&thread, &e.to_string())? {
             status_changed(&st, &thread.id, &thread.status, "failed");
         }
@@ -3852,5 +3868,29 @@ mod real {
             stop(&st, id).await.ok();
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Lets a test act in the window between a new worker's capacity check and its registration.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::sync::Mutex;
+    type Hook = Box<dyn FnOnce() + Send>;
+    static ADMITTED: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
+
+    /// Run `f` once, after the next worker in `project` passes its capacity check (on spawn or
+    /// when the queue picks it).
+    pub fn on_admitted(project: &str, f: impl FnOnce() + Send + 'static) {
+        ADMITTED.lock().unwrap().push((project.to_owned(), Box::new(f)));
+    }
+
+    pub(crate) fn admitted(t: &crate::store::Thread) {
+        let hook = {
+            let mut hooks = ADMITTED.lock().unwrap();
+            hooks.iter().position(|(p, _)| p == &t.project_id).map(|i| hooks.remove(i).1)
+        };
+        if let Some(f) = hook {
+            f();
+        }
     }
 }

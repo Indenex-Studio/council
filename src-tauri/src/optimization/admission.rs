@@ -498,6 +498,23 @@ fn admit(st: &AppState, t: &Thread, selected: Option<&Entry>, probe: bool) -> Re
     prepared
 }
 
+/// Registration refused a claimed worker before anything launched (another start took its
+/// slot). Return its reservation to the queue so the next slot release can start it.
+pub(crate) fn never_launched(st: &AppState, t: &Thread) -> Result<()> {
+    if st.settings().heartbeat_minutes == 0 {
+        return Ok(());
+    }
+    let mut c = st.store.conn();
+    let Some(entry) = queue::lookup(&c, &t.project_id, &t.id)? else {
+        return Ok(());
+    };
+    let current = Store::thread_in(&c, &t.id)?;
+    if entry.phase == Phase::Uncertain && current.status == "queued" && current.generation == t.generation {
+        queue::reconcile(&mut c, &entry.attempt(), Observation::NeverLaunched)?;
+    }
+    Ok(())
+}
+
 /// Release reservations left by workers that older versions deleted. Runs
 /// before every admission pass, not only on a heartbeat.
 pub(crate) fn repair(st: &AppState) -> Result<()> {

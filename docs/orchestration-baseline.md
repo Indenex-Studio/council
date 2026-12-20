@@ -76,6 +76,11 @@ utilization. It is the first thing Workstream E (throughput) should take on.
    never retried. The hold check and the start race with autopilot steps (reviewer starts and
    corrections) that run outside the queue lock. The baseline submits the graph before opening
    slots to stay deterministic.
+   *Fixed:* a capacity hold at registration is now a typed `dispatch::Held` error. A new worker
+   that meets it is queued (with a `Queued:` note) instead of failed, and a worker the queue
+   picked keeps its place (its reservation goes back as `NeverLaunched`). Both start exactly once
+   when the slot frees. Regression tests: `a_spawn_that_loses_its_slot_…` and
+   `a_queued_worker_that_loses_its_slot_…` in `projects/autopilot_failure_tests.rs`.
 3. **A crashed worker is not resumed by itself.** It is held safely (nothing is reviewed or
    released), but a person or the coordinator has to resume it.
 4. **A crashed reviewer is only noticed by the heartbeat reconcile**, every 30 s in Council, not

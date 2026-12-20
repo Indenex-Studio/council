@@ -219,6 +219,8 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Pass>
 }
 
 async fn start_local(st: &Arc<AppState>, sink: &Sink, t: &Thread, review: Option<Launch>) {
+    #[cfg(test)]
+    super::test_hooks::admitted(t);
     let started = async {
         let spec = super::worker_spec(st, t).await?;
         worker::spawn_queued(st.clone(), sink.clone(), t, spec, review.as_ref()).await
@@ -228,6 +230,12 @@ async fn start_local(st: &Arc<AppState>, sink: &Sink, t: &Thread, review: Option
         if review.is_some() {
             // A consumed review intent has no automatic retry path.
             eprintln!("council: review delivery uncertain, held for inspection");
+        } else if dispatch::held(&e) {
+            // Another start took the slot after this pass chose the worker. Registration refused
+            // before anything launched, so it stays queued for the next slot release.
+            if let Err(e) = admission::never_launched(st, t) {
+                eprintln!("council: could not return a held start to the queue: {e:#}");
+            }
         } else {
             failed(st, sink, t, &e);
         }

@@ -221,7 +221,7 @@ impl Rig {
     }
 
     fn actions(&self, id: &str) -> Vec<String> {
-        autopilot::history(self.st(), id).unwrap().into_iter().map(|(_, a, _)| a).collect()
+        autopilot::history(self.st(), id).unwrap().into_iter().map(|c| c.action).collect()
     }
 
     /// The owner's Everything setting, unchanged.
@@ -274,6 +274,67 @@ async fn a_worker_that_crashes_mid_turn_is_held_then_finishes_once_resumed() {
     assert_eq!(r.reviewers_of(&a).len(), 1, "the resumed work was reviewed once");
     let head = current_head(r.st(), &r.st().store.thread(&a).unwrap()).await.unwrap();
     assert_eq!(log.lock().unwrap().iter().find(|e| e.target == a).unwrap().sha, head);
+    r.assert_everything_kept();
+}
+
+/// Regression: a correction, reminder or reviewer starts outside the queue lock, so it can take the
+/// last slot between a new worker's capacity check and its registration. That spawn used to fail
+/// with "Planner held worker … parallel_limit" (about 1 run in 6 in the baseline). It must queue
+/// and start once the slot frees, exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spawn_that_loses_its_slot_to_a_concurrent_start_waits_in_the_queue() {
+    let mut r = rig(1, 1);
+    // Another worker in this project, idle now. It stands in for the worker a correction or
+    // reviewer start wakes up without the queue lock.
+    let peer = r.st().store.create_thread(&r.project.id, "Peer", "Earlier work.", "claude", &r.author.id, None, "read_only", "user").unwrap();
+    r.st().store.set_thread_status(&peer.id, "stopped", None).unwrap();
+    let (st, id) = (r.st().clone(), peer.id.clone());
+    super::test_hooks::on_admitted(&r.project.id, move || {
+        st.store.set_thread_status(&id, "working", None).unwrap();
+    });
+
+    let a = r.spawn("Parser", "Implement the parser.", &[]).await;
+    let t = r.st().store.thread(&a).unwrap();
+    assert_eq!(t.status, "queued", "queued instead of failed: {:?}", t.error);
+    assert!(t.error.is_none());
+    assert!(r.st().store.items(&a, None).unwrap().iter().any(|i| i.text.starts_with("Queued:")));
+
+    // The concurrent turn ends and releases the slot; the queue starts the worker.
+    r.st().store.set_thread_status(&peer.id, "stopped", None).unwrap();
+    queue::start_queued(r.st(), &r.st().sink()).await;
+    let log = Mutex::new(vec![]);
+    r.drive("the queued worker to finish", false, &mut pass, &log, |r| r.status(&a) == "done").await;
+    assert_eq!(r.launches_in(&a), 1, "started exactly once");
+    assert!(r.st().store.thread(&a).unwrap().error.is_none());
+    r.assert_everything_kept();
+}
+
+/// The same race when the queue picks a waiting worker: it must stay queued, keep its place for
+/// the next slot release, and start once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_worker_that_loses_its_slot_to_a_concurrent_start_stays_queued() {
+    let mut r = rig(1, 1);
+    let peer = r.st().store.create_thread(&r.project.id, "Peer", "Earlier work.", "claude", &r.author.id, None, "read_only", "user").unwrap();
+    r.st().store.set_thread_status(&peer.id, "working", None).unwrap();
+    let a = r.spawn("Parser", "Implement the parser.", &[]).await;
+    assert_eq!(r.status(&a), "queued", "the pool is full");
+
+    // The slot frees, and the queue picks the worker; a correction takes the slot first.
+    r.st().store.set_thread_status(&peer.id, "stopped", None).unwrap();
+    let (st, id) = (r.st().clone(), peer.id.clone());
+    super::test_hooks::on_admitted(&r.project.id, move || {
+        st.store.set_thread_status(&id, "working", None).unwrap();
+    });
+    queue::start_queued(r.st(), &r.st().sink()).await;
+    let t = r.st().store.thread(&a).unwrap();
+    assert_eq!(t.status, "queued", "still queued, not failed: {:?}", t.error);
+    assert!(t.error.is_none());
+
+    r.st().store.set_thread_status(&peer.id, "stopped", None).unwrap();
+    queue::start_queued(r.st(), &r.st().sink()).await;
+    let log = Mutex::new(vec![]);
+    r.drive("the queued worker to finish", false, &mut pass, &log, |r| r.status(&a) == "done").await;
+    assert_eq!(r.launches_in(&a), 1, "started exactly once");
     r.assert_everything_kept();
 }
 
