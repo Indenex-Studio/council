@@ -342,6 +342,37 @@ async fn heartbeat_continues_past_held_page() {
 }
 
 #[tokio::test]
+async fn mixed_queue_resumes_after_partial_and_full_fifo_pages() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let blocked = worker_row(&st, &projects[0], &account);
+    let mut expected = Vec::new();
+    for i in 0..41 {
+        // Assignments created with recovery disabled retain their native guards.
+        st.settings.write().unwrap().heartbeat_minutes = if i % 3 == 0 { 0 } else { 5 };
+        expected.push(dependent(&st, &blocked).await);
+    }
+    st.settings.write().unwrap().heartbeat_minutes = 5;
+    // Exercise the row ID tiebreaker and the eight-start continuation.
+    st.store
+        .conn()
+        .execute("UPDATE threads SET updated_at=1 WHERE status='queued'", [])
+        .unwrap();
+    let mut cursor = Default::default();
+    let mut seen = Vec::new();
+    for (size, consumed) in [(32, 8), (32, 32), (1, 1), (0, 0)] {
+        let page = admission::page(&st.store, cursor, true).unwrap();
+        assert_eq!(page.len(), size);
+        for selection in page.into_iter().take(consumed) {
+            cursor = selection.after;
+            assert_eq!(selection.entry.is_some(), seen.len() % 3 != 0);
+            seen.push(selection.worker.unwrap().id);
+        }
+    }
+    assert_eq!(seen, expected);
+}
+
+#[tokio::test]
 async fn recovery_pages_past_held_history_before_classifying_uncertain_delivery() {
     let root = tempfile::tempdir().unwrap();
     let (st, projects, account) = host(root.path());

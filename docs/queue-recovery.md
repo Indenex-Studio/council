@@ -4,7 +4,7 @@ T226 continues T208 at `c81fa71ebee4474e4825c4aab193451416acbbfe`. Both module f
 
 | Module | Pinned commit |
 | --- | --- |
-| T222 `optimization/work_queue.rs` | `17b4f818228d9a02e574bb3eb657c514cf563aa9` |
+| T222 `optimization/work_queue.rs` | `696d83983cdf0ff23148abe962c760c20783c79a` |
 | T224 `optimization/handoff.rs` | `242a0ddf38694bd2a9c68400a8a1ec33345ffa1c` |
 
 ## Why ready work stopped
@@ -15,21 +15,23 @@ Council requires explicit `done` for every prerequisite. A T222 parent also need
 
 ## Host contracts
 
-* **Admission** uses `init` and `enqueue` for new held assignments. The host FIFO selects existing worker threads by update time and row ID. Under the registry lock the host supplies positive evidence only for that selection. One immediate SQLite transaction runs `claim_next_in` and persists the returned `Entry::attempt()` with the expected worker generation. The host refreshes provider, owner, limit, routing, subscription and planner evidence. Only `Ok(true)` from `begin_launch` permits the existing dispatcher to send that attempt. Local and cloud registration and delivery guards still apply.
+* **Admission** uses `init` and `enqueue` for new held assignments. The dispatcher merges T222 `queued_page` sequence order with unenrolled threads by update time and row ID. It resumes at the last examined position in each source. An abandoned unsent reservation goes to the tail. Under the worker registry lock the host checks `lookup` against the selected entry. One immediate SQLite transaction runs `claim_candidate_in` and saves `Entry::attempt()` with the expected worker generation. The host refreshes provider, owner, limit, routing, subscription and planner evidence, then rechecks the thread and the committed binding. Only `Ok(true)` from `begin_launch_candidate` permits the existing dispatcher to send. Local and cloud registration and delivery guards still apply.
 * **Identity** uses the assigned account as the queue owner. The SHA-256 input digest covers the authorized assignment and planner facts. An output commit, provider receipt or reconnect generation cannot replace it. The explicit owner action checks the destination, exclusive branch ownership, current Git head, and applicable review and sign-off gates. Cloud work also requires a confirmed session. The host rechecks the original attempt, worker, latest evidence and freshly computed input digest inside an immediate transaction. Only T224 `RecordCompletion` permits `record_completion_in`. The worker status, queue transition and separate verified output SHA commit together. Only an applied transition signals a new completion. Both queued and incoming jobs check this result. A branchless or unverifiable T222 parent stays held for judgment even if the thread shows `done`. Direct T208 parents retain their explicit-close rule.
-* **Recovery** uses `reconcile` to free a provably unsent reservation. A requeued task retains its attempt generation and can wait for a new assignment without triggering an unavailable-worker notice. A consumed send right with unknown delivery stays reserved for inspection. At startup and on every enabled 30-second tick, one global pass checks up to 32 interrupted reservations and 32 FIFO candidates, with up to eight dispatch attempts. Ticks continue past held pages before inspecting project seats or notes. The configured interval still controls full project housekeeping.
+* **Recovery** uses `reconcile` to free a provably unsent reservation. A requeued task retains its attempt generation and can wait for a new assignment without triggering an unavailable-worker notice. A consumed send right with unknown delivery stays reserved for inspection. At startup and on every enabled 30-second tick, one global pass uses `entries_page` to check up to 32 records across all phases, including interrupted reservations. A separate position tracks up to 32 FIFO candidates with up to eight dispatch attempts. Ticks continue past held pages before inspecting project seats or notes. The configured interval still controls full project housekeeping.
 * **Judgment** uses a per-project, per-owner sequence written with the worker status. T224 `catch_up` classifies the event inside the source transaction. The journal row, cursor and pending wake commit before signaling. Startup can recover an outstanding wake without another observation. A 75 ms timer groups notifications per project. An eligible coordinator consumes up to `PAGE_SIZE` (32) records with one timeline note. After revalidation, the host advances the delivery watermark and removes only the covered journal rows with the note. `Cursor::acknowledge` clears the exact saved wake only when its page is fully covered. A newer wake invalidates a stale write. A busy seat or a rollback leaves unconsumed rows for idle or heartbeat. A lost channel send after consumption leaves the note visible and cannot generate another automatic turn.
 * **Off switch** uses the existing `heartbeat_minutes = 0` setting. A disabled fresh store creates no optimization tables. Legacy startup and slot-release behavior remains available for unenrolled workers. Enrolled work stays held while disabled. These tables use idempotent initialization without a numbered schema migration.
 
 ## Read limits
 
-The 32-row host pages and eight-start limit bound the number of candidates processed. The host checks at most 256 outstanding reservations plus one overflow row and holds on overflow. The superseding T222 pin reads the full queue in `claim_next_in` and again in `begin_launch`. Its `inspect` and `entries` operations have no row limit.
+Each enabled pass reads at most 32 records from each of the recovery, queued and legacy queries. The two candidate sources share one 32-position processing budget. Keyed admission counts the candidate once, all direct prerequisites and all other outstanding reservations across projects. Exactly 256 entries fit. An overflow probe detects a 257th entry and holds the job with a diagnostic. Neither claim nor send uses the full-inventory `entries` or `inspect` operations.
 
 New submissions still validate the entire changed project graph in `enqueue`. The existing planner and local capacity checks still read the thread inventory. Dependency expansion can traverse the whole prerequisite graph. The existing heartbeat enumerates projects and can read workers and their timeline items. SQL limits cap rows returned, while filtering and sorting may examine more rows. No fixed byte or elapsed-time bound follows from the page size.
 
 ## Production and fixture coverage
 
 Production hooks are in MCP submission, worker status commits, the owner’s mark-done command, supervisor dispatch, coordinator idle, startup and heartbeat. The host reads the current branch and review state at explicit completion. Standalone T224 `BranchHead`, `Review` and `Reconcile` event streams are exercised in module fixtures only. There is no new publication, retry or approval authority.
+
+For a future T191 handoff, the authoritative point is in `projects::mark_done` after `Store::finish_worker` commits. For enrolled work, require the `optimization_result` row for that exact attempt and worker generation. Only `optimization::completion::apply` writes it after T224 `RecordCompletion` and T222 `Change::Applied`. The generic status event alone is insufficient. This checkpoint adds no review trigger.
 
 ## Offline check
 
@@ -38,8 +40,10 @@ Use an isolated copy on RAM or the designated test volume with the pinned offlin
 ```sh
 python3 -B scripts/orchestration-offline.py
 cargo test --offline --manifest-path src-tauri/target/core/Cargo.toml --lib -- \
-  queue_recovery optimization::handoff optimization::work_queue mcp_spawn_local_cap mcp_spawn_held_cloud held_cloud_queue_reopens \
+  queue_recovery mcp_spawn_local_cap mcp_spawn_held_cloud held_cloud_queue_reopens \
   --nocapture --test-threads=1
 ```
+
+The offline run on the final pins registered both projects once across two restarts with zero duplicate registrations. A quiet tick with full housekeeping off recovered both missed wakes in 9.38 ms and 18.35 ms. Two successive explicit completions reached registration in 10.19 ms and 12.36 ms. These are single-run observations with synthetic workers.
 
 The timing probes measure the interval from the post-commit `done` event or the start of the recovery tick to worker registration. They exclude waiting for the next heartbeat and provider response time. The two-project fixture checks FIFO order and counts duplicate registrations across three ticks.
