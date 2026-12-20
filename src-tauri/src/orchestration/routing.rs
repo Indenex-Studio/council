@@ -369,6 +369,10 @@ pub(super) fn select(
     input["models"] = Value::Array(models);
     input["usage"] = Value::Array(usage);
     input["now_ms"] = json!(crate::store::now_ms());
+    if let (true, Some(p)) = (s.adaptive_routing, project) {
+        input["history"] =
+            track_record::history(&store.conn(), p, &input, crate::store::now_ms())?;
+    }
     let out = policy::route(&input);
     ensure!(
         out["status"] == "selected",

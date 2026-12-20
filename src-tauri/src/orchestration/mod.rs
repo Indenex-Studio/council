@@ -22,6 +22,7 @@ mod history_inputs;
 pub mod planner;
 pub mod policy;
 pub mod shadow;
+pub(crate) mod track_record;
 
 pub fn init(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS orchestration_policy (scope TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -42,7 +43,7 @@ pub fn init(c: &rusqlite::Connection) -> Result<()> {
  CREATE TRIGGER IF NOT EXISTS orchestration_forget_agent AFTER DELETE ON threads
  BEGIN DELETE FROM orchestration_policy WHERE json_extract(scope,'$[0]')='agent' AND json_extract(scope,'$[1]')=OLD.id; END;
  CREATE TABLE IF NOT EXISTS orchestration_usage (account TEXT, body TEXT);")?;
-    Ok(())
+    track_record::init(c)
 }
 
 fn key(input: &Value) -> Result<String> {

@@ -1034,6 +1034,10 @@ impl Store {
             params![id, now_ms(), generation],
         )?;
         if n != 1 { bail!("Thread missing, changed or Claude cloud launch still in progress"); }
+        // Learning is best effort: a record that cannot be written never holds back done.
+        if let Err(e) = crate::orchestration::track_record::record_in(&tx, &before, now_ms()) {
+            eprintln!("track record for {id}: {e:#}");
+        }
         let applied = if self.handoffs.load(std::sync::atomic::Ordering::Acquire) && before.kind=="worker" {
             crate::optimization::completion::commit(&tx, &before, proof)?
         } else { before.status != "done" };

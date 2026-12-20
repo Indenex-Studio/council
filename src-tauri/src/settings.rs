@@ -116,6 +116,9 @@ pub struct Settings {
     pub stall_minutes: u32,
     /// After Council restarts, resume the workers it cut off.
     pub resume_after_restart: bool,
+    /// Learn from each project's finished work: prefer the model and effort that have reached
+    /// acceptance soonest, counting their review corrections, for routed tasks.
+    pub adaptive_routing: bool,
     /// Private GitHub repo (owner/name) Council backs its data up to; empty = no backups.
     pub backup_repo: String,
     /// Back up every this many hours; 0 = only when asked.
@@ -204,6 +207,7 @@ impl Default for Settings {
             heartbeat_minutes: 5,
             stall_minutes: 20,
             resume_after_restart: false,
+            adaptive_routing: true,
             backup_repo: String::new(),
             backup_hours: 24,
             backup_media: true,
