@@ -36,7 +36,9 @@
   const fixedModel = $derived(rules?.pinned ? rules.model : undefined);
   const fixedEffort = $derived(rules?.pinned ? rules.effort : undefined);
   function eligible(m: Model) {
-    return available(m) && (!fixedModel || m.id === fixedModel) &&
+    const visualFit = !visual || (Array.isArray(m.capabilities) &&
+      m.capabilities.some(c => ["vision", "visual", "visual_qa"].includes(c)));
+    return visualFit && available(m) && (!fixedModel || m.id === fixedModel) &&
       (!fixedEffort || m.efforts.includes(fixedEffort)) &&
       !rules?.denied?.includes(m.id) && (!rules?.allowed || rules.allowed.includes(m.id));
   }
@@ -47,6 +49,9 @@
     if (legacy) return /fable/i.test(model) ? "This model is disabled." : "";
     if (!data) return "";
     if (error) return "Preview failed. Retry or clear the selection.";
+    if (visual && (model || fixedModel) && !models.some(m => m.id === (model || fixedModel) && eligible(m))) {
+      return "Choose an eligible model with visual input support or turn off visual work.";
+    }
     if ((fixedModel || fixedEffort || rules?.allowed) && !models.some(eligible)) return "No model satisfies the destination constraints.";
     if (model && !selected) return "Model unavailable or conflicts with destination constraints.";
     if (fixedEffort && cloud) return "Cloud workers cannot apply the pinned effort.";

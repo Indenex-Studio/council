@@ -325,7 +325,7 @@ it("loads the dialog on demand and keeps the actual switch preview on the agent 
   expect(target.textContent).toContain("conflict with a pin");
 });
 
-const fallback = { ...model, id: "fixture-visual" };
+const fallback = { ...model, id: "fixture-visual", capabilities: ["vision"] };
 const selected = { provider: "codex", account_id: "first", status: "selected", model: fallback.id,
   speed: "standard", effort: "high", reason: "Selected visual fallback" };
 
@@ -367,6 +367,37 @@ it("expires only the reset window after an unknown balance event", async () => {
   await settle();
   expect(target.textContent).toContain("Window remaining · unknown");
   expect(target.textContent).toContain("Weekly remaining · 0%");
+});
+
+it.each(["model", "visual"])("blocks explicit text-only visual work without preview (%s first)", async first => {
+  const create = vi.spyOn(api, "threadCreate").mockRejectedValue("mock stopped");
+  ipc.mockResolvedValueOnce({ ...data, models: [{ ...model, capabilities: ["text"] }, fallback],
+    policy: { model: model.id } });
+  openWorker();
+  await settle();
+  const visual = target.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  if (first === "model") change("Model", model.id);
+  expect(button("Start worker").disabled).toBe(false);
+  visual.click();
+  await settle();
+  if (first === "visual") {
+    expect(button("Start worker").disabled).toBe(false);
+    change("Model", model.id);
+  }
+  expect(button("Start worker").disabled).toBe(true);
+  button("Start worker").click();
+  expect(create).not.toHaveBeenCalled();
+  expect(target.textContent).toContain("visual input");
+  visual.click();
+  await settle();
+  expect(button("Start worker").disabled).toBe(false);
+  visual.click();
+  await settle();
+  change("Model", fallback.id);
+  expect(button("Start worker").disabled).toBe(false);
+  change("Model", "");
+  expect(button("Start worker").disabled).toBe(false);
+  expect(ipc.mock.calls.some(([cmd]) => cmd === "orchestration_preview")).toBe(false);
 });
 
 it("invalidates a text preview on visual work and passes the same capability to create", async () => {

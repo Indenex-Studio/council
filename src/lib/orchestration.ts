@@ -38,6 +38,7 @@ export interface Model {
   available: boolean;
   efforts: string[];
   speeds: string[];
+  capabilities?: string[];
   // Optional eligibility evidence supplied by the T192 registry.
   verified?: boolean;
   account_available?: boolean;
