@@ -757,3 +757,205 @@ fn picker_constraints_include_only_applicable_hard_fields() {
     set(json!({"scope":"agent","thread_id":t.id,"policy":{"model":"b","pinned":true}}));
     assert!(ipc::get_state(&st, agent).is_err());
 }
+
+#[tokio::test]
+async fn t197_resume_existing_alias_only_on_original_runner() {
+    let (st, _, p, a, b) = fixture();
+    let t = st
+        .store
+        .create_thread(
+            &p,
+            "legacy",
+            "resume",
+            "claude",
+            &b.id,
+            Some("sonnet"),
+            "read_only",
+            "user",
+        )
+        .unwrap();
+    // Linux virtual cwd keeps the fake worker from creating a scratch directory.
+    st.store
+        .set_thread_worktree(&t.id, "/proc/self", None, None)
+        .unwrap();
+    st.store
+        .set_thread_session(&t.id, Some("legacy-session"))
+        .unwrap();
+    st.store.set_thread_status(&t.id, "stopped", None).unwrap();
+    let g = events::begin(
+        &st.store,
+        &t.id,
+        Some(&p),
+        &b,
+        Some(t.generation),
+        Some("sonnet"),
+        None,
+    )
+    .unwrap();
+    events::observe(
+        &st.store,
+        &t.id,
+        g,
+        &json!({"type":"system","subtype":"init","model":"sonnet"}),
+    )
+    .unwrap();
+    let resume = || projects::resume(st.clone(), st.sink(), &t.id, Some("continue".into()));
+    st.store
+        .conn()
+        .execute("UPDATE threads SET model='Fable' WHERE id=?", [&t.id])
+        .unwrap();
+    assert!(resume().await.is_err());
+    st.store
+        .conn()
+        .execute("UPDATE threads SET model='sonnet' WHERE id=?", [&t.id])
+        .unwrap();
+    assert!(
+        projects::switch(st.clone(), st.sink(), &t.id, &a.id, Some("sonnet".into()))
+            .await
+            .is_err()
+    );
+    for policy in [json!({"profile":"balanced"}), json!({"denied":["sonnet"]})] {
+        ipc::set_state(&st, json!({"scope":"global","policy":policy})).unwrap();
+        assert!(resume().await.is_err());
+    }
+    ipc::set_state(&st, json!({"scope":"global","policy":{}})).unwrap();
+    st.store.conn().execute("UPDATE orchestration_models SET body=json_set(body,'$.billing','credits') WHERE model='sonnet'",[]).unwrap();
+    assert!(resume().await.is_err());
+    st.store.conn().execute("UPDATE orchestration_models SET body=json_set(body,'$.billing','unknown') WHERE model='sonnet'",[]).unwrap();
+    resume().await.unwrap();
+    wait_session(&st, &t.id, "legacy-session").await;
+    let view = ipc::get_state(&st, json!({"scope":"agent","thread_id":t.id})).unwrap();
+    assert_eq!(view["agents"][0]["confirmed_model"], "sonnet");
+    projects::stop(&st, &t.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn t197_competing_writers_cannot_skip_reservations() {
+    for plain_first in [false, true] {
+        let (st, _, p, a, _) = fixture();
+        let make = || {
+            let t = st
+                .store
+                .create_thread(
+                    &p,
+                    "writer",
+                    "edit",
+                    "codex",
+                    &a.id,
+                    None,
+                    "edit_in_worktree",
+                    "user",
+                )
+                .unwrap();
+            st.store.set_thread_status(&t.id, "stopped", None).unwrap();
+            st.store.thread(&t.id).unwrap()
+        };
+        let scoped = make();
+        let plain = make();
+        dispatch::attach(&st.store, &scoped, &json!({"files":["src"]})).unwrap();
+        let start = |t: &Thread| {
+            worker::spawn(
+                st.clone(),
+                st.sink(),
+                t.id.clone(),
+                0,
+                crate::backends::LaunchSpec::chat_seat(
+                    st.settings().codex_path.into(),
+                    a.clone(),
+                    env!("CARGO_MANIFEST_DIR").into(),
+                ),
+                None,
+            )
+        };
+        let (x, y) = if plain_first {
+            (&plain, &scoped)
+        } else {
+            (&scoped, &plain)
+        };
+        let (first, second) = tokio::join!(biased;start(x),start(y));
+        first.unwrap();
+        assert!(second.unwrap_err().to_string().contains("file_conflict"));
+        assert_eq!(st.store.thread(&y.id).unwrap().generation, 0);
+    }
+}
+
+#[tokio::test]
+async fn t197_refresh_releases_only_expired_account_hold() {
+    use crate::chats;
+    let (st, _, p, a, b) = fixture();
+    let now = crate::store::now_ms() / 1000;
+    let project = st.store.project(&p).unwrap();
+    let pick = || {
+        delegate(
+            &st,
+            &project,
+            &json!({"backend":"codex","account":a.id}),
+            &json!({}),
+        )
+    };
+    for reset in [None, Some(now + 3600)] {
+        chats::set_limit(&st, &st.sink(), &a.id, true, reset);
+        chats::refresh_codex_usage(&st).await;
+        assert!(pick().is_err());
+        chats::set_limit(&st, &st.sink(), &a.id, false, None);
+    }
+    for id in [&a.id, &b.id] {
+        chats::set_limit(&st, &st.sink(), id, true, Some(now - 1));
+    }
+    assert!(pick().is_err());
+    for (pct, reset) in [
+        (20., None),
+        (-1., Some(now + 60)),
+        (20., Some(now - 1)),
+        (100., Some(now + 60)),
+    ] {
+        chats::set_usage(&st, &st.sink(), &a.id, pct, reset);
+        assert!(pick().is_err());
+    }
+    events::limits(
+        &st.store,
+        &a.id,
+        &json!({"secondary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":now+86400}}),
+    )
+    .unwrap();
+    chats::set_usage(&st, &st.sink(), &a.id, 20., Some(now + 60));
+    assert!(pick().is_err());
+    chats::refresh_codex_usage(&st).await;
+    assert_eq!(pick().unwrap().id, a.id);
+    assert!(chats::limits(&st)
+        .iter()
+        .any(|x| x.account_id == b.id && x.limited));
+}
+
+#[test]
+fn t197_failed_save_leaves_original_after_reopen() {
+    let uri = format!("file:{}?mode=memory&cache=shared", uuid::Uuid::new_v4());
+    let path = Path::new(&uri);
+    let _keep_alive = rusqlite::Connection::open(path).unwrap();
+    let store = Store::open(path).unwrap();
+    let a = store.add_account(BackendKind::Codex, "A", None).unwrap();
+    let b = store.add_account(BackendKind::Claude, "B", None).unwrap();
+    let st = AppState::new(
+        Paths::under(Path::new("/run/media/system/NVME2TB/WAR/council-test")),
+        store,
+        Settings::default(),
+    );
+    let good = json!({"scope":"provider","provider":"codex","account_id":a.id,"policy":{"profile":"balanced"}});
+    ipc::set_state(&st, good.clone()).unwrap();
+    let mut bad = good.clone();
+    bad["policy"] = json!({"account_id":b.id});
+    let before = st.store.change_count();
+    assert!(ipc::set_state(&st, bad).is_err());
+    assert_eq!(
+        ipc::get_state(&st, good.clone()).unwrap()["policy"],
+        good["policy"]
+    );
+    let after = st.store.change_count();
+    drop(st);
+    let reopened = Store::open(path).unwrap();
+    assert_eq!(
+        get(&reopened, &json!({"scope":"provider","provider":"codex"})).unwrap()["policy"],
+        good["policy"]
+    );
+    assert_eq!(before, after);
+}

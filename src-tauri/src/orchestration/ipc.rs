@@ -7,8 +7,7 @@ pub fn get_state(st: &AppState, input: Value) -> Result<Value> {
 }
 
 pub fn set_state(st: &AppState, input: Value) -> Result<Value> {
-    save(&st.store, &input)?;
-    get_state(st, input)
+    save(&st.store, &input)
 }
 
 pub fn preview_state(st: &AppState, input: Value) -> Result<Value> {

@@ -27,6 +27,14 @@ elif args[0] == "app-server":
             continue
         if method == "initialize":
             send(id=request["id"], result={})
+        elif method == "account/rateLimits/read":
+            import time
+            now = int(time.time())
+            send(id=request["id"], result={"rateLimits": {
+                "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": now + 7200},
+                "secondary": {"usedPercent": 30, "windowDurationMins": 10080, "resetsAt": now + 86400}}})
+        elif method == "model/list":
+            send(id=request["id"], result={"data": []})
         elif method in ("thread/start", "thread/resume"):
             assert params["model"] == "fixture-codex"
             assert params["config"]["model_reasoning_effort"] == "high"
@@ -40,6 +48,13 @@ elif args[0] == "app-server":
             send(method="turn/completed", params={"turn": {"status": "completed", "items": []}})
         else:
             raise AssertionError(method)
+elif "--resume" in args:
+    assert args[args.index("--model") + 1] == "sonnet"
+    assert args[args.index("--resume") + 1] == "legacy-session"
+    assert "--effort" not in args
+    for line in sys.stdin:
+        send(type="system", subtype="init", session_id="legacy-session", model="sonnet")
+        send(type="result", subtype="success", result="resumed")
 else:
     assert args[args.index("--model") + 1] == "fixture-claude"
     assert args[args.index("--effort") + 1] == "medium"

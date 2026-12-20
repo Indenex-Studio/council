@@ -247,6 +247,11 @@ pub(crate) fn set_limit(st: &AppState, app: &Sink, account_id: &str, limited: bo
     let mut l = st.limits.lock().unwrap_or_else(|p| p.into_inner());
     let changed = l.get(account_id).map(|x| x.limited) != Some(limited);
     let prev = l.get(account_id).cloned();
+    // A second window must never shorten an existing hold.
+    let resets_at = match prev.as_ref().filter(|p| limited && p.limited) {
+        Some(p) => p.resets_at.zip(resets_at).map(|(a,b)| a.max(b)),
+        None => resets_at,
+    };
     let info = AccountLimit { account_id: account_id.to_string(), limited, resets_at, used_pct: prev.as_ref().and_then(|p| p.used_pct), usage_resets_at: prev.as_ref().and_then(|p| p.usage_resets_at), checked_at: prev.and_then(|p| p.checked_at) };
     l.insert(account_id.to_string(), info.clone());
     if changed {
@@ -257,10 +262,19 @@ pub(crate) fn set_limit(st: &AppState, app: &Sink, account_id: &str, limited: bo
 /// The CLI said how much of the account's usage is gone (Claude Code's rate-limit events while it
 /// works; Codex's `account/rateLimits`).
 pub(crate) fn set_usage(st: &AppState, app: &Sink, account_id: &str, used_pct: f64, resets_at: Option<i64>) {
+    if !(0.0..=100.0).contains(&used_pct) { return; }
+    let now = crate::store::now_ms();
+    let renewed = used_pct < 100.0 && resets_at.is_some_and(|r| r > now / 1000);
     let mut l = st.limits.lock().unwrap_or_else(|p| p.into_inner());
     let e = l.entry(account_id.to_string()).or_insert_with(|| AccountLimit { account_id: account_id.to_string(), limited: false, resets_at: None, used_pct: None, usage_resets_at: None, checked_at: None });
-    e.used_pct = Some(used_pct.clamp(0.0, 100.0));
-    e.usage_resets_at = resets_at.or(e.usage_resets_at);
+    // A clock tick, token sample or undated balance cannot establish recovery.
+    if renewed && e.limited && e.resets_at.is_some_and(|r| r > 0 && r <= now / 1000)
+        && matches!(crate::orchestration::has_exhausted_window(&st.store, account_id), Ok(false)) {
+        e.limited = false;
+        e.resets_at = None;
+    }
+    e.used_pct = Some(used_pct);
+    e.usage_resets_at = resets_at;
     e.checked_at = Some(crate::store::now_ms());
     send(app, "account-limit", e.clone());
 }
@@ -332,9 +346,14 @@ async fn codex_usage(program: &std::path::Path, account: &crate::backends::Accou
                 if let Some(store) = store {
                     let _ = events::limits(store, &account.id, r);
                 }
-                let windows: Vec<&serde_json::Value> = [&r["primary"], &r["secondary"]].into_iter().filter(|w| w["usedPercent"].is_number()).collect();
+                let windows: Vec<_> = [&r["primary"], &r["secondary"]].into_iter().filter(|w| !w.is_null()).collect();
+                // A partial or invalid window cannot certify that the account recovered.
+                let complete = windows.iter().all(|w| w["usedPercent"].as_f64().is_some_and(|n| (0.0..=100.0).contains(&n))
+                    && w["resetsAt"].as_i64().is_some_and(|t| t > 0)
+                    && matches!(w["windowDurationMins"].as_i64(), Some(300 | 10080)));
+                let windows: Vec<_> = windows.into_iter().filter(|w| w["usedPercent"].is_number()).collect();
                 let top = windows.into_iter().max_by(|a, b| a["usedPercent"].as_f64().partial_cmp(&b["usedPercent"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
-                limits = top.map(|w| (w["usedPercent"].as_f64().unwrap_or(0.0), w["resetsAt"].as_i64()));
+                limits = top.map(|w| (w["usedPercent"].as_f64().unwrap_or(0.0), w["resetsAt"].as_i64().filter(|_| complete)));
             }
             if listed && received { break; }
         }

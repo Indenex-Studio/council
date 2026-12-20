@@ -123,8 +123,31 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
             }
         }
     }
+    let all = store.threads(None)?;
     if config == json!({}) && task == json!({}) {
-        return Ok(None);
+        // A legacy writer still competes with an active planned reservation.
+        // Registration repeats this check under the worker lock in either order.
+        let mut reserved = false;
+        if t.profile != "read_only" {
+            for peer in all.iter().filter(|r| {
+                r.id != t.id
+                    && r.project_id == t.project_id
+                    && r.kind == "worker"
+                    && RUNNING.contains(&r.status.as_str())
+            }) {
+                if store.conn().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM orchestration_tasks WHERE id=?)",
+                    [&peer.id],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    reserved = true;
+                    break;
+                }
+            }
+        }
+        if !reserved {
+            return Ok(None);
+        }
     }
     let mut tasks = vec![];
     let mut other_local = 0usize;
@@ -132,7 +155,6 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
     for dep in task["dependencies"].as_array().into_iter().flatten() {
         dependencies.insert(dep.as_str().context("Invalid dependency")?.to_string());
     }
-    let all = store.threads(None)?;
     // Include transitive dependencies. Never trust status, provider or attempts from MCP.
     loop {
         let n = dependencies.len();
@@ -169,7 +191,10 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
         } else {
             "hold"
         });
-        if active && row["files"].is_null() && peer.profile != "read_only" {
+        if active
+            && peer.profile != "read_only"
+            && row["files"].as_array().is_none_or(Vec::is_empty)
+        {
             row["files"] = json!(["."])
         }
         tasks.push(row);
@@ -184,7 +209,7 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
     } else {
         "pending"
     });
-    if candidate["files"].is_null() && t.profile != "read_only" {
+    if t.profile != "read_only" && candidate["files"].as_array().is_none_or(Vec::is_empty) {
         candidate["files"] = json!(["."])
     }
     let attempts: i64 = store

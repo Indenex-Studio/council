@@ -8,6 +8,7 @@ mod routing;
 use crate::{backends::BackendKind, settings::Settings, store::Store};
 use anyhow::{bail, ensure, Context, Result};
 pub use routing::delegate;
+pub(crate) use routing::has_exhausted_window;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -167,15 +168,21 @@ fn validate(v: &Value, provider: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub fn save(store: &Store, input: &Value) -> Result<()> {
+pub fn save(store: &Store, input: &Value) -> Result<Value> {
     let k = key(input)?;
     let v = &input["policy"];
     validate(v, input["provider"].as_str().or(v["provider"].as_str()))?;
-    store.conn().execute(
+    // Validate the proposed snapshot before writing. Even a rolled-back
+    // SQLite write increments total_changes(), used by the sync watcher.
+    let mut connection = store.conn();
+    let tx = connection.transaction()?;
+    let response = snapshot(&tx, input, Some(input))?;
+    tx.execute(
         "INSERT OR REPLACE INTO orchestration_policy VALUES (?,?)",
         params![k, v.to_string()],
     )?;
-    Ok(())
+    tx.commit()?;
+    Ok(response)
 }
 
 #[derive(Debug)]
@@ -265,10 +272,9 @@ impl Choice {
         let body:Option<String>=c.query_row("SELECT body FROM orchestration_models WHERE model=?1 AND (account=?2 OR ?2 IS NULL) AND json_extract(body,'$.provider')=?3 ORDER BY json_extract(body,'$.available') DESC LIMIT 1",params![model,account,kind.as_str()],|r|r.get(0)).optional()?;
         if let Some(data) = body {
             let v: Value = serde_json::from_str(&data)?;
-            let existing = !self.scoped_model
-                && v["billing"] == "unknown"
-                && v["account_available"] == true
-                && v["subscription_included"] != false
+            let existing =
+                !self.scoped_model && v["billing"] == "unknown" && v["account_available"] == true;
+            let safe = v["subscription_included"] != false
                 && [
                     "paid",
                     "requires_credits",
@@ -277,9 +283,9 @@ impl Choice {
                     "fable",
                 ]
                 .iter()
-                .all(|k| v[*k] != true);
+                .all(|k| v.get(*k).is_none_or(|flag| flag == false));
             ensure!(
-                v["available"] == true || existing,
+                safe && ((v["available"] == true && v["billing"] == "subscription") || existing),
                 "Model unavailable on this account"
             );
             if let (Some(e), Some(es)) = (&self.effort, v["efforts"].as_array()) {
@@ -441,27 +447,38 @@ fn baseline() -> &'static Value {
 }
 
 pub fn get(store: &Store, input: &Value) -> Result<Value> {
+    snapshot(&store.conn(), input, None)
+}
+
+fn snapshot(c: &rusqlite::Connection, input: &Value, replacement: Option<&Value>) -> Result<Value> {
+    let scope = key(input)?;
     let constraints = if let Some(account) = input["account_id"].as_str() {
         let provider = input["provider"]
             .as_str()
             .context("Expected destination provider")?;
         ensure!(
-            store.account(account)?.kind.as_str() == provider,
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=? AND kind=?)",
+                params![account, provider],
+                |r| r.get::<_, bool>(0)
+            )?,
             "Destination provider mismatch"
         );
-        let layers = routing::layers(
-            store,
+        let layers = routing::layers_on(
+            c,
             provider,
             input["project_id"].as_str(),
             input["thread_id"].as_str(),
-            None,
+            replacement,
         )?;
         Some(routing::constraints(&layers, Some(account))?)
     } else {
         None
     };
-    let c = store.conn();
-    let policy = read(&c, &key(input)?)?;
+    let policy = match replacement {
+        Some(v) => v["policy"].clone(),
+        None => read(c, &scope)?,
+    };
     let rows = |sql: &str| -> Result<Vec<Value>> {
         let mut q = c.prepare(sql)?;
         let mut out = Vec::new();

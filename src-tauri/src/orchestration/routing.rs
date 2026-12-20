@@ -8,9 +8,18 @@ pub(super) fn layers(
     agent: Option<&str>,
     replacement: Option<&Value>,
 ) -> Result<Vec<Value>> {
+    layers_on(&store.conn(), provider, project, agent, replacement)
+}
+
+pub(super) fn layers_on(
+    c: &rusqlite::Connection,
+    provider: &str,
+    project: Option<&str>,
+    agent: Option<&str>,
+    replacement: Option<&Value>,
+) -> Result<Vec<Value>> {
     let replacement = replacement.filter(|x| x.get("policy").is_some());
     let replace_key = replacement.map(key).transpose()?;
-    let c = store.conn();
     let mut layers = Vec::new();
     for (scope, id, p) in [
         ("global", Some(""), ""),
@@ -25,7 +34,7 @@ pub(super) fn layers(
         let value = if replace_key.as_deref() == Some(&k) {
             replacement.unwrap()["policy"].clone()
         } else {
-            read(&c, &k)?
+            read(c, &k)?
         };
         if value["provider"].as_str().is_some_and(|p| p != provider) {
             bail!("Provider restriction conflicts with account");
@@ -59,6 +68,10 @@ fn evidence(
         }
         models.push(m);
     }
+    Ok((models, balances(&c, provider, account)?))
+}
+
+fn balances(c: &rusqlite::Connection, provider: &str, account: &str) -> Result<Vec<Value>> {
     let mut usage = vec![];
     {
         // Token-only events and partial updates must not hide a fresh
@@ -98,7 +111,26 @@ fn evidence(
             usage.push(balance);
         }
     }
-    Ok((models, usage))
+    Ok(usage)
+}
+
+// Only a new balance can release an expired hold. An independent exhausted
+// window still blocks recovery, even if the latest event omitted that window.
+pub(crate) fn has_exhausted_window(store: &Store, account: &str) -> Result<bool> {
+    let kind = store.account(account)?.kind;
+    let now = crate::store::now_ms();
+    Ok(balances(&store.conn(), kind.as_str(), account)?
+        .iter()
+        .any(|u| {
+            [
+                ("remaining_pct", "reset_at_ms"),
+                ("weekly_remaining_pct", "weekly_reset_at_ms"),
+            ]
+            .iter()
+            .any(|(pct, reset)| {
+                u[*pct].as_f64() == Some(0.) && u[*reset].as_i64().is_none_or(|r| r <= 0 || r > now)
+            })
+        }))
 }
 
 // Ask the planner to apply its task-kind and visual risk floors before
@@ -180,10 +212,19 @@ pub(super) fn select(
     }
     let mut input = json!({"provider":provider,"role":role,"speed":"standard","now_ms":crate::store::now_ms(),"history":[]});
     let pin = constraints(&policies, account)?;
+    // A pre-routing local thread can name an alias absent from model/list.
+    // Never extend this exception to a new selection or a different runner.
+    let existing = thread.as_ref().is_some_and(|t| {
+        t.backend == provider
+            && t.account_id.as_deref() == account
+            && t.model.as_deref() == explicit
+            && !t.cloud
+            && (t.session_id.is_some() || t.generation > 0 || t.status != "starting")
+    });
     let mut enabled = facts["task_kind"].is_string()
         || facts["risk"].is_string()
         || review
-        || explicit.is_some() && !thread.as_ref().is_some_and(|t| t.cloud);
+        || explicit.is_some() && !existing && !thread.as_ref().is_some_and(|t| t.cloud);
     for p in &policies {
         enabled |=
             p.get("allowed").is_some() || p.get("denied").is_some() || p["effort"].is_string();
