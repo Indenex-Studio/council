@@ -9,7 +9,8 @@
 //! Do not cache the decision. Roll back by switching off shadow evaluation and
 //! retaining the journal, including delivery of outstanding failures.
 //!
-//! Standalone: rustc --edition=2021 --test eligibility.rs -o <scratch>/eligibility
+//! Standalone: rustc --edition=2021 -O --test eligibility.rs -o <scratch>/eligibility
+//! Then run the binary with --test-threads=1 --nocapture for simulated timings.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -234,22 +235,26 @@ pub trait Host {
     fn policy(&self) -> Option<Policy<'_>>;
 
     /// T217 9c767368 Pending::handoff only. Authenticate each latest grant and
-    /// its whole original result, including expiry. Revalidate before evaluation.
+    /// its whole original result, including expiry. Resolve executor_principal
+    /// independently of the result. Revalidate before evaluation.
     fn receipts(&self) -> Option<&[Receipt<'_>]>;
 
     /// T202 9860ec13 evaluate with those bytes, measured inputs, scoped artifacts,
     /// current plan, generation and time. Only project Ready from a final ready
     /// decision, complete reused IDs and Some(aggregate) with external Approval.
     /// The initial evaluation with no approval may also return Some(aggregate).
+    /// Keep it RequiresVerification until re-evaluated with the real approval.
     fn evidence(&self) -> Evidence<'_>;
 
     /// Actual local read-only record_review verdicts on this assignment only.
     /// Require verify_review_sha, complete inspection and eligible_reviewer.
-    /// Supply all latest independent verdicts, preserving outstanding failures.
+    /// Preserve critical_verdicts, including the stricter quorum and outstanding
+    /// failures. Main's head-only timeline record alone cannot supply Record.
     fn reviews(&self) -> Reviews<'_>;
 
     /// Independently authorized and unrevoked. Neither proposal nor verdict
-    /// supplies this authority. Use this same record for T202 Trust.approval.
+    /// supplies this authority. Pass record.binding.aggregate and the same
+    /// valid_until_ms (Unix milliseconds) to T202 Trust.approval.
     fn approval(&self) -> Option<Approval<'_>>;
 }
 
@@ -511,5 +516,719 @@ pub fn evaluate(
         Ok(History::Failed) => Blocked(Reason::Failed),
         Ok(History::Disabled) => RequireExistingCi(Reason::Disabled),
         _ => Blocked(Reason::Storage),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Decision::*;
+
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+    const BASE: &str = "2222222222222222222222222222222222222222";
+    const MERGE: &str = "3333333333333333333333333333333333333333";
+    const OLD: &str = "4444444444444444444444444444444444444444";
+    const POLICY: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const PLAN: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const AGG: &str = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const RESULT: &str = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const OTHER: &str = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const TARGET: Target<'static> = Target {
+        scope: Scope {
+            project: "one",
+            trust_domain: "local",
+            repository: "studio/council",
+        },
+        branch: "feature",
+        base_branch: "main",
+        source_revision: HEAD,
+        base_revision: BASE,
+        integration_candidate: MERGE,
+        policy_revision: POLICY,
+        head_generation: 7,
+        plan_binding: PLAN,
+    };
+    const WORKER: Actor<'static> = Actor {
+        principal: "author",
+        account: "account1",
+        thread: "worker",
+        session: "s1",
+        generation: 1,
+        provider: Provider::Codex,
+    };
+    const REVIEWER: Actor<'static> = Actor {
+        principal: "reviewer",
+        account: "account2",
+        thread: "reader",
+        session: "s2",
+        generation: 2,
+        provider: Provider::Claude,
+    };
+    const PROPOSAL: Proposal<'static> = Proposal {
+        target: TARGET,
+        id: WORKER.thread,
+        expected_sha: HEAD,
+        passed: true,
+    };
+    static DEPS: BTreeMap<String, String> = BTreeMap::new();
+
+    // Simulated durable rows. Reopen with the same rows and a new host.
+    type Namespace = [String; 3];
+    #[derive(Default, Clone)]
+    struct Journal {
+        rows: BTreeMap<(Namespace, [String; 7], u64), History>,
+        disabled: BTreeSet<Namespace>,
+        unavailable: bool,
+    }
+
+    impl Storage for Journal {
+        fn update(
+            &mut self,
+            t: &Target<'_>,
+            transition: impl FnOnce(History) -> History,
+        ) -> Result<History, Unavailable> {
+            if self.unavailable {
+                return Err(Unavailable);
+            }
+            let scope =
+                [t.scope.project, t.scope.trust_domain, t.scope.repository].map(str::to_owned);
+            let pins = [
+                t.branch,
+                t.base_branch,
+                t.source_revision,
+                t.base_revision,
+                t.integration_candidate,
+                t.policy_revision,
+                t.plan_binding,
+            ]
+            .map(str::to_owned);
+            let key = (scope.clone(), pins, t.head_generation);
+            let prior = if self.disabled.contains(&scope) {
+                History::Disabled
+            } else {
+                self.rows.get(&key).copied().unwrap_or(History::Empty)
+            };
+            let state = transition(prior);
+            if state == History::Disabled {
+                self.disabled.insert(scope);
+            } else {
+                self.rows.insert(key, state);
+            }
+            Ok(state)
+        }
+    }
+
+    struct Fixture {
+        live: Current<'static>,
+        policy: Policy<'static>,
+        binding: Binding<'static>,
+        runs: Vec<Attestation<'static>>,
+        receipts: Option<Vec<Receipt<'static>>>,
+        passes: Vec<FormalReview<'static>>,
+        approval: Option<Approval<'static>>,
+        evidence: Option<Evidence<'static>>,
+        reviews: Option<Reviews<'static>>,
+    }
+
+    impl Host for Fixture {
+        fn current(&self) -> Option<Current<'_>> {
+            Some(self.live)
+        }
+        fn policy(&self) -> Option<Policy<'_>> {
+            Some(self.policy)
+        }
+        fn receipts(&self) -> Option<&[Receipt<'_>]> {
+            self.receipts.as_deref()
+        }
+        fn evidence(&self) -> Evidence<'_> {
+            self.evidence
+                .unwrap_or(Evidence::Ready(self.binding, &self.runs))
+        }
+        fn reviews(&self) -> Reviews<'_> {
+            self.reviews.unwrap_or(Reviews::Passes(&self.passes))
+        }
+        fn approval(&self) -> Option<Approval<'_>> {
+            self.approval
+        }
+    }
+
+    fn fixture(target: Target<'static>) -> Fixture {
+        let binding = Binding {
+            target,
+            aggregate: AGG,
+        };
+        let record = Record {
+            binding,
+            worker: WORKER,
+            issued_ms: 90,
+            valid_until_ms: 120,
+        };
+        let runs = vec![
+            Attestation {
+                check_id: "lint",
+                executor: "host",
+                run_id: "1",
+                result_binding: RESULT,
+                dependencies: &DEPS,
+            },
+            Attestation {
+                check_id: "test",
+                executor: "host",
+                run_id: "2",
+                result_binding: OTHER,
+                dependencies: &DEPS,
+            },
+        ];
+        let receipts = runs
+            .iter()
+            .rev()
+            .map(|&run| Receipt {
+                project: target.scope.project,
+                trust_domain: target.scope.trust_domain,
+                head_generation: target.head_generation,
+                plan_binding: target.plan_binding,
+                run,
+                executor_principal: "runner",
+                exit_code: 0,
+                completed_ms: 80,
+                checked_ms: 100,
+                valid_until_ms: 110,
+            })
+            .collect();
+        Fixture {
+            live: Current {
+                target,
+                worker: WORKER,
+                now_ms: 100,
+                ci: Ci::Existing,
+                shadow_enabled: true,
+            },
+            policy: Policy {
+                revision: target.policy_revision,
+                plan_binding: target.plan_binding,
+                required: &["lint", "test"],
+                minimum_reviews: 1,
+                cross_provider: true,
+            },
+            binding,
+            runs,
+            receipts: Some(receipts),
+            passes: vec![FormalReview {
+                record,
+                reviewer: REVIEWER,
+            }],
+            approval: Some(Approval {
+                record,
+                principal: "owner",
+            }),
+            evidence: None,
+            reviews: None,
+        }
+    }
+
+    impl Fixture {
+        fn decide(&self) -> Decision {
+            evaluate(self, &mut Journal::default(), Some(PROPOSAL))
+        }
+    }
+
+    #[test]
+    fn a_proposal_grants_neither_formal_review_nor_aggregate_approval() {
+        let mut host = fixture(TARGET);
+        let mut journal = Journal::default();
+        assert_eq!(evaluate(&host, &mut journal, None), ShadowReady);
+        assert_eq!(host.decide(), ShadowReady);
+        for proposal in [
+            Proposal {
+                passed: false,
+                ..PROPOSAL
+            },
+            Proposal {
+                id: "someone-else",
+                ..PROPOSAL
+            },
+            Proposal {
+                expected_sha: OLD,
+                ..PROPOSAL
+            },
+            Proposal {
+                target: Target {
+                    base_revision: OLD,
+                    ..TARGET
+                },
+                ..PROPOSAL
+            },
+        ] {
+            assert_eq!(
+                evaluate(&host, &mut journal, Some(proposal)),
+                RequireExistingCi(Reason::Proposal)
+            );
+        }
+        host.reviews = Some(Reviews::Unknown);
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Review));
+        host.reviews = None;
+        host.approval = None;
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Approval));
+        host.passes.clear();
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Review));
+    }
+
+    #[test]
+    fn self_review_aliases_and_self_approval_are_rejected() {
+        let mut host = fixture(TARGET);
+        for reviewer in [
+            Actor {
+                principal: WORKER.principal,
+                ..REVIEWER
+            },
+            Actor {
+                account: WORKER.account,
+                ..REVIEWER
+            },
+            Actor {
+                thread: WORKER.thread,
+                ..REVIEWER
+            },
+            Actor {
+                session: WORKER.session,
+                ..REVIEWER
+            },
+            Actor {
+                provider: WORKER.provider,
+                ..REVIEWER
+            },
+            Actor {
+                principal: "runner",
+                ..REVIEWER
+            },
+            Actor {
+                principal: "",
+                ..REVIEWER
+            },
+        ] {
+            host.passes[0].reviewer = reviewer;
+            assert_eq!(host.decide(), RequireExistingCi(Reason::Review));
+        }
+        host.passes[0].reviewer = REVIEWER;
+        for principal in [WORKER.principal, REVIEWER.principal, "runner", ""] {
+            host.approval.as_mut().unwrap().principal = principal;
+            assert_eq!(host.decide(), RequireExistingCi(Reason::Approval));
+        }
+    }
+
+    #[test]
+    fn stale_head_changed_base_candidate_policy_or_rewind_invalidates_every_record() {
+        for old in [
+            Target {
+                source_revision: OLD,
+                ..TARGET
+            },
+            Target {
+                base_revision: OLD,
+                ..TARGET
+            },
+            Target {
+                integration_candidate: OLD,
+                ..TARGET
+            },
+            Target {
+                policy_revision: OTHER,
+                ..TARGET
+            },
+            Target {
+                head_generation: 6,
+                ..TARGET
+            },
+            Target {
+                plan_binding: OTHER,
+                ..TARGET
+            },
+            Target {
+                base_branch: "release",
+                ..TARGET
+            },
+            Target {
+                scope: Scope {
+                    project: "foreign",
+                    ..TARGET.scope
+                },
+                ..TARGET
+            },
+        ] {
+            let mut host = fixture(TARGET);
+            host.binding.target = old;
+            assert_eq!(host.decide(), RequireExistingCi(Reason::Evidence));
+            host.binding.target = TARGET;
+            host.passes[0].record.binding.target = old;
+            assert_eq!(host.decide(), RequireExistingCi(Reason::Review));
+            host.passes[0].record.binding.target = TARGET;
+            host.approval.as_mut().unwrap().record.binding.target = old;
+            assert_eq!(host.decide(), RequireExistingCi(Reason::Approval));
+        }
+        let mut host = fixture(TARGET);
+        host.live.target.source_revision = "11111111";
+        assert_eq!(host.decide(), Blocked(Reason::UnknownTarget));
+    }
+
+    #[test]
+    fn a_new_run_or_worker_invalidates_prior_approval() {
+        let mut host = fixture(TARGET);
+        host.binding.aggregate = OTHER;
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Review));
+        host.passes[0].record.binding = host.binding;
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Approval));
+        host.live.worker.generation += 1;
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Review));
+    }
+
+    #[test]
+    fn missing_or_untrusted_provenance_and_ambiguous_evidence_never_pass() {
+        let mut host = fixture(TARGET);
+        host.live.ci = Ci::Unavailable;
+        assert_eq!(host.decide(), Blocked(Reason::NoCi));
+        host.live.ci = Ci::Existing;
+        host.evidence = Some(Evidence::RequiresVerification);
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Evidence));
+        host.evidence = Some(Evidence::Blocked);
+        assert_eq!(host.decide(), Blocked(Reason::Evidence));
+        host.evidence = None;
+        host.receipts = None;
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Receipts));
+        host.live.ci = Ci::Unavailable;
+        assert_eq!(host.decide(), Blocked(Reason::NoCi));
+    }
+
+    #[test]
+    fn every_receipt_must_match_the_exact_authenticated_run_once() {
+        static CHANGED: std::sync::LazyLock<BTreeMap<String, String>> =
+            std::sync::LazyLock::new(|| BTreeMap::from([("lint".into(), OTHER.into())]));
+        let mut host = fixture(TARGET);
+        let receipt = host.receipts.as_ref().unwrap()[0];
+        let run = receipt.run;
+        for bad in [
+            Receipt {
+                project: "other",
+                ..receipt
+            },
+            Receipt {
+                trust_domain: "foreign",
+                ..receipt
+            },
+            Receipt {
+                plan_binding: OTHER,
+                ..receipt
+            },
+            Receipt {
+                head_generation: 6,
+                ..receipt
+            },
+            Receipt {
+                executor_principal: WORKER.principal,
+                ..receipt
+            },
+            Receipt {
+                executor_principal: "",
+                ..receipt
+            },
+            Receipt {
+                exit_code: 1,
+                ..receipt
+            },
+            Receipt {
+                valid_until_ms: 100,
+                ..receipt
+            },
+            Receipt {
+                completed_ms: 101,
+                ..receipt
+            },
+            Receipt {
+                checked_ms: 101,
+                ..receipt
+            },
+            Receipt {
+                run: Attestation {
+                    run_id: "retry",
+                    ..run
+                },
+                ..receipt
+            },
+            Receipt {
+                run: Attestation {
+                    result_binding: RESULT,
+                    ..run
+                },
+                ..receipt
+            },
+            Receipt {
+                run: Attestation {
+                    executor: "different",
+                    ..run
+                },
+                ..receipt
+            },
+            Receipt {
+                run: Attestation {
+                    dependencies: &CHANGED,
+                    ..run
+                },
+                ..receipt
+            },
+            host.receipts.as_ref().unwrap()[1],
+        ] {
+            host.receipts.as_mut().unwrap()[0] = bad;
+            assert_eq!(host.decide(), RequireExistingCi(Reason::Receipts));
+        }
+        // Even matching receipts may not recycle a run ID across checks.
+        host.runs[1].run_id = "1";
+        host.receipts.as_mut().unwrap()[0] = Receipt {
+            run: host.runs[1],
+            ..receipt
+        };
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Receipts));
+        host.runs[1] = host.runs[0];
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Evidence));
+    }
+
+    #[test]
+    fn weakening_the_selected_plan_or_review_policy_has_no_authority() {
+        let mut host = fixture(TARGET);
+        let protected = host.policy;
+        for policy in [
+            Policy {
+                revision: OTHER,
+                ..protected
+            },
+            Policy {
+                plan_binding: OTHER,
+                ..protected
+            },
+            Policy {
+                required: &[],
+                ..protected
+            },
+            Policy {
+                required: &["lint", "lint"],
+                ..protected
+            },
+            Policy {
+                minimum_reviews: 0,
+                ..protected
+            },
+            Policy {
+                minimum_reviews: MAX_REVIEWS + 1,
+                ..protected
+            },
+        ] {
+            host.policy = policy;
+            assert_eq!(host.decide(), Blocked(Reason::Policy));
+        }
+        host.policy = protected;
+        host.policy.minimum_reviews = 2;
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Review));
+        host.passes.push(host.passes[0]);
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Review));
+        host.passes[1].reviewer = Actor {
+            principal: "third",
+            account: "account3",
+            thread: "reader2",
+            session: "s3",
+            ..REVIEWER
+        };
+        assert_eq!(host.decide(), ShadowReady);
+        // The candidate drops one required check from both apparently green inputs.
+        host.runs.pop();
+        host.receipts.as_mut().unwrap().remove(0);
+        assert_eq!(host.decide(), RequireExistingCi(Reason::Receipts));
+    }
+
+    #[test]
+    fn revocation_and_lease_boundaries_cannot_reuse_an_old_prediction() {
+        let mut host = fixture(TARGET);
+        let mut journal = Journal::default();
+        assert_eq!(evaluate(&host, &mut journal, None), ShadowReady);
+        let original = host.approval.take().unwrap();
+        assert_eq!(
+            evaluate(&host, &mut journal, None),
+            RequireExistingCi(Reason::Approval)
+        );
+        for (issued_ms, valid_until_ms) in [(79, 120), (101, 120), (90, 100)] {
+            let record = Record {
+                issued_ms,
+                valid_until_ms,
+                ..original.record
+            };
+            host.approval = Some(Approval { record, ..original });
+            assert_eq!(
+                evaluate(&host, &mut journal, None),
+                RequireExistingCi(Reason::Approval)
+            );
+            host.approval = Some(original);
+            host.passes[0].record = record;
+            assert_eq!(
+                evaluate(&host, &mut journal, None),
+                RequireExistingCi(Reason::Review)
+            );
+            host.passes[0].record = original.record;
+        }
+        host.reviews = Some(Reviews::Unknown);
+        assert_eq!(
+            evaluate(&host, &mut journal, None),
+            RequireExistingCi(Reason::Review)
+        );
+    }
+
+    #[test]
+    fn late_failure_survives_reopen_ref_and_policy_changes_without_crossing_scope() {
+        let next = Target {
+            source_revision: OLD,
+            head_generation: 8,
+            policy_revision: OTHER,
+            ..TARGET
+        };
+        let mut journal = Journal::default();
+        assert_eq!(evaluate(&fixture(TARGET), &mut journal, None), ShadowReady);
+        let mut host = fixture(next);
+        host.live.ci = Ci::Failed(ConfirmedFailure(TARGET));
+        host.approval = None;
+        assert_eq!(
+            evaluate(&host, &mut journal, None),
+            Blocked(Reason::UnknownTarget)
+        );
+        let mut reopened = journal.clone();
+        assert_eq!(
+            evaluate(&fixture(next), &mut reopened, None),
+            RequireExistingCi(Reason::Disabled)
+        );
+        assert_eq!(
+            record_failure(&mut reopened, ConfirmedFailure(TARGET)).unwrap(),
+            History::Disabled
+        );
+        for target in [TARGET, next] {
+            assert_eq!(
+                evaluate(&fixture(target), &mut reopened, None),
+                RequireExistingCi(Reason::Disabled)
+            );
+        }
+        for scope in [
+            Scope {
+                project: "two",
+                ..TARGET.scope
+            },
+            Scope {
+                trust_domain: "other",
+                ..TARGET.scope
+            },
+            Scope {
+                repository: "studio/other",
+                ..TARGET.scope
+            },
+        ] {
+            assert_eq!(
+                evaluate(&fixture(Target { scope, ..TARGET }), &mut reopened, None),
+                ShadowReady
+            );
+        }
+    }
+
+    #[test]
+    fn no_false_green_for_an_unpredicted_target_or_an_advisory_conflict() {
+        let mut journal = Journal::default();
+        let old = Target {
+            base_revision: OLD,
+            ..TARGET
+        };
+        assert_eq!(evaluate(&fixture(TARGET), &mut journal, None), ShadowReady);
+        let fail = ConfirmedFailure(old);
+        assert_eq!(record_failure(&mut journal, fail).unwrap(), History::Failed);
+        assert_eq!(
+            evaluate(&fixture(old), &mut journal, None),
+            Blocked(Reason::Failed)
+        );
+        let advisory = Proposal {
+            passed: false,
+            ..PROPOSAL
+        };
+        assert_eq!(
+            evaluate(&fixture(TARGET), &mut journal, Some(advisory)),
+            RequireExistingCi(Reason::Proposal)
+        );
+        assert_eq!(evaluate(&fixture(TARGET), &mut journal, None), ShadowReady);
+        assert!(journal.disabled.is_empty());
+    }
+
+    #[test]
+    fn rollback_preserves_ci_and_cannot_clear_a_contradiction() {
+        let mut host = fixture(TARGET);
+        let mut journal = Journal::default();
+        host.live.shadow_enabled = false;
+        assert_eq!(
+            evaluate(&host, &mut journal, None),
+            RequireExistingCi(Reason::Rollback)
+        );
+        assert!(journal.rows.is_empty());
+        host.live.ci = Ci::Unavailable;
+        assert_eq!(evaluate(&host, &mut journal, None), Blocked(Reason::NoCi));
+        assert_eq!(evaluate(&fixture(TARGET), &mut journal, None), ShadowReady);
+        host.evidence = Some(Evidence::Failed(ConfirmedFailure(TARGET)));
+        assert_eq!(evaluate(&host, &mut journal, None), Blocked(Reason::Failed));
+        assert_eq!(
+            evaluate(&fixture(TARGET), &mut journal, None),
+            RequireExistingCi(Reason::Disabled)
+        );
+    }
+
+    #[test]
+    fn unavailable_storage_blocks_predictions_and_requires_failure_redelivery() {
+        let mut host = fixture(TARGET);
+        let mut journal = Journal {
+            unavailable: true,
+            ..Journal::default()
+        };
+        assert_eq!(
+            evaluate(&host, &mut journal, None),
+            Blocked(Reason::Storage)
+        );
+        journal.unavailable = false;
+        assert_eq!(evaluate(&host, &mut journal, None), ShadowReady);
+        host.reviews = Some(Reviews::OutstandingFailure(ConfirmedFailure(TARGET)));
+        host.evidence = Some(Evidence::RequiresVerification);
+        journal.unavailable = true;
+        assert_eq!(
+            evaluate(&host, &mut journal, None),
+            Blocked(Reason::Storage)
+        );
+        journal.unavailable = false;
+        assert_eq!(evaluate(&host, &mut journal, None), Blocked(Reason::Failed));
+        assert_eq!(
+            evaluate(&fixture(TARGET), &mut journal, None),
+            RequireExistingCi(Reason::Disabled)
+        );
+    }
+
+    #[test]
+    fn repeated_observations_keep_one_prediction_and_never_reopen_after_failure() {
+        let host = fixture(TARGET);
+        let mut journal = Journal::default();
+        for expected in [ShadowReady, RequireExistingCi(Reason::Disabled)] {
+            let mut samples = [0u128; 256];
+            for ns in &mut samples {
+                let start = std::time::Instant::now();
+                let decision = evaluate(&host, &mut journal, Some(PROPOSAL));
+                *ns = start.elapsed().as_nanos();
+                assert_eq!(decision, expected);
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "256 simulated two-check {expected:?} decisions, median {} ns, p95 {} ns",
+                (samples[127] + samples[128]) / 2,
+                samples[243]
+            );
+            assert_eq!(journal.rows.len(), 1);
+            assert_eq!(
+                record_failure(&mut journal, ConfirmedFailure(TARGET)).unwrap(),
+                History::Disabled
+            );
+        }
     }
 }
