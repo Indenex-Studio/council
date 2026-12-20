@@ -220,6 +220,14 @@ pub(crate) fn worktree(d: &DeviceConfig, project: &str, branch: &str, cwd: &str)
     // Persisted settings and worker rows may predate validation.
     validate(d)?;
     workspace::check_path(cwd)?;
+    let expected = workspace::device_dir(project, branch)?;
+    // Reject wrong project/branch components before any SSH probe. Only the
+    // node can additionally check the home prefix of an absolute locator.
+    let path = std::path::Path::new(cwd);
+    if (path.is_absolute() && !path.ends_with(&expected[2..])) ||
+        (!path.is_absolute() && path != std::path::Path::new(&expected)) {
+        bail!("Wrong device worktree for this project and branch");
+    }
     let repo = repo_on(d, project)?;
     Ok(DeviceWorktree { project: project.into(), branch: branch.into(), cwd: cwd.into(), repo })
 }
@@ -260,6 +268,21 @@ mod tests {
         ] {
             assert!(validate(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn stale_worker_paths_fail_before_ssh() {
+        let d = DeviceConfig {
+            name: "laptop".into(), host: "laptop".into(),
+            repos: [("p".into(), "~/Repo With Spaces".into())].into(), ..Default::default()
+        };
+        let dir = workspace::device_dir("p", "test/task").unwrap();
+        assert!(worktree(&d, "p", "test/task", &dir).is_ok());
+        assert!(worktree(&d, "p", "test/task", &format!("{dir}-other")).is_err());
+        assert!(worktree(&d, "p", "test/task", &dir.replace("/p/", "/p-extra/")).is_err());
+        assert!(worktree(&d, "p", "test/task", &format!("{dir}/../test-task")).is_err());
+        assert!(worktree(&d, "p", "test/task", &format!("@laptop:{dir}")).is_err());
+        assert!(worktree(&d, "p", "test/task", &dir.replace("~/", "/home/Linux Laptop/")).is_ok());
     }
 
     #[test]

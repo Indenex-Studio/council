@@ -142,8 +142,13 @@ fn metadata_at(dir: &Path, expected: &Path) -> Result<(PathBuf, PathBuf)> {
 fn verified_repo(repo: &Path) -> Result<(File, PathBuf)> {
     check_dir(repo)?;
     let (dir, path) = pinned(repo)?;
+    verify_root(&path, repo)?;
+    Ok((dir, path))
+}
+
+fn verify_root(path: &Path, repo: &Path) -> Result<()> {
     ensure!(path.canonicalize()? == repo, "worker repository changed");
-    let (common, own) = metadata_at(&path, repo)?;
+    let (common, own) = metadata_at(path, repo)?;
     ensure!(common == repo.join(".git") && own == common, "expected the mapped repository root");
     let metadata = common.join("worktrees");
     match metadata.symlink_metadata() {
@@ -151,7 +156,7 @@ fn verified_repo(repo: &Path) -> Result<(File, PathBuf)> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    Ok((dir, path))
+    Ok(())
 }
 
 pub(crate) fn check_dir(path: &Path) -> Result<()> {
@@ -185,9 +190,11 @@ pub(crate) fn add_from_commit(
     let (_guard, root) = verified_repo(repo)?;
     ensure!(git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_err(),
         "Branch {branch} already exists; pick another title or remove the old branch yourself");
+    let metadata = identity(&repo.join(".git"))?;
     let start = resolve(&root)?;
+    verify_root(&root, repo)?;
+    ensure!(identity(&repo.join(".git"))? == metadata, "repository metadata changed during fetch");
     let commit = git(&root, &["rev-parse", "--verify", "--end-of-options", &format!("{start}^{{commit}}")])?;
-    ensure!(root.canonicalize()? == repo, "repository moved while preparing worktree");
     check_destination(dir)?;
     git(&root, &["--git-dir=.git", "worktree", "add", "-q", "-b", branch,
         dir.to_str().context("invalid worktree path")?, &commit])?;
@@ -311,6 +318,23 @@ pub(super) mod tests {
         assert!(remove_worktree(&nested, &existing, "test/topic", false).is_err());
         assert!(existing.join(".git").is_file());
         assert!(!dest.exists() && !escaped.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recheck_metadata_after_fetch_before_creating_worktree() -> Result<()> {
+        let (home, repo, cwd) = fixture()?;
+        let dest = home.path().join("new worker");
+        let metadata = repo.join(".git/worktrees");
+        let retained = home.path().join("retained metadata");
+        let result = add_from_commit(&repo, &dest, "new", |_| {
+            fs::rename(&metadata, &retained)?;
+            symlink(&retained, &metadata)?;
+            Ok("main".to_owned())
+        });
+        assert!(result.is_err());
+        assert!(!dest.exists());
+        assert!(cwd.join(".git").is_file());
         Ok(())
     }
 

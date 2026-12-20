@@ -568,7 +568,9 @@ pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result
             }
             _ => {
                 let dir = scratch_dir(&st, &project.id, &thread.id);
-                crate::paths::private_dir(&dir)?;
+                let scratch = launch::local_dir(&st, &dir)?;
+                workspace::check_destination(&scratch)?;
+                crate::paths::private_dir(&scratch)?;
                 st.store.set_thread_worktree(&thread.id, &dir.to_string_lossy(), None, None)?;
             }
         }
@@ -784,7 +786,8 @@ pub fn clean_worker_tmp(st: &AppState, thread_id: &str) {
     } else {
         let scratch = scratch_dir(st, &t.project_id, thread_id);
         if scratch != Path::new(raw) { return; }
-        scratch
+        let Ok(cwd) = launch::local_dir(st, &scratch) else { return };
+        cwd
     };
     let tmp = wt.join(WORKER_TMP);
     std::thread::spawn(move || {
@@ -1083,8 +1086,9 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
     } else if thread.branch.is_none() && thread.kind == "worker" {
         let scratch = st.paths.projects().join(&project.id).join("scratch").join(&thread.id);
         if thread.worktree_path.as_deref().map(Path::new) == Some(scratch.as_path()) && scratch.try_exists()? {
-            workspace::check_dir(&scratch)?;
-            std::fs::remove_dir_all(scratch)?;
+            let cwd = launch::local_dir(st, &scratch)?;
+            workspace::check_dir(&cwd)?;
+            std::fs::remove_dir_all(cwd)?;
         }
     }
     st.store.delete_thread(thread_id)
@@ -1329,6 +1333,23 @@ mod tests {
 
     fn open_approval(st: &AppState, id: &str) -> Item {
         st.store.items(id, None).unwrap().into_iter().rev().find(|i| i.kind == "approval" && i.status.as_deref() == Some("open")).expect("an open approval")
+    }
+
+    #[tokio::test]
+    async fn branchless_worker_cannot_resume_in_a_sibling_or_linked_folder() -> Result<()> {
+        let (home, st, _, _, project) = setup(false);
+        let request = new(&project, &st, BackendKind::Claude, "scratch");
+        let worker = st.store.create_thread(&project.id, "Check", "task", "claude", &request.account_id, None, "read_only", "user")?;
+        let scratch = scratch_dir(&st, &project.id, &worker.id);
+        let sibling = scratch.with_extension("other");
+        std::fs::create_dir_all(&sibling)?;
+        std::os::unix::fs::symlink(&sibling, &scratch)?;
+        for path in [scratch.as_path(), sibling.as_path(), home.path()] {
+            st.store.set_thread_worktree(&worker.id, path.to_str().unwrap(), None, None)?;
+            assert!(worker_spec(&st, &st.store.thread(&worker.id)?).await.is_err());
+        }
+        assert!(!sibling.join(WORKER_TMP).exists());
+        Ok(())
     }
 
     #[test]

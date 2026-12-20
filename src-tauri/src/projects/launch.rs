@@ -21,10 +21,16 @@ pub(super) fn check_mapping(st: &AppState, thread: &Thread, d: &DeviceConfig, bi
 pub(super) fn local_worktree(st: &AppState, project: &str, branch: &str, stored: &Path) -> Result<PathBuf> {
     workspace::check_branch(branch)?;
     let expected = super::worktree_dir(st, project, branch);
-    let suffix = expected.strip_prefix(&st.paths.data)?;
-    let cwd = st.paths.data.canonicalize()?.join(suffix);
+    let cwd = local_dir(st, &expected)?;
     workspace::check_path(stored.to_str().context("invalid worker path")?)?;
     ensure!(stored == expected || stored == cwd, "wrong local worktree for this project and branch");
+    Ok(cwd)
+}
+
+pub(super) fn local_dir(st: &AppState, expected: &Path) -> Result<PathBuf> {
+    let suffix = expected.strip_prefix(&st.paths.data)?;
+    let cwd = st.paths.data.canonicalize()?.join(suffix);
+    workspace::check_path(cwd.to_str().context("invalid worker path")?)?;
     Ok(cwd)
 }
 
@@ -46,13 +52,13 @@ pub(super) async fn prepare(
 ) -> Result<Option<(String, String)>> {
     let raw = thread.worktree_path.as_deref().context("worker has no folder")?;
     let Some(branch) = thread.branch.as_deref() else {
-        ensure!(spec.cwd.is_absolute() && spec.cwd.is_dir(), "missing or invalid worker folder");
         if thread.kind == "worker" {
-            if spec.cwd == super::scratch_dir(st, &thread.project_id, &thread.id) {
-                local_tmp(spec)?;
-            } else {
-                ensure!(spec.profile == PermissionProfile::ReadOnly, "invalid scratch directory");
-            }
+            let scratch = super::scratch_dir(st, &thread.project_id, &thread.id);
+            ensure!(spec.cwd == scratch, "invalid scratch directory for this worker");
+            spec.cwd = local_dir(st, &scratch)?;
+            local_tmp(spec)?;
+        } else {
+            ensure!(spec.cwd.is_absolute() && spec.cwd.is_dir(), "missing or invalid seat folder");
         }
         return Ok(None);
     };
