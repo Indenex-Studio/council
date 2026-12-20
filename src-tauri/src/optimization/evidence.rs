@@ -1219,6 +1219,26 @@ mod tests {
             assert_eq!(next.decision["invalidated"], json!(["core.test"]));
             assert!(next.aggregate.is_none());
             assert_eq!(next.decision["status"], "requires_verification");
+
+            // Old wire data alone cannot establish even internal equivalence.
+            let run = f.trust.runs.remove("core.test").unwrap();
+            f.rejected("requires_verification");
+            f.trust.runs.insert("core.test", run);
+            f.trust.inputs.get_mut("core.test").unwrap().recipe = E;
+            f.rejected("requires_verification");
+            f.trust.inputs.insert("core.test", INPUTS);
+
+            // Copying the new revision into an old run breaks authentication.
+            f.results[0][field] = f.plan[field].clone();
+            f.rejected("requires_verification");
+            f.attest_core();
+            let fresh = f.eval();
+            assert_eq!(fresh.components, original.components);
+            assert_eq!(fresh.decision["reused"], json!(["core.test"]));
+            assert!(fresh.aggregate.is_some());
+            assert_ne!(fresh.aggregate, original.aggregate);
+            assert_eq!(fresh.decision["status"], "requires_verification");
+            f.approve();
         }
     }
 
@@ -1577,6 +1597,15 @@ mod tests {
         f.rejected("requires_verification");
         f.results[1]["outcome"] = json!("failed");
         f.trust.runs.get_mut("consumer").unwrap().result_binding = binding(&f.results[1]);
+        f.rejected("blocked");
+
+        // The current duplicate lacks an attestation. An authenticated, equivalent
+        // old prerequisite cannot make this consumer's failure applicable.
+        f.results[0]["integration_candidate"] = json!("d".repeat(40));
+        f.attest_core();
+        f.rejected("requires_verification");
+        f.results[0] = f.results[2].clone();
+        f.attest_core();
         f.rejected("blocked");
         f.trust
             .runs
