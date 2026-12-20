@@ -166,6 +166,8 @@ transition. Caller-held references extend their lifetime.
 Studio's registration and service records at `c3c98b56` leave Cargo availability
 unknown. See [Producing a named runner inventory](HOST_INVENTORY.md) for the
 pinned source audit, minimum host changes and offline decision examples.
+The optional [device collector](HOST_INVENTORY.md#offline-device-collector)
+measures only approved tool files. Its unsigned output is incomplete for `assess`.
 
 `suitability.assess` is an import-only function for the trusted host.
 It checks one named runner. The host supplies the independently authorized

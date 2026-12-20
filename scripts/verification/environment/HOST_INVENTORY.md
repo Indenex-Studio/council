@@ -23,6 +23,70 @@ without it can produce those observations. Keep the answer `unknown` in both
 cases. Do not promote a path, service label, free-text worker error or prior
 session result into a tool measurement.
 
+## Offline device collector
+
+[`collector.py`](collector.py) implements the tool-file portion of step 2
+below for Linux. It is import-only, disabled without a separate host approval
+and disconnected from registration, SSH and launch. Test it from the Council
+root using Python 3.11+ and isolated `/dev/shm` files.
+
+```sh
+timeout 15s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_collector*.py' -v
+```
+
+The trusted device host controls enrollment and all path choices. See the
+[scratch setup](test_collector.py) for a complete, non-executing example.
+
+1. Resolve the intended worker context independently. Construct a `Scope`
+   with `kind`, `project`, `runner`, `trust_domain`, `target`, `policy_sha256`
+   and a fresh `request_id`. The policy must bind the approved resolution
+   paths and expected hashes. Never accept an approval or descriptor from a
+   worker. The request carries no path, search command or tool override.
+2. Enroll exactly the names for the requested kind in [`TOOL_NAMES`](suitability.py).
+   For each, supply `ToolPin(path, parent_fd, sha256)` with an absolute
+   `Path`, an already-open descriptor for its approved parent, and the
+   independently pinned lowercase SHA-256. Hold the descriptor open and
+   keep the directory stable until collection completes. Only enroll protected
+   local tool locations outside all checkouts, credential stores and user
+   caches. An authoritative location must have no alternate lookup fallback.
+3. Pass the host's `Approval(scope, valid_from, expires_at, tools)` separately
+   to `collector.collect(request_scope, approval=grant)`. Use trusted Unix
+   seconds and a short validity window. The caller owns all original handles
+   and must enforce revocation, request uniqueness and a hard outer timeout.
+
+The collector validates the entire request and pin set before file I/O.
+The final filename must equal its tool name. Hidden components, traversal,
+this checkout, symlinks and group/world-writable parent directories are
+excluded. It checks directory identity against the retained handle, reads
+only single-link, non-writable regular files with execute bits, and rechecks
+the names after all reads. It never searches PATH, enumerates directories
+or invokes a tool. Limits are five tools, 32 path components, 256 MiB per
+file and 512 MiB total in chunks up to 1 MiB. The 10-second monotonic deadline
+is cooperative and cannot interrupt a blocked filesystem call.
+
+`collect` returns unsigned UTF-8 JSON bytes. A rejected request, invalid
+clock, expired approval or deadline returns only `status=unknown` and a fixed
+reason. Otherwise the fields are `observed_at` (start time), `scope_sha256`
+and `tools`. The scope digest binds the request for correlation only. It uses
+SHA-256 over `council/tool-observations/v1`, one NUL byte and the seven scope
+fields encoded as sorted compact JSON. No raw paths, device labels, versions,
+image claims, errors or file bodies are emitted.
+
+| Tool state | Meaning at the enrolled location |
+| --- | --- |
+| `present` | The observed SHA-256 matched the pin. Only this state includes `sha256`. Execution permissions, dependencies and version still require independent evidence. |
+| `absent` | The leaf was missing on both checks under the same stable, enrolled parent. This says nothing about other locations. |
+| `inaccessible` | Access was denied or the file had no read bits. |
+| `changed` | The digest differed or the collector detected a substitution or change during measurement. |
+| `unknown` | The parent was unavailable, a path or file was unsafe, a size limit was exceeded or another read failed. |
+
+Preserve the exact bytes for later authenticated transport. The collector
+neither authenticates them nor selects a runner. Even authenticated tool
+observations alone leave suitability unknown. Only a trusted host can bind
+the matching digest to a measured version, confirm that an absent location is
+authoritative, and supply the other inventory facts for the same observation
+window. Never translate `inaccessible`, `changed` or `unknown` to `null`.
+
 ## Minimum host changes
 
 1. **Bind one candidate.** Resolve the intended local device or cloud placement
