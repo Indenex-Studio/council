@@ -221,7 +221,7 @@ impl Rig {
     }
 
     fn actions(&self, id: &str) -> Vec<String> {
-        autopilot::history(self.st(), id).unwrap().into_iter().map(|(_, a, _)| a).collect()
+        autopilot::history(self.st(), id).unwrap().into_iter().map(|c| c.action).collect()
     }
 
     /// The owner's Everything setting, unchanged.
@@ -246,34 +246,65 @@ fn pass(_: &Thread, _: usize) -> Act {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_worker_that_crashes_mid_turn_is_held_then_finishes_once_resumed() {
+async fn a_worker_that_crashes_mid_turn_is_resumed_by_itself_then_finishes() {
     let mut r = rig(3, 1);
     let a = r.spawn("Parser", "Implement the parser. [crash-once]", &[]).await;
     let b = r.spawn("CLI", "Wire the parser into the CLI.", &[&a]).await;
     until("the crash", LIMIT, || (r.status(&a) == "failed").then_some(())).await;
 
-    // Partial work from a crashed turn is never reviewed, done or released, however often
-    // Council reconciles.
-    let sink = r.st().sink();
-    for _ in 0..5 {
-        heartbeat::tick(r.st(), &sink, crate::store::now_ms(), false).await;
-    }
+    // Partial work from a crashed turn is never reviewed, done or released.
     let wt = r.st().store.thread(&a).unwrap().worktree_path.unwrap();
     assert!(git::is_dirty(Path::new(&wt)).unwrap(), "the crash left partial, uncommitted work");
     assert!(r.reviewers_of(&a).is_empty(), "no review of a crashed turn");
-    assert!(r.actions(&a).is_empty(), "no handoff step for a crashed turn: {:?}", r.actions(&a));
     assert_eq!(r.status(&b), "queued", "its dependent stays held");
 
-    // Resuming is the one manual step today: a crashed worker isn't restarted by itself.
-    send(r.st().clone(), sink.clone(), &a, "Council restarted after a crash. Continue the task.", "user").await.unwrap();
+    // Nobody resumes it: Council does, once, after its backoff. Heartbeat passes run throughout
+    // and must not add a second resume.
     let log = Mutex::new(vec![]);
-    r.drive("the resumed work to finish", false, &mut pass, &log, |r| r.status(&b) == "done").await;
+    r.drive("the resumed work to finish", true, &mut pass, &log, |r| r.status(&b) == "done").await;
 
     assert_eq!(r.status(&a), "done");
-    assert_eq!(r.launches_in(&a), 2, "one launch, one resume");
+    assert_eq!(r.launches_in(&a), 2, "one launch, one automatic resume");
+    let actions = r.actions(&a);
+    assert_eq!(actions.iter().filter(|a| a.starts_with("resume:")).count(), 1, "{actions:?}");
+    assert!(!actions.iter().any(|a| a == "escalate"), "a recovered crash needs no decision: {actions:?}");
     assert_eq!(r.reviewers_of(&a).len(), 1, "the resumed work was reviewed once");
     let head = current_head(r.st(), &r.st().store.thread(&a).unwrap()).await.unwrap();
     assert_eq!(log.lock().unwrap().iter().find(|e| e.target == a).unwrap().sha, head);
+    r.assert_everything_kept();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_keeps_crashing_is_resumed_a_bounded_number_of_times_then_escalates_once() {
+    let mut r = rig(3, 1);
+    let a = r.spawn("Lexer", "Implement the lexer. [crash-always]", &[]).await;
+    let b = r.spawn("Docs", "Document the lexer.", &[&a]).await;
+    let log = Mutex::new(vec![]);
+    r.drive("the escalation", true, &mut pass, &log, |r| r.actions(&a).iter().any(|x| x == "escalate")).await;
+
+    // Extra passes after the escalation change nothing: no further resume, no second note.
+    let sink = r.st().sink();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for _ in 0..5 {
+        heartbeat::tick(r.st(), &sink, crate::store::now_ms(), false).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // The default ("balanced") planner profile allows one retry after a failure, below Council's
+    // own cap of `CRASH_RESUMES` per commit. The resume never meets a refused start.
+    let actions = r.actions(&a);
+    let resumes = actions.iter().filter(|x| x.starts_with("resume:")).count();
+    assert_eq!(resumes, 1, "{actions:?}");
+    assert!(resumes <= autopilot::CRASH_RESUMES as usize);
+    assert_eq!(actions.iter().filter(|x| *x == "escalate").count(), 1, "{actions:?}");
+    assert_eq!(r.launches_in(&a), 1 + resumes, "one launch plus each resume");
+    let items = r.st().store.items(&a, None).unwrap();
+    assert!(!items.iter().any(|i| i.text.contains("could not resume")), "no refused start");
+    assert_eq!(r.status(&a), "failed");
+    let notes = r.st().store.items(&a, None).unwrap().into_iter().filter(|i| i.text.contains("Council stopped handing off")).count();
+    assert_eq!(notes, 1, "one escalation note");
+    assert!(r.reviewers_of(&a).is_empty(), "crashed work is never reviewed");
+    assert_eq!(r.status(&b), "queued", "its dependent stays held");
     r.assert_everything_kept();
 }
 

@@ -13,7 +13,8 @@ still exactly `"all"`.
 
 | Test | What happens | What it proves |
 |---|---|---|
-| `a_worker_that_crashes_mid_turn_is_held_then_finishes_once_resumed` | The worker process dies mid-turn, leaving partial, uncommitted work. | No review, no done, no handoff step for a crashed turn, however many reconcile passes run; its dependent stays queued. After one resume it is reviewed once at its new head, done, and its dependent finishes. Exactly two CLI launches. |
+| `a_worker_that_crashes_mid_turn_is_resumed_by_itself_then_finishes` | The worker process dies mid-turn, leaving partial, uncommitted work. | No review, no done for the crashed turn; its dependent stays queued. Council resumes it once by itself after a short backoff (heartbeat passes run throughout and add no second resume); the resumed work is reviewed once at its new head, done, and its dependent finishes. Exactly two CLI launches, no escalation. |
+| `a_worker_that_keeps_crashing_is_resumed_a_bounded_number_of_times_then_escalates_once` | Every turn of the worker crashes, including resumes. | Automatic resumes up to the planner's retry budget (one under the default profile, never more than `CRASH_RESUMES` per commit), no refused start, one escalation note, no review, dependent stays queued; later reconcile passes change nothing. |
 | `uncommitted_work_is_committed_once_before_review` | The turn ends with the work uncommitted. | One commit request, then one review of the committed head (never the dirty tree). |
 | `everything_answers_a_workers_approval_without_waiting_for_anyone` | The worker asks permission for a Bash command mid-turn. | Everything answers "allow" by itself, nothing waits for the user, the work is reviewed and done. |
 | `a_silent_reviewer_is_reminded_then_replaced_by_another_account` | A reviewer ends its turn (and its reminder turn) with no verdict. | One reminder, then one replacement on a different account (never the author's while another is free); no third reviewer. |
@@ -76,8 +77,11 @@ utilization. It is the first thing Workstream E (throughput) should take on.
    never retried. The hold check and the start race with autopilot steps (reviewer starts and
    corrections) that run outside the queue lock. The baseline submits the graph before opening
    slots to stay deterministic.
-3. **A crashed worker is not resumed by itself.** It is held safely (nothing is reviewed or
-   released), but a person or the coordinator has to resume it.
+3. ~~**A crashed worker is not resumed by itself.**~~ Fixed: with autonomous handoffs on, a
+   crashed local edit worker is resumed by itself after a backoff (15 s, then 30 s), within the
+   planner's retry budget (`max_retries`: 1 for balanced/performance, 2 for quality, 0 for
+   conservation), `max_workers`, and a hard cap of `CRASH_RESUMES` (2) per commit and
+   `CRASH_RESUMES_TOTAL` (6) in all; then Council escalates once. See `autopilot::resume_crashed`.
 4. **A crashed reviewer is only noticed by the heartbeat reconcile**, every 30 s in Council, not
    by its status change.
 5. **Running workers briefly exceeded `max_workers`** (4 of 3, seen once before the graph was
