@@ -369,3 +369,48 @@ it("distinguishes unavailable scheduling data, unknown job fields and reported e
   expect(target.textContent).toContain("No scheduling decisions reported");
   expect(target.querySelector("table")).toBeNull();
 });
+
+// T211 1c4c8032236104969bc854edb2471cefdaea66f4. Use the generated snapshot
+// at its integration path, staged in RAM when testing the standalone UI branch.
+const [mixedProject] = Object.values(import.meta.glob<OptimizationSnapshot>(
+  "../../../src-tauri/src/optimization/mixed-project.snapshot.json", { eager: true, import: "default" },
+));
+
+it.runIf(mixedProject)("keeps T211 observations independent of simulation across projects and rollback", () => {
+  const update = render(mixedProject);
+  const summary = () => [cells("Project summary"), cells("Project summary", 1)];
+  const observed = summary();
+  expect(observed[0].slice(0, 3)).toEqual(["Project 7", "1", "2"]);
+  expect(observed[0][3]).toMatch(/2 tasks\/h.*Observed acceptances · recent \(60 min\).*Completed 2/);
+  expect(observed[0][4]).toMatch(/1 tasks\/h.*Observed acceptances · baseline \(120 min\).*Completed 2/);
+  expect(observed[0][5]).toBe("partial");
+  expect(observed[1]).toEqual(["Project 12", "0", "1", "Unknown", "Unknown", "missing"]);
+  expect(table("Project summary").textContent).not.toContain("Simulation");
+  expect(target.textContent).toContain("Dependencies");
+  expect(cells("Recommendations")).toEqual([
+    expect.stringMatching(/Simulation only · 0 ready.*1 deferred.*FIFO remains authoritative.*Shared build limit/),
+    "proposed", "Unknown", "Unknown",
+  ]);
+
+  expect(cells("Device resources").slice(0, 5)).toEqual(["Device 3", "0%", expect.stringMatching(/^42[.,]5%$/), "0 / 2", "1 / Unknown"]);
+  expect(cells("Providers")).toEqual(["Codex", "Account 4", "demo-model", expect.stringMatching(/0%.*Stale/)]);
+  expect(cells("Providers", 1)).toEqual(["Claude", "Unknown", "Unknown", "Not observed"]);
+  expect(target.innerHTML).not.toMatch(/private-|private@|project-7|project-12|50%/i);
+
+  flushSync(() => table("Project summary").querySelectorAll("button")[1].click());
+  expect(summary()).toEqual(observed);
+  expect(cells("Recommendations")).toEqual([
+    expect.stringMatching(/Simulation only · 1 ready.*0 deferred.*FIFO remains authoritative/),
+    "proposed", "Unknown", "Unknown",
+  ]);
+  expect(target.textContent).not.toMatch(/Dependencies|Shared build limit/);
+  expect(target.innerHTML).not.toMatch(/private-|private@|project-7|project-12|50%/i);
+  expect(table("Scheduling advice")).toBeNull();
+  expect(table("Verification comparisons")).toBeNull();
+
+  // Mirror T211 disabling its simulation without changing any observation.
+  update({ ...mixedProject, projects: mixedProject.projects.map(p => ({ ...p, recommendations: null })) });
+  expect(summary()).toEqual(observed);
+  expect(table("Recommendations")).toBeNull();
+  expect(target.textContent).not.toContain("Simulation only");
+});
