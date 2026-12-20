@@ -446,6 +446,59 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
     })
 }
 
+/// Send a handoff message (commit request, correction, reminder). Sending starts the thread's
+/// next turn, so the planner holds it while every worker slot is taken. That is not a failure:
+/// the thread is remembered and advanced again on the next slot release (`take_held`), instead
+/// of waiting for a heartbeat reconcile.
+async fn send_step(st: &Arc<AppState>, sink: &Sink, id: &str, text: &str) -> Result<()> {
+    let sent = super::send(st.clone(), sink.clone(), id, text, "Council").await;
+    if let Err(e) = &sent {
+        if held_by_planner(e) {
+            hold(st, sink, id);
+        }
+    }
+    sent
+}
+
+/// Remember a held thread for the next slot release. A slot that freed between the planner's
+/// check and this call has already had its release, so if one is free now, retry once at once
+/// rather than wait for a release that may never come (the rest of the graph may be waiting on
+/// this very thread). One immediate retry per release keeps a planner that disagrees with the
+/// slot count from spinning.
+fn hold(st: &Arc<AppState>, sink: &Sink, id: &str) {
+    let retry = {
+        let mut held = st.autopilot_held.lock().unwrap_or_else(|p| p.into_inner());
+        let free = coordinator::running_workers(st, None) < st.settings().max_workers as usize;
+        let retry = free && held.retried.insert(id.to_string());
+        if !retry {
+            held.waiting.insert(id.to_string());
+        }
+        retry
+    };
+    if retry {
+        let (st, sink, id) = (st.clone(), sink.clone(), id.to_string());
+        tokio::spawn(async move { advance(&st, &sink, &id).await });
+    }
+}
+
+/// Handoffs waiting for a worker slot (see `send_step`).
+#[derive(Default)]
+pub(crate) struct Held {
+    waiting: std::collections::HashSet<String>,
+    retried: std::collections::HashSet<String>,
+}
+
+fn held_by_planner(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<crate::orchestration::dispatch::Held>())
+}
+
+/// Threads whose handoff message waited for a slot, to advance now that one is free.
+pub(crate) fn take_held(st: &AppState) -> Vec<String> {
+    let mut held = st.autopilot_held.lock().unwrap_or_else(|p| p.into_inner());
+    held.retried.clear();
+    std::mem::take(&mut held.waiting).into_iter().collect()
+}
+
 /// Run one pass for a thread: a worker, or a reviewer this module started.
 pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     if !enabled(st) {
@@ -473,7 +526,11 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
         return;
     }
     if let Err(e) = advance_worker(st, sink, &t).await {
-        eprintln!("council: autonomous handoff for thread {} skipped: {e:#}", t.number);
+        if held_by_planner(&e) {
+            eprintln!("council: autonomous handoff for thread {} waits for a free worker slot", t.number);
+        } else {
+            eprintln!("council: autonomous handoff for thread {} skipped: {e:#}", t.number);
+        }
     }
 }
 
@@ -493,7 +550,7 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         Step::Commit => {
             if claim(st, &t.id, &head, "commit", None)? {
                 let text = "Your turn ended with uncommitted changes. Commit the finished work on this branch (or discard what doesn't belong) so Council can send it for independent review.";
-                if let Err(e) = super::send(st.clone(), sink.clone(), &t.id, text, "Council").await {
+                if let Err(e) = send_step(st, sink, &t.id, text).await {
                     release(st, &t.id, &head, "commit");
                     return Err(e);
                 }
@@ -567,7 +624,7 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 for finding in &findings {
                     text.push_str(&format!("\n- {finding}"));
                 }
-                if let Err(e) = super::send(st.clone(), sink.clone(), &t.id, &text, "Council").await {
+                if let Err(e) = send_step(st, sink, &t.id, &text).await {
                     release(st, &t.id, &head, "correct");
                     return Err(e);
                 }
@@ -747,7 +804,7 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     }
     if claim(st, &r.id, "", "remind", None).unwrap_or(false) {
         let text = "You haven't recorded a verdict yet. Call record_review now with the worker id, the exact expected_sha you inspected, passed true or false, and a summary of your checks and findings.";
-        if super::send(st.clone(), sink.clone(), &r.id, text, "Council").await.is_err() {
+        if send_step(st, sink, &r.id, text).await.is_err() {
             release(st, &r.id, "", "remind");
         } else {
             complete(st, &r.id, "", "remind");

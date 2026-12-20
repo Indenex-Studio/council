@@ -39,6 +39,9 @@ pub struct AppState {
     pub sink_cell: std::sync::OnceLock<crate::chats::Sink>,
     /// Worker status changes for the supervisor (notes, queue, notifications).
     pub status_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::projects::StatusChange>>>,
+    /// Threads whose autonomous handoff message found no free worker slot. Advanced again on
+    /// the next slot release, ahead of the queue.
+    pub(crate) autopilot_held: Mutex<crate::projects::autopilot::Held>,
     /// Notes for each project's coordinator, held until it can take them.
     pub pending_notes: Mutex<HashMap<String, Vec<crate::projects::coordinator::PendingNote>>>,
     pub(crate) notice_timers: Mutex<std::collections::HashSet<String>>,
@@ -77,6 +80,7 @@ impl AppState {
             decision_waiters: Default::default(),
             sink_cell: Default::default(),
             status_tx: Default::default(),
+            autopilot_held: Default::default(),
             pending_notes: Default::default(),
             notice_timers: Default::default(),
             interrupted: Default::default(),

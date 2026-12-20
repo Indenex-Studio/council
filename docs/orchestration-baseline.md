@@ -62,6 +62,49 @@ confirmation, the queue drain). So the supervisor is busy for essentially the wh
 other handoff queues behind it. That explains the ~2.2 s review start latency and the low slot
 utilization. It is the first thing Workstream E (throughput) should take on.
 
+### Re-measured after #12 merged (December 2026)
+
+Two things changed the picture above.
+
+- **The status loop is no longer the bottleneck.** The final revision of #12 (merged with this
+  baseline) runs each autonomous handoff in its own task instead of inside `on_status`, so the
+  0.4 to 0.9 s handoffs no longer queue behind each other. What remains in the loop per finished
+  turn is the release drain and the knowledge entry (about 20 to 130 ms each through the wrapper
+  described next, less with plain git).
+- **Most of the 8.9 s was the cloud container's git wrapper.** The cloud containers these numbers
+  came from put a guard script in front of `git` on `PATH` that copies the index for every read.
+  One run makes about 1,500 git calls (about 165 per task), so the wrapper alone added seconds.
+  Measure with plain git, for example
+  `env PATH=$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin cargo test --lib projects::autopilot_failure_tests::baseline`.
+
+Same scenario, plain git, 4-core cloud container, debug build:
+
+| Metric | main after #24 | with the held-correction fix |
+|---|---|---|
+| Completion time (makespan) | 1.55 to 1.79 s, ~1.67 s | 1.49 to 1.90 s, ~1.69 s |
+| Slot utilization | 0.61 to 0.66 | 0.59 to 0.69 |
+| Review start latency (mean) | 62 to 80 ms | 68 to 82 ms |
+| Prerequisite done → dependent starts (mean) | 77 to 113 ms | 59 to 148 ms |
+| Runs that stalled until the heartbeat | 4 of 16 | 0 of 35 |
+
+With plain git a fake turn is about 0.1 s and the critical path (Parser, failed review,
+correction, second review, done, CLI, review, done) is seven turns, so about 1 s of the 1.7 s is
+the workers themselves. Moving the drain or the knowledge entry off the loop, or marking the
+reviewer done in parallel with the worker's next step, did not shorten the makespan measurably and
+added slot contention, so those changes were not kept.
+
+**The stall.** In about a quarter of runs, the Parser never got its correction and the CLI never
+started. A correction starts the worker's next turn, and the planner refuses it while every slot is
+busy (`dispatch::Held`). Autopilot released its claim and only the 30 s heartbeat reconcile would
+try again, so in Council each occurrence cost about 30 s. Now a handoff message (commit request,
+correction or reviewer reminder) that is held remembers its thread, and the next slot release
+advances it ahead of the queue. If a slot freed between the refusal and that note, it retries once
+straight away. `a_correction_held_by_a_full_pool_is_sent_when_a_slot_frees` reproduces it with
+the heartbeat off: it fails 2 of 3 runs without the fix and passed 13 of 13 with it.
+
+Running workers still exceed `max_workers` briefly (peak 4 or 5 of 3, `over_limit_ms` 60 to 160).
+That is gap 5 below and is not addressed here.
+
 ## Gaps found
 
 1. **Fixed: queued work in a project without a GitHub repository never released its dependents.**
