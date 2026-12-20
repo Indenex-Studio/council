@@ -21,7 +21,8 @@
 //!   applicable and projects::current_head independently before setting
 //!   Task.key.sha. A receipt, PR URL or monitor state cannot supply a SHA.
 //! * Project the TARGET of mcp::tools::call("record_review") and the latest
-//!   review Item, including publication::invalidate updates. Keep review_gate,
+//!   review Item. On publication::invalidate journal the stale item and a
+//!   Reconcile for the current target. Keep review_gate,
 //!   independent reviewer, signoff and publication checks in Council.
 //! * work_queue.rs owns the durable claim. Append compact observations with
 //!   the source mutation, deduplicated by source identity, with a dense
@@ -124,9 +125,12 @@ pub struct Task<'a> {
     pub key: Key<'a>,
     pub version: u64,
     pub work: Work<'a>,
+    /// Current Thread.status, independent of the last observed event.
     pub status: &'a str,
     pub cloud: bool,
     pub profile: &'a str,
+    /// False for a missing or unusable assignment (including an unavailable
+    /// cloud monitor). A normally finished process need not still be running.
     pub available: bool,
     /// Latest target review's (item.id, current status), including updates.
     pub latest_review: Option<(&'a str, &'a str)>,
@@ -229,12 +233,10 @@ impl<'a> Task<'a> {
 
     fn translate(self, signal: Signal<'_>) -> Option<Transition> {
         use Transition::*;
-        if let Some(reason) = self.block() {
-            return Some(Blocked(reason));
-        }
         let worker = self.key.worker?;
         match signal {
-            Signal::Status(s) if s == self.status => status_change(s),
+            Signal::Status("done") if self.status == "done" => Some(RecheckDependents),
+            Signal::Status(s) if token(s) && s == self.status => status_change(s),
             Signal::TurnDone {
                 ok,
                 interrupting: false,
@@ -253,6 +255,7 @@ impl<'a> Task<'a> {
                 branch,
                 by_thread,
             } if token(item_id)
+                && token(status)
                 && Some((item_id, status)) == self.latest_review
                 && token(by_thread)
                 && by_thread != worker.thread_id
@@ -265,6 +268,9 @@ impl<'a> Task<'a> {
                     ("failed", false, false) => Some(ReviewFailed),
                     _ => None,
                 }
+            }
+            Signal::Reconcile if matches!(self.latest_review, Some((_, "stale"))) => {
+                Some(ReviewStale)
             }
             Signal::Reconcile if self.missing_next_action() => Some(
                 self.output()
@@ -284,15 +290,14 @@ pub fn inspect<'a>(task: Task<'a>, observed: Key<'_>, signal: Signal<'_>) -> Opt
         return None;
     }
     // A closed parent can still release dependents. Never reopen the parent.
-    let transition = if matches!(signal, Signal::Status("done"))
-        && task.status == "done"
-        && observed.worker.is_some()
+    if task.work == Work::Closed
+        && !(matches!(signal, Signal::Status("done")) && task.status == "done")
     {
-        Transition::RecheckDependents
-    } else if task.work == Work::Closed {
         return None;
-    } else {
-        task.translate(signal)?
+    }
+    let transition = match task.block() {
+        Some(reason) => Transition::Blocked(reason),
+        None => task.translate(signal)?,
     };
     Some(Proposal {
         key: task.key,
@@ -384,6 +389,9 @@ pub fn catch_up<'a>(
     let mut next = cursor;
     let mut proposals = Vec::new();
     for event in events.iter().take(PAGE_SIZE) {
+        if !event.key.valid() {
+            return Err(Error::InvalidKey);
+        }
         if event.key.scope != cursor.scope {
             return Err(Error::WrongScope);
         }
@@ -392,9 +400,6 @@ pub fn catch_up<'a>(
         }
         if next.through.checked_add(1) != Some(event.sequence) || event.sequence > high_water {
             return Err(Error::Gap);
-        }
-        if !event.key.valid() {
-            return Err(Error::InvalidKey);
         }
         if let Some(task) = lookup(event.key.task_id)? {
             if task.key.scope != cursor.scope || task.key.task_id != event.key.task_id {
@@ -420,4 +425,546 @@ pub fn catch_up<'a>(
         proposals,
         more: next.through < high_water,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Transition::*;
+
+    const COUNCIL: Scope = Scope {
+        project_id: "council",
+        owner_id: "coordinator",
+    };
+    const HEARTHWOOD: Scope = Scope {
+        project_id: "hearthwood",
+        ..COUNCIL
+    };
+    const T208: &str = "c81fa71ebee4474e4825c4aab193451416acbbfe";
+    const MAIN: &str = "c3c98b56ace85d2be12d2ef9e172ea5fa4e88a34";
+    const FINISHED: Signal = Signal::TurnDone {
+        ok: true,
+        interrupting: false,
+    };
+
+    fn task<'a>(id: &'a str, status: &'a str) -> Task<'a> {
+        Task {
+            key: Key {
+                scope: COUNCIL,
+                task_id: id,
+                worker: Some(Worker {
+                    thread_id: id,
+                    account_id: "account",
+                    generation: 7,
+                    turn_id: Some("turn-2"),
+                    branch: Some("codex/topic"),
+                }),
+                sha: None,
+            },
+            version: 11,
+            work: Work::Pending { next_action: None },
+            status,
+            cloud: true,
+            profile: "edit_in_worktree",
+            available: true,
+            latest_review: None,
+        }
+    }
+
+    fn cursor(scope: Scope<'_>) -> Cursor<'_> {
+        Cursor {
+            scope,
+            through: 0,
+            wake_through: None,
+        }
+    }
+
+    fn event<'a>(sequence: u64, task: Task<'a>, signal: Signal<'a>) -> Event<'a> {
+        Event {
+            sequence,
+            key: task.key,
+            signal,
+        }
+    }
+
+    fn change(task: Task<'_>, signal: Signal<'_>) -> Option<Transition> {
+        inspect(task, task.key, signal).map(|p| p.transition)
+    }
+
+    #[test]
+    fn t208_completion_while_other_work_continues_and_coordinator_is_busy() {
+        // Synthetic run identities. Replay the T208 branch and actual Studio tip.
+        let mut completed = task("T208", "idle");
+        completed.key.worker.as_mut().unwrap().branch =
+            Some("codex/council-t208-combined-orchestration-and-cloud-recover");
+        let mut active = task("T211", "working");
+        active.work = Work::Active;
+        let rows = [
+            event(1, active, Signal::Status("working")),
+            event(2, completed, FINISHED),
+        ];
+        let first = catch_up(cursor(COUNCIL), 2, &rows, |id| {
+            Ok(Some(if id == "T208" { completed } else { active }))
+        })
+        .unwrap();
+        assert!(first.notify);
+        assert_eq!(
+            first.proposals,
+            [(
+                2,
+                Proposal {
+                    key: completed.key,
+                    expected_version: 11,
+                    transition: TurnFinished,
+                    missing_next_action: true,
+                }
+            )]
+        );
+        let early = first.cursor.pending().unwrap();
+
+        // report_branch follows TurnDone. Drop both in-memory notifications.
+        completed.key.sha = Some(T208);
+        completed.version += 1;
+        let rows = [event(3, completed, Signal::BranchHead)];
+        let second = catch_up(first.cursor, 3, &rows, |_| Ok(Some(completed))).unwrap();
+        assert!(!second.notify);
+        assert_eq!(second.proposals[0].1.transition, CheckOutput);
+        assert_eq!(second.proposals[0].1.key.sha, Some(T208));
+        assert_eq!(second.proposals[0].1.expected_version, 12);
+
+        // Restart with only the queue's persisted cursor. No new activity.
+        let saved = Cursor {
+            scope: COUNCIL,
+            through: 3,
+            wake_through: Some(3),
+        };
+        assert_eq!(second.cursor, saved);
+        let mut resumed = catch_up(saved, 3, &[], |_| panic!()).unwrap().cursor;
+        assert!(!resumed.acknowledge(early));
+        let debt = resumed.pending().unwrap();
+        assert!(!resumed.acknowledge(Wake {
+            scope: HEARTHWOOD,
+            ..debt
+        }));
+        assert!(resumed.acknowledge(debt));
+        assert!(!resumed.acknowledge(debt));
+        let duplicate = catch_up(resumed, 3, &rows, |_| panic!()).unwrap();
+        assert!(duplicate.proposals.is_empty() && !duplicate.notify);
+        assert_eq!(duplicate.cursor.pending(), None);
+        let next = [event(4, completed, Signal::Reconcile)];
+        assert!(
+            catch_up(resumed, 4, &next, |_| Ok(Some(completed)))
+                .unwrap()
+                .notify
+        );
+    }
+
+    #[test]
+    fn only_explicit_done_rechecks_dependencies_after_a_lost_status_change() {
+        let mut parent = task("parent", "done");
+        parent.work = Work::Closed;
+        let mut child = task("child", "queued");
+        child.key.worker.as_mut().unwrap().generation = 0;
+        child.key.worker.as_mut().unwrap().turn_id = None;
+        let rows = [
+            event(1, child, Signal::Status("queued")),
+            event(2, parent, Signal::Status("done")),
+        ];
+        let page = catch_up(cursor(COUNCIL), 2, &rows, |id| {
+            Ok(Some(if id == "child" { child } else { parent }))
+        })
+        .unwrap();
+        assert_eq!(page.proposals[0].1.transition, Queued);
+        assert_eq!(page.proposals[1].1.transition, RecheckDependents);
+        assert!(!page.proposals[1].1.missing_next_action);
+        assert_eq!(change(parent, Signal::Reconcile), None);
+        assert_eq!(change(parent, FINISHED), None);
+        assert_eq!(change(task("parent", "idle"), Signal::Status("done")), None);
+        assert_eq!(
+            change(task("parent", "failed"), Signal::Status("failed")),
+            Some(Failed)
+        );
+    }
+
+    #[test]
+    fn status_or_interruption_cannot_fabricate_a_success() {
+        let mut t = task("T208", "idle");
+        assert_eq!(change(t, Signal::Status("idle")), None);
+        for ok in [true, false] {
+            assert_eq!(
+                change(
+                    t,
+                    Signal::TurnDone {
+                        ok,
+                        interrupting: true
+                    }
+                ),
+                None
+            );
+        }
+        t.key.worker.as_mut().unwrap().turn_id = None;
+        assert_eq!(change(t, FINISHED), None);
+        let failed = Signal::TurnDone {
+            ok: false,
+            interrupting: false,
+        };
+        assert_eq!(change(task("w", "failed"), failed), Some(Failed));
+        assert_eq!(
+            change(task("w", "usage_limit"), failed),
+            Some(Blocked(Block::UsageLimit))
+        );
+        for (status, reason) in [
+            ("waiting_for_you", Block::NeedsUser),
+            ("stopped", Block::Stopped),
+        ] {
+            assert_eq!(
+                change(task("w", status), Signal::Status(status)),
+                Some(Blocked(reason))
+            );
+        }
+    }
+
+    #[test]
+    fn late_results_cannot_cross_owners_turns_generations_or_revisions() {
+        let mut t = task("T208", "idle");
+        t.key.sha = Some(T208);
+        let k = t.key;
+        let w = k.worker.unwrap();
+        for stale in [
+            Key {
+                scope: HEARTHWOOD,
+                ..k
+            },
+            Key {
+                scope: Scope {
+                    owner_id: "other",
+                    ..COUNCIL
+                },
+                ..k
+            },
+            Key {
+                task_id: "T209",
+                ..k
+            },
+            Key {
+                sha: Some(MAIN),
+                ..k
+            },
+            Key { sha: None, ..k },
+        ] {
+            assert_eq!(inspect(t, stale, FINISHED), None);
+        }
+        for old in [
+            Worker {
+                thread_id: "different",
+                ..w
+            },
+            Worker {
+                account_id: "switched",
+                ..w
+            },
+            Worker { generation: 6, ..w },
+            Worker {
+                turn_id: Some("turn-1"),
+                ..w
+            },
+            Worker {
+                branch: Some("codex/other"),
+                ..w
+            },
+        ] {
+            assert_eq!(
+                inspect(
+                    t,
+                    Key {
+                        worker: Some(old),
+                        ..k
+                    },
+                    FINISHED
+                ),
+                None
+            );
+        }
+        let late = Event {
+            sequence: 1,
+            key: Key {
+                sha: Some(MAIN),
+                ..k
+            },
+            signal: FINISHED,
+        };
+        let page = catch_up(cursor(COUNCIL), 1, &[late], |_| Ok(Some(t))).unwrap();
+        assert!(page.proposals.is_empty() && !page.notify);
+        assert_eq!(page.cursor.through, 1);
+    }
+
+    #[test]
+    fn detect_missing_actions_per_exact_task_even_without_a_status_event() {
+        let mut t = task("a", "idle");
+        assert_eq!(change(t, Signal::Reconcile), Some(MissingFollowUp));
+        for other in [
+            Key {
+                task_id: "b",
+                ..t.key
+            },
+            Key {
+                sha: Some(MAIN),
+                ..t.key
+            },
+        ] {
+            t.work = Work::Pending {
+                next_action: Some(other),
+            };
+            assert_eq!(change(t, Signal::Reconcile), Some(MissingFollowUp));
+        }
+        t.work = Work::Pending {
+            next_action: Some(t.key),
+        };
+        assert_eq!(change(t, Signal::Reconcile), None);
+        assert!(!inspect(t, t.key, FINISHED).unwrap().missing_next_action);
+        t.work = Work::Active;
+        assert_eq!(change(t, Signal::Reconcile), None);
+    }
+
+    #[test]
+    fn unsupported_or_unavailable_workers_stay_blocked() {
+        let mut t = task("review", "queued");
+        t.profile = "read_only";
+        t.key.worker = None; // cloud::check_profile rejected before thread creation
+        assert_eq!(
+            change(t, Signal::Reconcile),
+            Some(Blocked(Block::CloudReadOnly))
+        );
+        t.cloud = false;
+        assert_eq!(
+            change(t, Signal::Reconcile),
+            Some(Blocked(Block::Unavailable))
+        );
+        t.key.worker = task("review", "queued").key.worker;
+        t.available = false;
+        assert_eq!(
+            change(t, Signal::Status("queued")),
+            Some(Blocked(Block::Unavailable))
+        );
+        t.available = true;
+        assert_eq!(change(t, Signal::Status("queued")), Some(Queued));
+        t.status = "done";
+        t.cloud = true;
+        assert_eq!(
+            change(t, Signal::Status("done")),
+            Some(Blocked(Block::CloudReadOnly))
+        );
+        t.profile = "other";
+        assert_eq!(
+            change(t, Signal::Reconcile),
+            Some(Blocked(Block::UnsupportedProfile))
+        );
+    }
+
+    #[test]
+    fn verified_checkpoint_and_stale_status_never_imply_finished_work() {
+        for status in ["working", "cloud_pending", "failed", "queued", "stopped"] {
+            let mut t = task("T208", status);
+            assert_eq!(change(t, Signal::BranchHead), None);
+            t.key.sha = Some(T208);
+            assert_eq!(change(t, Signal::BranchHead), Some(ReconcileStatus));
+            assert_eq!(change(t, Signal::Reconcile), Some(ReconcileStatus));
+            assert_eq!(change(t, FINISHED), None);
+        }
+    }
+
+    fn review(
+        status: &'static str,
+        expected_sha: &'static str,
+        by_thread: &'static str,
+    ) -> Signal<'static> {
+        Signal::Review {
+            item_id: "review-item",
+            status,
+            passed: status != "failed",
+            invalidated: status == "stale",
+            expected_sha,
+            branch: "codex/topic",
+            by_thread,
+        }
+    }
+
+    #[test]
+    fn review_must_be_current_for_the_target_and_exact_head_even_after_a_rewind() {
+        let mut t = task("author", "idle");
+        t.key.sha = Some(T208);
+        let pass = review("passed", T208, "reviewer");
+        assert_eq!(change(t, pass), None);
+        t.latest_review = Some(("review-item", "passed"));
+        assert_eq!(change(t, pass), Some(ReviewPassed));
+        assert_eq!(change(t, review("passed", T208, "author")), None);
+        assert_eq!(change(t, review("passed", MAIN, "reviewer")), None);
+        t.latest_review = Some(("review-item", "failed"));
+        assert_eq!(
+            change(t, review("failed", T208, "reviewer")),
+            Some(ReviewFailed)
+        );
+        t.latest_review = Some(("review-item", "stale"));
+        let old = t.key;
+        t.key.sha = Some(MAIN);
+        t.work = Work::Pending {
+            next_action: Some(t.key),
+        };
+        assert_eq!(inspect(t, old, pass), None);
+        assert_eq!(change(t, Signal::Reconcile), Some(ReviewStale));
+        t.key = old;
+        assert_eq!(change(t, pass), None);
+        assert_eq!(
+            change(t, review("stale", T208, "reviewer")),
+            Some(ReviewStale)
+        );
+    }
+
+    #[test]
+    fn replay_never_commits_through_gaps_failed_reads_or_the_wrong_scope() {
+        let c = cursor(COUNCIL);
+        let t = task("a", "idle");
+        let first = event(1, t, FINISHED);
+        let next = event(2, t, Signal::Reconcile);
+        assert_eq!(catch_up(c, 2, &[next], |_| Ok(Some(t))), Err(Error::Gap));
+        assert_eq!(
+            catch_up(c, 2, &[first, first], |_| Ok(Some(t))),
+            Err(Error::Gap)
+        );
+        assert_eq!(catch_up(c, 2, &[], |_| panic!()), Err(Error::Gap));
+        assert_eq!(
+            catch_up(c, 1, &[first], |_| Err(Error::Lookup)),
+            Err(Error::Lookup)
+        );
+        assert_eq!(
+            catch_up(c, 1, &[first], |_| Ok(Some(task("b", "idle")))),
+            Err(Error::WrongScope)
+        );
+        assert_eq!(
+            catch_up(cursor(HEARTHWOOD), 1, &[first], |_| panic!()),
+            Err(Error::WrongScope)
+        );
+        let bad = Cursor {
+            wake_through: Some(2),
+            ..c
+        };
+        assert_eq!(
+            catch_up(bad, 2, &[], |_| panic!()),
+            Err(Error::InvalidCursor)
+        );
+        let deleted = catch_up(c, 2, &[first], |_| Ok(None)).unwrap();
+        assert!(deleted.more && !deleted.notify);
+        assert_eq!(deleted.cursor.through, 1);
+        assert_eq!(
+            catch_up(deleted.cursor, 0, &[], |_| panic!()),
+            Err(Error::InvalidCursor)
+        );
+        let retry = catch_up(deleted.cursor, 2, &[first, next], |_| Ok(Some(t))).unwrap();
+        assert_eq!(retry.proposals.len(), 1);
+        assert_eq!(retry.cursor.through, 2);
+        assert!(!retry.more);
+    }
+
+    #[test]
+    fn reject_invalid_identity_and_partial_or_noncanonical_heads() {
+        let mut t = task("a", "idle");
+        let long = "x".repeat(257);
+        let zero = "0".repeat(40);
+        let upper = T208.to_ascii_uppercase();
+        for bad in ["", &T208[..8], &upper, &zero, &long] {
+            t.key.sha = Some(bad);
+            assert_eq!(change(t, Signal::BranchHead), None);
+        }
+        t.key.sha = None;
+        t.key.worker.as_mut().unwrap().generation = -1;
+        assert_eq!(change(t, FINISHED), None);
+        t.key.task_id = &long;
+        let row = event(1, t, FINISHED);
+        assert_eq!(
+            catch_up(cursor(COUNCIL), 1, &[row], |_| panic!()),
+            Err(Error::InvalidKey)
+        );
+    }
+
+    #[test]
+    fn hearthwood_100_tasks_recover_in_bounded_pages_with_one_wake() {
+        use std::collections::BTreeMap;
+        let ids: Vec<_> = (0..100).map(|i| format!("worker-{i}")).collect();
+        let mut tasks = BTreeMap::new();
+        let mut rows = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            let mut t = task(id, "idle");
+            t.key.scope = HEARTHWOOD;
+            t.cloud = false;
+            let signal = match i % 10 {
+                0..=2 => {
+                    t.work = Work::Active;
+                    t.status = "working";
+                    Signal::Status("working")
+                }
+                3 => FINISHED,
+                4 | 5 => {
+                    t.status = if i % 10 == 4 { "queued" } else { "failed" };
+                    Signal::Status(t.status)
+                }
+                6 => {
+                    t.key.sha = Some(T208);
+                    Signal::BranchHead
+                }
+                7 => {
+                    t.key.sha = Some(T208);
+                    t.latest_review = Some(("review-item", "passed"));
+                    review("passed", T208, "reviewer")
+                }
+                8 => {
+                    t.available = false;
+                    Signal::Reconcile
+                }
+                _ => Signal::Reconcile,
+            };
+            tasks.insert(t.key.task_id, t);
+            rows.push(event(i as u64 + 1, t, signal));
+        }
+        let mut c = cursor(HEARTHWOOD);
+        let mut proposals = Vec::new();
+        let (mut pages, mut reads, mut wakes) = (0, 0, 0);
+        let start = std::time::Instant::now();
+        while c.through < 100 {
+            let page = catch_up(c, 100, &rows[c.through as usize..], |id| {
+                reads += 1;
+                Ok(tasks.get(id).copied())
+            })
+            .unwrap();
+            assert!(page.cursor.through > c.through);
+            assert!(page.cursor.through - c.through <= PAGE_SIZE as u64);
+            assert!(page.proposals.len() <= PAGE_SIZE);
+            assert_eq!(page.more, page.cursor.through < 100);
+            c = page.cursor;
+            pages += 1;
+            wakes += usize::from(page.notify);
+            proposals.extend(page.proposals);
+        }
+        let elapsed = start.elapsed();
+        assert_eq!((pages, reads, wakes, proposals.len()), (4, 100, 1, 70));
+        assert_eq!(c.pending().unwrap().through, 100);
+        assert!(proposals.iter().all(|(_, p)| p.missing_next_action));
+        let expected = [
+            TurnFinished,
+            Queued,
+            Failed,
+            CheckOutput,
+            ReviewPassed,
+            Blocked(Block::Unavailable),
+            MissingFollowUp,
+        ];
+        for (i, (seq, p)) in proposals.iter().enumerate() {
+            assert_eq!(*seq as usize, i / 7 * 10 + i % 7 + 4);
+            assert_eq!(p.transition, expected[i % 7]);
+            assert_eq!(p.key.task_id, ids[*seq as usize - 1]);
+        }
+        eprintln!(
+            "100 tasks, {pages} pages, {reads} lookups, {} proposals, {wakes} wake, {elapsed:?}",
+            proposals.len()
+        );
+    }
 }
