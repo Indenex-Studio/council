@@ -4,10 +4,10 @@ T226 continues T208 at `c81fa71ebee4474e4825c4aab193451416acbbfe`. Both module f
 
 | Module | Pinned commit | Git blob |
 | --- | --- | --- |
-| T276 `optimization/work_queue.rs` | `8fdde6e190ca473212d2bdad7d5bc819dd0d1adf` | `7ea465408bc376ed79a6ea8a46d01363fab4fda9` |
+| T276 `optimization/work_queue.rs` | `4c6ec08226af3b9e7d822e11e4215110e14e2329` | `be1b6b2cb9a261ea24a7581199d17aef80bc0141` |
 | T224 `optimization/handoff.rs` | `242a0ddf38694bd2a9c68400a8a1ec33345ffa1c` | `129f8903577322b4540e5409c5c76438a35e8543` |
 
-The T276 queue module supersedes the T222 pin `696d83983cdf0ff23148abe962c760c20783c79a`. It adds the [removal and repair](#removed-workers) operations and makes `enqueue` refuse removed work. The T222 claim, send and completion operations named below are unchanged.
+The T276 queue module supersedes the T222 pin `696d83983cdf0ff23148abe962c760c20783c79a`. It adds the [removal and repair](#removed-workers) operations and makes `enqueue` refuse removed work. The T222 claim, send and completion operations named below are unchanged. Cloud overflow (`4c6ec08`) adds only `reassign_in`, which moves never-claimed queued work to another owner and provider; T276 was first pinned at `8fdde6e190ca473212d2bdad7d5bc819dd0d1adf` (blob `7ea465408bc376ed79a6ea8a46d01363fab4fda9`).
 
 ## Why ready work stopped
 

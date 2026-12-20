@@ -12,7 +12,7 @@ export type View =
   | { kind: "setup" }
   | { kind: "artifacts" }
   | { kind: "index"; q?: string }
-  | { kind: "project"; id: string; section: "chat" | "files" | "artifacts" | "settings" | "new_thread" | "board" | "group" | "visuals" | "knowledge" | "parking"; issue?: number; chat?: string }
+  | { kind: "project"; id: string; section: "chat" | "files" | "artifacts" | "settings" | "new_thread" | "board" | "group" | "visuals" | "knowledge" | "parking" | "orchestration"; issue?: number; chat?: string }
   | { kind: "project_new" }
   | { kind: "thread"; id: string; projectId: string };
 

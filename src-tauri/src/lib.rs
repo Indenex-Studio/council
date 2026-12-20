@@ -27,6 +27,7 @@ pub mod node;
 pub mod parking;
 pub mod voice;
 pub mod updater;
+pub mod verify;
 pub mod visuals;
 
 use state::{AppState, Shared};
@@ -41,6 +42,9 @@ pub fn run() {
     let store = store::Store::open(&paths.db()).expect("opening the database");
     let _ = store.mark_interrupted();
     let interrupted = store.mark_threads_interrupted().unwrap_or_default();
+    if let Err(e) = projects::throughput::restarted(&store.conn(), settings.max_workers) {
+        eprintln!("council: couldn't record a throughput restart: {e:#}");
+    }
     if let Err(e) = store.seed_accounts(&paths.home) {
         eprintln!("council: could not detect accounts: {e}");
     }
@@ -97,6 +101,8 @@ pub fn run() {
                 backup::start(st.clone());
                 backup::watch_changes(st.clone());
                 projects::resume_interrupted(&st).await;
+                // Instructions to local workers that Council closed before they were read.
+                projects::instructions::reconcile(&st, &st.sink()).await;
                 // Workers queued before a restart start again when there's room.
                 let sink = st.sink();
                 projects::coordinator::start_queued(&st, &sink).await;
@@ -111,7 +117,7 @@ pub fn run() {
             commands::settings_get,
             commands::optimization_snapshot,
             commands::orchestration_subscription, commands::orchestration_get, commands::orchestration_set, commands::orchestration_preview, commands::orchestration_migration_preview,
-            commands::orchestration_holds, commands::orchestration_hold_acknowledge,
+            commands::orchestration_holds, commands::orchestration_hold_acknowledge, commands::orchestration_throughput, commands::orchestration_dashboard,
             commands::settings_set,
             commands::accounts_list,
             commands::account_add,
