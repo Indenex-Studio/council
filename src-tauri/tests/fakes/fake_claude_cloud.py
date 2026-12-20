@@ -27,6 +27,12 @@ if a[:2]==['exec','resume']:
     if a[-1]=='drop':
         sys.exit('Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect.')
     print('{"type":"turn.completed","usage":{}}')
+elif a[:2]==['exec','--cloud']:
+    assert a[:5]==['exec','--cloud','--json','--env','frozen']
+    assert len(a)==6 and 'Do the thing' in a[-1]
+    with (root/'launches').open('a') as log: print('cloud-thread-1',file=log)
+    print('{"type":"thread.started","thread_id":"cloud-thread-1"}')
+    print('{"type":"turn.completed","usage":{}}')
 elif a[:2]==['repo','clone']:
     git('clone','-q',str(root/'repo'),a[3])
     git('-C',a[3],'remote','set-url','origin','https://github.com/org/demo.git')

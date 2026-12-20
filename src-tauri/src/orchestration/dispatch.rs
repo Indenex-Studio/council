@@ -345,11 +345,14 @@ pub fn critical_verdicts(store: &Store, t: &Thread, head: &str) -> Result<()> {
         if !latest_account {
             continue;
         }
-        ensure!(
-            d["passed"] == true,
-            "Outstanding failed review on this commit"
-        );
-        if !latest_thread {
+        ensure!(d["passed"] == true, "Outstanding failed review on this commit");
+        // Consume the identity before checking validity. An invalidated
+        // replacement must never expose an older passing review.
+        if !latest_thread
+            || item.status.as_deref() != Some("passed")
+            || d["invalidated"] == true
+            || d["expected_sha"] != head
+        {
             continue;
         }
         let Ok(r) = store.thread(id) else { continue };
@@ -360,9 +363,6 @@ pub fn critical_verdicts(store: &Store, t: &Thread, head: &str) -> Result<()> {
             passes += 1;
         }
     }
-    ensure!(
-        passes >= 2,
-        "This commit requires two independent passing reviews"
-    );
+    ensure!(passes >= 2, "This commit requires two independent passing reviews");
     Ok(())
 }

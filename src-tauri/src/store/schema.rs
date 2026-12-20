@@ -316,6 +316,23 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE decisions ADD COLUMN signoff_sha TEXT;",
     // 22: Only explicitly scoped scratch requests may lack a commit.
     "ALTER TABLE decisions ADD COLUMN concept_workspace TEXT;",
+    // 23: Before cloud_phase, only Codex could queue. Registration always
+    // advanced generation before spawning. Never infer unsent from a
+    // missing receipt alone, or replay a queued message on a sent session.
+    r#"
+    UPDATE threads SET cloud_phase='pending'
+      WHERE cloud=1 AND kind='worker' AND backend='codex' AND status='queued'
+        AND cloud_phase='' AND generation=0 AND session_id IS NULL
+        AND started_at IS NOT NULL AND error IS NULL AND visual=0
+        AND profile IN ('edit_in_worktree','edit_and_push')
+        AND length(trim(branch))>0 AND length(trim(base))>0
+        AND length(trim(account_id))>0 AND length(trim(reserved_repo))>0
+        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.owner_kind='thread' AND e.owner_id=threads.id)
+        AND NOT EXISTS (SELECT 1 FROM thread_items i WHERE i.thread_id=threads.id
+                        AND i.kind IN ('assistant','tool'));
+    UPDATE threads SET status='failed', error='Cloud delivery uncertain. Check provider before retrying.'
+      WHERE cloud=1 AND status='queued' AND cloud_phase!='pending';
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
@@ -323,6 +340,13 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(sql)?;
+        // T191 kept run history outside the numbered schema. A run record
+        // contradicts generation zero even if the provider never sent a receipt.
+        if i + 1 == 23 && tx.table_exists(None, "orchestration_runs")? {
+            tx.execute("UPDATE threads SET status='failed',cloud_phase='',
+                error='Prior cloud run found. Check provider before retrying.'
+                WHERE cloud_phase='pending' AND id IN (SELECT id FROM orchestration_runs)", [])?;
+        }
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }
@@ -408,7 +432,8 @@ mod tests {
                 INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,branch,base,cloud,session_id,generation,cloud_env,account_id,started_at)
                 VALUES('t','p','Worker','test','codex','edit_in_worktree','idle','user','topic','main',1,'original',9,'env','a',1);").unwrap();
             if version==22 {
-                super::migrate(&c).unwrap();
+                for sql in &super::MIGRATIONS[19..22] { c.execute_batch(sql).unwrap(); }
+                c.pragma_update(None,"user_version",22i64).unwrap();
                 assert_eq!(c.query_row("PRAGMA user_version",[],|r|r.get::<_,usize>(0)).unwrap(),version);
                 c.execute_batch("UPDATE projects SET github_repo='org/other' WHERE id='p';").unwrap();
             }
@@ -421,6 +446,77 @@ mod tests {
                 assert_eq!(t.cloud_env.as_deref(),Some("env"));
                 assert!(store.conn().query_row("SELECT reserved_repo='org/demo' AND cloud_phase='sent' AND NOT EXISTS(SELECT 1 FROM orchestration_subscription) FROM threads WHERE id='t'",[],|r|r.get::<_,bool>(0)).unwrap());
             }
+        }
+    }
+
+    #[test]
+    fn cloud_queue_upgrade_only_claims_unsent_codex_once() {
+        for version in [19usize, 22] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("old.sqlite");
+            let c = rusqlite::Connection::open(&path).unwrap();
+            for sql in &super::MIGRATIONS[..19] {
+                c.execute_batch(sql).unwrap();
+            }
+            c.execute_batch(
+                "INSERT INTO projects(id,name,github_repo,created_at) VALUES('p','P','org/demo',1);
+                INSERT INTO accounts(id,kind,name,created_at) VALUES('a','codex','A',1);",
+            )
+            .unwrap();
+            for id in [
+                "unsent", "attempt", "receipt", "missing", "events", "output", "other", "run", "sent",
+            ] {
+                c.execute(
+                    "INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,
+                    branch,base,cloud,cloud_env,account_id,started_at) VALUES(?1,'p','T','task','codex',
+                    'edit_in_worktree','queued','user',?1,'main',1,'original','a',1)",
+                    [id],
+                )
+                .unwrap();
+            }
+            c.execute_batch(
+                "UPDATE threads SET generation=1 WHERE id='attempt';
+                UPDATE threads SET session_id='prior' WHERE id='receipt';
+                UPDATE threads SET started_at=NULL WHERE id='missing';
+                UPDATE threads SET backend='claude' WHERE id='other';
+                INSERT INTO events(owner_kind,owner_id,seq,ts,raw) VALUES('thread','events',1,1,'{}');
+                INSERT INTO thread_items(id,thread_id,kind,created_at) VALUES('i','output','assistant',1);",
+            )
+            .unwrap();
+            crate::orchestration::init(&c).unwrap();
+            c.execute("INSERT INTO orchestration_runs(id) VALUES('run')", [])
+                .unwrap();
+            if version == 22 {
+                for sql in &super::MIGRATIONS[19..22] {
+                    c.execute_batch(sql).unwrap();
+                }
+                c.execute("UPDATE threads SET cloud_phase='sent' WHERE id='sent'", [])
+                    .unwrap();
+            } else {
+                c.execute("UPDATE threads SET generation=2 WHERE id='sent'", [])
+                    .unwrap();
+            }
+            c.pragma_update(None, "user_version", version as i64).unwrap();
+            drop(c);
+            let store = crate::store::Store::open(&path).unwrap();
+            let peer = crate::store::Store::open(&path).unwrap();
+            for id in [
+                "attempt", "receipt", "missing", "events", "output", "other", "run", "sent",
+            ] {
+                assert_eq!(peer.thread(id).unwrap().status, "failed");
+                assert!(store.claim_cloud_queue(id).unwrap().is_none(), "{id}");
+            }
+            let t = store.claim_cloud_queue("unsent").unwrap().unwrap();
+            assert_eq!(t.cloud_env.as_deref(), Some("original"));
+            assert!(peer.claim_cloud_queue("unsent").unwrap().is_none());
+            assert!(store.begin_codex_run(&t.id, "a", 0, false).is_err());
+            store.begin_codex_run(&t.id, "a", 0, true).unwrap();
+            drop((store, peer));
+            let reopened = crate::store::Store::open(&path).unwrap();
+            reopened.mark_threads_interrupted().unwrap();
+            assert_eq!(reopened.thread("unsent").unwrap().status, "failed");
+            assert!(reopened.claim_cloud_queue("unsent").unwrap().is_none());
+            assert!(reopened.begin_codex_run("unsent", "a", 1, true).is_err());
         }
     }
 

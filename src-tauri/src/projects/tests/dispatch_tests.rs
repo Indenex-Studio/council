@@ -131,3 +131,155 @@ async fn retarget_stops_issue_claim_and_release_at_each_write() {
         );
     }
 }
+
+#[tokio::test]
+async fn held_cloud_queue_reopens_and_wakes_once_per_provider() {
+    for (kind, legacy) in [
+        (BackendKind::Claude, false),
+        (BackendKind::Codex, false),
+        (BackendKind::Codex, true),
+    ] {
+        let (d, initial, sink, p) = web_fixture();
+        let mut config = project_input(&p);
+        config.worker_tools.codex_cloud_env = "frozen".into();
+        let project = initial.store.update_project(&p.id, &config).unwrap();
+        let cap = |st: &AppState, limit: u64| {
+            crate::orchestration::ipc::set_state(
+                st,
+                json!({
+                    "scope":"project","project_id":p.id,"provider":kind.as_str(),
+                    "policy":{"max_parallel":limit}
+                }),
+            )
+            .unwrap();
+        };
+        cap(&initial, 0);
+        let held = |title| {
+            let mut req = new(&project, &initial, kind, title);
+            req.cloud = true;
+            start_thread(initial.clone(), sink.clone(), req)
+        };
+        // Failure halfway through staging must roll back the branch as well.
+        initial
+            .store
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_message BEFORE INSERT ON thread_items
+            WHEN NEW.kind='user' BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+            )
+            .unwrap();
+        assert!(held("rollback").await.is_err());
+        initial
+            .store
+            .conn()
+            .execute_batch("DROP TRIGGER reject_message")
+            .unwrap();
+        assert!(initial.store.threads(Some(&p.id)).unwrap().is_empty());
+        let dependency = initial
+            .store
+            .create_thread(
+                &p.id,
+                "Prerequisite",
+                "prepare",
+                "claude",
+                "a",
+                None,
+                "read_only",
+                "user",
+            )
+            .unwrap();
+        initial.store.set_thread_status(&dependency.id, "idle", None).unwrap();
+        let mut req = new(&project, &initial, kind, "held");
+        req.cloud = true;
+        let t = start_configured(
+            initial.clone(),
+            sink.clone(),
+            req,
+            json!({"task":{"dependencies":[dependency.id]}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(t.status, "queued");
+        assert!(t.started_at.is_none() && t.session_id.is_none());
+        let cancel = held("cancel").await.unwrap();
+        remove_thread(&initial, &cancel.id, false, false).await.unwrap();
+        assert!(initial.store.thread(&cancel.id).is_err());
+        assert!(!d.path().join("launches").exists());
+        let db = d.path().join("queue.sqlite");
+        initial.store.snapshot_to(&db).unwrap();
+        if legacy {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute("UPDATE threads SET cloud_phase='',started_at=1 WHERE id=?", [&t.id])
+                .unwrap();
+            c.pragma_update(None, "user_version", 22i64).unwrap();
+        }
+        let mut settings = initial.settings();
+        settings.codex_path = settings.claude_path.clone();
+        let reopen = || {
+            let mut st = AppState::new(Paths::under(d.path()), Store::open(&db).unwrap(), settings.clone());
+            st.selftest = Some("offline-cloud-queue".into());
+            Arc::new(st)
+        };
+        let st = reopen();
+        st.store.mark_threads_interrupted().unwrap();
+        coordinator::start_queued(&st, &sink).await;
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "queued");
+        assert!(resume(st.clone(), sink.clone(), &t.id, None).await.is_err());
+        assert!(!d.path().join("launches").exists());
+        let peer = reopen();
+        cap(&st, 1);
+        coordinator::start_queued(&st, &sink).await;
+        assert_eq!(
+            st.store.thread(&t.id).unwrap().status,
+            "queued",
+            "dependency still incomplete"
+        );
+        st.store
+            .mark_worker_done(&dependency.id, dependency.generation)
+            .unwrap();
+        let busy = st
+            .store
+            .create_thread(&p.id, "Busy", "occupied", "claude", "a", None, "read_only", "user")
+            .unwrap();
+        coordinator::start_queued(&st, &sink).await;
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "queued");
+        st.store.mark_worker_done(&busy.id, busy.generation).unwrap();
+        let released = StatusChange {
+            thread_id: busy.id,
+            old: "starting".into(),
+            new: "done".into(),
+        };
+        tokio::join!(
+            coordinator::on_status(&st, &sink, &released),
+            coordinator::start_queued(&peer, &sink)
+        );
+        let expected = if kind == BackendKind::Claude {
+            "cloud_pending"
+        } else {
+            "idle"
+        };
+        wait_status(&st, &t.id, &[expected, "failed"]).await;
+        let started = st.store.thread(&t.id).unwrap();
+        assert_eq!(started.status, expected, "{:?}", started.error);
+        st.store.require_cloud_session(&started).unwrap();
+        assert!(peer.store.claim_cloud_queue(&t.id).unwrap().is_none());
+        let launches = || fs::read_to_string(d.path().join("launches")).unwrap();
+        assert_eq!(launches().lines().count(), 1);
+        assert_eq!(started.session_id.as_deref(), Some(launches().trim()));
+        if kind == BackendKind::Codex {
+            stop_and_wait(&st, &t.id).await;
+        }
+        let again = reopen();
+        coordinator::start_queued(&again, &sink).await;
+        resume(again.clone(), sink.clone(), &t.id, Some("more".into()))
+            .await
+            .unwrap();
+        if kind == BackendKind::Codex {
+            wait_status(&again, &t.id, &["idle"]).await;
+            assert_eq!(fs::read_to_string(d.path().join("calls")).unwrap().trim(), "more");
+            stop_and_wait(&again, &t.id).await;
+        }
+        assert_eq!(again.store.thread(&t.id).unwrap().session_id, started.session_id);
+        assert_eq!(launches().lines().count(), 1);
+    }
+}

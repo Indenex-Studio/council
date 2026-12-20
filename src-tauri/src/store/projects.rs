@@ -701,6 +701,96 @@ impl Store {
     pub fn set_thread_started(&self, id: &str) -> Result<()> {
         self.set_thread(id, "started_at", &now_ms())
     }
+    /// Publish the reservation, first message and queue entry together.
+    /// Neither launcher may run until claim_cloud_queue wins the status change.
+    pub(crate) fn queue_cloud(
+        &self,
+        t: &Thread,
+        project: &Project,
+        branch: &str,
+        base: &str,
+        env: Option<&str>,
+        label: &str,
+    ) -> Result<Item> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let now = now_ms();
+        let changed = tx.execute(
+            &format!(
+                "UPDATE threads SET branch=?1, base=?5, reserved_repo=?3, reserved_path=?4,
+                cloud_env=?7, cloud_phase='pending', status='queued', updated_at=?8
+                WHERE id=?6 AND project_id=?2 AND branch IS NULL AND status='starting'
+                AND cloud=1 AND generation=0 AND session_id IS NULL AND cloud_phase=''
+                AND EXISTS (SELECT 1 FROM projects WHERE id=?2 AND github_repo IS ?3
+                    AND repo_path IS ?4 AND coalesce(base_branch,'main')=?5)
+                AND NOT EXISTS ({BRANCH_OWNER})"
+            ),
+            params![
+                branch,
+                project.id,
+                project.github_repo,
+                project.repo_path,
+                base,
+                t.id,
+                env,
+                now
+            ],
+        )?;
+        if changed != 1 {
+            bail!("Cannot reserve branch {branch}: another worker owns it or the project changed");
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO thread_items(id,thread_id,kind,label,text,created_at)
+            VALUES(?1,?2,'user',?3,?4,?5)",
+            params![id, t.id, label, t.task, now],
+        )?;
+        let item = tx.query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE id=?"),
+            [&id],
+            item_row,
+        )?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    /// A second supervisor (including another SQLite connection) cannot
+    /// dispatch or report failure against the winner's launch.
+    pub(crate) fn claim_cloud_queue(&self, id: &str) -> Result<Option<Thread>> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let changed = tx.execute(
+            "UPDATE threads SET status='starting', started_at=?2, updated_at=?2,
+                cloud_phase=CASE backend WHEN 'codex' THEN 'configured' ELSE '' END
+             WHERE id=?1 AND cloud=1 AND status='queued' AND cloud_phase='pending'
+               AND kind='worker' AND generation=0 AND session_id IS NULL AND error IS NULL
+               AND backend IN ('claude','codex') AND visual=0
+               AND NOT EXISTS (SELECT 1 FROM orchestration_runs WHERE id=?1)",
+            params![id, now_ms()],
+        )?;
+        if changed != 1 {
+            tx.execute("UPDATE threads SET status='failed',error='Unverified cloud queue entry. Check provider before retrying.'
+                WHERE id=?1 AND cloud=1 AND status='queued'", [id])?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        let t = tx.query_row(
+            &format!("SELECT {THREAD_COLS} FROM threads WHERE id=?"),
+            [id],
+            thread_row,
+        )?;
+        tx.commit()?;
+        Ok(Some(t))
+    }
+
+    pub(crate) fn fail_cloud_start(&self, t: &Thread, message: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE threads SET status='failed',error=?3,updated_at=?4
+             WHERE id=?1 AND generation=?2 AND cloud=1 AND status='starting'",
+            params![t.id, t.generation, message, now_ms()],
+        )? == 1)
+    }
+
     /// SQLite serializes competing writes, including launches from another connection.
     /// Reserve before touching Git or a device. Keep ownership until thread removal.
     pub(crate) fn reserve_branch(&self, id: &str, project: &Project, branch: &str, base: &str) -> Result<()> {

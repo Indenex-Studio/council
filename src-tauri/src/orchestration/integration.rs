@@ -1221,6 +1221,20 @@ async fn t197_critical_publication_requires_current_independent_verdicts() {
     let check = || dispatch::critical_verdicts(&st.store, &t, &head);
     check().unwrap();
     assert!(dispatch::critical_verdicts(&st.store, &t, "different").is_err());
+    // B already has a pass. Supersede it, invalidate the replacement, then
+    // have A pass again at the same head. Neither B verdict may count.
+    for (status, invalidated) in [("stale", true), ("passed", true), ("stale", false)] {
+        tools::call(&st, &two, "record_review", &pass).await.unwrap();
+        let latest = st.store.items(&t.id, None).unwrap().into_iter().rev()
+            .find(|i| i.kind == "review").unwrap();
+        let mut data = latest.data.unwrap();
+        data["invalidated"] = json!(invalidated);
+        st.store.update_item(&latest.id, None, Some(&data), Some(status)).unwrap();
+        tools::call(&st, &one, "record_review", &pass).await.unwrap();
+        assert!(projects::review_gate(&st, &t).await.is_err());
+        tools::call(&st, &two, "record_review", &pass).await.unwrap();
+        check().unwrap();
+    }
     tools::call(&st, &one, "record_review", &args(false))
         .await
         .unwrap();

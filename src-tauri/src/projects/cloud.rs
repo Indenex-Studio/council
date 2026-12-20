@@ -29,6 +29,11 @@ fn gh_helper(st: &AppState) -> Result<String> {
 
 /// A shallow clone of the project's GitHub repo on its base branch, up to date with GitHub.
 pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBuf> {
+    #[cfg(test)]
+    if st.selftest.as_deref() == Some("offline-cloud-queue") {
+        // Use the disposable fixture repository without cloning or fetching.
+        return Ok(PathBuf::from(project.repo_path.as_ref().context("Missing fake repo")?));
+    }
     let repo = project.github_repo.clone().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let dir = launcher_dir(st, &project.id, &repo, &base);

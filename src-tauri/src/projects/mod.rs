@@ -666,7 +666,7 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, optio
 /// A new cloud worker: name its branch, claim its issue, and start the cloud task with its brief.
 async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, account: &Account, thread: Thread, created_by: &str) -> Result<Thread> {
     let fail = |e: anyhow::Error| -> Result<Thread> {
-        let _ = st.store.delete_thread(&thread.id);
+        st.store.delete_thread(&thread.id)?;
         Err(e)
     };
     if let Err(e) = cloud::check_cloud_ok(project) {
@@ -680,27 +680,64 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let settings = st.settings();
     let pattern = if claude { &settings.claude_branch_pattern } else { &settings.codex_branch_pattern };
     let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
-    if let Err(e) = st.store.reserve_branch(&thread.id, project, &branch, &base) {
-        return fail(e);
-    }
-    if !claude {
-        let env = project.worker_tools.codex_cloud_env.trim();
-        st.store.set_thread_cloud(&thread.id, (!env.is_empty()).then_some(env), &branch, &base)?;
-    }
-    let thread = st.store.thread(&thread.id)?;
-    st.store.set_thread_started(&thread.id)?;
-    let label = if created_by == "user" { st.settings().user_name } else { "Coordinator".into() };
-    let it = st.store.add_item(&thread.id, "user", &label, &thread.task, None, None, None)?;
-    emit_item(&sink, &it);
+    let env = project.worker_tools.codex_cloud_env.trim();
+    let label = if created_by == "user" { settings.user_name } else { "Coordinator".into() };
     let _guard = st.queue_lock.lock().await;
+    let item = match st.store.queue_cloud(&thread, project, &branch, &base, (!claude && !env.is_empty()).then_some(env), &label) {
+        Ok(item) => item,
+        Err(e) => return fail(e),
+    };
+    emit_item(&sink, &item);
+    let thread = st.store.thread(&thread.id)?;
     if let Some(reason) = dispatch::hold(&st, &thread)? {
-        return fail(anyhow::anyhow!("Cloud dispatch held: {reason}"));
+        note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
+        emit(&sink, &thread.id, "status", json!({"status":"queued","generation":thread.generation,"project_id":thread.project_id}));
+        return Ok(thread);
     }
-    let brief = cloud::brief(project, &thread, &house_rules(&st.settings(), &thread))?;
+    dispatch_cloud_queue(&st, &sink, &thread).await?;
+    st.store.thread(&thread.id)
+}
+
+/// Only a durable, unconsumed queue entry can start a new cloud task.
+/// The queue lock spans capacity checks and registration for both providers.
+async fn dispatch_cloud_queue(st: &Arc<AppState>, sink: &Sink, queued: &Thread) -> Result<()> {
+    let id = &queued.id;
+    // Older Codex starts stamped started_at and claimed the issue before
+    // checking capacity. Never repeat that external write on upgrade.
+    let claim_issue = queued.started_at.is_none();
+    let Some(thread) = st.store.claim_cloud_queue(id)? else { return Ok(()) };
+    let result = launch_cloud_queue(st.clone(), sink.clone(), &thread, claim_issue).await;
+    if let Err(e) = &result {
+        let msg = format!("Cloud launch failed: {e:#}");
+        if st.store.fail_cloud_start(&thread, &msg)? {
+            emit(sink,id,"status",json!({"status":"failed","error":msg,"generation":thread.generation,"project_id":thread.project_id}));
+            status_changed(st,id,"starting","failed");
+        }
+    }
+    result
+}
+
+async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, claim_issue: bool) -> Result<()> {
+    let project = st.store.project(&thread.project_id)?;
+    let account = st.store.account(thread.account_id.as_deref().context("Missing cloud account")?)?;
+    let claude = account.kind == BackendKind::Claude;
+    if account.kind.as_str() != thread.backend { bail!("Cloud account changed"); }
+    if claude && (thread.profile != "edit_in_worktree" || thread.model.is_some()
+        || crate::chats::limits(&st).iter().any(|l| l.account_id == account.id && l.limited)) {
+        bail!("Claude cloud profile, model or usage limit prevents launch");
+    }
+    st.store.check_worker_target(thread,None)?;
+    dispatch::require_ready(&st,thread)?;
+    let branch = thread.branch.as_deref().context("Missing cloud branch")?;
+    let base = thread.base.as_deref().context("Missing cloud base")?;
+    let brief = cloud::brief(&project, thread, &house_rules(&st.settings(), thread))?;
     let backend = account.kind.as_str();
     note(&st, &sink, &thread.id, &format!("Requesting a {backend} cloud task on {} (branch `{branch}` from `{base}`).", account.name));
     if claude {
-        let result = claude_cloud::create(&st, project, &thread, account, &brief).await;
+        // Reject changed policy before preparing a remote checkout. The
+        // adapter verifies it again immediately before provider dispatch.
+        crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
+        let result = claude_cloud::create(&st, &project, thread, &account, &brief).await;
         let status = if result.is_ok() { "cloud_pending" } else { "failed" };
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         st.store.finish_cloud_launch(&thread.id, result.as_ref().ok().map(String::as_str), error.as_deref())?;
@@ -713,12 +750,13 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
         let id = result?;
         note(&st, &sink, &thread.id, &format!("Claude session created at https://claude.ai/code/{id}. Delivery unverified. Read replies, handle prompts and stop manually there."));
     } else {
-        start_codex_cloud(st.clone(), sink.clone(), &thread, Some(brief), true).await?;
+        start_codex_cloud(st.clone(), sink.clone(), thread, Some(brief), true).await?;
     }
+    if !claim_issue { return Ok(()); }
     if let (Some(issue), Some(repo)) = (thread.issue, project.github_repo.clone()) {
         if st.settings().github_enabled {
             let (st2, sink2, tid, next) = (st.clone(), sink.clone(), thread.id.clone(), thread.title.clone());
-            let branch = branch.clone();
+            let branch = branch.to_owned();
             let reserved = thread.clone();
             tokio::spawn(async move {
                 let msg = match crate::github::claim(&st2, &repo, issue, backend, &branch, &next,
@@ -730,7 +768,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
             });
         }
     }
-    st.store.thread(&thread.id)
+    Ok(())
 }
 
 /// Reconnect only. No caller can turn recovery or a follow-up into a fresh launch.
