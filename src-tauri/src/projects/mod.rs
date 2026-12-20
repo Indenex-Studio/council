@@ -19,6 +19,7 @@ pub use publication::{open_pr, review_gate};
 pub(crate) use publication::publish_reviewed;
 pub mod routine;
 pub mod status;
+pub(crate) mod throughput;
 pub mod worker;
 mod review;
 use review::GITHUB_REVIEW;
