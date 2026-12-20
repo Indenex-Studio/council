@@ -71,12 +71,16 @@ fn unsuitable(st: &AppState, t: &Thread) -> Result<Option<&'static str>> {
         return Ok(Some("it runs on another computer"));
     }
     // Never strand local work: the worktree must be exactly its base.
+    if project.base_branch.as_deref().unwrap_or("main") != base {
+        return Ok(Some("the project's base branch changed"));
+    }
     let wt = Path::new(wt);
-    if wt.exists() {
-        let d = git::delivery(wt, branch, base)?;
-        if d.uncommitted || d.commits > 0 {
-            return Ok(Some("its worktree already has changes"));
-        }
+    if !wt.exists() {
+        return Ok(Some("its worktree is missing"));
+    }
+    let d = git::delivery(wt, branch, base)?;
+    if d.uncommitted || d.commits > 0 {
+        return Ok(Some("its worktree already has changes"));
     }
     Ok(None)
 }
@@ -146,10 +150,11 @@ pub(super) fn offload(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Option<Thr
 }
 
 fn try_offload(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Option<Thread>> {
+    // The account check is cheap; the worktree check runs git.
+    let Some(account) = account_for(st, t)? else { return Ok(None) };
     if unsuitable(st, t)?.is_some() {
         return Ok(None);
     }
-    let Some(account) = account_for(st, t)? else { return Ok(None) };
     let project = st.store.project(&t.project_id)?;
     let env = project.worker_tools.codex_cloud_env.trim();
     let env = (!env.is_empty()).then_some(env);
