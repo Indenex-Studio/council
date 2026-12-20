@@ -9,6 +9,16 @@
 //! Attestation fields keyed by check_id. Supply current plan, Inputs, scope,
 //! generation, time and scoped artifact bytes independently. Leave approval absent.
 //! T202 owns graph validation, evaluation, cache costs and decisions.
+//!
+//! Offline harness (Linux, GNU printf). Use this file as src/lib.rs of an
+//! isolated edition 2021 scratch crate with Council's serde (derive), serde_json
+//! and sha2 0.10 dependencies cached. Run `timeout 30s cargo test --offline --lib`.
+//! No app build or registration. Compact T199 fixture sizes measured independently
+//! are 1331 bytes (exit 0) and 1246 bytes (exit 1). The clock is synthetic.
+//!
+//! Pilot limits per session are 4096 attempts without eviction. Limit each
+//! document to 1 MiB, captures including input manifests to 8 MiB per run,
+//! lists to 4096 entries and identifiers to 256 bytes. Use UTC years 1970–2099.
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -220,6 +230,8 @@ impl Grant {
             .all(|s| token(s))
             || !self.expected.fields().into_iter().all(|d| digest(d))
             || !digest(&self.policy_revision)
+            || self.policy_revision == sha(b"")
+            || self.expected.recipe == sha(b"")
         {
             return Err(Error::Mismatch);
         }
@@ -240,7 +252,9 @@ impl Grant {
             || !token(&plan.repository)
             || plan.policy_revision != self.policy_revision
             || !revisions.iter().all(|s| matches!(s.len(), 40 | 64) && hex(s))
-            || plan.exclusions.iter().any(|x| x.check_id == r.check_id || x.reason.trim().is_empty())
+            || plan.exclusions.iter().any(|x| {
+                x.check_id == r.check_id || x.reason.trim().is_empty()
+            })
         {
             return Err(Error::Mismatch);
         }
@@ -253,10 +267,13 @@ impl Grant {
             || check.recipe_version != r.recipe_version
             || !digest(&check.input_fingerprint)
             || check.selection_reason.trim().is_empty()
+            || check.dependencies.len() > ENTRIES
             || check.dependencies.len() != self.dependencies.len()
             || check.dependencies.iter().collect::<BTreeSet<_>>().len() != self.dependencies.len()
             || !check.dependencies.iter().all(|id| {
-                token(id) && id != &r.check_id && self.dependencies.get(id).is_some_and(|d| digest(d))
+                token(id)
+                    && id != &r.check_id
+                    && self.dependencies.get(id).is_some_and(|d| digest(d))
             })
             || check.required_artifacts.len() > ENTRIES
             || !check.required_artifacts.iter().all(|id| token(id))
@@ -314,7 +331,10 @@ struct Blob {
 impl Blob {
     fn capture(bytes: &[u8], remaining: &mut usize) -> Result<Self, Error> {
         *remaining = remaining.checked_sub(bytes.len()).ok_or(Error::Limit)?;
-        Ok(Self { digest: sha(bytes), size: bytes.len() })
+        Ok(Self {
+            digest: sha(bytes),
+            size: bytes.len(),
+        })
     }
 
     fn verify(&self, host: &dyn Host, run: &Run, id: Option<&str>) -> Result<(), Error> {
@@ -379,9 +399,12 @@ impl Record {
         if passed && artifacts.len() != required.len() {
             return Err(Error::Corrupt);
         }
-        let manifest: Vec<_> = artifacts.iter().map(|(id, blob)| {
-            json!({"id": id, "digest": blob.digest, "size_bytes": blob.size})
-        }).collect();
+        let manifest: Vec<_> = artifacts
+            .iter()
+            .map(|(id, blob)| {
+                json!({"id": id, "digest": blob.digest, "size_bytes": blob.size})
+            })
+            .collect();
         let result = serde_json::to_vec(&json!({
             "schema_version": 1,
             "repository": plan.repository,
@@ -401,13 +424,20 @@ impl Record {
             "completed_at": utc(completed)?,
             "valid_until": utc(grant.expires_ms)?,
             "failure": (!passed).then_some("Check exited unsuccessfully")
-        })).map_err(|_| Error::Limit)?;
+        }))
+        .map_err(|_| Error::Limit)?;
         if result.len() > DOCUMENT {
             return Err(Error::Limit);
         }
         let result_binding = binding(&r.project, &r.trust_domain, &result);
         Ok(Self {
-            grant, completed_ms: completed, exit_code, log, artifacts, result, result_binding,
+            grant,
+            completed_ms: completed,
+            exit_code,
+            log,
+            artifacts,
+            result,
+            result_binding,
         })
     }
 
@@ -444,7 +474,9 @@ impl Pilot {
         if self.challenges.len() >= RUNS {
             return Err(Error::Limit);
         }
-        if self.challenges.contains(&grant.run.challenge) || self.run_ids.contains(&grant.run.run_id) {
+        if self.challenges.contains(&grant.run.challenge)
+            || self.run_ids.contains(&grant.run.run_id)
+        {
             return Err(Error::Replay);
         }
         self.challenges.insert(grant.run.challenge);
@@ -523,5 +555,503 @@ impl Pending<'_> {
             _private: (),
         };
         Ok(consume(&record.result, &evidence))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use std::cell::{Cell, RefCell};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    use std::rc::Rc;
+
+    const START: u64 = 1_797_674_400_000;
+    const PROGRAM: &str = "/usr/bin/printf";
+    const GOOD: &str = "artifact";
+    // GNU printf writes a pass claim and then exits nonzero on the dangling %.
+    const BAD: &str = r#"{"outcome":"passed"}%"#;
+
+    // Independently generated from the controlled process and validated with
+    // the pinned T199 reference. Compare as JSON, then bind the actual raw bytes.
+    const GOLDEN: &str = r#"{
+  "schema_version": 1,
+  "repository": "example/project",
+  "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "integration_candidate": "cccccccccccccccccccccccccccccccccccccccc",
+  "policy_revision": "sha256:df06f75c7042592cf609898972d90100941180834338f4d6a9ad70d1a98faa44",
+  "check_id": "core.test",
+  "input_fingerprint": "sha256:0a73c785f6f1233ffe56156517eef7eb45855dea2f5d0180e6a21266493973af",
+  "recipe_version": "1",
+  "platform": "linux",
+  "actual_inputs": {
+    "source_tree": "sha256:c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c",
+    "dependencies": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "environment": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "toolchain": "sha256:11876b7927efb46ce1638a9a33bb14f95c957c6773e185d419f6083b1000dfd4",
+    "flags": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "recipe": "sha256:442418201e6e250bbf3fcc1df17dbfdb811966a6d28d80f501057ddce3780159"
+  },
+  "provenance": {
+    "executor": "fixture",
+    "run_id": "one"
+  },
+  "outcome": "passed",
+  "artifacts": [
+    {
+      "id": "out",
+      "digest": "sha256:c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c",
+      "size_bytes": 8
+    }
+  ],
+  "duration_ms": 12,
+  "completed_at": "2026-12-19T10:00:00.012Z",
+  "valid_until": "2026-12-19T10:01:00.000Z",
+  "failure": null
+}"#;
+
+    fn request(plan: &[u8]) -> Request<'_> {
+        Request {
+            project: "one",
+            trust_domain: "fixture",
+            head_generation: 7,
+            plan,
+            check_id: "core.test",
+        }
+    }
+
+    #[derive(Default)]
+    struct Storage {
+        log: Vec<u8>,
+        out: Vec<u8>,
+    }
+
+    // Test transport only. The synthetic clock and minimal input manifests
+    // model the two fixed invocations, not a sandbox or a real toolchain pin.
+    struct Fixture {
+        grant: Grant,
+        source: &'static str,
+        clock: Rc<Cell<u64>>,
+        revoked: Rc<Cell<bool>>,
+        store: Rc<RefCell<Storage>>,
+        interrupt: bool,
+        move_head: bool,
+        alter: fn(&mut Completion),
+    }
+
+    impl Fixture {
+        fn new(source: &'static str) -> (Vec<u8>, Self) {
+            assert!(source == GOOD || source == BAD);
+            let expected = Inputs {
+                source_tree: sha(source.as_bytes()),
+                dependencies: sha(b""),
+                environment: sha(b""),
+                toolchain: sha(PROGRAM.as_bytes()),
+                flags: sha(b""),
+                recipe: sha(b"print source v1"),
+            };
+            let policy_revision = sha(b"fixture policy v1");
+            let plan = serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "repository": "example/project",
+                "source_revision": (if source == GOOD { "a" } else { "d" }).repeat(40),
+                "base_revision": "b".repeat(40),
+                "integration_candidate": (if source == GOOD { "c" } else { "e" }).repeat(40),
+                "policy_revision": policy_revision,
+                "required_checks": [{
+                    "check_id": "core.test",
+                    "input_fingerprint": sha(&serde_json::to_vec(&expected).unwrap()),
+                    "recipe_version": "1",
+                    "platform": "linux",
+                    "dependencies": [],
+                    "required_artifacts": ["out"],
+                    "selection_reason": "Source changed"
+                }],
+                "exclusions": []
+            })).unwrap();
+            let run = Run {
+                project: "one".into(),
+                trust_domain: "fixture".into(),
+                head_generation: 7,
+                plan_binding: binding("one", "fixture", &plan),
+                check_id: "core.test".into(),
+                executor: "fixture".into(),
+                run_id: "one".into(),
+                challenge: [17; 32],
+                platform: "linux".into(),
+                recipe_version: "1".into(),
+            };
+            let grant = Grant {
+                run,
+                policy_revision,
+                expected,
+                dependencies: BTreeMap::new(),
+                issued_ms: START,
+                expires_ms: START + 60_000,
+            };
+            let fixture = Self {
+                grant,
+                source,
+                clock: Rc::new(Cell::new(START)),
+                revoked: Rc::default(),
+                store: Rc::default(),
+                interrupt: false,
+                move_head: false,
+                alter: |_| {},
+            };
+            (plan, fixture)
+        }
+
+        fn pilot(self) -> Pilot {
+            Pilot {
+                host: Some(Box::new(self)),
+                ..Pilot::default()
+            }
+        }
+    }
+
+    impl Host for Fixture {
+        fn current(&self) -> Option<(&Grant, u64)> {
+            (!self.revoked.get()).then_some((&self.grant, self.clock.get()))
+        }
+
+        fn claim_and_run(&mut self, grant: &Grant) -> Option<Completion> {
+            if self.interrupt || grant != &self.grant {
+                return None;
+            }
+            let mut cmd = Command::new(PROGRAM);
+            cmd.env_clear().stdin(Stdio::null()).arg(self.source);
+            let actual = Inputs {
+                source_tree: cmd.get_args().next()?.as_encoded_bytes().to_vec(),
+                dependencies: Vec::new(),
+                environment: Vec::new(),
+                toolchain: cmd.get_program().as_encoded_bytes().to_vec(),
+                flags: Vec::new(),
+                recipe: b"print source v1".to_vec(),
+            };
+            let out = cmd.output().expect("controlled printf");
+            self.clock.set(START + 12);
+            if self.move_head {
+                self.grant.run.head_generation += 1;
+            }
+            let log = serde_json::to_vec(&(&out.stdout, &out.stderr)).unwrap();
+            let artifacts = if out.status.success() {
+                vec![("out".to_string(), out.stdout.clone())]
+            } else {
+                assert_eq!(out.stdout.as_slice(), br#"{"outcome":"passed"}"#);
+                vec![]
+            };
+            *self.store.borrow_mut() = Storage {
+                log: log.clone(),
+                out: out.stdout,
+            };
+            let mut observed = Completion {
+                run: grant.run.clone(),
+                policy: b"fixture policy v1".to_vec(),
+                actual,
+                dependencies: BTreeMap::new(),
+                status: out.status,
+                artifacts,
+                log,
+            };
+            (self.alter)(&mut observed);
+            Some(observed)
+        }
+
+        fn read(&self, run: &Run, id: Option<&str>, size: usize) -> Option<Vec<u8>> {
+            if run != &self.grant.run {
+                return None;
+            }
+            let store = self.store.borrow();
+            let bytes = match id {
+                Some("out") => &store.out,
+                None => &store.log,
+                _ => return None,
+            };
+            (bytes.len() <= size).then(|| bytes.clone())
+        }
+    }
+
+    #[test]
+    fn controlled_exit_produces_v1_and_private_t202_fields() {
+        for source in [GOOD, BAD] {
+            let (plan, fixture) = Fixture::new(source);
+            let store = fixture.store.clone();
+            let mut pilot = fixture.pilot();
+            let pending = pilot.execute(request(&plan)).unwrap();
+            let original = pending.result().to_vec();
+            let doc: Value = serde_json::from_slice(&original).unwrap();
+            let pass = source == GOOD;
+            assert_eq!(original.len(), if pass { 1331 } else { 1246 });
+            if pass {
+                assert_eq!(doc, serde_json::from_str::<Value>(GOLDEN).unwrap());
+            } else {
+                assert_eq!(doc["outcome"], "failed");
+                assert_eq!(doc["failure"], "Check exited unsuccessfully");
+                assert_eq!(doc["artifacts"], json!([]));
+                assert!(!String::from_utf8_lossy(&original).contains("printf"));
+            }
+            pending.handoff(&original, |bytes, evidence| {
+                assert_eq!(bytes, original.as_slice());
+                assert_eq!(evidence.project, "one");
+                assert_eq!(evidence.trust_domain, "fixture");
+                assert_eq!(evidence.head_generation, 7);
+                assert_eq!(evidence.check_id, "core.test");
+                assert_eq!(evidence.executor, "fixture");
+                assert_eq!(evidence.run_id, "one");
+                assert!(evidence.dependencies.is_empty());
+                assert_eq!(evidence.plan_binding, binding("one", "fixture", &plan));
+                let scoped = serde_json::to_vec(&("one", "fixture", sha(bytes))).unwrap();
+                assert_eq!(evidence.result_binding, sha(&scoped));
+                assert_eq!(evidence.log_digest, sha(&store.borrow().log));
+                assert_eq!(evidence.log_size, store.borrow().log.len());
+                assert_eq!(evidence.exit_code == 0, pass);
+                assert_eq!(evidence.completed_ms, START + 12);
+                assert_eq!(evidence.checked_ms, START + 12);
+            }).unwrap();
+            assert_eq!(pilot.execute(request(&plan)).err(), Some(Error::Replay));
+        }
+    }
+
+    #[test]
+    fn no_transport_or_worker_authored_success() {
+        let (plan, fixture) = Fixture::new(BAD);
+        assert_eq!(Pilot::default().execute(request(&plan)).err(), Some(Error::Unavailable));
+        let mut pilot = fixture.pilot();
+        let pending = pilot.execute(request(&plan)).unwrap();
+        let mut forged: Value = serde_json::from_slice(pending.result()).unwrap();
+        forged["outcome"] = json!("passed");
+        forged["failure"] = Value::Null;
+        let bytes = serde_json::to_vec(&forged).unwrap();
+        assert_eq!(pending.handoff(&bytes, |_, _| ()), Err(Error::Mismatch));
+
+        let (plan, fixture) = Fixture::new(GOOD);
+        let mut pilot = fixture.pilot();
+        let pending = pilot.execute(request(&plan)).unwrap();
+        let mut reencoded = pending.result().to_vec();
+        reencoded.push(b' ');
+        assert_eq!(pending.handoff(&reencoded, |_, _| ()), Err(Error::Mismatch));
+    }
+
+    #[test]
+    fn exact_scope_generation_plan_and_independent_recipe_required_before_launch() {
+        let (plan, fixture) = Fixture::new(GOOD);
+        let mut pilot = fixture.pilot();
+        let req = request(&plan);
+        for wrong in [
+            Request { project: "two", ..req },
+            Request { trust_domain: "other", ..req },
+            Request { head_generation: 8, ..req },
+            Request { check_id: "other", ..req },
+        ] {
+            assert_eq!(pilot.execute(wrong).err(), Some(Error::Mismatch));
+        }
+        let mut other = plan.clone();
+        other.push(b' ');
+        assert_eq!(pilot.execute(request(&other)).err(), Some(Error::Mismatch));
+        for field in [
+            "source_revision",
+            "base_revision",
+            "integration_candidate",
+            "policy_revision",
+        ] {
+            let mut moved: Value = serde_json::from_slice(&plan).unwrap();
+            moved[field] = json!("f".repeat(40));
+            let raw = serde_json::to_vec(&moved).unwrap();
+            assert_eq!(pilot.execute(request(&raw)).err(), Some(Error::Mismatch));
+        }
+        assert!(pilot.challenges.is_empty());
+        let mut grant = Fixture::new(GOOD).1.grant;
+        grant.expected.recipe = "main".into();
+        assert_eq!(grant.select(req).err(), Some(Error::Mismatch));
+        grant.expected.recipe = sha(b"");
+        assert_eq!(grant.select(req).err(), Some(Error::Mismatch));
+        grant.expected.recipe = sha(b"print source v1");
+        grant.expected.environment.clear();
+        assert_eq!(grant.select(req).err(), Some(Error::Mismatch));
+        grant.expected.environment = sha(b"");
+        grant.policy_revision = "main".into();
+        assert_eq!(grant.select(req).err(), Some(Error::Mismatch));
+    }
+
+    #[test]
+    fn dependency_bytes_and_t202_component_keys_are_separate() {
+        for stale_key in [false, true] {
+            let (plan, mut fixture) = Fixture::new(GOOD);
+            let mut plan: Value = serde_json::from_slice(&plan).unwrap();
+            let mut build = plan["required_checks"][0].clone();
+            build["check_id"] = json!("build");
+            plan["required_checks"].as_array_mut().unwrap().push(build);
+            let grant = &mut fixture.grant;
+            let component = if stale_key { "stale" } else { "current" };
+            grant.dependencies.insert("build".into(), sha(component.as_bytes()));
+            grant.expected.dependencies = sha(b"prerequisite bytes");
+            let selected = &mut plan["required_checks"][0];
+            selected["dependencies"] = json!(["build"]);
+            let fingerprint = sha(&serde_json::to_vec(&grant.expected).unwrap());
+            selected["input_fingerprint"] = json!(fingerprint);
+            let raw = serde_json::to_vec(&plan).unwrap();
+            grant.run.plan_binding = binding("one", "fixture", &raw);
+            fixture.alter = |c| {
+                c.dependencies.insert("build".into(), sha(b"current"));
+                c.actual.dependencies = b"prerequisite bytes".to_vec();
+            };
+            let mut pilot = fixture.pilot();
+            let receipt = pilot.execute(request(&raw));
+            if stale_key {
+                assert_eq!(receipt.err(), Some(Error::Mismatch));
+            } else {
+                let pending = receipt.unwrap();
+                let original = pending.result().to_vec();
+                pending.handoff(&original, |bytes, evidence| {
+                    let result: Value = serde_json::from_slice(bytes).unwrap();
+                    assert_eq!(result["actual_inputs"]["dependencies"], sha(b"prerequisite bytes"));
+                    assert_eq!(evidence.dependencies["build"], sha(b"current"));
+                }).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn reject_misattribution_and_each_changed_measurement() {
+        let changes: &[fn(&mut Completion)] = &[
+            |c| c.run.project.push('x'),
+            |c| c.run.trust_domain.push('x'),
+            |c| c.run.challenge[0] ^= 1,
+            |c| c.run.executor.push('x'),
+            |c| c.run.run_id.push('x'),
+            |c| c.run.plan_binding.push('x'),
+            |c| c.run.platform.push('x'),
+            |c| c.run.recipe_version.push('x'),
+            |c| c.policy.push(0),
+            |c| c.actual.source_tree.push(0),
+            |c| c.actual.dependencies.push(0),
+            |c| c.actual.environment.push(0),
+            |c| c.actual.toolchain.push(0),
+            |c| c.actual.flags.push(0),
+            |c| c.actual.recipe.push(0),
+            |c| {
+                c.dependencies.insert("build".into(), sha(b"wrong component"));
+            },
+        ];
+        for &change in changes {
+            let (plan, mut fixture) = Fixture::new(GOOD);
+            fixture.alter = change;
+            let mut pilot = fixture.pilot();
+            assert_eq!(pilot.execute(request(&plan)).err(), Some(Error::Mismatch));
+            assert_eq!(pilot.execute(request(&plan)).err(), Some(Error::Replay));
+        }
+    }
+
+    #[test]
+    fn interruption_and_changed_grants_burn_the_attempt() {
+        for case in 0..3 {
+            let (plan, mut fixture) = Fixture::new(GOOD);
+            let error = match case {
+                0 => {
+                    fixture.interrupt = true;
+                    Error::Interrupted
+                }
+                1 => {
+                    fixture.alter = |c| c.status = ExitStatus::from_raw(9);
+                    Error::Interrupted
+                }
+                _ => {
+                    fixture.move_head = true;
+                    Error::Stale
+                }
+            };
+            let mut pilot = fixture.pilot();
+            assert_eq!(pilot.execute(request(&plan)).err(), Some(error));
+            let (_, mut fresh) = Fixture::new(GOOD);
+            fresh.grant.run.run_id = "second".into();
+            pilot.host = Some(Box::new(fresh));
+            assert_eq!(pilot.execute(request(&plan)).err(), Some(Error::Replay));
+            let (_, mut fresh) = Fixture::new(GOOD);
+            fresh.grant.run.challenge = [18; 32];
+            pilot.host = Some(Box::new(fresh));
+            assert_eq!(pilot.execute(request(&plan)).err(), Some(Error::Replay));
+        }
+    }
+
+    #[test]
+    fn stale_before_launch_or_at_delivery_and_revoked() {
+        let (plan, fixture) = Fixture::new(GOOD);
+        let clock = fixture.clock.clone();
+        let mut pilot = fixture.pilot();
+        for time in [START - 1, START + 60_000] {
+            clock.set(time);
+            assert_eq!(pilot.execute(request(&plan)).err(), Some(Error::Stale));
+        }
+        assert!(pilot.challenges.is_empty());
+        for time in [START + 11, START + 60_000] {
+            let (plan, fixture) = Fixture::new(GOOD);
+            let clock = fixture.clock.clone();
+            let mut pilot = fixture.pilot();
+            let pending = pilot.execute(request(&plan)).unwrap();
+            let original = pending.result().to_vec();
+            clock.set(time);
+            assert_eq!(pending.handoff(&original, |_, _| ()), Err(Error::Stale));
+        }
+        let (plan, fixture) = Fixture::new(GOOD);
+        let revoked = fixture.revoked.clone();
+        let mut pilot = fixture.pilot();
+        let pending = pilot.execute(request(&plan)).unwrap();
+        let original = pending.result().to_vec();
+        revoked.set(true);
+        assert_eq!(pending.handoff(&original, |_, _| ()), Err(Error::Unavailable));
+    }
+
+    #[test]
+    fn reject_wrong_missing_duplicate_or_modified_captures() {
+        let changes: &[fn(&mut Completion)] = &[
+            |c| c.artifacts.clear(),
+            |c| c.artifacts[0].0.push('x'),
+            |c| c.artifacts.push(c.artifacts[0].clone()),
+            |c| c.artifacts[0].1[0] ^= 1,
+            |c| c.log.push(0),
+        ];
+        for &change in changes {
+            let (plan, mut fixture) = Fixture::new(GOOD);
+            fixture.alter = change;
+            assert_eq!(fixture.pilot().execute(request(&plan)).err(), Some(Error::Corrupt));
+        }
+        let mutations: &[fn(&mut Storage)] = &[
+            |s| s.log[0] ^= 1,
+            |s| s.out[0] ^= 1,
+            |s| s.out.clear(),
+            |s| s.out.push(0),
+        ];
+        for &mutate in mutations {
+            let (plan, fixture) = Fixture::new(GOOD);
+            let store = fixture.store.clone();
+            let mut pilot = fixture.pilot();
+            let pending = pilot.execute(request(&plan)).unwrap();
+            let original = pending.result().to_vec();
+            mutate(&mut store.borrow_mut());
+            assert_eq!(pending.handoff(&original, |_, _| ()), Err(Error::Corrupt));
+        }
+    }
+
+    #[test]
+    fn bounds_and_utc_edges() {
+        assert_eq!(utc(0).unwrap(), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc(951_782_400_001).unwrap(), "2000-02-29T00:00:00.001Z");
+        assert_eq!(utc(4_102_444_799_999).unwrap(), "2099-12-31T23:59:59.999Z");
+        assert_eq!(utc(4_102_444_800_000), Err(Error::Limit));
+        let mut budget = 2;
+        assert_eq!(Blob::capture(b"abc", &mut budget).err(), Some(Error::Limit));
+        let (plan, fixture) = Fixture::new(GOOD);
+        let mut pilot = fixture.pilot();
+        let oversized = vec![0; DOCUMENT + 1];
+        assert_eq!(pilot.execute(request(&oversized)).err(), Some(Error::Limit));
+        pilot.challenges = (0..RUNS).map(|i| {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            id
+        }).collect();
+        assert_eq!(pilot.execute(request(&plan)).err(), Some(Error::Limit));
     }
 }
