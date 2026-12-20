@@ -1,5 +1,5 @@
 //! Observation-only integration. FIFO and all verification gates remain authoritative.
-//! Snapshot generation uses no store, IPC, worker handles or cross-snapshot state.
+//! Snapshot generation uses no persistent store, IPC, worker handles or cross-snapshot state.
 //! `DiscoveryReplay` holds private, caller-owned refresh history separately.
 //! `catalog::page` plans at most 16 entries in canonical project order.
 //!
@@ -8,7 +8,8 @@
 //! summary in mixed-project.snapshot.json, the separate comparison windows
 //! in verification.snapshot.json and the complete scheduling replay in
 //! scheduling.snapshot.json. Job, device and provider aliases in the latter
-//! are scoped to one scheduling report.
+//! are scoped to one scheduling report. See evidence.snapshot.json for
+//! blocked and unknown T202 evidence using T199's two-check mock plan.
 //! The host may omit any optional observations. Budget per project is 64 KiB
 //! for T203 and 16 reasons per list. A replay accepts up to 256 jobs, 256 leases,
 //! 256 pressure samples, 32 devices and 32 providers. Keys are at most 128 bytes.
@@ -23,6 +24,7 @@
 //! - T206 verification and scheduling dashboard and types.ts 221b7d4cf9172dba6b2396f0384edb2fd66994f7
 //! - T207 resources.rs 8752971de089cec401746afddf6a2886ea6e9464
 
+mod assessment;
 mod bridge;
 pub mod catalog;
 mod comparisons;
@@ -36,6 +38,7 @@ pub mod resources;
 mod scheduler;
 mod scheduling;
 
+pub use assessment::{EvidenceReplay, EvidenceSource};
 pub use bridge::{snapshot, DiscoveryReplay, OptimizationSnapshot};
 pub use discovery::Refresh;
 // Only the input vocabulary is shared. Decisions and raw audits stay private.
@@ -84,6 +87,9 @@ pub struct Project<'a> {
     /// Independent host assessment under T199. Never inferred from metric rows,
     /// self-reported results, scheduling eligibility or repository files.
     pub evidence: Option<EvidenceHealth>,
+    /// A current v1 replay takes precedence over the summary above, including
+    /// on malformed or untrusted input. Omit it to restore summary-only display.
+    pub evidence_replay: Option<EvidenceReplay<'a>>,
     /// T203 request for this project only, with observed baseline and recent
     /// candidate windows. Serialize with unique keys. The host authenticates
     /// provenance and model confirmations. Verification v1 exchanges are

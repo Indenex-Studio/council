@@ -11,6 +11,9 @@
 //! rollback" passes explicitly. It expects the summary without detail tables.
 //! verification.snapshot.json exercises T203 and one shared T207 sample.
 
+#[path = "evidence_tests.rs"]
+mod evidence_tests;
+
 use super::*;
 use serde_json::{json, Value};
 
@@ -128,6 +131,7 @@ fn mixed_project_replay_matches_t206_fixture_and_rolls_back() {
             queue_reasons: Some(&[Reason::Dependencies]),
             bottlenecks: Some(&[]),
             evidence: Some(EvidenceHealth::Partial),
+            evidence_replay: None,
             observed_metrics: Some(&metrics),
         },
         Project {

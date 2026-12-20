@@ -1,0 +1,38 @@
+{
+  "captured_at_ms": 1797676200000,
+  "devices": null,
+  "freshness": "fresh",
+  "projects": [
+    {
+      "bottlenecks": null,
+      "cohort": null,
+      "evidence": {
+        "health": "partial",
+        "detail": "Blocked · Authenticated required check failed"
+      },
+      "project_id": "project-7",
+      "project_name": "Project 7",
+      "queue_reasons": null,
+      "queued": null,
+      "recent": null,
+      "recommendations": null,
+      "running": null
+    },
+    {
+      "bottlenecks": null,
+      "cohort": null,
+      "evidence": {
+        "health": "unknown",
+        "detail": "Unknown evidence or trust · Verification required"
+      },
+      "project_id": "project-12",
+      "project_name": "Project 12",
+      "queue_reasons": null,
+      "queued": null,
+      "recent": null,
+      "recommendations": null,
+      "running": null
+    }
+  ],
+  "providers": null
+}

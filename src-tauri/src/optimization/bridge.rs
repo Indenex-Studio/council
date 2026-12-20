@@ -126,14 +126,8 @@ struct ProjectDiagnostics {
     bottlenecks: Option<Vec<Reason>>,
     recent: Option<Throughput>,
     cohort: Option<Throughput>,
-    evidence: Option<Evidence>,
+    evidence: Option<assessment::Evidence>,
     recommendations: Option<Vec<Recommendation>>,
-}
-
-#[derive(Serialize)]
-struct Evidence {
-    health: EvidenceHealth,
-    detail: (), // No free-form evidence or check names.
 }
 
 #[derive(Serialize)]
@@ -194,6 +188,7 @@ pub fn snapshot(host: &Host<'_>) -> Option<OptimizationSnapshot> {
         return None;
     }
     let captured_at_ms = timestamp(host, host.captured_at_ms);
+    let freshness = freshness(host, captured_at_ms);
     let report = host
         .simulation
         .as_ref()
@@ -212,14 +207,14 @@ pub fn snapshot(host: &Host<'_>) -> Option<OptimizationSnapshot> {
                 bottlenecks: reasons(p.bottlenecks),
                 recent,
                 cohort,
-                evidence: p.evidence.map(|health| Evidence { health, detail: () }),
+                evidence: assessment::observe(p, host.now_ms, freshness == "fresh"),
                 recommendations: report.as_ref().map(|r| proposals(r, p.key)),
             }
         })
         .collect();
     Some(OptimizationSnapshot {
         captured_at_ms,
-        freshness: freshness(host, captured_at_ms),
+        freshness,
         projects,
         devices: devices(host),
         verification: comparisons::verification(host),
