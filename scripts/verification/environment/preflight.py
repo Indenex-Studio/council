@@ -35,6 +35,10 @@ VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?"
 class Blocked(Exception):
     """Only fixed diagnostic codes may leave the preflight."""
 
+    def __init__(self, reason, *, tool=None):
+        super().__init__(reason)
+        self.tool = tool
+
 
 def require(condition, code):
     if not condition:
@@ -231,9 +235,13 @@ def environment(kind, workspace, pins, profile_path):
             and len(flags) == len(set(flags))
             and REQUIRED[kind] <= set(flags) <= REQUIRED[kind] | OPTIONAL[kind], "invalid_flags")
     tools = profile["tools"]
-    require(isinstance(tools, dict) and tools.keys() == TOOLS[kind], "invalid_tools")
-    for name in sorted(tools):
-        verify_tool(tools[name], workspace, archives)
+    require(isinstance(tools, dict) and tools.keys() <= TOOLS[kind], "invalid_tools")
+    for name in sorted(TOOLS[kind]):
+        try:
+            require(name in tools, "missing_tool")
+            verify_tool(tools[name], workspace, archives)
+        except Blocked as error:
+            raise Blocked(str(error), tool=name) from None
     encoded = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(b"council/offline-archives/v1\0" + encoded).hexdigest(), archives
 
@@ -256,7 +264,8 @@ class Batch:
     def prepare(self, kind, workspace, profile_path=None, *, details=False):
         previous_key, previous, identities = self._fingerprint, self.inputs, self._identities
         self._clear()
-        report = {"eligible": False, "kind": kind, "verified_bytes": 0, "reused_bytes": 0}
+        report = {"eligible": False, "kind": kind, "scope": "registry_archives",
+                  "verified_bytes": 0, "reused_bytes": 0}
         try:
             workspace = absolute(workspace)
             pins, refs = inventory(kind, workspace)
@@ -302,6 +311,8 @@ class Batch:
                 report["eligible"] = True
         except Blocked as error:
             report["reason"] = str(error)
+            if error.tool:
+                report["tool"] = error.tool
         except (ValueError, TypeError, RecursionError, OSError):
             report["reason"] = "invalid_profile"
         return report

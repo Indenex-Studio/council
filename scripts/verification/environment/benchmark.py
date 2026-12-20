@@ -105,10 +105,26 @@ def benchmark(root, kind):
             elif (report["fingerprint"] != fingerprint or batch.inputs.keys() != cold.keys()
                   or any(batch.inputs[key] is not value for key, value in cold.items())):
                 raise RuntimeError("warm pass failed to reuse the verified bytes")
+    # Fail a warm request, then a fresh request. Neither may expose a partial set.
+    _, refs = preflight.inventory(kind, workspace)
+    sample = root / "archives" / next(iter(refs)).relative
+    failures = {}
+    for reason in ("corrupt_archive", "missing_archive"):
+        if reason == "corrupt_archive":
+            sample.chmod(0o644)
+            sample.write_bytes(b"!" * size)
+            sample.chmod(0o444)
+        else:
+            sample.rename(root / "absent")
+        start = perf_counter_ns()
+        result = batch.prepare(kind, workspace, profile)
+        failures[reason] = round((perf_counter_ns() - start) / 1e6, 3)
+        if result["eligible"] or result.get("reason") != reason or batch.inputs:
+            raise RuntimeError("failed to block " + reason)
     return {
         "pairs": len(timings["cold"]), "references": references, "unique": 2,
         "cold_verified_bytes": 2 * size, "warm_reused_bytes": 2 * size,
-        "warm_verified_bytes": 0,
+        "warm_verified_bytes": 0, "blocked_ms": failures,
         "median_ms": {phase: round(median(times), 3) for phase, times in timings.items()},
     }
 
