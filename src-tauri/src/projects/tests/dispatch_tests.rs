@@ -132,7 +132,7 @@ async fn followup_rechecks_route_after_claim_and_respects_planner_hold() {
     assert!(!dir.path().join("calls").exists() && !dir.path().join("launches").exists());
 }
 
-async fn retarget_at(root: &Path, st: &AppState, project: &str, path_only: bool) {
+async fn wait_for_fake(root: &Path) {
     tokio::time::timeout(Duration::from_secs(8), async {
         while !root.join("waiting").exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -140,6 +140,104 @@ async fn retarget_at(root: &Path, st: &AppState, project: &str, path_only: bool)
     })
     .await
     .expect("missing fake CLI barrier");
+}
+
+async fn wait_for_stop(st: &AppState, id: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while is_running(st, id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("cloud monitor did not stop");
+    assert_eq!(st.store.thread(id).unwrap().status, "stopped");
+}
+
+#[tokio::test]
+async fn stop_during_initial_help_never_rearms_creation() {
+    let (dir, st, sink, project) = web_fixture();
+    let root = dir.path();
+    fake_launcher(root);
+    fs::write(root.join("pause"), "exec --help").unwrap();
+    let account = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+    let t = st.store.insert_thread(&project.id, "Worker", "task", "codex", &account.id,
+        None, "edit_in_worktree", "user", "worker", true).unwrap();
+    st.store.reserve_branch(&t.id, &project, "codex/work", "main").unwrap();
+    st.store.set_thread_cloud(&t.id, Some("frozen"), "codex/work", "main").unwrap();
+    st.store.set_thread_started(&t.id).unwrap();
+    let launch = worker::CloudLaunch {
+        program: root.join("fake"), account, cwd: root.to_owned(), env: Some("frozen".into()), model: None,
+    };
+    worker::spawn_cloud(st.clone(), sink, t.id.clone(), t.generation, launch,
+        Some("Do the thing".into()), true).await.unwrap();
+    wait_for_fake(root).await;
+    stop(&st, &t.id).await.unwrap();
+    fs::write(root.join("release"), "").unwrap();
+    wait_for_stop(&st, &t.id).await;
+    assert!(!root.join("launches").exists());
+    assert!(st.store.thread(&t.id).unwrap().session_id.is_none());
+    assert!(st.store.begin_cloud_dispatch(&t.id).is_err());
+    assert!(st.store.claim_cloud_queue(&t.id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn stop_before_and_after_cloud_prompt_spawn() {
+    for phase in ["exec resume --help", "claim", "retry", "exec resume"] {
+        let (dir, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+        let root = dir.path();
+        fake_launcher(root);
+        fs::write(root.join("pause"), phase).unwrap();
+        let launch = worker::CloudLaunch {
+            program: root.join("fake"),
+            account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
+            cwd: root.to_owned(), env: None, model: None,
+        };
+        let state = st.clone();
+        let id = t.id.clone();
+        let calls = root.join("calls");
+        let barrier: Sink = Arc::new(move |_, event| {
+            if event["kind"] == "item_updated" && event["item"]["status"] == "cloud_sending" {
+                assert_ne!(phase, "exec resume --help", "claimed a stopped follow-up");
+                if phase == "claim" || (phase == "retry" && calls.exists()) {
+                    // Desktop and Remote use this generation-checked sender.
+                    state.workers.try_lock().unwrap()[&id]
+                        .send_for_generation(event["generation"].as_i64().unwrap(), Cmd::Stop).unwrap();
+                }
+            }
+        });
+        worker::spawn_cloud(st.clone(), barrier, t.id.clone(), t.generation, launch, None, false).await.unwrap();
+        // Queue a second wake ahead of Stop. Neither prompt may be lost.
+        let prompt = if phase == "retry" { "busy" } else { "head" };
+        for text in [prompt, "tail"] {
+            send(st.clone(), sink.clone(), &t.id, text, "Council").await.unwrap();
+        }
+        if phase.starts_with("exec") {
+            wait_for_fake(root).await;
+            stop(&st, &t.id).await.unwrap();
+            if phase == "exec resume --help" {
+                fs::write(root.join("release"), "").unwrap();
+            }
+        }
+        wait_for_stop(&st, &t.id).await;
+        let (expected_calls, head) = match phase {
+            "exec resume" => ("head\n", "cloud_uncertain"),
+            "retry" => ("busy\n", "cloud_rejected"),
+            _ => ("", "cloud_pending"),
+        };
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap_or_default(), expected_calls);
+        let db = root.join("stopped.sqlite");
+        st.store.snapshot_to(&db).unwrap();
+        for _ in 0..2 {
+            let reopened = Store::open(&db).unwrap();
+            reopened.mark_threads_interrupted().unwrap();
+            let rows = reopened.items(&t.id, None).unwrap();
+            let queue = rows.iter().filter(|i| i.kind == "user")
+                .map(|i| (i.text.as_str(), i.status.as_deref())).collect::<Vec<_>>();
+            assert_eq!(queue, [(prompt, Some(head)), ("tail", Some("cloud_pending"))], "{phase}");
+        }
+    }
+}
+
+async fn retarget_at(root: &Path, st: &AppState, project: &str, path_only: bool) {
+    wait_for_fake(root).await;
     let mut input = project_input(&st.store.project(project).unwrap());
     if path_only {
         input.repo_path = Some(root.join("another").display().to_string());

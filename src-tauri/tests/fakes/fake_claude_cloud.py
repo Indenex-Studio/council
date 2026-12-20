@@ -2,17 +2,16 @@
 import sys, pathlib, subprocess, os, json
 root=pathlib.Path(__file__).parent
 a=sys.argv[1:]
-if a in (['exec','--help'], ['exec','resume','--help']):
-    print('--cloud --json')
-    sys.exit(0)
-if a[:2]==['exec','resume']:
+probe = a in (['exec','--help'], ['exec','resume','--help'])
+if not probe and a[:2]==['exec','resume']:
     with (root/'calls').open('a') as log:
         print(a[-1],file=log)
 if a[0]=='issue' or a[:2]==['label','create']:
     with (root/'writes').open('a') as log:
         print(' '.join(a[:2]),a[a.index('--repo')+1],file=log)
-# Deterministic barriers for replacing an approval during a provider operation.
-if (root/'pause').is_file() and (root/'pause').read_text() == ' '.join(a[:2]):
+# Pause help separately from a prompt that has reached the transport.
+phase = ' '.join(a if probe else a[:2])
+if (root/'pause').is_file() and (root/'pause').read_text() == phase:
     import time
     (root/'waiting').touch()
     for _ in range(1000):
@@ -21,6 +20,9 @@ if (root/'pause').is_file() and (root/'pause').read_text() == ' '.join(a[:2]):
         time.sleep(.01)
     else:
         sys.exit('test barrier timed out')
+if probe:
+    print('--cloud --json')
+    sys.exit(0)
 git=lambda *args: subprocess.check_output(['git',*args],text=True).strip()
 if a[:2]==['exec','resume']:
     assert a[-2]=='cloud-thread-1'
