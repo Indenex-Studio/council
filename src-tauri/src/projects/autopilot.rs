@@ -732,6 +732,21 @@ fn orphan_reviewer(st: &AppState, t: &Thread, head: &str) -> Result<Option<Strin
 /// A reviewer's turn ended. With a verdict it is done; without one it gets one reminder.
 async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: &str) {
     let Ok(items) = st.store.items(target, None) else { return };
+    // Retiring a silent reviewer stops it before marking it done, so a heartbeat pass can find it
+    // "stopped" in between. That is not a restart cutting the review off: never resume it. Wait
+    // while the retirement runs; finish one that an exit cut off or that failed.
+    let silent = history(st, &r.id).ok().and_then(|h| h.into_iter().find(|c| c.action == "silent"));
+    if let (Some(c), "stopped") = (&silent, r.status.as_str()) {
+        let running = !c.completed && c.live(now_ms());
+        if running || (!c.completed && !claim(st, &r.id, "", "silent", None).unwrap_or(false)) {
+            return;
+        }
+        if super::mark_done(st, sink, &r.id).await.is_ok() {
+            complete(st, &r.id, "", "silent");
+            Box::pin(advance(st, sink, target)).await;
+        }
+        return;
+    }
     if r.status == "stopped" && !verdicts(&items).iter().any(|v| v.by_thread == r.id) {
         // A restart cut the review off: continue it once instead of counting it as silent.
         if claim(st, &r.id, "", "resume", None).unwrap_or(false) {

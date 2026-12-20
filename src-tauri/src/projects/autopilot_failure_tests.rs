@@ -434,6 +434,39 @@ async fn a_silent_reviewer_is_reminded_then_replaced_by_another_account() {
     r.assert_everything_kept();
 }
 
+/// Council exited after its retirement of a silent reviewer stopped the reviewer, but before it
+/// was marked done. After the restart, Council finishes the retirement instead of resuming the
+/// review, and the worker gets its replacement reviewer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_reviewer_cut_off_mid_retirement_is_retired_not_resumed() {
+    let mut r = rig(3, 2);
+    let a = r.spawn("Parser", "Implement the parser.", &[]).await;
+    let first = until("the first reviewer", LIMIT, || r.reviewers_of(&a).into_iter().find(|t| t.status == "working")).await;
+    // Its reminder went unanswered and the retirement step began (stale now: Council exited).
+    let cut_off = crate::store::now_ms() - 6 * 60_000;
+    r.st()
+        .store
+        .conn()
+        .execute(
+            "INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,'','remind',?2,1),(?1,'','silent',?2,0)",
+            rusqlite::params![first.id, cut_off],
+        )
+        .unwrap();
+    stop(r.st(), &first.id).await.unwrap();
+    until("the reviewer to stop", LIMIT, || (r.status(&first.id) == "stopped").then_some(())).await;
+
+    let log = Mutex::new(vec![]);
+    r.drive("the parser to be done", true, &mut pass, &log, |r| r.status(&a) == "done").await;
+    assert_eq!(r.status(&first.id), "done", "the retirement finished");
+    let actions = r.actions(&first.id);
+    assert!(!actions.contains(&"resume".to_string()), "a retiring reviewer is never resumed: {actions:?}");
+    assert_eq!(r.reviewers_of(&a).len(), 2, "one replacement, no more");
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_ne!(log[0].account, first.account_id.clone().unwrap_or_default(), "the replacement used another account");
+    r.assert_everything_kept();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reviewer_that_crashes_is_replaced_on_the_next_reconcile() {
     let mut r = rig(3, 2);
