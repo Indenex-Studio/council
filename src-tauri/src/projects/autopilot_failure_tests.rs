@@ -221,7 +221,7 @@ impl Rig {
     }
 
     fn actions(&self, id: &str) -> Vec<String> {
-        autopilot::history(self.st(), id).unwrap().into_iter().map(|(_, a, _)| a).collect()
+        autopilot::history(self.st(), id).unwrap().into_iter().map(|c| c.action).collect()
     }
 
     /// The owner's Everything setting, unchanged.
