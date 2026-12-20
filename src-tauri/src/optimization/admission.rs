@@ -59,6 +59,39 @@ pub(super) fn revision(t: &Thread, facts: &Value) -> String {
     format!("{:x}", Sha256::digest(input.to_string().as_bytes()))
 }
 
+/// Cloud overflow: the moved worker's queue entry follows its new runner, in
+/// the store's transaction. Work that was never enrolled has nothing to move.
+pub(crate) fn reassign_in(tx: &rusqlite::Transaction<'_>, moved: &Thread, facts: &Value) -> Result<()> {
+    let installed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='optimization_work_queue')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !installed {
+        return Ok(());
+    }
+    queue::reassign_in(
+        tx,
+        &moved.project_id,
+        &moved.id,
+        moved.account_id.as_deref().context("Missing owner")?,
+        &revision(moved, facts),
+        &moved.backend,
+    )
+}
+
+/// The current durable queue entry of one worker, if it is enrolled.
+pub(crate) fn entry(store: &Store, project: &str, id: &str) -> Result<Option<Entry>> {
+    if !store.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='optimization_work_queue')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    queue::lookup(&store.conn(), project, id)
+}
+
 fn enrolled(store: &Store, project: &str, id: &str) -> Result<bool> {
     Ok(queue::lookup(&store.conn(), project, id)?.is_some())
 }
@@ -496,6 +529,23 @@ fn admit(st: &AppState, t: &Thread, selected: Option<&Entry>, probe: bool) -> Re
         queue::reconcile(&mut store.conn(), &attempt, Observation::AbandonedUnsent)?;
     }
     prepared
+}
+
+/// Registration refused a claimed worker before anything launched (another start took its
+/// slot). Return its reservation to the queue so the next slot release can start it.
+pub(crate) fn never_launched(st: &AppState, t: &Thread) -> Result<()> {
+    if st.settings().heartbeat_minutes == 0 {
+        return Ok(());
+    }
+    let mut c = st.store.conn();
+    let Some(entry) = queue::lookup(&c, &t.project_id, &t.id)? else {
+        return Ok(());
+    };
+    let current = Store::thread_in(&c, &t.id)?;
+    if entry.phase == Phase::Uncertain && current.status == "queued" && current.generation == t.generation {
+        queue::reconcile(&mut c, &entry.attempt(), Observation::NeverLaunched)?;
+    }
+    Ok(())
 }
 
 /// Release reservations left by workers that older versions deleted. Runs

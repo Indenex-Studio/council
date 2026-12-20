@@ -10,6 +10,7 @@ mod hold_acknowledgement;
 
 mod prerequisites;
 mod reservation_release;
+mod throughput;
 mod review_delivery;
 
 fn host(root: &Path) -> (Arc<AppState>, [String; 2], Account) {
@@ -339,10 +340,9 @@ async fn heartbeat_continues_past_held_page() {
         );
         assert!(st.workers.lock().await.is_empty());
     }
-    // An ordinary release always checks the oldest waiters first.
+    // An ordinary release starts from the oldest waiters and reads on past
+    // held pages, so ready work never waits for the heartbeat cursor.
     coordinator::start_queued(&st, &st.sink()).await;
-    assert_eq!(st.store.thread(&id).unwrap().status, "queued");
-    heartbeat::tick(&st, &st.sink(), crate::store::now_ms(), false).await;
     wait_session(&st, &id, "claude-session").await;
     assert_eq!(st.store.queued_threads().unwrap().len(), 64);
     assert!(st.codex_worker_env.lock().await.is_none());
