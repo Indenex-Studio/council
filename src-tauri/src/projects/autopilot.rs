@@ -426,7 +426,9 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
     let facts = crate::orchestration::dispatch::facts(&st.store, &t.id).unwrap_or(Value::Null);
     let correction_limit = facts["max_retries"].as_u64().map(|n| n as u32).unwrap_or(DEFAULT_CORRECTIONS);
     let critical = crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(false);
-    let resumes = |at_head: bool| done.iter().filter(|c| c.action.starts_with("resume:") && (!at_head || c.sha == head) && c.live(now)).count() as u32;
+    // Only finished resumes count. An attempt cut off by an exit keeps its number, so the next pass
+    // waits for it (while it may still be running) and then takes over the same claim.
+    let resumes = |at_head: bool| done.iter().filter(|c| c.action.starts_with("resume:") && (!at_head || c.sha == head) && c.completed).count() as u32;
     let last_resume = done.iter().filter(|c| c.action.starts_with("resume:")).map(|c| c.created_at).max().unwrap_or(0);
     Ok(Facts {
         idle,
@@ -1050,6 +1052,20 @@ mod tests {
         assert!(crashed(&t, 1_000_000 + 60_000, 1_000_000 + RESUME_WINDOW_MS + 1), "a resume sequence under way continues");
         t.status = "stopped".into();
         assert!(!crashed(&t, 0, 1_000_000), "a stopped worker is never resumed");
+    }
+
+    #[test]
+    fn a_resume_cut_off_by_an_exit_keeps_its_attempt_number() {
+        let st = state();
+        assert!(claim(&st, "w", "h", "resume:1", None).unwrap());
+        // Council exits before the restart: the attempt isn't spent, and nobody takes a second one.
+        let counted = |st: &AppState| history(st, "w").unwrap().iter().filter(|c| c.action.starts_with("resume:") && c.completed).count();
+        assert_eq!(counted(&st), 0);
+        assert!(!claim(&st, "w", "h", "resume:1", None).unwrap(), "a recent claim may still be running");
+        st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-?1", [STALE_CLAIM_MS + 1]).unwrap();
+        assert!(claim(&st, "w", "h", "resume:1", None).unwrap(), "then the same attempt is taken over");
+        complete(&st, "w", "h", "resume:1");
+        assert_eq!(counted(&st), 1);
     }
 
     #[test]
