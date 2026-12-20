@@ -91,8 +91,33 @@ pub struct ProjectInput {
     pub board: Option<String>,
 }
 
+/// Only timestamps and Council-defined labels. Never store CLI diagnostics here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CloudMonitor {
+    pub state: String,
+    pub since: i64,
+    pub last_event: Option<i64>,
+    pub last_activity: Option<i64>,
+    pub activity: Option<String>,
+    pub last_busy: Option<i64>,
+    pub last_check: Option<i64>,
+    pub transport_error: Option<i64>,
+    pub warned: bool,
+    pub disconnected: bool,
+}
+
+impl CloudMonitor {
+    /// Only an observed provider item counts. Neither a local check nor an
+    /// active-turn rejection establishes when the task last made progress.
+    pub fn progress_age_minutes(&self, now: i64) -> Option<i64> {
+        self.last_activity.filter(|&at| at > 0 && at <= now).map(|at| (now - at) / 60_000)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Thread {
+    pub cloud_monitor: Option<CloudMonitor>,
     pub id: String,
     pub project_id: String,
     pub number: i64,
@@ -140,6 +165,87 @@ pub struct Item {
     #[serde(rename = "ref")]
     pub ref_: Option<String>,
     pub created_at: i64,
+}
+
+// The timeline row is also the durable outbox entry. Never reconstruct the
+// queue from user text, timestamps, or messages from before this feature.
+const CLOUD_OPEN: &str = "kind='user' AND status IN ('cloud_pending','cloud_queued','cloud_sending','cloud_retry','cloud_rejected','cloud_uncertain')";
+
+// Shared by the v24 reconciliation and the atomic launch claim. T191's
+// native reservations have no started_at yet. A legacy start stamp is
+// permitted only for Codex, after the v23 classifier established provenance.
+pub(super) const UNSENT_LAUNCH: &str = "
+    kind='worker' AND generation=0 AND session_id IS NULL AND error IS NULL
+    AND visual=0 AND cloud_monitor IS NULL
+    AND (backend='codex' OR (backend='claude' AND started_at IS NULL))
+    AND profile IN ('edit_in_worktree','edit_and_push')
+    AND length(trim(branch))>0 AND length(trim(base))>0
+    AND length(trim(account_id))>0 AND length(trim(reserved_repo))>0
+    AND NOT EXISTS (SELECT 1 FROM events e WHERE e.owner_kind='thread' AND e.owner_id=threads.id)
+    AND NOT EXISTS (SELECT 1 FROM thread_items i WHERE i.thread_id=threads.id
+        AND (i.kind IN ('assistant','tool') OR (i.kind='user' AND i.status GLOB 'cloud_*')))";
+
+impl Store {
+    pub(crate) fn cloud_head(&self, thread: &str) -> Result<Option<Item>> {
+        Ok(self.conn().query_row(
+            &format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND {CLOUD_OPEN} ORDER BY rowid LIMIT 1"),
+            [thread], item_row,
+        ).optional()?)
+    }
+
+    pub(crate) fn enqueue_codex_followup(&self, t: &Thread, label: &str, text: &str) -> Result<Item> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let c = self.conn();
+        let data = serde_json::json!({"session": t.session_id, "account": t.account_id, "env": t.cloud_env});
+        if c.execute(
+            "INSERT INTO thread_items(id,thread_id,kind,label,text,data,status,created_at)
+             SELECT ?1,id,'user',?2,?3,?4,CASE WHEN EXISTS (
+                 SELECT 1 FROM thread_items WHERE thread_id=?5 AND kind='user'
+                 AND status IN ('cloud_pending','cloud_rejected','cloud_uncertain'))
+                 THEN 'cloud_pending' ELSE 'cloud_queued' END,?6
+             FROM threads WHERE id=?5 AND generation=?7 AND cloud=1 AND backend='codex'
+               AND cloud_phase='sent' AND length(trim(session_id))>0
+               AND session_id=?8 AND account_id=?9 AND cloud_env IS ?10 AND status!='done'",
+            params![id, label, text, data.to_string(), t.id, now_ms(), t.generation, t.session_id, t.account_id, t.cloud_env],
+        )? != 1 {
+            bail!("The cloud worker changed. Refresh before sending.");
+        }
+        Ok(c.query_row(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE id=?1"), [id], item_row)?)
+    }
+
+    // Compare and swap the oldest unresolved item only. Bind recovery to
+    // the original remote task even when the local generation has changed.
+    pub(crate) fn cloud_transition(&self, thread: &str, generation: i64, id: &str, from: &str, to: &str) -> Result<Item> {
+        let c = self.conn();
+        if c.execute(&format!(
+            "UPDATE thread_items SET status=?1 WHERE id=?2 AND thread_id=?3 AND status=?4
+             AND id=(SELECT id FROM thread_items WHERE thread_id=?3 AND {CLOUD_OPEN} ORDER BY rowid LIMIT 1)
+             AND EXISTS (SELECT 1 FROM threads WHERE id=?3 AND generation=?5 AND cloud=1 AND backend='codex'
+                AND cloud_phase='sent' AND length(trim(session_id))>0 AND status!='done'
+                AND session_id=json_extract(thread_items.data,'$.session')
+                AND account_id=json_extract(thread_items.data,'$.account')
+                AND cloud_env IS json_extract(thread_items.data,'$.env'))"),
+            params![to, id, thread, from, generation],
+        )? != 1 {
+            bail!("Cloud queue or task changed. Check the oldest pending message.");
+        }
+        Ok(c.query_row(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE id=?1"), [id], item_row)?)
+    }
+
+    // A crash between spawn and receipt cannot be distinguished from an
+    // accepted message. A retry timer, in contrast, follows a known rejection.
+    pub(crate) fn pause_cloud(&self, run: Option<(&str, i64)>) -> Result<Vec<Item>> {
+        let c = self.conn();
+        let mut stmt = c.prepare(&format!(
+            "UPDATE thread_items SET status=CASE status
+               WHEN 'cloud_sending' THEN 'cloud_uncertain'
+               WHEN 'cloud_retry' THEN 'cloud_rejected' ELSE 'cloud_pending' END
+             WHERE kind='user' AND status IN ('cloud_sending','cloud_retry','cloud_queued')
+             AND (?1 IS NULL OR (thread_id=?1 AND EXISTS (SELECT 1 FROM threads WHERE id=?1 AND generation=?2)))
+             RETURNING {ITEM_COLS}"))?;
+        let rows = stmt.query_map(params![run.map(|r| r.0), run.map(|r| r.1)], item_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
 }
 
 fn project_row(r: &Row) -> rusqlite::Result<Project> {
@@ -199,9 +305,10 @@ fn thread_row(r: &Row) -> rusqlite::Result<Thread> {
         cloud: r.get(25)?,
         cloud_env: r.get(26)?,
         generation: r.get(27)?,
+        cloud_monitor: r.get::<_, Option<String>>(28)?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
-const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, generation";
+const THREAD_COLS: &str = "id, project_id, number, title, task, backend, account_id, model, profile, status, session_id, worktree_path, branch, base, issue, pr_url, started_at, updated_at, last_activity, created_by, error, plan, extra_allow, kind, visual, cloud, cloud_env, generation, cloud_monitor";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let data: Option<String> = r.get(5)?;
@@ -609,11 +716,26 @@ impl Store {
         let tx = c.transaction()?;
         let t = Self::claim_run(&tx, id, account, generation)?;
         if !t.cloud || t.backend != "codex" { bail!("Expected a Codex cloud worker"); }
+        let prior: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?)",
+            [id], |r| r.get(0))?;
         if create {
+            if generation != 0 || prior { bail!("A Codex cloud launch was already attempted"); }
             Self::consume_dispatch(&tx, id)?;
-        } else if !tx.query_row("SELECT cloud_phase='sent' AND length(coalesce(session_id,''))>0 FROM threads WHERE id=?1",
+        } else if !tx.query_row("SELECT cloud_phase='sent' AND length(trim(coalesce(session_id,'')))>0 FROM threads WHERE id=?1",
             [id], |r| r.get::<_, bool>(0))? {
             bail!("Unconfirmed Codex cloud session");
+        } else if prior {
+            // Reattaching a monitor advances the local generation, but the
+            // provider task and its requested/confirmed model are unchanged.
+            let changed = tx.execute(
+                "UPDATE orchestration_runs SET generation=?1, body=json_set(body,'$.generation',?1)
+                 WHERE id=?2 AND generation=?3 AND account=?4 AND project=?5 AND provider='codex'
+                   AND json_extract(body,'$.generation')=?3 AND json_extract(body,'$.thread_id')=?2
+                   AND json_extract(body,'$.account_id')=?4 AND json_extract(body,'$.provider')='codex'
+                   AND json_extract(body,'$.project_id')=?5",
+                params![t.generation, id, generation, account, t.project_id],
+            )?;
+            if changed != 1 { bail!("Codex cloud run identity changed during restore"); }
         }
         tx.commit()?;
         Ok(t)
@@ -682,6 +804,17 @@ impl Store {
         )? == 1)
     }
 
+    // A local observation must not advance the worker's progress timestamp.
+    pub fn save_cloud_monitor(&self, id: &str, generation: i64, monitor: &CloudMonitor) -> Result<()> {
+        if self.conn().execute(
+            "UPDATE threads SET cloud_monitor=?3 WHERE id=?1 AND generation=?2 AND cloud=1",
+            params![id, generation, serde_json::to_string(monitor)?],
+        )? != 1 {
+            bail!("Cloud worker changed during monitoring");
+        }
+        Ok(())
+    }
+
     pub fn set_run_field(&self, id: &str, generation: i64, field: &str, value: &str) -> Result<bool> {
         let col = match field {
             "session_id" => "session_id",
@@ -703,7 +836,7 @@ impl Store {
     }
     /// Publish the reservation, first message and queue entry together.
     /// Neither launcher may run until claim_cloud_queue wins the status change.
-    pub(crate) fn queue_cloud(
+    pub(crate) fn queue_cloud_launch(
         &self,
         t: &Thread,
         project: &Project,
@@ -760,12 +893,11 @@ impl Store {
         let mut c = self.conn();
         let tx = c.transaction()?;
         let changed = tx.execute(
-            "UPDATE threads SET status='starting', started_at=?2, updated_at=?2,
+            &format!("UPDATE threads SET status='starting', started_at=?2, updated_at=?2,
                 cloud_phase=CASE backend WHEN 'codex' THEN 'configured' ELSE '' END
              WHERE id=?1 AND cloud=1 AND status='queued' AND cloud_phase='pending'
-               AND kind='worker' AND generation=0 AND session_id IS NULL AND error IS NULL
-               AND backend IN ('claude','codex') AND visual=0
-               AND NOT EXISTS (SELECT 1 FROM orchestration_runs WHERE id=?1)",
+               AND {UNSENT_LAUNCH}
+               AND NOT EXISTS (SELECT 1 FROM orchestration_runs WHERE id=?1)"),
             params![id, now_ms()],
         )?;
         if changed != 1 {
@@ -871,6 +1003,7 @@ impl Store {
     /// Workers left running by a quit or crash are not running any more; they can be resumed.
     /// Mark threads that were running when Council closed as stopped. Returns their ids.
     pub fn mark_threads_interrupted(&self) -> Result<Vec<String>> {
+        self.pause_cloud(None)?;
         let c = self.conn();
         c.execute("UPDATE threads SET status='failed', error='Cloud launch interrupted. Check the provider manually. No automatic retry.'
                    WHERE cloud=1 AND status IN ('starting','working','waiting_for_you')
@@ -968,7 +1101,7 @@ impl Store {
         items.reverse();
         if more {
             let mut pending = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items
-                WHERE thread_id = ?1 AND kind = 'approval' AND status = 'open' ORDER BY rowid"))?;
+                WHERE thread_id = ?1 AND ((kind = 'approval' AND status = 'open') OR ({CLOUD_OPEN})) ORDER BY rowid"))?;
             let mut earlier = Vec::new();
             for row in pending.query_map(params![id], item_row)? {
                 let approval = row?;

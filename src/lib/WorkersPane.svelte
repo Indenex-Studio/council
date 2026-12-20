@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app } from "./state.svelte";
   import { chat } from "./chat.svelte";
-  import { projects, statusInfo, elapsed } from "./projects.svelte";
+  import { projects, workerStatus, cloudProgressAge, elapsed } from "./projects.svelte";
   import BackendMark from "./BackendMark.svelte";
   import { api } from "./api.svelte";
 
@@ -55,14 +55,18 @@
           <BackendMark kind={t.backend} size={14} />
           <strong class="grow name">{t.cloud ? "☁ " : ""}{t.title}</strong>
           {#if deviceOf(t.worktree_path)}<span class="devtag small" title="Runs on {deviceOf(t.worktree_path)}">{deviceOf(t.worktree_path)}</span>{/if}
-          <span class="dot {statusInfo[t.status]?.dot}" title={statusInfo[t.status]?.label}></span>
+          <span class="dot {workerStatus(t)?.dot}" title={workerStatus(t)?.label}></span>
         </div>
         <div class="row small muted">
           <span class="grow ell">{w.account_name}{openProject !== t.project_id ? ` · ${w.project_name}` : ""}</span>
-          <span>{statusInfo[t.status]?.label}</span>
+          <span>{workerStatus(t)?.label}</span>
           {#if t.started_at && t.status !== "done"}<span>· {elapsed(t.started_at, chat.now)}</span>{/if}
         </div>
-        {#if t.last_activity}<div class="small muted ell act">{t.last_activity}</div>{/if}
+        {#if t.cloud && t.backend === "codex"}
+          <div class="small muted act">{cloudProgressAge(t, chat.now)}</div>
+        {:else if t.last_activity}
+          <div class="small muted ell act">{t.last_activity}</div>
+        {/if}
         {#if t.branch}<div class="small mono ell br">{t.branch}</div>{/if}
       </button>
     {/each}

@@ -4,6 +4,9 @@ import json
 import sys
 
 args = sys.argv[1:]
+if args in (["exec", "--help"], ["exec", "resume", "--help"]):
+    print("--cloud --json")
+    sys.exit(0)
 if args[:2] in (["features", "list"], ["mcp", "list"]):
     print("[]")
     sys.exit(0)

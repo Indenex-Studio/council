@@ -333,16 +333,48 @@ const MIGRATIONS: &[&str] = &[
     UPDATE threads SET status='failed', error='Cloud delivery uncertain. Check provider before retrying.'
       WHERE cloud=1 AND status='queued' AND cloud_phase!='pending';
     "#,
+    // 24: T186 used 23 for this column instead of the launch conversion.
+    // migrate reconciles the two layouts in the same transaction.
+    "ALTER TABLE threads ADD COLUMN cloud_monitor TEXT;",
 ];
 
 pub fn migrate(conn: &Connection) -> Result<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+    // Standalone monitoring builds used slot 20 before branch reservations.
+    // An interrupted upgrade can also have the monitor column at 21 or 22.
+    let has = |name: &str| conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name=?1)",
+        [name], |r| r.get::<_, bool>(0),
+    );
+    let monitor = has("cloud_monitor")?;
+    let start = if current == 20 && monitor && !has("reserved_repo")? {
+        19 // first missing entry is PR #2 migration 20
+    } else {
+        current as usize
+    };
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(start) {
         let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(sql)?;
+        let version = i + 1;
+        if version == 24 {
+            if !monitor {
+                tx.execute_batch(sql)?;
+            } else if current == 23 {
+                // The monitoring build skipped T191's conversion. Reuse
+                // the exact migration, including its prior-run veto below.
+                tx.execute_batch(MIGRATIONS[22])?;
+            }
+            // Standalone/interrupted upgrades may already have classified
+            // generation-zero rows at 23 despite contradictory outbox data.
+            tx.execute(&format!("UPDATE threads SET status='failed',cloud_phase='',
+                error='Cloud delivery uncertain. Check provider before retrying.'
+                WHERE cloud=1 AND status='queued' AND
+                    (cloud_phase!='pending' OR ({}) IS NOT TRUE)", super::projects::UNSENT_LAUNCH), [])?;
+        } else {
+            tx.execute_batch(sql)?;
+        }
         // T191 kept run history outside the numbered schema. A run record
         // contradicts generation zero even if the provider never sent a receipt.
-        if i + 1 == 23 && tx.table_exists(None, "orchestration_runs")? {
+        if matches!(version, 23 | 24) && tx.table_exists(None, "orchestration_runs")? {
             tx.execute("UPDATE threads SET status='failed',cloud_phase='',
                 error='Prior cloud run found. Check provider before retrying.'
                 WHERE cloud_phase='pending' AND id IN (SELECT id FROM orchestration_runs)", [])?;
@@ -517,6 +549,47 @@ mod tests {
             assert_eq!(reopened.thread("unsent").unwrap().status, "failed");
             assert!(reopened.claim_cloud_queue("unsent").unwrap().is_none());
             assert!(reopened.begin_codex_run("unsent", "a", 1, true).is_err());
+        }
+    }
+
+    #[test]
+    fn combined_cloud_monitor_upgrade_paths() {
+        // Before integration there were two builds with version 20. A
+        // monitor column at 21/22 represents an interrupted upgrade.
+        for (version, monitor) in [(19, false), (20, false), (21, false), (22, false),
+                                   (20, true), (21, true), (22, true)] {
+            let c = rusqlite::Connection::open_in_memory().unwrap();
+            for sql in &super::MIGRATIONS[..19] {
+                c.execute_batch(sql).unwrap();
+            }
+            c.execute_batch("
+                INSERT INTO projects(id,name,created_at,github_repo) VALUES ('p','P',1,'org/demo');
+                INSERT INTO threads(id,project_id,title,task,backend,profile,status,created_by,branch,base,cloud,session_id,generation)
+                    VALUES ('t','p','T','Test','codex','edit_in_worktree','working','user','topic','main',1,'fixture',7);
+                INSERT INTO thread_items(id,thread_id,kind,status,text,created_at)
+                    VALUES ('q','t','user','cloud_pending','Keep me',2);
+            ").unwrap();
+            if monitor {
+                c.execute_batch("ALTER TABLE threads ADD COLUMN cloud_monitor TEXT;
+                    UPDATE threads SET cloud_monitor=json_object('last_activity',1234,'warned',1);").unwrap();
+            }
+            if !(monitor && version == 20) {
+                for sql in &super::MIGRATIONS[19..version] {
+                    c.execute_batch(sql).unwrap();
+                }
+            }
+            c.pragma_update(None, "user_version", version as i64).unwrap();
+            super::migrate(&c).unwrap();
+            super::migrate(&c).unwrap();
+            assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 24);
+            assert!(c.query_row("SELECT generation=7 AND reserved_repo='org/demo' AND cloud_phase='sent'
+                AND session_id='fixture' FROM threads WHERE id='t'", [], |r| r.get::<_, bool>(0)).unwrap());
+            let progress = c.query_row("SELECT json_extract(cloud_monitor,'$.last_activity') FROM threads",
+                [], |r| r.get::<_, Option<i64>>(0)).unwrap();
+            assert_eq!(progress, monitor.then_some(1234));
+            assert!(c.query_row("SELECT status='cloud_pending' AND text='Keep me' FROM thread_items WHERE id='q'",
+                [], |r| r.get::<_, bool>(0)).unwrap());
+            c.prepare("SELECT signoff_sha, concept_workspace FROM decisions").unwrap();
         }
     }
 

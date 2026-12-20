@@ -281,6 +281,7 @@ class ProjectStore {
   private itemPositions = new Map<string, number>();
   private headerRequest = 0;
   private runningRequest = 0;
+  private monitorRevision = 0;
   private activityRevision = 0;
   private planRevision = 0;
   private prRevision = 0;
@@ -363,6 +364,7 @@ class ProjectStore {
     // status read or cancel confirmation of a missed completion.
     const request = scope === "delivery" ? this.headerRequest : ++this.headerRequest;
     const running = scope === "worktree" || scope === "delivery" ? null : ++this.runningRequest;
+    const monitor = this.monitorRevision;
     const activity = this.activityRevision;
     const plan = this.planRevision;
     const pr = this.prRevision;
@@ -420,6 +422,8 @@ class ProjectStore {
         pr_url: pr === this.prRevision ? fresh.thread.pr_url : current.pr_url,
         status: acceptStatus ? fresh.thread.status : current.status,
         error: acceptStatus ? fresh.thread.error : current.error,
+        cloud_monitor: monitor === this.monitorRevision ? fresh.thread.cloud_monitor : current.cloud_monitor,
+        session_id: monitor === this.monitorRevision ? fresh.thread.session_id : current.session_id,
         last_activity: activity === this.activityRevision ? fresh.thread.last_activity : current.last_activity,
         plan: plan === this.planRevision ? fresh.thread.plan : current.plan,
       };
@@ -475,7 +479,7 @@ class ProjectStore {
 
   private onEvent(e: ThreadEvent, prior: ReturnType<typeof streamVersion>) {
     const id = e.thread_id;
-    if (e.kind === "status" || e.kind === "activity" || e.kind === "process" || e.kind === "pr") this.scheduleRefresh();
+    if (e.kind === "cloud_monitor" || e.kind === "status" || e.kind === "activity" || e.kind === "process" || e.kind === "pr") this.scheduleRefresh();
     let missing: string | undefined;
     const c = this.chat;
     const seat = c?.coordinator?.id === id || c?.reviewer?.id === id;
@@ -566,6 +570,11 @@ class ProjectStore {
       case "delta":
         this.live = streamText(id) ?? "";
         break;
+      case "cloud_monitor":
+        this.monitorRevision++;
+        v.thread.cloud_monitor = e.monitor;
+        v.thread.session_id = e.session_id;
+        break;
       case "activity":
         this.activityRevision++;
         v.thread.last_activity = e.text;
@@ -610,6 +619,25 @@ export const statusInfo: Record<string, { label: string; dot: string }> = {
   stopped: { label: "Stopped", dot: "unknown" },
   usage_limit: { label: "Usage limit", dot: "warn" },
 };
+
+export function cloudProgressAge(t: Thread, now: number): string {
+  const at = t.cloud_monitor?.last_activity;
+  if (!at || at < 0 || at > now) return "Last Codex progress unknown";
+  const minutes = Math.floor((now - at) / 60_000);
+  return minutes ? `Last Codex progress ${minutes} min ago` : "Codex progress less than a minute ago";
+}
+
+export function workerStatus(t: Thread) {
+  if (!t.cloud || t.backend !== "codex" || t.status !== "working") return statusInfo[t.status];
+  switch (t.cloud_monitor?.state) {
+    case "live": return { label: "Live stream", dot: "work" };
+    case "connecting": return { label: "Connecting", dot: "unknown" };
+    case "busy": return { label: "Busy at last attempt", dot: "warn" };
+    case "stale": return { label: "Stale · status unknown", dot: "warn" };
+    case "completed": return statusInfo.idle;
+    default: return { label: "Cloud status unknown", dot: "unknown" };
+  }
+}
 
 export const profileLabel: Record<string, string> = {
   read_only: "Read only",

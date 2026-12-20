@@ -2,6 +2,9 @@
 import sys, pathlib, subprocess, os, json
 root=pathlib.Path(__file__).parent
 a=sys.argv[1:]
+if a in (['exec','--help'], ['exec','resume','--help']):
+    print('--cloud --json')
+    sys.exit(0)
 if a[:2]==['exec','resume']:
     with (root/'calls').open('a') as log:
         print(a[-1],file=log)

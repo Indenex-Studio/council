@@ -19,11 +19,12 @@ async fn retarget_at(root: &Path, st: &AppState, project: &str, path_only: bool)
 }
 
 #[tokio::test]
-async fn running_codex_rechecks_queued_turn_busy_retry_and_detached_check_in() {
+async fn running_codex_rechecks_queued_turn_busy_retry_and_passive_drop() {
     for mode in ["queued", "busy", "drop"] {
         let (d, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
         let root = d.path();
         fs::write(root.join("pause"), "exec resume").unwrap();
+        fake_launcher(root);
         let launch = worker::CloudLaunch {
             program: root.join("fake"),
             account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
@@ -37,11 +38,12 @@ async fn running_codex_rechecks_queued_turn_busy_retry_and_detached_check_in() {
             t.id.clone(),
             t.generation,
             launch,
-            Some(mode.into()),
+            None,
             false,
         )
         .await
         .unwrap();
+        send(st.clone(), sink.clone(), &t.id, mode, "Council").await.unwrap();
         if mode == "queued" {
             send(st.clone(), sink.clone(), &t.id, "before", "Coordinator")
                 .await
@@ -54,9 +56,21 @@ async fn running_codex_rechecks_queued_turn_busy_retry_and_detached_check_in() {
                 .is_err()
         );
         fs::write(root.join("release"), "").unwrap();
-        wait_status(&st, &t.id, &["failed"]).await;
-        let error = st.store.thread(&t.id).unwrap().error.unwrap();
-        assert!(error.contains("reservation"), "{error}");
+        if mode == "drop" {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while st.store.cloud_head(&t.id).unwrap().unwrap().status.as_deref() != Some("cloud_uncertain") {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            stop_and_wait(&st, &t.id).await;
+        } else {
+            wait_status(&st, &t.id, &["failed"]).await;
+            let error = st.store.thread(&t.id).unwrap().error.unwrap();
+            assert!(error.contains("reservation"), "{error}");
+            let held = st.store.cloud_head(&t.id).unwrap().unwrap();
+            assert_eq!(held.status.as_deref(), Some("cloud_pending"));
+            assert_eq!(held.text, if mode == "queued" { "before" } else { "busy" });
+        }
         assert_eq!(fs::read_to_string(root.join("calls")).unwrap().trim(), mode);
         assert!(!st
             .store
@@ -143,6 +157,11 @@ async fn held_cloud_queue_reopens_and_wakes_once_per_provider() {
         let mut config = project_input(&p);
         config.worker_tools.codex_cloud_env = "frozen".into();
         let project = initial.store.update_project(&p.id, &config).unwrap();
+        if kind == BackendKind::Codex {
+            git::git(Path::new(project.repo_path.as_ref().unwrap()),
+                &["remote", "add", "origin", "https://github.com/org/demo.git"]).unwrap();
+            fake_launcher(&cloud::launcher_dir(&initial, &project.id, "org/demo", "main"));
+        }
         let cap = |st: &AppState, limit: u64| {
             crate::orchestration::ipc::set_state(
                 st,
@@ -275,7 +294,14 @@ async fn held_cloud_queue_reopens_and_wakes_once_per_provider() {
             .await
             .unwrap();
         if kind == BackendKind::Codex {
-            wait_status(&again, &t.id, &["idle"]).await;
+            // Passive restore can report idle before the explicit wakeup.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while again.store.cloud_head(&t.id).unwrap().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert!(again.store.items(&t.id, None).unwrap().iter().any(|i|
+                i.text == "more" && i.status.as_deref() == Some("cloud_sent")));
             assert_eq!(fs::read_to_string(d.path().join("calls")).unwrap().trim(), "more");
             stop_and_wait(&again, &t.id).await;
         }

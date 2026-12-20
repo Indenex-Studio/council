@@ -1090,6 +1090,9 @@ async fn t197_catalog_to_cloud_argv_and_expiring_owner_evidence() {
         )
     };
     let model = route().unwrap().model;
+    let launcher = tempfile::tempdir().unwrap();
+    projects::git::git(launcher.path(), &["init", "-q"]).unwrap();
+    projects::git::git(launcher.path(), &["remote", "add", "origin", "https://github.com/fake/repo.git"]).unwrap();
     worker::spawn_cloud(
         st.clone(),
         st.sink(),
@@ -1098,7 +1101,7 @@ async fn t197_catalog_to_cloud_argv_and_expiring_owner_evidence() {
         worker::CloudLaunch {
             program: st.settings().codex_path.into(),
             account: a.clone(),
-            cwd: env!("CARGO_MANIFEST_DIR").into(),
+            cwd: launcher.path().to_owned(),
             env: Some("fake-env".into()),
             model,
         },

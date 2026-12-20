@@ -169,6 +169,7 @@ pub fn run() {
             commands::threads_list,
             commands::thread_get,
             commands::thread_send,
+            commands::thread_cloud_recover,
             commands::thread_answer,
             commands::thread_allow_site,
             commands::thread_interrupt,

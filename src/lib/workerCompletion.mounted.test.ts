@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
+import { chat } from "./chat.svelte";
 import ThreadView from "../views/ThreadView.svelte";
 import { api, type Item, type ThreadEvent, type ThreadView as Snapshot } from "./api.svelte";
 import { forgetHistory, historyCache, PAGE } from "./historyCache";
@@ -62,6 +63,86 @@ afterEach(async () => {
   forgetHistory(null);
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+it("offers recovery only for the oldest unsent cloud item and never retries uncertainty", async () => {
+  const item: Item = { id: "old", thread_id: identity.thread_id, kind: "user", text: "first",
+    created_at: 1, label: "User", data: null, status: "cloud_rejected", ref: null };
+  const { snapshot, deliver } = open(true, [item, { ...item, id: "later", text: "second", status: "cloud_pending" }]);
+  snapshot.thread.cloud = true;
+  snapshot.thread.backend = "codex";
+  const recover = vi.spyOn(api, "threadCloudRecover").mockResolvedValue(undefined);
+  deliver();
+  await settle();
+  expect(target.textContent).toContain("Pending · not sent");
+  expect(target.textContent).toContain("Retry rejected message");
+  expect(target.textContent).not.toContain("Send pending message");
+  emit({ ...identity, kind: "item_updated", item: { ...item, status: "cloud_uncertain" } });
+  await settle();
+  expect(target.textContent).not.toContain("Retry rejected message");
+  expect(recover).not.toHaveBeenCalled();
+  [...target.querySelectorAll("button")].find(b => b.textContent.includes("Acknowledge without resending"))!.click();
+  await settle();
+  expect(recover).toHaveBeenCalledExactlyOnceWith("worker", 7, "old", "cloud_uncertain");
+});
+
+it("ages provider progress across restart independently of local checks and busy replies", async () => {
+  const { snapshot, deliver } = open(true);
+  const at = (hm: string) => Date.parse(`2026-01-01T${hm}:00Z`);
+  const previous = chat.now;
+  const monitor = { state: "stale" as const, since: at("22:05"), last_event: at("21:00"),
+    last_activity: at("21:00"), activity: "Command", last_check: at("22:05"),
+    last_busy: at("22:05"), transport_error: at("21:01"), disconnected: true, warned: true };
+  snapshot.thread.cloud = true;
+  snapshot.thread.backend = "codex";
+  snapshot.thread.last_activity = "busy for 0 min";
+  chat.now = at("22:05");
+  deliver();
+  await settle();
+  expect(target.textContent).toContain("Last Codex progress unknown");
+  expect(target.textContent).not.toContain("busy for 0 min");
+  emit({ ...identity, kind: "cloud_monitor", session_id: "fixture", monitor });
+  await settle();
+  expect(target.textContent).toContain("Last Codex progress 65 min ago");
+  chat.now = at("22:53");
+  emit({ ...identity, kind: "cloud_monitor", session_id: "fixture", monitor: {
+    ...monitor, last_check: chat.now, last_busy: chat.now,
+  } });
+  await settle();
+  expect(target.textContent).toContain("Last Codex progress 113 min ago");
+  expect(target.textContent).toContain("Local CLI help checked");
+  expect(target.textContent).toContain("Busy confirmed");
+  chat.now = previous;
+});
+
+it("shows lost Codex progress on open and only drafts a recovery prompt", async () => {
+  const { snapshot, deliver } = open(true);
+  snapshot.thread.cloud = true;
+  snapshot.thread.backend = "codex";
+  const send = vi.spyOn(api, "threadSend");
+  emit({ ...identity, kind: "cloud_monitor", session_id: "example-task", monitor: {
+    state: "stale", since: 1, last_event: 2, last_activity: 2, activity: "Assistant message",
+    last_check: 3, last_busy: null, transport_error: 4, disconnected: true, warned: true,
+  } });
+  deliver();
+  await settle();
+  expect(target.textContent).toContain("Stale · status unknown");
+  expect(target.textContent).toContain("example-task");
+  expect(target.textContent).not.toContain("Busy confirmed");
+  [...target.querySelectorAll("button")].find(b => b.textContent.includes("Draft summary"))!.click();
+  await settle();
+  expect(target.querySelector("textarea")?.value).toContain("summarize the previous turn");
+  expect(send).not.toHaveBeenCalled();
+  const textarea = target.querySelector("textarea")!;
+  textarea.value = "";
+  textarea.dispatchEvent(new Event("input"));
+  emit({ ...identity, kind: "cloud_monitor", session_id: "example-task", monitor: {
+    state: "completed", since: 5, last_event: 8, last_activity: 7, activity: "Assistant message",
+    last_check: 5, last_busy: 6, transport_error: 4, disconnected: false, warned: false,
+  } });
+  await settle();
+  expect(target.textContent).toContain("Busy confirmed");
+  expect(target.textContent).not.toContain("No passive reconnect");
 });
 
 it("keeps live worker progress and the draft when a delayed older page commits", async () => {

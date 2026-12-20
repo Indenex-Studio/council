@@ -51,6 +51,10 @@ export class OpeningThread {
         this.patch.status = e.status;
         this.patch.error = e.error ?? null;
         break;
+      case "cloud_monitor":
+        this.patch.cloud_monitor = e.monitor;
+        this.patch.session_id = e.session_id;
+        break;
       case "activity":
         this.patch.last_activity = e.text;
         break;

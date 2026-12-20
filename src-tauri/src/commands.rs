@@ -579,6 +579,11 @@ pub async fn thread_send(st: State<'_, Shared>, app: AppHandle, id: String, text
 }
 
 #[tauri::command]
+pub async fn thread_cloud_recover(st: State<'_, Shared>, app: AppHandle, id: String, generation: i64, item_id: String, expected: String) -> R<()> {
+    projects::recover_cloud(&st, &chats::tauri_sink(app), &id, generation, &item_id, &expected).await.map_err(err)
+}
+
+#[tauri::command]
 pub async fn thread_answer(st: State<'_, Shared>, id: String, item_id: String, allow: bool, remember: Option<bool>) -> R<()> {
     projects::answer(&st, &id, &item_id, allow, remember.unwrap_or(false)).await.map_err(err)
 }

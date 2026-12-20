@@ -11,7 +11,7 @@
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
-  import { projects, statusInfo, profileLabel, elapsed } from "../lib/projects.svelte";
+  import { projects, workerStatus, cloudProgressAge, profileLabel, elapsed } from "../lib/projects.svelte";
   import { api, type FileChange, type Item } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
@@ -49,6 +49,24 @@
   let switchModel = $state("");
   let switchBlocked = $state(false);
   const items = $derived(timeline.view?.items ?? []);
+  const deliveryLabels: Record<string, string> = {
+    cloud_pending: "Pending · not sent",
+    cloud_queued: "Queued",
+    cloud_sending: "Sending · delivery unconfirmed",
+    cloud_retry: "Busy · rejected, retry scheduled",
+    cloud_rejected: "Rejected as busy · not sent",
+    cloud_uncertain: "Delivery uncertain · check the Codex task before continuing",
+    cloud_acknowledged: "Delivery uncertainty acknowledged · no resend",
+    cloud_sent: "Delivered",
+    cloud_failed: "Turn failed",
+  };
+  const outbox = $derived(items.filter(i => i.kind === "user" &&
+    ["cloud_pending", "cloud_queued", "cloud_sending", "cloud_retry", "cloud_rejected", "cloud_uncertain"].includes(i.status ?? "")));
+  const recovery: Record<string, string> = {
+    cloud_uncertain: "Acknowledge without resending",
+    cloud_rejected: "Retry rejected message",
+    cloud_pending: "Send pending message",
+  };
   const blocks = $derived(groupItems(items));
   let scroller: HTMLElement | undefined = $state();
   let prOpen = $state(false);
@@ -85,6 +103,8 @@
     if (ok !== undefined) parked[i.id] = true;
   }
   const t = $derived(v?.thread);
+  const cloud = $derived(t?.cloud && t.backend === "codex" ? t.cloud_monitor : null);
+  const observed = (time: number | null) => time ? new Date(time).toLocaleString() : "none";
   const account = $derived(app.accounts.find((a) => a.id === t?.account_id));
   const claudeWeb = $derived(t?.cloud && t.backend === "claude");
   const busy = $derived(!!t && ["starting", "working", "waiting_for_you"].includes(t.status));
@@ -188,7 +208,7 @@
         <BackendMark kind={t.backend} size={20} />
         <h1 class="grow title">{t.title}</h1>
         {#if t.cloud}<span class="chip cloud">☁ {claudeWeb ? "Claude web" : "Codex cloud"}</span>{/if}
-        <span class="status row small"><span class="dot {statusInfo[t.status]?.dot}"></span>{statusInfo[t.status]?.label ?? t.status}</span>
+        <span class="status row small"><span class="dot {workerStatus(t)?.dot}"></span>{workerStatus(t)?.label ?? t.status}</span>
         <span class="small muted">{elapsed(t.started_at, chat.now)}</span>
       </div>
       <div class="row small muted meta">
@@ -199,6 +219,35 @@
         {#if t.issue}<span>· {#if project?.github_repo}<button class="ghost link" onclick={() => api.openGithub(`https://github.com/${project!.github_repo}/issues/${t.issue}`)}>issue #{t.issue} ↗</button>{:else}issue #{t.issue}{/if}</span>{/if}
         {#if t.pr_url}<span>· <button class="ghost link" onclick={() => api.openGithub(t.pr_url!)}>PR{pr ? ` (${pr.state.toLowerCase()})` : ""} ↗</button></span>{/if}
       </div>
+      {#if t.cloud && t.backend === "codex" && !cloud}
+        <div class="small muted">{cloudProgressAge(t, chat.now)}</div>
+      {:else if cloud}
+        <div class="small muted">
+          {#if t.session_id}Task <span class="mono">{t.session_id}</span> · {/if}
+          {#if outbox.length}
+            <div class="warn-text">{outbox.length} unresolved {outbox.length === 1 ? "message" : "messages"} · {deliveryLabels[outbox[0].status!]}
+              {#if recovery[outbox[0].status!]}
+                {v.running ? "Resolve the oldest message below first." : "Restore the monitor to resolve the queue."}
+              {/if}
+            </div>
+          {/if}
+          {cloudProgressAge(t, chat.now)}{#if cloud.last_activity} · {observed(cloud.last_activity)}{/if}
+          {#if cloud.activity} ({cloud.activity}){/if}
+          · Last Codex event {observed(cloud.last_event)}
+          {#if cloud.last_busy} · Busy confirmed {observed(cloud.last_busy)}{/if}
+          {#if cloud.transport_error} · Last stream loss {observed(cloud.transport_error)}{/if}
+          · Local CLI help checked {observed(cloud.last_check)}
+          {#if cloud.disconnected || cloud.state === "stale" || (t.status === "stopped" && cloud.state !== "completed")}
+            <div class="warn-text">
+              Status unknown. No passive reconnect or replay. Check this task at chatgpt.com/codex.
+              {#if t.session_id && t.status !== "done"}
+                <button class="ghost link" disabled={!!draft.text || draft.posting} onclick={() => draft.text = "Please summarize the previous turn, including checks, pushed branch and last commit. Do not make further changes."}>Draft summary request</button>
+                Sending starts a new turn.
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
       <div class="row actions">
         {#if claudeWeb}
           {#if t.session_id}
@@ -211,7 +260,7 @@
           <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadInterrupt(id))} title="End the current turn; the session stays open">Interrupt</button>
           <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadStop(id))} title="Stop the process">Stop</button>
         {:else if timeline.runningKnown && !v.running && t.status !== "done"}
-          <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>Resume</button>
+          <button class="primary" disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>{t.cloud && t.backend === "codex" ? "Restore monitor" : "Resume"}</button>
         {/if}
         {#if !t.cloud}<button class="ghost" disabled={!timeline.canAct} onclick={() => { switching = !switching; switchTo = ""; }}>Switch account or model</button>{/if}
         <button class="ghost" class:on={!!shown} onclick={toggleInstructions} title="Everything this worker is told before its task">Instructions</button>
@@ -277,7 +326,17 @@
           {:else}
           {@const i = b.item}
           {#if i.kind === "user"}
-            <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><Markdown text={i.text} /></div>
+            <div class="user" data-item={i.id}>
+              <div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>
+              <Markdown text={i.text} />
+              {#if t.cloud && i.status && deliveryLabels[i.status]}
+                <div class="small muted">{deliveryLabels[i.status]}
+                  {#if outbox[0]?.id === i.id && recovery[i.status] && v.running && t.generation !== undefined}
+                    <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.threadCloudRecover(id, t.generation!, i.id, i.status!))}>{recovery[i.status]}</button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
           {:else if i.kind === "assistant"}
             <div class="assistant" data-item={i.id} data-seat={i.thread_id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={!timeline.canAct || parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}
@@ -342,7 +401,7 @@
         {/each}
         {#if (timeline.live[id] ?? "")}
           <div class="assistant live" data-seat={id}><Markdown streaming text={(timeline.live[id] ?? "")} /><div class="mact" inert><CopyButton text="" /><button class="ghost tiny" disabled>Park</button></div></div>
-        {:else if t.status === "working"}
+        {:else if t.status === "working" && !(t.cloud && t.backend === "codex")}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}
         <JumpNav {scroller} reveal={() => v?.has_older && timeline.older(true)} key={"thread:" + id} mine=".user" />
@@ -369,7 +428,7 @@
 
     {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
     <div class="composer card">
-      <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
       <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!timeline.canAct || (claudeWeb && !t.session_id) || draft.posting || !draft.text.trim() || t.status === "done"}>Send</button></div>
     </div>
   </div>
