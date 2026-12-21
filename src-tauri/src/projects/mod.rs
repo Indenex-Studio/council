@@ -431,10 +431,16 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let s = st.settings();
     // Reject a stale queued selection before CLI capability probes.
     crate::orchestration::launch(&st.store, &s, &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
-    let program = crate::setup::find_cli(account.kind, &s, &st.paths.home)?;
     let cwd = PathBuf::from(thread.worktree_path.as_deref().context("worker has no folder")?);
+    // The remote node resolves its own executable. No local Codex install is needed.
+    let program = if account.kind == BackendKind::Codex && thread.branch.is_some()
+        && thread.worktree_path.as_deref().and_then(crate::devices::split).is_some() {
+        PathBuf::from("codex")
+    } else {
+        crate::setup::find_cli(account.kind, &s, &st.paths.home)?
+    };
     let profile = profile_of(&thread.profile);
-    let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd);
+    let mut spec = LaunchSpec::chat_seat(program, account.clone(), cwd);
     let seat = thread.kind != "worker";
     spec.role = if seat { Role::Coordinator } else { Role::Worker };
     spec.profile = if seat { PermissionProfile::ReadOnly } else { profile };
@@ -487,7 +493,11 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             #[cfg(test)]
             st.codex_probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let restricted = seat || crate::orchestration::review_host::assigned(thread);
-            let known = codex::parse_feature_names(&codex_probe(&spec, remote.is_none(), &["features", "list"]).await?);
+            let features = match &remote {
+                Some((device, _)) => launch::device_codex_features(&spec, device).await?,
+                None => codex_probe(&spec, &["features", "list"]).await?,
+            };
+            let known = codex::parse_feature_names(&features);
             if known.is_empty() { bail!("Cannot determine Codex feature controls"); }
             let tools = &project.worker_tools;
             let keep = |f: &str| match f {
@@ -497,22 +507,26 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 _ => false,
             };
             spec.disable_features = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f) && (restricted || !keep(f))).map(|f| f.to_string()).collect();
-            // A disabled plugin can remove servers from the effective config.
-            // Probing without these flags produces invalid transport overrides.
-            let codex_servers = enabled_servers(&codex_probe(&spec, remote.is_none(), &["mcp", "list", "--json"]).await?)?;
-            // Codex's own servers: keep the shared ones this project allows (and its browser backends if
-            // the browser is on); switch off the rest. Shared servers Codex doesn't have are added.
-            let browser_backends = ["cua_repl", "node_repl"];
-            spec.disable_mcp = codex_servers
-                .iter()
-                .filter(|n| !spec.mcp_servers.iter().any(|m| &m.name == *n))
-                .filter(|n| !(tools.codex_browser && browser_backends.contains(&n.as_str())))
-                .cloned()
-                .collect();
-            spec.mcp_servers.retain(|m| !codex_servers.contains(&m.name));
-            if restricted {
-                spec.disable_mcp = codex_servers.clone();
-                spec.mcp_servers.clear();
+            // The device owns its MCP configuration. Only local launches apply
+            // server overrides, so never read either machine's MCP secrets for SSH.
+            if remote.is_none() {
+                // A disabled plugin can remove servers from the effective config.
+                // Probing without these flags produces invalid transport overrides.
+                let codex_servers = enabled_servers(&codex_probe(&spec, &["mcp", "list", "--json"]).await?)?;
+                // Codex's own servers: keep the shared ones this project allows (and its browser backends if
+                // the browser is on); switch off the rest. Shared servers Codex doesn't have are added.
+                let browser_backends = ["cua_repl", "node_repl"];
+                spec.disable_mcp = codex_servers
+                    .iter()
+                    .filter(|n| !spec.mcp_servers.iter().any(|m| &m.name == *n))
+                    .filter(|n| !(tools.codex_browser && browser_backends.contains(&n.as_str())))
+                    .cloned()
+                    .collect();
+                spec.mcp_servers.retain(|m| !codex_servers.contains(&m.name));
+                if restricted {
+                    spec.disable_mcp = codex_servers.clone();
+                    spec.mcp_servers.clear();
+                }
             }
         }
     }
@@ -538,7 +552,8 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     }
     if let Some((dev, dir)) = remote {
         // CLI discovery can yield. Recheck the selected host and mapped directory.
-        let d = crate::devices::get(&dev)?;
+        let d = crate::devices::get(&dev.name)?;
+        if d != dev { bail!("Device changed during discovery"); }
         launch::check_mapping(st, thread, &d, false)?;
         if crate::devices::repo_on(&d, &project.id)? != dir {
             bail!("Device repository changed before launch");
@@ -579,18 +594,15 @@ fn attach_worker_tools(st: &AppState, thread: &Thread, spec: &mut LaunchSpec) {
 }
 
 // The effective server list depends on the account, features and directory.
-async fn codex_probe(spec: &LaunchSpec, local: bool, args: &[&str]) -> Result<String> {
+async fn codex_probe(spec: &LaunchSpec, args: &[&str]) -> Result<String> {
     let mut cmd = tokio::process::Command::new(&spec.program);
     let (set, remove) = crate::backends::account_env(&spec.account);
     cmd.args(args).envs(set);
     for key in remove { cmd.env_remove(key); }
-    // Never interpret a remote checkout path as a folder on this machine.
     // Keep the local checkout pinned through the capability probe, like spawn.
-    let pin = spec.checkout.as_deref().filter(|_| local)
+    let pin = spec.checkout.as_deref()
         .map(|c| c.pin_for_exec(&spec.cwd)).transpose()?;
-    if local {
-        cmd.current_dir(pin.as_ref().map(|(_, path)| path).unwrap_or(&spec.cwd));
-    }
+    cmd.current_dir(pin.as_ref().map(|(_, path)| path).unwrap_or(&spec.cwd));
     for f in &spec.disable_features { cmd.arg("--disable").arg(f); }
     let out = tokio::time::timeout(std::time::Duration::from_secs(15),
         cmd.kill_on_drop(true).stdin(std::process::Stdio::null()).output()).await??;
