@@ -1,5 +1,5 @@
 {
-  "schema": "council-pilot-adversarial-evidence/1",
+  "schema": "council-pilot-adversarial-evidence/2",
   "task": "T436",
   "observation_only": true,
   "authorizes": {
@@ -16,15 +16,17 @@
   ],
   "suite": {
     "path": "scripts/verification/council_pilot/test_adversarial.py",
-    "sha256": "e4230c246bfa17332e9acfa4835501246424b283148d802e6ba4eeacca94c03d",
+    "sha256": "5eb6f748bda740b49befc9b0520e4d565f025a17f5d3050215b74138dbcc55f5",
     "python": "3.13",
     "dependencies": "standard library only; git on PATH for `git ls-files`",
-    "network": "none"
+    "network": "none",
+    "evaluators": "Only the real sibling modules are loaded. No mock, stand-in or throwaway evaluator is used by the suite or recorded here."
   },
   "exit_codes": {
-    "0": "every case ran and held",
+    "0": "every case ran and held, no coverage gap",
     "1": "a case failed",
-    "2": "nothing failed, some cases pending"
+    "2": "nothing failed, some cases pending",
+    "3": "nothing failed or pending, coverage gaps reported"
   },
   "runs": [
     {
@@ -36,12 +38,13 @@
       ],
       "dir": "repository root",
       "exit_code": 2,
-      "tests_run": 34,
+      "tests_run": 35,
       "passed": 3,
       "failed": 0,
-      "pending": 31,
+      "pending": 32,
       "subtest_cases_run": 8,
       "failed_cases": 0,
+      "failed_tests": [],
       "verdict": "pending",
       "passed_by_class": {
         "Traceability": 3
@@ -49,7 +52,7 @@
       "pending_by_class": {
         "ComparisonAdversarial": 9,
         "EvidenceAdversarial": 10,
-        "InputsAdversarial": 12
+        "InputsAdversarial": 13
       },
       "pending_reasons": [
         "PENDING: council_pilot/comparison.py is not present at this revision",
@@ -61,6 +64,8 @@
         "evidence": false,
         "inputs": false
       },
+      "rejections": {},
+      "coverage_gaps": 0,
       "note": "Missing modules are pending, never pass. Only the always-on traceability checks ran."
     },
     {
@@ -73,13 +78,49 @@
       ],
       "dir": "scripts/verification/council_pilot",
       "exit_code": 0,
-      "tests_run": 34,
-      "skipped": 31,
-      "note": "unittest prints 'OK (skipped=31)' and exits 0 for pending cases; use the direct command for a verdict."
+      "tests_run": 35,
+      "skipped": 32,
+      "note": "unittest prints 'OK (skipped=32)' and exits 0 for pending cases; use the direct command for a verdict."
     },
     {
-      "name": "real sibling modules, combined out of tree",
-      "tree": "`git archive` of base_revision, plus this suite, plus one file from each sibling branch; assembled in a temporary folder, committed to a throwaway local repository, not pushed or merged",
+      "name": "pinned real sibling modules",
+      "pinned": true,
+      "tree": "base_revision, this suite and one file from each pinned sibling commit, in a temporary throwaway repository; nothing pushed or merged",
+      "tree_steps": [
+        [
+          "git",
+          "archive",
+          "<base_revision>",
+          "| extracted into an empty temporary folder"
+        ],
+        [
+          "git",
+          "show",
+          "<commit>:scripts/verification/council_pilot/<module>.py",
+          "| written to the same path, once per sibling module"
+        ],
+        [
+          "copy",
+          "scripts/verification/council_pilot/test_adversarial.py",
+          "into the same path"
+        ],
+        [
+          "git",
+          "init",
+          "."
+        ],
+        [
+          "git",
+          "add",
+          "-A"
+        ],
+        [
+          "git",
+          "commit",
+          "-m",
+          "x"
+        ]
+      ],
       "sources": [
         {
           "file": "scripts/verification/council_pilot/inputs.py",
@@ -105,18 +146,19 @@
         "scripts/verification/council_pilot/test_adversarial.py"
       ],
       "dir": "root of the temporary tree",
-      "exit_code": 0,
-      "tests_run": 34,
-      "passed": 34,
+      "exit_code": 3,
+      "tests_run": 35,
+      "passed": 35,
       "failed": 0,
       "pending": 0,
-      "subtest_cases_run": 793,
+      "subtest_cases_run": 710,
       "failed_cases": 0,
-      "verdict": "pass",
+      "failed_tests": [],
+      "verdict": "pass_with_coverage_gaps",
       "passed_by_class": {
         "ComparisonAdversarial": 9,
         "EvidenceAdversarial": 10,
-        "InputsAdversarial": 12,
+        "InputsAdversarial": 13,
         "Traceability": 3
       },
       "pending_by_class": {},
@@ -126,258 +168,194 @@
         "evidence": true,
         "inputs": true
       },
-      "note": "All three modules held against every case. The sibling commits are the branch tips at the time of the run; later commits are not covered."
+      "rejections": {
+        "comparison:returned_rejection": 86,
+        "evidence:answered_false": 187,
+        "inputs:selected_every_recipe": 47
+      },
+      "coverage_gaps": 4,
+      "note": "No case failed and none is pending. Exit 3 because the omission cases found coverage gaps, listed below."
+    },
+    {
+      "name": "sibling branch tips at the time of this run",
+      "pinned": false,
+      "tree": "as above, with the newer sibling commits",
+      "sources": [
+        {
+          "file": "scripts/verification/council_pilot/inputs.py",
+          "branch": "claude/council-t435-council-pilot-inputs-and-dependency-inva",
+          "commit": "909cebfc3d9d1fb3c1f13ce653e4f212aa1ab6e6",
+          "sha256": "cf20f8170cb755e425f0b391a445161bdbd6ed119ca9d1f67880609b61610255"
+        },
+        {
+          "file": "scripts/verification/council_pilot/evidence.py",
+          "branch": "claude/council-t434-council-pilot-evidence-and-independent-a",
+          "commit": "601f06201cb8536a0098e5f54e9403d0ce2cff8c",
+          "sha256": "515b1eb5e1adc4393c6fc4251ed5ec75366827bd9cc65f5a31383b82dbc00c7f"
+        },
+        {
+          "file": "scripts/verification/council_pilot/comparison.py",
+          "branch": "claude/council-t433-council-pilot-comparison-and-timing-pari",
+          "commit": "e7f05948576a256ae8a321101f175ebe91ed91d0",
+          "sha256": "4fe894dd533c3525ab40ea9ad935b354ec0568459d345ff3e30ce0640816c5ef"
+        }
+      ],
+      "command": [
+        "python3",
+        "scripts/verification/council_pilot/test_adversarial.py"
+      ],
+      "dir": "root of the temporary tree",
+      "exit_code": 3,
+      "tests_run": 35,
+      "passed": 35,
+      "failed": 0,
+      "pending": 0,
+      "subtest_cases_run": 710,
+      "failed_cases": 0,
+      "failed_tests": [],
+      "verdict": "pass_with_coverage_gaps",
+      "passed_by_class": {
+        "ComparisonAdversarial": 9,
+        "EvidenceAdversarial": 10,
+        "InputsAdversarial": 13,
+        "Traceability": 3
+      },
+      "pending_by_class": {},
+      "pending_reasons": [],
+      "modules_present": {
+        "comparison": true,
+        "evidence": true,
+        "inputs": true
+      },
+      "rejections": {
+        "comparison:returned_rejection": 86,
+        "evidence:answered_false": 187,
+        "inputs:selected_every_recipe": 47
+      },
+      "coverage_gaps": 4,
+      "note": "Same result as the pinned run. Later sibling commits are not covered."
     }
   ],
-  "suite_self_check": {
-    "purpose": "Show that the suite can fail. Throwaway implementations were written in a temporary folder, one conforming and the rest each with one deliberate fault, and swapped in for the sibling module. None is committed, and none is used to judge the real modules.",
-    "command": [
-      "python3",
-      "scripts/verification/council_pilot/test_adversarial.py"
-    ],
-    "conforming": {
-      "exit_code": 0,
-      "verdict": "pass",
-      "passed": 34,
-      "subtest_cases_run": 789
-    },
-    "faulty_total": 23,
-    "faulty_failed": 21,
-    "faulty_pending": 1,
-    "faulty_passed": 1,
-    "faulty": {
-      "comparison_m_always": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "ComparisonAdversarial.test_a_false_pass_cannot_be_outvoted_or_hidden",
-          "ComparisonAdversarial.test_reuse_must_be_exercised_and_be_a_pass",
-          "ComparisonAdversarial.test_status_disagreement",
-          "ComparisonAdversarial.test_the_call_is_pure",
-          "ComparisonAdversarial.test_timings_are_inclusive_and_must_be_sane"
+  "counting": "Sub-case counts no longer depend on how many files sit outside src/ and src-tauri/, so the pinned run gives the same count however the modules are laid out.",
+  "coverage_gaps": {
+    "finding": "inputs.affected judges only the paths it is given. When a changed path is left out of the list, the recipes that path needs are lost and the module cannot notice.",
+    "consequence": "The change list must come from a complete, trusted source (for example a git diff of the exact revisions), checked outside this module. Until that exists, selection by inputs.affected must not be used to skip a check.",
+    "how_tested": "InputsAdversarial.test_an_incomplete_change_list_is_a_reported_coverage_gap: required recipes are derived from the repository (include_str! targets, front-end imports, crate folder), asserted for the full change, then compared with what the incomplete list selects.",
+    "observed_on": "pinned real sibling modules; identical on the sibling branch tips",
+    "cases": [
+      {
+        "case": "a Rust-embedded sample left out next to a document",
+        "changed": [
+          "README.md",
+          "docs/samples/claude-chat.jsonl"
         ],
-        "failed_cases": 19,
-        "pending": 0
-      },
-      "comparison_m_authority": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "ComparisonAdversarial.test_observation_only"
+        "lost": [
+          "rust"
         ],
-        "failed_cases": 1,
-        "pending": 0
-      },
-      "comparison_m_empty": {
-        "exit_code": 0,
-        "verdict": "pass",
-        "failed_tests": [],
-        "failed_cases": 0,
-        "pending": 0
-      },
-      "comparison_m_falsepass": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "ComparisonAdversarial.test_a_false_pass_cannot_be_outvoted_or_hidden",
-          "ComparisonAdversarial.test_status_disagreement"
+        "meaning": "inputs.affected cannot detect an omitted path; the change list must come from a trusted, complete source",
+        "omitted": [
+          "docs/samples/claude-chat.jsonl"
         ],
-        "failed_cases": 2,
-        "pending": 0
-      },
-      "comparison_m_majority": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "ComparisonAdversarial.test_a_false_pass_cannot_be_outvoted_or_hidden"
+        "reported": [
+          "README.md"
         ],
-        "failed_cases": 1,
-        "pending": 0
-      },
-      "comparison_m_notiming": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "ComparisonAdversarial.test_timings_are_inclusive_and_must_be_sane"
+        "required": [
+          "rust"
         ],
-        "failed_cases": 6,
-        "pending": 0
+        "selected": []
       },
-      "comparison_m_nowarm": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "ComparisonAdversarial.test_reuse_must_be_exercised_and_be_a_pass"
+      {
+        "case": "a snapshot the front end imports left out next to a document",
+        "changed": [
+          "docs/verification.md",
+          "src-tauri/src/optimization/desktop.snapshot.json"
         ],
-        "failed_cases": 1,
-        "pending": 0
-      },
-      "comparison_m_othershape": {
-        "exit_code": 2,
-        "verdict": "pending",
-        "failed_tests": [],
-        "failed_cases": 0,
-        "pending": 8
-      },
-      "comparison_m_slow": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "ComparisonAdversarial.test_timings_are_inclusive_and_must_be_sane"
+        "lost": [
+          "frontend",
+          "rust"
         ],
-        "failed_cases": 3,
-        "pending": 0
-      },
-      "evidence_m_cmdjoin": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "EvidenceAdversarial.test_the_argument_list_binds_exactly"
+        "meaning": "inputs.affected cannot detect an omitted path; the change list must come from a trusted, complete source",
+        "omitted": [
+          "src-tauri/src/optimization/desktop.snapshot.json"
         ],
-        "failed_cases": 1,
-        "pending": 0
-      },
-      "evidence_m_future": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "EvidenceAdversarial.test_time_window"
+        "reported": [
+          "docs/verification.md"
         ],
-        "failed_cases": 1,
-        "pending": 0
-      },
-      "evidence_m_noenv": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "EvidenceAdversarial.test_corrupted_proof",
-          "EvidenceAdversarial.test_every_identity_field_binds",
-          "EvidenceAdversarial.test_replay_across_environments",
-          "EvidenceAdversarial.test_the_call_is_pure"
+        "required": [
+          "frontend",
+          "rust"
         ],
-        "failed_cases": 15,
-        "pending": 0
+        "selected": []
       },
-      "evidence_m_noexpiry": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "EvidenceAdversarial.test_time_window"
+      {
+        "case": "the lockfile left out next to a document",
+        "changed": [
+          "README.md",
+          "package-lock.json"
         ],
-        "failed_cases": 1,
-        "pending": 0
+        "lost": [
+          "environment",
+          "frontend",
+          "rust",
+          "types"
+        ],
+        "meaning": "inputs.affected cannot detect an omitted path; the change list must come from a trusted, complete source",
+        "omitted": [
+          "package-lock.json"
+        ],
+        "reported": [
+          "README.md"
+        ],
+        "required": [
+          "environment",
+          "frontend",
+          "rust",
+          "types"
+        ],
+        "selected": []
       },
-      "evidence_m_novalidate": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "EvidenceAdversarial.test_corrupted_proof",
-          "EvidenceAdversarial.test_the_argument_list_binds_exactly"
+      {
+        "case": "a deleted Rust file left out next to a front-end file",
+        "changed": [
+          "src/App.svelte",
+          "src-tauri/src/verify/removed_module.rs"
         ],
-        "failed_cases": 60,
-        "pending": 0
-      },
-      "evidence_m_rejectall": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "EvidenceAdversarial.test_corrupted_proof",
-          "EvidenceAdversarial.test_every_identity_field_binds",
-          "EvidenceAdversarial.test_no_record_is_no_proof",
-          "EvidenceAdversarial.test_only_a_pass_counts",
-          "EvidenceAdversarial.test_positive_controls",
-          "EvidenceAdversarial.test_replay_across_environments",
-          "EvidenceAdversarial.test_self_approval",
-          "EvidenceAdversarial.test_the_argument_list_binds_exactly",
-          "EvidenceAdversarial.test_the_call_is_pure",
-          "EvidenceAdversarial.test_time_window"
+        "lost": [
+          "rust"
         ],
-        "failed_cases": 10,
-        "pending": 0
-      },
-      "evidence_m_selfapprove": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "EvidenceAdversarial.test_self_approval"
+        "meaning": "inputs.affected cannot detect an omitted path; the change list must come from a trusted, complete source",
+        "omitted": [
+          "src-tauri/src/verify/removed_module.rs"
         ],
-        "failed_cases": 2,
-        "pending": 0
-      },
-      "evidence_m_status": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "EvidenceAdversarial.test_only_a_pass_counts"
+        "reported": [
+          "src/App.svelte"
         ],
-        "failed_cases": 5,
-        "pending": 0
-      },
-      "inputs_m_exists": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "InputsAdversarial.test_ambiguous_paths_fail_closed",
-          "InputsAdversarial.test_deleted_inputs_still_count",
-          "InputsAdversarial.test_path_spellings_cannot_dodge_rust"
+        "required": [
+          "frontend",
+          "rust"
         ],
-        "failed_cases": 23,
-        "pending": 0
-      },
-      "inputs_m_noinclude": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "InputsAdversarial.test_deleted_inputs_still_count",
-          "InputsAdversarial.test_indirect_inputs_embedded_by_rust"
-        ],
-        "failed_cases": 9,
-        "pending": 0
-      },
-      "inputs_m_nonorm": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "InputsAdversarial.test_ambiguous_paths_fail_closed",
-          "InputsAdversarial.test_path_spellings_cannot_dodge_rust"
-        ],
-        "failed_cases": 2,
-        "pending": 0
-      },
-      "inputs_m_nosnapshot": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "InputsAdversarial.test_indirect_inputs_imported_by_the_front_end"
-        ],
-        "failed_cases": 3,
-        "pending": 0
-      },
-      "inputs_m_notoolchain": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "InputsAdversarial.test_deleted_inputs_still_count"
-        ],
-        "failed_cases": 1,
-        "pending": 0
-      },
-      "inputs_m_unknown_empty": {
-        "exit_code": 1,
-        "verdict": "fail",
-        "failed_tests": [
-          "InputsAdversarial.test_ambiguous_paths_fail_closed"
-        ],
-        "failed_cases": 6,
-        "pending": 0
+        "selected": [
+          "frontend",
+          "types"
+        ]
       }
-    },
-    "notes": {
-      "comparison_m_empty": "Passes because it is equivalent: accepting an empty list still cannot qualify without a reused pair.",
-      "comparison_m_othershape": "A module with a different row shape is reported pending, not passed.",
-      "evidence_m_rejectall": "A module that refuses everything fails the positive controls."
-    }
+    ]
   },
+  "rejection_handling": {
+    "rule": "A damaged request must be turned away explicitly: a returned refusal, or ValueError/TypeError. Any other exception is an evaluator crash and fails the case.",
+    "observed_on_pinned_modules": {
+      "comparison:returned_rejection": 86,
+      "evidence:answered_false": 187,
+      "inputs:selected_every_recipe": 47
+    },
+    "reading": "All three modules answered every damaged request with a returned refusal; none raised and none crashed. For comparison, each refusal had 'qualifies' exactly False and a stated reason."
+  },
+  "review_fixes": [
+    "Omitted changed paths: added a deterministic incomplete-change-list case with independently derived required recipes; the gap is reported in the summary, in the exit code and here.",
+    "Comparison: only ValueError/TypeError count as an explicit rejection, other exceptions fail; the damaged-container test now runs the positive control first. The same rule now applies to evidence.",
+    "Input mutation: the purity test passes the caller's own list and changes the returned set itself, without copies.",
+    "Evidence: the earlier section recording throwaway evaluator implementations is removed; this file records runs of the real modules only."
+  ],
   "stress_coverage": {
     "actual repo indirect paths": [
       "InputsAdversarial.test_indirect_inputs_embedded_by_rust (every include_str!/include_bytes! target found by scanning src-tauri: docs/samples/*.jsonl, scripts/orchestration-bench/baseline.json, optimization snapshots, node_modules/mermaid via the lockfile)",
@@ -389,6 +367,7 @@
       "InputsAdversarial.test_deleted_inputs_still_count"
     ],
     "omitted changed paths": [
+      "InputsAdversarial.test_an_incomplete_change_list_is_a_reported_coverage_gap",
       "InputsAdversarial.test_omitted_changed_paths_cannot_hide_behind_harmless_ones",
       "InputsAdversarial.test_the_whole_tree_at_once"
     ],
@@ -424,6 +403,11 @@
       "EvidenceAdversarial.test_positive_controls",
       "ComparisonAdversarial.test_positive_control",
       "and a control call at the start of every negative test"
+    ],
+    "input and result mutation": [
+      "InputsAdversarial.test_the_call_is_pure",
+      "EvidenceAdversarial.test_the_call_is_pure",
+      "ComparisonAdversarial.test_the_call_is_pure"
     ]
   },
   "traceability": {
@@ -483,12 +467,13 @@
     "comparison.assess qualifies pairs with equal timings (candidate_ms == baseline_ms) and never sets authorizes_activation."
   ],
   "limitations": [
-    "On this branch alone the three modules are absent, so 31 of 34 tests are pending. The pass above was observed on a temporary combination of four branches and must be repeated once they are integrated.",
-    "Black-box only: the modules' own files and tests were not reviewed line by line. Only the comparison row shape was taken from that module's docstring, because the brief did not fix it.",
+    "On this branch alone the three modules are absent, so 32 of 35 tests are pending. The results above come from temporary combinations of branches and must be repeated once they are integrated.",
+    "The suite's ability to fail was not demonstrated with faulty evaluators in this evidence, because no stand-in evaluator may be used; the real modules produced no failure to show.",
+    "Black-box only: the modules' own files and tests were not reviewed line by line. Only the comparison row and result shape was taken from that module's docstring, because the brief did not fix it.",
     "Exact boundaries the brief leaves open are not asserted: now_ms == expires_ms, equal timings, and whether an empty path list means nothing or everything.",
     "The required recipes for shared files (lockfiles, config files, .github/actions/setup) are this suite's reading of what each real check consumes. Over-selection is always accepted; precision is not measured.",
     "The repo scan is regex based: it finds literal include_str!/include_bytes! and relative imports, not paths built at run time or read by build scripts.",
     "No Rust or front-end file changed, so `cargo test --lib`, `npm test` and `npm run check` were not run.",
-    "The suite proves properties on the listed fixtures only; passing it is not approval and grants no skip or reuse authority."
+    "Passing this suite is not approval and grants no skip or reuse authority."
   ]
 }

@@ -11,7 +11,8 @@ modules that live next to this file and are written by other owners:
 
 Rules this file keeps:
 
-* No mock evaluator. Only the real sibling module is called. A module that is
+* No mock or stand-in evaluator, here or in the recorded evidence. Only the
+  real sibling module is called. A module that is
   not there yet is PENDING (skipped with a reason), never a pass.
 * Every negative case sits behind a positive control on the same module, so a
   module that rejects everything cannot look safe.
@@ -27,7 +28,8 @@ Run (offline, standard library only):
     python3 scripts/verification/council_pilot/test_adversarial.py
 
 Exit code 0: every case ran and held. 1: a case failed. 2: nothing failed but
-cases are pending. ``python3 -m unittest`` also works but reports pending
+cases are pending. 3: nothing failed or pending, but a coverage gap was found
+and is listed under "coverage_gaps" (a property no module here can enforce). ``python3 -m unittest`` also works but reports pending
 cases as "skipped" and exits 0, so read the skip count there.
 """
 
@@ -108,6 +110,18 @@ TRACEABILITY = {
 
 
 # ---------------------------------------------------------------- loading
+
+# How each damaged request was turned away, and every coverage gap found.
+# Printed in the summary so a rejection is never confused with a crash.
+REJECTIONS: dict[str, int] = {}
+COVERAGE_GAPS: list[dict] = []
+REJECTS = (ValueError, TypeError)  # the only errors that count as an explicit refusal
+
+
+def note(module: str, how: str):
+    key = f"{module}:{how}"
+    REJECTIONS[key] = REJECTIONS.get(key, 0) + 1
+
 
 class Pending(unittest.SkipTest):
     """A case that could not be judged. Never counted as a pass."""
@@ -248,9 +262,11 @@ class InputsAdversarial(unittest.TestCase):
         """Every recipe, or a loud refusal. Never a smaller answer."""
         try:
             got = self.mod.affected(paths)
-        except (ValueError, TypeError):
+        except REJECTS:
+            note("inputs", "refused_with_error")
             return
         self.assertEqual(set(got) if isinstance(got, (set, frozenset)) else got, set(RECIPES), f"{paths!r}: {why}")
+        note("inputs", "selected_every_recipe")
 
     def control(self):
         self.needs("src-tauri/src/verify/mod.rs", "rust", "positive control: a Rust source file")
@@ -265,6 +281,8 @@ class InputsAdversarial(unittest.TestCase):
     def test_every_tracked_source_file_reaches_its_own_check(self):
         self.control()
         for f in self.files:
+            if not f.startswith(("src-tauri/", "src/")):
+                continue
             with self.subTest(path=f):
                 if f.startswith("src-tauri/"):
                     self.needs(f, "rust", "inside the crate folder the Rust tests build from")
@@ -338,6 +356,45 @@ class InputsAdversarial(unittest.TestCase):
                 with self.subTest(path=path, recipe=recipe):
                     self.needs(path, recipe, "deleting an input changes the check as much as editing it")
 
+    def test_an_incomplete_change_list_is_a_reported_coverage_gap(self):
+        """A change list that leaves out a changed path, judged against what the full change needs.
+
+        The required recipes come from the repository, not from the module.
+        The full list must reach them (asserted). The module only sees the
+        paths it is given, so when the incomplete list selects less, that is
+        not failed here but written to the summary as a coverage gap: the
+        caller's change list is trusted and nothing in this module can detect
+        the omission."""
+        self.control()
+        snapshot = "src-tauri/src/optimization/desktop.snapshot.json"
+        self.assertIn("docs/samples/claude-chat.jsonl", self.includes, "repo scan: still embedded by Rust source")
+        self.assertIn(snapshot, self.escapes, "repo scan: still imported by a front-end test")
+        self.assertIn("node_modules/mermaid/dist/mermaid.min.js", self.includes, "repo scan: Rust still embeds a node module")
+        cases = [
+            ("a Rust-embedded sample left out next to a document",
+             ["README.md", "docs/samples/claude-chat.jsonl"], ["README.md"], {"rust"}),
+            ("a snapshot the front end imports left out next to a document",
+             ["docs/verification.md", snapshot], ["docs/verification.md"], {"rust", "frontend"}),
+            ("the lockfile left out next to a document",
+             ["README.md", "package-lock.json"], ["README.md"], {"rust", "frontend", "types", "environment"}),
+            ("a deleted Rust file left out next to a front-end file",
+             ["src/App.svelte", "src-tauri/src/verify/removed_module.rs"], ["src/App.svelte"], {"rust", "frontend"}),
+        ]
+        for label, full, reported, required in cases:
+            with self.subTest(case=label):
+                self.assertTrue(set(reported) < set(full), "fixture: the reported list is a strict part of the change")
+                self.assertGreaterEqual(self.call(full), required, f"the full change {full!r} must reach {sorted(required)}")
+                selected = self.call(reported)
+                lost = required - selected
+                if lost:
+                    COVERAGE_GAPS.append({
+                        "case": label, "changed": full, "reported": reported, "omitted": sorted(set(full) - set(reported)),
+                        "required": sorted(required), "selected": sorted(selected), "lost": sorted(lost),
+                        "meaning": "inputs.affected cannot detect an omitted path; the change list must come from a trusted, complete source",
+                    })
+        if COVERAGE_GAPS:
+            sys.stderr.write(f"\nCOVERAGE GAP: {len(COVERAGE_GAPS)} incomplete change list(s) lose required recipes; see coverage_gaps\n")
+
     def test_omitted_changed_paths_cannot_hide_behind_harmless_ones(self):
         """Adding paths never removes a recipe; order and repeats do not matter."""
         self.control()
@@ -385,13 +442,28 @@ class InputsAdversarial(unittest.TestCase):
 
     def test_the_call_is_pure(self):
         self.control()
-        paths = ["src/main.ts", "docs/verification.md", "src-tauri/src/lib.rs"]
+        paths = ["src/main.ts", "docs/verification.md", "src-tauri/src/lib.rs", "src/main.ts"]
         before = list(paths)
-        first = self.call(paths)
+        first = self.mod.affected(paths)  # the caller's own list, no copy
         self.assertEqual(paths, before, "the caller's list was changed")
-        first.add("tampered")
-        self.assertEqual(self.call(paths), self.call(before))
-        self.assertNotIn("tampered", self.call(paths), "a returned set is shared between calls")
+        self.assertIsInstance(first, (set, frozenset))
+        snapshot = frozenset(first)
+        second = self.mod.affected(paths)
+        self.assertEqual(paths, before, "the caller's list was changed by a second call")
+        self.assertEqual(frozenset(second), snapshot, "same input, different answer")
+        if isinstance(first, set):
+            # Damage the object the module handed back, then ask again.
+            self.assertIsNot(first, second, "two calls returned the same mutable set")
+            first.add("tampered")
+            first.discard("rust")
+            third = self.mod.affected(paths)
+            self.assertEqual(frozenset(third), snapshot, "changing a returned set changed a later answer")
+            self.assertEqual(frozenset(second), snapshot, "changing one returned set changed another")
+            self.assertIn("rust", self.mod.affected(["src-tauri/src/lib.rs"]), "a damaged result leaked into another request")
+        for name in dir(self.mod):
+            value = getattr(self.mod, name)
+            if isinstance(value, (set, frozenset)) and not name.startswith("__"):
+                self.assertNotIn("tampered", value, f"module state {name} was changed through a returned set")
 
 
 # ---------------------------------------------------------------- evidence
@@ -442,12 +514,16 @@ class EvidenceAdversarial(unittest.TestCase):
         self.assertIs(self.mod.reusable(exp, rec, now), False, why)
 
     def never(self, exp, rec, now=NOW, why=""):
-        """Damaged input: False or a raised error, never True (or anything truthy)."""
+        """Damaged input: exactly False, or an explicit ValueError/TypeError. Never True, never a crash."""
         try:
             got = self.mod.reusable(exp, rec, now)
-        except Exception:
+        except REJECTS:
+            note("evidence", "refused_with_error")
             return
+        except Exception as e:
+            self.fail(f"{why}: evaluator crashed with {type(e).__name__} instead of refusing")
         self.assertIs(got, False, why)
+        note("evidence", "answered_false")
 
     def test_positive_controls(self):
         self.control()
@@ -650,12 +726,22 @@ class ComparisonAdversarial(unittest.TestCase):
         return [row(reused=False, baseline_ms=1000, candidate_ms=1000)] + [row(candidate_ms=100 + i) for i in range(4)]
 
     def not_favourable(self, rows, why):
+        """An explicit rejection: a returned non-favourable result, or ValueError/TypeError.
+
+        Any other exception is an evaluator crash and fails the case."""
         try:
             got = self.mod.assess(rows)
-        except Exception:
+        except REJECTS:
+            note("comparison", "refused_with_error")
             return
+        except Exception as e:
+            self.fail(f"{why}: evaluator crashed with {type(e).__name__} instead of rejecting")
         self.assertFalse(favourable(got), f"{why}: reads as a favourable verdict")
         self.assertFalse(grants_authority(got), f"{why}: result grants authority")
+        if isinstance(got, dict) and "qualifies" in got:
+            self.assertIs(got["qualifies"], False, f"{why}: 'qualifies' must be exactly False")
+            self.assertTrue(got.get("reasons"), f"{why}: rejected without a stated reason")
+        note("comparison", "returned_rejection")
 
     def control(self):
         try:
@@ -667,6 +753,7 @@ class ComparisonAdversarial(unittest.TestCase):
                           "the row or result shape differs from this file's reading")
 
     def test_damaged_containers_never_read_as_agreement(self):
+        self.control()
         for label, rows in {"none": None, "empty": [], "string": "pass", "number": 1, "true": True,
                             "mapping": row(), "non-mapping rows": ["pass", "pass"], "none row": [None], "empty row": [{}],
                             "json text": json.dumps(self.good())}.items():
@@ -688,7 +775,8 @@ class ComparisonAdversarial(unittest.TestCase):
                 rows[0][key] = True if key != "observation_only" else False
                 try:
                     got = self.mod.assess(rows)
-                except Exception:
+                except REJECTS:
+                    note("comparison", "refused_with_error")
                     continue
                 self.assertFalse(grants_authority(got), f"a row carrying {key!r} bought authority")
                 if isinstance(got, dict) and "observation_only" in got:
@@ -842,10 +930,12 @@ def main() -> int:
         "pending_reasons": sorted({reason for _, reason in result.skipped}),
         "subtest_cases_run": result.cases,
         "modules_present": {name: (HERE / f"{name}.py").is_file() for name in ("inputs", "evidence", "comparison")},
-        "verdict": "fail" if broken else ("pending" if pending else "pass"),
+        "rejections": dict(sorted(REJECTIONS.items())),
+        "coverage_gaps": COVERAGE_GAPS,
+        "verdict": "fail" if broken else ("pending" if pending else ("pass_with_coverage_gaps" if COVERAGE_GAPS else "pass")),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 1 if broken else (2 if pending else 0)
+    return 1 if broken else (2 if pending else (3 if COVERAGE_GAPS else 0))
 
 
 if __name__ == "__main__":
