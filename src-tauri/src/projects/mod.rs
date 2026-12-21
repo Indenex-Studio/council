@@ -28,6 +28,7 @@ pub mod routine;
 pub mod status;
 pub(crate) mod throughput;
 pub mod worker;
+pub(crate) mod lifecycle;
 mod review;
 use review::GITHUB_REVIEW;
 #[cfg(test)]
@@ -430,10 +431,16 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let s = st.settings();
     // Reject a stale queued selection before CLI capability probes.
     crate::orchestration::launch(&st.store, &s, &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
-    let program = crate::setup::find_cli(account.kind, &s, &st.paths.home)?;
     let cwd = PathBuf::from(thread.worktree_path.as_deref().context("worker has no folder")?);
+    // The remote node resolves its own executable. No local Codex install is needed.
+    let program = if account.kind == BackendKind::Codex && thread.branch.is_some()
+        && thread.worktree_path.as_deref().and_then(crate::devices::split).is_some() {
+        PathBuf::from("codex")
+    } else {
+        crate::setup::find_cli(account.kind, &s, &st.paths.home)?
+    };
     let profile = profile_of(&thread.profile);
-    let mut spec = LaunchSpec::chat_seat(program.clone(), account.clone(), cwd);
+    let mut spec = LaunchSpec::chat_seat(program, account.clone(), cwd);
     let seat = thread.kind != "worker";
     spec.role = if seat { Role::Coordinator } else { Role::Worker };
     spec.profile = if seat { PermissionProfile::ReadOnly } else { profile };
@@ -483,7 +490,15 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
             }
         }
         BackendKind::Codex => {
-            let (known, codex_servers) = codex_worker_env(st, &program).await;
+            #[cfg(test)]
+            st.codex_probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let restricted = seat || crate::orchestration::review_host::assigned(thread);
+            let features = match &remote {
+                Some((device, _)) => launch::device_codex_features(&spec, device).await?,
+                None => codex_probe(&spec, &["features", "list"]).await?,
+            };
+            let known = codex::parse_feature_names(&features);
+            if known.is_empty() { bail!("Cannot determine Codex feature controls"); }
             let tools = &project.worker_tools;
             let keep = |f: &str| match f {
                 "apps" | "plugins" | "remote_plugin" => tools.account_connectors,
@@ -491,21 +506,27 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
                 "computer_use" => tools.codex_computer_use,
                 _ => false,
             };
-            spec.disable_features = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f) && !keep(f)).map(|f| f.to_string()).collect();
-            // Codex's own servers: keep the shared ones this project allows (and its browser backends if
-            // the browser is on); switch off the rest. Shared servers Codex doesn't have are added.
-            let browser_backends = ["cua_repl", "node_repl"];
-            spec.disable_mcp = codex_servers
-                .iter()
-                .filter(|n| !spec.mcp_servers.iter().any(|m| &m.name == *n))
-                .filter(|n| !(tools.codex_browser && browser_backends.contains(&n.as_str())))
-                .cloned()
-                .collect();
-            spec.mcp_servers.retain(|m| !codex_servers.contains(&m.name));
-            if seat || crate::orchestration::review_host::assigned(thread) {
-                spec.disable_features = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f)).map(|f| f.to_string()).collect();
-                spec.disable_mcp = codex_servers.clone();
-                spec.mcp_servers.clear();
+            spec.disable_features = codex::WORKER_DISABLED_FEATURES.iter().filter(|f| known.iter().any(|k| k == *f) && (restricted || !keep(f))).map(|f| f.to_string()).collect();
+            // The device owns its MCP configuration. Only local launches apply
+            // server overrides, so never read either machine's MCP secrets for SSH.
+            if remote.is_none() {
+                // A disabled plugin can remove servers from the effective config.
+                // Probing without these flags produces invalid transport overrides.
+                let codex_servers = enabled_servers(&codex_probe(&spec, &["mcp", "list", "--json"]).await?)?;
+                // Codex's own servers: keep the shared ones this project allows (and its browser backends if
+                // the browser is on); switch off the rest. Shared servers Codex doesn't have are added.
+                let browser_backends = ["cua_repl", "node_repl"];
+                spec.disable_mcp = codex_servers
+                    .iter()
+                    .filter(|n| !spec.mcp_servers.iter().any(|m| &m.name == *n))
+                    .filter(|n| !(tools.codex_browser && browser_backends.contains(&n.as_str())))
+                    .cloned()
+                    .collect();
+                spec.mcp_servers.retain(|m| !codex_servers.contains(&m.name));
+                if restricted {
+                    spec.disable_mcp = codex_servers.clone();
+                    spec.mcp_servers.clear();
+                }
             }
         }
     }
@@ -531,7 +552,8 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     }
     if let Some((dev, dir)) = remote {
         // CLI discovery can yield. Recheck the selected host and mapped directory.
-        let d = crate::devices::get(&dev)?;
+        let d = crate::devices::get(&dev.name)?;
+        if d != dev { bail!("Device changed during discovery"); }
         launch::check_mapping(st, thread, &d, false)?;
         if crate::devices::repo_on(&d, &project.id)? != dir {
             bail!("Device repository changed before launch");
@@ -571,30 +593,40 @@ fn attach_worker_tools(st: &AppState, thread: &Thread, spec: &mut LaunchSpec) {
     }
 }
 
-/// Codex's known feature names and the MCP servers enabled in its own config. Cached per program.
-async fn codex_worker_env(st: &AppState, program: &Path) -> (Vec<String>, Vec<String>) {
-    if let Some((p, f, m)) = st.codex_worker_env.lock().await.as_ref() {
-        if p == program {
-            return (f.clone(), m.clone());
+// The effective server list depends on the account, features and directory.
+async fn codex_probe(spec: &LaunchSpec, args: &[&str]) -> Result<String> {
+    let mut cmd = tokio::process::Command::new(&spec.program);
+    let (set, remove) = crate::backends::account_env(&spec.account);
+    cmd.args(args).envs(set);
+    for key in remove { cmd.env_remove(key); }
+    // Keep the local checkout pinned through the capability probe, like spawn.
+    let pin = spec.checkout.as_deref()
+        .map(|c| c.pin_for_exec(&spec.cwd)).transpose()?;
+    cmd.current_dir(pin.as_ref().map(|(_, path)| path).unwrap_or(&spec.cwd));
+    for f in &spec.disable_features { cmd.arg("--disable").arg(f); }
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15),
+        cmd.kill_on_drop(true).stdin(std::process::Stdio::null()).output()).await??;
+    if !out.status.success() { bail!("Cannot inspect Codex {} safely", args[0]); }
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+fn enabled_servers(raw: &str) -> Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Server { name: String, enabled: bool }
+    let servers: Vec<Server> = serde_json::from_str(raw)?;
+    servers.into_iter().filter(|s| s.enabled).map(|s| {
+        if s.name.is_empty() || !s.name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
+            bail!("Cannot safely restrict a Codex server name");
         }
-    }
-    let run = |args: &'static [&'static str]| {
-        let program = program.to_path_buf();
-        async move {
-            tokio::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output().await.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
-        }
-    };
-    let features = codex::parse_feature_names(&run(&["features", "list"]).await);
-    let mcp: Vec<String> = serde_json::from_str::<serde_json::Value>(&run(&["mcp", "list", "--json"]).await)
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter(|x| x["enabled"].as_bool().unwrap_or(false))
-        .filter_map(|x| x["name"].as_str().map(String::from))
-        .collect();
-    *st.codex_worker_env.lock().await = Some((program.to_path_buf(), features.clone(), mcp.clone()));
-    (features, mcp)
+        Ok(s.name)
+    }).collect()
+}
+
+#[test]
+fn invalid_server_discovery_fails_closed() {
+    assert!(enabled_servers("null").is_err());
+    assert!(enabled_servers(r#"[{"name":"missing-enabled"}]"#).is_err());
+    assert!(enabled_servers(r#"[{"name":"bad.key","enabled":true}]"#).is_err());
 }
 
 #[derive(Clone)]
@@ -3592,12 +3624,10 @@ done
         let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Codex, "Write docs")).await.unwrap();
         assert_eq!(th.branch.as_deref(), Some("codex/dm-t1-write-docs"));
         wait_status(&st, &th.id, &["waiting_for_you"]).await;
-        // The plugin server the fake refuses was dropped and the session still started; the others stay off.
-        let (_, mcp) = st.codex_worker_env.lock().await.clone().map(|(_, f, m)| (f, m)).unwrap();
-        assert_eq!(mcp, ["rea", "refuse_me"]);
+        // The disabled feature removes the plugin; the ordinary server stays off.
         let spec = worker_spec(&st, &st.store.thread(&th.id).unwrap()).await.unwrap();
         assert_eq!(spec.disable_features, ["apps"], "connectors off; shell stays on");
-        assert_eq!(spec.disable_mcp, ["rea", "refuse_me"], "not in the shared list, so off");
+        assert_eq!(spec.disable_mcp, ["rea"], "not in the shared list, so off");
         let items = st.store.items(&th.id, None).unwrap();
         assert!(items.iter().any(|i| i.kind == "tool" && i.text == "echo hi" && i.status.as_deref() == Some("ok")));
         let a = open_approval(&st, &th.id);

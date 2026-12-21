@@ -52,7 +52,7 @@ fn local_tmp(spec: &mut LaunchSpec) -> Result<()> {
 
 pub(super) async fn prepare(
     st: &AppState, thread: &Thread, repo: Option<&str>, spec: &mut LaunchSpec,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<(DeviceConfig, String)>> {
     let raw = thread.worktree_path.as_deref().context("worker has no folder")?;
     let Some(branch) = thread.branch.as_deref() else {
         if thread.kind == "worker" {
@@ -78,7 +78,7 @@ pub(super) async fn prepare(
         target.validate(&home, &checkout)?;
         ensure!(devices::get(name)? == d, "device changed during preparation");
         check_mapping(st, thread, &d, true)?;
-        (checkout, Some((d.name, target.repo)))
+        (checkout, Some((d, target.repo)))
     } else {
         let cwd = local_worktree(st, &thread.project_id, branch, &spec.cwd)?;
         let repo = Path::new(repo.context("worker repository missing")?);
@@ -89,6 +89,27 @@ pub(super) async fn prepare(
         local_tmp(spec)?;
     }
     Ok(remote)
+}
+
+// Use the same verified checkout, executable lookup and account environment as
+// remote_plan. The node pins and rechecks the checkout before starting Codex.
+fn feature_request(spec: &LaunchSpec) -> Result<serde_json::Value> {
+    let checkout = spec.checkout.as_deref().context("Device probe requires a checkout")?;
+    ensure!(checkout.local_project.is_none() && checkout.cwd == spec.cwd, "Device checkout changed");
+    Ok(json!({
+        "op": "run_worker", "program": "codex", "args": ["features", "list"],
+        "checkout": checkout, "cwd": spec.cwd,
+        "env_remove": ["CODEX_HOME", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]
+    }))
+}
+
+pub(super) async fn device_codex_features(spec: &LaunchSpec, device: &DeviceConfig) -> Result<String> {
+    let request = feature_request(spec)?;
+    let device = device.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        devices::run_blocking(&device, &request, Duration::from_secs(15))
+    }).await?.map_err(|_| anyhow::anyhow!("Cannot inspect Codex features on the selected device"))?;
+    Ok(String::from_utf8(bytes)?)
 }
 
 fn apply(spec: &mut LaunchSpec, checkout: Checkout) -> Result<()> {
@@ -115,6 +136,31 @@ mod tests {
         spec.role = Role::Worker;
         spec.profile = profile;
         spec
+    }
+
+    #[test]
+    fn device_feature_probe_uses_remote_checkout_only() -> Result<()> {
+        let mut spec = worker(BackendKind::Codex, PermissionProfile::ReadOnly, "/device/work");
+        spec.program = "/missing/local-cli".into();
+        spec.account.folder = Some("/private/local-account".into());
+        assert!(feature_request(&spec).is_err());
+        let checkout = Checkout {
+            cwd: spec.cwd.clone(), repo: "/device/repo".into(), common: "/device/repo/.git".into(),
+            own: "/device/repo/.git/worktrees/work".into(), branch: "codex/task".into(),
+            directories: [(1, 2); 3], local_project: None,
+        };
+        spec.checkout = Some(Box::new(checkout.clone()));
+        let req = feature_request(&spec)?;
+        assert_eq!(req["op"], "run_worker");
+        assert_eq!(req["program"], "codex");
+        assert_eq!(req["args"], json!(["features", "list"]));
+        assert_eq!(req["checkout"], json!(checkout));
+        assert_eq!(req["cwd"], json!(checkout.cwd));
+        assert!(req["env_remove"].as_array().unwrap().contains(&json!("CODEX_HOME")));
+        assert!(!req.to_string().contains("local-"));
+        spec.cwd = "/another/path".into();
+        assert!(feature_request(&spec).is_err());
+        Ok(())
     }
 
     #[test]
