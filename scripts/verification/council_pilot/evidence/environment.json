@@ -1,0 +1,689 @@
+{
+ "all_checks_hold": true,
+ "authority": "observation only; grants no approval, skip or reuse",
+ "checks": {
+  "change_reaches_witness_only_transitively": true,
+  "clean_runs_pass": true,
+  "cold_errors_never_detected": true,
+  "control_passes_before_change": true,
+  "failure_detected_every_time": true,
+  "identities_stable": true,
+  "restored_control_passes": true,
+  "warm_copy_unchanged": true,
+  "warm_runs_pass": true
+ },
+ "clean_runs": [
+  {
+   "argv": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    ".",
+    "-p",
+    "test_*.py",
+    "-v"
+   ],
+   "errored": [],
+   "exit_code": 0,
+   "failed": [],
+   "prep_cpu_s": 0.012,
+   "prep_wall_s": 0.0113,
+   "ran": 64,
+   "reasons": [],
+   "summary": "OK",
+   "summary_counts": {},
+   "test_cpu_sys_s": 0.1379,
+   "test_cpu_user_s": 0.9519,
+   "test_wall_s": 1.468,
+   "timed_out": false,
+   "total_wall_s": 1.4793,
+   "verdict": "pass"
+  },
+  {
+   "argv": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    ".",
+    "-p",
+    "test_*.py",
+    "-v"
+   ],
+   "errored": [],
+   "exit_code": 0,
+   "failed": [],
+   "prep_cpu_s": 0.0093,
+   "prep_wall_s": 0.0092,
+   "ran": 64,
+   "reasons": [],
+   "summary": "OK",
+   "summary_counts": {},
+   "test_cpu_sys_s": 0.1888,
+   "test_cpu_user_s": 1.0179,
+   "test_wall_s": 1.5793,
+   "timed_out": false,
+   "total_wall_s": 1.5885,
+   "verdict": "pass"
+  },
+  {
+   "argv": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    ".",
+    "-p",
+    "test_*.py",
+    "-v"
+   ],
+   "errored": [],
+   "exit_code": 0,
+   "failed": [],
+   "prep_cpu_s": 0.0107,
+   "prep_wall_s": 0.0108,
+   "ran": 64,
+   "reasons": [],
+   "summary": "OK",
+   "summary_counts": {},
+   "test_cpu_sys_s": 0.1871,
+   "test_cpu_user_s": 1.203,
+   "test_wall_s": 1.7636,
+   "timed_out": false,
+   "total_wall_s": 1.7744,
+   "verdict": "pass"
+  }
+ ],
+ "cleanup": {
+  "new_dev_shm_entries": 0,
+  "scratch_removed": true
+ },
+ "cold_error_probes": [
+  {
+   "argv": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    ".",
+    "-p",
+    "test_*.py",
+    "-v"
+   ],
+   "as_negative_control": "environment_error",
+   "as_positive_control": "environment_error",
+   "errored": [
+    "unittest.loader._FailedTest.test_claims",
+    "unittest.loader._FailedTest.test_nested",
+    "unittest.loader._FailedTest.test_preflight",
+    "unittest.loader._FailedTest.test_scratch"
+   ],
+   "exit_code": 1,
+   "failed": [],
+   "probe": "changed_dependency_missing",
+   "ran": 27,
+   "reasons": [
+    "module_failed_to_load",
+    "errors_reported",
+    "identities_changed",
+    "non_assertion_exception"
+   ],
+   "summary": "FAILED",
+   "summary_counts": {
+    "errors": 4
+   },
+   "test_cpu_sys_s": 0.031,
+   "test_cpu_user_s": 0.1018,
+   "test_wall_s": 0.1382,
+   "timed_out": false,
+   "verdict": "environment_error"
+  },
+  {
+   "argv": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    ".",
+    "-p",
+    "test_*.py",
+    "-v"
+   ],
+   "as_negative_control": "environment_error",
+   "as_positive_control": "environment_error",
+   "errored": [
+    "unittest.loader._FailedTest.test_claims",
+    "unittest.loader._FailedTest.test_nested"
+   ],
+   "exit_code": 1,
+   "failed": [
+    {
+     "id": "test_scratch.ScratchTests.test_changed_dependency_scope_always_cold",
+     "message": "AssertionError: 147456 != 0",
+     "subtest": "(field='project')"
+    }
+   ],
+   "probe": "change_applied_with_missing_module",
+   "ran": 44,
+   "reasons": [
+    "module_failed_to_load",
+    "errors_reported",
+    "identities_changed",
+    "non_assertion_exception"
+   ],
+   "summary": "FAILED",
+   "summary_counts": {
+    "errors": 2,
+    "failures": 1
+   },
+   "test_cpu_sys_s": 0.0466,
+   "test_cpu_user_s": 0.4301,
+   "test_wall_s": 0.4922,
+   "timed_out": false,
+   "verdict": "environment_error"
+  },
+  {
+   "argv": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    ".",
+    "-p",
+    "test_*.py",
+    "-v"
+   ],
+   "as_negative_control": "environment_error",
+   "as_positive_control": "environment_error",
+   "errored": [],
+   "exit_code": 5,
+   "failed": [],
+   "probe": "unprepared_empty_copy",
+   "ran": 0,
+   "reasons": [
+    "no_tests_ran",
+    "not_a_test_failure_exit",
+    "identities_changed"
+   ],
+   "summary": "NO TESTS RAN",
+   "summary_counts": {},
+   "test_cpu_sys_s": 0.0041,
+   "test_cpu_user_s": 0.0368,
+   "test_wall_s": 0.0415,
+   "timed_out": false,
+   "verdict": "environment_error"
+  },
+  {
+   "argv": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "absent",
+    "-p",
+    "test_*.py",
+    "-v"
+   ],
+   "as_negative_control": "environment_error",
+   "as_positive_control": "environment_error",
+   "errored": [],
+   "exit_code": 1,
+   "failed": [],
+   "probe": "missing_start_directory",
+   "ran": null,
+   "reasons": [
+    "unreadable_report",
+    "no_tests_ran",
+    "not_a_test_failure_exit",
+    "identities_changed"
+   ],
+   "summary": null,
+   "summary_counts": {},
+   "test_cpu_sys_s": 0.0038,
+   "test_cpu_user_s": 0.038,
+   "test_wall_s": 0.0424,
+   "timed_out": false,
+   "verdict": "environment_error"
+  }
+ ],
+ "commands": {
+  "cwd": "<disposable copy>",
+  "environment": [
+   "PATH",
+   "LANG"
+  ],
+  "snapshot": [
+   "git",
+   "-C",
+   "<repo>",
+   "archive",
+   "--format=tar",
+   "f743be270bc707e39e3c41dff8a3f6f3f77b8569"
+  ],
+  "suite": [
+   "python3",
+   "-B",
+   "-m",
+   "unittest",
+   "discover",
+   "-s",
+   ".",
+   "-p",
+   "test_*.py",
+   "-v"
+  ],
+  "timeout_s": 120.0
+ },
+ "limitations": [
+  "One machine and one interpreter per invocation; timings are not comparable across hosts.",
+  "Clean means a fresh copy from Git objects. The interpreter, standard library and OS file cache are already present, so no first-ever start is measured.",
+  "-B writes no bytecode, so warm runs differ from clean runs only by skipped preparation.",
+  "CPU is user plus system time of reaped child processes; a child killed on timeout may be undercounted.",
+  "One negative control with one edit. It shows this change is caught, not that others are.",
+  "The suite uses private directories in /dev/shm that it removes itself; this helper only counts new entries there and never deletes them.",
+  "The import chain is read statically; dynamic imports are not followed."
+ ],
+ "negative_control": {
+  "before": {
+   "argv": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    ".",
+    "-p",
+    "test_*.py",
+    "-v"
+   ],
+   "errored": [],
+   "exit_code": 0,
+   "failed": [],
+   "ran": 64,
+   "reasons": [],
+   "summary": "OK",
+   "summary_counts": {},
+   "test_cpu_sys_s": 0.1871,
+   "test_cpu_user_s": 0.78,
+   "test_wall_s": 1.351,
+   "timed_out": false,
+   "verdict": "pass"
+  },
+  "changed": [
+   {
+    "argv": [
+     "python3",
+     "-B",
+     "-m",
+     "unittest",
+     "discover",
+     "-s",
+     ".",
+     "-p",
+     "test_*.py",
+     "-v"
+    ],
+    "errored": [],
+    "exit_code": 1,
+    "failed": [
+     {
+      "id": "test_nested.NestedTests.test_no_reuse_across_scopes",
+      "message": "AssertionError: {'reused': 36} != {'verified': 36}",
+      "subtest": "(field='project')"
+     },
+     {
+      "id": "test_scratch.ScratchTests.test_changed_dependency_scope_always_cold",
+      "message": "AssertionError: 147456 != 0",
+      "subtest": "(field='project')"
+     }
+    ],
+    "prep_cpu_s": 0.0003,
+    "prep_wall_s": 0.0007,
+    "ran": 64,
+    "reasons": [],
+    "summary": "FAILED",
+    "summary_counts": {
+     "failures": 2
+    },
+    "test_cpu_sys_s": 0.1548,
+    "test_cpu_user_s": 0.8807,
+    "test_wall_s": 1.4215,
+    "timed_out": false,
+    "total_wall_s": 1.4222,
+    "verdict": "failure_detected"
+   },
+   {
+    "argv": [
+     "python3",
+     "-B",
+     "-m",
+     "unittest",
+     "discover",
+     "-s",
+     ".",
+     "-p",
+     "test_*.py",
+     "-v"
+    ],
+    "errored": [],
+    "exit_code": 1,
+    "failed": [
+     {
+      "id": "test_nested.NestedTests.test_no_reuse_across_scopes",
+      "message": "AssertionError: {'reused': 36} != {'verified': 36}",
+      "subtest": "(field='project')"
+     },
+     {
+      "id": "test_scratch.ScratchTests.test_changed_dependency_scope_always_cold",
+      "message": "AssertionError: 147456 != 0",
+      "subtest": "(field='project')"
+     }
+    ],
+    "prep_cpu_s": 0.0004,
+    "prep_wall_s": 0.0008,
+    "ran": 64,
+    "reasons": [],
+    "summary": "FAILED",
+    "summary_counts": {
+     "failures": 2
+    },
+    "test_cpu_sys_s": 0.1268,
+    "test_cpu_user_s": 0.8038,
+    "test_wall_s": 1.3113,
+    "timed_out": false,
+    "total_wall_s": 1.3121,
+    "verdict": "failure_detected"
+   },
+   {
+    "argv": [
+     "python3",
+     "-B",
+     "-m",
+     "unittest",
+     "discover",
+     "-s",
+     ".",
+     "-p",
+     "test_*.py",
+     "-v"
+    ],
+    "errored": [],
+    "exit_code": 1,
+    "failed": [
+     {
+      "id": "test_nested.NestedTests.test_no_reuse_across_scopes",
+      "message": "AssertionError: {'reused': 36} != {'verified': 36}",
+      "subtest": "(field='project')"
+     },
+     {
+      "id": "test_scratch.ScratchTests.test_changed_dependency_scope_always_cold",
+      "message": "AssertionError: 147456 != 0",
+      "subtest": "(field='project')"
+     }
+    ],
+    "prep_cpu_s": 0.0004,
+    "prep_wall_s": 0.001,
+    "ran": 64,
+    "reasons": [],
+    "summary": "FAILED",
+    "summary_counts": {
+     "failures": 2
+    },
+    "test_cpu_sys_s": 0.1558,
+    "test_cpu_user_s": 0.9746,
+    "test_wall_s": 1.5297,
+    "timed_out": false,
+    "total_wall_s": 1.5307,
+    "verdict": "failure_detected"
+   }
+  ],
+  "expected_failures": [
+   "test_nested.NestedTests.test_no_reuse_across_scopes",
+   "test_scratch.ScratchTests.test_changed_dependency_scope_always_cold"
+  ],
+  "file": "benchmark.py",
+  "import_chain": [
+   "test_nested",
+   "benchmark_scratch",
+   "benchmark"
+  ],
+  "new": "\"project\": \"second\"",
+  "old": "\"project\": \"council\"",
+  "restored": {
+   "argv": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    ".",
+    "-p",
+    "test_*.py",
+    "-v"
+   ],
+   "errored": [],
+   "exit_code": 0,
+   "failed": [],
+   "files_match_pin": true,
+   "prep_cpu_s": 0.0003,
+   "prep_wall_s": 0.0008,
+   "ran": 64,
+   "reasons": [],
+   "summary": "OK",
+   "summary_counts": {},
+   "test_cpu_sys_s": 0.1747,
+   "test_cpu_user_s": 0.9466,
+   "test_wall_s": 1.4976,
+   "timed_out": false,
+   "total_wall_s": 1.4984,
+   "verdict": "pass"
+  },
+  "witness_module": "test_nested"
+ },
+ "runtime": {
+  "interpreter": "argv[0] is the interpreter running this helper",
+  "machine": "x86_64",
+  "python": "3.13.18",
+  "system": "Linux"
+ },
+ "schema": "council-pilot/environment-cases/v1",
+ "source": {
+  "commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+  "files_sha256": {
+   "CLAIMS.md": "183a21d12a92a622d46e05bed7547794bba8e54e494b21c27047b20df3a70a5b",
+   "HOST_INVENTORY.md": "2bf0f420695ac56030a57af239c535c6b8574415789a804169a404cb12f30a42",
+   "README.md": "f9ce37c2eb7ce63378db35aef45d448716b192c96723451f49f9e66f253bc976",
+   "benchmark.py": "80759c72c8ded96a8354eee50bd543d541c5c2d61abb59e9e6c0ba9c63864806",
+   "benchmark_claims.py": "a39de17dd42bd25bf56a776f1120718e3bd3bf2b5851390d048c264b77c103c1",
+   "benchmark_scratch.py": "542817ddeb9c3e6df67acaed672a1aff3efb5b78a27dd37f3cde48d2b1a3182a",
+   "claims.py": "cca80d0b3ca486e8aaf32b0dabc4cef84ce611d0322badc5ddeb46b49507020c",
+   "collector.py": "fef0c1d35cf6c678c301bc21a9db6891fb4ed656cda4aa35f9a8cc77d202535f",
+   "preflight.py": "56d7d8195a7f9b985c5865452264826d14c4ac2fd711d667bb5206d091264b89",
+   "suitability.py": "f51f3dce61d2959016b0c3877d86d883354fd2aa79c750a63a6d74fecf2b953f",
+   "test_claims.py": "6810d921e257c8fc614ce8bd0d58f9af5e69ce7a8ec8efc3f6862f23c0ca32f1",
+   "test_collector.py": "c30c0945038f736be28285790616531ec65642a6e1f484ed7232b170e926e043",
+   "test_collector_files.py": "0ea4fb5e9c8329c0faecea7c1abe07c5cfeb207a4773572a4d7dc9793dc358fd",
+   "test_nested.py": "d4323673b30d908008455f6aa293195d59f26dbb4c036cce758d02e7e99a4b48",
+   "test_preflight.py": "95d28aef94c790c73b5c028cff856b64907a85278b28ccecaa7faa7e63cac8d5",
+   "test_scratch.py": "ea8bbcaa51a2665895aa94ea8791935d8166cf5ff9f8a654695ad9bc0b2e70c7",
+   "test_suitability.py": "528280eade524c5e16c0be348abba898c126053f610228a2ad5ed8537a3e1158"
+  },
+  "suite": "scripts/verification/environment",
+  "tree": "f743be270bc707e39e3c41dff8a3f6f3f77b8569"
+ },
+ "tests": {
+  "count": 64,
+  "identities": [
+   "test_claims.ClaimTests.test_completed_wave_only_suppresses_its_own_overlapping_requests",
+   "test_claims.ClaimTests.test_crash_releases_lock_and_recovers_staged_claim_active_and_staged_finish",
+   "test_claims.ClaimTests.test_expiry_during_final_write_with_no_successor",
+   "test_claims.ClaimTests.test_fresh_calls_are_cold_and_private",
+   "test_claims.ClaimTests.test_limits_and_closed_session",
+   "test_claims.ClaimTests.test_no_replay_after_success_or_failure",
+   "test_claims.ClaimTests.test_npm_only_supplies_pinned_bytes",
+   "test_claims.ClaimTests.test_recheck_before_join_and_after_claim",
+   "test_claims.ClaimTests.test_scope_fields_and_host_authority",
+   "test_claims.ClaimTests.test_timeout_and_scope_isolation_then_fence_stopped_owner",
+   "test_claims.ClaimTests.test_waiting_follower_never_prepares_or_receives_partial_inputs",
+   "test_collector.CollectorTests.test_approval_expires_during_measurement",
+   "test_collector.CollectorTests.test_missing_leaf_is_distinct_from_denied_access",
+   "test_collector.CollectorTests.test_no_opt_in_wrong_scope_and_invalid_grant_do_no_io",
+   "test_collector.CollectorTests.test_only_expected_digests_and_no_execution",
+   "test_collector.CollectorTests.test_unsafe_leaf_is_neither_present_nor_absent",
+   "test_collector.CollectorTests.test_wrong_digest_does_not_disclose_unapproved_bytes",
+   "test_collector_files.FileTests.test_deadline_revocation_and_unusable_clocks_discard_results",
+   "test_collector_files.FileTests.test_invalid_paths_denied_before_any_observation",
+   "test_collector_files.FileTests.test_missing_redirected_or_replaced_parent_is_not_absence",
+   "test_collector_files.FileTests.test_missing_tool_appears_before_completion",
+   "test_collector_files.FileTests.test_partial_observations_are_never_a_suitability_inventory",
+   "test_collector_files.FileTests.test_read_budget_and_no_directory_scan",
+   "test_collector_files.FileTests.test_rename_over_open_file_even_with_identical_bytes",
+   "test_collector_files.FileTests.test_same_size_in_place_edit_while_reading_another_tool",
+   "test_nested.NestedTests.test_cli_opt_in",
+   "test_nested.NestedTests.test_direct_and_nested_layouts_have_separate_keys",
+   "test_nested.NestedTests.test_existing_checks_cover_both_levels",
+   "test_nested.NestedTests.test_failure_empties_the_pool",
+   "test_nested.NestedTests.test_layout_needs_literal_host_approval",
+   "test_nested.NestedTests.test_matching_attempts_share_bytes_with_unique_executions_and_outputs",
+   "test_nested.NestedTests.test_neither_directory_can_repeat",
+   "test_nested.NestedTests.test_no_reuse_across_scopes",
+   "test_nested.NestedTests.test_only_the_fixed_member_of_a_direct_attempt",
+   "test_nested.NestedTests.test_session_still_rejects_nested_attempts",
+   "test_nested.NestedTests.test_symlink_escapes",
+   "test_preflight.PreflightTests.test_absent_or_corrupt_tools_and_profile",
+   "test_preflight.PreflightTests.test_changed_archive_and_missing_sibling_invalidate_warm_batch",
+   "test_preflight.PreflightTests.test_cli_batch_and_inventory_no_environment_discovery",
+   "test_preflight.PreflightTests.test_exact_hits_only_inside_one_batch",
+   "test_preflight.PreflightTests.test_exact_path_and_file_pins",
+   "test_preflight.PreflightTests.test_fingerprint_partitions_all_host_facts",
+   "test_preflight.PreflightTests.test_limits_and_nonregular_inputs",
+   "test_preflight.PreflightTests.test_malformed_locks_and_unsupported_sources",
+   "test_preflight.PreflightTests.test_no_unsafe_overrides_or_paths",
+   "test_preflight.PreflightTests.test_receipt_root_cannot_opt_into_a_smaller_lock",
+   "test_preflight.PreflightTests.test_t219_job_tokens",
+   "test_scratch.ScratchTests.test_23_record_repin_cannot_hide_missing_archives",
+   "test_scratch.ScratchTests.test_changed_dependency_scope_always_cold",
+   "test_scratch.ScratchTests.test_cli_profiles_cannot_grant_their_own_root",
+   "test_scratch.ScratchTests.test_corrupt_or_missing_input_flushes_the_batch",
+   "test_scratch.ScratchTests.test_distinct_executions_and_exact_archive_identity",
+   "test_scratch.ScratchTests.test_host_approval_and_fresh_paths",
+   "test_scratch.ScratchTests.test_npm_only_reuses_bytes_and_rejects_install_tree",
+   "test_scratch.ScratchTests.test_source_and_run_are_execution_only",
+   "test_suitability.SuitabilityTests.test_absence_is_distinct_from_incomplete_evidence",
+   "test_suitability.SuitabilityTests.test_fresh_exact_match",
+   "test_suitability.SuitabilityTests.test_invalid_and_unbounded_input",
+   "test_suitability.SuitabilityTests.test_known_mismatches",
+   "test_suitability.SuitabilityTests.test_no_inventory_or_verifier_never_suggests_a_runner",
+   "test_suitability.SuitabilityTests.test_receipt_shape_and_archive_identity",
+   "test_suitability.SuitabilityTests.test_scope_mismatch_cannot_exclude_a_runner",
+   "test_suitability.SuitabilityTests.test_stale_future_expired_and_invalid_clocks",
+   "test_suitability.SuitabilityTests.test_untrusted_and_tampered_bytes"
+  ]
+ },
+ "warm_runs": [
+  {
+   "argv": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    ".",
+    "-p",
+    "test_*.py",
+    "-v"
+   ],
+   "errored": [],
+   "exit_code": 0,
+   "failed": [],
+   "prep_cpu_s": 0.0,
+   "prep_wall_s": 0.0,
+   "ran": 64,
+   "reasons": [],
+   "summary": "OK",
+   "summary_counts": {},
+   "test_cpu_sys_s": 0.1651,
+   "test_cpu_user_s": 0.9247,
+   "test_wall_s": 1.4621,
+   "timed_out": false,
+   "total_wall_s": 1.4621,
+   "verdict": "pass"
+  },
+  {
+   "argv": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    ".",
+    "-p",
+    "test_*.py",
+    "-v"
+   ],
+   "errored": [],
+   "exit_code": 0,
+   "failed": [],
+   "prep_cpu_s": 0.0,
+   "prep_wall_s": 0.0,
+   "ran": 64,
+   "reasons": [],
+   "summary": "OK",
+   "summary_counts": {},
+   "test_cpu_sys_s": 0.1836,
+   "test_cpu_user_s": 0.9649,
+   "test_wall_s": 1.5285,
+   "timed_out": false,
+   "total_wall_s": 1.5285,
+   "verdict": "pass"
+  },
+  {
+   "argv": [
+    "python3",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    ".",
+    "-p",
+    "test_*.py",
+    "-v"
+   ],
+   "errored": [],
+   "exit_code": 0,
+   "failed": [],
+   "prep_cpu_s": 0.0,
+   "prep_wall_s": 0.0,
+   "ran": 64,
+   "reasons": [],
+   "summary": "OK",
+   "summary_counts": {},
+   "test_cpu_sys_s": 0.0932,
+   "test_cpu_user_s": 0.8672,
+   "test_wall_s": 1.3575,
+   "timed_out": false,
+   "total_wall_s": 1.3575,
+   "verdict": "pass"
+  }
+ ]
+}
