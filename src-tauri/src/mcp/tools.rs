@@ -396,8 +396,14 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 // A failed launch only concerns this one worker: say so, so the coordinator
                 // keeps starting the rest instead of stopping the whole rollout.
                 .map_err(|e| {
-                    let after = st.store.threads(Some(&g.project_id)).map(|ts| ts.into_iter().map(|t| t.id).collect::<Vec<_>>()).unwrap_or_default();
-                    spawn_failed(e, after.iter().any(|id| !before.contains(id)))
+                    // A new thread with this title that's still there: the launch may have gone out.
+                    // Other starts in this project at the same time have other titles; if the
+                    // store can't be read, assume it may have gone out.
+                    let title = args["title"].as_str().unwrap_or_default();
+                    let left_behind = st.store.threads(Some(&g.project_id))
+                        .map(|ts| ts.iter().any(|t| t.title == title && !before.contains(&t.id)))
+                        .unwrap_or(true);
+                    spawn_failed(e, left_behind)
                 })?;
                 if placement == "cloud: cloud first" {
                     projects::note(st, &sink, &t.id, &format!("Cloud first: runs as a Codex cloud task on {}.", account.name));
