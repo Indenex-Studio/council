@@ -1080,14 +1080,7 @@ missing = { workspace = true }"#),
         assert_eq!(impact(&files, &["lib/main.ts"], true)["reason"], LIMIT);
     }
 
-    // Compare the entire report, including reason, roots and any leaked edges.
-    fn fallback_permutations(
-        files: [(&str, &str); 3],
-        change: &str,
-        roots: &[&str],
-        reason: &str,
-    ) {
-        let report = impact(&files, &[change], true);
+    fn assert_fallback(report: &Value, roots: &[&str], reason: &str) {
         assert_eq!(report["fallback"], true);
         assert_eq!(report["reason"], reason);
         assert_eq!(report["roots"], json!(roots));
@@ -1096,10 +1089,82 @@ missing = { workspace = true }"#),
         assert_eq!(report["scope"], "full_project");
         assert_eq!(report["requirements"], json!(["full"]));
         assert_eq!(report["advisory_only"], true);
+    }
+
+    // Compare the entire report, including reason, roots and any leaked edges.
+    fn fallback_permutations(
+        files: [(&str, &str); 3],
+        change: &str,
+        roots: &[&str],
+        reason: &str,
+    ) {
+        let report = impact(&files, &[change], true);
+        assert_fallback(&report, roots, reason);
         for [i, j, k] in [[0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
             let permuted = [files[i], files[j], files[k]];
             assert_eq!(impact(&permuted, &[change], true), report);
         }
+    }
+
+    const CHAIN: &[(&str, &str)] = &[
+        ("app/tsconfig.json", r#"{"references":[{"path":"../ui"}]}"#),
+        ("ui/tsconfig.json", r#"{"references":[{"path":"../lib"}]}"#),
+        ("lib/tsconfig.json", r#"{"references":[{"path":"../core"}]}"#),
+        ("other/tsconfig.json", "{}"),
+        ("core/tsconfig.json", "{}"),
+    ];
+    const CHAIN_ROOTS: &[&str] = &["app", "core", "lib", "other", "ui"];
+
+    #[test]
+    fn impact_regression_indirect_change_and_source_move() {
+        check(CHAIN, "core/value.ts", &["app", "core", "lib", "ui"], None);
+        check(CHAIN, "lib/index.ts", &["app", "lib", "ui"], None);
+        // Moving a source out of lib must still reach consumers of its old owner.
+        let moved = impact(CHAIN, &["lib/value.ts", "other/value.ts"], true);
+        assert_eq!(moved["fallback"], false, "{moved}");
+        assert_eq!(moved["affected"], json!(["app", "lib", "other", "ui"]));
+        assert_eq!(moved, impact(CHAIN, &["other/value.ts", "lib/value.ts"], true));
+    }
+
+    #[test]
+    fn impact_regression_deleted_or_renamed_dependency() {
+        // The post-change snapshot still has lib's old reference to core.
+        let mut files = CHAIN.to_vec();
+        files.retain(|(path, _)| *path != "core/tsconfig.json");
+        let deleted = impact(&files, &["core/tsconfig.json"], true);
+        assert_fallback(&deleted, &["app", "lib", "other", "ui"], UNRESOLVED);
+
+        files.push(("moved/tsconfig.json", "{}"));
+        let changes = ["core/tsconfig.json", "moved/tsconfig.json"];
+        let renamed = impact(&files, &changes, true);
+        let roots = ["app", "lib", "moved", "other", "ui"];
+        assert_fallback(&renamed, &roots, UNRESOLVED);
+        files.reverse();
+        assert_eq!(renamed, impact(&files, &[changes[1], changes[0]], true));
+    }
+
+    #[test]
+    fn impact_regression_cycle_outside_changed_component() {
+        let mut files = CYCLE.to_vec();
+        files.push(("consumer/tsconfig.json", r#"{"references":[{"path":"../other"}]}"#));
+        // Even a fully processed component cannot supply a partial result.
+        let report = impact(&files, &["other/index.ts"], true);
+        assert_fallback(&report, &["a", "b", "consumer", "other"], "dependency cycle");
+    }
+
+    #[test]
+    fn impact_regression_unknown_scope_discards_known_impact() {
+        let known = "core/value.ts";
+        for (unknown, reason) in [
+            ("outside/value.ts", "unknown owner"),
+            ("ui/tsconfig.json", "shared or unknown change"),
+        ] {
+            let report = impact(CHAIN, &[known, unknown], true);
+            assert_fallback(&report, CHAIN_ROOTS, reason);
+            assert_eq!(report, impact(CHAIN, &[unknown, known], true));
+        }
+        assert_fallback(&impact(CHAIN, &[known], false), CHAIN_ROOTS, "incomplete snapshot");
+        assert_fallback(&impact(CHAIN, &[], true), CHAIN_ROOTS, "unknown changes");
     }
 
     #[test]
