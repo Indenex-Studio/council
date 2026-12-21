@@ -23,6 +23,7 @@ pub mod heartbeat;
 pub mod instructions;
 pub(crate) mod queue;
 mod recovery;
+pub mod resource_pause;
 pub(crate) mod queue_health;
 mod publication;
 pub use publication::{open_pr, review_gate};
@@ -33,6 +34,7 @@ pub(crate) mod throughput;
 pub mod worker;
 pub(crate) mod lifecycle;
 mod review;
+pub(crate) mod review_gate;
 use review::GITHUB_REVIEW;
 #[cfg(test)]
 mod review_tests;
@@ -367,7 +369,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
             "- When reviewing another worker's branch, pin the full base and head SHAs before inspection.\n",
             "  For a GitHub review, use only Council's pinned GitHub reads above, even when running locally. Never fall back to shell commands or request network access for these reads.\n",
             "  For a local worktree review, inspect the diff from the merge base to the pinned head and read files at that exact commit.\n",
-            "  Run only read-only checks against the reviewed snapshot. If required evidence is unavailable, report the gap and leave the review pending.\n",
+            "  Run only read-only checks against the reviewed snapshot. If required evidence is unavailable, report the gap and leave the review pending. A check that couldn't run is never by itself a reason to fail a review.\n",
             "  To build or test the reviewed commit, call Council's `verify` tool with its full SHA as commit: it runs in Council's own clean checkout and reuses a passing result for exactly that tree.\n",
             "  Recheck both refs immediately before your verdict. If either moved, review again.\n",
             "  For a completed review, call `record_review` once with the target worker id, the reviewed head's full lowercase 40-character SHA as expected_sha, passed true/false and a short summary. For a failure, state exactly what must change.\n",
@@ -1466,12 +1468,13 @@ async fn stop_and_wait(st: &AppState, thread_id: &str) {
 }
 
 /// Approve every request still waiting from a running session, as "Approve by itself: Everything"
-/// would have (a delegating coordinator's own requests excepted).
+/// would have (a delegating coordinator's own requests and reviews' requests excepted).
 pub async fn approve_waiting(st: &Arc<AppState>) {
     let delegates = st.settings().coordinator_delegates;
     for (tid, iid) in st.store.open_approvals().unwrap_or_default() {
         let Ok(t) = st.store.thread(&tid) else { continue };
-        if (t.kind == "coordinator" && delegates) || !is_running(st, &tid).await {
+        // A review's open requests are the ones Council left for the user's own answer.
+        if (t.kind == "coordinator" && delegates) || worker::is_review(&t) || !is_running(st, &tid).await {
             continue;
         }
         let _ = answer(st, &tid, &iid, true, false).await;
@@ -2699,6 +2702,34 @@ done
         assert!(notes.iter().any(|n| n.contains("check the CI run")), "the earlier one is delivered too: {notes:?}");
         assert!(st.store.pending_followups(Some(&proj.id)).unwrap().is_empty());
         // It was started with the notes (the fake CLI then asks for an approval).
+        wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
+        let _ = stop(&st, &c.id).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_coordinator_is_restarted_for_its_notes_a_few_times() {
+        let (_t, st, sink, _ev, proj) = setup(false);
+        let claude = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap();
+        let mut input = project_input(&proj);
+        input.coordinator_account_id = Some(claude.id.clone());
+        let proj = update_project(&st, &proj.id, input).unwrap();
+        let c = coordinator::seat(&st, &proj, "coordinator").unwrap();
+        st.store.set_thread_session(&c.id, Some("sess-1")).unwrap();
+        st.store.set_thread_status(&c.id, "failed", Some("API Error: 500")).unwrap();
+        // Out of restarts: the note waits on disk and nothing starts.
+        st.note_delivery.lock().unwrap().entry(proj.id.clone()).or_default().failed_restarts_for_test(3);
+        st.store.add_followup(&proj.id, 0, "check the build").unwrap();
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        assert!(!is_running(&st, &c.id).await);
+        assert_eq!(st.store.coordinator_notes().unwrap().len(), 1);
+        assert_eq!(st.store.pending_followups(Some(&proj.id)).unwrap().len(), 1, "not fired");
+        // With restarts left it is started in its session with the note.
+        st.note_delivery.lock().unwrap().entry(proj.id.clone()).or_default().failed_restarts_for_test(0);
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        let notes: Vec<String> = st.store.items(&c.id, None).unwrap().into_iter().filter(|i| i.kind == "note").map(|i| i.text).collect();
+        assert!(notes.iter().any(|n| n.contains("check the build")), "{notes:?}");
+        assert!(st.store.pending_followups(Some(&proj.id)).unwrap().is_empty(), "fired once delivered");
+        assert!(st.store.coordinator_notes().unwrap().is_empty());
         wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
         let _ = stop(&st, &c.id).await;
     }

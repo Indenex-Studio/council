@@ -56,7 +56,7 @@ pub(crate) async fn verify(st: &AppState, t: &Thread) -> Option<Verified> {
             )
             .ok()
         };
-        if common(wt)? != common(repo)? || projects::git::is_dirty(wt).ok()? {
+        if common(wt)? != common(repo)? || projects::git::has_uncommitted_work(wt).ok()? {
             return None;
         }
     }

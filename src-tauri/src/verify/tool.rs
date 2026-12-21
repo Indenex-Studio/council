@@ -28,7 +28,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     vec![
         tool(
             "verify",
-            "Run a build, test or lint through Council instead of the shell. Council runs each exact source tree and command once: an identical run already in progress is joined, a passing result for the same tree is reused, compilers run one at a time on this computer (grouped by tree) while light checks run alongside, and the full log is kept. Supported: cargo build/check/test/clippy/doc/nextest run, cargo fmt --check, npm/pnpm/yarn test or run <script>, pytest, go test/build/vet. Plain command only (no shell syntax). Returns the outcome, or state running with an id to pass to verification_result.",
+            "Run a build, test or lint through Council instead of the shell. Council runs each exact source tree and command once: an identical run already in progress is joined, a passing result for the same tree is reused, compilers run one at a time on this computer (grouped by tree) while light checks run alongside, and the full log is kept. Supported: cargo build/check/test/clippy/doc/nextest run, cargo fmt --check, npm/pnpm/yarn test or run <script>, pytest, python3 -m unittest, python3 <script>.py (a script in the checkout), go test/build/vet. Plain command only (no shell syntax). Returns the outcome, or state running with an id to pass to verification_result.",
             json!({
                 "command": {"type":"string","maxLength":2000,"description":"e.g. \"cargo test --lib\""},
                 "dir": {"type":"string","maxLength":512,"description":"Folder inside the checkout to run in, e.g. \"src-tauri\". Default: the top."},

@@ -122,7 +122,7 @@ fn check_local(st: &AppState, parent: &Thread, r: &Thread, s: &Completion) -> Re
         tx.commit()?;
         anyhow::bail!("Review target SHA changed");
     }
-    ensure!(!git::is_dirty(wt)?, "Implementation has uncommitted changes");
+    ensure!(!git::has_uncommitted_work(wt)?, "Implementation has uncommitted changes");
     Ok(())
 }
 

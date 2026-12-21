@@ -6,6 +6,7 @@ mod schema;
 mod signoff;
 mod visuals;
 mod devices;
+mod coordinator_notes;
 mod followups;
 mod knowledge;
 mod parked;
@@ -15,6 +16,7 @@ pub use chats::{Chat, Message, NewMessage, Seat};
 pub use projects::{CloudMonitor, validate_short, Decision, Item, Project, ProjectInput, Thread, WorkerTools};
 pub use visuals::{NewVisual, Visual};
 pub use devices::Device;
+pub use coordinator_notes::CoordinatorNote;
 pub use followups::Followup;
 pub use knowledge::{Entry, Hit, NewEntry};
 pub use parked::{NewParked, Parked, PARK_STATUSES};
@@ -78,6 +80,7 @@ impl Store {
         schema::migrate(&conn)?;
         crate::orchestration::init(&conn)?;
         crate::projects::throughput::init(&conn)?;
+        coordinator_notes::init(&conn)?;
         Ok(Self { conn: Mutex::new(conn), handoffs: Default::default() })
     }
 

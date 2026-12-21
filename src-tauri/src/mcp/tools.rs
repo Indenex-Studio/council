@@ -92,7 +92,16 @@ pub fn list(owner: Owner) -> Vec<Value> {
             }),
             &["id", "text"],
         ));
-        t.push(tool("stop_worker", "Stop a local worker process. For Codex cloud this only stops local monitoring.", json!({"id": id}), &["id"]));
+        t.push(tool(
+            "stop_worker",
+            "Stop a local worker process. For Codex cloud this only stops local monitoring. Council refuses to stop a local worker whose worktree has uncommitted changes unless force is true: ask it to commit first (message_worker), or pass force when it must stop anyway (the changes stay in its worktree). The reply says what work is not on GitHub yet.",
+            json!({
+                "id": id,
+                "reason": {"type": "string", "description": "Why. Use \"resources\" when stopping to relieve memory, swap or CPU pressure: Council then tells you once it has recovered, so you can resume these workers."},
+                "force": {"type": "boolean", "description": "Stop even with uncommitted changes. Default false."}
+            }),
+            &["id"],
+        ));
         t.push(tool(
             "schedule_followup",
             "Have Council remind you about something later (e.g. check a CI run, look at a long task again). Council sends you the note when it's due, even after a restart. Returns its id and your other pending follow-ups.",
@@ -556,11 +565,41 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         }
         "stop_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
+            // Local workers only: a cloud worker's changes aren't in a worktree here.
+            let delivery = projects::delivery_of(&t);
+            if !args["force"].as_bool().unwrap_or(false) && !t.cloud && t.branch.is_some() {
+                // Checked on its own, so a failure elsewhere in `delivery_of` (counting commits
+                // against a deleted base, say) can't pass for a clean worktree.
+                let dirty = t.worktree_path.as_deref()
+                    .context("its worktree path is missing")
+                    .and_then(|wt| projects::git::has_uncommitted_work(std::path::Path::new(wt)));
+                match dirty {
+                    Ok(false) => {}
+                    Ok(true) => bail!(
+                        "Not stopped: thread {} ({}) has {}. A stopped worker can't commit them, so reviewers and GitHub never see that work. \
+                         Ask it to commit first with message_worker, or call stop_worker again with force true to stop it anyway (the changes stay in its worktree).",
+                        t.number, t.title, delivery.as_ref().and_then(|d| d.summary()).unwrap_or_else(|| "uncommitted changes".into())
+                    ),
+                    Err(e) => bail!(
+                        "Not stopped: Council couldn't check thread {} ({}) for uncommitted changes ({e:#}). Call stop_worker again with force true to stop it anyway (its worktree is kept).",
+                        t.number, t.title
+                    ),
+                }
+            }
             projects::stop(st, &t.id).await?;
             if t.cloud && t.backend == "codex" {
                 return Ok(format!("Requested local monitor stop for thread {}. Remote task status unknown. Check chatgpt.com/codex to stop a cloud turn.", t.number));
             }
-            Ok(format!("Stopped thread {} ({}). It can be resumed.", t.number, t.title))
+            let for_resources = args["reason"].as_str().is_some_and(projects::resource_pause::is_resource_reason);
+            let remembered = !t.cloud && projects::resource_pause::stopped(st, &t, for_resources);
+            let mut out = format!("Stopped thread {} ({}). It can be resumed.", t.number, t.title);
+            if let Some(left) = delivery.as_ref().and_then(|d| d.summary()) {
+                out.push_str(&format!(" Not on GitHub yet: {left} (kept in its worktree)."));
+            }
+            if remembered {
+                out.push_str(" Stopped for resources: Council tells you when memory and swap recover, so you can resume it.");
+            }
+            Ok(out)
         }
         "ask_user" => ask_user(st, g, args).await,
         "council_setup" => Ok(super::setup::overview(st, &st.store.project(&g.project_id)?).to_string()),
@@ -751,6 +790,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let allow = args["allow"].as_bool().context("`allow` is required")?;
             let it = st.store.item(s(args, "request")?).ok().filter(|i| i.thread_id == t.id && i.kind == "approval").context("No such request for that worker")?;
+            if projects::worker::is_review(&t) {
+                bail!("Only the user answers a review's requests: reviews stay read-only, so Council settles reads, builds, tests and changes itself and leaves the rest to the user");
+            }
             if it.status.as_deref() != Some("open") {
                 bail!("That request was already answered");
             }

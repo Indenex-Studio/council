@@ -372,6 +372,8 @@ struct Ctx {
     raw: Vec<String>,
     /// approval item id → (CLI request id, tool input)
     approvals: HashMap<String, (Value, Value)>,
+    /// approval item id → why Council declined it itself (told to a Claude CLI instead of "the user denied").
+    deny_notes: HashMap<String, String>,
     /// Codex protocol state
     rpc_next: u64,
     init_id: u64,
@@ -450,6 +452,7 @@ impl Ctx {
             stopping: false,
             raw: vec![],
             approvals: HashMap::new(),
+            deny_notes: HashMap::new(),
             rpc_next: 0,
             init_id: 0,
             thread_req_id: 0,
@@ -591,6 +594,7 @@ impl Ctx {
                 }
                 for item in cancelled {
                     self.approvals.remove(&item);
+                    self.deny_notes.remove(&item);
                     if let Ok(it) = self.st.store.update_item(&item, None, None, Some("expired")) {
                         emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
                     }
@@ -611,12 +615,34 @@ impl Ctx {
                 }
                 if let Some(it) = self.add("approval", &tool, &summary, Some(json!({"tool": tool, "input": input})), Some("open"), Some(&id)) {
                     self.approvals.insert(it.id.clone(), (req_id, input.clone()));
-                    // Reviews stay read-only whatever `auto_approve` says (including Everything).
-                    if self.st.store.thread(&self.thread_id).is_ok_and(|t| review_host::assigned(&t) || super::autopilot::is_reviewer(&t)) {
-                        let (st, tid) = (self.st.clone(), self.thread_id.clone());
-                        tokio::spawn(async move {
-                            let _ = super::answer(&st, &tid, &it.id, false, false).await;
-                        });
+                    // Reviews stay read-only whatever `auto_approve` says (including Everything): reads run,
+                    // builds and tests go to `verify`, changes are refused, and the user answers the rest.
+                    if self.st.store.thread(&self.thread_id).is_ok_and(|t| is_review(&t)) {
+                        let answer = |allow: bool| {
+                            let (st, tid, iid) = (self.st.clone(), self.thread_id.clone(), it.id.clone());
+                            tokio::spawn(async move {
+                                let _ = super::answer(&st, &tid, &iid, allow, false).await;
+                            });
+                        };
+                        match super::review_gate::decide(&tool, &input) {
+                            super::review_gate::Gate::Allow(cmd) => {
+                                answer(true);
+                                let short: String = cmd.chars().take(120).collect();
+                                self.activity(&format!("Council allowed a read-only command for this review: {short}"));
+                            }
+                            super::review_gate::Gate::Refuse(note) => {
+                                self.deny_notes.insert(it.id.clone(), note);
+                                answer(false);
+                                let short: String = summary.chars().take(120).collect();
+                                self.activity(&format!("Council declined this for the review (reviews stay read-only): {short}"));
+                            }
+                            super::review_gate::Gate::Ask => {
+                                self.activity(&format!("Waiting for you: {summary}"));
+                                super::request_opened(&self.st, super::coordinator::WaitingRequest {
+                                    thread_id: self.thread_id.clone(), generation: self.generation, id: it.id.clone(), decision: false,
+                                });
+                            }
+                        }
                         return;
                     }
                     // The coordinator plans and delegates; with "coordinator delegates" on (the default),
@@ -678,6 +704,7 @@ impl Ctx {
             BackendEvent::TurnDone { ok, message, error, .. } => {
                 // Always, so "open" means this turn even if an earlier update of a card failed.
                 self.approvals.clear();
+                self.deny_notes.clear();
                 let _ = self.st.store.close_open_approvals(&self.thread_id);
                 if !ok && !self.interrupting {
                     let m = message.unwrap_or_else(|| "The turn failed".into());
@@ -697,6 +724,11 @@ impl Ctx {
             }
         }
     }
+}
+
+/// A review thread: Council keeps it read-only whatever `auto_approve` says.
+pub(crate) fn is_review(t: &crate::store::Thread) -> bool {
+    review_host::assigned(t) || super::autopilot::is_reviewer(t)
 }
 
 async fn write_line(stdin: &mut (impl AsyncWrite + Unpin), line: &str) -> Result<()> {
@@ -907,6 +939,7 @@ async fn local_events(
     ctx.flush_raw();
     // A failed answer may already have removed the request from the live map.
     ctx.approvals.clear();
+    ctx.deny_notes.clear();
     if !ctx.retired && !super::lifecycle::exiting() {
         let _ = ctx.st.store.close_open_approvals(&ctx.thread_id);
     }
@@ -999,10 +1032,12 @@ async fn answer(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), item_id: &
     let Some((req, input)) = ctx.approvals.remove(item_id) else {
         bail!("That request isn't open any more");
     };
+    let note = ctx.deny_notes.remove(item_id);
     match ctx.kind {
         BackendKind::Claude => {
             let id = req.as_str().unwrap_or_default();
-            write_line(stdin, &claude::approval_line(id, allow, &input, "The user denied this in Council")).await?;
+            let why = note.as_deref().filter(|_| !allow).unwrap_or("The user denied this in Council");
+            write_line(stdin, &claude::approval_line(id, allow, &input, why)).await?;
             // Remember exactly this command for this worker (applies from its next session start too).
             if allow && remember {
                 if let Some(c) = input["command"].as_str().filter(|c| !c.contains([',', '\n', '(', ')'])) {
@@ -1302,6 +1337,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         stopping: false,
         raw: vec![],
         approvals: HashMap::new(),
+        deny_notes: HashMap::new(),
         rpc_next: 0,
         init_id: 0,
         thread_req_id: 0,
@@ -1813,7 +1849,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         prepared.map_err(|_| anyhow::anyhow!("Could not prepare the cloud launcher. No prompt sent."))?;
     }
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
-    let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
+    let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None, background: true };
     if let Some(it) = item {
         delivery(ctx, it, it.status.as_deref().unwrap_or_default(), "cloud_sending")?;
     }
@@ -2508,6 +2544,51 @@ mod worker_tests {
         ctx.approvals.clear();
         ctx.apply(BackendEvent::TurnDone { ok: true, text: None, error: None, message: None });
         assert!(open().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reviews_stay_read_only_under_everything_but_leave_other_requests_to_the_user() {
+        let (state, thread, spec) = fixture();
+        let st = Arc::new(state);
+        st.store.conn().execute("UPDATE threads SET created_by=?1 WHERE id=?2", [super::super::autopilot::ORIGIN, thread.id.as_str()]).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *st.status_tx.lock().unwrap() = Some(tx);
+        let mut reported = || {
+            let mut ids = vec![];
+            while let Ok(ch) = rx.try_recv() { ids.extend(ch.request.map(|r| r.id)); }
+            ids
+        };
+        st.settings.write().unwrap().auto_approve = "all".into();
+        let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+        let ask = |ctx: &mut Ctx, id: &str, command: &str| {
+            ctx.apply(BackendEvent::ApprovalNeeded { id: id.into(), tool: "Bash".into(), summary: command.into(), input: json!({"command": command}) });
+            ctx.approvals.iter().find(|(_, (r, _))| *r == json!(id)).map(|(item, _)| item.clone()).unwrap()
+        };
+
+        // Reads: allowed by Council, nothing for the user.
+        let read = ask(&mut ctx, "r", "git -C /repo show abc");
+        assert!(!ctx.deny_notes.contains_key(&read));
+        assert!(reported().is_empty());
+        // Tests: declined with the exact `verify` call, not "the user denied this".
+        let test = ask(&mut ctx, "t", "python3 -m pytest tests -q");
+        assert!(ctx.deny_notes[&test].contains("`verify` tool with command \"python3 -m pytest tests -q\""), "{}", ctx.deny_notes[&test]);
+        assert!(reported().is_empty());
+        // Changes to the checkout: declined, never approved by Everything.
+        for (id, c) in [("d", "rm -rf src"), ("s", "sed -i s/a/b/ x"), ("c", "git commit -am x")] {
+            let item = ask(&mut ctx, id, c);
+            assert!(ctx.deny_notes[&item].contains("read-only"), "{c}");
+        }
+        assert!(reported().is_empty());
+        // Anything else waits for the user's own answer: Everything doesn't approve it, the
+        // coordinator can't answer it.
+        let other = ask(&mut ctx, "o", "python3 -c 'print(1)'");
+        assert!(!ctx.deny_notes.contains_key(&other));
+        assert_eq!(reported(), vec![other.clone()]);
+        let t = st.store.thread(&thread.id).unwrap();
+        let item = st.store.item(&other).unwrap();
+        assert!(super::super::coordinator::approval_routine(&t, &item).is_none());
+        assert!(is_review(&t));
+        assert_eq!(st.store.item(&other).unwrap().status.as_deref(), Some("open"));
     }
 
     #[test]

@@ -107,15 +107,17 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     super::instructions::reconcile(st, sink).await;
     // Picks up handoffs a restart or a lost status event left behind.
     super::autopilot::reconcile(st, sink).await;
+    // Workers stopped to save memory: prompt their coordinator once it has recovered.
+    super::resource_pause::check(st, sink).await;
     let Ok(projects) = st.store.projects() else { return };
     // Before this tick's wakes, so a wake missed since the last one is visible.
     super::queue_health::sample(st, &projects, now, pass).await;
     for p in projects {
         let Ok(Some(coord)) = st.store.seat_thread(&p.id, "coordinator") else { continue };
         let mut notes: Vec<String> = vec![];
+        // A due follow-up is held like any note and marked fired only once the coordinator takes it.
         for f in st.store.pending_followups(Some(&p.id)).unwrap_or_default().into_iter().filter(|f| f.due_at <= now) {
-            let _ = st.store.fire_followup(&f.id);
-            notes.push(format!("[Council] Follow-up you scheduled is due: {}", f.note));
+            coordinator::hold_followup(st, &f);
         }
         if full && s.heartbeat_minutes > 0 {
             let workers: Vec<(Thread, i64)> = st
@@ -154,13 +156,12 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
         }
         // One offer for this project, even when follow-ups and a durable
         // page are due together. A rejected offer waits for the next wake.
-        if !notes.is_empty() {
-            st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(p.id.clone()).or_default().extend(notes.into_iter().map(coordinator::PendingNote::plain));
+        for text in notes {
+            coordinator::hold_plain(st, &p.id, text);
         }
         // Wake a coordinator that isn't running when notes are waiting for it (only one the user has
         // already used, so a project nobody talks to never starts spending usage).
-        if notices::pending(st, &p.id)
-            || st.pending_notes.lock().map(|m| m.get(&p.id).is_some_and(|v| !v.is_empty())).unwrap_or(false) {
+        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) {
             coordinator::wake(st, sink, &coord).await;
         }
     }
