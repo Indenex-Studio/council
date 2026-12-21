@@ -143,7 +143,7 @@ pub(super) fn offload(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Option<Thr
     let settings = st.settings();
     if !settings.cloud_overflow
         || t.cloud
-        || coordinator::running_workers(st, None) < settings.max_workers as usize
+        || coordinator::running_workers(st, None) + super::autopilot::reserved_slots(st) < settings.max_workers as usize
     {
         return None;
     }
