@@ -402,6 +402,9 @@ const MAX_RETRY_MS: i64 = 10 * 60_000;
 const FAILED_RESTARTS: u32 = 3;
 /// Tell the user once when notes have waited this long for a coordinator that can't take them.
 const ESCALATE_AFTER_MS: i64 = 30 * 60_000;
+/// The same for a coordinator that is in a turn: it takes them when the turn ends, so only a turn
+/// this long is worth a word.
+const ESCALATE_BUSY_AFTER_MS: i64 = 2 * 60 * 60_000;
 
 /// How note delivery to one project's coordinator is going, while it isn't.
 #[derive(Debug, Default)]
@@ -432,7 +435,7 @@ fn backoff(failures: u32) -> i64 {
 
 /// Notes didn't reach the coordinator. Log why (once per reason), back off after a real failure,
 /// and tell the user once when they have waited too long.
-fn blocked(st: &AppState, sink: &Sink, c: &Thread, reason: &str, failed: bool, escalate: bool) {
+fn blocked(st: &AppState, sink: &Sink, c: &Thread, reason: &str, failed: bool, escalate_after: Option<i64>) {
     let now = crate::store::now_ms();
     let since = st.store.oldest_coordinator_note(&c.project_id).ok().flatten();
     let tell = {
@@ -446,7 +449,7 @@ fn blocked(st: &AppState, sink: &Sink, c: &Thread, reason: &str, failed: bool, e
             eprintln!("council: the coordinator of project {} can't take its notes: {reason}", c.project_id);
             d.reason = Some(reason.to_string());
         }
-        let tell = escalate && !d.escalated && since.is_some_and(|s| now - s >= ESCALATE_AFTER_MS);
+        let tell = !d.escalated && since.zip(escalate_after).is_some_and(|(s, after)| now - s >= after);
         d.escalated |= tell;
         tell
     };
@@ -470,7 +473,9 @@ fn reached(st: &AppState, project_id: &str) {
         if d.reason.is_some() {
             eprintln!("council: the coordinator of project {project_id} takes its notes again");
         }
-        *d = Delivery { failed_restarts: d.failed_restarts, ..Default::default() };
+        // A restart of a failed coordinator counts as delivered; keep its backoff and count until
+        // it ends a turn normally (on_status).
+        *d = Delivery { failed_restarts: d.failed_restarts, retry_at: d.retry_at, ..Default::default() };
     }
 }
 
@@ -533,7 +538,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
                 flush_notes(st, sink, &t).await;
             } else if has_notes(st, &t.project_id) {
                 // Delivered when its turn ends (see on_status). A turn that never ends is reported.
-                blocked(st, sink, &t, &format!("it has been {} since they arrived", t.status), false, true);
+                blocked(st, sink, &t, &format!("it has been {} since they arrived", t.status), false, Some(ESCALATE_BUSY_AFTER_MS));
             }
         }
         return;
@@ -562,7 +567,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
         // Council never starts a coordinator nobody has used, or with the heartbeat off.
         if waiting {
             let why = if st.settings().heartbeat_minutes == 0 { "the heartbeat is off" } else { "it hasn't been started yet" };
-            blocked(st, sink, &t, why, false, false);
+            blocked(st, sink, &t, why, false, None);
         }
         return;
     }
@@ -572,7 +577,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
                 "failed" => format!("it failed ({}) and Council already restarted it {FAILED_RESTARTS} times", t.error.as_deref().unwrap_or("no error recorded")),
                 s => format!("it is {s}"),
             };
-            blocked(st, sink, &t, &why, false, true);
+            blocked(st, sink, &t, &why, false, Some(ESCALATE_AFTER_MS));
         }
         return;
     }
@@ -606,8 +611,9 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
 async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
     let workers = st.workers.lock().await;
     let Some(seat) = workers.get(&coordinator.id).filter(|e| e.accepts_notes(coordinator.generation)) else {
-        if has_notes(st, &coordinator.project_id) {
-            blocked(st, sink, coordinator, "its process stopped taking messages but is still registered", false, true);
+        // Not registered at all: it just exited, and the next wake starts it.
+        if workers.contains_key(&coordinator.id) && has_notes(st, &coordinator.project_id) {
+            blocked(st, sink, coordinator, "its process stopped taking messages but is still registered", false, Some(ESCALATE_AFTER_MS));
         }
         return;
     };
@@ -644,7 +650,7 @@ fn finish_notes(st: &AppState, sink: &Sink, c: &Thread, mut notes: Vec<PendingNo
             notes.append(later);
             *later = notes;
         }
-        blocked(st, sink, c, &format!("{e:#}"), true, true);
+        blocked(st, sink, c, &format!("{e:#}"), true, Some(ESCALATE_AFTER_MS));
         return;
     }
     delivered(st, &c.project_id, &notes);
@@ -781,7 +787,15 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 }
             }
         }
-        "coordinator" if ch.new == "idle" => flush_notes(st, sink, &t).await,
+        "coordinator" if ch.new == "idle" => {
+            if was_running {
+                // A turn ended normally: a later failure gets its restarts again.
+                if let Some(d) = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&t.project_id) {
+                    d.failed_restarts = 0;
+                }
+            }
+            flush_notes(st, sink, &t).await
+        }
         _ => {}
     }
 }
@@ -1157,8 +1171,12 @@ mod tests {
             .filter(|i| i.kind == "system" && i.text.contains("hasn't received Council's updates")).count();
         wake(&f.st, &f.sink, &c).await;
         assert_eq!(escalations(&f), 0, "a busy coordinator is fine for a while");
-        // Half an hour later it is still in the same turn.
+        // Half an hour later it is still in the same turn: still fine.
         f.st.store.conn().execute("UPDATE coordinator_notes SET created_at = created_at - ?1", [ESCALATE_AFTER_MS + 1]).unwrap();
+        wake(&f.st, &f.sink, &c).await;
+        assert_eq!(escalations(&f), 0);
+        // Two hours in the same turn is worth a word.
+        f.st.store.conn().execute("UPDATE coordinator_notes SET created_at = created_at - ?1", [ESCALATE_BUSY_AFTER_MS]).unwrap();
         wake(&f.st, &f.sink, &c).await;
         wake(&f.st, &f.sink, &c).await;
         assert_eq!(escalations(&f), 1, "told once per outage");

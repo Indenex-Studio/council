@@ -42,7 +42,6 @@ pub struct AppState {
     /// Threads whose autonomous handoff message found no free worker slot. Advanced again on
     /// the next slot release, ahead of the queue.
     pub(crate) autopilot_held: Mutex<crate::projects::autopilot::Held>,
-    /// Notes for each project's coordinator, held until it can take them.
     /// Notes for each project's coordinator, held until it can take them. Each is also stored, so a
     /// restart doesn't lose it; this is the working copy, restored from the store at start-up.
     pub pending_notes: Mutex<HashMap<String, Vec<crate::projects::coordinator::PendingNote>>>,
