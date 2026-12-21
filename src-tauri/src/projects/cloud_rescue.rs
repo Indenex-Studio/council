@@ -88,12 +88,18 @@ pub fn extract_patch(text: &str) -> Option<String> {
     let end = start + text[start..].find(PATCH_END)?;
     // Only the optional fences around the patch go: a fence line inside it is patch content.
     let mut body: Vec<&str> = text[start..end].lines().collect();
-    // A patch line starts with a space, `+`, `-` or a header word, never a bare fence or nothing.
-    let outer = |l: &&str| l.trim_end_matches('\r').is_empty() || l.starts_with("```");
-    while body.first().is_some_and(outer) {
+    // Before the patch's "From " line, blank lines and fences (indented or not) are wrapping.
+    let wrapper = |l: &&str| l.trim().is_empty() || l.trim_start().starts_with("```");
+    while body.first().is_some_and(wrapper) {
         body.remove(0);
     }
-    while body.last().is_some_and(outer) {
+    // After it, a context line is exactly one space and then the text, so a fence indented by one
+    // space is patch content; a fence at any other indentation, or an empty line, is wrapping.
+    let trailing = |l: &&str| {
+        let context = l.starts_with(' ') && !l.starts_with("  ");
+        l.trim_end_matches('\r').is_empty() || (!context && l.trim_start().starts_with("```"))
+    };
+    while body.last().is_some_and(trailing) {
         body.pop();
     }
     let patch = body.join("\n");
@@ -232,6 +238,9 @@ mod tests {
         // Fence lines inside the patch (context in a Markdown file) are patch content.
         let fenced = "From 1234 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] x\n\ndiff --git a/README.md b/README.md\n@@ -1,3 +1,3 @@\n ```python\n-a\n+b\n ```\n";
         let reply = format!("{PATCH_BEGIN}\n```\n{fenced}```\n{PATCH_END}");
+        assert_eq!(extract_patch(&reply).as_deref(), Some(fenced));
+        // Indented outer fences are wrapping too.
+        let reply = format!("{PATCH_BEGIN}\n  ```diff\n{fenced}  ```\n{PATCH_END}");
         assert_eq!(extract_patch(&reply).as_deref(), Some(fenced));
         assert_ne!(key("a"), key("b"));
     }
