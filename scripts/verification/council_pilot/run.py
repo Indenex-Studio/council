@@ -35,8 +35,6 @@ FACT_KEYS = ("recipe", "revision", "tree", "toolchain", "environment", "command"
              "policy", "producer", "reviewer", "run_id")
 COMPONENTS = (("inputs", "affected"), ("evidence", "reusable"), ("comparison", "assess"))
 CASES = ("cold", "repeat", "unrelated_change", "relevant", "dirty", "expired", "fail")
-SIMULATED = ("SIMULATED producer placeholder (not an identity)",
-             "SIMULATED reviewer placeholder (not an identity)")
 LANES = ("baseline", "candidate")
 
 # The checks. `needs` names things that must already be present; nothing is ever installed.
@@ -46,39 +44,45 @@ RECIPES = {
         "tools": {"cargo": ["cargo", "-V"], "rustc": ["rustc", "-vV"]},
         "preflight": ["cargo", "metadata", "--offline", "--format-version", "1"],
         "preflight_missing": "cargo_dependencies", "needs": [],
+        "pass_evidence": r"^test result: ok\.", "fail_evidence": r"^test result: FAILED\.",
     },
     "frontend": {
         "dir": "", "argv": ["npm", "test"], "timeout_s": 900,
         "tools": {"node": ["node", "--version"], "npm": ["npm", "--version"]},
-        "needs": ["node_modules"],
+        "needs": ["node_modules/.package-lock.json", "node_modules/.bin/vitest"],
+        "pass_evidence": r"^\s*Tests\s+\d+ passed", "fail_evidence": r"^\s*Tests\s+\d+ failed",
     },
     "types": {
         "dir": "", "argv": ["npm", "run", "check"], "timeout_s": 900,
         "tools": {"node": ["node", "--version"], "npm": ["npm", "--version"]},
-        "needs": ["node_modules"],
+        "needs": ["node_modules/.package-lock.json", "node_modules/.bin/svelte-check"],
+        "pass_evidence": r"^svelte-check found 0 errors", "fail_evidence": r"^svelte-check found [1-9]\d* errors?",
     },
     "environment": {
         "dir": "", "timeout_s": 900,
         "argv": ["python3", "-EsB", "-m", "unittest", "discover", "-s",
                  "scripts/verification/environment", "-p", "test_*.py"],
         "tools": {"python3": ["python3", "--version"]}, "needs": [],
+        "pass_evidence": r"^OK\b", "fail_evidence": r"^FAILED \(",
     },
 }
 
-# Deliberate failures, committed only inside the disposable workspaces.
+# Deliberate failures, committed only inside the disposable workspaces. The last item must show up
+# in the check's output before the failure counts as detected.
 FAILURES = {
     "rust": ("src-tauri/src/lib.rs", "append",
              "\n#[cfg(test)]\nmod council_pilot_probe {\n    #[test]\n    fn deliberate_failure() {\n"
-             "        panic!(\"council pilot deliberate failure\");\n    }\n}\n"),
+             "        panic!(\"council pilot deliberate failure\");\n    }\n}\n", "council pilot deliberate failure"),
     "frontend": ("src/lib/councilPilotProbe.test.ts", "create",
                  "import { expect, test } from \"vitest\";\n\n"
-                 "test(\"council pilot deliberate failure\", () => {\n  expect(1).toBe(2);\n});\n"),
+                 "test(\"council pilot deliberate failure\", () => {\n  expect(1).toBe(2);\n});\n",
+                 "council pilot deliberate failure"),
     "types": ("src/lib/councilPilotProbe.ts", "create",
-              "export const councilPilotProbe: number = \"deliberate type failure\";\n"),
+              "export const councilPilotProbe: number = \"deliberate type failure\";\n", "councilPilotProbe.ts"),
     "environment": ("scripts/verification/environment/test_council_pilot_probe.py", "create",
                     "import unittest\n\n\nclass Probe(unittest.TestCase):\n"
                     "    def test_deliberate_failure(self):\n"
-                    "        self.fail(\"council pilot deliberate failure\")\n"),
+                    "        self.fail(\"council pilot deliberate failure\")\n", "council pilot deliberate failure"),
 }
 UNRELATED = ("docs/council-pilot-probe.md", "create", "Disposable council pilot probe.\n")
 
@@ -104,8 +108,9 @@ LIMITATIONS = [
     "installer, updater, clippy, fmt, ignored real-CLI tests, GUI or cross-platform checks.",
     "Nothing is installed or downloaded; a recipe whose runtime or dependencies are absent is "
     "reported unknown (incomplete), never pass.",
-    "Producer and reviewer are operator-supplied facts the harness cannot authenticate; without two "
-    "distinct ones no result is ever reused.",
+    "Run from the command line there is no producer or reviewer, so nothing is ever reused. Only a "
+    "trusted host calling the driver with its own identity source can enable reuse, and this script "
+    "cannot authenticate that source, so no run qualifies.",
     "Evidence lives in memory for one run id and one trial; it is never read from or written to the "
     "tested repository.",
     "Each row's candidate_ms carries the whole shared selection cost (clean check, diff, affected), "
@@ -195,6 +200,14 @@ class TrustedStore:
     def put(self, record: dict):
         self._items[record["recipe"]] = (copy.deepcopy(record), digest(record))
 
+    def clear(self):
+        self._items = {}
+
+    def snapshot(self):
+        other = TrustedStore()
+        other._items = dict(self._items)
+        return other
+
     def get(self, recipe: str):
         item = self._items.get(recipe)
         if item is None:
@@ -205,9 +218,9 @@ class TrustedStore:
 
 class Pilot:
     def __init__(self, repo, revision, work, *, recipes=None, table=None, failures=None,
-                 unrelated=UNRELATED, modules_dir=HERE, producer=None, reviewer=None,
+                 unrelated=UNRELATED, modules_dir=HERE, host_identity_source=None,
                  node_modules=None, ttl_ms=3_600_000, trials=1, repeats=2, cases=CASES,
-                 clock=None, source_label="unspecified", relevant=None, simulate_identities=False):
+                 clock=None, source_label="unspecified", relevant=None):
         self.repo, self.work = Path(repo).resolve(), Path(work).resolve()
         self.revision_arg = revision
         self.table = copy.deepcopy(table if table is not None else RECIPES)
@@ -216,13 +229,18 @@ class Pilot:
         self.recipes = list(recipes) if recipes else list(self.table)
         self.modules_dir = Path(modules_dir)
         self.relevant = RELEVANT if relevant is None else relevant
-        self.simulated = bool(simulate_identities)
-        if self.simulated and (producer is not None or reviewer is not None):
-            raise SetupError("a simulation takes no producer or reviewer")
-        self.producer, self.reviewer = SIMULATED if self.simulated else (producer, reviewer)
-        self.identity_basis = ("simulated" if self.simulated else
-                               "operator_supplied_unauthenticated" if identities_ok(producer, reviewer)
-                               else "none")
+        # Producer and reviewer can only come from a trusted host calling this class with its own
+        # source of them. The command line has no way to supply any, so a standalone run never reuses.
+        self.producer = self.reviewer = None
+        self.identity_basis = "none"
+        if host_identity_source is not None:
+            try:
+                producer, reviewer = host_identity_source()
+                if identities_ok(producer, reviewer):
+                    self.producer, self.reviewer = producer, reviewer
+                    self.identity_basis = "host_identity_source"
+            except Exception:
+                pass
         self.pairs, self.started = [], time.perf_counter_ns()
         self.node_modules = Path(node_modules).resolve() if node_modules else None
         self.ttl_ms, self.trials, self.repeats = ttl_ms, trials, repeats
@@ -231,6 +249,7 @@ class Pilot:
         self.source_label = source_label
         self.run_id = os.urandom(16).hex()
         self.rows, self.details, self.fixtures, self.log_n = [], [], {}, 0
+        self.marker = None
         passed = {k: os.environ[k] for k in PASSED_ENV if k in os.environ}
         self.env = {**passed, **FIXED_ENV}
         self.git_env = {**{k: v for k, v in passed.items() if k in ("PATH", "HOME")},
@@ -272,14 +291,14 @@ class Pilot:
 
     def probe(self, recipe: str, lane: str, cache: dict):
         """Toolchain identity from what is installed now; None when it can't be established."""
-        parts = []
+        parts, cwd = [], self.ws(lane) / self.table[recipe]["dir"]
         for tool, argv in sorted(self.table[recipe]["tools"].items()):
-            key = tuple(argv)
+            key = (str(cwd), tuple(argv))  # rust-toolchain files and the like make versions folder-sensitive
             if key not in cache:
                 cache[key] = None
-                if shutil.which(argv[0], path=self.env.get("PATH")):
+                if cwd.is_dir() and shutil.which(argv[0], path=self.env.get("PATH")):
                     try:
-                        done = subprocess.run(argv, env=self.env, stdin=subprocess.DEVNULL,
+                        done = subprocess.run(argv, cwd=cwd, env=self.env, stdin=subprocess.DEVNULL,
                                               capture_output=True, text=True, timeout=60)
                         if done.returncode == 0 and (done.stdout or done.stderr).strip():
                             cache[key] = (done.stdout or done.stderr).strip()
@@ -288,7 +307,7 @@ class Pilot:
             if cache[key] is None:
                 return None
             parts.append([tool, cache[key]])
-        if "node_modules" in self.table[recipe]["needs"]:
+        if any(need.startswith("node_modules") for need in self.table[recipe]["needs"]):
             lock = self.ws(lane) / "node_modules" / ".package-lock.json"
             if not lock.is_file():
                 return None
@@ -344,7 +363,7 @@ class Pilot:
     def fixture(self, name: str, spec) -> str:
         """A disposable commit on top of the pinned revision, made once and shared by both lanes."""
         if name not in self.fixtures:
-            path, kind, text = spec
+            path, kind, text = spec[:3]
             self.checkout("baseline", self.base)
             target = self.ws("baseline") / path
             if kind == "create":
@@ -378,10 +397,12 @@ class Pilot:
     # ---- running one check ---------------------------------------------
 
     def fresh(self, lane: str, recipe: str) -> dict:
-        """Runs the recipe now. pass / fail from the exit code; anything unclear is unknown."""
+        """Runs the recipe now. A pass or a fail needs the exit code and the check's own verdict in
+        its output to agree; a missing runtime, a command that could not start (126, 127), a signal
+        or output with no recognised verdict is unknown, never a detected failure."""
         spec, start = self.table[recipe], time.perf_counter_ns()
         out = {"status": "unknown", "exit_code": None, "reason": None, "log_sha256": None,
-               "log_bytes": None, "tests_ran": None}
+               "log_bytes": None, "tests_ran": None, "marker_seen": None}
 
         def finish(reason=None):
             out["reason"] = reason
@@ -409,8 +430,20 @@ class Pilot:
         out["log_sha256"], out["log_bytes"] = sha256_file(log), log.stat().st_size
         if problem:
             return finish(problem)
-        out["exit_code"], out["status"] = code, "pass" if code == 0 else "fail"
-        out["tests_ran"] = count_tests(log)
+        out["exit_code"] = code
+        text = ANSI.sub("", log.read_text(errors="replace"))
+        out["tests_ran"] = count_tests(text)
+        if self.marker is not None:
+            out["marker_seen"] = self.marker in text
+        passed = re.search(spec["pass_evidence"], text, re.M) is not None
+        failed = re.search(spec["fail_evidence"], text, re.M) is not None
+        if code == 0 and passed and not failed:
+            out["status"] = "pass"
+        elif code > 0 and code not in (126, 127) and failed:
+            out["status"] = "fail"
+        else:
+            return finish(f"infrastructure:exit_{code}" if code in (126, 127) or code < 0
+                          else f"unrecognised_result:exit_{code}")
         return finish()
 
     @staticmethod
@@ -441,18 +474,29 @@ class Pilot:
 
     def baseline(self, tree: str, recordable: bool, ttl_ms: int, made: TrustedStore) -> dict:
         """Forced fresh run of every recipe. Clean passing runs at the pinned revision become records."""
-        results = {}
+        results, clean = {}, True
         for recipe in self.recipes:
             result = results[recipe] = self.fresh("baseline", recipe)
             try:
                 result["tree_changed"] = self.tree_of("baseline") != tree
-                if recordable and result["status"] == "pass" and not result["tree_changed"]:
+            except Uncertain:
+                result["tree_changed"] = True
+            clean = clean and not result["tree_changed"]  # once dirtied, nothing later is evidence
+            try:
+                if recordable and clean and result["status"] == "pass":
                     head = self.git("baseline", "rev-parse", "HEAD")
                     done = self.now_ms()
                     made.put({**self.facts(recipe, "baseline", head, ttl_ms, {}), "status": "pass",
                               "completed_ms": done, "expires_ms": done + ttl_ms})
             except Uncertain as problem:
                 result["status"], result["reason"] = "unknown", f"uncertain:{problem}"
+        return results
+
+    def changed(self, lane: str, tree: str) -> bool:
+        try:
+            return self.tree_of(lane) != tree
+        except Uncertain:
+            return True
         return results
 
     def candidate(self, tree: str, dirty: bool, ttl_ms: int, view: TrustedStore) -> dict:
@@ -519,29 +563,48 @@ class Pilot:
         if forced:
             restore = {}
 
-        results = {}
-        for recipe in [r for r in self.recipes if r not in restore]:
+        results, dirtied = {}, False
+
+        def run(recipe):
+            nonlocal dirtied
             results[recipe] = self.fresh("candidate", recipe)
-            if results[recipe]["status"] != "pass" and restore:
-                forced.append("failure_forces_all")
-                for late in restore:
-                    results[late] = self.fresh("candidate", late)
-                restore = {}
-        for recipe, record in restore.items():
+            results[recipe]["tree_changed"] = self.changed("candidate", tree)
+            dirtied = dirtied or results[recipe]["tree_changed"]
+            return results[recipe]["status"] == "pass" and not dirtied
+
+        def run_everything_left(why):
+            nonlocal restore
+            forced.append(why)
+            late, restore = list(restore), {}
+            for recipe in late:
+                run(recipe)
+
+        for recipe in [r for r in self.recipes if r not in restore]:
+            if not run(recipe) and restore:
+                run_everything_left("tree_changed_forces_all" if dirtied else "failure_forces_all")
+        restore_ms = 0
+        if restore:
+            # All or nothing, judged at one instant after everything else ran: the tree is still the
+            # one selected on, and every record is still in the store, still fresh and still accepted.
             began = time.perf_counter_ns()
-            ok = view.get(recipe) == record and own_check(
-                self.facts(recipe, "candidate", self.base, ttl_ms, cache), record, self.now_ms())
-            results[recipe] = {"status": "pass" if ok else "unknown", "exit_code": None,
-                               "reason": None if ok else "uncertain:restore", "log_sha256": None,
-                               "log_bytes": None, "tests_ran": None, "reused": ok,
-                               "ms": round((time.perf_counter_ns() - began) / 1e6)}
-        try:
-            changed = self.tree_of("candidate") != tree
-        except Uncertain:
-            changed = True
+            try:
+                now, fresh_cache = self.now_ms(), {}
+                valid = not self.changed("candidate", tree)
+                for recipe, record in restore.items():
+                    expected = self.facts(recipe, "candidate", self.base, ttl_ms, fresh_cache)
+                    valid = (valid and view.get(recipe) == record and own_check(expected, record, now)
+                             and self.components["evidence"](copy.deepcopy(expected), copy.deepcopy(record), now) is True)
+            except Exception:
+                valid = False
+            restore_ms = round((time.perf_counter_ns() - began) / 1e6)
+            if not valid:
+                run_everything_left("restore_failed_forces_all")
+        for recipe in restore:
+            results[recipe] = {"status": "pass", "exit_code": None, "reason": None, "log_sha256": None,
+                               "log_bytes": None, "tests_ran": None, "marker_seen": None, "reused": True,
+                               "tree_changed": False, "ms": restore_ms}
         for recipe, result in results.items():
             result.setdefault("reused", False)
-            result["tree_changed"] = changed
             result["selection_ms"] = round(shared_ms + own_ms[recipe])
             result["ms"] += result["selection_ms"]
         return {"results": results, "forced": sorted(set(forced)),
@@ -570,7 +633,9 @@ class Pilot:
     def pair(self, trial: int, case: str, target, store: TrustedStore, number: int):
         dirty, ttl_ms, head = case == "dirty", self.ttl_ms, self.base
         made = TrustedStore()
-        view = made if case == "expired" else store
+        # The candidate sees evidence as it stood before this pair, never this pair's own reference.
+        view = made if case == "expired" else store.snapshot()
+        self.marker = self.failures[target][3] if target else None
         if case == "expired":
             ttl_ms = 0
         order = LANES if (case == "expired" or (number + trial) % 2 == 1) else LANES[::-1]
@@ -609,7 +674,10 @@ class Pilot:
                 trees.add(self.tree_of(lane))
             if len(trees) != 1 or (not dirty and trees != {self.git("baseline", "rev-parse", "HEAD^{tree}")}):
                 raise Uncertain("source_mismatch")
-            tree = trees.pop()
+            tree, cache = trees.pop(), {}
+            for recipe in self.recipes:
+                if self.probe(recipe, "baseline", cache) != self.probe(recipe, "candidate", cache):
+                    raise Uncertain("toolchain_mismatch")
             lap("prepare_ms")
             for lane in order:
                 if lane == "baseline":
@@ -622,7 +690,11 @@ class Pilot:
             for recipe in self.recipes:
                 self.emit(label, head, recipe, None, None, {**info, "reason": f"uncertain:{problem}"})
             return
-        if case in ("cold", "repeat"):
+        ran = list(base.values()) + [r for r in cand["results"].values() if not r["reused"]]
+        info["evidence_invalidated"] = any(r["status"] != "pass" or r.get("tree_changed") for r in ran)
+        if info["evidence_invalidated"]:
+            store.clear()  # a fresh failure, an unknown or a dirtied tree: everything runs until proven again
+        elif case in ("cold", "repeat"):
             for recipe in self.recipes:
                 record = made.get(recipe)
                 if record is not None:
@@ -634,7 +706,7 @@ class Pilot:
                        "changed_paths": cand["changed_paths"]})
 
     def emit(self, case, head, recipe, base, cand, info):
-        keep = ("exit_code", "reason", "log_sha256", "log_bytes", "tests_ran", "tree_changed")
+        keep = ("exit_code", "reason", "log_sha256", "log_bytes", "tests_ran", "tree_changed", "marker_seen")
         self.rows.append({
             "case": case, "revision": head, "recipe": recipe,
             "baseline_status": base["status"] if base else "unknown",
@@ -667,7 +739,7 @@ class Pilot:
             self.probe(recipe, "baseline", cache)
             recipes[recipe] = {"dir": spec["dir"], "command": spec["argv"],
                                "preflight": spec.get("preflight"), "needs": spec["needs"],
-                               "tools": {t: cache[tuple(a)].splitlines()[0] if cache.get(tuple(a)) else None
+                               "tools": {t: (cache.get((str(self.ws("baseline") / spec["dir"]), tuple(a))) or "\n").splitlines()[0] or None
                                          for t, a in spec["tools"].items()}}
         if "comparison" in self.components:
             try:
@@ -686,8 +758,8 @@ class Pilot:
         unknown = sum("unknown" in (r["baseline_status"], r["candidate_status"]) for r in rows)
         mismatches = [i for i, r in enumerate(rows) if r["baseline_status"] != r["candidate_status"]]
         failures = [{"case": d["case"], "recipe": d["recipe"],
-                     "baseline_detected": r["baseline_status"] == "fail",
-                     "candidate_detected": r["candidate_status"] == "fail"}
+                     "baseline_detected": r["baseline_status"] == "fail" and bool(d["baseline"] and d["baseline"]["marker_seen"]),
+                     "candidate_detected": r["candidate_status"] == "fail" and bool(d["candidate"] and d["candidate"]["marker_seen"])}
                     for r, d in zip(rows, self.details) if d["deliberate_failure"] == d["recipe"]]
         incomplete = set(self.problems)
         for d in self.details:
@@ -697,20 +769,18 @@ class Pilot:
                     incomplete.add(reason)
         if unknown:
             incomplete.add("unknown_rows")
+        if any((d.get(side) or {}).get("tree_changed") for d in self.details for side in LANES):
+            incomplete.add("tree_changed")
         if assessment.get("status") == "incomplete":
             incomplete.add(assessment.get("reason") or "assessment")
         if any(not f["baseline_detected"] for f in failures):
             incomplete.add("deliberate_failure_not_detected_by_reference")
         notes = []
-        if self.simulated:
-            notes.append("SIMULATION: placeholder identities stood in for a real producer and reviewer; "
-                         "these results are excluded from qualification")
-        elif self.identity_basis == "none":
-            notes.append("no two distinct producer and reviewer identities were supplied, so reuse was never allowed")
+        if self.identity_basis == "none":
+            notes.append("no independently established producer and reviewer, so reuse was never allowed")
         full = set(self.recipes) == set(RECIPES) and set(self.cases) == set(CASES)
         blocked = []
-        if self.simulated:
-            blocked.append("simulated_identities")
+        blocked.append("no_authenticated_identity_source")  # this script cannot authenticate anyone
         if self.identity_basis == "none":
             blocked.append("no_independent_identities")
         if not full:
@@ -745,7 +815,7 @@ class Pilot:
             "baseline_ms": sum(r["baseline_ms"] for r in rows),
             "candidate_ms": sum(r["candidate_ms"] for r in rows), "notes": notes, "timing": timing}
         report = {
-            "schema": SCHEMA, "observation_only": True, "simulation": self.simulated,
+            "schema": SCHEMA, "observation_only": True,
             "identity_basis": self.identity_basis, "qualification": qualification,
             "scope": {"full": full, "recipes": self.recipes, "all_recipes": sorted(RECIPES)},
             "pairs": pairs, "run_id": self.run_id,
@@ -755,20 +825,17 @@ class Pilot:
                         "environment": self.environment},
             "parameters": {"recipes": self.recipes, "cases": list(self.cases), "trials": self.trials,
                            "repeats": self.repeats, "ttl_ms": self.ttl_ms,
-                           "producer_supplied": not self.simulated and isinstance(self.producer, str),
-                           "reviewer_supplied": not self.simulated and isinstance(self.reviewer, str),
                            "node_modules_supplied": self.node_modules is not None},
             "recipes": recipes, "rows": rows, "details": self.details, "summary": summary,
             "assessment": assessment, "limitations": LIMITATIONS}
         return scrub(report, [self.work, self.repo, Path.home(), self.node_modules])
 
 
-def count_tests(log: Path):
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def count_tests(text: str):
     """Best effort: tests run, from unittest or cargo output. None when not recognised."""
-    try:
-        text = log.read_text(errors="replace")
-    except OSError:
-        return None
     ran = re.findall(r"^Ran (\d+) tests? in ", text, re.M)
     if ran:
         return sum(map(int, ran))
@@ -788,7 +855,7 @@ def scrub(report: dict, paths) -> dict:
 
 def exit_code(report: dict) -> int:
     summary = report["summary"]
-    return 0 if summary["complete"] and not summary["mismatched_rows"] and not report["simulation"] else 1
+    return 0 if summary["complete"] and not summary["mismatched_rows"] else 1
 
 
 def main(argv=None) -> int:
@@ -801,10 +868,6 @@ def main(argv=None) -> int:
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--ttl-ms", type=int, default=3_600_000)
-    parser.add_argument("--producer", help="who runs this harness (a real, trusted identity)")
-    parser.add_argument("--reviewer", help="who independently reviews its evidence (a different real identity)")
-    parser.add_argument("--simulate-identities", action="store_true",
-                        help="SIMULATION: use placeholder identities to exercise reuse; never qualifies")
     parser.add_argument("--node-modules", help="an existing installed node_modules folder to link")
     parser.add_argument("--source-label", default="unspecified", help="public name of the source, for the report")
     parser.add_argument("--out", help="write the report here instead of standard output")
@@ -812,14 +875,11 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.trials < 1 or args.repeats < 0 or args.ttl_ms < 0:
         parser.error("trials must be at least 1; repeats and ttl-ms can't be negative")
-    if args.simulate_identities and (args.producer or args.reviewer):
-        parser.error("--simulate-identities takes no --producer or --reviewer")
     work = Path(tempfile.mkdtemp(prefix="council-pilot-", dir=args.work_parent))
     try:
         pilot = Pilot(args.repo, args.revision, work, recipes=args.recipes, cases=args.cases,
                       trials=args.trials, repeats=args.repeats, ttl_ms=args.ttl_ms,
-                      producer=args.producer, reviewer=args.reviewer, node_modules=args.node_modules,
-                      source_label=args.source_label, simulate_identities=args.simulate_identities)
+                      node_modules=args.node_modules, source_label=args.source_label)
         report = pilot.run()
     except SetupError as problem:
         print(f"council pilot: {problem}", file=sys.stderr)
@@ -833,8 +893,6 @@ def main(argv=None) -> int:
     else:
         sys.stdout.write(text)
     summary = report["summary"]
-    if report["simulation"]:
-        print("council pilot: SIMULATION, excluded from qualification", file=sys.stderr)
     print(f"council pilot: {summary['rows']} rows, {summary['reused_rows']} reused, "
           f"{summary['unknown_rows']} unknown, {len(summary['mismatched_rows'])} mismatched, "
           f"{'complete' if summary['complete'] else 'incomplete'} (observation only)", file=sys.stderr)

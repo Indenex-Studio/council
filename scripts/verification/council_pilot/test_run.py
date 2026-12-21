@@ -3,6 +3,8 @@
 The sibling modules written here are test doubles with real logic; the driver's
 real checks (git, subprocesses, exit codes) run for real.
 """
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -22,12 +24,13 @@ FAILING = "import unittest\n\n\nclass P(unittest.TestCase):\n    def test_no(sel
 
 def recipe(folder, tool=PY):
     return {"dir": "", "timeout_s": 60, "needs": [], "tools": {"python": [tool, "--version"]},
+            "pass_evidence": r"^OK\b", "fail_evidence": r"^FAILED \(",
             "argv": [tool, "-EsB", "-m", "unittest", "discover", "-s", folder, "-p", "test_*.py"]}
 
 
 TABLE = {"alpha": recipe("a"), "beta": recipe("b")}
-FAILURES = {"alpha": ("a/test_probe.py", "create", FAILING),
-            "beta": ("b/test_b.py", "append", "\n\nclass P(unittest.TestCase):\n    def test_no(self):\n        self.fail('deliberate')\n")}
+FAILURES = {"alpha": ("a/test_probe.py", "create", FAILING, "deliberate"),
+            "beta": ("b/test_b.py", "append", "\n\nclass P(unittest.TestCase):\n    def test_no(self):\n        self.fail('deliberate')\n", "deliberate")}
 UNRELATED = ("docs/probe.md", "create", "probe\n")
 RELEVANT = {"alpha": ("a/test_a.py", "append", "\n# harmless\n"), "beta": ("b/extra.py", "create", "X = 1\n")}
 
@@ -88,8 +91,9 @@ class PilotCase(unittest.TestCase):
         mods.mkdir(parents=True)
         for name, text in (modules or {}).items():
             (mods / f"{name}.py").write_text(text)
-        kw.setdefault("producer", "harness-operator")
-        kw.setdefault("reviewer", "second-reviewer")
+        # Stands in for a trusted host's identity source. The command line has no such thing.
+        names = (kw.pop("producer", "host-known-worker"), kw.pop("reviewer", "host-assigned-reviewer"))
+        kw.setdefault("host_identity_source", lambda: names)
         kw.setdefault("table", TABLE)
         return run.Pilot(self.repo, kw.pop("revision", self.sha), folder / "work", failures=FAILURES,
                          unrelated=UNRELATED, relevant=RELEVANT, modules_dir=mods, **kw)
@@ -177,8 +181,10 @@ class FullRun(PilotCase):
             self.assertEqual((rest["baseline_status"], rest["candidate_status"], rest["reused"]),
                              ("pass", "pass", False))
             detail = next(d for d in self.report["details"] if d["case"] == f"fail_{target}")
-            self.assertEqual(detail["forced"], ["failure_forces_all"])
+            # The first deliberate failure invalidates all evidence, so the second case has none left.
+            self.assertEqual(detail["forced"], ["failure_forces_all"] if target == "alpha" else ["no_trusted_evidence:alpha"])
             self.assertEqual(detail["affected"], [target])
+            self.assertTrue(detail["evidence_invalidated"])
         self.assertEqual(self.report["summary"]["deliberate_failures"],
                          [{"case": "fail_alpha", "recipe": "alpha", "baseline_detected": True, "candidate_detected": True},
                           {"case": "fail_beta", "recipe": "beta", "baseline_detected": True, "candidate_detected": True}])
@@ -191,10 +197,10 @@ class FullRun(PilotCase):
         self.assertEqual(summary["baseline"], {"pass": 18, "fail": 2, "unknown": 0})
         self.assertEqual(run.exit_code(self.report), 0)
         self.assertTrue(self.report["observation_only"])
-        self.assertFalse(self.report["simulation"])
-        self.assertEqual(self.report["identity_basis"], "operator_supplied_unauthenticated")
-        # The test table is not the real recipe set, so this can never qualify.
-        self.assertEqual(self.report["qualification"]["blocked_by"], ["limited_scope"])
+        self.assertNotIn("simulation", self.report)
+        self.assertEqual(self.report["identity_basis"], "host_identity_source")
+        # This script authenticates nobody, so nothing it produces can qualify.
+        self.assertEqual(self.report["qualification"]["blocked_by"], ["no_authenticated_identity_source", "limited_scope"])
         self.assertFalse(self.report["qualification"]["qualifies"])
         self.assertFalse(self.report["qualification"]["authorizes_activation"])
 
@@ -244,8 +250,8 @@ class Forcing(PilotCase):
             self.assertIsNotNone(detail["candidate"]["tests_ran"])
             self.assertIs(detail["candidate"]["tree_changed"], False)
             self.assertEqual("dirty_tree" in detail["forced"], detail["phase"] == "dirty")
-        # Per pair: two identity checks in prepare, one per baseline recipe, one after the candidate.
-        self.assertEqual(trees.count("candidate"), 2 * len(report["pairs"]))
+        # Per pair: one identity check in prepare and one check after each of the two recipes ran.
+        self.assertEqual(trees.count("candidate"), 3 * len(report["pairs"]))
         self.assertEqual(report["summary"]["candidate"], {"pass": 18, "fail": 2, "unknown": 0})
         self.assertEqual(report["summary"]["mismatched_rows"], [])
         self.assertEqual(report["summary"]["deliberate_failures"][0]["candidate_detected"], True)
@@ -306,18 +312,20 @@ class Forcing(PilotCase):
         pilot.git("candidate", "fetch", "--quiet", str(pilot.ws("baseline")), "pilot-empty")
         return pilot.git("baseline", "rev-parse", "HEAD")
 
-    def test_a_simulation_is_labeled_and_never_qualifies(self):
-        report = self.pilot(producer=None, reviewer=None, simulate_identities=True, **self.SHORT).run()
-        self.assertTrue(report["simulation"])
-        self.assertEqual(report["identity_basis"], "simulated")
-        self.assertTrue(any(r["reused"] for r in report["rows"]))
-        self.assertIn("simulated_identities", report["qualification"]["blocked_by"])
-        self.assertFalse(report["qualification"]["qualifies"])
-        self.assertEqual(run.exit_code(report), 1)
-        self.assertIn("SIMULATION", report["summary"]["notes"][0])
-        self.assertEqual(report["parameters"]["producer_supplied"], False)
-        with self.assertRaises(run.SetupError):
-            self.pilot(producer="someone", reviewer=None, simulate_identities=True)
+    def test_the_command_line_cannot_supply_or_simulate_identities(self):
+        for flag in (["--producer", "a", "--reviewer", "b"], ["--simulate-identities"]):
+            with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
+                run.main(["--repo", str(self.repo), "--revision", self.sha, "--work-parent", str(self.root), *flag])
+            self.assertEqual(stop.exception.code, 2)
+        self.assertFalse(hasattr(run, "SIMULATED"))
+        pilot = run.Pilot(self.repo, self.sha, self.root / "none", table=TABLE)
+        self.assertEqual((pilot.producer, pilot.reviewer, pilot.identity_basis), (None, None, "none"))
+
+    def test_a_failing_identity_source_means_no_identities(self):
+        def broken():
+            raise RuntimeError("host unavailable")
+        report = self.pilot(host_identity_source=broken, **self.SHORT).run()
+        self.assert_never_reused(report, "no_independent_identities")
 
     def test_only_an_exact_true_allows_reuse(self):
         for body, reason in (("return 1", "not_reusable:alpha"), ("return None", "not_reusable:alpha"),
@@ -352,9 +360,9 @@ class Forcing(PilotCase):
 
     def test_missing_runtime_is_incomplete_never_pass(self):
         table = {**TABLE, "gamma": recipe("a", tool="council-pilot-no-such-tool")}
-        table["delta"] = {**recipe("a"), "needs": ["node_modules"]}
+        table["delta"] = {**recipe("a"), "needs": ["node_modules/.bin/vitest"]}
         report = self.pilot(table=table, **self.SHORT).run()
-        for name, reason in (("gamma", "missing_runtime:council-pilot-no-such-tool"), ("delta", "missing_runtime:node_modules")):
+        for name, reason in (("gamma", "missing_runtime:council-pilot-no-such-tool"), ("delta", "missing_runtime:node_modules/.bin/vitest")):
             for row in (r for r in report["rows"] if r["recipe"] == name):
                 self.assertEqual((row["baseline_status"], row["candidate_status"], row["reused"]),
                                  ("unknown", "unknown", False))
@@ -367,17 +375,130 @@ class Forcing(PilotCase):
 
     def test_timeout_is_unknown(self):
         slow = {"dir": "", "timeout_s": 0.2, "needs": [], "tools": {"python": [PY, "--version"]},
-                "argv": [PY, "-c", "import time; time.sleep(30)"]}
+                "argv": [PY, "-c", "import time; time.sleep(30)"], "pass_evidence": "^OK", "fail_evidence": "^FAILED"}
         report = self.pilot(table={"slow": slow}, cases=("cold",)).run()
         self.assertEqual(report["rows"][0]["baseline_status"], "unknown")
         self.assertEqual(report["details"][0]["baseline"]["reason"], "timeout")
 
     def test_a_check_that_changes_the_tree_leaves_no_evidence(self):
-        messy = {**recipe("a"), "argv": [PY, "-c", "open('left-behind.txt', 'w').write('x')"]}
+        messy = {**recipe("a"), "argv": [PY, "-c", "open('left-behind.txt', 'w').write('x'); print('OK')"]}
         report = self.pilot(table={"messy": messy}, **self.SHORT).run()
         self.assertTrue(report["details"][0]["baseline"]["tree_changed"])
         self.assertEqual([r["baseline_status"] for r in report["rows"]], ["pass", "pass"])
         self.assertFalse(any(r["reused"] for r in report["rows"]))
+        self.assertIn("tree_changed", report["summary"]["incomplete_reasons"])
+        self.assertEqual(run.exit_code(report), 1)
+
+    # ---- regressions for the independent review of 91a9a73 ----
+
+    def test_exit_127_and_unrecognised_output_are_unknown_not_detected_failures(self):
+        def spec(code, text=""):
+            return {**recipe("a"), "argv": [PY, "-c", f"import sys; print({text!r}); sys.exit({code})"]}
+        table = {"notfound": spec(127, "sh: 1: vitest: not found"), "noexec": spec(126), "silent": spec(1),
+                 "liar": spec(0, "FAILED (failures=1)"), "quiet_pass": spec(0), "real": spec(1, "FAILED (failures=1)")}
+        failures = {name: ("docs/x.md", "create", "x\n", "deliberate") for name in table}
+        pilot = self.pilot(table=table, cases=("cold", "fail"))
+        pilot.failures = failures
+        report = pilot.run()
+        status = {d["recipe"]: (r["baseline_status"], d["baseline"]["reason"]) for r, d in zip(report["rows"], report["details"])}
+        self.assertEqual(status, {"notfound": ("unknown", "infrastructure:exit_127"), "noexec": ("unknown", "infrastructure:exit_126"),
+                                  "silent": ("unknown", "unrecognised_result:exit_1"), "liar": ("unknown", "unrecognised_result:exit_0"),
+                                  "quiet_pass": ("unknown", "unrecognised_result:exit_0"), "real": ("fail", None)})
+        # A failure only counts as the deliberate one when its marker is in the output.
+        self.assertFalse(any(f["baseline_detected"] or f["candidate_detected"] for f in report["summary"]["deliberate_failures"]))
+        self.assertIn("deliberate_failure_not_detected_by_reference", report["summary"]["incomplete_reasons"])
+        self.assertFalse(report["summary"]["complete"])
+        self.assertEqual(run.exit_code(report), 1)
+
+    def test_an_empty_node_modules_is_a_missing_runtime(self):
+        empty = self.root / f"empty{self.count}" / "node_modules"
+        empty.mkdir(parents=True)
+        table = {name: {**run.RECIPES[name], "tools": {"python": [PY, "--version"]}, "argv": [PY, "-c", "import sys; sys.exit(127)"]}
+                 for name in ("frontend", "types")}
+        report = self.pilot(table=table, cases=("cold", "fail"), node_modules=empty).run()
+        self.assertTrue(all((r["baseline_status"], r["candidate_status"]) == ("unknown", "unknown") for r in report["rows"]))
+        self.assertEqual({d["baseline"]["reason"] for d in report["details"]}, {"missing_runtime:node_modules/.package-lock.json"})
+        self.assertEqual({d["baseline"]["exit_code"] for d in report["details"]}, {None})
+        self.assertFalse(any(f["baseline_detected"] for f in report["summary"]["deliberate_failures"]))
+        self.assertEqual(run.exit_code(report), 1)
+
+    def test_a_recipe_that_dirties_the_tree_forces_the_rest_and_drops_evidence(self):
+        code = "import os\nif os.path.exists('a/dirty.flag'): open('left-behind.txt', 'w').write('x')\nprint('OK')"
+        table = {"alpha": {**recipe("a"), "argv": [PY, "-c", code]}, "beta": recipe("b")}
+        pilot = self.pilot(table=table, cases=("cold", "relevant", "repeat"), repeats=1)
+        pilot.relevant = {"alpha": ("a/dirty.flag", "create", "x\n")}
+        pilot.plan = lambda: [("cold", None), ("relevant_alpha", None), ("repeat", None)]
+        report = pilot.run()
+        by = {(d["phase"], d["recipe"]): (r, d) for r, d in zip(report["rows"], report["details"])}
+        row, detail = by[("relevant_alpha", "beta")]
+        self.assertFalse(row["reused"])
+        self.assertIn("tree_changed_forces_all", detail["forced"])
+        self.assertEqual(len(detail["candidate"]["log_sha256"]), 64)
+        self.assertTrue(detail["evidence_invalidated"])
+        # The pass recorded before the tree was dirtied is gone: the next unchanged pair runs everything.
+        for name in ("alpha", "beta"):
+            self.assertFalse(by[("repeat", name)][0]["reused"])
+            self.assertIn(f"no_trusted_evidence:{name}", by[("repeat", name)][1]["forced"])
+        self.assertIn("tree_changed", report["summary"]["incomplete_reasons"])
+
+    def test_evidence_expiring_during_restore_reuses_nothing(self):
+        state = {"calls": None}
+        def clock():
+            if state["calls"] is None:
+                return 1_000
+            state["calls"] += 1
+            return 1_000 if state["calls"] <= 2 else 9_999_999  # two plan checks, then the restore
+        pilot = self.pilot(clock=clock, ttl_ms=5_000, cases=("cold", "repeat"), repeats=1)
+        real = pilot.candidate
+        def candidate(*a):
+            state["calls"] = 0
+            try:
+                return real(*a)
+            finally:
+                state["calls"] = None
+        pilot.candidate = candidate
+        report = pilot.run()
+        repeat = [(r, d) for r, d in zip(report["rows"], report["details"]) if d["phase"] == "repeat"]
+        self.assertEqual(len(repeat), 2)
+        for row, detail in repeat:
+            self.assertEqual((row["candidate_status"], row["reused"]), ("pass", False))
+            self.assertIn("restore_failed_forces_all", detail["forced"])
+            self.assertEqual(detail["candidate"]["exit_code"], 0)
+
+    def test_a_fresh_failure_invalidates_the_earlier_pass(self):
+        counter = self.root / f"counter{self.count}.txt"
+        code = ("import sys, pathlib\np = pathlib.Path(sys.argv[1])\nn = int(p.read_text()) + 1 if p.exists() else 1\n"
+                "p.write_text(str(n))\nprint('FAILED (failures=1)' if n == 3 else 'OK')\nsys.exit(n == 3)")
+        table = {"alpha": recipe("a"), "flaky": {**recipe("a"), "argv": [PY, "-c", code, str(counter)]}}
+        report = self.pilot(table=table, cases=("cold", "repeat"), repeats=2).run()
+        got = [(d["phase"], d["recipe"], r["baseline_status"], r["candidate_status"], r["reused"])
+               for r, d in zip(report["rows"], report["details"])]
+        first = report["details"][2]["first_lane"]
+        self.assertEqual(got[:2], [("cold", "alpha", "pass", "pass", False), ("cold", "flaky", "pass", "pass", False)])
+        # In the first repeat the reference's third run of "flaky" fails while the candidate reuses: reported as a mismatch.
+        self.assertEqual(got[2:4], [("repeat", "alpha", "pass", "pass", True), ("repeat", "flaky", "fail", "pass", True)], first)
+        self.assertIn(3, report["summary"]["mismatched_rows"])
+        self.assertTrue(report["details"][3]["evidence_invalidated"])
+        # After that failure no earlier pass may be reused: everything runs again.
+        self.assertEqual(got[4:], [("repeat", "alpha", "pass", "pass", False), ("repeat", "flaky", "pass", "pass", False)])
+        self.assertIn("no_trusted_evidence:flaky", report["details"][5]["forced"])
+
+    def test_toolchain_is_probed_where_the_recipe_runs(self):
+        where = [PY, "-c", "import os; print('toolchain-in-' + os.path.basename(os.getcwd()))"]
+        table = {"alpha": {**recipe("."), "dir": "a", "tools": {"python": where}}}
+        report = self.pilot(table=table, **self.SHORT).run()
+        self.assertEqual(report["recipes"]["alpha"]["tools"], {"python": "toolchain-in-a"})
+        self.assertEqual([r["reused"] for r in report["rows"]], [False, True])
+
+    def test_lanes_with_different_toolchains_are_never_compared_or_reused(self):
+        lane = [PY, "-c", "import os; print('toolchain-for-' + os.path.basename(os.getcwd()))"]  # the lane's folder name
+        table = {"alpha": {**recipe("a"), "tools": {"python": lane}}}
+        report = self.pilot(table=table, cases=("cold", "repeat"), repeats=2).run()
+        self.assertEqual(len(report["rows"]), 3)
+        for row, detail in zip(report["rows"], report["details"]):
+            self.assertEqual((row["baseline_status"], row["candidate_status"], row["reused"]), ("unknown", "unknown", False))
+            self.assertEqual(detail["reason"], "uncertain:toolchain_mismatch")
+        self.assertFalse(report["summary"]["complete"])
 
     def test_proof_inside_the_tested_repository_is_never_read(self):
         report = self.pilot(cases=("cold",)).run()

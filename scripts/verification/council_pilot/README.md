@@ -28,14 +28,21 @@ proxy and token variables are not passed on, and only `PATH`, `HOME`, `TMPDIR`,
 A recipe that can't run here is **unknown**, and the run is **incomplete**:
 
 - a tool isn't on `PATH` (`missing_runtime:<tool>`),
-- `node_modules` isn't installed (`missing_runtime:node_modules`; an existing
-  folder in the source checkout or given with `--node-modules` is linked in,
-  as Council's own `verify` does),
+- `node_modules` isn't really installed: its `.package-lock.json` or the
+  recipe's own program (`.bin/vitest`, `.bin/svelte-check`) is missing
+  (`missing_runtime:node_modules/...`; an existing folder in the source checkout
+  or given with `--node-modules` is linked in, as Council's own `verify` does),
 - Cargo's dependencies aren't already downloaded
   (`missing_runtime:cargo_dependencies`, from `cargo metadata --offline`),
 - the command timed out or couldn't start.
 
-Only an exit code decides pass or fail.
+Pass and fail each need two things to agree: the exit code and the check's own
+verdict in its output (`test result: ok.`, `Tests  N passed`, `svelte-check
+found 0 errors`, unittest's `OK`, and their failing forms). Exit 126 or 127, a
+signal, or output with no recognised verdict is unknown
+(`infrastructure:exit_N`, `unrecognised_result:exit_N`), never a detected
+failure. A deliberate failure counts as detected only when the check failed
+and the injected failure's own text is in its output.
 
 ## Running it
 
@@ -48,12 +55,11 @@ python3 -EsB scripts/verification/council_pilot/run.py \
 ```
 
 Useful options: `--recipes environment types`, `--cases cold repeat fail`,
-`--trials 3`, `--repeats 3`, `--ttl-ms`, `--node-modules`, `--producer`,
-`--reviewer`, `--simulate-identities`, `--keep-work`. The `rust` recipe compiles the app twice per trial
+`--trials 3`, `--repeats 3`, `--ttl-ms`, `--node-modules`, `--keep-work`. The `rust` recipe compiles the app twice per trial
 (once per side, separate target folders), so pick recipes deliberately.
 
 Exit code 0: complete and both sides agreed on every row. 1: incomplete, a
-row disagreed, or a simulation. 2: it couldn't start (bad revision, work folder inside the
+row disagreed. 2: it couldn't start (bad revision, work folder inside the
 repository). None of these is an approval.
 
 The tests are offline. `test_run.py` uses a tiny throwaway repository and
@@ -65,20 +71,22 @@ python3 -EsB -m unittest discover -s scripts/verification/council_pilot -p 'test
 python3 -EsB scripts/verification/council_pilot/test_adversarial.py
 ```
 
-### Limited and simulated runs
+### Limited runs, identities and qualification
 
 - `--recipes environment` is a **limited** run. It can be complete within its
-  scope, but the report says `scope.full: false` and it can never qualify.
+  scope, but the report says `scope.full: false`.
 - A run is **full** only with all four recipes and all cases, and stays
   incomplete while any recipe is unavailable.
-- `--simulate-identities` is a **simulation**. Placeholder strings that say
-  they are not identities stand in for the producer and reviewer so the reuse
-  path can be timed. The report has `simulation: true`, the run exits 1 and it
-  is excluded from qualification. It can't be combined with `--producer` or
-  `--reviewer`.
-- `qualification` in the report is `eligible` only for a full, complete run
-  with operator-supplied identities, and `qualifies` only if
-  `comparison.assess` also says so. `authorizes_activation` is always false.
+- **The command line cannot name a producer or reviewer, and there is no
+  simulation mode.** A run started from the command line never reuses
+  anything: every check runs in full (`identity_basis: none`).
+- Reuse needs both identities established independently by a trusted host,
+  which would call `run.Pilot(..., host_identity_source=...)` from its own
+  process with facts it holds itself (see `evidence/fallback.json` for how
+  Council's host could). No such host integration exists. The unit tests pass a
+  test double there to exercise the reuse mechanics on a throwaway repository.
+- `qualification.eligible` is always false, because this script cannot
+  authenticate an identity source. `authorizes_activation` is always false.
 
 ## What one run does
 
@@ -150,13 +158,24 @@ when the reference run passed, plus `status`, `completed_ms`, `expires_ms`.
 Any one of these forces every recipe to run, whatever else is true:
 
 - a sibling module is missing, fails to load or isn't callable;
-- `--producer` and `--reviewer` aren't both given, are the same, or are `unknown`
-  (the harness never invents an identity);
+- no trusted host supplied two distinct, known identities (always the case from
+  the command line; the harness never invents or accepts a typed identity);
 - the workspace is dirty, or git can't answer;
 - `inputs.affected` raises, or returns anything but a set of known recipe ids;
 - an unaffected recipe has no record, `evidence.reusable` returns anything but
   `True` or raises, or the driver's own comparison of the same facts disagrees;
-- any check the candidate runs doesn't pass.
+- any check the candidate runs doesn't pass, or leaves the tree changed;
+- at restore time, after everything else ran, the tree changed, or any one
+  record is no longer in the store, fresh and accepted. Restore is all or
+  nothing, judged at one instant.
+
+Evidence is invalidated, so later pairs run everything until a clean pass is
+recorded again, whenever any fresh run on either side fails, is unknown or
+leaves the tree changed (`details[].evidence_invalidated`). The candidate only
+ever sees evidence as it stood before its own pair began.
+
+Toolchain versions are probed in each side's own copy of the recipe's folder.
+If the two sides differ, the pair is unknown (`uncertain:toolchain_mismatch`).
 
 When reuse is already impossible before selection starts (a module is missing,
 or there are no two distinct identities), the candidate skips the clean check,
@@ -174,8 +193,8 @@ that run id and trial. Nothing in the tested repository can supply one.
 - Only the four recipes, on the machine that ran them. No Tauri build or
   bundle, no release, installer, updater, clippy, fmt, `#[ignore]`d real-CLI
   tests, GUI or other platforms. It never publishes or builds release artifacts.
-- Producer and reviewer are what the operator says they are. The harness can't
-  authenticate them, so reuse results are only as good as those two facts.
+- No real run can reuse anything yet: there is no trusted source of producer
+  and reviewer identities. Reuse behaviour is covered by unit tests only.
 - Toolchain identity is version output and the installed package lock. Tool
   binaries, system libraries and Cargo's global caches aren't hashed.
 - Every row carries the whole shared selection cost, so summed `candidate_ms`
@@ -190,6 +209,8 @@ that run id and trial. Nothing in the tested repository can supply one.
 - Reused results are never re-checked inside the run except by the reference
   side of the same row, which is the point of the comparison.
 
-`evidence/combined.json` holds the sanitized results of the integrated runs with
-the real sibling modules, with exact commands. `evidence/integration.json` is
-the earlier record from before those modules existed.
+`evidence/integration.json` holds the current sanitized results of the
+integrated driver with the real sibling modules, with exact commands.
+`evidence/combined.json` and `evidence/fallback.json` are earlier records. The
+simulated run inside `combined.json` came from a mode that has been removed and
+must not be used for any conclusion.
