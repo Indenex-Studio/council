@@ -7,13 +7,13 @@
   "files": [
     {
       "path": "scripts/verification/council_pilot/evidence.py",
-      "git_blob": "2fc7b43bdf8f6b6f447451bdf87ab5a540e9e498",
-      "sha256": "2c72d43cb8ed3d11cf4809d4d29c1608680e347f5c2d84bdaffa71cd3ae2fa4c"
+      "git_blob": "0152f8b0e7211e00ef2e49d741c78f147ee45153",
+      "sha256": "83f234d0e79ac9bdefaafd4f5715ac21f6af567af7cf05b1e311fff976acde8a"
     },
     {
       "path": "scripts/verification/council_pilot/test_evidence.py",
-      "git_blob": "0d33d3670db13817679b129ddd9440a227d2a39f",
-      "sha256": "d38cb988153fe597778ca3256e818aa414785a9263175e4cf9b2f5fcbed6975e"
+      "git_blob": "f1603ede0aa1a7f54640ad34f0138011f02fe818",
+      "sha256": "434210392be5d1cf52d4a2029205bc73c61ca4b1e5710b0b65f8c3ea96f64d38"
     }
   ],
   "sources_inspected": [
@@ -51,7 +51,7 @@
       ],
       "cwd": "repository root",
       "exit_code": 0,
-      "tests_run": 40,
+      "tests_run": 43,
       "failures": 0,
       "errors": 0,
       "skipped": 0
@@ -73,12 +73,33 @@
         "Mutation"
       ],
       "cwd": "repository root",
-      "purpose": "mutation check, part of the suite: each entry of MUTANTS in test_evidence.py is one edit to evidence.py (a guard removed or loosened); the edited source is loaded in memory and the 36 tests of the other behaviour classes are run against it",
+      "purpose": "mutation check, part of the suite: each entry of MUTANTS in test_evidence.py is one edit to evidence.py (a guard removed or loosened); the edited source is loaded in memory and the 39 tests of the other behaviour classes are run against it",
       "exit_code": 0,
       "tests_run": 2,
-      "mutants": 72,
-      "caught": 72,
+      "mutants": 79,
+      "caught": 79,
       "survived": 0
+    },
+    {
+      "argv": [
+        "timeout",
+        "120s",
+        "python3",
+        "-EsB",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/verification/environment",
+        "-p",
+        "test_suitability.py"
+      ],
+      "cwd": "repository root",
+      "purpose": "existing suitability tests still pass; no file of them was changed",
+      "exit_code": 0,
+      "tests_run": 9,
+      "failures": 0,
+      "errors": 0
     },
     {
       "argv": [
@@ -105,7 +126,7 @@
   "test_counts_by_class": {
     "Accepts": 4,
     "Corruption": 10,
-    "Malformed": 9,
+    "Malformed": 12,
     "Substitution": 5,
     "Stale": 4,
     "SelfApproval": 4,
@@ -130,13 +151,14 @@
     "The placeholder list is a fixed set of common words; an unlisted filler value is not recognised.",
     "Toolchain text allows newlines only: carriage returns and tabs are refused, so CRLF tool output must be established in LF form by the caller.",
     "A failed probe is recognised only by the listed wording. A probe that fails with other text, or a wrong tool that prints a plausible version, is not detected; the caller must establish the toolchain. Real version output with a line starting 'error' or 'fatal', or ending in one of the listed phrases, would be refused.",
+    "Only a program name that is exactly a placeholder word is refused. A name that merely contains one (unknown-tool, ./none) is accepted, and whether the program is the right one is not checked.",
     "Arguments with control characters, blank arguments and empty arguments are refused, which is stricter than a process launch needs.",
     "No upper bound on a record's lifetime is enforced; the caller's policy sets expires_ms.",
-    "The mutation check covers the 72 listed edits, not every possible one.",
+    "The mutation check covers the 79 listed edits, not every possible one.",
     "The mapping of Council's platform, project and folder onto 'environment' and 'recipe' is a proposal, not something Council produces today.",
     "Nothing calls the module. No persistent trust, schema, CI step, approval or skip authority was added."
   ],
-  "code_commit": "2f340e6711de65b7ba90e900602e4b3a6447b549",
+  "code_commit": "5cf97a890618286c357e64748c5df92e3edcf7bb",
   "optimization_contracts_observed": {
     "evidence.rs": "caller-only Trust never filled from submitted JSON; caller supplies Attestation (executor, run_id) and a separate Approval; identifiers have no surrounding whitespace or control characters (nonempty) and no whitespace at all (text); the six Inputs are sha256: digests; outcome is passed, failed, interrupted or unknown and only passed can be reused; completed_at < valid_until",
     "eligibility.rs": "token is 1-256 graphic ASCII bytes; hex refuses all zeros; Actor independence needs different principal, account, thread and session, the reviewer must not be an executor, optionally another provider, and the approving principal differs from worker, reviewers and executors; Record::current is completed <= issued <= now < valid_until",
@@ -154,6 +176,13 @@
       "finding": "Council's failed-probe toolchain markers ('rustc unavailable', 'node unavailable', 'python3 unavailable', 'go unavailable') were accepted when both inputs agreed",
       "fix": "no line of the toolchain text may be a placeholder or read like a failed probe: ending in 'unavailable', 'not found', 'no such file or directory' or 'not installed', or starting with 'error' or 'fatal' (case and surrounding whitespace ignored); 'unavailable' is also refused as an identifier",
       "regression_tests": "Malformed.test_a_toolchain_that_could_not_be_probed_is_refused; the earlier positive 'cargo unavailable' case was removed and is now a rejection case"
+    },
+    {
+      "reviewed_commit": "bf9eb4b7ef5fb1ec4938bf7b34663611fb0d106a",
+      "source": "coordinator correction T473",
+      "finding": "a placeholder word was accepted as the program to run (command[0]) when both inputs agreed",
+      "fix": "command[0] goes through the existing placeholder check (the 19 listed words, case and surrounding whitespace ignored, all zeros included); later arguments are unchanged, so [\"cargo\", \"test\", \"unknown\"] stays valid",
+      "regression_tests": "Malformed.test_no_placeholder_is_a_program_to_run (all 19 words, 6 spellings, 4 command shapes, each as both inputs, record only and expected only), test_placeholders_stay_valid_as_later_arguments (positive controls), test_a_malformed_program_fails_closed"
     }
   ]
 }
