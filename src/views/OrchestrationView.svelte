@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { app } from "../lib/state.svelte";
-  import { api, type DashStage, type DashTask, type OrchestrationDashboard, type Project } from "../lib/api.svelte";
+  import { api, type DashStage, type DashTask, type OrchestrationDashboard, type Project, type StaleTask } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import { NODE_H, NODE_W, STAGE_LABEL, STAGE_TONE, ago, layout } from "../lib/dashboardLayout";
 
@@ -10,7 +10,12 @@
   let err = $state<string | null>(null);
   let now = $state(Date.now());
   let hover = $state<string | null>(null);
-  let filter = $state<"active" | "all">("active");
+  let filter = $state<"active" | "all" | "archived">("active");
+  // The "Clear stale tasks" review: suggestions from Council, the user picks.
+  let stale = $state<StaleTask[] | null>(null);
+  let picked = $state<Set<string>>(new Set());
+  let busy = $state(false);
+  let note = $state<string | null>(null);
 
   // Read-only polling, off Council's main thread; it pauses while the window is
   // hidden. Five seconds keeps it live without competing with busy workers.
@@ -45,17 +50,67 @@
 
   const s = $derived(data?.summary);
   const byId = $derived(new Map((data?.tasks ?? []).map((t) => [t.id, t])));
-  const graph = $derived(data ? layout(data) : null);
+  // Archived tasks leave the graph and the counts; they stay reachable under Archived.
+  const shown = $derived((data?.tasks ?? []).filter((t) => !t.archived));
+  const graph = $derived(data ? layout({ tasks: shown, edges: data.edges }) : null);
   const related = $derived.by(() => {
     if (!hover || !data) return null;
     const set = new Set([hover]);
     for (const e of data.edges) if (e.from === hover || e.to === hover) { set.add(e.from); set.add(e.to); }
     return set;
   });
-  const FINISHED: DashStage[] = ["done", "stopped"];
+  const FINISHED: DashStage[] = ["done", "stopped", "finished"];
   const rows = $derived(
-    (data?.tasks ?? []).filter((t) => filter === "all" || !FINISHED.includes(t.stage)),
+    filter === "archived"
+      ? (data?.tasks ?? []).filter((t) => t.archived)
+      : shown.filter((t) => filter === "all" || !FINISHED.includes(t.stage)),
   );
+
+  async function reviewStale() {
+    note = null;
+    busy = true;
+    try {
+      stale = await api.orchestrationStale(project.id);
+      picked = new Set(stale.map((c) => c.id));
+      if (!stale.length) note = "Nothing looks stale right now.";
+    } catch (e) {
+      note = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+  function pick(id: string, on: boolean) {
+    const next = new Set(picked);
+    if (on) next.add(id); else next.delete(id);
+    picked = next;
+  }
+  async function archivePicked() {
+    busy = true;
+    try {
+      const out = await api.orchestrationArchive(project.id, [...picked]);
+      note = `Archived ${out.archived.length} task${out.archived.length === 1 ? "" : "s"}.` +
+        (out.skipped.length ? ` ${out.skipped.length} left as they were (started again or still running).` : "") +
+        " Nothing was deleted; restore them under Archived.";
+      stale = null;
+      await load();
+    } catch (e) {
+      note = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+  async function restore(ids: string[]) {
+    busy = true;
+    try {
+      const n = await api.orchestrationRestore(project.id, ids);
+      note = `Restored ${n} task${n === 1 ? "" : "s"}.`;
+      await load();
+    } catch (e) {
+      note = String(e);
+    } finally {
+      busy = false;
+    }
+  }
   const done = $derived(s?.stages.done ?? 0);
   const slotsUsed = $derived(s ? Math.min(s.local_running_all, s.max_workers) : 0);
   const open = (t: DashTask) => (app.view = { kind: "thread", id: t.id, projectId: project.id });
@@ -71,7 +126,7 @@
   // The pipeline strip, in lifecycle order. Stages with no tasks are left out.
   const PIPE: DashStage[] = [
     "blocked", "ready", "running", "needs_you", "awaiting_review", "in_review", "reviewing",
-    "correcting", "verified", "reviewed", "done", "failed", "limited", "stopped",
+    "correcting", "review_failed", "verified", "reviewed", "unreviewed", "done", "finished", "failed", "limited", "stopped",
   ];
 </script>
 
@@ -121,11 +176,41 @@
       </div>
     </section>
 
-    {#if s.total}
+    {#if s.total || s.archived}
       <section class="pipe" aria-label="Tasks by stage">
         {#each PIPE.filter((p) => s.stages[p]) as p (p)}
           <span class="stage {STAGE_TONE[p]}"><span class="sw"></span>{STAGE_LABEL[p]} <strong>{s.stages[p]}</strong></span>
         {/each}
+        <span class="grow"></span>
+        <button class="small" onclick={reviewStale} disabled={busy} title="Suggest finished, failed and abandoned tasks to archive. Nothing is deleted.">Clear stale tasks…</button>
+      </section>
+    {/if}
+    {#if note}<p class="small muted">{note}</p>{/if}
+
+    {#if stale && stale.length}
+      <section class="card stale" aria-label="Stale tasks">
+        <div class="row">
+          <strong class="grow">{stale.length} task{stale.length === 1 ? "" : "s"} look stale</strong>
+          <button class="ghost small" onclick={() => (picked = picked.size === stale!.length ? new Set() : new Set(stale!.map((c) => c.id)))}>
+            {picked.size === stale.length ? "Select none" : "Select all"}
+          </button>
+        </div>
+        <p class="small muted">Archiving hides a task from this page and the thread list. Its history, branch and pull request stay as they are, Council stops handling it, and you can restore it under Archived. Running and queued tasks are never suggested.</p>
+        <ul class="picks">
+          {#each stale as c (c.id)}
+            <li>
+              <label>
+                <input type="checkbox" checked={picked.has(c.id)} onchange={(e) => pick(c.id, e.currentTarget.checked)} />
+                <span class="pick-title">{c.number}. {c.title}</span>
+                <span class="small muted">{c.reason}{#if c.pr_url} · has a pull request{/if}{#if c.dependents.length} · tasks {c.dependents.join(", ")} wait on it and stay blocked{/if}</span>
+              </label>
+            </li>
+          {/each}
+        </ul>
+        <div class="row actions">
+          <button class="primary" onclick={archivePicked} disabled={busy || !picked.size}>Archive {picked.size}</button>
+          <button class="ghost" onclick={() => (stale = null)} disabled={busy}>Cancel</button>
+        </div>
       </section>
     {/if}
 
@@ -173,7 +258,11 @@
       <div class="seg small" role="group" aria-label="Which tasks">
         <button class="ghost" class:on={filter === "active"} onclick={() => (filter = "active")}>Active</button>
         <button class="ghost" class:on={filter === "all"} onclick={() => (filter = "all")}>All</button>
+        <button class="ghost" class:on={filter === "archived"} onclick={() => (filter = "archived")}>Archived{s.archived ? ` (${s.archived})` : ""}</button>
       </div>
+      {#if filter === "archived" && rows.length}
+        <button class="ghost small" onclick={() => restore(rows.map((t) => t.id))} disabled={busy}>Restore all</button>
+      {/if}
     </div>
     {#if rows.length}
       <table class="tasks">
@@ -190,7 +279,9 @@
                 {#if t.attempts}<span class="muted"> · {t.attempts} retr{t.attempts > 1 ? "ies" : "y"}</span>{/if}
               </td>
               <td class="small muted latest">
-                {#if t.error && t.stage === "failed"}{t.error}
+                {#if filter === "archived"}<button class="ghost small" onclick={(e) => { e.stopPropagation(); void restore([t.id]); }} disabled={busy}>Restore</button>
+                {:else if t.error && t.stage === "failed"}{t.error}
+                {:else if t.untracked && (t.stage === "unreviewed" || t.stage === "review_failed")}Not reviewed: {t.untracked}
                 {:else if t.latest_review && !t.latest_review.passed && t.stage === "correcting"}Review: {t.latest_review.summary}
                 {:else}{t.last_activity ?? ""}{/if}
               </td>
@@ -199,7 +290,7 @@
         </tbody>
       </table>
     {:else}
-      <p class="small muted">{filter === "active" ? "Nothing active. Switch to All to see finished work." : "No tasks yet."}</p>
+      <p class="small muted">{filter === "active" ? "Nothing active. Switch to All to see finished work." : filter === "archived" ? "Nothing archived." : "No tasks yet."}</p>
     {/if}
 
     {#if data.actions.length}
@@ -277,6 +368,14 @@
   .tasks .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
   .tasks .latest { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tag { font-size: 11px; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; }
+  .pipe .grow { flex: 1; }
+  .stale { margin: 8px 0 12px; padding: 10px 12px; }
+  .picks { list-style: none; padding: 0; margin: 6px 0; max-height: 40vh; overflow: auto; }
+  .picks li { padding: 4px 0; border-bottom: 1px solid var(--border); }
+  .picks label { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; align-items: baseline; cursor: pointer; }
+  .picks label .small { grid-column: 2; }
+  .pick-title { font-size: 13px; }
+  .stale .actions { gap: 8px; margin-top: 6px; }
   .feed { list-style: none; padding: 0; margin: 0; }
   .feed li { padding: 4px 0; border-bottom: 1px solid var(--border); }
   .feed .when { display: inline-block; min-width: 72px; }

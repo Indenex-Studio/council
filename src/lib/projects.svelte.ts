@@ -140,7 +140,8 @@ class ProjectStore {
     this.workersApplied = request;
     this.workers = workers;
     const by: Record<string, Thread[]> = {};
-    for (const w of this.workers) (by[w.thread.project_id] ??= []).push(w.thread);
+    // Archived tasks leave the lists, but stay in `workers` so links to them still open.
+    for (const w of this.workers) if (!w.archived) (by[w.thread.project_id] ??= []).push(w.thread);
     this.threads = by;
   }
 

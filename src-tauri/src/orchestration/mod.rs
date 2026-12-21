@@ -1,4 +1,5 @@
 //! Local routing and dispatch. CLI defaults remain authoritative without opt-in.
+pub mod archive;
 pub mod dashboard;
 pub mod dispatch;
 pub mod events;
@@ -44,7 +45,8 @@ pub fn init(c: &rusqlite::Connection) -> Result<()> {
  CREATE TRIGGER IF NOT EXISTS orchestration_forget_agent AFTER DELETE ON threads
  BEGIN DELETE FROM orchestration_policy WHERE json_extract(scope,'$[0]')='agent' AND json_extract(scope,'$[1]')=OLD.id; END;
  CREATE TABLE IF NOT EXISTS orchestration_usage (account TEXT, body TEXT);")?;
-    track_record::init(c)
+    track_record::init(c)?;
+    archive::init(c)
 }
 
 fn key(input: &Value) -> Result<String> {
