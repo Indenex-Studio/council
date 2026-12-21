@@ -1,0 +1,93 @@
+{
+  "schema": "council-pilot/rust-real-evidence/1",
+  "authority": "observation-only: no approval, no skip authority, not part of CI",
+  "recorded": "2026-12-21",
+  "pinned_commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+  "status": "blocked_before_dependency_fetch",
+  "summary": "The existing cloud environment cannot build Tauri: the GTK/WebKit development packages are absent and nothing already present provides them. Per instruction, work stopped before any crate was fetched. No cargo build, no Council test and no rust_cases council run happened in this follow-up; evidence/rust.json is unchanged.",
+  "checks": [
+    {
+      "argv": [
+        "pkg-config",
+        "--modversion",
+        "<package>"
+      ],
+      "note": "one call per package, default search path only",
+      "found": {
+        "glib-2.0": "2.80.0",
+        "gobject-2.0": "2.80.0",
+        "gio-2.0": "2.80.0",
+        "cairo": "1.18.0",
+        "openssl": "3.0.13"
+      },
+      "missing": [
+        "gtk+-3.0",
+        "gdk-3.0",
+        "webkit2gtk-4.1",
+        "javascriptcoregtk-4.1",
+        "libsoup-3.0",
+        "pango",
+        "atk",
+        "gdk-pixbuf-2.0",
+        "librsvg-2.0",
+        "ayatana-appindicator3-0.1",
+        "vulkan",
+        "xdo"
+      ]
+    },
+    {
+      "what": "installed packages (dpkg -l)",
+      "result": "runtime libgtk-3-0t64 3.24.41 and libgtk-3-common only; no libgtk-3-dev, no libwebkit2gtk-4.1, libsoup-3.0 or libjavascriptcoregtk-4.1 package of any kind"
+    },
+    {
+      "what": "filesystem search for webkit2gtk*.pc, gtk+-3.0.pc, libwebkit2gtk-4.1*",
+      "result": "none; only the runtime libgtk-3.so.0"
+    },
+    {
+      "what": "build tools on PATH",
+      "found": [
+        "cc",
+        "gcc",
+        "clang",
+        "libclang 18",
+        "cmake",
+        "cargo 1.97.0",
+        "rustc 1.97.0"
+      ],
+      "missing": [
+        "glslc"
+      ]
+    },
+    {
+      "what": "preconfigured build images",
+      "result": "docker client present but no daemon socket (exit 1), so no images are available; starting one would be a new service. The nix store holds no gtk or webkit entries."
+    },
+    {
+      "what": "cargo registry cache",
+      "result": "still empty; nothing fetched"
+    }
+  ],
+  "missing_prerequisites": {
+    "blocking_tauri": [
+      "libgtk-3-dev (gtk+-3.0, gdk-3.0, pango, atk, gdk-pixbuf-2.0)",
+      "libwebkit2gtk-4.1-dev (webkit2gtk-4.1)",
+      "libjavascriptcoregtk-4.1-dev",
+      "libsoup-3.0-dev"
+    ],
+    "also_listed_by_ci_setup_and_absent": [
+      "librsvg2-dev",
+      "libayatana-appindicator3-dev",
+      "libxdo-dev",
+      "libvulkan-dev",
+      "glslc"
+    ],
+    "source": ".github/actions/setup/action.yml, step 'System libraries'"
+  },
+  "not_done": [
+    "apt-get, nix or container installs (system installs and new services are excluded)",
+    "cargo fetch or any crate download",
+    "any cargo build or test of src-tauri"
+  ],
+  "unblock": "A cloud environment whose image or setup script already installs the packages CI installs; then: cargo fetch --locked (timed as setup), followed by rust_cases.py council --repo . (offline, one job).",
+  "os": "Ubuntu 24.04, x86_64"
+}
