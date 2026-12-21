@@ -1,0 +1,151 @@
+# Council pilot: shadow comparison of fresh and selective checks
+
+`run.py` runs Council's own checks twice on the same pinned commit and compares
+the results:
+
+- **Baseline (reference).** Every recipe, forced fresh, every time.
+- **Candidate.** Works out which recipes a change affects, reuses a result only
+  when every rule below allows it, and runs the rest.
+
+It is opt-in and observation-only. It changes no CI, approves nothing, skips
+nothing in production and gives nobody authority to skip a check. Its exit code
+and report are measurements for a person to read.
+
+## Recipes
+
+| Id | Folder | Command |
+|---|---|---|
+| `rust` | `src-tauri` | `cargo test --lib` |
+| `frontend` | top | `npm test` |
+| `types` | top | `npm run check` |
+| `environment` | top | `python3 -EsB -m unittest discover -s scripts/verification/environment -p test_*.py` |
+
+Commands are argument lists, never shell strings. Nothing is installed or
+downloaded: runs get `CARGO_NET_OFFLINE=true` and `npm_config_offline=true`,
+proxy and token variables are not passed on, and only `PATH`, `HOME`, `TMPDIR`,
+`CARGO_HOME`, `RUSTUP_HOME` and `RUSTUP_TOOLCHAIN` come from the caller.
+
+A recipe that can't run here is **unknown**, and the run is **incomplete**:
+
+- a tool isn't on `PATH` (`missing_runtime:<tool>`),
+- `node_modules` isn't installed (`missing_runtime:node_modules`; an existing
+  folder in the source checkout or given with `--node-modules` is linked in,
+  as Council's own `verify` does),
+- Cargo's dependencies aren't already downloaded
+  (`missing_runtime:cargo_dependencies`, from `cargo metadata --offline`),
+- the command timed out or couldn't start.
+
+Only an exit code decides pass or fail.
+
+## Running it
+
+From the Council root, Python 3.11+ and git, standard library only:
+
+```sh
+python3 -EsB scripts/verification/council_pilot/run.py \
+  --revision <full commit> --work-parent <folder outside the repository> \
+  --source-label Indenex/council --out report.json
+```
+
+Useful options: `--recipes environment types`, `--cases cold repeat fail`,
+`--trials 3`, `--repeats 2`, `--ttl-ms`, `--node-modules`, `--producer`,
+`--reviewer`, `--keep-work`. The `rust` recipe compiles the app twice per trial
+(once per side, separate target folders), so pick recipes deliberately.
+
+Exit code 0: complete and both sides agreed on every row. 1: incomplete or a
+row disagreed. 2: it couldn't start (bad revision, work folder inside the
+repository). None of these is an approval.
+
+The tests are offline and use a tiny throwaway repository:
+
+```sh
+python3 -EsB -m unittest discover -s scripts/verification/council_pilot -p 'test_*.py'
+```
+
+## What one run does
+
+1. Resolves `--revision` and clones the repository twice into a new work folder
+   outside it (`baseline`, `candidate`). The source checkout is never edited,
+   and its working tree is never tested: only the pinned commit is.
+2. For each trial, starts with no evidence and empty Cargo target folders, then
+   runs these cases in order. Both sides are checked out to the same commit and
+   their on-disk trees must be the same git tree before anything runs.
+
+| Case | Source | Expected of the candidate |
+|---|---|---|
+| `cold` | pinned commit | no evidence yet: runs everything |
+| `repeat` (× `--repeats`) | pinned commit | may reuse |
+| `unrelated_change` | pinned commit + a disposable commit adding `docs/council-pilot-probe.md` | runs what `inputs.affected` names, may reuse the rest |
+| `dirty` | pinned commit + the same file uncommitted on both sides | runs everything |
+| `expired` | pinned commit, evidence with a zero lifetime | runs everything |
+| `fail_<recipe>` | pinned commit + a disposable commit with one deliberate failure for that recipe | runs that recipe, sees it fail, then runs everything |
+
+The deliberate failures (a panicking Rust test appended to `src-tauri/src/lib.rs`,
+a failing Vitest file, a mistyped constant, a failing unittest) exist only as
+commits inside the work folder, which is deleted at the end.
+
+3. Emits one row per case, trial and recipe:
+
+```json
+{"case": "repeat", "revision": "<commit tested>", "recipe": "environment",
+ "baseline_status": "pass", "candidate_status": "pass",
+ "baseline_ms": 1702, "candidate_ms": 41, "reused": true}
+```
+
+Statuses are `pass`, `fail` or `unknown`. `candidate_ms` includes selection
+(clean check, diff, `inputs.affected`, toolchain probe, evidence check) and the
+restore of a reused result. The report's `details` list has, per row, the
+trial, exit codes, log digests, test counts where recognised, and why the
+candidate was forced to run.
+
+## Sibling modules
+
+Loaded from this folder, never from the tested source:
+
+- `inputs.affected(paths: list[str]) -> set[str]`: recipe ids a change affects.
+- `evidence.reusable(expected: dict, record: dict | None, now_ms: int) -> bool`
+- `comparison.assess(rows: list[dict]) -> dict`: goes into the report as `assessment`.
+
+`expected` holds facts the harness establishes itself at selection time:
+`recipe`, `revision` (the pinned commit the evidence must come from), `tree`,
+`toolchain` (digest of the tools' version output, plus the installed package
+lock for npm recipes), `environment`, `command` (argument list), `policy`,
+`producer`, `reviewer`, `run_id`. A `record` has the same facts as they were
+when the reference run passed, plus `status`, `completed_ms`, `expires_ms`.
+
+## When the candidate runs everything
+
+Any one of these forces every recipe to run, whatever else is true:
+
+- a sibling module is missing, fails to load or isn't callable;
+- `--producer` and `--reviewer` aren't both given, are the same, or are `unknown`
+  (the harness never invents an identity);
+- the workspace is dirty, or git can't answer;
+- `inputs.affected` raises, or returns anything but a set of known recipe ids;
+- an unaffected recipe has no record, `evidence.reusable` returns anything but
+  `True` or raises, or the driver's own comparison of the same facts disagrees;
+- any check the candidate runs doesn't pass.
+
+Records are made only by the harness, only from a reference run that passed at
+the pinned commit on a clean tree that stayed clean, and are kept in memory for
+that run id and trial. Nothing in the tested repository can supply one.
+
+## Coverage boundaries
+
+- Only the four recipes, on the machine that ran them. No Tauri build or
+  bundle, no release, installer, updater, clippy, fmt, `#[ignore]`d real-CLI
+  tests, GUI or other platforms. It never publishes or builds release artifacts.
+- Producer and reviewer are what the operator says they are. The harness can't
+  authenticate them, so reuse results are only as good as those two facts.
+- Toolchain identity is version output and the installed package lock. Tool
+  binaries, system libraries and Cargo's global caches aren't hashed.
+- Every row carries the whole shared selection cost, so summed `candidate_ms`
+  overstates the candidate. Checkout time is excluded from both sides.
+- The sides run one after the other, alternating who goes first (reference
+  first in `expired`), in separate clones with separate Cargo target folders.
+  The operating system's file cache is shared, and timings are single samples.
+- Reused results are never re-checked inside the run except by the reference
+  side of the same row, which is the point of the comparison.
+
+`evidence/integration.json` holds the sanitized result of the runs made when
+this driver was written.
