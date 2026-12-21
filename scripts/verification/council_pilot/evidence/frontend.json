@@ -1,5 +1,5 @@
 {
-  "schema": "council-pilot/frontend-evidence/7",
+  "schema": "council-pilot/frontend-evidence/8",
   "observation_only": true,
   "authority": "none",
   "date": "2026-12-21",
@@ -232,6 +232,33 @@
         "classification": "unavailable",
         "counts": null
       }
+    ],
+    "rerun_after_suite_totals_and_safe_read_change": [
+      {
+        "argv": [
+          "npm",
+          "test"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.27,
+        "last_output_line": "sh: 1: vitest: not found",
+        "classification": "unavailable",
+        "counts": null
+      },
+      {
+        "argv": [
+          "npm",
+          "run",
+          "check"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.17,
+        "last_output_line": "sh: 1: svelte-check: not found",
+        "classification": "unavailable",
+        "counts": null
+      }
     ]
   },
   "historical_failure_search": {
@@ -361,14 +388,14 @@
           "FILES (checked) is not smaller than FILES_WITH_PROBLEMS; a report of zero files checked is never a pass"
         ],
         "vitest": [
-          "required: numTotalTestSuites, numPassedTestSuites, numFailedTestSuites, numPendingTestSuites, numTotalTests, numPassedTests, numFailedTests, numPendingTests, numTodoTests (non-negative integers), success (boolean), testResults (list); per file name, status, assertionResults; per assertion status, title, fullName, ancestorTitles, failureMessages",
-          "supported statuses: files passed or failed; assertions passed, failed, pending, skipped, todo. Anything else is rejected",
-          "numPassedTests, numFailedTests and numTodoTests equal the assertions with that status; numPendingTests equals pending plus skipped; numTotalTests equals all assertions",
-          "a suite is a file or a describe block: numFailedTestSuites equals the files and blocks holding a failed assertion; passed + failed + pending suites equal numTotalTestSuites, which is not smaller than the files and blocks seen",
           "a file is failed exactly when one of its assertions is; failure messages are present exactly on failed assertions; no file name twice; success is true exactly when nothing failed",
+          "supported statuses: files passed or failed; assertions passed, failed, skipped, todo. 'pending' (a test that never produced a result) and anything else are rejected",
+          "numPassedTests, numFailedTests and numTodoTests equal the assertions with that status; numPendingTests equals the skipped ones; numTotalTests equals all assertions",
+          "suite totals are derived, not just added up: a suite is a file or a describe block holding at least one listed assertion; (total, passed, failed, pending) must be one of the combinations the listed results allow: total = suites seen; failed = suites holding a failed assertion; pending between 0 and the number of suites whose assertions are all todo; passed = the rest. Suites nobody listed, a pending suite that is not todo-only, or a passed count below the suites that definitely ran are rejected",
+          "a file without any assertion and without a message is rejected",
           "a run with zero tests is never a pass"
         ],
-        "valid_semantics_kept": "Skipped, todo and pending tests in a consistent report are counted and do not fail the run (positive control 'skips_always')."
+        "valid_semantics_kept": "Skipped and todo tests in a consistent report are counted and do not fail the run; a todo-only describe block may be reported as passed or as pending (positive controls 'skips_always', 'todosuite_always', 'todosuite_pending_always')."
       },
       "isolation": {
         "rule": "No tool runs against the borrowed dependencies. Each case copies them into its snapshot: regular files byte for byte into new files (never hard-linked), folders made anew, a link kept only if it is relative and resolves inside the folder. The tools are started from the copy.",
@@ -381,7 +408,8 @@
         "detector_deltas": "Type check: errors 0 to 1, files +1, affected files +1, nothing else. Tests: one more file, suite and test, each failed, nothing else.",
         "either_command": "A loss or gain of coverage in the detector or in the other command makes the case inconclusive."
       },
-      "failure_message": "vitest's whole failure message is checked: the exact first line, then only stack lines ('at ...') that point into the snapshot (sources or its private dependencies), into Node itself ('node:') or at '<anonymous>'; at most 200 lines. Any other line, a blank one, a trailing or second error, a frame outside the snapshot, makes the case inconclusive. svelte-check's diagnostic message must equal the expected text entirely."
+      "failure_message": "vitest's whole failure message is checked: the exact first line, then only stack lines ('at ...') that point into the snapshot (sources or its private dependencies), into Node itself ('node:') or at '<anonymous>'; at most 200 lines. Any other line, a blank one, a trailing or second error, a frame outside the snapshot, makes the case inconclusive. svelte-check's diagnostic message must equal the expected text entirely.",
+      "file_reading": "Every file the helper reads (the JSON report, package.json files, the lockfile, tsconfig.json) is opened non-blocking and without following a final link, checked to be a regular file on the opened descriptor, read up to its byte cap and closed in all cases. A pipe, link, folder or device is treated as absent. The tools' stdout and stderr are read back through the descriptors they were given, so nothing put at those paths can be read instead."
     },
     "report": {
       "schema": "council-pilot/frontend-cases/3",
@@ -394,44 +422,44 @@
           "case": "baseline",
           "detector": null,
           "commands": [],
-          "setup_seconds": 0.122,
+          "setup_seconds": 0.118,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
           "borrowed_dependencies_unchanged": false,
-          "cleanup_seconds": 0.007,
+          "cleanup_seconds": 0.014,
           "cleaned_up": true,
-          "total_seconds": 0.129
+          "total_seconds": 0.132
         },
         {
           "case": "ts_error",
           "detector": "check",
           "commands": [],
-          "setup_seconds": 0.107,
+          "setup_seconds": 0.129,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
           "borrowed_dependencies_unchanged": false,
-          "cleanup_seconds": 0.006,
+          "cleanup_seconds": 0.01,
           "cleaned_up": true,
-          "total_seconds": 0.113
+          "total_seconds": 0.139
         },
         {
           "case": "test_failure",
           "detector": "test",
           "commands": [],
-          "setup_seconds": 0.113,
+          "setup_seconds": 0.123,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
           "borrowed_dependencies_unchanged": false,
-          "cleanup_seconds": 0.006,
+          "cleanup_seconds": 0.008,
           "cleaned_up": true,
-          "total_seconds": 0.119
+          "total_seconds": 0.131
         }
       ],
       "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
       "summary": {
         "unavailable": 3
       },
-      "total_seconds": 0.367,
+      "total_seconds": 0.409,
       "exit_status": 3
     }
   },
@@ -451,38 +479,41 @@
       {
         "user": "root (the cloud container's default)",
         "exit_code": 0,
-        "tests_run": 39,
+        "tests_run": 43,
         "failures": 0,
         "errors": 0,
         "skipped": 1,
-        "wall_seconds": 58.3,
+        "wall_seconds": 66.1,
         "skipped_test": "cleanup failure from a read-only scratch folder: file permissions do not bind the superuser"
       },
       {
         "user": "unprivileged (setpriv to uid 65534, copies of the two Python files in a throwaway folder)",
         "exit_code": 0,
-        "tests_run": 39,
+        "tests_run": 43,
         "failures": 0,
         "errors": 0,
         "skipped": 0,
-        "wall_seconds": 55.9
+        "wall_seconds": 63.7
       }
     ],
     "fixtures": "A tiny temporary git repository and stand-in vitest/svelte-check tools written in Python that produce the structured results and misbehave on request; no Node.js package or network is used.",
     "actual_outcomes_by_fixture": {
       "note": "Each row is one real run of the helper (root user) with the named stand-in tool(s) in that mode: verdicts for baseline, ts_error, test_failure; the helper's exit status; cleanup. 'set:FIELD=VALUE' and 'del:FIELD' change one field of the otherwise valid positive-control report in injected runs only, so the case of the tool concerned must be inconclusive while the other tool's case is still caught; '_always' variants also affect the baseline. For svelte-check the fields are those of its COMPLETED line (problems = FILES_WITH_PROBLEMS). source_identical_by_content compares every borrowed entry's bytes, mode, change time, inode and link target before and after the run, independently of the helper's own check (borrowed_unchanged).",
       "totals": {
-        "runs": 118,
-        "runs_with_exit_status_0": 6,
+        "runs": 131,
+        "runs_with_exit_status_0": 9,
         "exit_status_0_modes": [
           "ok",
           "blank100k_always",
           "cache_always",
           "scribble_always",
           "skips_always",
-          "noframes"
+          "noframes",
+          "todosuite_always",
+          "todosuite_pending_always",
+          "swaplogs_always"
         ],
-        "runs_with_exit_status_3": 111,
+        "runs_with_exit_status_3": 121,
         "runs_with_exit_status_1": 1,
         "single_field_or_order_mutations": 69,
         "mutations_classified_caught_in_their_own_case": 0,
@@ -510,7 +541,20 @@
         "relative_frame": "stack line with a relative path",
         "companion_dropfile": "the other, still passing command covers fewer tests / checks fewer files",
         "suite_pending": "same tests, one more suite reported pending",
-        "sourcewrite_always": "mixed control: a tool told the borrowed folder's location writes there; detected and success suppressed"
+        "sourcewrite_always": "mixed control: a tool told the borrowed folder's location writes there; detected and success suppressed",
+        "todosuite_always": "positive control: todo-only describe block, reported as a passed suite",
+        "todosuite_pending_always": "positive control: the same block reported as a pending suite",
+        "pendingtest_always": "a test listed as pending (never produced a result), otherwise consistent, exit 0",
+        "emptyfile_always": "a passing file listing no test, exit 0",
+        "fifo_result": "a pipe with no writer where the JSON report belongs",
+        "dir_result": "a folder where the JSON report belongs",
+        "link_result": "a link to a valid report where the JSON report belongs",
+        "sets_always:numPassedTestSuites=1,numPendingTestSuites=1": "suite totals that add up but claim a pending suite where nothing is todo (baseline exits 0)",
+        "sets_always:numPassedTestSuites=0,numPendingTestSuites=2": "no passed suite, all pending, though tests passed",
+        "sets_always:numTotalTestSuites=3,numPendingTestSuites=1": "one more suite than listed, reported pending",
+        "sets_always:numTotalTestSuites=3,numPassedTestSuites=3": "one more suite than listed, reported passed",
+        "sets:numPassedTestSuites=1,numPendingTestSuites=2": "injected run only: failed suite replaced by pending ones",
+        "swaplogs_always": "positive control: tools replace the helper's output files by pipes; output is still read from what was written"
       },
       "highlighted": {
         "zero files checked, files affected": "svelte-check set:files=0",
@@ -1157,6 +1201,188 @@
             "inconclusive"
           ],
           "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "todosuite_always",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "caught"
+          ],
+          "exit_status": 0,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "todosuite_pending_always",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "caught"
+          ],
+          "exit_status": 0,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "pendingtest_always",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "emptyfile_always",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "fifo_result",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "dir_result",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "link_result",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "sets_always:numPassedTestSuites=1,numPendingTestSuites=1",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "sets_always:numPassedTestSuites=0,numPendingTestSuites=2",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "sets_always:numTotalTestSuites=3,numPendingTestSuites=1",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "sets_always:numTotalTestSuites=3,numPassedTestSuites=3",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "sets:numPassedTestSuites=1,numPendingTestSuites=2",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "both",
+          "mode": "swaplogs_always",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "caught"
+          ],
+          "exit_status": 0,
           "all_cleaned_up": true,
           "leftover_folders": 0,
           "source_identical_by_content": true
@@ -2185,12 +2411,122 @@
       "writes by both tools all over their dependencies, then success, crash, or timeout kill: borrowed folder identical by content, mode, time and link target",
       "a locked package missing or at another version, top-level or nested: unavailable before anything runs; an optional one may be absent",
       "a missing package named in an assertion's failure message: unavailable",
-      "the failure-message rule checked directly against accepted and rejected stacks"
-    ]
+      "the failure-message rule checked directly against accepted and rejected stacks",
+      "a pipe where a dependency's package.json belongs: unavailable (dependency_missing), the whole helper run under a 30 second outer timeout",
+      "suite totals changed two at a time end to end, in the baseline (exit 0) and in the injected run only: inconclusive"
+    ],
+    "suite_totals_matrix": {
+      "test": "test_suite_totals_matrix",
+      "method": "For each of seven report shapes, every (total, passed, failed, pending) with total and passed from 0 to 6 and failed and pending from 0 to 4 is put into an otherwise consistent report and given to the parser: 1225 combinations per shape, 8575 in all.",
+      "accepted": 11,
+      "rejected": 8564,
+      "accepted_by_shape": {
+        "one passing file with one test": [
+          [
+            1,
+            1,
+            0,
+            0
+          ]
+        ],
+        "two passing files": [
+          [
+            2,
+            2,
+            0,
+            0
+          ]
+        ],
+        "a file whose tests are all skipped": [
+          [
+            1,
+            1,
+            0,
+            0
+          ]
+        ],
+        "nested blocks, a failure two levels down, a passing file": [
+          [
+            5,
+            2,
+            3,
+            0
+          ]
+        ],
+        "a todo-only block beside a passed test": [
+          [
+            2,
+            2,
+            0,
+            0
+          ],
+          [
+            2,
+            1,
+            0,
+            1
+          ]
+        ],
+        "a todo-only file and a todo-only block in it": [
+          [
+            3,
+            3,
+            0,
+            0
+          ],
+          [
+            3,
+            2,
+            0,
+            1
+          ],
+          [
+            3,
+            1,
+            0,
+            2
+          ]
+        ],
+        "failed and todo-only blocks side by side": [
+          [
+            4,
+            2,
+            2,
+            0
+          ],
+          [
+            4,
+            1,
+            2,
+            1
+          ]
+        ]
+      },
+      "reported_reproduction": "one passing file and test with 0 passed suites and 1 pending, that is (1, 0, 0, 1): rejected"
+    },
+    "safe_read_cases": {
+      "test": "test_read_capped_accepts_regular_files_only",
+      "byte_cap_in_test": 8,
+      "outcomes": {
+        "normal file": "content, not cut",
+        "file of exactly the cap": "content, not cut",
+        "file one byte over": "first 8 bytes, cut",
+        "empty file": "empty, not cut",
+        "folder": "rejected",
+        "link to a regular file": "rejected",
+        "dangling link": "rejected",
+        "link to a folder": "rejected",
+        "missing path": "rejected",
+        "pipe without a writer": "rejected at once, in a separate process under a 10 second timeout",
+        "read error after opening": "rejected"
+      },
+      "descriptors": "the number of open descriptors is the same before and after, in the test process and in the pipe probe"
+    }
   },
   "limitations": [
     "No real vitest or svelte-check run is recorded: permitted dependencies are absent, so there are no pass/fail counts or tool wall times for Council's front end in this evidence.",
-    "Runtime gap: the structured formats and the consistency rules are implemented from the tools' documented formats and exercised only with stand-ins. Not confirmed against vitest 5.1.2 or svelte-check 4.8.1: the JSON report's field names, its status words and per-file message, how it counts pending, todo and suites (in particular that a failed suite is exactly a file or describe block holding a failed test, and that empty describe blocks only ever raise the suite total), whether vitest prints anything besides the 'JSON report written to' line, svelte-check's machine line layout, its 1:14 position, that FILES_WITH_PROBLEMS counts distinct files named and never exceeds FILES, and whether real runs keep both streams otherwise silent. Any difference shows as inconclusive with exit status 3, never as caught.",
+    "Runtime gap: the structured formats and the consistency rules are implemented from the tools' documented formats and exercised only with stand-ins. Not confirmed against vitest 5.1.2 or svelte-check 4.8.1: the JSON report's field names, its status words and per-file message, how it counts skipped, todo and suites (in particular that every suite lists at least one test, that a failed suite is exactly a file or describe block holding a failed test, that only todo-marked suites are pending at the end of a run, and that 'pending' tests occur only in unfinished runs), whether vitest prints anything besides the 'JSON report written to' line, svelte-check's machine line layout, its 1:14 position, that FILES_WITH_PROBLEMS counts distinct files named and never exceeds FILES, and whether real runs keep both streams otherwise silent. Any difference shows as inconclusive with exit status 3, never as caught.",
+    "A report with a todo-only describe block is accepted whether that block is counted as passed or as pending: the listed results cannot tell the two apart, and both mean no test in it was meant to run. Reports with an empty describe block, a describe block marked todo without tests, or a test left pending are rejected as inconclusive although a real run could produce them.",
     "Runtime gap: untested with the real tools are the private copy of a real dependency folder (its size, time and any link that leaves it, which would make every case unavailable), that svelte-check's FILES grows by exactly one for each injected file, and that vitest's failure message is the first line plus stack lines with absolute paths inside the snapshot. Any difference shows as unavailable or inconclusive.",
     "The isolation is of paths handed to the tools, not a sandbox: a tool that goes looking for the borrowed folder could still write there. That is detected afterwards by the entry-by-entry comparison (sizes, modes, times, link targets; not file contents) and suppresses success, but it is not prevented.",
     "Copying the dependencies for every case costs time and disk in proportion to their size; it is counted in setup_seconds.",
