@@ -9,7 +9,7 @@ Each row is one paired trial and has exactly these fields:
     case, revision, recipe   non-empty strings; repeated trials share all three
     baseline_status          "pass", "fail" or "unknown": the full run, the truth
     candidate_status         "pass", "fail" or "unknown": what the candidate answered
-    baseline_ms              wall time of the full run
+    baseline_ms              wall time of the full run, a number from 0 to MAX_MS
     candidate_ms             wall time of the candidate, selection and restore included
     reused                   True when the candidate served a reused result (a warm
                              run), False when it ran in full (a cold run)
@@ -20,15 +20,17 @@ docs/verification.md) without importing anything from it.
 `qualifies` is True only when every rule below holds. There is no savings
 target and no tolerance: one row is enough to reject.
 
-    invalid_input         rows is not a list, or a row is malformed
+    invalid_input         rows is not a list, or a row is malformed. A malformed row
+                          fails the case it names, or every case when it names none
     no_rows               nothing to assess
     unknown_status        a baseline or candidate status is "unknown"
     false_accept          the candidate passed where the baseline failed
     disagreement          both statuses are known and differ
     reused_non_passing    a reused result that is not a pass (only passes are reusable)
     unstable_status       trials of one case/revision/recipe disagree with each other
-    no_exercised_reuse    a case (or the whole input) has no warm run
-    inadequate_samples    a case has fewer than MIN_WARM_PAIRS warm or MIN_COLD_PAIRS cold pairs
+    no_exercised_reuse    a case/revision/recipe (or the whole input) has no warm run
+    inadequate_samples    a case/revision/recipe has fewer than MIN_WARM_PAIRS warm or
+                          MIN_COLD_PAIRS cold pairs; each is counted on its own
     slowdown              candidate_ms > baseline_ms in any pair, cold or warm
 """
 from math import ceil, isfinite
@@ -42,6 +44,14 @@ MAX_LABEL = 200
 MIN_WARM_PAIRS = 3
 MIN_COLD_PAIRS = 1
 TAIL_PERCENTILE = 95
+# One week. Anything longer is treated as a broken measurement, and the bound keeps every
+# derived figure (medians, differences) finite and exact enough for strict JSON.
+MAX_MS = 7 * 24 * 60 * 60 * 1000
+
+
+def _label(value):
+    return (type(value) is str and 0 < len(value) <= MAX_LABEL and value == value.strip()
+            and value.isprintable())
 
 
 def _invalid(row):
@@ -55,16 +65,15 @@ def _invalid(row):
     if row.keys() - FIELDS:
         return "unexpected_fields"
     for key in ("case", "revision", "recipe"):
-        value = row[key]
-        if not (type(value) is str and 0 < len(value) <= MAX_LABEL and value == value.strip()
-                and value.isprintable()):
+        if not _label(row[key]):
             return "invalid_" + key
     for key in ("baseline_status", "candidate_status"):
         if not (type(row[key]) is str and row[key] in STATUSES):
             return "invalid_" + key
     for key in ("baseline_ms", "candidate_ms"):
         value = row[key]
-        if type(value) not in (int, float) or not isfinite(value) or value < 0:
+        # The range test comes first: isfinite() raises on an int too large for a float.
+        if type(value) not in (int, float) or not 0 <= value <= MAX_MS or not isfinite(value):
             return "invalid_" + key
     if type(row["reused"]) is not bool:
         return "invalid_reused"
@@ -128,10 +137,8 @@ def _reasons(entries, counts):
                          ("slowdowns", "slowdown")):
         if counts[name]:
             reasons.add(reason)
-    if not counts["warm"]:
-        reasons.add("no_exercised_reuse")
-    if counts["warm"] < MIN_WARM_PAIRS or counts["cold"] < MIN_COLD_PAIRS:
-        reasons.add("inadequate_samples")
+    for group in _groups(entries):
+        reasons.update(group["reasons"])
     seen = {}
     for _, r in entries:
         for side in ("baseline_status", "candidate_status"):
@@ -139,6 +146,23 @@ def _reasons(entries, counts):
     if any(len(statuses) > 1 for statuses in seen.values()):
         reasons.add("unstable_status")
     return reasons
+
+
+def _groups(entries):
+    """Cold and warm sample counts of each revision/recipe, judged on its own."""
+    tally = {}
+    for _, r in entries:
+        tally.setdefault((r["revision"], r["recipe"]), [0, 0])[r["reused"]] += 1
+    out = []
+    for (revision, recipe), (cold, warm) in sorted(tally.items()):
+        reasons = []
+        if warm < MIN_WARM_PAIRS or cold < MIN_COLD_PAIRS:
+            reasons.append("inadequate_samples")
+        if not warm:
+            reasons.append("no_exercised_reuse")
+        out.append({"revision": revision, "recipe": recipe, "cold": cold, "warm": warm,
+                    "reasons": reasons})
+    return out
 
 
 def _ref(index, row, *extra):
@@ -152,8 +176,8 @@ def assess(rows: list[dict]) -> dict:
     result = {
         "schema": SCHEMA, "observation_only": True, "authorizes_activation": False,
         "qualifies": False, "reasons": [],
-        "thresholds": {"min_warm_pairs_per_case": MIN_WARM_PAIRS,
-                       "min_cold_pairs_per_case": MIN_COLD_PAIRS,
+        "thresholds": {"min_warm_pairs_per_group": MIN_WARM_PAIRS,
+                       "min_cold_pairs_per_group": MIN_COLD_PAIRS, "max_ms": MAX_MS,
                        "tail_percentile_nearest_rank": TAIL_PERCENTILE},
         "counts": {"rows": 0, "invalid_rows": 0, "cases": 0, **_counts([])},
         "invalid_rows": [], "unknown": [], "false_accepts": [], "disagreements": [],
@@ -164,12 +188,21 @@ def assess(rows: list[dict]) -> dict:
         return result
 
     reasons, entries = set(), []
+    bad_cases, bad_anywhere = set(), False
     for index, row in enumerate(rows):
         why = _invalid(row)
-        if why:
-            result["invalid_rows"].append({"row": index, "reason": why})
-        else:
+        if not why:
             entries.append((index, row))
+            continue
+        # A malformed row counts against the case it names; one that names none could
+        # belong to any case, so it counts against all of them.
+        case = row.get("case") if isinstance(row, dict) else None
+        case = case if _label(case) else None
+        result["invalid_rows"].append({"row": index, "reason": why, "case": case})
+        if case is None:
+            bad_anywhere = True
+        else:
+            bad_cases.add(case)
     if result["invalid_rows"]:
         reasons.add("invalid_input")
     if not rows:
@@ -191,13 +224,19 @@ def assess(rows: list[dict]) -> dict:
             ref["delta_ms"] = row["candidate_ms"] - row["baseline_ms"]
             result["slowdowns"].append(ref)
 
-    for case in sorted(by_case):
-        group = by_case[case]
+    for case in sorted(by_case.keys() | bad_cases):
+        group = by_case.get(case, [])
         counts = _counts(group)
         why = _reasons(group, counts)
+        if bad_anywhere or case in bad_cases:
+            why.add("invalid_input")
+        if not group:
+            why |= {"inadequate_samples", "no_exercised_reuse"}
         reasons |= why
         result["cases"][case] = {
             "qualifies": not why, "reasons": sorted(why), "counts": counts,
+            "invalid_rows": sum(1 for bad in result["invalid_rows"] if bad["case"] == case),
+            "groups": _groups(group),
             "revisions": sorted({r["revision"] for _, r in group}),
             "recipes": sorted({r["recipe"] for _, r in group}),
             "pairs": [{"row": i, "revision": r["revision"], "recipe": r["recipe"],
@@ -211,7 +250,7 @@ def assess(rows: list[dict]) -> dict:
     if not totals["warm"]:
         reasons.add("no_exercised_reuse")
     result["counts"] = {"rows": len(rows), "invalid_rows": len(result["invalid_rows"]),
-                        "cases": len(by_case), **totals}
+                        "cases": len(result["cases"]), **totals}
     result["overall"] = _split(entries)
     result["reasons"] = sorted(reasons)
     result["qualifies"] = not reasons and bool(by_case) and all(

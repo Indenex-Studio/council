@@ -3,7 +3,7 @@ from copy import deepcopy
 import json
 import unittest
 
-from comparison import FIELDS, MIN_WARM_PAIRS, SCHEMA, assess
+from comparison import FIELDS, MAX_MS, MIN_WARM_PAIRS, SCHEMA, assess
 
 
 def row(case="unit", baseline_ms=1000, candidate_ms=40, reused=True, baseline_status="pass",
@@ -140,7 +140,8 @@ class ComparisonTests(unittest.TestCase):
         self.rejected(good() + flaky, "unstable_status")
         other_revision = [row(baseline_status="fail", candidate_status="fail", reused=False,
                               revision="r2")]
-        self.assertTrue(assess(good() + other_revision)["qualifies"])
+        result = self.rejected(good() + other_revision)
+        self.assertNotIn("unstable_status", result["reasons"])
 
     def test_empty_and_wrong_container(self):
         self.assertEqual(self.rejected([])["reasons"], ["no_exercised_reuse", "no_rows"])
@@ -170,10 +171,95 @@ class ComparisonTests(unittest.TestCase):
         for reason, bad in [*cases.items(), *extra]:
             with self.subTest(reason=reason):
                 result = self.rejected(good() + [bad], "invalid_input")
-                self.assertEqual(result["invalid_rows"], [{"row": 4, "reason": reason}])
+                named = None if reason in ("not_an_object", "invalid_case") else "unit"
+                self.assertEqual(result["invalid_rows"],
+                                 [{"row": 4, "reason": reason, "case": named}])
                 self.assertEqual(result["counts"]["pairs"], 4)
-                self.assertTrue(result["cases"]["unit"]["qualifies"])
+                case = result["cases"]["unit"]
+                self.assertFalse(case["qualifies"])
+                self.assertEqual(case["reasons"], ["invalid_input"])
+                self.assertEqual(case["invalid_rows"], 1 if named else 0)
         self.assertEqual(set(row()), FIELDS)
+
+    def test_malformed_row_fails_the_case_it_names_and_only_that_case(self):
+        result = self.rejected(good("a") + good("b") + [dict(row("b"), reused="yes")],
+                               "invalid_input")
+        self.assertTrue(result["cases"]["a"]["qualifies"])
+        self.assertEqual(result["cases"]["b"]["reasons"], ["invalid_input"])
+        self.assertEqual((result["cases"]["a"]["invalid_rows"], result["cases"]["b"]["invalid_rows"]),
+                         (0, 1))
+
+    def test_malformed_row_naming_no_case_fails_every_case(self):
+        for bad in (None, [], row(case=""), {"baseline_ms": 1}, row(case=7)):
+            with self.subTest(bad=bad):
+                result = self.rejected(good("a") + good("b") + [bad], "invalid_input")
+                for case in ("a", "b"):
+                    self.assertEqual(result["cases"][case]["reasons"], ["invalid_input"])
+
+    def test_malformed_row_for_a_case_with_no_valid_rows_still_lists_that_case(self):
+        result = self.rejected(good("a") + [row("ghost", candidate_ms=-5)], "invalid_input")
+        self.assertTrue(result["cases"]["a"]["qualifies"])
+        ghost = result["cases"]["ghost"]
+        self.assertEqual(ghost["reasons"], ["inadequate_samples", "invalid_input", "no_exercised_reuse"])
+        self.assertEqual((ghost["counts"]["pairs"], ghost["pairs"], ghost["invalid_rows"]), (0, [], 1))
+        self.assertEqual(result["counts"]["cases"], 2)
+        json.dumps(result, allow_nan=False)
+
+    def test_out_of_range_timings_are_rejected_and_output_stays_strict_json(self):
+        huge = [10 ** 309, -10 ** 309, 1e308, 1.7976931348623157e308, float("inf"),
+                float("-inf"), float("nan"), MAX_MS + 1, MAX_MS + 0.5, -0.001, 2 ** 63]
+        for value in huge:
+            for field in ("baseline_ms", "candidate_ms"):
+                with self.subTest(value=value, field=field):
+                    result = self.rejected(good() + [row(**{field: value})] * 2, "invalid_input")
+                    self.assertEqual(result["invalid_rows"],
+                                     [{"row": i, "reason": "invalid_" + field, "case": "unit"}
+                                      for i in (4, 5)])
+                    self.assertFalse(result["cases"]["unit"]["qualifies"])
+                    self.assertEqual(result["counts"]["pairs"], 4)
+                    json.loads(json.dumps(result, allow_nan=False))
+
+    def test_largest_allowed_timings_keep_derived_metrics_finite(self):
+        rows = ([row(baseline_ms=MAX_MS, candidate_ms=MAX_MS, reused=False)]
+                + [row(baseline_ms=float(MAX_MS), candidate_ms=0)] * 3
+                + [row(baseline_ms=MAX_MS, candidate_ms=0.1)])
+        result = assess(rows)
+        self.assertTrue(result["qualifies"], result)
+        warm = result["cases"]["unit"]["warm"]
+        self.assertEqual(warm["baseline_ms"]["median"], MAX_MS)
+        self.assertEqual(warm["delta_ms"]["min"], -MAX_MS)
+        self.assertEqual(result["thresholds"]["max_ms"], MAX_MS)
+        json.loads(json.dumps(result, allow_nan=False))
+
+    def test_minima_apply_to_each_revision_and_recipe_on_its_own(self):
+        def trials(cold, warm, **key):
+            return ([row(candidate_ms=1000, reused=False, **key)] * cold
+                    + [row(reused=True, **key)] * warm)
+        # Plenty of samples in the case as a whole must not cover a thin group.
+        mixed = {
+            "second revision has no cold run": trials(3, 5) + trials(0, 5, revision="r2"),
+            "second revision has two warm runs": trials(1, 3) + trials(1, 2, revision="r2"),
+            "second recipe has two warm runs": trials(4, 9) + trials(1, 2, recipe="npm-test"),
+        }
+        for name, rows in mixed.items():
+            with self.subTest(name=name):
+                result = self.rejected(rows)
+                self.assertEqual(result["reasons"], ["inadequate_samples"])
+                groups = result["cases"]["unit"]["groups"]
+                self.assertEqual([g["reasons"] for g in groups], [[], ["inadequate_samples"]])
+        result = self.rejected(trials(2, 6) + trials(4, 0, recipe="npm-test"))
+        self.assertEqual(result["reasons"], ["inadequate_samples", "no_exercised_reuse"])
+        self.assertEqual(result["cases"]["unit"]["groups"], [
+            {"revision": "r1", "recipe": "cargo-test-lib", "cold": 2, "warm": 6, "reasons": []},
+            {"revision": "r1", "recipe": "npm-test", "cold": 4, "warm": 0,
+             "reasons": ["inadequate_samples", "no_exercised_reuse"]}])
+        full = trials(1, 3) + trials(1, 3, revision="r2") + trials(2, 4, recipe="npm-test")
+        self.assertTrue(assess(full)["qualifies"])
+        # The same revision and recipe under another case is a separate group.
+        other_case = [dict(r, case="other") for r in trials(1, 2)]
+        result = self.rejected(trials(1, 3) + other_case)
+        self.assertTrue(result["cases"]["unit"]["qualifies"])
+        self.assertEqual(result["cases"]["other"]["reasons"], ["inadequate_samples"])
 
     def test_deterministic_and_does_not_change_its_input(self):
         rows = good("b") + good("a") + [row("a", baseline_status="fail"), None]
