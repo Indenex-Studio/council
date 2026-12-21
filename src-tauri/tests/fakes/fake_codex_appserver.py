@@ -11,8 +11,8 @@ import json, sys
 if sys.argv[1:3] == ["features", "list"]:
     print("apps  stable  true\nshell_tool  stable  true"); sys.exit(0)
 if sys.argv[1:3] == ["mcp", "list"]:
-    print(json.dumps([{"name": "rea", "enabled": True}, {"name": "refuse_me", "enabled": True}, {"name": "off", "enabled": False}])); sys.exit(0)
-if "-c" in sys.argv and any("mcp_servers.refuse_me.enabled" in a for a in sys.argv):
+    print(json.dumps([{"name": "rea", "enabled": True}, {"name": "refuse_me", "enabled": "apps" not in sys.argv}, {"name": "off", "enabled": False}])); sys.exit(0)
+if "apps" in sys.argv and "-c" in sys.argv and any("mcp_servers.refuse_me.enabled" in a for a in sys.argv):
     sys.stderr.write("Error: invalid transport\nin `mcp_servers.refuse_me`\n"); sys.exit(1)
 
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()

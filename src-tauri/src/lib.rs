@@ -264,6 +264,7 @@ pub fn run() {
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
                 // Syncing: send what changed since the last sync before quitting.
+                projects::lifecycle::shutdown();
                 backup::sync_on_exit(&exit_state);
             }
         });

@@ -331,6 +331,7 @@ async fn finish(st: &AppState, sink: &Sink, id: &str, generation: i64, result: R
     if local {
         st.grants.revoke_thread(id);
     }
+    if local && super::lifecycle::exiting() { return; }
     if let Err(e) = result {
         let msg = format!("{e:#}");
         let old = st.store.thread(id).map(|t| t.status).unwrap_or_default();
@@ -385,6 +386,8 @@ struct Ctx {
     /// Turns the CLI may still owe: those we asked for, less those it finished. A message sent mid-turn
     /// can start its own turn before we read the result of the one before.
     turns_due: u32,
+    retired: bool,
+    starts_pending: std::collections::HashSet<u64>,
     spec: LaunchSpec,
 }
 
@@ -393,6 +396,39 @@ fn starts_stream_turn(old: &str, new: &str) -> bool {
 }
 
 impl Ctx {
+    fn may_retire(&self) -> bool {
+        self.spec.remote.is_none() && matches!(self.status.as_str(), "idle" | "failed" | "usage_limit")
+            && self.starts_pending.is_empty() && self.codex_inputs.is_empty()
+            && self.turns_due == 0 && !self.interrupting && !self.stopping
+            && self.approvals.is_empty() && self.queued.is_empty() && self.codex_turn.is_none()
+    }
+
+    // Serialize with enqueue. A racing follow-up either already owns a
+    // queue slot, or observes an absent registration and resumes normally.
+    async fn retire_local(&mut self, rx: &mpsc::UnboundedReceiver<Cmd>) -> bool {
+        let mut entries = self.st.workers.lock().await;
+        let id = &self.thread_id;
+        if !self.may_retire() || entries.get(id).map(|e| e.generation) != Some(self.generation) || !rx.is_empty() {
+            return false;
+        }
+        let Ok(t) = self.st.store.thread(id) else { return false };
+        if t.kind != "worker" || t.cloud || t.generation != self.generation || t.status != self.status
+            || t.session_id.as_deref().unwrap_or("").is_empty() {
+            return false;
+        }
+        let pending = self.st.store.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND kind='approval' AND status='open')",
+            [id], |row| row.get::<_, bool>(0),
+        );
+        if !matches!(pending, Ok(false)) { return false; }
+        self.st.grants.revoke_thread(id);
+        entries.remove(id);
+        self.retired = true;
+        drop(entries);
+        emit(&self.sink, id, "process", json!({"generation": self.generation, "running": false}));
+        true
+    }
+
     fn local(st: &Arc<AppState>, sink: &Sink, thread: &Thread, account: &crate::backends::Account, spec: &LaunchSpec) -> Self {
         Self {
             st: st.clone(),
@@ -419,6 +455,8 @@ impl Ctx {
             codex_turn: None,
             queued: vec![],
             codex_inputs: HashMap::new(),
+            starts_pending: Default::default(),
+            retired: false,
             turns_due: 0,
             spec: spec.clone(),
         }
@@ -673,23 +711,21 @@ fn terminate(pid: Option<u32>) {
     }
 }
 
-async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
+async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, spec: LaunchSpec, mut rx: mpsc::UnboundedReceiver<Cmd>, has_first: bool) -> Result<()> {
     let thread_id = thread.id.clone();
     let generation = thread.generation;
     let account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
-    // Codex may refuse an override for a plugin-provided MCP server; drop it and try again.
-    for attempt in 0..8 {
+    {
         let mut ctx = Ctx::local(&st, &sink, &thread, &account, &spec);
         // Reservation and process creation run in different tasks. Recheck
-        // policy and time-limited evidence for every attempt, including retries.
+        // policy and time-limited evidence before creating the process.
         let mut current = st.store.thread(&thread_id)?;
         if current.generation != generation { bail!("Stale launch"); }
         crate::github::reservation::verify(&st, &mut current).await?;
         verify_route(&st, &current, &Prepared { account: &spec.account, model: spec.model.as_deref(), effort: spec.effort.as_deref() }, true)?;
-        if attempt == 0 && !review_host::assigned(&thread) {
+        if !review_host::assigned(&thread) {
             events::begin_spec(&st.store, &thread_id, Some(&thread.project_id), Some(generation), &spec)?;
         }
-        if attempt != 0 && review_host::assigned(&thread) { bail!("Review retry held"); }
         let plan = crate::backends::plan(&spec);
         // SSH itself starts in Council's runtime folder. The device pins its
         // own directory in council node. Locally hold the fd through spawn.
@@ -700,6 +736,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
             None => plan,
         };
         let mut child = plan.spawn_checked(|| {
+            if super::lifecycle::exiting() { bail!("Council is exiting"); }
             if let Some(checkout) = local {
                 checkout.recheck()?;
             }
@@ -723,7 +760,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
             verify_route(&st,&t,&Prepared {account:&spec.account,model:spec.model.as_deref(),effort:spec.effort.as_deref()},true)
         }).await.with_context(|| format!("could not start {}", plan.program.display()))?;
         drop(pin);
-        let pid = child.id();
+        let group = super::lifecycle::LocalGroup::new(child.id());
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
@@ -744,36 +781,29 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
             }
         });
 
-        let result = local_events(&mut ctx, stdin, stdout, &mut rx, has_first, || terminate(pid)).await;
+        let result = local_events(&mut ctx, stdin, stdout, &mut rx, has_first, || group.terminate()).await;
+        // Keep the leader unreaped throughout escalation: its PID cannot
+        // be reused by a different process group while the timer runs.
+        group.terminate();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        drop(group);
         if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await.is_err() {
             let _ = child.kill().await;
         }
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_reader).await;
+        if super::lifecycle::exiting() { return Ok(()); }
         let initialized = result?;
+        if ctx.retired || super::lifecycle::exiting() {
+            ctx.flush_raw();
+            return Ok(()); // Preserve the terminal status and saved session ID.
+        }
         let err_text = err_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
 
         if account.kind == BackendKind::Codex && !initialized && !ctx.stopping {
             if let Some(name) = codex::refused_mcp_override(&err_text) {
-                spec.disable_mcp.retain(|n| *n != name);
-                // Put back the messages that were waiting, then retry.
-                while let Ok(c) = rx.try_recv() {
-                    if let Cmd::Send(t) = c {
-                        ctx.queued.push(t);
-                    }
-                }
-                let (tx2, rx2) = mpsc::unbounded_channel();
-                for q in ctx.queued.drain(..) {
-                    let _ = tx2.send(Cmd::Send(q));
-                }
-                {
-                    let mut workers = st.workers.lock().await;
-                    let Some(entry) = workers.get_mut(&thread_id).filter(|entry| entry.generation == generation) else {
-                        return Ok(());
-                    };
-                    entry.tx = tx2;
-                }
-                rx = rx2;
-                continue;
+                // A rejected transport may name an unrelated server. Never
+                // weaken the deny list in response to this diagnostic.
+                bail!("Codex rejected MCP configuration for {name}; restrictions retained");
             }
         }
 
@@ -788,9 +818,8 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, mut spec: LaunchSpec
             ctx.add("error", "Council", w, None, None, None);
         }
         ctx.set_status(final_status, why.as_deref());
-        return Ok(());
+        Ok(())
     }
-    bail!("Codex refused to start with Council's settings (see the thread's raw events)")
 }
 
 // Keep every fallible write and event handler inside the same cleanup boundary.
@@ -811,11 +840,15 @@ async fn local_events(
             // Claude prints nothing until it gets a message: it is ready and waiting.
             ctx.set_status("idle", None);
         }
+        let mut idle = super::lifecycle::IdleClock::default();
         loop {
+            let busy = !ctx.may_retire();
+            let delay = idle.delay(std::time::Instant::now(), !busy);
             tokio::select! {
                 // Consume already-readable cancellation frames before a queued answer.
                 biased;
                 line = lines.next_line() => match line {
+                    Ok(Some(_)) if super::lifecycle::exiting() => break,
                     Ok(Some(l)) => {
                         ctx.raw.push(l.clone());
                         if ctx.raw.len() >= 200 { ctx.flush_raw(); }
@@ -854,6 +887,10 @@ async fn local_events(
                     }
                     Some(Cmd::Interrupt) => interrupt(ctx, &mut stdin).await?,
                 },
+                _ = tokio::time::sleep(delay), if !busy => {
+                    if ctx.retire_local(rx).await { break; }
+                    idle.reset();
+                },
             }
         }
         Ok(initialized)
@@ -866,7 +903,9 @@ async fn local_events(
     ctx.flush_raw();
     // A failed answer may already have removed the request from the live map.
     ctx.approvals.clear();
-    let _ = ctx.st.store.close_open_approvals(&ctx.thread_id);
+    if !ctx.retired && !super::lifecycle::exiting() {
+        let _ = ctx.st.store.close_open_approvals(&ctx.thread_id);
+    }
     result
 }
 
@@ -898,6 +937,7 @@ async fn send(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), text: Prompt
                 ctx.rpc_next += 1;
                 ctx.codex_inputs.insert(ctx.rpc_next, text.text.clone());
                 ctx.turns_due += 1;
+                ctx.starts_pending.insert(ctx.rpc_next);
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text)?)).await?;
             }
         },
@@ -1016,6 +1056,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
                     super::instructions::echoed(&ctx.st, &ctx.thread_id, &input);
                 }
             }
+            let is_start = ctx.starts_pending.remove(&id);
             if id == ctx.init_id {
                 write_line(stdin, &codex::rpc_notification("initialized", json!({}))).await?;
                 ctx.rpc_next += 1;
@@ -1059,6 +1100,13 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
                     send(ctx, stdin, q).await?;
                 }
             } else if let Some(err) = v.get("error") {
+                // A rejected turn/start will never receive a TurnDone.
+                if is_start {
+                    ctx.turns_due = ctx.turns_due.saturating_sub(1);
+                    if ctx.turns_due == 0 && ctx.codex_turn.is_none() && ctx.status == "working" {
+                        ctx.set_status("failed", Some("Codex rejected the turn"));
+                    }
+                }
                 ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
             } else if let Some(turn) = v["result"]["turn"]["id"].as_str() {
                 ctx.codex_turn = Some(turn.to_string());
@@ -1255,6 +1303,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         codex_turn: None,
         queued: vec![],
         codex_inputs: HashMap::new(),
+        starts_pending: Default::default(),
+        retired: false,
         turns_due: 0,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
@@ -2148,6 +2198,50 @@ mod registry_tests {
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn idle_retirement_respects_approvals_queued_work_generation_and_resume() {
+        let (state, thread, spec) = fixture();
+        let st = Arc::new(state);
+        let id = &thread.id;
+        let gen = thread.generation;
+        let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        st.workers.lock().await.insert(id.clone(), Registration::fixture(gen, tx.clone()));
+        ctx.status = "idle".into();
+        assert!(st.store.set_run_status(id, gen, "idle", None).unwrap());
+        assert!(!ctx.retire_local(&rx).await);
+        assert!(st.store.set_run_field(id, gen, "session_id", "resume-me").unwrap());
+        ctx.starts_pending.insert(88);
+        assert!(!ctx.may_retire());
+        ctx.starts_pending.clear();
+        ctx.codex_inputs.insert(89, "steer".into());
+        assert!(!ctx.may_retire());
+        ctx.codex_inputs.clear();
+        ctx.turns_due = 1;
+        assert!(!ctx.retire_local(&rx).await);
+        ctx.turns_due = 0;
+        ctx.status = "working".into();
+        assert!(!ctx.may_retire());
+        ctx.status = "idle".into();
+        ctx.codex_turn = Some("live".into());
+        assert!(!ctx.may_retire());
+        ctx.codex_turn = None;
+        let _approval = st.store.add_item(id, "approval", "Tool", "pending", None, Some("open"), None).unwrap();
+        assert!(!ctx.retire_local(&rx).await);
+        st.store.close_open_approvals(id).unwrap();
+        tx.send(Cmd::Send("next".into())).unwrap();
+        assert!(!ctx.retire_local(&rx).await);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Send(_))));
+        ctx.generation += 1;
+        assert!(!ctx.retire_local(&rx).await);
+        ctx.generation = gen;
+        assert!(ctx.retire_local(&rx).await);
+        assert!(!st.workers.lock().await.contains_key(id));
+        let t = st.store.thread(id).unwrap();
+        assert_eq!(t.status, "idle");
+        assert_eq!(t.session_id.as_deref(), Some("resume-me"));
+    }
 
     fn fixture() -> (AppState, Thread, LaunchSpec) {
         let dir = std::path::Path::new("/run/media/system/NVME2TB/WAR/council-test");

@@ -335,7 +335,7 @@ async fn heartbeat_continues_past_held_page() {
         assert_eq!(st.store.thread(&id).unwrap().status, "queued");
         assert_eq!(st.store.change_count(), initial);
         assert!(
-            st.codex_worker_env.lock().await.is_none(),
+            st.codex_probes.load(std::sync::atomic::Ordering::Relaxed) == 0,
             "idle provider probe"
         );
         assert!(st.workers.lock().await.is_empty());
@@ -345,7 +345,7 @@ async fn heartbeat_continues_past_held_page() {
     coordinator::start_queued(&st, &st.sink()).await;
     wait_session(&st, &id, "claude-session").await;
     assert_eq!(st.store.queued_threads().unwrap().len(), 64);
-    assert!(st.codex_worker_env.lock().await.is_none());
+    assert!(st.codex_probes.load(std::sync::atomic::Ordering::Relaxed) == 0);
     projects::stop(&st, &id).await.unwrap();
 }
 

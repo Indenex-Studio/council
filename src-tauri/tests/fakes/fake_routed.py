@@ -7,7 +7,10 @@ args = sys.argv[1:]
 if args in (["exec", "--help"], ["exec", "resume", "--help"]):
     print("--cloud --json")
     sys.exit(0)
-if args[:2] in (["features", "list"], ["mcp", "list"]):
+if args[:2] == ["features", "list"]:
+    print("apps stable true")
+    sys.exit(0)
+if args[:2] == ["mcp", "list"]:
     print("[]")
     sys.exit(0)
 

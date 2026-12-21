@@ -19,6 +19,8 @@ pub struct AppState {
     pub engines: tokio::sync::Mutex<HashMap<String, CancellationToken>>,
     /// Last known usage-limit state per account, from real turns.
     pub limits: Mutex<HashMap<String, AccountLimit>>,
+    #[cfg(test)]
+    pub codex_probes: std::sync::atomic::AtomicUsize,
     /// Codex features to disable for chat seats, cached per Codex program path.
     pub codex_features: tokio::sync::Mutex<Option<(PathBuf, Vec<String>)>>,
     /// Preview URLs handed to the sandboxed iframe.
@@ -27,8 +29,6 @@ pub struct AppState {
     pub workers: crate::projects::worker::Workers,
     /// Threads being removed, which must not start again. Claimed and checked under the `workers` lock.
     pub removing: Mutex<std::collections::HashSet<String>>,
-    /// Codex worker isolation: (program, features to disable, user MCP servers to switch off).
-    pub codex_worker_env: tokio::sync::Mutex<Option<(PathBuf, Vec<String>, Vec<String>)>>,
     /// MCP session tokens → what each session may do.
     pub grants: crate::mcp::Grants,
     /// The `council` binary the CLIs start as their MCP helper (None: no Council tools, e.g. unit tests).
@@ -73,11 +73,12 @@ impl AppState {
             replies: Default::default(),
             engines: Default::default(),
             limits: Default::default(),
+            #[cfg(test)]
+            codex_probes: Default::default(),
             codex_features: Default::default(),
             tokens: Default::default(),
             workers: Default::default(),
             removing: Default::default(),
-            codex_worker_env: Default::default(),
             grants: Default::default(),
             mcp_helper: None,
             decision_waiters: Default::default(),
