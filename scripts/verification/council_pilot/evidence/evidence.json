@@ -1,0 +1,69 @@
+{
+  "task": "t434 council pilot: evidence reuse check with independent approval",
+  "kind": "observation-only pilot; self-reported by the worker that wrote the code, so it is not trusted evidence and authorizes nothing",
+  "repository": "Indenex-Studio/council",
+  "base_commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+  "branch": "claude/council-t434-council-pilot-evidence-and-independent-a",
+  "files": [
+    {"path": "scripts/verification/council_pilot/evidence.py", "git_blob": "52c2f855c72b7a5b45e9b15dd41b7728b44e95d6"},
+    {"path": "scripts/verification/council_pilot/test_evidence.py", "git_blob": "2ebbcdc6cd75b8c1446437ac9d33c1ce30ec2c83"}
+  ],
+  "sources_inspected": [
+    "docs/verification.md",
+    "src-tauri/src/verify/mod.rs",
+    "src-tauri/src/verify/tests.rs (test names and reuse assertions)",
+    "scripts/verification/environment/README.md",
+    "scripts/verification/environment/test_claims.py (conventions)",
+    ".github/workflows/main.yml"
+  ],
+  "council_contract_observed": {
+    "key": "sha256 over key version, OS, architecture, project, git tree id, folder, toolchain version output, then each argument (src-tauri/src/verify/mod.rs, fn key)",
+    "reuse": "only rows with reusable=1 for the same key: state 'passed' and the tree and toolchain unchanged after the run; failed, timed_out, error and interrupted runs are never reused",
+    "record_shape": "state is 'passed' (not 'pass'), command is a joined string, and there is no revision, policy, producer, reviewer or expiry field",
+    "consequence": "the pilot does not read or convert Council rows; a Council row passed in unchanged is refused (test_a_council_run_row_is_not_converted)"
+  },
+  "commands": [
+    {
+      "argv": ["timeout", "60s", "python3", "-EsB", "-m", "unittest", "discover", "-s", "scripts/verification/council_pilot", "-p", "test_*.py"],
+      "cwd": "repository root",
+      "exit_code": 0,
+      "tests_run": 29,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "argv": ["timeout", "120s", "python3", "-EsB", "-m", "unittest", "discover", "-s", "scripts/verification/environment", "-p", "test_*.py"],
+      "cwd": "repository root",
+      "purpose": "existing suite still passes; no file of it was changed",
+      "exit_code": 0,
+      "tests_run": 64,
+      "failures": 0,
+      "errors": 0
+    },
+    {
+      "description": "ad hoc mutation check, script not committed: each of 32 single edits to evidence.py (a guard removed or loosened, one binding dropped at a time) was copied beside the tests in a scratch folder and the suite run against it",
+      "exit_code": 0,
+      "mutants": 32,
+      "caught": 32,
+      "survived": 0,
+      "note": "a first pass caught 31; the survivor (field names that are str subclasses) led to test_a_field_name_of_another_type_is_refused"
+    }
+  ],
+  "test_counts_by_class": {"Accepts": 4, "Corruption": 10, "Substitution": 5, "Stale": 4, "SelfApproval": 4, "Isolation": 2},
+  "environment": {"python": "3.13.18", "platform": "linux cloud container", "network_used": false, "dependencies_downloaded": 0},
+  "not_run": [
+    "cargo test --lib and svelte-check: no Rust or front-end file changed",
+    "no GitHub Actions run: the workflow does not reference the new files and was not changed"
+  ],
+  "changes_outside_owned_files": 0,
+  "limitations": [
+    "The function cannot authenticate anything. It is only as good as the caller's own, outside-the-checkout establishment of both arguments, the clock included.",
+    "Producer and reviewer independence is not provable from strings. The check only refuses equal names (ignoring case and surrounding whitespace); look-alike names that are different strings, or one party behind two names, pass.",
+    "Bindings are opaque nonempty strings: no hash format, revision ancestry or tree-to-revision consistency is checked.",
+    "No upper bound on a record's lifetime is enforced; the caller's policy sets expires_ms.",
+    "Empty argv elements are refused, which is stricter than Council's own parser needs.",
+    "The mapping of Council's platform, project and folder onto 'environment' and 'recipe' is a proposal, not something Council produces today.",
+    "Nothing calls the module. No persistent trust, schema, CI step, approval or skip authority was added."
+  ]
+}
