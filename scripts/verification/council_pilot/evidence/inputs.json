@@ -134,7 +134,7 @@
       ]
     },
     {
-      "paths": "empty or non-list input (tuples included), more than 2000 paths, a mixed change, malformed or non-ASCII path, any target/node_modules/dist/gen/.git segment, any segment naming generated or recorded output (generated, autogen, snapshot, .gen., gen_ prefix, .min., .snap; any letter case), src-tauri/src/remote/dispatch.rs, manifests, lockfiles, build.rs, tauri.conf.json, tsconfig*, *.config.*, dotfiles, .github, everything else",
+      "paths": "empty or non-list input (tuples included), more than 2000 paths, a mixed change, malformed or non-ASCII path; any hidden file or folder (a segment starting with a dot); any target/node_modules/dist/gen/build/out/coverage segment; any segment naming generated or recorded output (generated, autogen, snapshot, .gen., gen_ prefix, .min., .snap; any letter case); src-tauri/src/remote/dispatch.rs; any name whose stem is cargo, package, build, makefile or justfile, or that contains a config, conf, lock, shrinkwrap or toolchain word, or starts with tsconfig or jsconfig (any letter case, any extension); any *.test.* or *.spec.* name outside src; .github; everything else. These are all checked before narrowing by extension.",
       "recipes": [
         "rust",
         "frontend",
@@ -159,7 +159,7 @@
       ],
       "cwd": "repository root",
       "exit_code": 0,
-      "result": "Ran 23 tests, OK",
+      "result": "Ran 26 tests, OK",
       "python": "3.13"
     },
     {
@@ -181,7 +181,7 @@
     }
   ],
   "counts": {
-    "tests": 23,
+    "tests": 26,
     "tracked_files_at_base": 407,
     "tracked_files_by_answer": {
       "all four": 51,
@@ -193,8 +193,9 @@
       "frontend+types": 132
     },
     "tracked_files_by_rule": {
-      "unknown path": 31,
-      "tooling, lockfile or configuration": 13,
+      "unknown path": 27,
+      "hidden file or folder": 5,
+      "tooling, lockfile or configuration": 12,
       "generated path": 7,
       "prose, read by no recipe": 17,
       "CLI samples included by Rust tests": 10,
@@ -208,13 +209,14 @@
     },
     "mutation_probes": {
       "description": "one rule weakened in memory at a time; the checkout scan in test_inputs.py had to fail",
-      "run": 4,
-      "detected": 4,
+      "run": 5,
+      "detected": 5,
       "cases": [
         "docs/samples without rust",
         "orchestration-bench baseline with no recipe",
         "dispatch generator with no recipe",
-        "snapshot JSON as rust only"
+        "snapshot JSON as rust only",
+        "a *.test.js under public as frontend only"
       ]
     }
   },
@@ -232,7 +234,8 @@
     "Rust unit tests use src-tauri as a working folder for fake CLIs; no dependence on other repository files was found, but it was not proven.",
     "Non-ASCII, spaced or otherwise unusual file names always return all, even when the file is harmless.",
     "Mixed changes always return all four, so a change touching Rust and the front end gets no narrowing even when the two edits are unrelated.",
-    "Generated output is recognised by name only. A generated file with an ordinary name (other than remote/dispatch.rs, listed explicitly) is not recognised, and a hand-written file whose name contains generated, snapshot or similar returns all."
+    "Generated output is recognised by name only. A generated file with an ordinary name (other than remote/dispatch.rs, listed explicitly) is not recognised, and a hand-written file whose name contains generated, snapshot or similar returns all.",
+    "Configuration, lockfile and build-output files are recognised by name. A hand-written source file named build.ts, config.ts or similar returns all; a configuration file with an unrelated name inside src or src-tauri/src is not recognised."
   ],
   "combination": "Paths that share one answer return it. Prose adds nothing. Paths with different non-empty answers (a mixed change) return all four.",
   "review_fixes": [
@@ -253,6 +256,18 @@
       "finding": "tuples were accepted",
       "fix": "only a list is accepted",
       "check": "Everything.test_bad_input_shapes_never_raise"
+    },
+    {
+      "reviewed_commit": "909cebfc3d9d1fb3c1f13ce653e4f212aa1ab6e6",
+      "finding": "src/.svelte-kit/ambient.d.ts, src/vite.config.d.ts and src-tauri/src/tauri.linux.conf.json were narrowed",
+      "fix": "hidden segments, build-output segments and configuration, lockfile and manifest names are matched in any letter case and with any extension, before narrowing",
+      "check": "Everything.test_configuration_names_inside_narrowed_folders; Everything.test_hidden_folders_and_tool_output_inside_narrowed_folders"
+    },
+    {
+      "reviewed_commit": "909cebfc3d9d1fb3c1f13ce653e4f212aa1ab6e6",
+      "finding": "public/sw.test.js and public/sw.spec.js were frontend only",
+      "fix": "*.test.* and *.spec.* names outside src return all; the checkout invariant now also runs over synthetic names in every narrowed place",
+      "check": "Everything.test_test_files_outside_src; Checkout.test_narrowed_scripts_stay_put"
     }
   ]
 }

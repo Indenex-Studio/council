@@ -86,7 +86,7 @@ _ENV = frozenset({ENVIRONMENT})
 _CANONICAL = re.compile(r"[A-Za-z0-9_@.][A-Za-z0-9._@-]*(/[A-Za-z0-9_@.][A-Za-z0-9._@-]*)*\Z")
 
 # Build output and installed dependencies, wherever the segment appears.
-_GENERATED_SEGMENTS = frozenset({"target", "node_modules", "dist", "gen", ".git"})
+_GENERATED_SEGMENTS = frozenset({"target", "node_modules", "dist", "gen", "build", "out", "coverage"})
 # Generated but committed.
 _GENERATED_FILES = frozenset({"src-tauri/src/remote/dispatch.rs"})
 # Names that mark generated or recorded output (x.generated.ts, x.snapshot.json, x.min.js,
@@ -94,12 +94,14 @@ _GENERATED_FILES = frozenset({"src-tauri/src/remote/dispatch.rs"})
 _GENERATED_NAME = re.compile(r"generated|autogen|snapshot|(^|[._-])gen[._]|\.min\.|\.snap\Z", re.I)
 
 # Manifests, lockfiles, build scripts and tool configuration, under any folder.
-_TOOLING_NAMES = frozenset({
-    "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
-    "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain", "rust-toolchain.toml",
-    "tauri.conf.json", "Makefile", "justfile",
-})
-_TOOLING_PATTERN = re.compile(r"(tsconfig|jsconfig)[A-Za-z0-9._-]*\.json\Z|[A-Za-z0-9_-]+\.config\.[cm]?[jt]s\Z")
+# The part of a name before its first dot, in lower case: Cargo.toml, package.json, build.rs
+# and anything else spelled like a manifest or build script, whatever its extension.
+_TOOLING_STEMS = frozenset({"cargo", "package", "build", "makefile", "justfile"})
+# Any name with a config, conf, lock or toolchain word in it (vite.config.d.ts,
+# tauri.linux.conf.json, tsconfig.app.json, Cargo.lock, pnpm-lock.yaml), in any letter case.
+_TOOLING_PATTERN = re.compile(r"(^|[._-])(config|conf|lock|shrinkwrap|toolchain)([._-]|\Z)|\A(ts|js)config", re.I)
+# Files vitest collects as tests from anywhere in the checkout.
+_TEST_FILE = re.compile(r"\.(test|spec)\.", re.I)
 
 
 def _ext(name: str) -> str:
@@ -119,8 +121,12 @@ def classify(path: object) -> tuple[frozenset[str], str]:
             or any(_GENERATED_NAME.search(p) for p in parts)):
         return ALL, "generated path"
     name = parts[-1]
-    if name in _TOOLING_NAMES or _TOOLING_PATTERN.match(name) or name.startswith("."):
+    if any(p.startswith(".") for p in parts):
+        return ALL, "hidden file or folder"
+    if name.split(".", 1)[0].lower() in _TOOLING_STEMS or _TOOLING_PATTERN.search(name):
         return ALL, "tooling, lockfile or configuration"
+    if parts[0] != "src" and _TEST_FILE.search(name):
+        return ALL, "test file outside the front-end source"
     ext = _ext(name)
     top, depth = parts[0], len(parts)
 

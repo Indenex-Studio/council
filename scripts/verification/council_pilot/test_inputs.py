@@ -139,11 +139,56 @@ class Everything(unittest.TestCase):
                      "scripts/verification/environment/package.json"):
             self.assertEqual(affected([path]), EVERY, path)
 
+    def test_configuration_names_inside_narrowed_folders(self):
+        for path in ("src/vite.config.d.ts", "src/vitest.config.mts", "src/lib/svelte.config.ts",
+                     "src/lib/app.config.svelte", "src/Vite.Config.ts", "src/tsconfig.app.ts", "src/jsconfig.ts",
+                     "src/lib/conf.ts", "src/lib/yarn-lock.ts", "src/lib/a.lock.ts", "src/toolchain.ts",
+                     "src-tauri/src/tauri.linux.conf.json", "src-tauri/src/Tauri.conf.json",
+                     "src-tauri/src/tauri.conf.rs", "src-tauri/src/x/tauri.macos.conf.json",
+                     "src-tauri/src/config.json", "src-tauri/src/BUILD.rs", "src-tauri/src/x/Build.rs",
+                     "src-tauri/tests/app.config.rs", "src-tauri/tests/fakes/fake.conf.sh",
+                     "docs/config.md", "docs/samples/a.conf.jsonl", "public/app.config.js",
+                     "scripts/verification/environment/conf.py", "scripts/verification/environment/a.lock.md",
+                     "src/build.ts", "src/lib/package.ts", "src/Cargo.ts", "src/lib/Makefile.ts",
+                     "src-tauri/src/Cargo.json", "src-tauri/src/package.rs", "src-tauri/src/build.json",
+                     "src-tauri/tests/build.rs", "src-tauri/tests/fakes/build.sh", "docs/build.md",
+                     "public/build.js", "scripts/verification/environment/build.py"):
+            self.assertEqual(affected([path]), EVERY, path)
+            self.assertEqual(classify(path)[1], "tooling, lockfile or configuration", path)
+        # Words that only contain those letters stay narrow.
+        for path in ("src/lib/configure.ts", "src/lib/conference.ts", "src/lib/locker.ts", "src/lib/unlock.svelte",
+                     "src/lib/builder.ts", "src/lib/packages.ts"):
+            self.assertEqual(affected([path]), {FRONTEND, TYPES}, path)
+        self.assertEqual(affected(["src-tauri/src/settings.rs"]), {RUST})
+
+    def test_hidden_folders_and_tool_output_inside_narrowed_folders(self):
+        for path in ("src/.svelte-kit/ambient.d.ts", "src/.svelte-kit/types/a.ts", "src/.vite/deps/a.ts",
+                     "src/lib/.cache/a.ts", "src/.hidden.ts", "src-tauri/src/.cargo/a.rs", "src-tauri/src/.a.rs",
+                     "docs/.vitepress/a.md", "public/.well-known/a.js", "docs/samples/.a.jsonl",
+                     "scripts/verification/environment/.a.py", ".git/HEAD", "src/.git/a.ts"):
+            self.assertEqual(affected([path]), EVERY, path)
+            self.assertEqual(classify(path)[1], "hidden file or folder", path)
+        for path in ("src/build/a.ts", "src/lib/out/a.ts", "src/coverage/a.ts", "src-tauri/src/build/a.rs",
+                     "src-tauri/tests/out/a.rs"):
+            self.assertEqual(affected([path]), EVERY, path)
+            self.assertEqual(classify(path)[1], "generated path", path)
+
+    def test_test_files_outside_src(self):
+        for path in ("public/sw.test.js", "public/sw.spec.js", "public/a.Test.js", "docs/a.test.md",
+                     "docs/samples/a.spec.jsonl", "src-tauri/src/a.test.rs", "src-tauri/src/a.spec.json",
+                     "src-tauri/tests/fakes/a.test.py", "scripts/verification/environment/a.test.py"):
+            self.assertEqual(affected([path]), EVERY, path)
+            self.assertEqual(classify(path)[1], "test file outside the front-end source", path)
+        self.assertEqual(affected(["src/lib/csv.test.ts"]), {FRONTEND, TYPES})
+        self.assertEqual(affected(["src/lib/a.spec.ts"]), {FRONTEND, TYPES})
+        self.assertEqual(affected(["scripts/verification/environment/test_claims.py"]), {ENVIRONMENT})
+        self.assertEqual(affected(["src-tauri/src/verify/tests.rs"]), {RUST})
+
     def test_generated_paths(self):
         for path in ("dist/index.html", "dist/assets/a.js", "src-tauri/target/debug/council",
                      "src-tauri/gen/schemas/desktop-schema.json", "target/x", "node_modules/svelte/package.json",
                      "src/lib/dist/a.ts", "src/node_modules/a.ts", "src-tauri/src/target/a.rs",
-                     "src/gen/a.ts", ".git/HEAD", "src/.git/a.ts",
+                     "src/gen/a.ts",
                      "src/lib/api.generated.ts", "src/lib/Api.Generated.ts", "src/lib/generated/api.ts",
                      "src/lib/__generated__/api.ts", "src/lib/api_generated.ts", "src/lib/api.gen.ts",
                      "src/lib/gen_api.ts", "src/lib/autogen.ts", "src/lib/a.min.css",
@@ -204,6 +249,7 @@ class Everything(unittest.TestCase):
     def test_classify_reports_a_reason(self):
         self.assertEqual(classify("src/main.ts"), (frozenset({FRONTEND, TYPES}), "front-end source"))
         self.assertEqual(classify("package.json")[1], "tooling, lockfile or configuration")
+        self.assertEqual(classify(".gitignore")[1], "hidden file or folder")
         self.assertEqual(classify("dist/a.js")[1], "generated path")
         self.assertEqual(classify("LICENSE")[1], "unknown path")
         self.assertEqual(classify("/x")[1], "malformed path")
@@ -292,6 +338,15 @@ class Checkout(unittest.TestCase):
         for path in self.files:
             if re.search(r"\.(test|spec)\.[cm]?[jt]sx?$|\.svelte$", path) and not path.startswith("src/"):
                 self.assertEqual(affected([path]), EVERY, path)
+        # The same invariant over names that are not in the checkout: wherever a rule narrows
+        # outside src, a vitest or svelte-check file kind in that place must not be narrowed.
+        places = ("", "public/", "docs/", "docs/samples/", "src-tauri/", "src-tauri/src/", "src-tauri/src/x/",
+                  "src-tauri/tests/", "src-tauri/tests/fakes/", "scripts/", "scripts/verification/environment/")
+        names = [f"a.{kind}.{ext}" for kind in ("test", "spec")
+                 for ext in ("js", "ts", "mjs", "cjs", "mts", "cts", "jsx", "tsx")] + ["A.svelte", "a.svelte"]
+        for place in places:
+            for name in names:
+                self.assertEqual(affected([place + name]), EVERY, place + name)
 
 
 if __name__ == "__main__":
