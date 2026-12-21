@@ -21,6 +21,7 @@ pub mod heartbeat;
 pub mod instructions;
 pub(crate) mod queue;
 mod recovery;
+pub mod resource_pause;
 pub(crate) mod queue_health;
 mod publication;
 pub use publication::{open_pr, review_gate};

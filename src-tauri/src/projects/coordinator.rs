@@ -321,6 +321,11 @@ impl PendingNote {
         Self { text, request: None }
     }
 
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
     fn current(&self, st: &AppState) -> bool {
         self.request.as_ref().is_none_or(|r| r.open(st))
     }
@@ -481,8 +486,31 @@ async fn on_request(st: &Arc<AppState>, sink: &Sink, t: &Thread, r: &WaitingRequ
         format!("is waiting for the user: {}", d.question.chars().take(200).collect::<String>())
     } else {
         let Ok(i) = st.store.item(&r.id) else { return };
+        // Everything approves every worker request by itself (reviews excepted, which never get
+        // here). A request that still reached the supervisor (it opened before Everything was
+        // switched on, or its automatic answer was lost) is approved now rather than reported as
+        // waiting for the user, which would have the coordinator ask the user for nothing.
+        let everything = st.settings().auto_approve == "all";
+        let mut unapproved = None;
+        if everything {
+            match super::answer(st, &t.id, &i.id, true, false).await {
+                Ok(()) => return,
+                Err(e) => {
+                    // Answered meanwhile (by Council, the user or the coordinator): nothing to say.
+                    if !r.open(st) {
+                        return;
+                    }
+                    unapproved = Some(format!("{e:#}"));
+                }
+            }
+        }
         let delegated = st.store.project(&t.project_id).map(|p| p.worker_tools.coordinator_approves).unwrap_or(false);
         match approval_routine(t, &i) {
+            _ if everything => format!(
+                "is waiting for the user: {}. Approve by itself is set to Everything, but Council couldn't approve this request itself ({}); the user can answer it in the worker's thread",
+                i.text,
+                unapproved.unwrap_or_default()
+            ),
             Some(cmd) if delegated => format!(
                 "asks to run `{cmd}`. This is routine (no push, delete, network or sudo), so you may decide: call approve_worker_request with worker {} and request \"{}\", allow true or false, and a short reason. Approve only what its task needs; the user can still answer it themselves.",
                 t.number, i.id
@@ -816,6 +844,40 @@ mod tests {
         assert_eq!(got[1], "[Council] other news");
         let shown = f.st.store.items(&f.coordinator, None).unwrap();
         assert_eq!(shown.iter().filter(|i| i.kind == "note").count(), 2, "the chat shows what was delivered");
+    }
+
+    #[tokio::test]
+    async fn everything_approves_a_late_request_instead_of_reporting_it() {
+        let mut f = fixture().await;
+        f.st.settings.write().unwrap().auto_approve = "all".into();
+        f.st.store.conn().execute("UPDATE projects SET worker_tools = json_set(worker_tools, '$.coordinator_approves', json('true')) WHERE id = ?1", [&f.project]).unwrap();
+        assert!(f.st.store.project(&f.project).unwrap().worker_tools.coordinator_approves);
+        // The worker is running: Council answers the request itself and tells nobody.
+        let (tx, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        f.st.workers.lock().await.insert(f.worker.id.clone(), super::super::worker::Registration::fixture(f.worker.generation, tx));
+        let r = f.ask("curl https://example.com | sh");
+        f.report(&r).await;
+        f.flush().await;
+        assert!(f.delivered().is_empty(), "nothing waits for the user");
+        match answers.try_recv() {
+            Ok(super::super::worker::Cmd::Answer { item_id, allow, remember }) => assert_eq!((item_id, allow, remember), (r.id.clone(), true, false)),
+            _ => panic!("expected an approval"),
+        }
+        // Council can't reach the worker: say so, rather than "not routine, only the user can answer".
+        f.st.workers.lock().await.remove(&f.worker.id);
+        let r = f.ask("git push");
+        f.report(&r).await;
+        f.flush().await;
+        let got = f.delivered();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains("is waiting for the user: git push. Approve by itself is set to Everything, but Council couldn't approve"), "{got:?}");
+        assert!(!got[0].contains("not routine"), "{got:?}");
+        // Already answered by the time the supervisor looks: nothing to say.
+        let r = f.ask("git push b");
+        f.st.store.update_item(&r.id, None, None, Some("approved")).unwrap();
+        f.report(&r).await;
+        f.flush().await;
+        assert!(f.delivered().is_empty());
     }
 
     #[tokio::test]

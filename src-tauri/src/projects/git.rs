@@ -82,10 +82,33 @@ pub fn is_dirty(wt: &Path) -> Result<bool> {
     Ok(!git(wt, &["status", "--porcelain"])?.trim().is_empty())
 }
 
+/// Untracked files that agent tooling and Council put in a worktree (agent instructions, Codex and
+/// skill folders, Council's scratch). They are not the worker's work: alone they don't make a worker
+/// "have uncommitted changes". The same files tracked by the repository still count.
+pub const MANAGED_UNTRACKED: &[&str] = &["AGENTS.md", ".codex/", ".agents/", ".council-tmp/"];
+
+fn managed(path: &str) -> bool {
+    MANAGED_UNTRACKED.iter().any(|m| match m.strip_suffix('/') {
+        Some(dir) => path == dir || path.starts_with(m),
+        None => path == *m,
+    })
+}
+
+/// Whether the worktree has uncommitted work: like `is_dirty`, but untracked files in
+/// `MANAGED_UNTRACKED` don't count.
+pub fn has_uncommitted_work(wt: &Path) -> Result<bool> {
+    let out = git(wt, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    Ok(out.split('\0').filter(|e| !e.is_empty()).any(|e| match e.strip_prefix("?? ") {
+        Some(path) => !managed(path),
+        // A rename's second NUL-separated field is its source path: tracked, so it counts too.
+        None => true,
+    }))
+}
+
 /// Where a worker's commits stand, from local refs only (no fetch, no network).
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
 pub struct Delivery {
-    /// Uncommitted or untracked changes in the worktree.
+    /// Uncommitted or untracked changes in the worktree, other than tooling files (`MANAGED_UNTRACKED`).
     pub uncommitted: bool,
     /// Commits on the branch that aren't on GitHub: ahead of `origin/<branch>` when it has been pushed,
     /// else ahead of the base.
@@ -97,7 +120,7 @@ pub struct Delivery {
 }
 
 pub fn delivery(wt: &Path, branch: &str, base: &str) -> Result<Delivery> {
-    let uncommitted = is_dirty(wt)?;
+    let uncommitted = has_uncommitted_work(wt)?;
     let count = |range: &str| -> Result<i64> {
         git(wt, &["rev-list", "--count", range])?.trim().parse().context("Invalid Git commit count")
     };
@@ -213,6 +236,31 @@ pub(crate) mod tests {
         add_worktree(repo, &wt, "claude/hw-t1-w", "main").unwrap();
         assert_eq!(delivery(&wt, "claude/hw-t1-w", "main").unwrap(), Delivery::default());
         assert_eq!(Delivery::default().summary(), None);
+        // Agent tooling files alone aren't uncommitted work.
+        std::fs::write(wt.join("AGENTS.md"), "rules\n").unwrap();
+        for dir in [".codex", ".agents/skills/x", ".council-tmp"] {
+            std::fs::create_dir_all(wt.join(dir)).unwrap();
+            std::fs::write(wt.join(dir).join("f"), "x\n").unwrap();
+        }
+        assert!(is_dirty(&wt).unwrap(), "still dirty to git");
+        assert!(!has_uncommitted_work(&wt).unwrap());
+        assert_eq!(delivery(&wt, "claude/hw-t1-w", "main").unwrap(), Delivery::default());
+        // Look-alikes are work.
+        std::fs::write(wt.join(".codex-notes"), "mine\n").unwrap();
+        assert!(has_uncommitted_work(&wt).unwrap());
+        std::fs::remove_file(wt.join(".codex-notes")).unwrap();
+        std::fs::create_dir_all(wt.join("docs")).unwrap();
+        std::fs::write(wt.join("docs/AGENTS.md"), "nested\n").unwrap();
+        assert!(has_uncommitted_work(&wt).unwrap(), "only the root AGENTS.md is tooling");
+        std::fs::remove_dir_all(wt.join("docs")).unwrap();
+        // A tracked AGENTS.md the worker changed is work.
+        git(&wt, &["add", "-f", "AGENTS.md"]).unwrap();
+        git(&wt, &["commit", "-qm", "agents"]).unwrap();
+        assert!(!has_uncommitted_work(&wt).unwrap());
+        std::fs::write(wt.join("AGENTS.md"), "changed\n").unwrap();
+        assert!(has_uncommitted_work(&wt).unwrap());
+        git(&wt, &["reset", "-q", "--hard", "main"]).unwrap();
+        assert_eq!(delivery(&wt, "claude/hw-t1-w", "main").unwrap(), Delivery::default());
         std::fs::write(wt.join("b.txt"), "b\n").unwrap();
         let d = delivery(&wt, "claude/hw-t1-w", "main").unwrap();
         assert!(d.uncommitted);
