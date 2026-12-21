@@ -1,0 +1,135 @@
+{
+  "summary": "t424",
+  "task": "Offline Verification v1 contract compatibility between the published T199 contract and T214 Council adapter",
+  "observation_only": true,
+  "repository": "Indenex-Studio/council",
+  "branch": "claude/council-t424-5813-published-verification-schema-compa",
+  "main_commit": "dc4386a65a5c7c6593cad8f66108d96a8818a622",
+  "published_inputs": {
+    "t199_contract": "8ad18e999d9be9c2419d7fef612f90dc0089385d",
+    "t214_adapter": "c820e9fa85783178b736f0d1445b5deb8f076ad3",
+    "earlier_contract_pins": [
+      "fb516678175acd336a089392583cfbe548e165bf",
+      "ec0adaf91420e4d5505d1ad2f23b2d4e550a46d9",
+      "8190d326fa1348724210f754a79a8094839ee63b",
+      "c854663466066ce8de079f96677bca77a7033814"
+    ]
+  },
+  "tools": {
+    "python": "3.13.18",
+    "jsonschema": "4.26.0",
+    "git": "2.43.0",
+    "network_during_tests": false
+  },
+  "runs": [
+    {
+      "id": "contract-first-run",
+      "tested_commit": "efd546eff0be410be9b57811eb1cc5c799eb8932",
+      "command": "timeout 60s python3 -I -B -m unittest discover -s scripts/verification/compatibility -p 'test_*.py' -v",
+      "exit_status": 0,
+      "classification": "verified_pass",
+      "tests": {"run": 17, "passed": 17, "failed": 0, "errors": 0, "skipped": 0}
+    },
+    {
+      "id": "contract-fresh-clone",
+      "tested_commit": "efd546eff0be410be9b57811eb1cc5c799eb8932",
+      "setup": "Fresh clone of main, then git fetch origin of the two published commits by full ID",
+      "command": "COUNCIL_COMPAT_REQUIRE=1 timeout 30s python3 -I -B -m unittest discover -s scripts/verification/compatibility -p 'test_*.py'",
+      "exit_status": 0,
+      "classification": "verified_pass",
+      "tests": {"run": 17, "passed": 17, "failed": 0, "errors": 0, "skipped": 0}
+    },
+    {
+      "id": "contract-without-published-commits",
+      "tested_commit": "efd546eff0be410be9b57811eb1cc5c799eb8932",
+      "setup": "Clone of main without the two published commits",
+      "command": "python3 -I -B -m unittest discover -s scripts/verification/compatibility -p 'test_*.py'",
+      "exit_status": 0,
+      "classification": "unavailable_tooling",
+      "tests": {"run": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 5},
+      "note": "Five test classes skipped. A skip is not a pass."
+    },
+    {
+      "id": "contract-without-published-commits-required",
+      "tested_commit": "efd546eff0be410be9b57811eb1cc5c799eb8932",
+      "setup": "Same clone with COUNCIL_COMPAT_REQUIRE=1",
+      "command": "COUNCIL_COMPAT_REQUIRE=1 python3 -I -B -m unittest discover -s scripts/verification/compatibility -p 'test_*.py'",
+      "exit_status": 1,
+      "classification": "unavailable_tooling",
+      "tests": {"run": 0, "passed": 0, "failed": 0, "errors": 5, "skipped": 0},
+      "note": "Expected. The switch turns missing inputs into errors instead of skips."
+    },
+    {
+      "id": "decoder-first-run",
+      "tested_commit": null,
+      "tested_tree": "Uncommitted draft of test_decoder.py on efd546eff0be410be9b57811eb1cc5c799eb8932",
+      "command": "COUNCIL_COMPAT_REQUIRE=1 timeout 60s python3 -I -B -m unittest discover -s scripts/verification/compatibility -p 'test_decoder.py'",
+      "exit_status": 1,
+      "classification": "test_expectation_corrected",
+      "tests": {"run": 11, "passed": 10, "failed": 1, "errors": 0, "skipped": 0},
+      "note": "The draft expected the published schema to refuse version token 0.999999999999999999 after a plain parse. It rounds to 1 and is accepted. The expectation was corrected and the behaviour is now asserted as a boundary case. No published code was at fault in execution."
+    },
+    {
+      "id": "full-suite",
+      "tested_commit": "9668e5770b82e032963a844aa5d59402543d66fe",
+      "tested_blobs": {
+        "scripts/verification/compatibility/test_contract.py": "59e480e21e4c6d321023dbdc55a79bfc14f224c0",
+        "scripts/verification/compatibility/test_decoder.py": "6a7a7d2641201b219e1881ef3eb9beadb7257590"
+      },
+      "command": "COUNCIL_COMPAT_REQUIRE=1 timeout 60s python3 -I -B -m unittest discover -s scripts/verification/compatibility -p 'test_*.py' -v",
+      "exit_status": 0,
+      "classification": "verified_pass",
+      "tests": {"run": 28, "passed": 28, "failed": 0, "errors": 0, "skipped": 0},
+      "note": "Run on the working tree immediately before the commit, with identical test file contents. Not rerun after committing."
+    }
+  ],
+  "not_run": [
+    {"what": "cargo test and svelte-check", "reason": "No Rust, front end or production file changed"},
+    {"what": "T199 and T214 own test suites", "reason": "Belong to the source branches and were only read"}
+  ],
+  "decoder_boundary": {
+    "exact_boundary": "docs/verification/v1/verify.py decode() at the T199 commit, through its duplicate-key and float hooks",
+    "t199": {
+      "noninteger_version_equal_to_one": {
+        "tokens": ["1.0", "1.00", "1e0", "1E0", "1.0e0", "10e-1", "0.1e1", "0.999999999999999999"],
+        "decode_and_cli": "refused, exit 2, empty stdout",
+        "schema_validate_and_evaluate_after_plain_parse": "accepted as version 1",
+        "outcome_after_plain_parse": "requires_verification with every check missing"
+      },
+      "other_number_tokens": {
+        "tokens": ["1.5", "0.9999", "-0.0", "1e400", "NaN", "Infinity", "01", "+1", "1.", ".1", "0x1", "1_0"],
+        "decode_and_cli": "refused, exit 2, empty stdout",
+        "after_plain_parse": "refused by the schema or not parseable"
+      },
+      "duplicate_plan_fields": {
+        "cases": 6,
+        "decode_and_cli": "refused, exit 2, empty stdout",
+        "after_plain_parse": "invisible, last value kept, plan validates",
+        "worst_case": "a repeated required_checks reduces the ten-check plan to one check"
+      },
+      "duplicate_or_float_result_fields": {
+        "cli_decide": "exit 0, requires_verification, all ten checks invalidated, none reused, in any order",
+        "after_plain_parse": "duplicates invisible"
+      }
+    },
+    "t214": {
+      "wire_reader": "scripts/verification/council/shadow.py request() for council.shadow.v1",
+      "duplicate_fields": "refused at any depth, deferred before any Git access, plan null, full catalogue retained",
+      "contract_token_not_exact_string": "deferred, including 1, 1.0, 1e0, null, true, a list, council.shadow.v2 and a v1 schema_version field",
+      "float_in_a_read_field": "deferred by type check",
+      "float_in_an_ignored_t219_member": "tolerated, recorded as synthetic and not candidate bound",
+      "emitted_plan": "integer version and unique keys, read unchanged by the T199 decoder"
+    },
+    "conservative_in_all_tested_cases": true
+  },
+  "limitations": [
+    "Tests skip on a plain checkout of main until the two published commits are fetched.",
+    "Result documents are the published T199 example rebound to real T214 check IDs and fingerprints. T214 publishes no result or decision fixture and consumes no decision.",
+    "The pinned adapter plan has no exclusions and no SHA-256 object IDs.",
+    "No trust provider exists on either side, so ready and authenticated blocked outcomes across the boundary were not reachable.",
+    "The decoder gap is reported, not fixed. A caller that passes plainly parsed documents to the published evaluate bypasses both checks.",
+    "The T214 compare and preflight readers handle local snapshot files outside Verification v1 and were not exercised.",
+    "Published T214 modules were imported only to call the shadow request reader with Git access stubbed. No planner, recipe or project command ran.",
+    "Observation only. Nothing here approves, clears or replaces existing CI and review."
+  ]
+}
