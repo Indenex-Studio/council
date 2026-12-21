@@ -54,6 +54,8 @@ fn enforce(st:&AppState,t:&Thread,head:&str,review:&Item)->Result<()> {
 }
 
 async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
+    // A read-only cloud worker's branch is never published (a cloud reviewer can push to it).
+    ensure!(!(t.profile == "read_only" && t.cloud), "Read-only cloud workers are never published");
     let (commit, review, signoff) = evidence(st, sink, t).await?;
     let repo = st
         .store
