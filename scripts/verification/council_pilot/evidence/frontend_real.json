@@ -1,0 +1,541 @@
+{
+  "schema": "council-pilot/frontend-evidence-real/1",
+  "observation_only": true,
+  "authority": "none",
+  "date": "2026-12-21",
+  "supplements": "evidence/frontend.json (kept unchanged; its cache-only results still stand for that run)",
+  "source": {
+    "repository": "Indenex-Studio/council",
+    "commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+    "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+    "helper_commit": "66d3beda25d084c03da2ef73aa2071290cff01c6",
+    "npm_scripts": {
+      "test": "vitest run",
+      "check": "svelte-check --tsconfig ./tsconfig.json"
+    }
+  },
+  "environment": {
+    "kind": "cloud worker container, Linux",
+    "node": "v22.23.5",
+    "npm": "10.9.9",
+    "python": "3.13.18",
+    "tool_versions": {
+      "vitest": "5.1.2",
+      "svelte-check": "4.8.1",
+      "typescript": "5.9.3",
+      "svelte": "5.61.1",
+      "vite": "8.4.4",
+      "jsdom": "31.3.0"
+    }
+  },
+  "setup": {
+    "where": "fresh disposable git-archive copy of the pinned commit, deleted afterwards",
+    "command": {
+      "argv": [
+        "npm",
+        "ci",
+        "--no-audit",
+        "--no-fund"
+      ],
+      "exit_code": 0,
+      "wall_seconds": 6.46,
+      "classification": "setup_ok",
+      "packages_added": 162,
+      "node_modules_size": "279M"
+    },
+    "lockfile_sha256_unchanged": true,
+    "network": "The registry was reached through the environment's existing network policy; no request was denied, nothing was retried or overridden.",
+    "timed_separately_from_tests": true
+  },
+  "npm_commands_in_copy": {
+    "isolation": "Run with a minimal environment (PATH, HOME in the disposable area, CI=1, NO_COLOR=1, npm_config_offline=true) and no proxy variables. Network isolation was not otherwise enforced or measured.",
+    "baseline": [
+      {
+        "argv": [
+          "npm",
+          "test"
+        ],
+        "exit_code": 0,
+        "wall_seconds": 18.75,
+        "classification": "passed",
+        "counts": {
+          "test_files": {
+            "passed": 27,
+            "failed": 0
+          },
+          "tests": {
+            "passed": 490,
+            "failed": 0
+          }
+        }
+      },
+      {
+        "argv": [
+          "npm",
+          "run",
+          "check"
+        ],
+        "exit_code": 0,
+        "wall_seconds": 9.13,
+        "classification": "passed",
+        "counts": {
+          "errors": 0,
+          "warnings": 0
+        }
+      }
+    ],
+    "ts_error_injected": {
+      "injection": "src/lib/council_pilot_injected.ts assigns a string to a number",
+      "commands": [
+        {
+          "argv": [
+            "npm",
+            "run",
+            "check"
+          ],
+          "exit_code": 1,
+          "wall_seconds": 8.8,
+          "classification": "caught",
+          "counts": {
+            "errors": 1,
+            "warnings": 0,
+            "files_with_problems": 1
+          },
+          "evidence_line": "Error: Type 'string' is not assignable to type 'number'."
+        },
+        {
+          "argv": [
+            "npm",
+            "test"
+          ],
+          "exit_code": 0,
+          "wall_seconds": 16.35,
+          "classification": "not_detected_as_expected",
+          "counts": {
+            "test_files": {
+              "passed": 27,
+              "failed": 0
+            },
+            "tests": {
+              "passed": 490,
+              "failed": 0
+            }
+          },
+          "note": "vitest does not type-check; only the check command sees this defect."
+        }
+      ]
+    },
+    "test_failure_injected": {
+      "injection": "src/lib/council_pilot_injected.test.ts asserts 1 + 1 is 3",
+      "commands": [
+        {
+          "argv": [
+            "npm",
+            "test"
+          ],
+          "exit_code": 1,
+          "wall_seconds": 16.5,
+          "classification": "caught",
+          "counts": {
+            "test_files": {
+              "passed": 27,
+              "failed": 1
+            },
+            "tests": {
+              "passed": 490,
+              "failed": 1
+            }
+          },
+          "evidence_line": "FAIL  src/lib/council_pilot_injected.test.ts > council_pilot_injected failure"
+        },
+        {
+          "argv": [
+            "npm",
+            "run",
+            "check"
+          ],
+          "exit_code": 0,
+          "wall_seconds": 8.54,
+          "classification": "not_detected_as_expected",
+          "counts": {
+            "errors": 0,
+            "warnings": 0
+          },
+          "note": "The injected test is type-correct; only the test command sees this defect."
+        }
+      ]
+    },
+    "after_removing_injections": [
+      {
+        "argv": [
+          "npm",
+          "test"
+        ],
+        "exit_code": 0,
+        "wall_seconds": 16.0,
+        "classification": "passed",
+        "counts": {
+          "test_files": {
+            "passed": 27,
+            "failed": 0
+          },
+          "tests": {
+            "passed": 490,
+            "failed": 0
+          }
+        }
+      },
+      {
+        "argv": [
+          "npm",
+          "run",
+          "check"
+        ],
+        "exit_code": 0,
+        "wall_seconds": 9.61,
+        "classification": "passed",
+        "counts": {
+          "errors": 0,
+          "warnings": 0
+        }
+      }
+    ]
+  },
+  "helper": {
+    "argv": [
+      "python3",
+      "-IB",
+      "scripts/verification/council_pilot/frontend_cases.py",
+      "--repo",
+      ".",
+      "--commit",
+      "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+      "--node-modules",
+      "<disposable copy>/node_modules",
+      "--scratch",
+      "<disposable area>",
+      "--timeout",
+      "300"
+    ],
+    "exit_code": 0,
+    "leftover_snapshots": 0,
+    "report": {
+      "schema": "council-pilot/frontend-cases/1",
+      "observation_only": true,
+      "authority": "none",
+      "commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+      "timeout_seconds_per_command": 300,
+      "cases": [
+        {
+          "case": "baseline",
+          "detector": null,
+          "commands": [
+            {
+              "name": "test",
+              "npm_script": "vitest run",
+              "argv": [
+                "node",
+                "node_modules/vitest/<bin>",
+                "run"
+              ],
+              "wall_seconds": 19.541,
+              "exit_code": 0,
+              "counts": {
+                "files": {
+                  "passed": 27,
+                  "failed": 0,
+                  "skipped": 0,
+                  "total": 27
+                },
+                "tests": {
+                  "passed": 490,
+                  "failed": 0,
+                  "skipped": 0,
+                  "total": 490
+                }
+              },
+              "mentions_injection": false,
+              "output_tail": [
+                " \u2713 src/lib/cacheSwitch.mounted.test.ts (1 test) 1066ms",
+                "   \u2713 reuses project and worker rows through zero-row validation without sharing drafts 1064ms",
+                " \u2713 src/lib/dashboardLayout.test.ts (4 tests) 5ms",
+                " \u2713 src/lib/projectDrafts.test.ts (2 tests) 12ms",
+                " \u2713 src/lib/markdown.test.ts (4 tests) 55ms",
+                " \u2713 src/lib/subscription.remote.test.ts (1 test) 33ms",
+                " \u2713 src/lib/csv.test.ts (3 tests) 16ms",
+                " \u2713 src/lib/optimization/SettingsPanel.remote.test.ts (1 test) 46ms",
+                " \u2713 src/lib/holds.remote.test.ts (1 test) 14ms",
+                " Test Files  27 passed (27)",
+                "      Tests  490 passed (490)",
+                "   Start at  09:01:07",
+                "   Duration  18.74s (tests 53%, environment 22%, transform 19%, import 6%)",
+                "    Isolate  27 workers spawned \u00b7 ~539ms startup each (spawn + environment, per file)",
+                "             at least ~4.31s faster with isolate: false \u2014 reuses workers across files instead of one per file"
+              ],
+              "status": "passed"
+            },
+            {
+              "name": "check",
+              "npm_script": "svelte-check --tsconfig ./tsconfig.json",
+              "argv": [
+                "node",
+                "node_modules/svelte-check/<bin>",
+                "--tsconfig",
+                "./tsconfig.json"
+              ],
+              "wall_seconds": 9.42,
+              "exit_code": 0,
+              "counts": {
+                "errors": 0,
+                "warnings": 0,
+                "files_with_problems": 0
+              },
+              "mentions_injection": false,
+              "output_tail": [
+                "Loading svelte-check in workspace: <snapshot>",
+                "Getting Svelte diagnostics...",
+                "svelte-check found 0 errors and 0 warnings"
+              ],
+              "status": "passed"
+            }
+          ],
+          "dependency_versions": {
+            "vitest": "5.1.2",
+            "svelte-check": "4.8.1",
+            "typescript": "5.9.3",
+            "svelte": "5.61.1",
+            "vite": "8.4.4",
+            "jsdom": "31.3.0"
+          },
+          "setup_seconds": 0.121,
+          "verdict": "clean",
+          "cleanup_seconds": 0.01,
+          "cleaned_up": true,
+          "total_seconds": 29.095
+        },
+        {
+          "case": "ts_error",
+          "detector": "check",
+          "commands": [
+            {
+              "name": "test",
+              "npm_script": "vitest run",
+              "argv": [
+                "node",
+                "node_modules/vitest/<bin>",
+                "run"
+              ],
+              "wall_seconds": 19.448,
+              "exit_code": 0,
+              "counts": {
+                "files": {
+                  "passed": 27,
+                  "failed": 0,
+                  "skipped": 0,
+                  "total": 27
+                },
+                "tests": {
+                  "passed": 490,
+                  "failed": 0,
+                  "skipped": 0,
+                  "total": 490
+                }
+              },
+              "mentions_injection": false,
+              "output_tail": [
+                " \u2713 src/lib/optimization/SettingsPanel.remote.test.ts (1 test) 39ms",
+                " \u2713 src/lib/csv.test.ts (3 tests) 13ms",
+                " \u2713 src/lib/subscription.remote.test.ts (1 test) 21ms",
+                " \u2713 src/lib/voice.test.ts (2 tests) 23ms",
+                " \u2713 src/lib/orchestration.test.ts (4 tests) 10ms",
+                " \u2713 src/lib/themes.test.ts (5 tests) 8ms",
+                " \u2713 src/lib/dashboardLayout.test.ts (4 tests) 6ms",
+                " \u2713 src/lib/holds.remote.test.ts (1 test) 16ms",
+                " \u2713 src/lib/projectDrafts.test.ts (2 tests) 12ms",
+                " Test Files  27 passed (27)",
+                "      Tests  490 passed (490)",
+                "   Start at  09:01:37",
+                "   Duration  18.58s (tests 52%, environment 22%, transform 19%, import 6%)",
+                "    Isolate  27 workers spawned \u00b7 ~538ms startup each (spawn + environment, per file)",
+                "             at least ~4.31s faster with isolate: false \u2014 reuses workers across files instead of one per file"
+              ],
+              "status": "passed"
+            },
+            {
+              "name": "check",
+              "npm_script": "svelte-check --tsconfig ./tsconfig.json",
+              "argv": [
+                "node",
+                "node_modules/svelte-check/<bin>",
+                "--tsconfig",
+                "./tsconfig.json"
+              ],
+              "wall_seconds": 8.911,
+              "exit_code": 1,
+              "counts": {
+                "errors": 1,
+                "warnings": 0,
+                "files_with_problems": 1
+              },
+              "mentions_injection": true,
+              "output_tail": [
+                "Loading svelte-check in workspace: <snapshot>",
+                "Getting Svelte diagnostics...",
+                "<snapshot>/src/lib/council_pilot_injected.ts:1:14",
+                "Error: Type 'string' is not assignable to type 'number'. ",
+                "export const councilPilotInjected: number = \"council_pilot_injected\";",
+                "====================================",
+                "svelte-check found 1 error and 0 warnings in 1 file"
+              ],
+              "status": "failed"
+            }
+          ],
+          "dependency_versions": {
+            "vitest": "5.1.2",
+            "svelte-check": "4.8.1",
+            "typescript": "5.9.3",
+            "svelte": "5.61.1",
+            "vite": "8.4.4",
+            "jsdom": "31.3.0"
+          },
+          "injected_file": "src/lib/council_pilot_injected.ts",
+          "setup_seconds": 0.119,
+          "verdict": "caught",
+          "cleanup_seconds": 0.009,
+          "cleaned_up": true,
+          "total_seconds": 28.489
+        },
+        {
+          "case": "test_failure",
+          "detector": "test",
+          "commands": [
+            {
+              "name": "test",
+              "npm_script": "vitest run",
+              "argv": [
+                "node",
+                "node_modules/vitest/<bin>",
+                "run"
+              ],
+              "wall_seconds": 18.687,
+              "exit_code": 1,
+              "counts": {
+                "files": {
+                  "passed": 27,
+                  "failed": 1,
+                  "skipped": 0,
+                  "total": 28
+                },
+                "tests": {
+                  "passed": 490,
+                  "failed": 1,
+                  "skipped": 0,
+                  "total": 491
+                }
+              },
+              "mentions_injection": true,
+              "output_tail": [
+                "+ 2",
+                " \u276f src/lib/council_pilot_injected.test.ts:4:17",
+                "      2|",
+                "      3| test(\"council_pilot_injected failure\", () => {",
+                "      4|   expect(1 + 1).toBe(3);",
+                "       |                 ^",
+                "      5| });",
+                "      6|",
+                "\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af\u23af[1/1]\u23af",
+                " Test Files  1 failed | 27 passed (28)",
+                "      Tests  1 failed | 490 passed (491)",
+                "   Start at  09:02:05",
+                "   Duration  17.87s (tests 53%, environment 21%, transform 19%, import 6%)",
+                "    Isolate  28 workers spawned \u00b7 ~482ms startup each (spawn + environment, per file)",
+                "             at least ~4.02s faster with isolate: false \u2014 reuses workers across files instead of one per file"
+              ],
+              "status": "failed"
+            },
+            {
+              "name": "check",
+              "npm_script": "svelte-check --tsconfig ./tsconfig.json",
+              "argv": [
+                "node",
+                "node_modules/svelte-check/<bin>",
+                "--tsconfig",
+                "./tsconfig.json"
+              ],
+              "wall_seconds": 8.867,
+              "exit_code": 0,
+              "counts": {
+                "errors": 0,
+                "warnings": 0,
+                "files_with_problems": 0
+              },
+              "mentions_injection": false,
+              "output_tail": [
+                "Loading svelte-check in workspace: <snapshot>",
+                "Getting Svelte diagnostics...",
+                "svelte-check found 0 errors and 0 warnings"
+              ],
+              "status": "passed"
+            }
+          ],
+          "dependency_versions": {
+            "vitest": "5.1.2",
+            "svelte-check": "4.8.1",
+            "typescript": "5.9.3",
+            "svelte": "5.61.1",
+            "vite": "8.4.4",
+            "jsdom": "31.3.0"
+          },
+          "injected_file": "src/lib/council_pilot_injected.test.ts",
+          "setup_seconds": 0.123,
+          "verdict": "caught",
+          "cleanup_seconds": 0.011,
+          "cleaned_up": true,
+          "total_seconds": 27.687
+        }
+      ],
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "summary": {
+        "clean": 1,
+        "caught": 2
+      },
+      "total_seconds": 85.278,
+      "exit_status": 0
+    }
+  },
+  "timing_summary_seconds": {
+    "dependency_setup_npm_ci": 6.46,
+    "helper_snapshot_setup_per_case": [
+      0.121,
+      0.119,
+      0.123
+    ],
+    "helper_per_case_total": [
+      29.095,
+      28.489,
+      27.687
+    ],
+    "helper_total_three_cases": 85.278,
+    "npm_test_range": [
+      16.0,
+      18.75
+    ],
+    "npm_run_check_range": [
+      8.54,
+      9.61
+    ]
+  },
+  "findings": [
+    "Pinned main is green for the front end: 490 tests in 27 files pass and svelte-check reports 0 errors and 0 warnings.",
+    "Each command caught the defect of its own kind and not the other kind, through both npm and the helper.",
+    "The helper's parsing and classification match the real vitest 5.1.2 and svelte-check 4.8.1 output; its counts equal those from npm.",
+    "Neither command runs in .github/workflows/main.yml, so CI would not catch either injected defect today. Nothing was changed there."
+  ],
+  "limitations": [
+    "One run per command on one machine; wall times are single samples, not a benchmark.",
+    "The tools wrote their cache folders (.vite, .vite-temp) inside the linked node_modules, as predicted; that folder was disposable here.",
+    "Injected cases add new files only; they do not measure how well existing tests cover existing code.",
+    "No historical fixed front-end failure was replayed.",
+    "Results are observations. They change no CI job, approve nothing and justify skipping nothing."
+  ]
+}
