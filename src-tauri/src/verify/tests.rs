@@ -27,6 +27,9 @@ fn only_the_vocabulary_runs_and_heavy_work_is_classified() {
     assert_eq!(lane("npm run check").unwrap(), Lane::Light);
     assert_eq!(lane("npm run build").unwrap(), Lane::Heavy);
     assert_eq!(lane("python3 -m pytest -q").unwrap(), Lane::Light);
+    assert_eq!(lane("python3 -B -m unittest discover -s tests").unwrap(), Lane::Light);
+    assert_eq!(lane("python3 -B scripts/orchestration-offline.py").unwrap(), Lane::Heavy);
+    assert_eq!(lane("python tests/run.py --fast").unwrap(), Lane::Heavy);
     assert_eq!(lane("go test ./...").unwrap(), Lane::Heavy);
     for bad in [
         "cargo fmt",
@@ -42,6 +45,14 @@ fn only_the_vocabulary_runs_and_heavy_work_is_classified() {
         "npm run 'a b'",
         "rm -rf target",
         "bash -c true",
+        "python3 -c 'import os'",
+        "python3 -m pip install x",
+        "python3 -m http.server",
+        "python3",
+        "python3 -X importtime x.py",
+        "python3 /tmp/x.py",
+        "python3 ../other/x.py",
+        "python3 scripts/run",
         "git push",
         "go test \"-exec=sh -c x\" ./...",
         "go test -exec \"sh -c x\" ./...",

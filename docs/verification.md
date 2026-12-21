@@ -16,6 +16,26 @@ one machine.
 Workers verify their worktree or a commit. Reviewers, read-only sessions and the
 coordinator verify pinned commits only, never a session's folder.
 
+## Reviewers and the shell
+
+Reviews stay read-only in the user's checkout, whatever auto-approve says
+(Everything included). Council answers a reviewer's requests itself
+(`src-tauri/src/projects/review_gate.rs`):
+
+- Read-only commands (`git diff`, `git -C <repo> show`, `cat`, `rg`, …) run.
+- A build, test or lint that `verify` supports (`cargo test`, `npm test`,
+  `python3 -m pytest`, `python3 scripts/x.py`, also after `cd dir &&` or piped
+  into `tail`) is declined with a note telling the reviewer the exact `verify`
+  call to make instead, on the reviewed commit.
+- Edits, and commands that plainly change files, Git state or the system
+  (`rm`, `sed -i`, `git commit`/`add`/`checkout`/`reset`/`stash`/`fetch`,
+  redirects into files, `cargo fmt`, `npm install`, `xargs`, `env`, …), are
+  declined with a note.
+- Anything else (`python3 -c …`, `node script.mjs`, `make check`, other tools)
+  waits for the user's own answer on the approval card. Everything never
+  approves it and the coordinator can't answer it; an approval from the user
+  is honored.
+
 ## Rules
 
 - **Key.** sha256 over the key version, platform, project, git tree id, folder,
@@ -31,8 +51,8 @@ coordinator verify pinned commits only, never a session's folder.
   new run.
 - **No duplicates.** A request for a key already queued or running joins it.
 - **Lanes.** Heavy (cargo build/check/test/clippy/doc/nextest, go, npm build
-  scripts): one at a time (`COUNCIL_VERIFY_HEAVY`). Light (cargo fmt --check,
-  npm test/other scripts, pytest): three at a time (`COUNCIL_VERIFY_LIGHT`).
+  scripts, `python3 <script>.py` from the checkout): one at a time (`COUNCIL_VERIFY_HEAVY`). Light (cargo fmt --check,
+  npm test/other scripts, pytest, `python3 -m unittest`): three at a time (`COUNCIL_VERIFY_LIGHT`).
   When a slot frees, a waiting run on the same tree goes first, then one from
   the same project, then the oldest.
 - **Build folder.** Cargo runs of a project share

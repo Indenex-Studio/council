@@ -923,10 +923,12 @@ async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store:
     let task = format!(
         "Independently review worker {number} \"{title}\" (id {id}) at commit {head} on branch {branch}, against base {base}.\n\n\
          The repository is at {repo}. Inspect exactly this commit read-only, for example `git -C {repo} diff {base}...{head}` and `git -C {repo} show {head}`. \
-         Run read-only checks where they help. Do not change files.\n\n\
+         Do not change files. To build or test it, call Council's `verify` tool with commit \"{head}\" (e.g. command \"cargo test --lib\"): \
+         it runs in Council's own clean checkout of that commit. Shell commands that change files are refused in a review.\n\n\
          The worker's task was:\n{task}\n\n\
          When you are done, call record_review with id \"{id}\", expected_sha \"{head}\", passed true or false, and a summary of what you checked. \
          Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question. \
+         Never fail it only because a check couldn't run: run it through `verify` first, and if it still can't run, judge the work on what you could inspect and name the check you couldn't run in your summary. \
          For a failure, state exactly what must change.",
         number = t.number, title = t.title, id = t.id, task = t.task,
     );

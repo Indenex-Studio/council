@@ -35,17 +35,17 @@ pub fn routine(tool: &str, input: &Value, root: Option<&Path>) -> Option<String>
 }
 
 /// Codex asks for more than running the command: wider file access, or the network.
-fn asks_for_more(input: &Value) -> bool {
+pub(super) fn asks_for_more(input: &Value) -> bool {
     !input["additionalPermissions"].is_null() || !input["networkApprovalContext"].is_null()
 }
 
 /// Input to a terminal that's already running, not a command of its own.
-fn typed(input: &Value) -> bool {
+pub(super) fn typed(input: &Value) -> bool {
     input["kind"] == "writeStdin"
 }
 
 /// Codex reports `/usr/bin/bash -lc "<command>"`; look at the command inside.
-fn unwrap_shell(cmd: &str) -> String {
+pub(super) fn unwrap_shell(cmd: &str) -> String {
     let c = cmd.trim();
     for pre in ["/usr/bin/bash -lc ", "/bin/bash -lc ", "bash -lc ", "/usr/bin/bash -c ", "/bin/bash -c ", "bash -c ", "/bin/sh -c ", "sh -c "] {
         if let Some(rest) = c.strip_prefix(pre) {
@@ -89,7 +89,7 @@ const NEVER: &[&str] = &[
 const WRITERS: &[&str] = &["mv", "cp", "ln", "chmod", "touch", "mkdir", "tee", "install", "sed", "patch"];
 
 /// Second words that make an otherwise ordinary tool push, delete, fetch or install.
-fn bad_subcommand(prog: &str, args: &[&str]) -> bool {
+pub(super) fn bad_subcommand(prog: &str, args: &[&str]) -> bool {
     let a1 = args.first().copied().unwrap_or("");
     let has = |x: &str| args.contains(&x);
     // Git accepts shortened long options (`--forc`) and joined short ones (`-qf`).
@@ -122,7 +122,7 @@ fn bad_subcommand(prog: &str, args: &[&str]) -> bool {
 }
 
 /// `find` options that run something, delete or write a file.
-const FIND_ACTS: &[&str] = &["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"];
+pub(super) const FIND_ACTS: &[&str] = &["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"];
 
 /// The first look: plain text, quotes ignored, so a quoted `; rm x` is refused too. `commands_ok` then reads
 /// the command properly; both must agree.
@@ -270,7 +270,7 @@ fn simple_commands(c: &str) -> Option<Vec<Simple>> {
     Some(r.done)
 }
 
-fn is_assignment(w: &str) -> bool {
+pub(super) fn is_assignment(w: &str) -> bool {
     w.split_once('=').is_some_and(|(k, _)| {
         let k = k.strip_suffix('+').unwrap_or(k);
         !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -287,7 +287,7 @@ fn climbs(w: &str) -> bool {
 }
 
 /// Short options, possibly joined (`-rn`), that include one of these letters.
-fn joined(args: &[&str], letters: &str) -> bool {
+pub(super) fn joined(args: &[&str], letters: &str) -> bool {
     args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(|c| letters.contains(c)))
 }
 
@@ -742,7 +742,7 @@ pub fn auto_decision(mode: &str, coordinator: bool, delegates: bool, tool: &str,
 
 /// Simple commands (as words, quotes removed) split on unquoted `;`, `|`, `&&`, `||` and new lines.
 /// None for a lone `&` (backgrounding) or an unclosed quote.
-fn split_unquoted(c: &str) -> Option<Vec<Vec<String>>> {
+pub(super) fn split_unquoted(c: &str) -> Option<Vec<Vec<String>>> {
     let mut cmds = vec![];
     let mut words: Vec<String> = vec![];
     let mut w = String::new();
@@ -865,7 +865,7 @@ fn is_read_only(cmd: &str) -> bool {
 }
 
 /// Does this program, with these arguments, only read?
-fn only_reads(prog: &str, args: &[&str]) -> bool {
+pub(super) fn only_reads(prog: &str, args: &[&str]) -> bool {
     match prog {
         "git" if args.iter().any(|a| a.starts_with("--ou") || (args[0] == "grep" && (joined(&[*a], "O") || a.starts_with("--op")))) => false,
         "git" => matches!(args.first().copied().unwrap_or(""), "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "blame" | "grep" | "describe" | "shortlog" | "cat-file" | "merge-base" | "rev-list" | "name-rev")

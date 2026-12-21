@@ -132,12 +132,24 @@ pub fn classify(argv: &[String]) -> Result<Lane> {
             // A bundle build compiles everything; treat it like a compiler.
             Ok(if script.contains("build") || script.contains("tauri") { Lane::Heavy } else { Lane::Light })
         }
-        ["pytest", ..] | ["python" | "python3", "-m", "pytest", ..] => Ok(Lane::Light),
+        ["pytest", ..] => Ok(Lane::Light),
+        ["python" | "python3", ..] => python(&words[1..]),
         ["go", "test" | "build" | "vet", ..] => Ok(Lane::Heavy),
         [prog, ..] => bail!(
-            "Council doesn't run `{prog}` as verification. Supported: cargo build/check/test/clippy/doc/nextest, cargo fmt --check, npm/pnpm/yarn test or run <script>, pytest, go test/build/vet"
+            "Council doesn't run `{prog}` as verification. Supported: cargo build/check/test/clippy/doc/nextest, cargo fmt --check, npm/pnpm/yarn test or run <script>, pytest, python3 -m unittest, python3 <script>.py, go test/build/vet"
         ),
         [] => bail!("`command` is empty"),
+    }
+}
+
+/// `python3 [-B -u -I -E -s -O] -m pytest|unittest …` (light) or `python3 [options] <script>.py …`, a
+/// script in the checkout (heavy: such scripts often build). Never `-c` code or other modules.
+fn python(args: &[&str]) -> Result<Lane> {
+    let start = args.iter().position(|a| !matches!(*a, "-B" | "-u" | "-I" | "-E" | "-s" | "-O" | "-OO" | "-b")).unwrap_or(args.len());
+    match &args[start..] {
+        ["-m", "pytest" | "unittest", ..] => Ok(Lane::Light),
+        [script, ..] if !script.starts_with('-') && script.ends_with(".py") && script.len() <= 256 => Ok(Lane::Heavy),
+        _ => bail!("Council runs Python as `python3 -m pytest`, `python3 -m unittest` or `python3 <script>.py` from the checkout, nothing else"),
     }
 }
 

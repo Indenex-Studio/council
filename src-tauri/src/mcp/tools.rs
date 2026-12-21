@@ -717,6 +717,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             let allow = args["allow"].as_bool().context("`allow` is required")?;
             let it = st.store.item(s(args, "request")?).ok().filter(|i| i.thread_id == t.id && i.kind == "approval").context("No such request for that worker")?;
+            if projects::worker::is_review(&t) {
+                bail!("Only the user answers a review's requests: reviews stay read-only, so Council settles reads, builds, tests and changes itself and leaves the rest to the user");
+            }
             if it.status.as_deref() != Some("open") {
                 bail!("That request was already answered");
             }
