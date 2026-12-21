@@ -20,9 +20,9 @@ const STATUS: (keyof Tokens)[] = ["ok", "warn", "bad", "accent", "claude", "code
 const SYNTAX: (keyof Tokens)[] = ["syn-keyword", "syn-string", "syn-number", "syn-title", "syn-type", "muted", "text"];
 
 describe("themes", () => {
-  it("has a hundred themes with unique ids", () => {
-    expect(new Set(THEMES.map((t) => t.id)).size).toBe(THEMES.length);
-    expect(THEMES.length).toBe(100);
+  it("ships only the two approved themes", () => {
+    expect(THEMES.map((t) => [t.id, t.dark])).toEqual([["navy", true], ["paper", false]]);
+    expect([DEFAULT_DARK, DEFAULT_LIGHT]).toEqual(["navy", "paper"]);
   });
 
   for (const t of THEMES) {
@@ -51,14 +51,34 @@ describe("themes", () => {
     });
   }
 
-  it("follows the OS between the chosen pair, and keeps old values working", () => {
-    const c = { theme: "system", theme_light: "mint", theme_dark: "forest" };
-    expect(resolveTheme(c, false).id).toBe("mint");
-    expect(resolveTheme(c, true).id).toBe("forest");
-    expect(resolveTheme({ ...c, theme: "dark" }, false).id).toBe("forest");
-    expect(resolveTheme({ ...c, theme: "light" }, true).id).toBe("mint");
-    expect(resolveTheme({ ...c, theme: "neon" }, false).id).toBe("neon");
+  it("follows the OS between the pair, and keeps old values working", () => {
+    const c = { theme: "system", theme_light: "paper", theme_dark: "navy" };
+    expect(resolveTheme(c, false).id).toBe("paper");
+    expect(resolveTheme(c, true).id).toBe("navy");
+    expect(resolveTheme({ ...c, theme: "dark" }, false).id).toBe("navy");
+    expect(resolveTheme({ ...c, theme: "light" }, true).id).toBe("paper");
+    expect(resolveTheme({ ...c, theme: "navy" }, false).id).toBe("navy");
+    expect(resolveTheme({ ...c, theme: "paper" }, true).id).toBe("paper");
     expect(resolveTheme({ theme: "system" }, true).id).toBe(DEFAULT_DARK);
     expect(resolveTheme({ theme: "nope" }, false).id).toBe(DEFAULT_LIGHT);
+  });
+
+  it("shows the approved theme of the same brightness for a removed one", () => {
+    // One fixed theme: removed dark themes show Deep navy, removed light ones Paper, whatever the OS.
+    for (const id of ["forest", "oled", "hc-dark", "neon", "obsidian", "arcade"]) {
+      expect(resolveTheme({ theme: id }, false).id, id).toBe("navy");
+    }
+    for (const id of ["mint", "sand", "hc-light", "citrus", "snow", "mango"]) {
+      expect(resolveTheme({ theme: id }, true).id, id).toBe("paper");
+    }
+    // Following the system with a removed pair falls back slot by slot.
+    const c = { theme: "system", theme_light: "mint", theme_dark: "forest" };
+    expect(resolveTheme(c, false).id).toBe("paper");
+    expect(resolveTheme(c, true).id).toBe("navy");
+    expect(resolveTheme({ ...c, theme: "light" }, true).id).toBe("paper");
+    expect(resolveTheme({ ...c, theme: "dark" }, false).id).toBe("navy");
+    // A slot never shows a theme of the wrong brightness.
+    expect(resolveTheme({ theme: "system", theme_light: "navy", theme_dark: "paper" }, false).id).toBe("paper");
+    expect(resolveTheme({ theme: "system", theme_light: "navy", theme_dark: "paper" }, true).id).toBe("navy");
   });
 });
