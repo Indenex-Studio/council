@@ -1,0 +1,242 @@
+"""Meter cold and warm preflight: elapsed time, CPU time, work and bytes, kept apart.
+
+benchmark.py and benchmark_scratch.py report wall time alone. This reuses their
+synthetic fixtures and adds the CPU the process tree really spent. Every value
+is either measured or listed under "unavailable" with a reason. Nothing is
+estimated, and no saving is derived: the fixtures are opaque stand-ins in RAM.
+
+CPU is the sum of two kernel counters that never overlap.
+  cpu_self_ns      this process, all threads (CLOCK_PROCESS_CPUTIME_ID)
+  cpu_children_ns  descendants that ended and were waited for (RUSAGE_CHILDREN)
+The kernel moves a child's time into the second counter once, when it is
+reaped, and never into the first. A phase with a child still running or not yet
+reaped therefore has an incomplete total, reported as unavailable, not as zero.
+"""
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+from statistics import median
+import tempfile
+import time
+
+from benchmark import fixture
+from benchmark_scratch import ScratchFixture
+import preflight
+
+TIMES = ("elapsed_ns", "cpu_self_ns", "cpu_children_ns", "cpu_total_ns", "read_syscall_bytes")
+WORK = ("verified_bytes", "reused_bytes", "references", "unique")
+PHASES = ("cold", "warm")
+NOTE = ("Synthetic stand-in archives in RAM. cold is the first request of a fresh "
+        "in-process Batch, warm the next one. Fixture and workspace setup is outside "
+        "both. These numbers describe this run only and show no saving.")
+
+
+class Unavailable(Exception):
+    """A counter this host cannot supply. The argument is a short stable reason."""
+
+
+def elapsed_ns():
+    return time.perf_counter_ns()
+
+
+def cpu_self_ns():
+    try:
+        return time.clock_gettime_ns(time.CLOCK_PROCESS_CPUTIME_ID)
+    except (AttributeError, OSError):
+        raise Unavailable("no_process_cpu_clock") from None
+
+
+def cpu_children_ns():
+    try:
+        import resource
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    except (ImportError, AttributeError, OSError):
+        raise Unavailable("no_children_rusage") from None
+    # The kernel reports whole microseconds. Round each back before adding.
+    return (round(usage.ru_utime * 1e6) + round(usage.ru_stime * 1e6)) * 1000
+
+
+def children_outstanding():
+    """True while any child is running or unreaped. Looks without reaping."""
+    try:
+        os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return False
+    except (AttributeError, OSError):
+        raise Unavailable("no_child_inspection") from None
+    return True
+
+
+def read_syscall_bytes():
+    """Bytes requested through read calls by this process and its reaped children."""
+    try:
+        with open("/proc/self/io", "rb") as stream:
+            fields = dict(line.split(b": ") for line in stream.read().splitlines())
+        return int(fields[b"rchar"])
+    except (OSError, KeyError, ValueError):
+        raise Unavailable("no_process_io_counter") from None
+
+
+def adopt_orphans():
+    """Ask Linux to reparent orphaned descendants here, so they stay visible."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    except (ImportError, OSError, AttributeError):
+        return False
+
+
+SOURCES = {"elapsed_ns": elapsed_ns, "cpu_self_ns": cpu_self_ns,
+           "cpu_children_ns": cpu_children_ns, "read_syscall_bytes": read_syscall_bytes,
+           "children_outstanding": children_outstanding}
+# Counters that also cover reaped children, so an unreaped one leaves them short.
+TREE = ("cpu_children_ns", "read_syscall_bytes")
+
+
+class Meter:
+    """Take each counter before and after a phase. Sources can be replaced in tests."""
+
+    def __init__(self, **sources):
+        unknown = set(sources) - set(SOURCES)
+        if unknown:
+            raise TypeError("unknown source " + sorted(unknown)[0])
+        self._sources = {**SOURCES, **sources}
+
+    def _read(self):
+        values = {}
+        for name, source in self._sources.items():
+            try:
+                values[name] = source()
+            except Unavailable as error:
+                values[name] = error
+        return values
+
+    @contextmanager
+    def phase(self):
+        result = {}
+        before = self._read()
+        try:
+            yield result
+        finally:
+            after = self._read()  # Elapsed is read first, so the other reads add nothing.
+            result.update(self._difference(before, after))
+
+    @staticmethod
+    def _difference(before, after):
+        values, reasons = {}, {}
+        for name in TIMES[:3] + TIMES[4:]:
+            first, last = before[name], after[name]
+            failure = first if isinstance(first, Unavailable) else last
+            if isinstance(failure, Unavailable):
+                reasons[name] = str(failure)
+            elif last < first:
+                reasons[name] = "counter_went_backwards"
+            else:
+                values[name] = last - first
+        states = (before["children_outstanding"], after["children_outstanding"])
+        for name in TREE:
+            if name not in values:
+                continue
+            failure = next((s for s in states if isinstance(s, Unavailable)), None)
+            if failure is not None:
+                reasons[name] = str(failure)
+            elif any(states):
+                reasons[name] = "children_outstanding"
+            if name in reasons:
+                del values[name]
+        if "cpu_self_ns" in values and "cpu_children_ns" in values:
+            values["cpu_total_ns"] = values["cpu_self_ns"] + values["cpu_children_ns"]
+        else:
+            reasons["cpu_total_ns"] = "incomplete_cpu:" + ",".join(
+                n for n in ("cpu_self_ns", "cpu_children_ns") if n in reasons)
+        return {**{name: values.get(name) for name in TIMES}, "unavailable": reasons}
+
+
+def _standard(kind):
+    def build(root, size):
+        workspace, profile = fixture(root, kind, size)
+        return preflight.Batch, lambda run, phase: (workspace, profile)
+    return build
+
+
+def _scratch(root, size):
+    host = ScratchFixture(root, size)
+    return (lambda: preflight.Batch(scratch_root=host.scratch_root),
+            lambda run, phase: host.request(f"{phase}-{run}", compact=phase == "warm"))
+
+
+WORKLOADS = {"rust": ("rust", _standard("rust")), "npm": ("npm", _standard("npm")),
+             "scratch_rust": ("rust", _scratch)}
+
+
+def measure(root: Path, name, *, pairs=3, size=4096, meter=None):
+    """Run cold then warm requests in fresh batches and return every sample."""
+    meter = meter or Meter()
+    kind, build = WORKLOADS[name]
+    new_batch, request = build(root, size)
+    samples = {phase: [] for phase in PHASES}
+    for pair in range(pairs):
+        batch = new_batch()
+        for phase in PHASES:
+            arguments = request(pair, phase)
+            with meter.phase() as sample:
+                report = batch.prepare(kind, *arguments)
+            if not report["eligible"]:
+                raise RuntimeError(report.get("reason", "blocked"))
+            sample.update({key: report[key] for key in WORK}, counts=report["counts"])
+            # The label must describe the work done, or the sample means nothing.
+            total = sample["verified_bytes"] + sample["reused_bytes"]
+            if total == 0 or sample["reused_bytes" if phase == "cold" else "verified_bytes"]:
+                raise RuntimeError(f"{phase} request did unexpected work")
+            samples[phase].append(sample)
+    return {"fixture": "synthetic", "pairs": pairs, "archive_bytes_each": size,
+            "summary": {phase: summarize(samples[phase]) for phase in PHASES},
+            "samples": samples}
+
+
+def summarize(samples):
+    """Median of each counter, only where every sample measured it."""
+    summary, reasons = {}, {}
+    for name in TIMES:
+        values = [sample[name] for sample in samples]
+        if samples and None not in values:
+            summary["median_" + name] = int(median(values))
+        else:
+            summary["median_" + name] = None
+            missing = sorted({s["unavailable"][name] for s in samples if s[name] is None})
+            reasons["median_" + name] = "unavailable_samples:" + ",".join(missing or ["none"])
+    for name in WORK:
+        distinct = {sample[name] for sample in samples}
+        summary[name] = distinct.pop() if len(distinct) == 1 else None
+        if summary[name] is None:
+            reasons[name] = "samples_differ" if distinct else "unavailable_samples:none"
+    return {**summary, "samples": len(samples), "unavailable": reasons}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--workload", action="append", choices=sorted(WORKLOADS))
+    parser.add_argument("--pairs", type=int, default=3)
+    parser.add_argument("--size", type=int, default=4096, help="bytes per synthetic archive")
+    parser.add_argument("--dir", default="/dev/shm", help="parent of the private scratch area")
+    options = parser.parse_args(argv)
+    if options.pairs < 1 or options.size < 1:
+        parser.error("--pairs and --size must be positive")
+    orphans = adopt_orphans()
+    meter = Meter()
+    results = {}
+    with meter.phase() as run:
+        for name in options.workload or sorted(WORKLOADS):
+            with tempfile.TemporaryDirectory(dir=options.dir, prefix="overhead-") as directory:
+                results[name] = measure(Path(directory), name, pairs=options.pairs,
+                                        size=options.size, meter=meter)
+    print(json.dumps({"note": NOTE, "orphaned_descendants_visible": orphans,
+                      "whole_run_including_setup": run, "workloads": results},
+                     sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
