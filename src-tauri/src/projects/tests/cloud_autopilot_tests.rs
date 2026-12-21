@@ -167,6 +167,8 @@ async fn claude_cloud_worker_started_before_handoffs_gets_no_note() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cloud_handoffs_stay_off_with_the_setting() {
     let (d, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    // On by default since cloud first: turn it off, as the user can.
+    st.settings.write().unwrap().autonomous_handoffs = false;
     fs::write(d.path().join("head"), "c".repeat(40)).unwrap();
     fs::write(d.path().join("comparison"), "1").unwrap();
     completed_turn(&st, &t);
