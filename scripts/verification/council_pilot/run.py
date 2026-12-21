@@ -37,13 +37,16 @@ COMPONENTS = (("inputs", "affected"), ("evidence", "reusable"), ("comparison", "
 CASES = ("cold", "repeat", "unrelated_change", "relevant", "dirty", "expired", "fail")
 LANES = ("baseline", "candidate")
 
-# The checks. `needs` names things that must already be present; nothing is ever installed.
+# The checks. `needs` names dependency files that must already be present (nothing is ever
+# installed); their contents are part of the recipe's toolchain identity.
 RECIPES = {
     "rust": {
         "dir": "src-tauri", "argv": ["cargo", "test", "--lib"], "timeout_s": 2700,
         "tools": {"cargo": ["cargo", "-V"], "rustc": ["rustc", "-vV"]},
         "preflight": ["cargo", "metadata", "--offline", "--format-version", "1"],
-        "preflight_missing": "cargo_dependencies", "needs": [],
+        "preflight_missing": "cargo_dependencies",
+        # src-tauri embeds this file with include_str!, so it is a build input of the Rust tests.
+        "needs": ["node_modules/mermaid/dist/mermaid.min.js"],
         "pass_evidence": r"^test result: ok\.", "fail_evidence": r"^test result: FAILED\.",
     },
     "frontend": {
@@ -64,6 +67,8 @@ RECIPES = {
                  "scripts/verification/environment", "-p", "test_*.py"],
         "tools": {"python3": ["python3", "--version"]}, "needs": [],
         "pass_evidence": r"^OK\b", "fail_evidence": r"^FAILED \(",
+        # A test module that could not even be imported says nothing about the code under test.
+        "inconclusive_evidence": r"unittest\.loader\._FailedTest|^ImportError: Failed to import test module",
     },
 }
 
@@ -249,7 +254,7 @@ class Pilot:
         self.source_label = source_label
         self.run_id = os.urandom(16).hex()
         self.rows, self.details, self.fixtures, self.log_n = [], [], {}, 0
-        self.marker = None
+        self.marker, self.toolchains = None, {lane: {} for lane in LANES}
         passed = {k: os.environ[k] for k in PASSED_ENV if k in os.environ}
         self.env = {**passed, **FIXED_ENV}
         self.git_env = {**{k: v for k, v in passed.items() if k in ("PATH", "HOME")},
@@ -307,12 +312,34 @@ class Pilot:
             if cache[key] is None:
                 return None
             parts.append([tool, cache[key]])
-        if any(need.startswith("node_modules") for need in self.table[recipe]["needs"]):
-            lock = self.ws(lane) / "node_modules" / ".package-lock.json"
-            if not lock.is_file():
+        for need in self.table[recipe]["needs"]:
+            path = (self.ws(lane) / need).resolve()
+            if not path.is_file():
                 return None
-            parts.append(["node_modules", sha256_file(lock)])
+            parts.append([need, sha256_file(path)])
         return digest(parts)
+
+    def ready(self, lane: str, recipe: str):
+        """Why the recipe can't run in this lane right now, or None. Checked before every run and
+        before and after every reuse decision."""
+        spec = self.table[recipe]
+        for argv in list(spec["tools"].values()) + [spec["argv"]]:
+            if not shutil.which(argv[0], path=self.env.get("PATH")):
+                return f"missing_runtime:{argv[0]}"
+        for need in spec["needs"]:
+            if not (self.ws(lane) / need).resolve().is_file():
+                return f"missing_runtime:{need}"
+        if not (self.ws(lane) / spec["dir"]).is_dir():
+            return "missing_folder"
+        return None
+
+    def lane_env(self, lane: str) -> dict:
+        """Each lane writes its build output, npm cache and temporary files in its own folders."""
+        folders = {key: self.work / "cache" / lane / name for key, name in
+                   (("CARGO_TARGET_DIR", "target"), ("npm_config_cache", "npm"), ("TMPDIR", "tmp"))}
+        for folder in folders.values():
+            folder.mkdir(parents=True, exist_ok=True)
+        return {**self.env, **{key: str(folder) for key, folder in folders.items()}}
 
     def facts(self, recipe: str, lane: str, revision: str, ttl_ms: int, cache: dict) -> dict:
         return {"recipe": recipe, "revision": revision,
@@ -340,7 +367,7 @@ class Pilot:
             raise SetupError(f"unknown recipe: {unknown[0]}")
         if self.node_modules is None and (top / "node_modules").is_dir():
             self.node_modules = top / "node_modules"
-        for sub in ("ws", "index", "logs", "target"):
+        for sub in ("ws", "index", "logs", "cache", "deps"):
             (self.work / sub).mkdir(parents=True, exist_ok=True)
         for lane in LANES:
             done = subprocess.run(["git", "clone", "--quiet", "--no-checkout", "--no-tags",
@@ -357,6 +384,14 @@ class Pilot:
                     raise SetupError("the pinned revision is not available to the workspace")
             with open(self.ws(lane) / ".git" / "info" / "exclude", "a") as fh:
                 fh.write("/node_modules\n")
+        if self.node_modules is not None:
+            # A private copy per lane: tools write caches into node_modules, and one lane must
+            # never see what the other wrote. The source folder is only read.
+            for lane in LANES:
+                try:
+                    shutil.copytree(self.node_modules, self.work / "deps" / lane / "node_modules", symlinks=True)
+                except (OSError, shutil.Error):
+                    raise SetupError("could not copy node_modules for the lanes")
         self.base_tree = self.git("baseline", "rev-parse", f"{self.base}^{{tree}}")
         self.components, self.problems, self.component_hashes = load_components(self.modules_dir)
 
@@ -392,7 +427,7 @@ class Pilot:
         if self.node_modules is not None:
             link = self.ws(lane) / "node_modules"
             if not link.exists():
-                link.symlink_to(self.node_modules, target_is_directory=True)
+                link.symlink_to(self.work / "deps" / lane / "node_modules", target_is_directory=True)
 
     # ---- running one check ---------------------------------------------
 
@@ -409,16 +444,12 @@ class Pilot:
             out["ms"] = round((time.perf_counter_ns() - start) / 1e6)
             return out
 
-        cwd = self.ws(lane) / spec["dir"]
-        env = {**self.env, "CARGO_TARGET_DIR": str(self.work / "target" / lane)}
-        for argv in list(spec["tools"].values()) + [spec["argv"]]:
-            if not shutil.which(argv[0], path=env.get("PATH")):
-                return finish(f"missing_runtime:{argv[0]}")
-        for need in spec["needs"]:
-            if not (self.ws(lane) / need).exists():
-                return finish(f"missing_runtime:{need}")
-        if not cwd.is_dir():
-            return finish("missing_folder")
+        cwd, env = self.ws(lane) / spec["dir"], self.lane_env(lane)
+        missing = self.ready(lane, recipe)
+        if missing:
+            return finish(missing)
+        if self.toolchains[lane][recipe] is None:  # tools are there but could not be identified
+            return finish("uncertain:toolchain_unknown")
         self.log_n += 1
         log = self.work / "logs" / f"{self.log_n:04d}-{lane}-{recipe}.log"
         if spec.get("preflight"):
@@ -435,6 +466,8 @@ class Pilot:
         out["tests_ran"] = count_tests(text)
         if self.marker is not None:
             out["marker_seen"] = self.marker in text
+        if spec.get("inconclusive_evidence") and re.search(spec["inconclusive_evidence"], text, re.M):
+            return finish(f"inconclusive:load_error:exit_{code}")
         passed = re.search(spec["pass_evidence"], text, re.M) is not None
         failed = re.search(spec["fail_evidence"], text, re.M) is not None
         if code == 0 and passed and not failed:
@@ -486,8 +519,10 @@ class Pilot:
                 if recordable and clean and result["status"] == "pass":
                     head = self.git("baseline", "rev-parse", "HEAD")
                     done = self.now_ms()
-                    made.put({**self.facts(recipe, "baseline", head, ttl_ms, {}), "status": "pass",
-                              "completed_ms": done, "expires_ms": done + ttl_ms})
+                    facts = self.facts(recipe, "baseline", head, ttl_ms, {})
+                    if facts["toolchain"] is None or facts["toolchain"] != self.toolchains["baseline"][recipe]:
+                        raise Uncertain("toolchain_changed")
+                    made.put({**facts, "status": "pass", "completed_ms": done, "expires_ms": done + ttl_ms})
             except Uncertain as problem:
                 result["status"], result["reason"] = "unknown", f"uncertain:{problem}"
         return results
@@ -497,7 +532,6 @@ class Pilot:
             return self.tree_of(lane) != tree
         except Uncertain:
             return True
-        return results
 
     def candidate(self, tree: str, dirty: bool, ttl_ms: int, view: TrustedStore) -> dict:
         """Selects, reuses what every rule allows and runs the rest. Any doubt runs everything."""
@@ -550,8 +584,10 @@ class Pilot:
                         own_ms[recipe] = (time.perf_counter_ns() - began) / 1e6
                         continue
                     expected = self.facts(recipe, "candidate", self.base, ttl_ms, cache)
-                    now = self.now_ms()
-                    if self.components["evidence"](copy.deepcopy(expected), copy.deepcopy(record), now) is not True:
+                    now = self.now_ms()  # read after probing, so slow probes can't hide an expiry
+                    if self.ready("candidate", recipe) is not None:
+                        forced.append(f"uncertain:runtime:{recipe}")
+                    elif self.components["evidence"](copy.deepcopy(expected), copy.deepcopy(record), now) is not True:
                         forced.append(f"not_reusable:{recipe}")
                     elif not own_check(expected, record, now):
                         forced.append(f"evidence_disagreement:{recipe}")
@@ -582,27 +618,32 @@ class Pilot:
         for recipe in [r for r in self.recipes if r not in restore]:
             if not run(recipe) and restore:
                 run_everything_left("tree_changed_forces_all" if dirtied else "failure_forces_all")
-        restore_ms = 0
         if restore:
-            # All or nothing, judged at one instant after everything else ran: the tree is still the
-            # one selected on, and every record is still in the store, still fresh and still accepted.
-            began = time.perf_counter_ns()
+            # All or nothing, after everything else ran. Everything slow happens first (tree check,
+            # runtime check, probes); the clock is read last and every record judged at that instant.
+            began, attempted = time.perf_counter_ns(), list(restore)
             try:
-                now, fresh_cache = self.now_ms(), {}
+                fresh_cache = {}
                 valid = not self.changed("candidate", tree)
+                expected = {}
+                for recipe in attempted:
+                    valid = valid and self.ready("candidate", recipe) is None
+                    expected[recipe] = self.facts(recipe, "candidate", self.base, ttl_ms, fresh_cache)
+                now = self.now_ms()
                 for recipe, record in restore.items():
-                    expected = self.facts(recipe, "candidate", self.base, ttl_ms, fresh_cache)
-                    valid = (valid and view.get(recipe) == record and own_check(expected, record, now)
-                             and self.components["evidence"](copy.deepcopy(expected), copy.deepcopy(record), now) is True)
+                    valid = (valid and view.get(recipe) == record and own_check(expected[recipe], record, now)
+                             and self.components["evidence"](copy.deepcopy(expected[recipe]), copy.deepcopy(record), now) is True)
             except Exception:
                 valid = False
-            restore_ms = round((time.perf_counter_ns() - began) / 1e6)
+            spent = (time.perf_counter_ns() - began) / 1e6
+            for recipe in attempted:  # the attempt is paid for whether or not it succeeds
+                own_ms[recipe] += spent
             if not valid:
                 run_everything_left("restore_failed_forces_all")
         for recipe in restore:
             results[recipe] = {"status": "pass", "exit_code": None, "reason": None, "log_sha256": None,
                                "log_bytes": None, "tests_ran": None, "marker_seen": None, "reused": True,
-                               "tree_changed": False, "ms": restore_ms}
+                               "tree_changed": False, "ms": 0}
         for recipe, result in results.items():
             result.setdefault("reused", False)
             result["selection_ms"] = round(shared_ms + own_ms[recipe])
@@ -675,9 +716,9 @@ class Pilot:
             if len(trees) != 1 or (not dirty and trees != {self.git("baseline", "rev-parse", "HEAD^{tree}")}):
                 raise Uncertain("source_mismatch")
             tree, cache = trees.pop(), {}
-            for recipe in self.recipes:
-                if self.probe(recipe, "baseline", cache) != self.probe(recipe, "candidate", cache):
-                    raise Uncertain("toolchain_mismatch")
+            self.toolchains = {lane: {r: self.probe(r, lane, cache) for r in self.recipes} for lane in LANES}
+            if self.toolchains["baseline"] != self.toolchains["candidate"]:
+                raise Uncertain("toolchain_mismatch")
             lap("prepare_ms")
             for lane in order:
                 if lane == "baseline":
@@ -687,8 +728,10 @@ class Pilot:
                 lap(f"{lane}_lane_ms")
         except Uncertain as problem:
             lap("failed_after_ms")
+            store.clear()  # whatever went wrong, nothing proven earlier is trusted afterwards
             for recipe in self.recipes:
-                self.emit(label, head, recipe, None, None, {**info, "reason": f"uncertain:{problem}"})
+                self.emit(label, head, recipe, None, None,
+                          {**info, "reason": f"uncertain:{problem}", "evidence_invalidated": True})
             return
         ran = list(base.values()) + [r for r in cand["results"].values() if not r["reused"]]
         info["evidence_invalidated"] = any(r["status"] != "pass" or r.get("tree_changed") for r in ran)
@@ -721,12 +764,14 @@ class Pilot:
     # ---- the experiment -------------------------------------------------
 
     def run(self) -> dict:
+        if not self.recipes or not self.plan():
+            raise SetupError("nothing to run: the chosen recipes and cases give no pairs")
         self.setup()
         self.setup_ms = round((time.perf_counter_ns() - self.started) / 1e6)
         for trial in range(1, self.trials + 1):
             store = TrustedStore()  # every trial starts with no evidence
-            shutil.rmtree(self.work / "target", ignore_errors=True)
-            (self.work / "target").mkdir()
+            for lane in LANES:  # cold build output and caches every trial
+                shutil.rmtree(self.work / "cache" / lane, ignore_errors=True)
             for number, (case, target) in enumerate(self.plan()):
                 self.pair(trial, case, target, store, number)
         return self.report()
@@ -775,6 +820,10 @@ class Pilot:
             incomplete.add(assessment.get("reason") or "assessment")
         if any(not f["baseline_detected"] for f in failures):
             incomplete.add("deliberate_failure_not_detected_by_reference")
+        if any(not f["candidate_detected"] for f in failures):
+            incomplete.add("deliberate_failure_not_detected_by_candidate")
+        if not rows:
+            incomplete.add("no_rows")
         notes = []
         if self.identity_basis == "none":
             notes.append("no independently established producer and reviewer, so reuse was never allowed")

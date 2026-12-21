@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -25,6 +26,7 @@ FAILING = "import unittest\n\n\nclass P(unittest.TestCase):\n    def test_no(sel
 def recipe(folder, tool=PY):
     return {"dir": "", "timeout_s": 60, "needs": [], "tools": {"python": [tool, "--version"]},
             "pass_evidence": r"^OK\b", "fail_evidence": r"^FAILED \(",
+            "inconclusive_evidence": run.RECIPES["environment"]["inconclusive_evidence"],
             "argv": [tool, "-EsB", "-m", "unittest", "discover", "-s", folder, "-p", "test_*.py"]}
 
 
@@ -482,6 +484,169 @@ class Forcing(PilotCase):
         # After that failure no earlier pass may be reused: everything runs again.
         self.assertEqual(got[4:], [("repeat", "alpha", "pass", "pass", False), ("repeat", "flaky", "pass", "pass", False)])
         self.assertIn("no_trusted_evidence:flaky", report["details"][5]["forced"])
+
+    # ---- regressions for the independent review of 1e0044c ----
+
+    def deps(self, **files):
+        """A stand-in for an installed node_modules folder."""
+        folder = self.root / f"deps{self.count}" / "node_modules"
+        for name, text in files.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(text)
+        return folder
+
+    def after_pair(self, pilot, index, action):
+        real, seen = pilot.pair, []
+        def pair(*a):
+            if len(seen) == index:
+                action()
+            seen.append(1)
+            return real(*a)
+        pilot.pair = pair
+
+    def test_a_dependency_removed_after_the_cold_run_is_never_reused(self):
+        source = self.deps(**{".bin/vitest": "tool v1\n"})
+        table = {"alpha": {**recipe("a"), "needs": ["node_modules/.bin/vitest"]}, "beta": recipe("b")}
+        pilot = self.pilot(table=table, node_modules=source, cases=("cold", "repeat"), repeats=2)
+        def remove():
+            for lane in run.LANES:
+                (pilot.work / "deps" / lane / "node_modules" / ".bin" / "vitest").unlink()
+        self.after_pair(pilot, 1, remove)
+        report = pilot.run()
+        got = [(d["phase"], d["recipe"], r["baseline_status"], r["candidate_status"], r["reused"])
+               for r, d in zip(report["rows"], report["details"])]
+        self.assertEqual(got[:2], [("cold", "alpha", "pass", "pass", False), ("cold", "beta", "pass", "pass", False)])
+        # The program is gone: both sides are unknown, and nothing at all is reused, then or later.
+        self.assertEqual(got[2:], [("repeat", "alpha", "unknown", "unknown", False), ("repeat", "beta", "pass", "pass", False)] * 2)
+        self.assertEqual(report["details"][2]["baseline"]["reason"], "missing_runtime:node_modules/.bin/vitest")
+        self.assertEqual(report["summary"]["mismatched_rows"], [])
+        self.assertEqual(run.exit_code(report), 1)
+        self.assertEqual((source / ".bin" / "vitest").read_text(), "tool v1\n")  # the source is only read
+
+    def test_changed_dependency_contents_are_never_reused(self):
+        source = self.deps(**{"mermaid/dist/mermaid.min.js": "v1"})
+        table = {"alpha": {**recipe("a"), "needs": ["node_modules/mermaid/dist/mermaid.min.js"]}}
+        pilot = self.pilot(table=table, node_modules=source, cases=("cold", "repeat"), repeats=2)
+        def change():
+            for lane in run.LANES:
+                (pilot.work / "deps" / lane / "node_modules/mermaid/dist/mermaid.min.js").write_text("v2")
+        self.after_pair(pilot, 2, change)
+        report = pilot.run()
+        self.assertEqual([(r["baseline_status"], r["candidate_status"], r["reused"]) for r in report["rows"]],
+                         [("pass", "pass", False), ("pass", "pass", True), ("pass", "pass", False)])
+        self.assertEqual(report["details"][2]["forced"], ["not_reusable:alpha"])
+        self.assertEqual(run.RECIPES["rust"]["needs"], ["node_modules/mermaid/dist/mermaid.min.js"])
+
+    def test_lanes_get_private_dependency_copies_and_caches(self):
+        source = self.deps(**{".bin/vitest": "tool\n"})
+        code = ("import os, pathlib\n"
+                "pathlib.Path('node_modules/.cache-written').write_text(os.environ['TMPDIR'])\n"
+                "pathlib.Path(os.environ['npm_config_cache']).mkdir(parents=True, exist_ok=True)\nprint('OK')")
+        table = {"alpha": {**recipe("a"), "argv": [PY, "-c", code], "needs": ["node_modules/.bin/vitest"]}}
+        pilot = self.pilot(table=table, node_modules=source, cases=("cold",))
+        report = pilot.run()
+        self.assertEqual(report["rows"][0]["baseline_status"], "pass")
+        written = {lane: (pilot.work / "deps" / lane / "node_modules" / ".cache-written").read_text() for lane in run.LANES}
+        self.assertNotEqual(written["baseline"], written["candidate"])
+        for lane in run.LANES:
+            self.assertIn(f"/cache/{lane}/", written[lane] + "/")
+            self.assertTrue((pilot.work / "cache" / lane / "npm").is_dir())
+        self.assertFalse((source / ".cache-written").exists())
+
+    def test_a_transient_toolchain_mismatch_clears_evidence(self):
+        state = self.root / f"state{self.count}.txt"
+        state.write_text("same")
+        code = "import os, sys; print(os.path.basename(os.getcwd()) if open(sys.argv[1]).read() == 'split' else 'same')"
+        table = {"alpha": {**recipe("a"), "tools": {"python": [PY, "-c", code, str(state)]}}}
+        pilot = self.pilot(table=table, cases=("cold", "repeat"), repeats=3)
+        self.after_pair(pilot, 2, lambda: state.write_text("split"))
+        self.after_pair(pilot, 3, lambda: state.write_text("same"))
+        report = pilot.run()
+        got = [(r["baseline_status"], r["candidate_status"], r["reused"]) for r in report["rows"]]
+        self.assertEqual(got, [("pass", "pass", False), ("pass", "pass", True),
+                               ("unknown", "unknown", False), ("pass", "pass", False)])
+        self.assertEqual(report["details"][2]["reason"], "uncertain:toolchain_mismatch")
+        self.assertTrue(report["details"][2]["evidence_invalidated"])
+        self.assertEqual(report["details"][3]["forced"], ["no_trusted_evidence:alpha"])
+
+    def test_toolchains_that_cannot_be_identified_are_unknown_not_a_pass(self):
+        table = {"alpha": {**recipe("a"), "tools": {"python": [PY, "-c", "import sys; sys.exit(1)"]}}, "beta": recipe("b")}
+        report = self.pilot(table=table, **self.SHORT).run()
+        for row, detail in zip(report["rows"], report["details"]):
+            if row["recipe"] == "alpha":
+                self.assertEqual((row["baseline_status"], row["candidate_status"], row["reused"]), ("unknown", "unknown", False))
+                self.assertEqual(detail["baseline"]["reason"], "uncertain:toolchain_unknown")
+                self.assertIsNone(detail["baseline"]["exit_code"])
+            self.assertFalse(row["reused"])
+        self.assertFalse(report["summary"]["complete"])
+        self.assertEqual(run.exit_code(report), 1)
+
+    def test_expiry_during_restore_probing_reuses_nothing_and_its_cost_is_counted(self):
+        state = {"now": 1_000, "calls": None}
+        pilot = self.pilot(clock=lambda: state["now"], ttl_ms=5_000, cases=("cold", "repeat"), repeats=1)
+        real_candidate, real_facts = pilot.candidate, pilot.facts
+        def facts(recipe, lane, *a):
+            if lane == "candidate" and state["calls"] is not None:
+                state["calls"] += 1
+                if state["calls"] > 2:      # two plan checks, then the restore's probes
+                    time.sleep(0.25)
+                    state["now"] = 9_999_999  # the evidence expires while the restore is probing
+            return real_facts(recipe, lane, *a)
+        def candidate(*a):
+            state["calls"] = 0
+            try:
+                return real_candidate(*a)
+            finally:
+                state["calls"], state["now"] = None, 1_000
+        pilot.facts, pilot.candidate = facts, candidate
+        report = pilot.run()
+        repeat = [(r, d) for r, d in zip(report["rows"], report["details"]) if d["phase"] == "repeat"]
+        self.assertEqual(len(repeat), 2)
+        for row, detail in repeat:
+            self.assertEqual((row["candidate_status"], row["reused"]), ("pass", False))
+            self.assertIn("restore_failed_forces_all", detail["forced"])
+            self.assertEqual(detail["candidate"]["exit_code"], 0)
+            # Two probes of 250 ms each were spent on the failed restore and are in the candidate's time.
+            self.assertGreaterEqual(detail["candidate"]["selection_ms"], 500)
+            self.assertGreaterEqual(row["candidate_ms"], row["baseline_ms"] + 400)
+
+    def test_an_experiment_with_no_pairs_is_refused(self):
+        with self.assertRaises(run.SetupError):
+            self.pilot(cases=("repeat",), repeats=0).run()
+        with self.assertRaises(run.SetupError):
+            run.Pilot(self.repo, self.sha, self.root / "nofail", table={"alpha": recipe("a")}, failures={},
+                      cases=("fail",)).run()
+        code = run.main(["--repo", str(self.repo), "--revision", self.sha, "--work-parent", str(self.root),
+                         "--cases", "repeat", "--repeats", "0"])
+        self.assertEqual(code, 2)
+        self.assertEqual([p.name for p in self.root.glob("council-pilot-*")], [])
+
+    def test_both_sides_must_show_the_injected_failure(self):
+        code = ("import os\nif os.path.exists('a/broken.flag'):\n"
+                "    print('FAILED (failures=1)' + (' deliberate' if 'baseline' in os.getcwd() else ''))\n    raise SystemExit(1)\nprint('OK')")
+        table = {"alpha": {**recipe("a"), "argv": [PY, "-c", code]}}
+        pilot = self.pilot(table=table, cases=("cold", "fail"))
+        pilot.failures = {"alpha": ("a/broken.flag", "create", "x\n", "deliberate")}
+        report = pilot.run()
+        self.assertEqual((report["rows"][1]["baseline_status"], report["rows"][1]["candidate_status"]), ("fail", "fail"))
+        self.assertEqual(report["summary"]["deliberate_failures"],
+                         [{"case": "fail_alpha", "recipe": "alpha", "baseline_detected": True, "candidate_detected": False}])
+        self.assertIn("deliberate_failure_not_detected_by_candidate", report["summary"]["incomplete_reasons"])
+        self.assertEqual(report["summary"]["mismatched_rows"], [])
+        self.assertEqual(run.exit_code(report), 1)
+
+    def test_a_unittest_import_error_is_inconclusive(self):
+        pilot = self.pilot(cases=("cold", "fail"), recipes=["alpha"])
+        pilot.failures = {"alpha": ("a/test_broken.py", "create", "import council_pilot_no_such_module\n",
+                                    "council_pilot_no_such_module")}
+        report = pilot.run()
+        row, detail = report["rows"][1], report["details"][1]
+        self.assertEqual((row["baseline_status"], row["candidate_status"]), ("unknown", "unknown"))
+        self.assertEqual(detail["baseline"]["reason"], "inconclusive:load_error:exit_1")
+        self.assertTrue(detail["baseline"]["marker_seen"])
+        self.assertFalse(report["summary"]["deliberate_failures"][0]["baseline_detected"])
+        self.assertFalse(report["summary"]["complete"])
+        self.assertEqual(run.exit_code(report), 1)
 
     def test_toolchain_is_probed_where_the_recipe_runs(self):
         where = [PY, "-c", "import os; print('toolchain-in-' + os.path.basename(os.getcwd()))"]

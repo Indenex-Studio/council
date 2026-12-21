@@ -32,6 +32,10 @@ A recipe that can't run here is **unknown**, and the run is **incomplete**:
   recipe's own program (`.bin/vitest`, `.bin/svelte-check`) is missing
   (`missing_runtime:node_modules/...`; an existing folder in the source checkout
   or given with `--node-modules` is linked in, as Council's own `verify` does),
+- for `rust`, `node_modules/mermaid/dist/mermaid.min.js` is missing (the Rust
+  code embeds it, so it is a build input),
+- the tools are present but their versions can't be read
+  (`uncertain:toolchain_unknown`),
 - Cargo's dependencies aren't already downloaded
   (`missing_runtime:cargo_dependencies`, from `cargo metadata --offline`),
 - the command timed out or couldn't start.
@@ -41,8 +45,15 @@ verdict in its output (`test result: ok.`, `Tests  N passed`, `svelte-check
 found 0 errors`, unittest's `OK`, and their failing forms). Exit 126 or 127, a
 signal, or output with no recognised verdict is unknown
 (`infrastructure:exit_N`, `unrecognised_result:exit_N`), never a detected
-failure. A deliberate failure counts as detected only when the check failed
-and the injected failure's own text is in its output.
+failure. A unittest module that could not be imported is inconclusive
+(`inconclusive:load_error`), not a failure. A deliberate failure counts as
+detected only when the check failed and the injected failure's own text is in
+its output, and the run is incomplete unless both sides detect it. A choice of
+recipes and cases that gives no pairs is refused (exit 2).
+
+Each side gets its own copy of `node_modules`, its own Cargo target folder,
+npm cache and temporary folder, so neither sees what the other wrote. The
+contents of every `needs` file are part of the recipe's toolchain identity.
 
 ## Running it
 
@@ -165,17 +176,24 @@ Any one of these forces every recipe to run, whatever else is true:
 - an unaffected recipe has no record, `evidence.reusable` returns anything but
   `True` or raises, or the driver's own comparison of the same facts disagrees;
 - any check the candidate runs doesn't pass, or leaves the tree changed;
+- a recipe that would be reused can't run right now (a tool or dependency file
+  is gone), at selection or again at restore time;
 - at restore time, after everything else ran, the tree changed, or any one
   record is no longer in the store, fresh and accepted. Restore is all or
-  nothing, judged at one instant.
+  nothing: the slow work (tree check, runtime check, version probes) comes
+  first and the clock is read last. The time spent on a restore attempt is in
+  `candidate_ms` whether or not it succeeds.
 
 Evidence is invalidated, so later pairs run everything until a clean pass is
 recorded again, whenever any fresh run on either side fails, is unknown or
-leaves the tree changed (`details[].evidence_invalidated`). The candidate only
+leaves the tree changed, or the pair itself could not be set up with certainty
+(`details[].evidence_invalidated`). The candidate only
 ever sees evidence as it stood before its own pair began.
 
 Toolchain versions are probed in each side's own copy of the recipe's folder.
-If the two sides differ, the pair is unknown (`uncertain:toolchain_mismatch`).
+Both sides must be positively identified and equal: if they differ the pair is
+unknown (`uncertain:toolchain_mismatch`), and a record is only made while the
+toolchain is still the one identified for the pair.
 
 When reuse is already impossible before selection starts (a module is missing,
 or there are no two distinct identities), the candidate skips the clean check,
