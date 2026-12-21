@@ -1,28 +1,37 @@
 """Opt-in, observation-only front-end verification cases for one pinned Council commit.
 
 For each case the helper lays out a disposable snapshot of the commit (``git archive``),
-links an already installed ``node_modules`` into it, optionally injects one controlled
-defect, and runs the commands behind ``npm test`` and ``npm run check`` as plain argument
-lists. It reports real exit codes, parsed counts and wall times (setup included) as JSON.
+links already installed dependencies into it, optionally injects one controlled defect,
+and runs the tools behind ``npm test`` and ``npm run check`` as plain argument lists. It
+reports real exit codes, counts and wall times (setup, parsing and cleanup included).
 
 It never installs or downloads anything, never runs a shell or an npm lifecycle script,
-never edits the repository, CI, settings or lockfiles, and its result approves or skips
-nothing. An injection counts as caught only when the tool prints the exact expected
-assertion failure or TypeScript diagnostic for the injected file and its failure counts
-move by exactly that one failure against a passing baseline, while every other command
-of the case still passes with its baseline counts. Precedence over every command's
-output, baseline included: a missing dependency makes the case ``unavailable``; then an
-output capture cut off at the size limit, a timeout, a crash or any infrastructure or
-tool error (disk full, worker error, ...) makes it ``inconclusive``, whatever valid
-lines were also printed. Neither is ever a caught defect or exit status 0.
+never edits the repository, CI, settings, lockfiles or the borrowed dependencies, and
+its result approves or skips nothing.
+
+How a result is judged
+- The tools are asked for structured results: vitest writes its JSON report to a file the
+  helper owns, svelte-check prints its ``machine`` output. Only those are evidence.
+- Both output streams are read separately, with size and line-length limits, by plain
+  linear line handling. Every non-blank line must be one the structured format defines.
+  Anything else, a cut-off stream, an over-long line, a missing, malformed or
+  self-contradicting result, an exit status that disagrees with the result, a timeout
+  or a crash makes the command ``uncertain`` and the case ``inconclusive``.
+- An injection is ``caught`` only on positive proof: the detector passed on the baseline
+  and now reports exactly the baseline plus the one exact injected failure, while every
+  other command passes with results identical to its baseline.
+- A missing dependency (checked before running, or reported by a tool) is ``unavailable``.
+- Cleanup is part of success: the helper removes only the folder it created, without
+  following links, and checks the borrowed dependencies' folder is as it was. If either
+  fails the case is ``inconclusive`` and the exit status is not 0.
 
     python3 -IB scripts/verification/council_pilot/frontend_cases.py \
         --repo . --commit <full sha> [--node-modules DIR] [--timeout 300] [--output FILE]
 
 The commit's own test code and Vite configuration are executed by the tools, so pin only
 a commit you trust. Exit status: 0 every case as expected (baseline clean, injections
-caught), 1 a baseline failure or a missed injection, 3 something unavailable or
-inconclusive, 2 bad usage.
+caught, all cleaned up), 1 a baseline failure or a missed injection, 3 something
+unavailable or inconclusive, 2 bad usage.
 """
 import argparse
 import json
@@ -31,68 +40,57 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 from time import perf_counter
 
-SCHEMA = "council-pilot/frontend-cases/1"
+SCHEMA = "council-pilot/frontend-cases/2"
 MARKER = "council_pilot_injected"
+RESULT = "<results>/test.json"  # stands for the report file inside the helper's own folder
 
-# npm script text this helper understands -> (package providing the tool, its arguments).
-# Any other text is reported as unavailable instead of being run.
+# npm script text this helper understands -> (package providing the tool, its arguments,
+# extra arguments that only select structured results). Other text is never run.
 KNOWN_SCRIPTS = {
-    "test": {"vitest run": ("vitest", ["run"])},
+    "test": {"vitest run": ("vitest", ["run"], ["--reporter=json", "--outputFile=" + RESULT])},
     "check": {"svelte-check --tsconfig ./tsconfig.json":
-              ("svelte-check", ["--tsconfig", "./tsconfig.json"])},
+              ("svelte-check", ["--tsconfig", "./tsconfig.json"], ["--output", "machine"])},
 }
-# Installed versions compared with the commit's lockfile before anything runs.
+# The eight installed packages whose versions must equal the commit's lockfile.
 PINNED = ("vitest", "svelte-check", "typescript", "svelte", "vite", "jsdom",
           "@tsconfig/svelte", "@sveltejs/vite-plugin-svelte")
 
+TS_FILE, TEST_FILE = f"src/lib/{MARKER}.ts", f"src/lib/{MARKER}.test.ts"
+TEST_TITLE = f"{MARKER} failure"
 CASES = {
-    "baseline": {"inject": None, "detector": None, "expect": None},
+    "baseline": {"inject": None, "detector": None},
     "ts_error": {
         "detector": "check",
-        # Whole lines, in this order: the injected file's exact position, then the diagnostic.
-        "expect": rf"^(?:<snapshot>/)?src/lib/{MARKER}\.ts:1:14[ \t]*\n"
-                  r"Error: Type 'string' is not assignable to type 'number'\.[ \t]*$",
-        "inject": (f"src/lib/{MARKER}.ts",
-                   f'export const councilPilotInjected: number = "{MARKER}";\n'),
+        "inject": (TS_FILE, f'export const councilPilotInjected: number = "{MARKER}";\n'),
+        # The one diagnostic svelte-check must add: file, line:column, message, all exact.
+        "expect": (TS_FILE, "1:14", "Type 'string' is not assignable to type 'number'."),
     },
     "test_failure": {
         "detector": "test",
-        # Whole lines: the FAIL heading of the injected test, later its exact assertion.
-        "expect": rf"^[ \t]*FAIL[ \t]+src/lib/{MARKER}\.test\.ts > {MARKER} failure[ \t]*\n"
-                  r"(?:.*\n)*?[ \t]*AssertionError: expected 2 to be 3 // Object\.is equality[ \t]*$",
-        "inject": (f"src/lib/{MARKER}.test.ts",
-                   'import { expect, test } from "vitest";\n\n'
-                   f'test("{MARKER} failure", () => {{\n  expect(1 + 1).toBe(3);\n}});\n'),
+        "inject": (TEST_FILE, 'import { expect, test } from "vitest";\n\n'
+                   f'test("{TEST_TITLE}", () => {{\n  expect(1 + 1).toBe(3);\n}});\n'),
+        # The one failed assertion vitest must add, and the exact first line of its message.
+        "expect": (TEST_FILE, TEST_TITLE, "AssertionError: expected 2 to be 3 // Object.is equality"),
     },
 }
 
 MAX_TIMEOUT = 900
-OUTPUT_CAP = 2 * 1024 * 1024
-ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-# Output of a failed command that means something it needs is not installed, including
-# configuration it extends (tsconfig.json extends @tsconfig/svelte/tsconfig.json). Such a
-# run says nothing about the code, whatever else it prints.
-MISSING = re.compile(
-    r"Cannot find (?:module|package|type definition file|base config)|MODULE_NOT_FOUND"
-    r"|Failed to resolve (?:import|entry)|failed to resolve \"extends\"|Could not resolve"
-    r"|Failed to load url|File '[^'\n]*' not found|\bTS(?:5083|6053)\b|Cannot read file"
-    r"|@tsconfig/svelte/tsconfig\.json|command not found|: not found\b")
-# Output that means the tool or the machine went wrong, besides or instead of judging the code.
-TOOL_ERROR = re.compile(
-    r"Unhandled (?:Error|Rejection)|unhandled errors?\b|^\s*Errors\s+\d+ errors?"
-    r"|FATAL ERROR|Worker\b[^\n]*\b(?:exited|terminated|error|crash\w*)|\bERR_(?:WORKER|IPC)\w*"
-    r"|out of memory|Cannot allocate memory|Segmentation fault|Bus error|\bSIG(?:KILL|ABRT|SEGV|BUS)\b"
-    r"|\bE(?:NOSPC|NOMEM|MFILE|NFILE|IO|DQUOT|ROFS)\b|No space left on device|Disk quota exceeded"
-    r"|Read-only file system|Too many open files|internal error|Internal server error",
-    re.I | re.M)
-# A line that reports an error of any kind; compared with the baseline's count.
-ERROR_LINE = re.compile(r"^[ \t]*(?:[A-Za-z]*Error|error)\b", re.M)
+STREAM_CAP = 1024 * 1024      # bytes read from each of stdout and stderr
+RESULT_CAP = 16 * 1024 * 1024  # bytes read from vitest's JSON report
+LINE_CAP = 8192               # characters in one non-blank output line
+# Words by which a tool says something it needs is not installed. They only decide
+# between "unavailable" and "inconclusive"; neither can ever count as success.
+MISSING = ("Cannot find module", "Cannot find package", "MODULE_NOT_FOUND",
+           "Failed to resolve import", 'failed to resolve "extends"', "Cannot find type definition file",
+           "@tsconfig/svelte/tsconfig.json", "Cannot find base config file")
+
 
 class Unavailable(Exception):
     """Something this helper needs is missing; nothing was (further) run."""
@@ -166,10 +164,10 @@ def plan_commands(snapshot, node_modules):
         if text not in known:
             plan[name] = {"unavailable": "script_not_recognized"}
             continue
-        package, args = known[text]
+        package, args, structured = known[text]
         try:
-            plan[name] = {"argv": [str(tool_bin(node_modules, package)), *args],
-                          "shown": ["node", f"node_modules/{package}/<bin>", *args],
+            plan[name] = {"argv": [str(tool_bin(node_modules, package)), *args, *structured],
+                          "shown": ["node", f"node_modules/{package}/<bin>", *args, *structured],
                           "script": text}
         except Unavailable as error:
             plan[name] = {"unavailable": str(error)}
@@ -180,7 +178,7 @@ def check_dependencies(snapshot, node_modules):
     """Refuse a node_modules whose key packages differ from the commit's lockfile."""
     if not node_modules.is_dir():
         raise Unavailable("node_modules_missing")
-    if (snapshot / "node_modules").exists() or (snapshot / "node_modules").is_symlink():
+    if os.path.lexists(snapshot / "node_modules"):
         raise Unavailable("commit_tracks_node_modules")
     lock = (read_json(snapshot / "package-lock.json") or {}).get("packages")
     if not isinstance(lock, dict):
@@ -207,46 +205,159 @@ def check_dependencies(snapshot, node_modules):
     return versions
 
 
-def parse_counts(name, text):
-    if name == "check":
-        found = re.search(r"svelte-check found (\d+) errors? and (\d+) warnings?"
-                          r"(?: in (\d+) files?)?", text)
-        if not found:
-            return None
-        return {"errors": int(found[1]), "warnings": int(found[2]),
-                "files_with_problems": int(found[3]) if found[3] else 0}
-    counts = {}
-    for label, key in (("Test Files", "files"), ("Tests", "tests")):
-        line = re.search(rf"^\s*{label}\s+(.+)$", text, re.M)
-        if not line:
-            return None
-        parts = dict((kind, int(n)) for n, kind in re.findall(r"(\d+) ([a-z]+)", line[1]))
-        total = re.search(r"\((\d+)\)", line[1])
-        counts[key] = {"passed": parts.get("passed", 0), "failed": parts.get("failed", 0),
-                       "skipped": parts.get("skipped", 0),
-                       "total": int(total[1]) if total else None}
-    return counts
+def read_capped(path, cap):
+    """Up to ``cap`` bytes of a file and whether there was more; None if it isn't there."""
+    try:
+        with open(path, "rb") as data:
+            raw = data.read(cap + 1)
+    except OSError:
+        return None, False
+    return raw[:cap], len(raw) > cap
 
 
-def run_command(name, step, node, snapshot, home, timeout, redact, expect=None):
-    """Run one planned command and describe what really happened."""
+def stream_lines(raw, problems, label):
+    """Non-blank lines of one stream, stripped. One pass; blank lines cost nothing more."""
+    lines = []
+    for line in raw.decode("utf-8", "replace").split("\n"):
+        text = line.strip()
+        if not text:
+            continue
+        if len(line) > LINE_CAP:
+            problems.append(f"{label}_line_too_long")
+            text = text[:LINE_CAP]
+        lines.append(text)
+    return lines
+
+
+def is_count(value):
+    return type(value) is int and value >= 0
+
+
+def relative(name, roots):
+    """A path the tool printed, relative to the snapshot when it lies inside it."""
+    for root in roots:
+        if name.startswith(root + "/"):
+            return name[len(root) + 1:]
+    return name
+
+
+def parse_check(lines, roots):
+    """svelte-check ``machine`` output: every line must fit the format, in order."""
+    errors, warnings, completed, unexplained = [], [], None, []
+    for index, line in enumerate(lines):
+        stamp, _, rest = line.partition(" ")
+        kind, _, rest = rest.partition(" ")
+        ok = stamp.isascii() and stamp.isdigit() and len(stamp) <= 20
+        try:
+            if not ok:
+                pass
+            elif kind == "START":
+                ok = index == 0 and isinstance(json.loads(rest), str)
+            elif kind in ("ERROR", "WARNING"):
+                name, end = json.JSONDecoder().raw_decode(rest)
+                place, _, message = rest[end:].lstrip(" ").partition(" ")
+                row, _, column = place.partition(":")
+                message = json.loads(message)
+                ok = (isinstance(name, str) and isinstance(message, str) and rest[end:end + 1] == " "
+                      and row.isascii() and row.isdigit() and column.isascii() and column.isdigit()
+                      and completed is None and index > 0)
+                if ok:
+                    (errors if kind == "ERROR" else warnings).append(
+                        (relative(name, roots), place, message))
+            elif kind == "COMPLETED":
+                parts = rest.split(" ")
+                ok = (completed is None and index == len(lines) - 1 and len(parts) == 8
+                      and parts[1::2] == ["FILES", "ERRORS", "WARNINGS", "FILES_WITH_PROBLEMS"]
+                      and all(n.isascii() and n.isdigit() and len(n) <= 9 for n in parts[0::2]))
+                if ok:
+                    completed = dict(zip(("files", "errors", "warnings", "files_with_problems"),
+                                         map(int, parts[0::2])))
+            else:
+                ok = False
+        except ValueError:
+            ok = False
+        if not ok:
+            unexplained.append(line)
+    proof = None
+    if (completed and not unexplained and len(errors) == completed["errors"]
+            and len(warnings) == completed["warnings"]):
+        proof = {"counts": completed, "errors": sorted(errors), "warnings": sorted(warnings),
+                 "failed": bool(errors), "notes": [e[2] for e in errors]}
+    return proof, unexplained
+
+
+def parse_test(data, roots):
+    """vitest's JSON report: accepted only if it is well formed and agrees with itself."""
+    assertions, failures, notes = [], [], []
+    try:
+        if type(data["success"]) is not bool:
+            return None
+        totals = [data["numTotalTests"], data["numPassedTests"], data["numFailedTests"],
+                  data["numPendingTests"], data.get("numTodoTests", 0)]
+        if not all(is_count(n) for n in totals):
+            return None
+        failed_files = 0
+        for entry in data["testResults"]:
+            name = relative(entry["name"], roots)
+            if not isinstance(entry["name"], str) or entry["status"] not in ("passed", "failed"):
+                return None
+            note = entry.get("message") or ""
+            if not isinstance(note, str):
+                return None
+            states = []
+            for item in entry["assertionResults"]:
+                state, title = item["status"], item["title"]
+                path, texts = tuple(item["ancestorTitles"]), list(item.get("failureMessages") or [])
+                if (not isinstance(state, str) or not isinstance(title, str)
+                        or not all(isinstance(t, str) for t in (*path, *texts))):
+                    return None
+                states.append(state)
+                assertions.append((name, path, title, state))
+                if state == "failed":
+                    failures.append((name, path, title, texts))
+                elif texts or state not in ("passed", "pending", "skipped", "todo", "disabled"):
+                    return None
+            # A file may fail only through its failed assertions, never for another reason.
+            if (entry["status"] == "failed") != ("failed" in states) or note:
+                notes.append(note or "file failed without a failed assertion")
+            failed_files += entry["status"] == "failed"
+    except (KeyError, TypeError, AttributeError):
+        return None
+    passed = sum(a[3] == "passed" for a in assertions)
+    if (totals[0] != len(assertions) or totals[1] != passed or totals[2] != len(failures)
+            or data["success"] != (not failures and not failed_files and not notes)):
+        return None
+    files = len(data["testResults"])
+    return {"assertions": sorted(assertions), "failures": failures, "notes": notes,
+            "failed": bool(failures) or bool(notes),
+            "counts": {"files": {"passed": files - failed_files, "failed": failed_files, "total": files},
+                       "tests": {"passed": passed, "failed": len(failures), "total": len(assertions),
+                                 "skipped": len(assertions) - passed - len(failures)}}}
+
+
+def run_command(name, step, node, snapshot, work, timeout, redact):
+    """Run one planned command, read both streams and its structured result, and judge it.
+
+    Status: ``passed`` or ``failed`` only when the structured result, the exit status and
+    both streams agree; ``unavailable``, ``timeout`` or ``uncertain`` otherwise.
+    """
     if "unavailable" in step:
         return {"name": name, "status": "unavailable", "reason": step["unavailable"]}
     result = {"name": name, "npm_script": step["script"], "argv": step["shown"]}
+    report_file = work / "results" / "test.json"
+    argv = [str(report_file).join(a.split(RESULT)) if RESULT in a else a for a in step["argv"]]
     env = {"PATH": os.pathsep.join([str(Path(node).parent), "/usr/bin", "/bin"]),
-           "HOME": str(home), "CI": "1", "NO_COLOR": "1", "FORCE_COLOR": "0", "LC_ALL": "C"}
-    log = home / f"{name}.log"
+           "HOME": str(work / "home"), "CI": "1", "NO_COLOR": "1", "FORCE_COLOR": "0", "LC_ALL": "C"}
+    logs = {stream: work / "results" / f"{name}.{stream}" for stream in ("stdout", "stderr")}
     start = perf_counter()
     try:
-        with open(log, "wb") as out:
-            child = subprocess.Popen([node, *step["argv"]], cwd=snapshot, env=env, stdout=out,
-                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                     start_new_session=True)
+        with open(logs["stdout"], "wb") as out, open(logs["stderr"], "wb") as err:
+            child = subprocess.Popen([node, *argv], cwd=snapshot, env=env, stdout=out, stderr=err,
+                                     stdin=subprocess.DEVNULL, start_new_session=True)
             try:
                 code = child.wait(timeout)
-                timed_out = False
             except subprocess.TimeoutExpired:
-                timed_out, code = True, None
+                code = None
             finally:
                 try:  # Also ends anything the tool left running in its process group.
                     os.killpg(child.pid, signal.SIGKILL)
@@ -255,89 +366,105 @@ def run_command(name, step, node, snapshot, home, timeout, redact, expect=None):
                 child.wait()
     except OSError as error:
         return dict(result, status="unavailable", reason=f"spawn_failed:{type(error).__name__}")
-    result["wall_seconds"] = round(perf_counter() - start, 3)
-    with open(log, "rb") as data:
-        raw = data.read(OUTPUT_CAP + 1)
-    # More output than the limit: what was read is incomplete and may hide anything.
-    result["output_truncated"] = len(raw) > OUTPUT_CAP
-    text = ANSI.sub("", raw[:OUTPUT_CAP].decode("utf-8", "replace")).replace("\r\n", "\n")
-    text = redact(text)
     result["exit_code"] = code
-    result["counts"] = parse_counts(name, text)
-    result["mentions_injection"] = MARKER in text
-    result["tool_error_seen"] = bool(TOOL_ERROR.search(text))
-    result["error_lines"] = len(ERROR_LINE.findall(text))
-    if expect:  # The exact expected lines of the injected failure, once.
-        result["expected_failure_seen"] = len(re.findall(expect, text, re.M)) == 1
-    result["output_tail"] = [line[:300] for line in text.splitlines() if line.strip()][-15:]
-    if timed_out:
+    problems, streams, unexplained = [], {}, []
+    roots = sorted({str(snapshot), os.path.realpath(snapshot)}, key=len, reverse=True)
+    for stream, path in logs.items():
+        raw, cut = read_capped(path, STREAM_CAP)
+        if raw is None or cut:
+            problems.append(f"{stream}_unreadable" if raw is None else f"{stream}_truncated")
+        streams[stream] = stream_lines(raw or b"", problems, stream)
+    proof = None
+    if name == "check":
+        proof, unexplained = parse_check(streams["stdout"], roots)
+        unexplained += streams["stderr"]
+    else:
+        written = "JSON report written to " + str(report_file)
+        unexplained = [line for line in streams["stdout"] if line != written] + streams["stderr"]
+        raw, cut = read_capped(report_file, RESULT_CAP)
+        if raw is None or cut:
+            problems.append("result_missing" if raw is None else "result_truncated")
+        else:
+            try:
+                proof = parse_test(json.loads(raw), roots)
+            except (ValueError, RecursionError):
+                proof = None
+    if unexplained:
+        problems.append("unexplained_output")
+    if proof is None:
+        problems.append("result_not_usable")
+    elif proof["notes"] and name == "test":
+        problems.append("file_level_failure")
+    if code is not None and proof is not None and (code, proof["failed"]) not in ((0, False), (1, True)):
+        problems.append("exit_status_disagrees")
+    result["wall_seconds"] = round(perf_counter() - start, 3)  # the run and all reading of it
+    said = unexplained + (proof["notes"] if proof else [])
+    if code is None or perf_counter() - start > timeout:
         result["status"] = "timeout"
-    elif code == 0:
-        result["status"] = "passed"
-    elif MISSING.search(text):
+    elif any(word in line for line in said for word in MISSING) and code != 0:
         result.update(status="unavailable", reason="dependency_missing")
-    elif code == 1:
-        result["status"] = "failed"
-    elif code in (126, 127):
-        result.update(status="unavailable", reason="tool_not_runnable")
-    else:  # Any other exit status or a signal: the tool broke, it did not judge the code.
-        result["status"] = "tool_error"
+    elif problems:
+        result["status"] = "uncertain"
+    else:
+        result["status"] = "failed" if proof["failed"] else "passed"
+    result["counts"] = proof["counts"] if proof else None
+    result["problems"] = sorted(set(problems))
+    result["unexplained_lines"] = len(unexplained)
+    result["unexplained_sample"] = [redact(line) for line in unexplained[:5]]
+    result["_proof"] = proof if result["status"] in ("passed", "failed") else None
     return result
 
 
-def verdict(case, commands, baseline):
-    """Classify a case. Only a clean differential against the baseline counts as caught.
+def same(name, before, after):
+    """True when a passing command's structured result is what its baseline was."""
+    if name == "check":
+        return (after["warnings"] == before["warnings"] and not after["errors"]
+                and after["counts"]["files_with_problems"] == before["counts"]["files_with_problems"])
+    return after["assertions"] == before["assertions"]
 
-    Precedence over every command of the case and of its baseline: unavailable first,
-    then anything that makes an output untrustworthy, and only then the comparison.
-    """
+
+def exactly_injected(case, before, after):
+    """True when the result is the baseline plus the one exact injected failure, nothing else."""
+    expect = CASES[case]["expect"]
+    if CASES[case]["detector"] == "check":
+        return (after["errors"] == [expect] and after["warnings"] == before["warnings"]
+                and after["counts"]["files_with_problems"]
+                == before["counts"]["files_with_problems"] + 1)
+    name, title, first_line = expect
+    return (after["assertions"] == sorted([*before["assertions"], (name, (), title, "failed")])
+            and len(after["failures"]) == 1 and after["failures"][0][:3] == (name, (), title)
+            and len(after["failures"][0][3]) == 1
+            and after["failures"][0][3][0].split("\n", 1)[0] == first_line)
+
+
+def verdict(case, commands, baseline, baseline_clean=True):
+    """Classify a case. Precedence over every command of the case and of its baseline:
+    unavailable, then inconclusive for anything not proven, and only then the comparison."""
     by_name = {c["name"]: c for c in commands}
     detector = CASES[case]["detector"]
     baseline = (baseline or {}) if detector else {}
     everything = [*commands, *baseline.values()]
     if not commands or any(c["status"] == "unavailable" for c in everything):
         return "unavailable"
-    if any(c["status"] not in ("passed", "failed") or c.get("output_truncated")
-           or c.get("tool_error_seen") for c in everything):
-        return "inconclusive"  # Timeout, crash, cut-off capture, infrastructure or tool error.
+    if any(c["status"] not in ("passed", "failed") for c in everything):
+        return "inconclusive"
     if detector is None:
         if all(c["status"] == "passed" for c in commands):
-            return "clean"
-        if all(c["counts"] is not None for c in commands if c["status"] == "failed"):
-            return "failing"
-        return "inconclusive"
-    # Every command of the case must have a passing baseline with counts to compare with.
-    if set(baseline) != set(by_name) or any(
-            c["status"] != "passed" or c["counts"] is None for c in baseline.values()):
-        return "inconclusive"
-    # The other commands must still pass exactly as they did on the baseline.
+            # A test run that ran no test proves nothing.
+            ran = by_name.get("test", {}).get("counts", {"tests": {"total": 1}})["tests"]["total"]
+            return "clean" if ran else "inconclusive"
+        return "failing"
+    if (not baseline_clean or set(baseline) != set(by_name)
+            or any(c["status"] != "passed" for c in baseline.values())):
+        return "inconclusive"  # Without a clean, cleaned-up baseline a failure proves nothing.
     for name, run in by_name.items():
-        if name != detector and (run["status"] != "passed"
-                                 or run["counts"] != baseline[name]["counts"]
-                                 or run["error_lines"] != baseline[name]["error_lines"]):
-            return "inconclusive"
-    run, before = by_name[detector], baseline[detector]
+        if name != detector and not (
+                run["status"] == "passed" and same(name, baseline[name]["_proof"], run["_proof"])):
+            return "inconclusive"  # The other commands must pass exactly as on the baseline.
+    run, before = by_name[detector], baseline[detector]["_proof"]
     if run["status"] == "passed":
-        return "missed" if run["counts"] == before["counts"] else "inconclusive"
-    if (run.get("expected_failure_seen")
-            and run["error_lines"] == before["error_lines"] + 1  # the expected one, no other
-            and one_new_failure(detector, before["counts"], run["counts"])):
-        return "caught"
-    return "inconclusive"  # Any failure other than exactly the injected one.
-
-
-def one_new_failure(name, before, after):
-    """True when the counts show the baseline plus exactly the one injected failure."""
-    if before is None or after is None:
-        return False
-    if name == "check":
-        return (before["errors"] == 0 and after["errors"] == 1
-                and after["warnings"] == before["warnings"] and after["files_with_problems"] == 1)
-    return all(before[k]["failed"] == 0 and after[k]["failed"] == 1
-               and after[k]["passed"] == before[k]["passed"]
-               and after[k]["skipped"] == before[k]["skipped"]
-               and None not in (before[k]["total"], after[k]["total"])
-               and after[k]["total"] == before[k]["total"] + 1 for k in ("files", "tests"))
+        return "missed" if same(detector, before, run["_proof"]) else "inconclusive"
+    return "caught" if exactly_injected(case, before, run["_proof"]) else "inconclusive"
 
 
 def write_injection(snapshot, relative, content):
@@ -359,42 +486,91 @@ def write_injection(snapshot, relative, content):
         out.write(content)
 
 
-def run_case(case, repo, commit, node, node_modules, scratch, timeout, baseline):
+def link_dependencies(snapshot, node_modules):
+    """Give the snapshot its own node_modules folder holding one link per installed package.
+
+    The tools' cache folders (node_modules/.vite and the like) then land in the snapshot,
+    which the helper owns, and never in the borrowed folder.
+    """
+    own = snapshot / "node_modules"
+    own.mkdir()
+    for entry in os.scandir(node_modules):
+        if not entry.name.startswith("."):
+            os.symlink(entry.path, own / entry.name)
+
+
+def fingerprint(folder):
+    """The borrowed folder's own entries and change time; None when it cannot be read."""
+    try:
+        return sorted(os.listdir(folder)), os.lstat(folder).st_mtime_ns
+    except OSError:
+        return None
+
+
+def remove_owned(work, identity):
+    """Remove the folder this helper created, and only that. Returns a problem or None.
+
+    Links are removed, never followed. Folders inside are made writable first so a
+    read-only cache a tool left behind does not survive; nothing outside is touched.
+    """
+    try:
+        info = os.lstat(work)
+        if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != identity:
+            return "work_folder_replaced"
+        os.chmod(work, 0o700)
+        for folder, names, _ in os.walk(work, topdown=True, followlinks=False):
+            for name in names:  # walk() lists a linked folder here but never enters it
+                path = os.path.join(folder, name)
+                if not os.path.islink(path):
+                    os.chmod(path, 0o700)
+        shutil.rmtree(work)
+    except OSError as error:
+        return f"cleanup_failed:{type(error).__name__}"
+    return "cleanup_failed:leftover" if os.path.lexists(work) else None
+
+
+def run_case(case, repo, commit, node, node_modules, scratch, timeout, baseline, baseline_clean):
     report = {"case": case, "detector": CASES[case]["detector"], "commands": []}
     start = perf_counter()
     try:
         work = Path(tempfile.mkdtemp(prefix="council-pilot-", dir=scratch))
+        info = os.lstat(work)
     except OSError as error:
         return dict(report, verdict="inconclusive", cleaned_up=True,
                     reason=f"helper_io_error:{type(error).__name__}",
                     total_seconds=round(perf_counter() - start, 3))
-    snapshot, home = work / "snapshot", work / "home"
+    snapshot, before = work / "snapshot", None
 
-    def redact(text):
+    def redact(line):
+        """A short sample of an output line with every local path taken out."""
         for path, label in ((snapshot, "<snapshot>"), (node_modules, "<node_modules>"),
-                            (work, "<scratch>"), (Path(node).parent, "<node-dir>")):
-            text = text.replace(str(path), label)
-        return text
+                            (work, "<scratch>")):
+            line = line.replace(str(path), label)
+        labels = ("<snapshot>", "<node_modules>", "<scratch>")
+        words = [word if word.lstrip("\"'([{").startswith(labels) or not set(word) & set("/\\~")
+                 else "<path>" for word in line[:400].split(" ")]
+        return " ".join(words)[:200]
 
     try:
         try:
-            home.mkdir()
+            for name in ("home", "results"):
+                (work / name).mkdir()
             lay_out(repo, commit, snapshot)
             report["dependency_versions"] = check_dependencies(snapshot, node_modules)
             if node is None:
                 raise Unavailable("node_missing")
             plan = plan_commands(snapshot, node_modules)
-            os.symlink(node_modules, snapshot / "node_modules", target_is_directory=True)
+            before = fingerprint(node_modules)
+            link_dependencies(snapshot, node_modules)
             inject = CASES[case]["inject"]
             if inject:
                 write_injection(snapshot, *inject)
                 report["injected_file"] = inject[0]
             report["setup_seconds"] = round(perf_counter() - start, 3)
             for name, step in plan.items():
-                expect = CASES[case]["expect"] if name == CASES[case]["detector"] else None
                 report["commands"].append(
-                    run_command(name, step, node, snapshot, home, timeout, redact, expect))
-            report["verdict"] = verdict(case, report["commands"], baseline)
+                    run_command(name, step, node, snapshot, work, timeout, redact))
+            report["verdict"] = verdict(case, report["commands"], baseline, baseline_clean)
         except Unavailable as error:
             report.setdefault("setup_seconds", round(perf_counter() - start, 3))
             report.update(verdict="unavailable", reason=str(error))
@@ -403,9 +579,14 @@ def run_case(case, repo, commit, node, node_modules, scratch, timeout, baseline)
             report.update(verdict="inconclusive", reason=f"helper_io_error:{type(error).__name__}")
     finally:
         cleanup = perf_counter()
-        shutil.rmtree(work, ignore_errors=True)  # Unlinks the node_modules link, not its target.
+        problem = remove_owned(work, (info.st_dev, info.st_ino))
+        if problem is None and before is not None and fingerprint(node_modules) != before:
+            problem = "borrowed_dependencies_changed"
         report["cleanup_seconds"] = round(perf_counter() - cleanup, 3)
-        report["cleaned_up"] = not work.exists()
+        report["cleaned_up"] = problem is None
+        if problem and "verdict" in report:  # No success without a clean exit from the case.
+            report.update(verdict_before_cleanup=report["verdict"], verdict="inconclusive",
+                          reason=problem)
         report["total_seconds"] = round(perf_counter() - start, 3)
     return report
 
@@ -430,18 +611,21 @@ def run(repo, commit, *, node_modules=None, node=None, scratch=None, timeout=300
     except Unavailable as error:
         report.update(reason=str(error), summary={"unavailable": len(names)}, exit_status=3)
         return report
-    baseline = None
+    baseline, clean = None, False
     for name in names:
-        case = run_case(name, repo, commit, node, node_modules, scratch, timeout, baseline)
-        if name == "baseline":
+        case = run_case(name, repo, commit, node, node_modules, scratch, timeout, baseline, clean)
+        if name == "baseline":  # Only a clean baseline that also cleaned up may be compared with.
             baseline = {c["name"]: c for c in case["commands"]}
+            clean = case["verdict"] == "clean"
         report["cases"].append(case)
     summary = {}
     for case in report["cases"]:
         summary[case["verdict"]] = summary.get(case["verdict"], 0) + 1
+        for command in case["commands"]:
+            command.pop("_proof", None)
     report["summary"] = summary
     report["total_seconds"] = round(perf_counter() - start, 3)
-    if set(summary) <= {"clean", "caught"}:
+    if set(summary) <= {"clean", "caught"} and all(c["cleaned_up"] for c in report["cases"]):
         report["exit_status"] = 0
     elif set(summary) & {"unavailable", "inconclusive"}:
         report["exit_status"] = 3

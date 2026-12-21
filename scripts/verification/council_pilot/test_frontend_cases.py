@@ -1,89 +1,134 @@
 """Offline tests for frontend_cases with a tiny git repository and stand-in tools.
 
 The stand-in "vitest" and "svelte-check" are small Python files run through this
-interpreter in place of node, so no Node.js, npm package or network is needed.
+interpreter in place of node. They produce the structured results the helper asks for
+(a JSON report file, machine-readable lines) and misbehave on request, so no Node.js,
+npm package or network is needed.
 """
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 import frontend_cases as fc
 
-FAKE_TOOL = '''\
-import json, pathlib, sys, time
-tool = pathlib.Path(__file__).parent.name
-mode = json.loads((pathlib.Path(__file__).parents[1] / "mode.json").read_text()).get(tool, "ok")
-bad = "src/lib/council_pilot_injected" + (".test.ts" if tool == "vitest" else ".ts")
-hit = pathlib.Path(bad).exists() and mode != "blind"
-if mode == "sleep":
-    time.sleep(30)
-if mode == "crash":
-    print("Error: startup failed"); sys.exit(1)
-if mode == "abort":
-    print("internal error near " + bad); sys.exit(134)
-if hit and mode == "missing":  # a dependency is gone, noticed only for the injected file
-    print("Error: Cannot find package 'jsdom' imported from " + str(pathlib.Path.cwd() / bad))
-    if tool == "vitest": print(" Test Files  1 failed | 2 passed (3)\\n      Tests  5 passed (5)")
-    sys.exit(1)
-if hit and mode == "ambiguous":  # fails and names the injected file, but not the expected failure
-    print(" FAIL  " + bad + " > council_pilot_injected failure\\nTypeError: x is not a function")
-    print(bad + ":1:14\\nError: Unexpected token")
-    print(" Test Files  1 failed | 2 passed (3)\\n      Tests  1 failed | 5 passed (6)")
-    print("svelte-check found 1 error and 0 warnings in 1 file")
-    sys.exit(1)
-if hit and mode == "nocounts":  # the expected lines, without a summary to confirm them
-    print(" FAIL  " + bad + " > council_pilot_injected failure")
-    print("AssertionError: expected 2 to be 3 // Object.is equality")
-    print(bad + ":1:14\\nError: Type 'string' is not assignable to type 'number'.")
-    sys.exit(1)
-if mode == "tsconfig" or (hit and mode == "tsconfig_hit"):  # configuration package missing
-    print("error TS6053: File '@tsconfig/svelte/tsconfig.json' not found.")
-    print("svelte-check found 1 error and 0 warnings in 1 file"); sys.exit(1)
-def pad(mib):  # that much filler output
-    for _ in range(int(mib * 1024)): print("x" * 1023)
-other = "src/lib/council_pilot_injected" + (".ts" if tool == "vitest" else ".test.ts")
-if mode == "companion_abort" and pathlib.Path(other).exists():  # dies in the other tool's case
-    print("FATAL ERROR: heap out of memory"); sys.exit(134)
-if mode == "companion_red" and pathlib.Path(other).exists():
-    fail = True
-fail = hit or mode == "red" or globals().get("fail", False)
-more = 2 if hit and mode == "extra" else int(fail)  # "extra": a second, unrelated failure
+FAKE_TOOL = r'''
+import json, os, pathlib, sys, time
+here = pathlib.Path(__file__).resolve()
+tool, borrowed, cwd = here.parent.name, here.parents[1], pathlib.Path.cwd()
+mode = json.loads((borrowed / "mode.json").read_text()).get(tool, "ok")
+mine, theirs = ("test.ts", "ts") if tool == "vitest" else ("ts", "test.ts")
+bad = "src/lib/council_pilot_injected." + mine
+hit = (cwd / bad).exists() and mode != "blind"          # this tool's own injected defect
+other = (cwd / ("src/lib/council_pilot_injected." + theirs)).exists()
+on = lambda *names: mode in names and (hit or mode.endswith("_always"))
+say = lambda text, stream=sys.stdout: print(text, file=stream, flush=True)
+
+if mode == "sleep": time.sleep(30)
+if mode == "startup": say("Error: startup failed", sys.stderr); sys.exit(1)
+if mode == "abort": sys.exit(134)
+if on("missing", "missing_always"):
+    say("Error: Cannot find package 'jsdom' imported from " + str(cwd / bad), sys.stderr); sys.exit(1)
+if mode == "companion_abort" and other: say("FATAL ERROR: heap out of memory", sys.stderr); sys.exit(134)
+if on("cache", "cache_always"):          # a tool cache left read-only inside the snapshot
+    cache = cwd / "node_modules" / (".vite-" + tool) / "deps"; cache.mkdir(parents=True)
+    (cache / "x.js").write_text(""); os.chmod(cache, 0o500); os.chmod(cache.parent, 0o500)
+if on("borrowed_always"): (borrowed / ".vite").mkdir(exist_ok=True)   # writes where it must not
+if on("blank100k", "blank100k_always"):
+    for stream in (sys.stdout, sys.stderr): say(" " * 100_000 + "\n" + "\t" * 100_000, stream)
+if on("enospc", "enospc_always"): say("Error: ENOSPC: no space left on device, write", sys.stderr)
+if on("eacces", "eacces_always"):
+    say("Error: EACCES: permission denied, mkdir 'node_modules/.vite'", sys.stderr)
+if on("worker"): say("Unhandled Rejection: Error: Worker exited unexpectedly", sys.stderr)
+if on("extra_text"): say("something odd happened")
+
+red = mode == "red" or (mode == "companion_red" and other)
+fail = hit or red
 if tool == "vitest":
-    if hit: print(" FAIL  " + bad + " > council_pilot_injected failure")
-    if hit: print({"be30": "AssertionError: expected 2 to be 30 // Object.is equality",
-                   "substring": "note: AssertionError: expected 2 to be 3 // Object.is equality (again)",
-                   }.get(mode, "AssertionError: expected 2 to be 3 // Object.is equality"))
-    if hit and mode == "big_ok": pad(1)
-    if mode == "red": print(" FAIL  src/lib/a.test.ts > existing")
-    extra = (str(more) + " failed | ") if fail else ""
-    print(" Test Files  " + extra + "2 passed (" + str(2 + more) + ")")
-    print("      Tests  " + extra + "5 passed (" + str(5 + more) + ")")
-    if hit and mode == "unhandled":  # the expected failure plus a worker error
-        print("     Errors  1 error")
-        print("Unhandled Rejection: Error: Worker exited unexpectedly")
+    out = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--outputFile="))
+    assert "--reporter=json" in sys.argv
+    one = lambda title, status="passed", texts=(): {"ancestorTitles": [], "title": title,
+        "fullName": title, "status": status, "failureMessages": list(texts)}
+    files = [{"name": str(cwd / "src/lib/a.test.ts"), "status": "passed", "message": "",
+              "assertionResults": [one("a1"), one("a2"), one("a3")]},
+             {"name": str(cwd / "src/lib/b.test.ts"), "status": "passed", "message": "",
+              "assertionResults": [one("b1"), one("b2")]}]
+    if red:
+        files[0]["status"] = "failed"
+        files[0]["assertionResults"][0] = one("a1", "failed", ["AssertionError: old\n    at a"])
+    if hit:
+        text = {"be30": "AssertionError: expected 2 to be 30 // Object.is equality",
+                "longer": "note: AssertionError: expected 2 to be 3 // Object.is equality",
+                }.get(mode, "AssertionError: expected 2 to be 3 // Object.is equality")
+        texts = [text + "\n    at " + bad + ":4:17"] + (["second message"] if mode == "two_messages" else [])
+        results = [one("council_pilot_injected failure", "failed", texts)]
+        if mode == "extra_diag": results.append(one("surprise", "failed", ["Error: surprise"]))
+        if mode == "renamed": results[0]["title"] += " (retry)"
+        files.append({"name": str(cwd / bad), "status": "failed", "message": "", "assertionResults": results})
+    if on("file_error"):   # a file that fails to load, not through an assertion
+        files.append({"name": str(cwd / "src/lib/c.test.ts"), "status": "failed",
+                      "message": "Error: EACCES: permission denied", "assertionResults": []})
+    if on("file_missing_dep"):
+        files.append({"name": str(cwd / "src/lib/c.test.ts"), "status": "failed",
+                      "message": "Error: Cannot find package 'jsdom'", "assertionResults": []})
+    if mode == "empty_always": files = []
+    every = [a for f in files for a in f["assertionResults"]]
+    failed = sum(a["status"] == "failed" for a in every)
+    bad_file = any(f["status"] == "failed" for f in files)
+    data = {"numTotalTests": len(every), "numPassedTests": len(every) - failed, "numFailedTests": failed,
+            "numPendingTests": 0, "numTodoTests": 0, "success": not bad_file, "testResults": files}
+    fail = bad_file
+    if on("inconsistent"): data["numFailedTests"] = 0
+    body = json.dumps(data)
+    if on("badjson"): body = body[:len(body) // 2]
+    if not on("noresult"):
+        pathlib.Path(out).write_text(body)
+        line = "JSON report written to " + out
+        say(" " * 100_000 + line if on("padded") else line)
 else:
-    if hit: print(str(pathlib.Path.cwd() / bad) + (":1:140" if mode == "be30" else ":1:14"))
-    if hit: print("Error: Type 'string' is not assignable to type 'number'."
-                  + (" Did you mean number[]?" if mode == "substring" else " "))
-    if hit and mode == "big_ok": pad(1)
-    print("svelte-check found %d errors and 0 warnings%s" % (more, " in 1 file" if fail else ""))
-if hit and mode == "flood":  # valid lines and counts first, the real problem past the limit
-    pad(2.1); print("Unhandled Rejection: Error: Worker exited unexpectedly")
-if hit and mode == "flood_quiet": pad(2.1)
-if hit and mode == "enospc": print("Error: ENOSPC: no space left on device, write")
-if hit and mode == "typeerror": print("TypeError: boom")
-if mode == "flood_pass": pad(2.1)
+    assert sys.argv[-2:] == ["--output", "machine"]
+    lines = ['1 START ' + json.dumps(str(cwd))]
+    lines.append('2 WARNING "src/lib/Old.svelte" 3:1 "Unused CSS selector \\".x\\""')
+    errors = 0
+    if red: lines.append('3 ERROR "src/lib/a.ts" 2:2 "Cannot find name \'y\'."'); errors += 1
+    if hit:
+        place = "1:140" if mode == "be30" else "1:14"
+        text = "Type 'string' is not assignable to type 'number'." + (" Did you mean it?" if mode == "longer" else "")
+        name = "src/lib/council_pilot_injected.ts" + (".bak" if mode == "renamed" else "")
+        line = "4 ERROR " + json.dumps(str(cwd / name)) + " " + place + " " + json.dumps(text)
+        lines.append(" " * 100_000 + line if mode == "padded" else line); errors += 1
+        if mode in ("extra_diag", "two_messages"):
+            lines.append('5 ERROR "src/lib/a.ts" 9:9 "Something else is wrong."'); errors += 1
+    if on("tsconfig", "tsconfig_always"):
+        lines.append('6 ERROR "tsconfig.json" 1:1 "File \'@tsconfig/svelte/tsconfig.json\' not found."'); errors += 1
+    if on("file_error"): lines.append('7 FAILURE "Error: EACCES: permission denied"')
+    fail = errors > 0
+    counted = 0 if on("inconsistent") else errors
+    if not on("noresult"):
+        lines.append("9 COMPLETED %d FILES %d ERRORS 1 WARNINGS %d FILES_WITH_PROBLEMS" % (12 + hit, counted, 1 + errors))
+    if on("badjson"): lines[1] = '2 WARNING "src/lib/Old.svelte 3:1 unterminated'
+    say("\n".join(lines))
+if on("flood", "flood_always"):   # more than the stream limit, after everything valid
+    for _ in range(1100): say("x" * 1023, sys.stderr)
+if on("late_worker"): say("Unhandled Rejection: Error: Worker exited unexpectedly", sys.stderr)
 sys.exit(1 if fail else 0)
 '''
 VERSIONS = {"vitest": "5.1.2", "svelte-check": "4.8.1", "typescript": "5.9.3"}
+BOTH = ("ts_error", "test_failure")
 
 
 def git(repo, *args):
     subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
                     "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+
+def listing(folder):
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*"))
 
 
 class FrontendCases(unittest.TestCase):
@@ -116,217 +161,328 @@ class FrontendCases(unittest.TestCase):
         return subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"],
                               check=True, capture_output=True, text=True).stdout.strip()
 
-    def mode(self, **modes):
+    def mode(self, both=None, **modes):
+        if both:
+            modes = {"vitest": both, "svelte-check": both}
         (self.modules / "mode.json").write_text(json.dumps(modes))
 
-    def run_cases(self, **kw):
+    def run_cases(self, leftovers=False, cleaned=True, borrowed_kept=True, **kw):
         kw.setdefault("node_modules", self.modules)
+        borrowed = listing(self.modules)
         report = fc.run(self.repo, self.commit, node=sys.executable, scratch=self.scratch,
                         timeout=kw.pop("timeout", 20), **kw)
-        # Nothing is left behind, the repository is untouched and no local path leaks.
-        self.assertEqual(list(self.scratch.iterdir()), [])
-        self.assertTrue((self.modules / "vitest/cli.py").is_file())
+        # Nothing is left behind, the repository and the borrowed dependencies are
+        # untouched, and no local path or internal field leaks into the report.
+        if not leftovers:
+            self.assertEqual(list(self.scratch.iterdir()), [])
+        if cleaned and not leftovers:
+            self.assertTrue(all(c["cleaned_up"] for c in report["cases"]))
+        if borrowed_kept:
+            self.assertEqual(listing(self.modules), borrowed)
         status = subprocess.run(["git", "-C", str(self.repo), "status", "--porcelain"],
                                 check=True, capture_output=True, text=True).stdout
         self.assertEqual(status, "")
-        self.assertNotIn(str(self.root), json.dumps(report))
+        text = json.dumps(report)
+        self.assertNotIn(str(self.root), text)
+        self.assertNotIn("_proof", text)
         self.assertTrue(report["observation_only"])
         self.assertEqual(report["authority"], "none")
+        if report["exit_status"] == 0:  # Success always means: all proven and all cleaned up.
+            self.assertTrue(set(report["summary"]) <= {"clean", "caught"})
+            for case in report["cases"]:
+                self.assertTrue(case["cleaned_up"])
+                self.assertTrue(all(c["status"] in ("passed", "failed") and not c["problems"]
+                                    and not c["unexplained_lines"] for c in case["commands"]))
         return report, {c["case"]: c for c in report["cases"]}
 
     def command(self, case, name):
         return next(c for c in case["commands"] if c["name"] == name)
 
-    def test_clean_baseline_and_both_injections_caught(self):
+    def detectors(self, mode, verdict, summary=None):
+        """Both tools in ``mode``; checks both injected cases and returns their detector runs."""
+        self.mode(mode)
         report, cases = self.run_cases()
-        self.assertEqual(report["summary"], {"clean": 1, "caught": 2})
-        self.assertEqual(report["exit_status"], 0)
+        for case in BOTH:
+            self.assertEqual(cases[case]["verdict"], verdict, (mode, case))
+        self.assertEqual(report["summary"], summary or {"clean": 1, verdict: 2}, mode)
+        self.assertEqual(report["exit_status"], {"caught": 0, "missed": 1}.get(verdict, 3), mode)
+        return {case: self.command(cases[case], cases[case]["detector"]) for case in BOTH}
+
+    # --- positive controls -------------------------------------------------------
+
+    def test_clean_baseline_and_both_injections_caught(self):
+        self.mode()
+        report, cases = self.run_cases()
+        self.assertEqual((report["summary"], report["exit_status"]), ({"clean": 1, "caught": 2}, 0))
         self.assertEqual([c["exit_code"] for c in cases["baseline"]["commands"]], [0, 0])
         self.assertEqual(self.command(cases["baseline"], "test")["counts"]["tests"],
-                         {"passed": 5, "failed": 0, "skipped": 0, "total": 5})
+                         {"passed": 5, "failed": 0, "total": 5, "skipped": 0})
         check = self.command(cases["ts_error"], "check")
-        self.assertEqual((check["exit_code"], check["counts"]["errors"]), (1, 1))
+        self.assertEqual((check["exit_code"], check["status"], check["counts"]["errors"]), (1, "failed", 1))
         self.assertEqual(self.command(cases["ts_error"], "test")["status"], "passed")
         test = self.command(cases["test_failure"], "test")
         self.assertEqual((test["exit_code"], test["counts"]["tests"]["failed"]), (1, 1))
-        self.assertEqual(test["argv"], ["node", "node_modules/vitest/<bin>", "run"])
+        self.assertEqual(test["argv"], ["node", "node_modules/vitest/<bin>", "run", "--reporter=json",
+                                        "--outputFile=<results>/test.json"])
+        self.assertEqual(check["argv"][-2:], ["--output", "machine"])
         for case in cases.values():
-            self.assertTrue(case["cleaned_up"])
             self.assertGreaterEqual(case["total_seconds"], case["setup_seconds"])
             self.assertTrue(all(c["wall_seconds"] >= 0 for c in case["commands"]))
 
+    def test_100kb_of_blank_output_is_harmless_and_fast(self):
+        started = time.perf_counter()
+        for run in self.detectors("blank100k_always", "caught").values():
+            self.assertEqual((run["problems"], run["unexplained_lines"]), ([], 0))
+            self.assertLess(run["wall_seconds"], 5)
+        self.assertLess(time.perf_counter() - started, 15)
+        # Parsing alone: a megabyte of whitespace lines in well under a second.
+        started, problems = time.perf_counter(), []
+        self.assertEqual(fc.stream_lines((b" " * 99 + b"\n") * 10_000, problems, "stdout"), [])
+        self.assertEqual(fc.parse_check([" ".join(["1"] * 50_000)] * 20, [])[0], None)
+        self.assertLess(time.perf_counter() - started, 1)
+
+    def test_read_only_cache_in_the_snapshot_is_cleaned_and_borrowed_files_untouched(self):
+        os.chmod(self.modules, 0o555)  # the borrowed folder itself is read-only
+        try:
+            self.mode("cache_always")
+            report, cases = self.run_cases()
+        finally:
+            os.chmod(self.modules, 0o755)
+        self.assertEqual((report["summary"], report["exit_status"]), ({"clean": 1, "caught": 2}, 0))
+
+    # --- nothing but the exact injected failure counts ---------------------------
+
+    def test_expected_failure_must_match_exactly(self):
+        # "expected 2 to be 30" / column 140; the right text in a longer one; another
+        # test or file name; a second message.
+        for mode in ("be30", "longer", "renamed"):
+            for run in self.detectors(mode, "inconclusive").values():
+                self.assertEqual((run["exit_code"], run["status"], run["problems"]), (1, "failed", []), mode)
+        self.mode(vitest="two_messages")
+        self.assertEqual(self.run_cases()[1]["test_failure"]["verdict"], "inconclusive")
+
+    def test_unknown_extra_diagnostics_are_inconclusive(self):
+        for run in self.detectors("extra_diag", "inconclusive").values():  # a second structured failure
+            self.assertEqual((run["status"], run["problems"]), ("failed", []))
+        for run in self.detectors("extra_text", "inconclusive").values():  # a line no format defines
+            self.assertEqual(run["status"], "uncertain")
+            self.assertIn("unexplained_output", run["problems"])
+            self.assertEqual(run["unexplained_sample"][0], "something odd happened")
+
+    def test_infrastructure_errors_beside_valid_results_are_inconclusive(self):
+        for mode in ("eacces", "enospc", "worker", "late_worker"):
+            for run in self.detectors(mode, "inconclusive").values():
+                self.assertEqual((run["exit_code"], run["status"]), (1, "uncertain"), mode)
+                self.assertEqual(run["problems"], ["unexplained_output"], mode)
+                self.assertIsNotNone(run["counts"], mode)  # the valid result was there too
+        for mode in ("eacces_always", "enospc_always"):  # even a baseline that exits 0
+            self.mode(mode)
+            report, cases = self.run_cases()
+            self.assertEqual([c["exit_code"] for c in cases["baseline"]["commands"]], [0, 0])
+            self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3), mode)
+
+    def test_file_level_failures_are_not_assertion_failures(self):
+        for run in self.detectors("file_error", "inconclusive").values():
+            self.assertEqual(run["status"], "uncertain")
+        self.mode(vitest="file_missing_dep")
+        report, cases = self.run_cases()
+        run = self.command(cases["test_failure"], "test")
+        self.assertEqual((run["status"], run["reason"]), ("unavailable", "dependency_missing"))
+
+    def test_cut_off_or_over_long_output_is_inconclusive(self):
+        for mode, problem in (("flood", "stderr_truncated"), ("padded", "stdout_line_too_long")):
+            for run in self.detectors(mode, "inconclusive").values():
+                self.assertEqual(run["status"], "uncertain", mode)
+                self.assertIn(problem, run["problems"], mode)
+        self.mode(vitest="flood_always")  # a passing baseline that could not be read in full
+        report, cases = self.run_cases()
+        self.assertEqual(self.command(cases["baseline"], "test")["exit_code"], 0)
+        self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3))
+
+    def test_missing_malformed_or_contradictory_results_are_inconclusive(self):
+        for mode in ("noresult", "badjson", "inconsistent"):
+            for run in self.detectors(mode, "inconclusive").values():
+                self.assertEqual((run["exit_code"], run["status"], run["counts"]), (1, "uncertain", None), mode)
+                self.assertIn("result_not_usable", run["problems"], mode)
+        self.mode(vitest="empty_always")  # a test run without tests proves nothing
+        self.assertEqual(self.run_cases()[0]["summary"], {"inconclusive": 3})
+
+    def test_samples_of_unexplained_output_carry_no_local_paths(self):
+        (self.modules / "vitest/cli.py").write_text("raise RuntimeError('/etc/secret ~/x file:///y')\n")
+        report, cases = self.run_cases()
+        run = self.command(cases["baseline"], "test")
+        self.assertEqual((run["status"], run["exit_code"]), ("uncertain", 1))
+        text = json.dumps(run["unexplained_sample"])
+        self.assertIn("RuntimeError", text)
+        for leak in ("/usr", "/etc", "python3", "~/x", "file:"):
+            self.assertNotIn(leak, text)
+
+    def test_startup_failure_crash_and_timeout_are_inconclusive(self):
+        for mode, status in (("startup", "uncertain"), ("abort", "uncertain")):
+            self.mode(mode)
+            report, cases = self.run_cases()
+            self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3), mode)
+            self.assertEqual(self.command(cases["baseline"], "test")["status"], status)
+        self.mode(vitest="sleep")
+        report, cases = self.run_cases(timeout=1, cases=["test_failure"])
+        test = self.command(cases["baseline"], "test")
+        self.assertEqual((test["status"], test["exit_code"]), ("timeout", None))
+        self.assertLess(test["wall_seconds"], 10)
+        self.assertEqual(report["summary"], {"inconclusive": 2})
+
+    def test_parsing_counts_against_the_time_budget(self):
+        real = fc.perf_counter
+        with mock.patch.object(fc, "parse_check", side_effect=lambda *a: (time.sleep(1.2), fc.parse_test({}, []))[1:] + ([],)), \
+                mock.patch.object(fc, "perf_counter", real):
+            report, cases = self.run_cases(timeout=1)
+        self.assertEqual(self.command(cases["baseline"], "check")["status"], "timeout")
+        self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3))
+
+    def test_companion_command_must_still_pass(self):
+        for mode in ("companion_abort", "companion_red"):
+            for tool, case, name in (("vitest", "ts_error", "test"), ("svelte-check", "test_failure", "check")):
+                self.mode(**{tool: mode})
+                report, cases = self.run_cases()
+                self.assertNotEqual(self.command(cases[case], name)["status"], "passed")
+                self.assertEqual(self.command(cases[case], cases[case]["detector"])["status"], "failed")
+                self.assertEqual(cases[case]["verdict"], "inconclusive", (mode, tool))
+                self.assertEqual(report["summary"], {"clean": 1, "caught": 1, "inconclusive": 1})
+                self.assertEqual(report["exit_status"], 3)
+
+    def test_failing_baseline_and_missed_injection(self):
+        self.mode("red")
+        report, cases = self.run_cases()
+        self.assertEqual(cases["baseline"]["verdict"], "failing")
+        self.assertEqual((report["summary"], report["exit_status"]), ({"failing": 1, "inconclusive": 2}, 3))
+        self.mode(vitest="blind")
+        report, cases = self.run_cases()
+        self.assertEqual(report["summary"], {"clean": 1, "caught": 1, "missed": 1})
+        self.assertEqual((cases["test_failure"]["verdict"], report["exit_status"]), ("missed", 1))
+
+    # --- missing dependencies are unavailable -------------------------------------
+
     def test_missing_dependencies_are_unavailable(self):
         report, cases = self.run_cases(node_modules=self.root / "absent")
-        self.assertEqual(report["summary"], {"unavailable": 3})
-        self.assertEqual(report["exit_status"], 3)
+        self.assertEqual((report["summary"], report["exit_status"]), ({"unavailable": 3}, 3))
         for case in cases.values():
             self.assertEqual((case["reason"], case["commands"]), ("node_modules_missing", []))
+        for run in self.detectors("missing", "unavailable").values():  # noticed by the tool, after a clean baseline
+            self.assertEqual((run["exit_code"], run["status"], run["reason"]), (1, "unavailable", "dependency_missing"))
+        self.mode("missing_always")
+        self.assertEqual(self.run_cases()[0]["summary"], {"unavailable": 3})
 
-    def test_missing_tool_and_wrong_version_are_unavailable(self):
+    def test_missing_tool_version_mismatch_and_absent_pinned_package(self):
         (self.modules / "svelte-check/cli.py").unlink()
         report, cases = self.run_cases()
         self.assertEqual(report["summary"], {"unavailable": 3})  # no case without both commands
         self.assertEqual(self.command(cases["ts_error"], "check")["reason"], "tool_missing:svelte-check")
-        self.assertEqual(self.command(cases["test_failure"], "test")["exit_code"], 1)
+        (self.modules / "svelte-check/cli.py").write_text(FAKE_TOOL)
         (self.modules / "vitest/package.json").write_text(
             json.dumps({"version": "0.0.1", "bin": {"vitest": "./cli.py"}}))
-        report, cases = self.run_cases()
-        self.assertEqual(report["summary"], {"unavailable": 3})
-        self.assertEqual(cases["baseline"]["reason"], "dependency_version_mismatch:vitest")
-
-    def test_tool_failure_is_never_a_caught_defect(self):
-        for mode in ("crash", "abort", "red"):
-            self.mode(vitest=mode, **{"svelte-check": mode})
-            report, cases = self.run_cases()
-            self.assertNotIn("caught", report["summary"], mode)
-            self.assertEqual(report["exit_status"], 3, mode)
-            self.assertEqual(cases["ts_error"]["verdict"], "inconclusive", mode)
-            self.assertEqual(cases["test_failure"]["verdict"], "inconclusive", mode)
-        self.assertEqual(cases["baseline"]["verdict"], "failing")  # "red": real counted failures
-        self.mode(vitest="crash")
-        self.assertEqual(self.run_cases()[1]["baseline"]["verdict"], "inconclusive")
-        self.mode(vitest="abort")
-        self.assertEqual(self.command(self.run_cases()[1]["baseline"], "test")["status"], "tool_error")
-
-    def test_failures_after_a_passing_baseline_need_the_exact_injected_failure(self):
-        both = lambda mode: {"vitest": mode, "svelte-check": mode}
-        self.mode(**both("missing"))
-        report, cases = self.run_cases()
-        self.assertEqual(report["summary"], {"clean": 1, "unavailable": 2})
-        self.assertEqual(report["exit_status"], 3)
-        for case in ("ts_error", "test_failure"):
-            run = self.command(cases[case], cases[case]["detector"])
-            self.assertEqual((run["exit_code"], run["status"], run["reason"]),
-                             (1, "unavailable", "dependency_missing"))
-            self.assertTrue(run["mentions_injection"])
-        for mode in ("ambiguous", "nocounts", "extra"):
-            self.mode(**both(mode))
-            report, cases = self.run_cases()
-            self.assertEqual(report["summary"], {"clean": 1, "inconclusive": 2}, mode)
-            self.assertEqual(report["exit_status"], 3, mode)
-            for case in ("ts_error", "test_failure"):
-                run = self.command(cases[case], cases[case]["detector"])
-                self.assertEqual((run["exit_code"], run["status"]), (1, "failed"), mode)
-                self.assertTrue(run["mentions_injection"], mode)
-                self.assertEqual(run["expected_failure_seen"], mode != "ambiguous", mode)
-
-    def detector_runs(self, mode, verdict, summary=None):
-        """Both tools in ``mode``; returns each injected case's detector command."""
-        self.mode(**{"vitest": mode, "svelte-check": mode})
-        report, cases = self.run_cases()
-        runs = {}
-        for case in ("ts_error", "test_failure"):
-            self.assertEqual(cases[case]["verdict"], verdict, (mode, case))
-            runs[case] = self.command(cases[case], cases[case]["detector"])
-        self.assertEqual(report["summary"], summary or {"clean": 1, verdict: 2}, mode)
-        self.assertEqual(report["exit_status"], 0 if verdict == "caught" else 3, mode)
-        return runs
-
-    def test_expected_diagnostic_must_match_exactly(self):
-        # "expected 2 to be 30", column 140, and the right text inside a longer line.
-        for mode in ("be30", "substring"):
-            for run in self.detector_runs(mode, "inconclusive").values():
-                self.assertEqual((run["exit_code"], run["status"]), (1, "failed"), mode)
-                self.assertFalse(run["expected_failure_seen"], mode)
-                self.assertFalse(run["tool_error_seen"] or run["output_truncated"], mode)
-        for case, good in (("ts_error", "src/lib/council_pilot_injected.ts:1:14 \n"
-                            "Error: Type 'string' is not assignable to type 'number'. "),
-                           ("test_failure", " FAIL  src/lib/council_pilot_injected.test.ts > "
-                            "council_pilot_injected failure\nother line\n"
-                            "AssertionError: expected 2 to be 3 // Object.is equality")):
-            count = lambda text: len(fc.re.findall(fc.CASES[case]["expect"], text, fc.re.M))
-            self.assertEqual(count("before\n" + good + "\nafter\n"), 1)
-            self.assertEqual(count(good + "0"), 0)
-            self.assertEqual(count("x" + good), 0)
-            self.assertEqual(count(good + "\n" + good + "\n"), 2)  # twice is not "once"
-
-    def test_cut_off_capture_is_inconclusive_even_with_valid_lines_before_the_limit(self):
-        for mode in ("flood", "flood_quiet"):  # with and without an error hidden past the limit
-            for run in self.detector_runs(mode, "inconclusive").values():
-                self.assertTrue(run["output_truncated"], mode)
-                self.assertTrue(run["expected_failure_seen"], mode)  # valid lines came first
-                self.assertFalse(run["tool_error_seen"], mode)       # the error was never read
-                self.assertEqual(run["exit_code"], 1)
-        self.mode(vitest="flood_pass")  # a passing baseline that could not be read in full
-        report, cases = self.run_cases()
-        self.assertTrue(self.command(cases["baseline"], "test")["output_truncated"])
-        self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3))
-
-    def test_infrastructure_errors_mixed_with_valid_output_are_inconclusive(self):
-        runs = self.detector_runs("enospc", "inconclusive")
-        for run in runs.values():
-            self.assertTrue(run["expected_failure_seen"] and run["tool_error_seen"])
-        self.assertEqual(runs["test_failure"]["counts"]["tests"]["failed"], 1)
-        for run in self.detector_runs("typeerror", "inconclusive").values():  # some other error line
-            self.assertTrue(run["expected_failure_seen"])
-            self.assertFalse(run["tool_error_seen"])
-            self.assertEqual(run["error_lines"], 2)
-        for text in ("Error: ENOSPC: no space left on device, write", "Worker exited unexpectedly",
-                     "[vitest] Worker error: channel closed", "FATAL ERROR: heap out of memory",
-                     "Vitest caught 1 unhandled error during the test run.", "     Errors  1 error"):
-            self.assertTrue(fc.TOOL_ERROR.search(text), text)
-
-    def test_positive_controls_still_catch(self):
-        for mode in ("ok", "big_ok"):  # "big_ok": a megabyte of output, still under the limit
-            for run in self.detector_runs(mode, "caught").values():
-                self.assertTrue(run["expected_failure_seen"])
-                self.assertFalse(run["output_truncated"] or run["tool_error_seen"])
-                self.assertEqual((run["exit_code"], run["error_lines"]), (1, 1))
+        self.assertEqual(self.run_cases()[1]["baseline"]["reason"], "dependency_version_mismatch:vitest")
+        (self.modules / "vitest/package.json").write_text(
+            json.dumps({"version": VERSIONS["vitest"], "bin": {"vitest": "./cli.py"}}))
+        self.assertEqual(len(fc.PINNED), 8)
+        (self.modules / "typescript/package.json").unlink()
+        self.assertEqual(self.run_cases()[1]["baseline"]["reason"], "dependency_missing:typescript")
 
     def test_missing_configuration_dependency_is_unavailable(self):
-        for text in ("error TS6053: File '@tsconfig/svelte/tsconfig.json' not found.",
-                     'failed to resolve "extends":"@tsconfig/svelte/tsconfig.json" in tsconfig.json',
-                     "Cannot find type definition file for 'svelte'."):
-            self.assertTrue(fc.MISSING.search(text), text)
-        self.mode(**{"svelte-check": "tsconfig_hit"})  # noticed only after a passing baseline
+        self.mode(**{"svelte-check": "tsconfig"})  # reported by the tool after a passing baseline
         report, cases = self.run_cases()
         run = self.command(cases["ts_error"], "check")
-        self.assertEqual((run["exit_code"], run["status"], run["reason"]),
-                         (1, "unavailable", "dependency_missing"))
-        self.assertEqual(report["summary"], {"clean": 1, "unavailable": 1, "caught": 1})
-        self.mode(**{"svelte-check": "tsconfig"})
-        report, cases = self.run_cases()
-        self.assertEqual((report["summary"], report["exit_status"]), ({"unavailable": 3}, 3))
-        # Checked before anything runs when the commit's tsconfig.json names the package.
-        self.mode()
+        self.assertEqual((run["exit_code"], run["status"], run["reason"]), (1, "unavailable", "dependency_missing"))
+        self.mode(**{"svelte-check": "tsconfig_always"})
+        self.assertEqual(self.run_cases()[0]["summary"], {"unavailable": 3})
+        self.mode()  # checked before anything runs when the commit's tsconfig.json names it
         (self.repo / "tsconfig.json").write_text('{"extends": "@tsconfig/svelte/tsconfig.json"}')
         self.commit = self.save()
         report, cases = self.run_cases()
-        self.assertEqual(report["summary"], {"unavailable": 3})
         self.assertEqual((cases["baseline"]["reason"], cases["baseline"]["commands"]),
                          ("config_dependency_missing:@tsconfig/svelte/tsconfig.json", []))
         (self.modules / "@tsconfig/svelte").mkdir(parents=True)
         (self.modules / "@tsconfig/svelte/tsconfig.json").write_text("{}")
         self.assertEqual(self.run_cases()[0]["summary"], {"clean": 1, "caught": 2})
 
-    def test_helper_file_errors_are_inconclusive(self):
-        report = fc.run(self.repo, self.commit, node=sys.executable, node_modules=self.modules,
-                        scratch=self.root / "no-such-folder", timeout=20)
-        self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3))
-        self.assertEqual(report["cases"][0]["reason"], "helper_io_error:FileNotFoundError")
-
-    def test_companion_command_must_still_pass(self):
-        # vitest breaks only while the TypeScript error is injected (and the other way round).
-        for mode, status in (("companion_abort", "tool_error"), ("companion_red", "failed")):
-            for tool, case, name in (("vitest", "ts_error", "test"),
-                                     ("svelte-check", "test_failure", "check")):
-                self.mode(**{tool: mode})
-                report, cases = self.run_cases()
-                self.assertEqual(self.command(cases[case], name)["status"], status)
-                self.assertEqual(self.command(cases[case], cases[case]["detector"])["exit_code"], 1)
-                self.assertEqual(cases[case]["verdict"], "inconclusive", (mode, tool))
-                self.assertEqual(report["summary"], {"clean": 1, "caught": 1, "inconclusive": 1})
-                self.assertEqual(report["exit_status"], 3)
-
-    def test_extra_tool_error_beside_the_expected_failure_is_inconclusive(self):
-        self.mode(vitest="unhandled")
+    def test_unknown_script_is_not_run(self):
+        self.write_manifest(test="vitest run && touch pwned")
+        self.commit = self.save()
         report, cases = self.run_cases()
-        run = self.command(cases["test_failure"], "test")
-        self.assertTrue(run["expected_failure_seen"] and run["tool_error_seen"])
-        self.assertEqual(run["counts"]["tests"]["failed"], 1)
-        self.assertEqual(cases["test_failure"]["verdict"], "inconclusive")
-        self.assertEqual((report["summary"], report["exit_status"]),
-                         ({"clean": 1, "caught": 1, "inconclusive": 1}, 3))
+        self.assertEqual(self.command(cases["baseline"], "test"),
+                         {"name": "test", "status": "unavailable", "reason": "script_not_recognized"})
+        self.assertEqual(report["summary"], {"unavailable": 3})
+
+    # --- cleanup and isolation ----------------------------------------------------
+
+    def test_forced_cleanup_failure_suppresses_success(self):
+        self.mode()
+        with mock.patch.object(fc.shutil, "rmtree", side_effect=PermissionError("forced")):
+            report, cases = self.run_cases(leftovers=True)
+        self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3))
+        self.assertEqual(cases["baseline"]["verdict_before_cleanup"], "clean")
+        for case in cases.values():
+            self.assertEqual((case["cleaned_up"], case["reason"]), (False, "cleanup_failed:PermissionError"))
+        self.assertEqual(len(list(self.scratch.iterdir())), 3)
+        for left in self.scratch.iterdir():
+            fc.shutil.rmtree(left)
+        # Only the baseline fails to clean up: later cases may not lean on it either.
+        calls, real = [], fc.remove_owned
+        def first_fails(work, identity):
+            calls.append(work)
+            return real(work, identity) or ("cleanup_failed:leftover" if len(calls) == 1 else None)
+        with mock.patch.object(fc, "remove_owned", side_effect=first_fails):
+            report, cases = self.run_cases(cleaned=False)
+        self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3))
+        self.assertEqual([c["cleaned_up"] for c in report["cases"]], [False, True, True])
+
+    @unittest.skipIf(os.geteuid() == 0, "file permissions do not bind the superuser")
+    def test_cleanup_failure_from_a_read_only_scratch_folder(self):
+        self.mode()
+        real = fc.remove_owned
+        def locked(work, identity):  # the scratch folder turns read-only before cleanup
+            os.chmod(self.scratch, 0o500)
+            return real(work, identity)
+        try:
+            with mock.patch.object(fc, "remove_owned", side_effect=locked):
+                report, cases = self.run_cases(leftovers=True)
+        finally:
+            os.chmod(self.scratch, 0o700)
+        self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3))
+        self.assertEqual((cases["baseline"]["reason"], cases["baseline"]["verdict_before_cleanup"]),
+                         ("cleanup_failed:PermissionError", "clean"))
+        self.assertEqual(cases["ts_error"]["reason"], "helper_io_error:PermissionError")
+        self.assertEqual(os.stat(self.scratch).st_mode & 0o777, 0o700)
+
+    def test_cleanup_removes_only_the_owned_folder_and_never_follows_links(self):
+        outside = self.root / "outside"
+        (outside / "keep").mkdir(parents=True)
+        (outside / "keep/file").write_text("borrowed")
+        os.chmod(outside / "keep", 0o500)
+        work = Path(tempfile.mkdtemp(dir=self.scratch))
+        (work / "locked/deep").mkdir(parents=True)
+        (work / "locked/deep/f").write_text("")
+        (work / "link").symlink_to(outside, target_is_directory=True)
+        (work / "locked/link").symlink_to(outside / "keep", target_is_directory=True)
+        os.chmod(work / "locked/deep", 0o500)
+        os.chmod(work / "locked", 0o500)
+        info = os.lstat(work)
+        self.assertEqual(fc.remove_owned(work, (info.st_dev, info.st_ino + 1)), "work_folder_replaced")
+        self.assertTrue(work.is_dir())
+        self.assertIsNone(fc.remove_owned(work, (info.st_dev, info.st_ino)))
+        self.assertFalse(os.path.lexists(work))
+        self.assertEqual((outside / "keep/file").read_text(), "borrowed")
+        self.assertEqual(os.stat(outside / "keep").st_mode & 0o777, 0o500)  # not even its mode changed
+        os.chmod(outside / "keep", 0o700)
+
+    def test_change_to_borrowed_dependencies_suppresses_success(self):
+        self.mode(vitest="borrowed_always")
+        try:
+            report, cases = self.run_cases(cleaned=False, borrowed_kept=False)
+        finally:
+            (self.modules / ".vite").rmdir()
+        self.assertEqual(cases["baseline"]["reason"], "borrowed_dependencies_changed")
+        self.assertEqual(cases["baseline"]["verdict_before_cleanup"], "clean")
+        self.assertEqual(report["exit_status"], 3)
+        self.assertNotIn("caught", report["summary"])
 
     def test_injection_never_follows_links_out_of_the_snapshot(self):
         link = self.repo / "src/lib/council_pilot_injected.ts"
@@ -336,50 +492,17 @@ class FrontendCases(unittest.TestCase):
         self.assertEqual(report["summary"], {"unavailable": 3})
         self.assertEqual(cases["baseline"]["reason"], "snapshot_unsafe")
         link.unlink()
-        link.symlink_to("../../node_modules/leak.ts")  # dangling, into the borrowed dependencies
+        link.symlink_to("../../node_modules/leak.ts")  # dangling, towards the dependencies
         self.commit = self.save()
         report, cases = self.run_cases()
         self.assertEqual(cases["ts_error"]["reason"], "injection_target_unusable")
-        self.assertEqual(report["summary"], {"clean": 1, "unavailable": 1, "caught": 1})
         git(self.repo, "rm", "-rq", "src/lib")
         (self.repo / "src").mkdir(exist_ok=True)
         (self.repo / "src/lib").symlink_to("../node_modules/vitest", target_is_directory=True)
         self.commit = self.save()
         report, cases = self.run_cases()
-        for case in ("ts_error", "test_failure"):
+        for case in BOTH:
             self.assertEqual(cases[case]["reason"], "injection_target_unusable")
-        leaked = [p for p in (self.root / "deps").rglob("*") if "leak" in p.name or fc.MARKER in p.name]
-        self.assertEqual(leaked, [])
-
-    def test_missing_module_in_the_baseline_is_unavailable(self):
-        (self.modules / "vitest/cli.py").write_text(
-            "import sys; print(\"Error: Cannot find module 'vite'\"); sys.exit(1)\n")
-        report, cases = self.run_cases()
-        self.assertEqual(self.command(cases["baseline"], "test")["reason"], "dependency_missing")
-        self.assertEqual(report["summary"], {"unavailable": 3})
-        self.assertEqual(cases["test_failure"]["verdict"], "unavailable")
-
-    def test_undetected_injection_is_missed(self):
-        self.mode(vitest="blind")
-        report, cases = self.run_cases()
-        self.assertEqual(report["summary"], {"clean": 1, "caught": 1, "missed": 1})
-        self.assertEqual((cases["test_failure"]["verdict"], report["exit_status"]), ("missed", 1))
-
-    def test_timeout_is_bounded_and_inconclusive(self):
-        self.mode(vitest="sleep")
-        report, cases = self.run_cases(timeout=1, cases=["test_failure"])
-        test = self.command(cases["baseline"], "test")
-        self.assertEqual((test["status"], test["exit_code"]), ("timeout", None))
-        self.assertLess(test["wall_seconds"], 10)
-        self.assertEqual(report["summary"], {"inconclusive": 2})
-
-    def test_unknown_script_is_not_run(self):
-        self.write_manifest(test="vitest run && touch pwned")
-        self.commit = self.save()
-        report, cases = self.run_cases()
-        self.assertEqual(self.command(cases["baseline"], "test"),
-                         {"name": "test", "status": "unavailable", "reason": "script_not_recognized"})
-        self.assertEqual(report["summary"], {"unavailable": 3})
 
     def test_existing_injection_path_and_tracked_node_modules_refused(self):
         (self.repo / "src/lib/council_pilot_injected.ts").write_text("export {};\n")
@@ -391,6 +514,14 @@ class FrontendCases(unittest.TestCase):
         self.commit = self.save()
         report, _ = self.run_cases()
         self.assertEqual(report["cases"][0]["reason"], "commit_tracks_node_modules")
+
+    def test_helper_file_errors_are_inconclusive(self):
+        report = fc.run(self.repo, self.commit, node=sys.executable, node_modules=self.modules,
+                        scratch=self.root / "no-such-folder", timeout=20)
+        self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3))
+        self.assertEqual(report["cases"][0]["reason"], "helper_io_error:FileNotFoundError")
+
+    # --- interface ----------------------------------------------------------------
 
     def test_commit_must_be_a_known_full_id(self):
         for bad in ("HEAD", self.commit[:12], "--output=x"):
