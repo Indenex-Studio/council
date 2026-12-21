@@ -1,6 +1,8 @@
 # Cloud overflow
 
 Off by default. Settings → Workers → Cloud overflow (`cloud_overflow`, `cloud_overflow_limit`).
+New coordinator work already goes to the cloud first when it can ([cloud-first.md](cloud-first.md));
+overflow handles work that started out local.
 
 When every local worker slot (`max_workers`) is busy, the queue moves waiting work to a Codex
 cloud task instead of letting it wait. The move happens in the ordinary queue pass (spawn, slot
@@ -13,7 +15,9 @@ Only work that has never run and that the cloud can do the same way:
 
 - a writable worker (`edit_in_worktree` / `edit_and_push`) on this computer, not on a device;
 - no model chosen for it and no agent-scoped routing policy;
-- not graphical, not a review (reviews stay local and read-only);
+- not graphical, not a review (reviews stay local and read-only), and nothing in its title,
+  task or task kind says it needs this computer (the [cloud first](cloud-first.md) rules: GPU,
+  art software, local hardware);
 - in a project with a GitHub repo, whose branch reservation matches that repo;
 - an untouched worktree: no uncommitted changes and no commits beyond its base, and a start
   that is already on GitHub (contained in `origin/<base>`), since the cloud task starts from there.

@@ -55,6 +55,11 @@ fn unsuitable(st: &AppState, t: &Thread) -> Result<Option<&'static str>> {
         return Ok(Some("read-only work can't be enforced in the cloud"));
     }
     let facts = dispatch::facts(&st.store, &t.id)?;
+    // Work that needs this computer (a GPU, art software, local hardware) never moves.
+    let request = json!({"title": t.title, "task": t.task, "task_kind": facts["task_kind"]});
+    if super::placement::local_only(&request).is_some() {
+        return Ok(Some("it needs this computer"));
+    }
     if facts["review_of"].is_string()
         || matches!(facts["task_kind"].as_str(), Some("review" | "code_review" | "design_review"))
     {
@@ -95,17 +100,24 @@ fn unsuitable(st: &AppState, t: &Thread) -> Result<Option<&'static str>> {
 /// A Codex account with room for one more cloud task that routing allows for this work, the
 /// worker's own account first, then the least busy.
 fn account_for(st: &AppState, t: &Thread) -> Result<Option<Account>> {
+    let facts = dispatch::facts(&st.store, &t.id)?;
+    codex_account(st, &t.project_id, &facts, t.account_id.as_deref(), false)
+}
+
+/// A Codex account with room for one more cloud task (`cloud_overflow_limit`), not at a usage
+/// limit, whose cloud route routing allows for work with these task facts without an effort
+/// override. `prefer` is tried first, then the least busy; `only` tries `prefer` alone.
+pub(super) fn codex_account(st: &AppState, project_id: &str, facts: &serde_json::Value, prefer: Option<&str>, only: bool) -> Result<Option<Account>> {
     let settings = st.settings();
     let limit = settings.cloud_overflow_limit.max(1) as usize;
     let limits = crate::chats::limits(st);
-    let facts = dispatch::facts(&st.store, &t.id)?;
     let options = json!({"cloud": true, "task": facts});
     let mut accounts: Vec<(usize, bool, Account)> = st
         .store
         .accounts()?
         .into_iter()
-        .filter(|a| a.kind == BackendKind::Codex)
-        .map(|a| (cloud_load(st, &a.id), t.account_id.as_deref() != Some(a.id.as_str()), a))
+        .filter(|a| a.kind == BackendKind::Codex && (!only || prefer == Some(a.id.as_str())))
+        .map(|a| (cloud_load(st, &a.id), prefer != Some(a.id.as_str()), a))
         .collect();
     accounts.sort_by_key(|(load, other, _)| (*other, *load));
     for (load, _, a) in accounts {
@@ -116,7 +128,7 @@ fn account_for(st: &AppState, t: &Thread) -> Result<Option<Account>> {
             continue;
         }
         // Validate the cloud route without the worker's agent scope, which a mover never has.
-        match crate::orchestration::launch(&st.store, &settings, &a, Some(&t.project_id), None, None, Some(&options)) {
+        match crate::orchestration::launch(&st.store, &settings, &a, Some(project_id), None, None, Some(&options)) {
             Ok(choice) if choice.effort.is_none() => return Ok(Some(a)),
             _ => continue,
         }

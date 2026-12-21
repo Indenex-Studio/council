@@ -169,15 +169,27 @@ pub struct Settings {
     pub chunked_replies: bool,
     /// Hand off finished local and Codex cloud work by itself: start an independent reviewer for each finished
     /// commit, send failed reviews back for correction, and mark passed work done so dependent work
-    /// starts (see projects::autopilot). Independent of `auto_approve`.
+    /// starts (see projects::autopilot). Independent of `auto_approve`. On by default, also for
+    /// installs from before it was (see `migrate`); turning it off is kept.
     pub autonomous_handoffs: bool,
+    /// Cloud first: the coordinator's new work runs as a Codex cloud task unless it needs this
+    /// computer (GPU, artwork, desktop-only software or hardware) or a Codex account has no room
+    /// (see projects::placement). On by default.
+    pub cloud_first: bool,
     /// When every local worker slot is busy, move waiting work that has never run to a Codex cloud
     /// task instead (see projects::overflow). Off by default.
     pub cloud_overflow: bool,
     /// Codex cloud tasks at once per account, counting the ones already starting, running or
-    /// waiting, before overflow stops moving work to that account.
+    /// waiting, before cloud first and overflow stop sending work to that account.
     pub cloud_overflow_limit: u32,
+    /// Which one-time default changes (`migrate`) this file has had. Missing in files written
+    /// before the first one, so it reads as 0 there; new settings start at the current version.
+    #[serde(default)]
+    pub settings_version: u32,
 }
+
+/// See `Settings::migrate`.
+pub const SETTINGS_VERSION: u32 = 1;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -234,12 +246,14 @@ impl Default for Settings {
             text_size: 15,
             ui_zoom: 100,
             chunked_replies: true,
-            autonomous_handoffs: false,
+            autonomous_handoffs: true,
+            cloud_first: true,
             cloud_overflow: false,
             cloud_overflow_limit: crate::projects::overflow::DEFAULT_LIMIT,
             coordinator_delegates: true,
             web_research: true,
             auto_approve: "reads".into(),
+            settings_version: SETTINGS_VERSION,
         }
     }
 }
@@ -276,9 +290,23 @@ pub fn codex_site_pattern(site: &str) -> Option<String> {
 const FORBIDDEN_PREFIXES: &[&str] = &["git push", "curl", "wget", "ssh", "scp", "nc", "sudo", "rm -rf /"];
 
 impl Settings {
+    /// One-time changes to defaults for a file saved by an older Council. Only values the user
+    /// couldn't have chosen yet change; everything else, Everything (`auto_approve = "all"`)
+    /// included, stays exactly as it was. The next save records the version, so a choice made
+    /// after this (turning handoffs off again) is kept.
+    fn migrate(mut self) -> Self {
+        if self.settings_version < 1 {
+            // Handoffs were off by default and every save wrote that default, so `false` here
+            // can't be told apart from a choice. It's on by default now.
+            self.autonomous_handoffs = true;
+        }
+        self.settings_version = self.settings_version.max(SETTINGS_VERSION);
+        self
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
-            Ok(s) => Ok(toml::from_str(&s)?),
+            Ok(s) => Ok(toml::from_str::<Self>(&s)?.migrate()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e.into()),
         }
@@ -297,7 +325,7 @@ impl Settings {
             Err(e) => return Err(e.into()),
         };
         if let Ok(s) = toml::from_str::<Self>(&text) {
-            return Ok((s, vec![]));
+            return Ok((s.migrate(), vec![]));
         }
         let table: toml::Table = toml::from_str(&text)?;
         let mut kept = toml::Table::new();
@@ -311,7 +339,7 @@ impl Settings {
                 dropped.push(k);
             }
         }
-        Ok((toml::Value::Table(kept).try_into()?, dropped))
+        Ok((toml::Value::Table(kept).try_into::<Self>()?.migrate(), dropped))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -325,8 +353,12 @@ impl Settings {
                 fs::write(path.with_extension("toml.unreadable"), old)?;
             }
         }
+        // Whatever is saved has had every migration (a value sent back without the version, say
+        // by an older window, must not have its choices migrated again at the next load).
+        let mut current = self.clone();
+        current.settings_version = current.settings_version.max(SETTINGS_VERSION);
         let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, toml::to_string_pretty(self)?)?;
+        fs::write(&tmp, toml::to_string_pretty(&current)?)?;
         fs::rename(tmp, path)?;
         Ok(())
     }
@@ -435,6 +467,38 @@ mod tests {
         s.validate().unwrap();
         s.save(&f).unwrap();
         assert_eq!(Settings::load(&f).unwrap(), s);
+    }
+
+    /// Handoffs became on by default. A file saved before that always held `false` (the old
+    /// default), so it is turned on once, with nothing else changed; after that a choice to turn
+    /// it off is kept, even if a window sends settings back without the version.
+    #[test]
+    fn handoffs_turn_on_once_for_older_files() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("settings.toml");
+        assert!(Settings::default().autonomous_handoffs && Settings::default().cloud_first);
+        fs::write(&f, "auto_approve = \"all\"\nautonomous_handoffs = false\nmax_workers = 6\n").unwrap();
+        for s in [Settings::load(&f).unwrap(), Settings::load_lenient(&f).unwrap().0] {
+            assert!(s.autonomous_handoffs);
+            assert_eq!((s.auto_approve.as_str(), s.max_workers, s.settings_version), ("all", 6, SETTINGS_VERSION));
+        }
+        // Lenient load of a file with one unreadable value migrates too.
+        fs::write(&f, "auto_approve = \"all\"\nautonomous_handoffs = false\nmax_workers = \"six\"\n").unwrap();
+        let (s, dropped) = Settings::load_lenient(&f).unwrap();
+        assert!(s.autonomous_handoffs && s.auto_approve == "all" && dropped == ["max_workers"]);
+
+        // The user turns it off: kept across saves and loads.
+        let mut s = Settings::load(&f.with_extension("none")).unwrap();
+        s.auto_approve = "all".into();
+        s.autonomous_handoffs = false;
+        s.save(&f).unwrap();
+        assert!(!Settings::load(&f).unwrap().autonomous_handoffs);
+        // Sent back without the version (it reads as 0): saving records the current one.
+        s.settings_version = 0;
+        s.save(&f).unwrap();
+        let back = Settings::load(&f).unwrap();
+        assert!(!back.autonomous_handoffs);
+        assert_eq!(back.auto_approve, "all");
     }
 
     #[test]

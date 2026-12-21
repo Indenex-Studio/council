@@ -159,8 +159,10 @@ export interface Settings {
   stall_minutes: number;
   resume_after_restart: boolean;
   autonomous_handoffs: boolean;
+  cloud_first: boolean;
   cloud_overflow: boolean;
   cloud_overflow_limit: number;
+  settings_version: number;
   adaptive_routing: boolean;
   parking_auto: boolean;
   index_auto: boolean;

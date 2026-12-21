@@ -375,10 +375,12 @@
       <label class="check"><input type="checkbox" bind:checked={draft.resume_after_restart} /> Resume the workers Council was running when it closed (otherwise they wait for you to press Resume)</label>
       <span>Handoffs</span>
       <label class="check"><input type="checkbox" bind:checked={draft.autonomous_handoffs} /> Hand off finished work by itself: an independent read-only reviewer checks each finished commit, failed reviews go back to the worker to fix (up to 2 times, or the task's retry limit), and passed work is marked done so the work waiting on it starts. Council asks the coordinator and you only when it runs out of corrections or reviewers. Local and Codex cloud workers (cloud work is reviewed on this computer); approvals, publishing and visual sign-offs are unchanged</label>
+      <span>Cloud first</span>
+      <label class="check"><input type="checkbox" bind:checked={draft.cloud_first} /> Run the coordinator's new work as Codex cloud tasks. Work stays on this computer only when it needs it: a GPU, artwork or graphical work, desktop-only apps or hardware (Blender, Gaea, Xcode, a USB device…), reviews, or when the coordinator asks for this computer, a model or a device. When every Codex account is at the limit below, work runs here</label>
       <span>Cloud overflow</span>
       <div class="col">
         <label class="check"><input type="checkbox" bind:checked={draft.cloud_overflow} /> When every worker slot on this computer is busy, move waiting work to a Codex cloud task instead of letting it wait. Only new, writable work in a project on GitHub moves (not reviews, graphical work, work with a chosen model or another computer); it keeps its branch and is reviewed and handed off like any cloud worker</label>
-        <div class="row small">At most <input type="number" min="1" max="32" bind:value={draft.cloud_overflow_limit} class="narrow" disabled={!draft.cloud_overflow} /> cloud tasks at once per Codex account</div>
+        <div class="row small">At most <input type="number" min="1" max="32" bind:value={draft.cloud_overflow_limit} class="narrow" disabled={!draft.cloud_overflow && !draft.cloud_first} /> cloud tasks at once per Codex account</div>
       </div>
       <span>Model choice</span>
       <label class="check"><input type="checkbox" bind:checked={draft.adaptive_routing} /> Learn from finished work: for routed tasks, prefer the model and effort that have needed the fewest corrections in this project (after three finished tasks each)</label>

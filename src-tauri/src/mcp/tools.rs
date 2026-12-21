@@ -49,7 +49,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there"},
-                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Default follows the selected backend’s project setting. For Claude omit device and start_from_branch, use edit_in_worktree. Read-only cloud execution is unsupported. Set false explicitly for local review and graphical work. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
+                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Default follows the selected backend’s project setting; when that is off, cloud first (Settings → Workers) runs the work as a Codex cloud task unless it needs this computer (GPU, artwork, desktop-only apps or hardware, reviews) or no Codex account has room. The reply's placement says which and why. Set false for work that needs this computer. For Claude omit device and start_from_branch, use edit_in_worktree. Read-only cloud execution is unsupported. Set false explicitly for local review and graphical work. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
             }),
             &["title", "task"],
         ));
@@ -347,26 +347,37 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             for key in ["effort","speed","pinned","model"] {
                 if let Some(v) = args.get(key) { options[key] = v.clone(); }
             }
-            let account = crate::orchestration::delegate(st,&project,args,&options)?;
-            let backend = account.kind.as_str();
-            if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"]=json!(backend); }
+            let mut account = crate::orchestration::delegate(st,&project,args,&options)?;
+            if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"]=json!(account.kind.as_str()); }
             if args.get("account").is_some() { options["account_id"]=json!(account.id); }
-            let cloud = match args.get("cloud") {
-                Some(value) => value.as_bool().context("cloud must be a boolean")?,
-                None if backend == "claude" => project.worker_tools.claude_cloud_default,
-                None => project.worker_tools.cloud_default,
+            // Unless the request or the project's setting says, cloud first decides
+            // (projects::placement): a Codex cloud task unless the work needs this computer.
+            let (cloud, placement) = match args.get("cloud") {
+                Some(value) => { let c = value.as_bool().context("cloud must be a boolean")?; (c, if c { "cloud: requested".to_string() } else { "local: requested".to_string() }) }
+                None if account.kind.as_str() == "claude" && project.worker_tools.claude_cloud_default => (true, "cloud: project setting".into()),
+                None if account.kind.as_str() == "codex" && project.worker_tools.cloud_default => (true, "cloud: project setting".into()),
+                None => match projects::placement::choose(st, &project, args, &task, &account)? {
+                    projects::placement::Placement::Cloud(a) => { account = a; (true, "cloud: cloud first".into()) }
+                    projects::placement::Placement::Local(why) => (false, format!("local: {why}")),
+                },
             };
+            let backend = account.kind.as_str();
             if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
                 bail!("Claude cloud starts only from the configured base");
             }
             let t = projects::start_configured(
                 st.clone(),
-                sink,
+                sink.clone(),
                 projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: args["model"].as_str().map(String::from), created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
                 options,
             )
             .await?;
-            Ok(with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend})).to_string())
+            if placement == "cloud: cloud first" {
+                projects::note(st, &sink, &t.id, &format!("Cloud first: runs as a Codex cloud task on {}.", account.name));
+            } else if let Some(why) = placement.strip_prefix("local: ").filter(|w| !["requested", "cloud first is off", "the project isn't on GitHub"].contains(w)) {
+                projects::note(st, &sink, &t.id, &format!("Runs locally, not in the cloud: {why}."));
+            }
+            Ok(with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend, "placement": placement})).to_string())
         }
         "queue_throughput" => {
             let minutes = args["window_minutes"].as_u64().map(|m| m.min(u32::MAX as u64) as u32);
