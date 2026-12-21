@@ -1,0 +1,354 @@
+{
+  "schema": "council-test-report/1",
+  "task": "T430",
+  "issue": "Hearthwood #5813",
+  "kind": "test-only independent execution of delivered regressions",
+  "date": "2026-12-21",
+  "repository": "Indenex-Studio/council",
+  "required_main_commit": "dc4386a65a5c7c6593cad8f66108d96a8818a622",
+  "checkout_head_verified": true,
+  "summary": {
+    "deliveries": 4,
+    "commits_verified": 4,
+    "diffs_add_only_assigned_test": 4,
+    "executed": 0,
+    "verified_passes": 0,
+    "execution_failures": 0,
+    "unavailable_tooling": 4,
+    "verdict": null,
+    "note": "No test binary was built, so there is no pass/fail result for any commit. Both attempts per delivery stopped before compiling any test because the pinned dependency was not cached. No defects were found or ruled out."
+  },
+  "outcome_vocabulary": {
+    "verified_pass": "test binary ran and tests passed",
+    "execution_failure": "test binary ran and a test failed or crashed",
+    "unavailable_tooling": "a prerequisite was missing so nothing ran"
+  },
+  "environment": {
+    "rustc": "1.97.0 (2d8144b78 2026-07-07)",
+    "cargo": "1.97.0 (c980f4866 2026-06-30)",
+    "c_compiler_present": true,
+    "network": "offline",
+    "cargo_registry_cache": "absent",
+    "vendored_crates": "none found"
+  },
+  "method": {
+    "git": "each branch fetched by name (read-only); tip compared with the pinned commit; diff taken against the merge base with the required main commit",
+    "isolation": "per commit, the test file, src-tauri/src/optimization/impact.rs and scripts/verification/eligibility-review/Cargo.lock were extracted with git archive into a disposable directory, with a generated manifest ([lib] path = the test file, serde_json = \"=1.0.157\") and that lockfile copied beside it; copies were deleted afterwards",
+    "reuse": "one shared target directory was configured for the four identical dependency sets; nothing was compiled, so nothing was reused",
+    "reruns": "none; each command was run once"
+  },
+  "shared_sources": {
+    "base_commit": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+    "base_is_ancestor_of_required_main": true,
+    "commits_behind_required_main": 24,
+    "module_under_test": {
+      "path": "src-tauri/src/optimization/impact.rs",
+      "blob": "72d7d0fe966bf412619c4051e2836c42d436d348",
+      "identical_at": [
+        "all four delivery commits",
+        "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+        "dc4386a65a5c7c6593cad8f66108d96a8818a622"
+      ]
+    },
+    "pinned_lockfile": {
+      "path": "scripts/verification/eligibility-review/Cargo.lock",
+      "blob": "ac6f57f160c75eb2b5591691ead395da137cf5e8",
+      "identical_at": [
+        "all four delivery commits",
+        "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+        "dc4386a65a5c7c6593cad8f66108d96a8818a622"
+      ],
+      "serde_json": {
+        "version": "1.0.157",
+        "checksum": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+      }
+    },
+    "imported_tests": {
+      "source": "src-tauri/src/optimization/impact.rs (included by #[path] in every delivered file)",
+      "count": 13,
+      "names": [
+        "shared_dependencies_propagate_to_consumers_only",
+        "uncertainty_retains_every_known_root",
+        "unsafe_or_unresolved_references_never_create_edges",
+        "work_budgets_fail_broad",
+        "impact_regression_nested_owners",
+        "impact_regression_duplicate_json_keys",
+        "impact_regression_failed_resolution_permutations",
+        "impact_go_workspace_transitive",
+        "impact_go_local_replacements",
+        "impact_go_unresolved_replacements",
+        "impact_go_ambiguous_roots",
+        "impact_go_workspace_cycle",
+        "impact_go_changed_manifests_and_limits"
+      ]
+    }
+  },
+  "deliveries": [
+    {
+      "task": "T370",
+      "branch": "claude/council-t370-recovery-e66i4c",
+      "commit": "eb73d386c58833b5f5f0053e9424d400e0123c7c",
+      "parent": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+      "commit_subject": "Add offline impact regression for generated files and unowned root scripts",
+      "branch_tip_matched_pinned_commit": true,
+      "diff_vs_parent": [
+        {
+          "status": "A",
+          "path": "scripts/verification/regressions/impact_9.rs",
+          "blob": "8694c3d7ba0d6134252d7be6c920e4571841ae06",
+          "lines_added": 134,
+          "lines_deleted": 0
+        }
+      ],
+      "diff_adds_only_assigned_test": true,
+      "module_under_test_blob": "72d7d0fe966bf412619c4051e2836c42d436d348",
+      "tests": {
+        "discovery": "static_source_read",
+        "new": [
+          "known_source_alone_is_narrow_control",
+          "generated_files_mixed_with_known_sources_fall_back_to_all_roots",
+          "unowned_root_build_scripts_mixed_with_known_sources_fall_back",
+          "script_with_a_foreign_extension_falls_back_for_cargo_and_go",
+          "package_level_build_scripts_and_configs_fall_back",
+          "fallback_ignores_change_order_and_duplicates",
+          "generated_and_scripts_never_narrow_without_known_files",
+          "relative_or_noncanonical_script_paths_fall_back",
+          "incomplete_snapshot_overrides_even_known_sources"
+        ],
+        "new_count": 9,
+        "new_ignored": [],
+        "new_ignored_count": 0,
+        "imported_count": 13,
+        "total_declared": 22
+      },
+      "runs": [
+        {
+          "tool": "cargo",
+          "command": "cargo test --offline -j1 --manifest-path <scratch>/Cargo.toml --lib -- --test-threads=1",
+          "exit_code": 101,
+          "outcome": "unavailable_tooling",
+          "error": "no matching package named `serde_json` found (location searched: crates.io index)"
+        },
+        {
+          "tool": "rustc",
+          "command": "rustc --edition 2021 --test <copy>/scripts/verification/regressions/impact_9.rs -o <scratch>/target/impact_9",
+          "exit_code": 1,
+          "outcome": "unavailable_tooling",
+          "error": "E0432 unresolved import `serde_json` (2), E0433 cannot find module or crate `serde_json` (1)"
+        }
+      ],
+      "result": {
+        "status": "not_executed",
+        "passed": null,
+        "failed": null,
+        "ignored": null,
+        "execution_failures": 0,
+        "verified_passes": 0
+      }
+    },
+    {
+      "task": "T372",
+      "branch": "claude/council-t372-recovery-trwntv",
+      "commit": "c26c89f1c30c9eff0749c95c877869b066622ee8",
+      "parent": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+      "commit_subject": "Add offline impact permutation-invariance regression (impact_12)",
+      "branch_tip_matched_pinned_commit": true,
+      "diff_vs_parent": [
+        {
+          "status": "A",
+          "path": "scripts/verification/regressions/impact_12.rs",
+          "blob": "5486d84d5379be544dee2d03bd1fa68f9b13cf28",
+          "lines_added": 180,
+          "lines_deleted": 0
+        }
+      ],
+      "diff_adds_only_assigned_test": true,
+      "module_under_test_blob": "72d7d0fe966bf412619c4051e2836c42d436d348",
+      "tests": {
+        "discovery": "static_source_read",
+        "new": [
+          "impact_12_cargo_selection_is_order_independent",
+          "impact_12_typescript_and_dotnet_with_three_changes",
+          "impact_12_duplicate_and_rename_changes_do_not_depend_on_order",
+          "impact_12_unowned_change_forces_conservative_full_fallback_in_any_order",
+          "impact_12_incomplete_snapshot_falls_back_for_every_order"
+        ],
+        "new_count": 5,
+        "new_ignored": [],
+        "new_ignored_count": 0,
+        "imported_count": 13,
+        "total_declared": 18
+      },
+      "runs": [
+        {
+          "tool": "cargo",
+          "command": "cargo test --offline -j1 --manifest-path <scratch>/Cargo.toml --lib -- --test-threads=1",
+          "exit_code": 101,
+          "outcome": "unavailable_tooling",
+          "error": "no matching package named `serde_json` found (location searched: crates.io index)"
+        },
+        {
+          "tool": "rustc",
+          "command": "rustc --edition 2021 --test <copy>/scripts/verification/regressions/impact_12.rs -o <scratch>/target/impact_12",
+          "exit_code": 1,
+          "outcome": "unavailable_tooling",
+          "error": "E0432 unresolved import `serde_json` (2), E0433 cannot find module or crate `serde_json` (1)"
+        }
+      ],
+      "result": {
+        "status": "not_executed",
+        "passed": null,
+        "failed": null,
+        "ignored": null,
+        "execution_failures": 0,
+        "verified_passes": 0
+      }
+    },
+    {
+      "task": "T377",
+      "branch": "claude/council-t377-recovery-nnk03l",
+      "commit": "803eee7d0cac70faafaeb9fd43b751159df8898b",
+      "parent": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+      "commit_subject": "Test impact file and byte limits at exact boundary and one over",
+      "branch_tip_matched_pinned_commit": true,
+      "diff_vs_parent": [
+        {
+          "status": "A",
+          "path": "scripts/verification/regressions/impact_10.rs",
+          "blob": "fc806bea5fa2a50201eed6d28971ba2bceaca997",
+          "lines_added": 111,
+          "lines_deleted": 0
+        }
+      ],
+      "diff_adds_only_assigned_test": true,
+      "module_under_test_blob": "72d7d0fe966bf412619c4051e2836c42d436d348",
+      "tests": {
+        "discovery": "static_source_read",
+        "new": [
+          "reported_limits_match_the_boundaries_under_test",
+          "file_count_exact_limit_is_analyzed_and_one_over_falls_back",
+          "single_file_size_exact_limit_is_analyzed_and_one_byte_over_falls_back",
+          "total_bytes_exact_limit_is_analyzed_and_one_byte_over_falls_back",
+          "total_budget_is_checked_before_content_is_parsed"
+        ],
+        "new_count": 5,
+        "new_ignored": [],
+        "new_ignored_count": 0,
+        "imported_count": 13,
+        "total_declared": 18
+      },
+      "runs": [
+        {
+          "tool": "cargo",
+          "command": "cargo test --offline -j1 --manifest-path <scratch>/Cargo.toml --lib -- --test-threads=1",
+          "exit_code": 101,
+          "outcome": "unavailable_tooling",
+          "error": "no matching package named `serde_json` found (location searched: crates.io index)"
+        },
+        {
+          "tool": "rustc",
+          "command": "rustc --edition 2021 --test <copy>/scripts/verification/regressions/impact_10.rs -o <scratch>/target/impact_10",
+          "exit_code": 1,
+          "outcome": "unavailable_tooling",
+          "error": "E0432 unresolved import `serde_json` (2), E0433 cannot find module or crate `serde_json` (1)"
+        }
+      ],
+      "result": {
+        "status": "not_executed",
+        "passed": null,
+        "failed": null,
+        "ignored": null,
+        "execution_failures": 0,
+        "verified_passes": 0
+      }
+    },
+    {
+      "task": "T378",
+      "branch": "claude/council-t378-recovery-sosprd",
+      "commit": "7bfc1218978f41f412d50d772940d0f953e8cd5d",
+      "parent": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+      "commit_subject": "Add offline impact regression for path normalization collisions and case ambiguity",
+      "branch_tip_matched_pinned_commit": true,
+      "diff_vs_parent": [
+        {
+          "status": "A",
+          "path": "scripts/verification/regressions/impact_11.rs",
+          "blob": "3867be02cf6e38f441413458650e1262c037973d",
+          "lines_added": 194,
+          "lines_deleted": 0
+        }
+      ],
+      "diff_adds_only_assigned_test": true,
+      "module_under_test_blob": "72d7d0fe966bf412619c4051e2836c42d436d348",
+      "tests": {
+        "discovery": "static_source_read",
+        "new": [
+          "impact_11_exact_spelling_is_the_precise_baseline",
+          "impact_11_case_variant_of_a_root_has_no_owner",
+          "impact_11_case_variant_extension_is_not_folded_to_source",
+          "impact_11_one_ambiguous_change_discards_precision_for_all",
+          "impact_11_case_variants_of_one_owner_stay_precise_only_when_exact",
+          "impact_11_noncanonical_changed_spellings_are_rejected_not_normalized",
+          "impact_11_noncanonical_snapshot_paths_never_collide_with_canonical",
+          "impact_11_exact_duplicate_snapshot_path_is_ambiguous",
+          "impact_11_case_variant_manifest_names_are_unknown_not_folded",
+          "impact_11_case_colliding_manifests_fall_back"
+        ],
+        "new_count": 10,
+        "new_ignored": [
+          "impact_11_case_colliding_manifests_fall_back"
+        ],
+        "new_ignored_count": 1,
+        "imported_count": 13,
+        "total_declared": 23
+      },
+      "runs": [
+        {
+          "tool": "cargo",
+          "command": "cargo test --offline -j1 --manifest-path <scratch>/Cargo.toml --lib -- --test-threads=1",
+          "exit_code": 101,
+          "outcome": "unavailable_tooling",
+          "error": "no matching package named `serde_json` found (location searched: crates.io index)"
+        },
+        {
+          "tool": "rustc",
+          "command": "rustc --edition 2021 --test <copy>/scripts/verification/regressions/impact_11.rs -o <scratch>/target/impact_11",
+          "exit_code": 1,
+          "outcome": "unavailable_tooling",
+          "error": "E0432 unresolved import `serde_json` (2), E0433 cannot find module or crate `serde_json` (1)"
+        }
+      ],
+      "result": {
+        "status": "not_executed",
+        "passed": null,
+        "failed": null,
+        "ignored": null,
+        "execution_failures": 0,
+        "verified_passes": 0
+      }
+    }
+  ],
+  "gaps": [
+    "No runtime result for any of the four commits: zero tests executed, zero verified passes, zero execution failures.",
+    "Test names and counts come from reading the source at each commit, not from a test binary's listing, so discovery by name at run time is unconfirmed.",
+    "The author-ignored test impact_11_case_colliding_manifests_fall_back (reason: manifest directories differing only by case are accepted as distinct roots) was not run; whether it fails is unconfirmed.",
+    "Whether the copied lockfile is accepted unchanged by Cargo for a serde_json-only manifest was not reached.",
+    "The module under test is byte-identical at the required main commit, but the tests were not run against main either."
+  ],
+  "missing_prerequisites": [
+    "Offline Cargo registry cache (or vendored sources) containing serde_json 1.0.157 with checksum debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc",
+    "The same cache must hold serde_json's transitive dependencies at the versions in scripts/verification/eligibility-review/Cargo.lock (itoa, memchr and the remaining entries listed there for serde_json)"
+  ],
+  "reproduce": [
+    "git fetch origin <branch>; git rev-parse FETCH_HEAD   # compare with commit",
+    "git diff --name-status --numstat $(git merge-base dc4386a65a5c7c6593cad8f66108d96a8818a622 <commit>) <commit>",
+    "git archive <commit> src-tauri/src/optimization/impact.rs scripts/verification/regressions/<file> scripts/verification/eligibility-review/Cargo.lock | tar -x -C <copy>",
+    "write <scratch>/Cargo.toml: [package] name, version 0.0.0, edition 2021; [workspace]; [lib] path = <copy>/scripts/verification/regressions/<file>; [dependencies] serde_json = \"=1.0.157\"; copy the lockfile to <scratch>/Cargo.lock",
+    "CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=<scratch>/target cargo test --offline -j1 --manifest-path <scratch>/Cargo.toml --lib -- --test-threads=1"
+  ],
+  "side_effects": {
+    "source_branches_changed": false,
+    "pull_requests": 0,
+    "production_or_ci_files_changed": false
+  }
+}
