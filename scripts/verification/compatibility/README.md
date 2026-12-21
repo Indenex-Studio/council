@@ -30,7 +30,9 @@ is not a pass. The run takes about one second, fetches nothing and reads
 Git objects with lazy fetch, prompts and replacement objects disabled.
 The published `verify.py` and its three schemas are written to a private
 directory (in `/dev/shm` when writable) that is removed afterwards. The
-adapter's code is never executed, only its published JSON.
+decoder tests also import the published `adapter.py`, `compare.py` and
+`shadow.py` the same way, only to call the shadow request reader with Git
+access replaced by a failing stub. No planner, recipe or Git inspection runs.
 
 ## What is covered
 
@@ -60,6 +62,37 @@ schema only. These tests add the crossing.
   measured inputs and provenance, the three artifact fields and each
   decision field. Dropping or excluding any prerequisite check blocks.
 
+## Wire decoding before validation
+
+`test_decoder.py` feeds the same malformed bytes to both published sides.
+A plain `json.loads` stands in for a reader that skips the published decoder.
+
+| Input on the wire | T199 `decode` and CLI | T199 schema and observer after a plain parse | T214 shadow request reader |
+| --- | --- | --- | --- |
+| Version `1.0`, `1e0`, `10e-1`, `0.999999999999999999` | Refused, exit 2, no output | **Accepted as version 1** | Not applicable, no numeric version |
+| Other floats, `NaN`, `Infinity`, `01` | Refused | Refused or not JSON | `NaN` refused |
+| Duplicate field, equal or different, any depth | Refused | **Invisible, last value kept** | Refused, deferred before any Git read |
+| Float in a result integer, duplicate result field | Whole batch invalidated | Invisible | Not applicable, reads no results |
+| Contract token `1`, `1.0`, `null`, list, `council.shadow.v2` | Not a v1 document | Not a v1 document | Deferred, full catalogue kept |
+| Float in an ignored T219 member | Refused | Not a v1 document | Tolerated, recorded as synthetic and unbound |
+
+**The exact boundary is the T199 `decode` function.** Its duplicate-key and
+float hooks are the only place either defect is caught. The schemas, graph
+checks and `evaluate` cannot see them, because a parsed float equal to 1
+satisfies the integer constant and a repeated key no longer exists. A
+duplicate `required_checks` can shrink a plan from ten checks to one this
+way. The outcome stays conservative in every tested case, since without
+independent evidence nothing is reused. An integrator calling `evaluate`
+from Python must still pass every plan and result through `decode` first.
+
+On the adapter side the plan is emitted with integer versions and no
+repeated keys, so it cannot produce either defect. Its one wire reader
+rejects duplicates and constants and compares the contract token as an
+exact string. It does not reject floats as such. Every field it reads is
+type-checked, so a float there defers.
+
+A sanitized summary of the runs is in [`../results/t424.json`](../results/t424.json).
+
 ## Limits
 
 * Results use the published T199 example rebound to real adapter check IDs
@@ -69,6 +102,8 @@ schema only. These tests add the crossing.
   Exclusions are exercised by moving its real last check.
 * No trust provider exists on either side, so `ready` and authenticated
   `blocked` outcomes across the boundary are not reachable here.
-* An in-memory float `1.0` equals the integer constant in JSON Schema. Only
-  the wire decoder refuses it. Callers must decode with the published
-  `decode` before validating.
+* `compare.py` and `preflight.py` on the adapter side read local snapshot
+  files, not Verification v1 documents. They are outside this boundary and
+  were not exercised.
+* The decoder findings describe the published commits. Nothing here changes
+  either side.
