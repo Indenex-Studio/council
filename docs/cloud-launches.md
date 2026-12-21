@@ -19,8 +19,8 @@ Cloud work stays in the cloud. Local is a last resort for work that has no cloud
   refusal, and the `cloud_task_limit` setting applies again.
 - The CLI's stderr is kept as a scrubbed excerpt in the worker's error, so the real cause is
   visible: only diagnostic lines (errors, limits, refusals), the last three, credentials removed
-  (URL userinfo, bearer tokens, `key=value`, `key: value`, secret flags, known token prefixes,
-  long opaque strings), at most 300 characters. It is shown only when no task ID arrived. Refusals
+  (the first word naming a credential cuts the rest of the line; user:password@ logins, known
+  token prefixes and long opaque strings are redacted), at most 300 characters. It is shown only when no task ID arrived. Refusals
   don't notify the coordinator, since nothing needs doing.
 - Launches refused in one burst count as one strike, so a burst doesn't jump to the longest wait.
 

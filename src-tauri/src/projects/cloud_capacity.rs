@@ -185,69 +185,40 @@ pub fn excerpt(stderr: &str) -> Option<String> {
     Some(out)
 }
 
-/// Remove secrets from one line: URL credentials, bearer tokens, `key=value` and `key: value`
-/// secrets, secret-bearing flags, known token prefixes and long opaque tokens. Words are judged
-/// without their surrounding quotes and punctuation.
+/// Remove secrets from one line. Pairs and flags come in too many shapes to parse (`a=1&token=x`,
+/// `{"x":1,"password":"x"}`, `token := x`, quoted values with spaces), so the first word that
+/// names a credential ends the line: its leading name is kept for the diagnosis and everything
+/// from there on is redacted. Before that, URL userinfo, known token prefixes and long opaque
+/// tokens are redacted word by word.
 fn scrub(line: &str) -> String {
-    const NAMES: [&str; 9] = ["token", "key", "secret", "password", "passwd", "auth", "session", "cookie", "credential"];
+    const NAMES: [&str; 15] = ["token", "key", "secret", "password", "passwd", "pwd", "pass", "auth", "session", "cookie", "credential", "bearer", "basic", "sig=", "signature"];
     const PREFIXES: [&str; 13] = ["sk-", "sk_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "xox", "akia", "eyj", "glpat-", "rt_"];
-    let secret_name = |w: &str| {
-        let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_ascii_lowercase();
-        !w.is_empty() && NAMES.iter().any(|n| w.contains(n))
-    };
     let mut out = Vec::new();
-    let mut redact_next = false;
     for word in line.split_whitespace() {
-        if redact_next {
-            // `token = value`: the separator belongs to the name; redact the word after it.
-            if matches!(word, "=" | ":" | "=>" | "\":") {
-                out.push(word.to_string());
-                continue;
-            }
-            out.push("[redacted]".to_string());
-            redact_next = false;
-            continue;
-        }
-        let core = word.trim_matches(|c: char| "\"'`()[]{}<>,;".contains(c));
-        let lower = core.to_ascii_lowercase();
-        if lower.starts_with("authorization") || lower.starts_with("cookie") {
-            out.push("[redacted]".to_string());
+        let lower = word.to_ascii_lowercase();
+        if NAMES.iter().any(|n| lower.contains(n)) {
+            // The leading plain name (`password`, `--api-key`, `Proxy-Authorization`), never a value.
+            let name: String = word.chars().take_while(|c| c.is_ascii_alphabetic() || *c == '-' || *c == '_').collect();
+            let name = if name.to_ascii_lowercase().contains("secret") { String::new() } else { name };
+            out.push(format!("{name}[redacted]"));
             break;
         }
-        // scheme://user:pass@host
+        let core = word.trim_matches(|c: char| "\"'`()[]{}<>,;".contains(c));
+        // scheme://user:pass@host, and user:pass@host without a scheme
         if let Some(at) = core.find("://").and_then(|i| core[i + 3..].find('@').map(|j| (i + 3, i + 3 + j))) {
-            if core[at.0..at.1].contains(':') || at.1 > at.0 {
-                out.push(format!("{}[redacted]{}", &core[..at.0], &core[at.1..]));
-                continue;
-            }
+            out.push(format!("{}[redacted]{}", &core[..at.0], &core[at.1..]));
+            continue;
         }
-        // key=value or "key":"value"
-        let split = core.find('=').or_else(|| core.find("\":")).or_else(|| core.find(':').filter(|&i| i + 1 < core.len()));
-        if let Some(i) = split {
-            if secret_name(&core[..i]) {
-                out.push(format!("{}=[redacted]", core[..i].trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')));
-                // `"key": "value"` and `key= value`: the value is the next word.
-                let value = core[i..].trim_start_matches(|c: char| "=:\"'".contains(c));
-                redact_next = value.is_empty();
-                continue;
-            }
-        }
-        // `--token value`, `password: value`, `password value`, `Bearer value`
-        if lower == "bearer" || lower == "basic" || (!lower.contains('=') && !lower.contains("\":") && secret_name(&lower)) {
-            out.push(if lower.contains("secret") { "[redacted]".to_string() } else { word.to_string() });
-            redact_next = true;
+        if let Some(at) = core.find('@').filter(|&at| core[..at].contains(':')) {
+            out.push(format!("[redacted]{}", &core[at..]));
             continue;
         }
         let opaque = core.len() >= 16
             && core.chars().all(|c| c.is_ascii_alphanumeric() || "-_.+/=".contains(c))
             && core.chars().any(|c| c.is_ascii_digit())
             && core.chars().any(|c| c.is_ascii_alphabetic());
-        let keyish = PREFIXES.iter().any(|p| lower.starts_with(p));
-        if opaque || keyish || lower.contains("secret") {
-            out.push("[redacted]".to_string());
-        } else {
-            out.push(word.to_string());
-        }
+        let keyish = PREFIXES.iter().any(|p| core.to_ascii_lowercase().starts_with(p));
+        out.push(if opaque || keyish { "[redacted]".to_string() } else { word.to_string() });
     }
     out.join(" ")
 }
@@ -272,13 +243,26 @@ mod tests {
             "token = hunter2",
             "password= hunter2",
             "api_key : hunter2",
+            r#"{"x":1,"password":"hunter2"}"#,
+            "GET https://api.example.com/v1?x=1&token=hunter2 failed",
+            "user=bob&password=hunter2",
+            "Proxy-Authorization: Basic dXNlcjpwYXNz",
+            "token := hunter2",
+            "token -> hunter2",
+            "pwd=hunter2",
+            "passphrase hunter2",
+            r#"password="hunter 2""#,
+            "x-api-key=val,password=hunter2",
+            "Authorization: Bearer abc.def",
+            "could not connect to bob:hunter2@db.example.com:5432",
+            "https://acct.blob.core.windows.net/c/b?sv=2024&sig=hunter2%2BmNoP%3D",
             "invalid token abcd1234efgh",
             "refresh_token expired: rt_abcdefg",
             "x-api-key abc123",
             "api key 'sk1234'",
         ] {
             let e = excerpt(&format!("error: {line}")).unwrap();
-            for leaked in ["ghs_", "hunter2", "abcdEFGHijklMNOP", "sk_live_abc", "=abc", "plain", "abcd1234efgh", "rt_abcdefg", "abc123", "sk1234"] {
+            for leaked in ["ghs_", "hunter", "dXNlcjpwYXNz", "abc.def", "abcdEFGHijklMNOP", "sk_live_abc", "=abc", "plain", "abcd1234efgh", "rt_abcdefg", "abc123", "sk1234"] {
                 assert!(!e.contains(leaked), "{leaked} in {e} from {line}");
             }
         }
