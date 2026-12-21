@@ -88,12 +88,32 @@ pub fn extract_patch(text: &str) -> Option<String> {
     let end = start + text[start..].find(PATCH_END)?;
     // Only the optional fences around the patch go: a fence line inside it is patch content.
     let mut body: Vec<&str> = text[start..end].lines().collect();
-    // A patch line starts with a space, `+`, `-` or a header word, never a bare fence or nothing.
-    let outer = |l: &&str| l.trim_end_matches('\r').is_empty() || l.starts_with("```");
-    while body.first().is_some_and(outer) {
+    // Before the patch's "From " line, blank lines and fences (indented or not) are wrapping.
+    // Remember the indentation of the opening fence: only its matching closing fence is wrapping
+    // at the end, since a fence line inside the patch can carry any indentation.
+    let mut opening: Option<&str> = None;
+    while let Some(l) = body.first().copied() {
+        let fence = l.trim_start().starts_with("```");
+        if !(fence || l.trim().is_empty()) {
+            break;
+        }
+        if fence {
+            opening = Some(&l[..l.len() - l.trim_start().len()]);
+        }
         body.remove(0);
     }
-    while body.last().is_some_and(outer) {
+    let closing = |l: &str| {
+        let text = l.trim_end_matches('\r');
+        let fence = text.trim();
+        fence.len() >= 3 && fence.chars().all(|c| c == '`') && &text[..text.len() - text.trim_start().len()] == opening.unwrap_or("")
+    };
+    while body.last().is_some_and(|l| l.trim_end_matches('\r').is_empty()) {
+        body.pop();
+    }
+    if body.last().is_some_and(|l| closing(l)) {
+        body.pop();
+    }
+    while body.last().is_some_and(|l| l.trim_end_matches('\r').is_empty()) {
         body.pop();
     }
     let patch = body.join("\n");
@@ -232,6 +252,13 @@ mod tests {
         // Fence lines inside the patch (context in a Markdown file) are patch content.
         let fenced = "From 1234 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] x\n\ndiff --git a/README.md b/README.md\n@@ -1,3 +1,3 @@\n ```python\n-a\n+b\n ```\n";
         let reply = format!("{PATCH_BEGIN}\n```\n{fenced}```\n{PATCH_END}");
+        assert_eq!(extract_patch(&reply).as_deref(), Some(fenced));
+        // A --no-signature patch ending in an indented fence context line keeps it.
+        let listed = "From 1234 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] x\n\ndiff --git a/README.md b/README.md\n@@ -1,3 +1,3 @@\n    ```python\n-a\n+b\n    ```\n";
+        assert_eq!(extract_patch(&format!("{PATCH_BEGIN}\n{listed}{PATCH_END}")).as_deref(), Some(listed));
+        assert_eq!(extract_patch(&format!("{PATCH_BEGIN}\n```diff\n{listed}```\n{PATCH_END}")).as_deref(), Some(listed));
+        // Indented outer fences are wrapping too.
+        let reply = format!("{PATCH_BEGIN}\n  ```diff\n{fenced}  ```\n{PATCH_END}");
         assert_eq!(extract_patch(&reply).as_deref(), Some(fenced));
         assert_ne!(key("a"), key("b"));
     }
