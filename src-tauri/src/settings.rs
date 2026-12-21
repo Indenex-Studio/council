@@ -47,7 +47,8 @@ impl McpServer {
 }
 
 /// A theme id: the themes themselves are in src/lib/themes.ts, which falls
-/// back to the default pair for an id it doesn't know.
+/// back to the default pair for an id it doesn't know. Only the format is
+/// checked here, so settings that still name a removed theme keep loading.
 fn theme_id_ok(id: &str) -> bool {
     !id.is_empty() && id.len() <= 40 && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
@@ -587,7 +588,7 @@ mod tests {
 
     #[test]
     fn theme_values() {
-        for t in ["system", "light", "dark", "navy", "hc-light"] {
+        for t in ["system", "light", "dark", "navy", "paper", "hc-light", "forest"] {
             let mut s = Settings::default();
             s.theme = t.into();
             assert!(s.validate().is_ok(), "{t}");

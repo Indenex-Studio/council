@@ -123,11 +123,7 @@
       saveErr = String(e);
     }
   }
-  let themeFilter = $state("");
-  const themesIn = (g: string) => {
-    const q = themeFilter.trim().toLowerCase();
-    return THEMES.filter((t) => t.group === g && (!q || t.name.toLowerCase().includes(q) || t.id.includes(q)));
-  };
+  const themesIn = (g: string) => THEMES.filter((t) => t.group === g);
   function pickTheme(t: Theme) {
     if (!followSystem) void setTheme({ theme: t.id });
     else void setTheme(t.dark ? { theme_dark: t.id } : { theme_light: t.id });
@@ -136,8 +132,9 @@
   function themeRole(t: Theme): string | null {
     if (!draft) return null;
     if (!followSystem) return shown?.id === t.id ? "In use" : null;
-    if (t.id === draft.theme_light && !t.dark) return "Light";
-    if (t.id === draft.theme_dark && t.dark) return "Dark";
+    // Resolved, so a removed theme still in settings badges its fallback.
+    if (t.id === resolveTheme({ ...draft, theme: "light" }).id) return "Light";
+    if (t.id === resolveTheme({ ...draft, theme: "dark" }).id) return "Dark";
     return null;
   }
 
@@ -306,7 +303,6 @@
     </div>
     <div class="themes">
       <div class="row theme-tools">
-        <input type="text" class="narrow" placeholder="Find a theme…" aria-label="Find a theme" bind:value={themeFilter} />
         <span class="small muted">{THEMES.length} themes{#if shown} · showing {shown.name}{/if}</span>
       </div>
       {#each GROUPS as g (g.id)}
