@@ -867,7 +867,6 @@ fn is_read_only(cmd: &str) -> bool {
     any
 }
 
-/// Does this program, with these arguments, only read?
 /// After a `>`: `&N` or `&-` (another descriptor), not `&file` (bash writes the file).
 pub(super) fn to_descriptor(rest: &str) -> bool {
     let Some(after) = rest.strip_prefix('&') else { return false };
@@ -877,6 +876,7 @@ pub(super) fn to_descriptor(rest: &str) -> bool {
     target == "-" || (!target.is_empty() && target.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// Does this program, with these arguments, only read?
 pub(super) fn only_reads(prog: &str, args: &[&str]) -> bool {
     match prog {
         "git" if args.iter().any(|a| a.starts_with("--ou") || (args[0] == "grep" && (joined(&[*a], "O") || a.starts_with("--op")))) => false,
