@@ -1,0 +1,15 @@
+[package]
+name = "council-rollback-replay-checks"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "harness.rs"
+
+[dev-dependencies]
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
+serde_json = "=1.0.157"
+uuid = { version = "=1.29.3", features = ["v4"] }
