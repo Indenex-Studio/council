@@ -238,7 +238,8 @@ fn independent_delegation_uses_the_other_provider_and_keeps_permissions() {
     ipc::set_state(&st,json!({"scope":"project","project_id":p,"policy":{"profile":"balanced","cross_provider_review":"require","role_defaults":{"reviewer":{"effort":"high"}}}})).unwrap();
     let task = json!({"review_of":author.id,"task_kind":"review"});
     assert!(dispatch::validate_task(&st.store, &p, "edit_in_worktree", false, &task).is_err());
-    assert!(dispatch::validate_task(&st.store, &p, "read_only", true, &task).is_err());
+    // A read-only Codex cloud reviewer is allowed (projects::autopilot reads its verdict).
+    assert!(dispatch::validate_task(&st.store, &p, "read_only", true, &task).is_ok());
     let pick = delegate(&st, &project, &task, &json!({"task":task})).unwrap();
     assert_eq!(pick.id, a.id);
     let reviewer = worker_row(&st, &p, &pick);

@@ -139,6 +139,21 @@ fn source_for(st: &AppState, g: &Grant, args: &Value) -> Result<Source> {
     Ok(Source::Worktree(wt))
 }
 
+/// Builds and tests compile on this computer, which is a last resort. With cloud first on, the
+/// coordinator's checks of a project on GitHub run in the cloud instead: a Codex cloud worker (or
+/// reviewer) builds and tests the pushed commit in its own environment. Workers that had to run
+/// here (GPU or desktop work) and reviewers that had to run here still use verify.
+fn cloud_first_check(st: &AppState, g: &Grant) -> Result<()> {
+    if g.owner != Owner::Coordinator || !st.settings().cloud_first {
+        return Ok(());
+    }
+    let project = st.store.project(&g.project_id)?;
+    if project.github_repo.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+        bail!("Cloud first: builds and tests run in the cloud, not on this computer. To check a pushed commit, start a cloud worker with spawn_worker (omit cloud), for example task_kind=review with review_of set to the worker, or a task that runs this command on that branch and reports the result. Council reviews already build and test in the cloud.");
+    }
+    Ok(())
+}
+
 pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Result<String> {
     let svc = super::service(&st.paths.data)?;
     match name {
@@ -151,6 +166,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if !super::command::permitted(&argv, &s.command_allowlist, &s.auto_approve) {
                 bail!("`{}` isn't in the commands the user allows workers to run (Settings → allowed commands). Ask the user, or run an allowed command", argv.join(" "));
             }
+            cloud_first_check(st, g)?;
             let source = source_for(st, g, args)?;
             let dir = args["dir"].as_str().unwrap_or("").to_string();
             let fresh = args["fresh"].as_bool().unwrap_or(false);
