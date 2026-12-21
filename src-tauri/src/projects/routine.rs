@@ -881,11 +881,125 @@ pub(super) fn only_reads(prog: &str, args: &[&str]) -> bool {
     match prog {
         "git" if args.iter().any(|a| a.starts_with("--ou") || (args[0] == "grep" && (joined(&[*a], "O") || a.starts_with("--op")))) => false,
         "git" => matches!(args.first().copied().unwrap_or(""), "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "blame" | "grep" | "describe" | "shortlog" | "cat-file" | "merge-base" | "rev-list" | "name-rev")
-            || (args.first() == Some(&"branch") && args.iter().skip(1).all(|a| matches!(*a, "-a" | "-r" | "-v" | "-vv" | "--list" | "--show-current" | "--contains" | "--merged") || !a.starts_with('-')) && args.len() <= 3 && !args.iter().any(|a| matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f"))),
+            || (args.first() == Some(&"branch")
+                // A name lists matching branches only with --list/--contains/--merged; alone it creates one.
+                && (args.iter().skip(1).all(|a| a.starts_with('-')) || args.iter().any(|a| matches!(*a, "--list" | "--contains" | "--merged") || a.starts_with("--contains=") || a.starts_with("--merged=")))
+                && args.iter().skip(1).all(|a| matches!(*a, "-a" | "-r" | "-v" | "-vv" | "--list" | "--show-current" | "--contains" | "--merged") || a.starts_with("--contains=") || a.starts_with("--merged=") || !a.starts_with('-')) && args.len() <= 3 && !args.iter().any(|a| matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f"))),
         "find" | "fd" | "fdfind" => !bad_subcommand(prog, args),
-        "sort" => !joined(args, "o") && !args.iter().any(|a| a.starts_with("--o") || a.starts_with("--co")),
-        "rg" => !args.iter().any(|a| a.starts_with("--pre")),
-        p => READERS.contains(&p),
+        "sort" => !args.iter().any(|a| a.contains(['{', '}', '$'])) && !joined(args, "o") && !args.iter().any(|a| a.starts_with("--o") || a.starts_with("--co")),
+        // --pre and --hostname-bin run a program; --hyperlink-format is what invokes the latter.
+        "rg" => !args.iter().any(|a| a.starts_with("--pre") || a.starts_with("--host") || a.starts_with("--hyper")),
+        p if READERS.contains(&p) => reader_only_reads(p, args),
+        _ => false,
+    }
+}
+
+/// Programs on the read list that write, delete, run something or change the system with some
+/// arguments: only their known reading forms count. Long options must be spelled in full (GNU tools
+/// accept abbreviations such as `date --s=…`), so anything not listed here is refused.
+fn reader_only_reads(prog: &str, args: &[&str]) -> bool {
+    // The shell expands braces, globs and variables after Council reads the words, so a word could
+    // become an option or a second file: these tools never get them.
+    let checked = matches!(prog, "date" | "hostname" | "uniq" | "xxd" | "tree" | "file" | "less" | "more" | "ffprobe" | "identify" | "gltf-validator");
+    if checked && args.iter().any(|a| a.contains(['{', '}', '*', '?', '[', '$'])) {
+        return false;
+    }
+    // Options that are fine bare, options that take the next word, and options joined to a value;
+    // operands, in order. Options after the first operand are refused (xxd and BSD tools take the
+    // next operand as the output file), as is `--`.
+    let known = |flags: &[&str], valued: &[&str], joined_values: &[&str]| -> Option<Vec<&str>> {
+        let mut operands = vec![];
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let option = a.starts_with('-') && *a != "-";
+            if option && !operands.is_empty() {
+                return None;
+            }
+            if flags.contains(a) || joined_values.iter().any(|p| a.starts_with(p) && a.len() > p.len()) {
+                continue;
+            }
+            if valued.contains(a) {
+                it.next()?;
+                continue;
+            }
+            if option {
+                return None;
+            }
+            operands.push(*a);
+        }
+        Some(operands)
+    };
+    let pager = || {
+        known(&["-N", "-S", "-R", "-r", "-X", "-F", "-i", "-I", "-n", "-M", "-m", "-e", "-E", "-K", "-q", "-Q", "-s"], &[], &[])
+            .is_some_and(|ops| ops.iter().all(|o| !o.starts_with('+')))
+    };
+    match prog {
+        // Only reading formats: `date -s`/`--set` and BSD `date 0101…` set the clock.
+        "date" => known(
+            &["-u", "--utc", "--universal", "-R", "--rfc-email", "-I", "--iso-8601", "--debug"],
+            &["-d", "--date", "-r", "--reference"],
+            &["-I", "--iso-8601=", "--rfc-3339=", "--date=", "--reference=", "-d", "-r"],
+        )
+        .is_some_and(|ops| ops.len() <= 1 && ops.iter().all(|o| o.starts_with('+'))),
+        // A name, -F/--file or -b sets the hostname.
+        "hostname" => known(
+            &["-s", "-f", "-i", "-I", "-d", "-a", "-A", "-y", "--short", "--fqdn", "--long", "--ip-address", "--all-ip-addresses", "--domain", "--alias", "--all-fqdns", "--nis", "--yp"],
+            &[],
+            &[],
+        )
+        .is_some_and(|ops| ops.is_empty()),
+        // The second file (`-` for stdin counts) is the output.
+        "uniq" => known(
+            &["-c", "-d", "-D", "-u", "-i", "-z", "--count", "--repeated", "--unique", "--ignore-case", "--zero-terminated"],
+            &["-f", "-s", "-w"],
+            &["-f", "-s", "-w", "--skip-fields=", "--skip-chars=", "--check-chars=", "--all-repeated=", "--group="],
+        )
+        .is_some_and(|ops| ops.len() <= 1),
+        "xxd" => known(
+            &["-a", "-b", "-C", "-e", "-E", "-i", "-p", "-ps", "-u", "-r", "-d", "-R"],
+            &["-c", "-g", "-l", "-s", "-o", "-n", "-cols", "-len", "-seek", "-groupsize", "-name"],
+            &["-c", "-g", "-l", "-s", "-o"],
+        )
+        .is_some_and(|ops| ops.len() <= 1),
+        // -o writes a file; -R writes 00Tree.html into every folder.
+        "tree" => !joined(args, "oR") && !args.iter().any(|a| a.starts_with("--o") || a.starts_with("--R")),
+        // -C / --compile (any abbreviation) writes a compiled magic file.
+        "file" => !joined(args, "C") && !args.iter().any(|a| a.starts_with("--c")),
+        // No commands (`+cmd`), lesskey files (they can set LESSOPEN) or log files. On macOS `more` is less.
+        "less" | "more" => pager(),
+        // Only listed options, spelled exactly (ffmpeg reads `-o:x` as `-o`, `-noreport` turns the log on),
+        // values that aren't options, and plain file inputs: no `=` or `:` (filter graphs, `pipe:`, URLs).
+        "ffprobe" => {
+            // Exactly these: ffprobe hands unknown options (`-show_region`) to formats, which take the next word.
+            const FLAGS: &[&str] = &[
+                "-hide_banner", "-pretty", "-unit", "-prefix", "-byte_binary_prefix", "-sexagesimal", "-count_frames", "-count_packets", "-bitexact",
+                "-show_data", "-show_error", "-show_format", "-show_frames", "-show_packets", "-show_programs", "-show_stream_groups",
+                "-show_streams", "-show_chapters", "-show_private_data", "-show_program_version", "-show_library_versions", "-show_versions",
+                "-show_pixel_formats",
+            ];
+            const VALUED: &[&str] = &["-v", "-loglevel", "-of", "-print_format", "-output_format", "-show_entries", "-select_streams", "-read_intervals", "-i"];
+            let mut it = args.iter();
+            while let Some(a) = it.next() {
+                if VALUED.contains(a) {
+                    let Some(v) = it.next() else { return false };
+                    if v.starts_with('-') || v.contains("report") || v.contains("://") || (*a == "-i" && v.contains(['=', ':'])) {
+                        return false;
+                    }
+                } else if a.starts_with('-') && !FLAGS.contains(a) {
+                    return false;
+                } else if a.contains(['=', ':']) {
+                    return false;
+                }
+            }
+            true
+        }
+        // ImageMagick coders (`ephemeral:` deletes, `msl:` runs a script) and `|cmd` / `@file` names.
+        "identify" => !args.iter().any(|a| {
+            a.starts_with('|') || a.starts_with('@') || a.split_once(':').is_some_and(|(c, _)| c.len() >= 2 && c.chars().all(|ch| ch.is_ascii_alphanumeric()))
+        }),
+        // Writes a report next to the model unless it prints to stdout (the last of these wins).
+        "gltf-validator" => !args.iter().any(|a| *a == "--" || *a == "-c" || a.starts_with("--config")) && args.iter().rev().find(|a| matches!(**a, "-o" | "--stdout" | "--no-stdout")).is_some_and(|a| *a != "--no-stdout"),
+        _ => true,
     }
 }
 
@@ -893,6 +1007,39 @@ pub(super) fn only_reads(prog: &str, args: &[&str]) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn read_list_tools_with_writing_options_are_not_reads() {
+        for c in [
+            "ffprobe -o out.txt a.mp4", "ffprobe -report a.mp4", "ffprobe https://example.org/a.mp4", "identify ephemeral:src/x.png",
+            "identify '|touch x'", "identify msl:x.msl", "gltf-validator m.gltf", "date -s 2020-01-01", "date --set=2020-01-01",
+            "date 010112002020", "hostname evil", "hostname -F f", "uniq a.txt src/lib.rs", "xxd a out.bin", "tree -o out.txt",
+            "file -C -m src/x", "less -o log f", "git branch evil", "ls; hostname foo", "date --s=2020-01-01", "date --se=2020-01-01",
+            "hostname --fi=a.txt", "xxd - out.bin", "xxd -r - src/lib.rs", "uniq - out.txt", "file --co -m mymagic", "less --lesskey-src=keys a",
+            "less -k keys a", "less '+!cmd' f", "tree -R -H . -L 1", "gltf-validator -o --no-stdout m.gltf",
+            "rg --hostname-bin=./h.sh --hyperlink-format=default x", "uniq *.txt", "uniq {a.txt,src/lib.rs}",
+            "xxd -s {0,Cargo.toml,src/lib.rs}", "tree {-o,out.txt}", "file {-C,-m} x", "ffprobe {-report,a.mp4}", "less {-o,log} f",
+            "sort {-o,x} y", "ffprobe -f lavfi -i 'testsrc=d=1,metadata=mode=print:file=src/lib.rs'", "ffprobe 'pipe:0'",
+            "ffprobe -vf x a.mp4", "more -o log f", "more -k keys f", "more --lesskey-src=keys f", "date -r 010112002020 010112002020",
+            "xxd in -a", "uniq in -c", "gltf-validator m.gltf -- -o", "ls $HOME/x >&2 | uniq $A $B", "ffprobe -o:x out.txt a.mp4",
+            "ffprobe -f:x lavfi -i testsrc", "ffprobe -noreport a.mp4", "ffprobe -sections -report a.mp4", "ffprobe -v -report a.mp4",
+            "ffprobe -/o names.txt a.mp4", "gltf-validator -c -o m.gltf", "ffprobe -show_region -of 'http://127.0.0.1:8765/x'",
+            "ffprobe -show_log 1 a.mp4",
+        ] {
+            assert!(read_only("Bash", &json!({"command": c})).is_none(), "{c}");
+        }
+        for c in [
+            "ffprobe -v error -show_streams a.mp4", "identify src/x.png", "gltf-validator -o m.gltf", "date", "date +%Y-%m-%d",
+            "date -u -d @0 +%s", "date -r Cargo.toml", "hostname", "hostname -f", "uniq -c a.txt", "xxd a.bin", "tree -L 2", "file src/x",
+            "less f", "git branch", "git branch -a", "git branch --list 'feat*'", "git branch --contains abc", "git branch --contains=abc",
+            "xxd -l 64 a.bin", "xxd -s 0x100 -l 32 f", "uniq -f 1 a.txt", "uniq -c -", "identify -format '%w:%h' x.png", "date -Iseconds",
+            "date -Ins", "date --iso-8601=seconds", "date -u", "date -R", "less -N -S f", "rg -n verify src", "more f",
+            "ffprobe -v error -show_entries format=duration -of csv a.mp4", "ffprobe -i a.mp4",
+            "ffprobe -v quiet -print_format json -show_format -show_streams a.mp4", "ffprobe -hide_banner -count_frames -show_streams a.mp4", "date -d @0 +%s", "sort -u *.txt",
+        ] {
+            assert!(read_only("Bash", &json!({"command": c})).is_some(), "{c}");
+        }
+    }
 
     #[test]
     fn a_redirect_into_a_file_is_never_a_read() {
