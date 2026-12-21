@@ -167,6 +167,10 @@ async fn claude_cloud_worker_started_before_handoffs_gets_no_note() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cloud_handoffs_stay_off_with_the_setting() {
     let (d, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    // Handoffs are on by default, so turn them off: whether the worker counts as started after
+    // they came on would otherwise depend on the clock.
+    st.settings.write().unwrap().autonomous_handoffs = false;
+    autopilot::sync_enabled(&st);
     fs::write(d.path().join("head"), "c".repeat(40)).unwrap();
     fs::write(d.path().join("comparison"), "1").unwrap();
     completed_turn(&st, &t);
