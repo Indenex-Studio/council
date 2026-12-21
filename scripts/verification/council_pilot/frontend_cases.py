@@ -15,7 +15,12 @@ How a result is judged
   helper owns, svelte-check prints its ``machine`` output. Only those are evidence.
 - A structured result is used only after it is checked against itself: svelte-check's
   START and COMPLETED lines in place and its counts equal to the diagnostics printed;
-  every vitest total equal to the statuses actually listed. See parse_check, parse_test.
+  every vitest test total equal to the statuses actually listed and its suite totals
+  one of the combinations those files, describe blocks and statuses allow. See
+  parse_check, parse_test, suite_totals_allowed.
+- Results and other files are read only as regular files, opened without blocking and
+  without following links; the tools' output is read back through the descriptors they
+  wrote to.
 - Both output streams are read separately, with size and line-length limits, by plain
   linear line handling. Every non-blank line must be one the structured format defines.
   Anything else, a cut-off stream, an over-long line, a missing, malformed or
@@ -148,10 +153,46 @@ def lay_out(repo, commit, snapshot):
     archive.unlink()
 
 
-def read_json(path):
+def read_capped(path, cap):
+    """Up to ``cap`` bytes of a regular file and whether it held more: (bytes, cut).
+
+    (None, False) for anything that is not a readable regular file. The file is opened
+    without blocking and without following a link in its last place, and what was opened
+    is checked on the descriptor itself, so a pipe with no writer, a link, a folder or a
+    device can neither stall the helper nor stand in for a result.
+    """
     try:
-        return json.loads(path.read_bytes())
-    except (OSError, ValueError):
+        handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None, False
+    try:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            return None, False
+        return read_descriptor(handle, cap)
+    except OSError:
+        return None, False
+    finally:
+        os.close(handle)
+
+
+def read_descriptor(handle, cap):
+    """Up to ``cap`` bytes from an open regular file, and whether more followed."""
+    parts, left = [], cap + 1
+    while left > 0:
+        part = os.read(handle, min(left, 1024 * 1024))
+        if not part:
+            break
+        parts.append(part)
+        left -= len(part)
+    raw = b"".join(parts)
+    return raw[:cap], len(raw) > cap
+
+
+def read_json(path):
+    raw, cut = read_capped(path, RESULT_CAP)
+    try:
+        return None if raw is None or cut else json.loads(raw)
+    except (ValueError, RecursionError):
         return None
 
 
@@ -306,16 +347,6 @@ def private_copy(source, target):
     return {"isolation": "private_copy", "files": files, "links": links, "bytes": size}
 
 
-def read_capped(path, cap):
-    """Up to ``cap`` bytes of a file and whether there was more; None if it isn't there."""
-    try:
-        with open(path, "rb") as data:
-            raw = data.read(cap + 1)
-    except OSError:
-        return None, False
-    return raw[:cap], len(raw) > cap
-
-
 def stream_lines(raw, problems, label):
     """Non-blank lines of one stream, stripped. One pass; blank lines cost nothing more."""
     lines = []
@@ -402,23 +433,43 @@ def parse_check(lines, roots):
 TEST_TOTALS = ("numTotalTestSuites", "numPassedTestSuites", "numFailedTestSuites",
                "numPendingTestSuites", "numTotalTests", "numPassedTests", "numFailedTests",
                "numPendingTests", "numTodoTests")
+# A test listed as "pending" never produced a result, so the run did not finish it: that
+# is not a supported status here, and such a report is not usable.
 TEST_STATUS = {"passed": "numPassedTests", "failed": "numFailedTests", "todo": "numTodoTests",
-               "pending": "numPendingTests", "skipped": "numPendingTests"}
+               "skipped": "numPendingTests"}
+
+
+def suite_totals_allowed(statuses, failed_files):
+    """Every (total, passed, failed, pending) the reporter can give for the suites seen.
+
+    ``statuses`` maps each suite (a file, or a describe block inside one) to the set of
+    statuses of the assertions in it, nested ones included. Under the reporter's rules:
+    - every suite holds at least one listed assertion, so the total is the number seen;
+    - a suite is failed exactly when it holds a failed assertion (or is a failed file);
+    - a suite is pending only when it is marked todo, which shows as all of its
+      assertions being todo; the same picture also fits a passed suite of todo tests, so
+      both are allowed for those suites and for no other;
+    - every remaining suite is passed, skipped ones included.
+    """
+    failed = sum("failed" in found or suite in failed_files for suite, found in statuses.items())
+    todo_only = sum(found == {"todo"} for found in statuses.values())
+    total = len(statuses)
+    return {(total, total - failed - pending, failed, pending) for pending in range(todo_only + 1)}
 
 
 def parse_test(data, roots):
     """vitest's JSON report, accepted only if every count agrees with the listed results.
 
-    Each test total equals the number of assertions with that status (skipped tests count
-    as pending, todo on their own) and they add up to the total. A suite is a file or a
-    describe block; the failed ones are exactly those holding a failed assertion, the
-    three suite totals add up, and none is smaller than what the results show. A file is
-    failed exactly when one of its assertions is, and ``success`` says the same.
+    Each test total equals the number of assertions with that status (skipped tests are
+    what the reporter counts as pending, todo on their own) and they add up to the total.
+    The four suite totals must be one of the combinations suite_totals_allowed() derives
+    from the files, describe blocks and statuses actually listed. A file is failed
+    exactly when one of its assertions is, and ``success`` says the same.
     Returns the proof, or None for malformed, incomplete, contradictory or unsupported data.
     """
     assertions, failures, notes, seen = [], [], [], set()
     tally = dict.fromkeys(TEST_TOTALS, 0)
-    suites, failed_suites, failed_files = set(), set(), 0
+    suites, failed_files = {}, set()
     try:
         if type(data["success"]) is not bool or not all(is_count(data[key]) for key in TEST_TOTALS):
             return None
@@ -431,8 +482,10 @@ def parse_test(data, roots):
                 return None
             seen.add(raw)
             name = relative(raw, roots)
-            suites.add((name,))
-            states = set()
+            suites.setdefault((name,), set())
+            states = suites[(name,)]
+            if states:
+                return None  # the same file under two spellings
             for item in entry["assertionResults"]:
                 status, title, path, texts = (item["status"], item["title"], item["ancestorTitles"],
                                               item["failureMessages"])
@@ -442,38 +495,35 @@ def parse_test(data, roots):
                         or bool(texts) != (status == "failed")):  # messages exactly on failures
                     return None
                 path = tuple(path)
-                inside = [(name, *path[:depth]) for depth in range(len(path) + 1)]
-                suites.update(inside)
-                states.add(status)
+                for depth in range(len(path) + 1):
+                    suites.setdefault((name, *path[:depth]), set()).add(status)
                 tally[TEST_STATUS[status]] += 1
                 assertions.append((name, path, title, status))
                 if status == "failed":
                     failures.append((name, path, title, texts))
-                    failed_suites.update(inside)
+            if not states and not note:
+                return None  # A file with no test and no explanation: nothing to go on.
             if note:  # The file reports a problem of its own, outside any assertion.
                 notes.append(note)
             elif (state == "failed") != ("failed" in states):
                 return None  # A file is failed exactly when one of its assertions is.
             if state == "failed":
-                failed_files += 1
-                failed_suites.add((name,))
+                failed_files.add((name,))
     except (KeyError, TypeError, AttributeError):
         return None
     tally["numTotalTests"] = len(assertions)
-    suite_sum = sum(data[key] for key in TEST_TOTALS[1:4])
+    reported = tuple(data[key] for key in TEST_TOTALS[:4])
     if (any(data[key] != tally[key] for key in TEST_TOTALS[4:])
-            or data["numTotalTestSuites"] != suite_sum or data["numTotalTestSuites"] < len(suites)
-            or data["numFailedTestSuites"] != len(failed_suites)
+            or reported not in suite_totals_allowed(suites, failed_files)
             or data["success"] != (not failures and not failed_files and not notes)):
         return None
-    files = len(data["testResults"])
+    files, failed_files = len(data["testResults"]), len(failed_files)
     return {"assertions": sorted(assertions), "failures": failures, "notes": notes,
             "failed": bool(failures) or bool(notes), "examined": len(assertions),
             "counts": {"files": {"passed": files - failed_files, "failed": failed_files, "total": files},
-                       "suites": {"passed": data["numPassedTestSuites"], "failed": len(failed_suites),
-                                  "pending": data["numPendingTestSuites"], "total": suite_sum},
+                       "suites": dict(zip(("total", "passed", "failed", "pending"), reported)),
                        "tests": {"passed": tally["numPassedTests"], "failed": len(failures),
-                                 "pending_or_skipped": tally["numPendingTests"],
+                                 "skipped": tally["numPendingTests"],
                                  "todo": tally["numTodoTests"], "total": len(assertions)}}}
 
 
@@ -493,7 +543,7 @@ def run_command(name, step, node, snapshot, work, timeout, redact):
     logs = {stream: work / "results" / f"{name}.{stream}" for stream in ("stdout", "stderr")}
     start = perf_counter()
     try:
-        with open(logs["stdout"], "wb") as out, open(logs["stderr"], "wb") as err:
+        with open(logs["stdout"], "w+b") as out, open(logs["stderr"], "w+b") as err:
             child = subprocess.Popen([node, *argv], cwd=snapshot, env=env, stdout=out, stderr=err,
                                      stdin=subprocess.DEVNULL, start_new_session=True)
             try:
@@ -506,16 +556,21 @@ def run_command(name, step, node, snapshot, work, timeout, redact):
                 except ProcessLookupError:
                     pass
                 child.wait()
+            # Read back through the descriptors the tool wrote to, not through their
+            # paths, so nothing put at those paths meanwhile can be read instead.
+            captured = {}
+            for stream, handle in (("stdout", out), ("stderr", err)):
+                os.lseek(handle.fileno(), 0, os.SEEK_SET)
+                captured[stream] = read_descriptor(handle.fileno(), STREAM_CAP)
     except OSError as error:
         return dict(result, status="unavailable", reason=f"spawn_failed:{type(error).__name__}")
     result["exit_code"] = code
     problems, streams, unexplained = [], {}, []
     roots = sorted({str(snapshot), os.path.realpath(snapshot)}, key=len, reverse=True)
-    for stream, path in logs.items():
-        raw, cut = read_capped(path, STREAM_CAP)
-        if raw is None or cut:
-            problems.append(f"{stream}_unreadable" if raw is None else f"{stream}_truncated")
-        streams[stream] = stream_lines(raw or b"", problems, stream)
+    for stream, (raw, cut) in captured.items():
+        if cut:
+            problems.append(f"{stream}_truncated")
+        streams[stream] = stream_lines(raw, problems, stream)
     proof = None
     if name == "check":
         proof, unexplained = parse_check(streams["stdout"], roots)
@@ -524,8 +579,8 @@ def run_command(name, step, node, snapshot, work, timeout, redact):
         written = "JSON report written to " + str(report_file)
         unexplained = [line for line in streams["stdout"] if line != written] + streams["stderr"]
         raw, cut = read_capped(report_file, RESULT_CAP)
-        if raw is None or cut:
-            problems.append("result_missing" if raw is None else "result_truncated")
+        if raw is None or cut:  # absent, or not a regular file, or too large
+            problems.append("result_missing_or_not_a_file" if raw is None else "result_truncated")
         else:
             try:
                 proof = parse_test(json.loads(raw), roots)

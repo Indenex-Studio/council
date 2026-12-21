@@ -33,9 +33,14 @@ on = lambda *names: mode in names and (hit or mode.endswith("_always"))
 op, _, change = mode.partition(":")
 key, _, value = change.partition("=")
 mutate = (op in ("set", "del") and hit) or op in ("set_always", "del_always")
+several = dict(pair.split("=") for pair in change.split(",")) if op in ("sets", "sets_always") else {}
+if op == "sets" and not hit: several = {}
 say = lambda text, stream=sys.stdout: print(text, file=stream, flush=True)
 
 if mode == "sleep": time.sleep(30)
+if mode == "swaplogs_always":   # puts pipes where the helper keeps this run's output
+    for log in (pathlib.Path(os.environ["HOME"]).parent / "results").glob("*.std*"):
+        log.unlink(); os.mkfifo(log)
 if mode == "startup": say("Error: startup failed", sys.stderr); sys.exit(1)
 if mode == "abort": sys.exit(134)
 if on("missing", "missing_always"):
@@ -109,7 +114,17 @@ if tool == "vitest":
                                            fullName="group inner " + title)
         files.append({"name": str(cwd / "src/lib/s.test.ts"), "status": "passed", "message": "",
                       "assertionResults": [group("s1", "passed"), group("s2", "skipped"),
-                                           group("s3", "todo"), group("s4", "pending"), one("s5", "skipped")]})
+                                           group("s3", "todo"), group("s4", "skipped"), one("s5", "skipped")]})
+    if on("pendingtest_always"):   # a test that never produced a result
+        files.append({"name": str(cwd / "src/lib/p.test.ts"), "status": "passed", "message": "",
+                      "assertionResults": [one("p1"), one("p2", "pending")]})
+    if on("todosuite_always", "todosuite_pending_always"):   # a describe block of todo tests only
+        plan = lambda title: dict(one(title, "todo"), ancestorTitles=["later"], fullName="later " + title)
+        files.append({"name": str(cwd / "src/lib/t.test.ts"), "status": "passed", "message": "",
+                      "assertionResults": [one("t1"), plan("t2"), plan("t3")]})
+    if on("emptyfile_always"):
+        files.append({"name": str(cwd / "src/lib/e.test.ts"), "status": "passed", "message": "",
+                      "assertionResults": []})
     if (mode == "dropfile" and hit) or (mode == "companion_dropfile" and other): del files[1]
     if mode == "morefiles" and hit:
         files.insert(0, {"name": str(cwd / "src/lib/extra.test.ts"), "status": "passed", "message": "",
@@ -131,6 +146,8 @@ if tool == "vitest":
     fail = bad_file
     if on("inconsistent"): data["numFailedTests"] = 0
     if on("suite_pending"): data["numPendingTestSuites"] += 1; data["numTotalTestSuites"] += 1
+    if on("todosuite_pending_always"): data["numPendingTestSuites"] += 1; data["numPassedTestSuites"] -= 1
+    for field, number in several.items(): data[field] = json.loads(number)
     if mutate and key == "filestatus": files[-1]["status"] = json.loads(value)
     elif mutate and key == "laststatus": files[-1]["assertionResults"][-1]["status"] = json.loads(value)
     elif mutate and key.startswith("last."):
@@ -140,7 +157,12 @@ if tool == "vitest":
     elif mutate and key in data: data[key] = json.loads(value)
     body = json.dumps(data)
     if on("badjson"): body = body[:len(body) // 2]
-    if not on("noresult"):
+    if on("fifo_result"): os.mkfifo(out)   # a pipe nobody writes to, where the report belongs
+    elif on("dir_result"): os.mkdir(out)
+    elif on("link_result"):   # a link to a perfectly good report somewhere else
+        (cwd / "report.json").write_text(body); os.symlink(cwd / "report.json", out)
+    if on("fifo_result", "dir_result", "link_result"): say("JSON report written to " + out)
+    elif not on("noresult"):
         pathlib.Path(out).write_text(body)
         line = "JSON report written to " + out
         say(" " * 100_000 + line if on("padded") else line)
@@ -301,7 +323,7 @@ class FrontendCases(unittest.TestCase):
         self.assertEqual(self.command(cases["baseline"], "test")["counts"], {
             "files": {"passed": 2, "failed": 0, "total": 2},
             "suites": {"passed": 2, "failed": 0, "pending": 0, "total": 2},
-            "tests": {"passed": 5, "failed": 0, "pending_or_skipped": 0, "todo": 0, "total": 5}})
+            "tests": {"passed": 5, "failed": 0, "skipped": 0, "todo": 0, "total": 5}})
         self.assertEqual(self.command(cases["baseline"], "check")["counts"],
                          {"files": 12, "errors": 0, "warnings": 1, "files_with_problems": 1})
         check = self.command(cases["ts_error"], "check")
@@ -337,14 +359,144 @@ class FrontendCases(unittest.TestCase):
             os.chmod(self.modules, 0o755)
         self.assertEqual((report["summary"], report["exit_status"]), ({"clean": 1, "caught": 2}, 0))
 
-    def test_valid_skipped_todo_and_pending_tests_are_counted_not_failed(self):
+    def test_valid_skipped_and_todo_tests_are_counted_not_failed(self):
         self.mode(vitest="skips_always")
         report, cases = self.run_cases()
         self.assertEqual((report["summary"], report["exit_status"]), ({"clean": 1, "caught": 2}, 0))
         counts = self.command(cases["test_failure"], "test")["counts"]
-        self.assertEqual(counts["tests"], {"passed": 6, "failed": 1, "pending_or_skipped": 3,
-                                           "todo": 1, "total": 11})
+        self.assertEqual(counts["tests"], {"passed": 6, "failed": 1, "skipped": 3, "todo": 1, "total": 11})
         self.assertEqual(counts["suites"], {"passed": 5, "failed": 1, "pending": 0, "total": 6})
+
+    # --- suite totals must be what the listed files, blocks and statuses allow -----
+
+    def test_suite_totals_matrix(self):
+        one = lambda title, status="passed", path=(): {
+            "ancestorTitles": list(path), "title": title, "fullName": title, "status": status,
+            "failureMessages": ["AssertionError: x"] if status == "failed" else []}
+        entry = lambda name, *tests: {"name": "/s/" + name, "message": "", "assertionResults": list(tests),
+                                      "status": "failed" if any(t["status"] == "failed" for t in tests) else "passed"}
+        shapes = {  # listed results -> every (total, passed, failed, pending) that may be reported
+            "one passing file with one test": ([entry("a", one("t"))], {(1, 1, 0, 0)}),
+            "two passing files": ([entry("a", one("t")), entry("b", one("u"), one("v"))], {(2, 2, 0, 0)}),
+            "a file whose tests are all skipped": ([entry("a", one("t", "skipped"))], {(1, 1, 0, 0)}),
+            "nested blocks, a failure two levels down, a passing file": (
+                [entry("a", one("t"), one("u", "failed", ("outer", "inner")), one("v", "passed", ("outer",))),
+                 entry("b", one("w", "passed", ("other",)))], {(5, 2, 3, 0)}),
+            "a todo-only block beside a passed test": (
+                [entry("a", one("t"), one("u", "todo", ("later",)), one("v", "todo", ("later",)))],
+                {(2, 2, 0, 0), (2, 1, 0, 1)}),
+            "a todo-only file and a todo-only block in it": (
+                [entry("a", one("u", "todo", ("later",))), entry("b", one("w", "skipped"), one("x", "todo"))],
+                {(3, 3, 0, 0), (3, 2, 0, 1), (3, 1, 0, 2)}),
+            "failed and todo-only blocks side by side": (
+                [entry("a", one("t", "failed", ("x",)), one("u", "todo", ("y",)), one("v", "skipped", ("z",)))],
+                {(4, 2, 2, 0), (4, 1, 2, 1)}),
+        }
+        accepted = 0
+        for label, (results, allowed) in shapes.items():
+            tests = [t for r in results for t in r["assertionResults"]]
+            count = lambda status: sum(t["status"] == status for t in tests)
+            base = {"numTotalTests": len(tests), "numPassedTests": count("passed"),
+                    "numFailedTests": count("failed"), "numPendingTests": count("skipped"),
+                    "numTodoTests": count("todo"), "success": not count("failed"), "testResults": results}
+            for total in range(7):
+                for passed in range(7):
+                    for failed in range(5):
+                        for pending in range(5):
+                            proof = fc.parse_test(dict(
+                                base, numTotalTestSuites=total, numPassedTestSuites=passed,
+                                numFailedTestSuites=failed, numPendingTestSuites=pending), ["/s"])
+                            want = (total, passed, failed, pending) in allowed
+                            self.assertEqual(proof is not None, want, (label, total, passed, failed, pending))
+                            accepted += want
+        self.assertEqual(accepted, 11)  # of 7 * 7 * 5 * 5 = 1225 combinations for each of 7 shapes
+        # The reported reproduction, spelled out: one passing file and test, no passed suite, one pending.
+        self.assertNotIn((1, 0, 0, 1), shapes["one passing file with one test"][1])
+
+    def test_suite_totals_end_to_end(self):
+        for change in ("numPassedTestSuites=1,numPendingTestSuites=1",  # adds up, but nothing is todo
+                       "numPassedTestSuites=0,numPendingTestSuites=2",
+                       "numTotalTestSuites=3,numPendingTestSuites=1",   # a suite nobody listed
+                       "numTotalTestSuites=3,numPassedTestSuites=3"):
+            self.mode(vitest="sets_always:" + change)
+            report, cases = self.run_cases()
+            run = self.command(cases["baseline"], "test")
+            self.assertEqual((run["exit_code"], run["status"], run["counts"]), (0, "uncertain", None), change)
+            self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3), change)
+        self.one_change("vitest", "sets:numPassedTestSuites=1,numPendingTestSuites=2", "test_failure")
+        for mode, pending in (("todosuite_always", 0), ("todosuite_pending_always", 1)):  # valid, both ways
+            self.mode(vitest=mode)
+            report, cases = self.run_cases()
+            self.assertEqual((report["summary"], report["exit_status"]), ({"clean": 1, "caught": 2}, 0), mode)
+            self.assertEqual(self.command(cases["baseline"], "test")["counts"]["suites"],
+                             {"total": 4, "passed": 4 - pending, "failed": 0, "pending": pending})
+        for mode in ("pendingtest_always", "emptyfile_always"):  # unfinished test; file without tests
+            self.mode(vitest=mode)
+            report, cases = self.run_cases()
+            self.assertEqual(self.command(cases["baseline"], "test")["exit_code"], 0)
+            self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3), mode)
+
+    # --- files are read only as regular files, without blocking --------------------
+
+    def test_read_capped_accepts_regular_files_only(self):
+        folder = self.root / "reads"
+        folder.mkdir()
+        (folder / "normal").write_bytes(b"hello")
+        (folder / "exact").write_bytes(b"x" * 8)
+        (folder / "oversize").write_bytes(b"y" * 9)
+        (folder / "empty").write_bytes(b"")
+        (folder / "dir").mkdir()
+        (folder / "link").symlink_to(folder / "normal")
+        (folder / "dangling").symlink_to(folder / "nowhere")
+        (folder / "dirlink").symlink_to(folder / "dir", target_is_directory=True)
+        os.mkfifo(folder / "fifo")
+        expected = {"normal": (b"hello", False), "exact": (b"x" * 8, False), "oversize": (b"y" * 8, True),
+                    "empty": (b"", False), "dir": (None, False), "link": (None, False),
+                    "dangling": (None, False), "dirlink": (None, False), "fifo": (None, False),
+                    "missing": (None, False)}
+        open_before = len(os.listdir("/proc/self/fd"))
+        for name, want in expected.items():
+            if name != "fifo":
+                self.assertEqual(fc.read_capped(folder / name, 8), want, name)
+        self.assertIsNone(fc.read_json(folder / "link"))
+        (folder / "normal").write_text('{"a": 1}')
+        self.assertEqual(fc.read_json(folder / "normal"), {"a": 1})
+        with mock.patch.object(fc.os, "read", side_effect=OSError(5, "Input/output error")):
+            self.assertEqual(fc.read_capped(folder / "normal", 8), (None, False))
+        self.assertEqual(len(os.listdir("/proc/self/fd")), open_before)  # every descriptor closed again
+        # The pipe has no writer: in a separate process, under a timeout of its own.
+        probe = ("import sys, os; sys.path.insert(0, sys.argv[1]); import frontend_cases as fc\n"
+                 "before = len(os.listdir('/proc/self/fd'))\n"
+                 "print(fc.read_capped(sys.argv[2], 8), fc.read_json(sys.argv[2]),"
+                 " len(os.listdir('/proc/self/fd')) == before)")
+        done = subprocess.run([sys.executable, "-EsB", "-c", probe, str(Path(fc.__file__).parent),
+                               str(folder / "fifo")], capture_output=True, text=True, timeout=10)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "(None, False) None True"), done.stderr)
+
+    def test_result_that_is_not_a_regular_file_is_inconclusive_and_never_stalls(self):
+        started = time.perf_counter()
+        for mode in ("fifo_result", "dir_result", "link_result"):
+            self.mode(vitest=mode)
+            report, cases = self.run_cases(timeout=15)
+            run = self.command(cases["test_failure"], "test")
+            self.assertEqual((run["exit_code"], run["status"], run["counts"]), (1, "uncertain", None), mode)
+            self.assertIn("result_missing_or_not_a_file", run["problems"], mode)
+            self.assertLess(run["wall_seconds"], 5, mode)
+            self.assertEqual((report["summary"], report["exit_status"]),
+                             ({"clean": 1, "caught": 1, "inconclusive": 1}, 3), mode)
+        self.mode("swaplogs_always")  # pipes put in place of the output files: read from what was written
+        report, cases = self.run_cases(timeout=15)
+        self.assertEqual((report["summary"], report["exit_status"]), ({"clean": 1, "caught": 2}, 0))
+        self.assertLess(time.perf_counter() - started, 60)
+        # A pipe where a dependency's package.json should be: unavailable, not a stall.
+        (self.modules / "typescript/package.json").unlink()
+        os.mkfifo(self.modules / "typescript/package.json")
+        done = subprocess.run(
+            [sys.executable, "-IB", str(Path(fc.__file__)), "--repo", str(self.repo), "--commit", self.commit,
+             "--node-modules", str(self.modules), "--node", sys.executable, "--scratch", str(self.scratch)],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 3)
+        self.assertEqual(json.loads(done.stdout)["cases"][0]["reason"], "dependency_missing:typescript")
 
     # --- a report is checked against itself before anything is concluded ----------
 
