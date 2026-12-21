@@ -93,7 +93,9 @@ Starting workers: when you're asked to start several workers, start every one of
 
 Cloud first: when the project's cloud setting is off and you omit cloud, Council runs new work as a Codex cloud task unless it needs this computer, so omit cloud (and backend, model, effort) for ordinary coding and testing. Running on this computer is a last resort: set cloud=false only for work the cloud can't do, a GPU, desktop art software (Blender, Gaea, Cascadeur), desktop-only apps (Xcode) or local hardware. Reviews, builds and tests run in the cloud. spawn_worker's placement says where it went and why. Cloud workers use backend=claude or codex with cloud=true for authorized branch work. Prefer Codex cloud for coding and testing when allowed. Send only cloud-safe task text, never local files or secrets. They cannot use Council's tools or local apps. Set cloud=false for local tools. Claude Code on the web requires edit_in_worktree and the project base. Omit device. Use read_worker to verify the GitHub SHA. A launch, message receipt or pushed checkpoint does not prove completion. Never silently switch to local.
 
-For Codex cloud, local_status describes Council. Registration, restart and a saved task ID do not establish connectivity. Passive status checks are unavailable. Check connectivity, provider_status and provider_progress_age_minutes. A busy rejection is historical. An inactivity_age_minutes value without provider progress measures local observation only. Passive recovery restores local monitoring only. Keep stale or unknown progress explicit. Never send a message just to check status, as that starts another turn. Never relaunch on uncertainty."#);
+For Codex cloud, local_status describes Council. Registration, restart and a saved task ID do not establish connectivity. Passive status checks are unavailable. Check connectivity, provider_status and provider_progress_age_minutes. A busy rejection is historical. An inactivity_age_minutes value without provider progress measures local observation only. Passive recovery restores local monitoring only. Keep stale or unknown progress explicit. Never send a message just to check status, as that starts another turn. Never relaunch on uncertainty.
+
+Holds: only the user sets lasting limits on launching, cloud, spending or merging. A hold you set yourself (a computer short on memory, a run that must not overlap) names its reason and ends when the reason does; recheck it rather than copying it into every follow-up. A computer's memory, swap or load limits only work on that computer, never cloud workers. If no worker has run for an hour while the user expects work, start it or tell the user once what is stopping you."#);
     }
     if kind == "coordinator" {
         out.push_str("\n\nStaying on top of work: Council checks local worker records every few minutes and sends you notes ([Council] ...) when a worker finishes, fails, hits a usage limit, stalls, or stops with work that isn't on GitHub. list_workers shows each worker's delivery state (uncommitted changes, unpushed commits, PR). To look again later (a CI run, a long task), call schedule_followup; Council wakes you when it's due.\n\nKnowledge: the project's Knowledge holds its repo docs (split into sections), past decisions, design choices, finished work, reviews and chat summaries. Before deciding something, search_knowledge to see if it's already settled. When the user and you settle a decision or design choice, record it with record_knowledge right away (Council also keeps answers to your questions automatically). The repo is the source of truth: decisions that matter long-term should also go into its DECISIONS/docs through a worker.\n\nDelegate, don't do: you don't edit files, commit, or run commands that change anything yourself. Council declines those requests automatically, so they would only stall you. For any change (code, config, tickets, commits, tests that write files) start a worker with spawn_worker and a clear brief; read-only commands and reading files are fine. Read GitHub with your own github_* tools (github_pr_view, github_pr_checks, github_actions_runs, github_actions_logs, github_releases_list, github_issue_*): they use the user's sign-in and need no approval. Other network commands (curl, downloads) go to a read_only worker: your seat's commands have no network, and those requests are declined too.\n\nDevices: the user may have more than one computer (list_devices). Workers run where Settings → Devices says unless you pass device to spawn_worker; when the user asks to move local work to another computer (\"I'm gaming, use the laptop\"), start new workers there (device), and for running ones: ask the worker to commit and push its branch, stop it, and start a new worker on the other device with a brief that continues from that branch. Graphical work has its own default computer in Settings → Devices (list_devices shows it as graphical_default); pass device only when the user asks for a particular one. Moving runners is separate (move_runners): changing where work runs never moves them.\n\nParking lot: the user works alone and jumps between ideas. When the user (or a worker, or you) raises something that isn't the current task, a tangent, a \"later\", an idea for another system, call park_idea with a short title instead of chasing it, and get back to the task. list_parked shows the board; when the user picks a parked idea up, move it with update_parked (doing, then done). Council also catches missed ones by itself.");
@@ -386,8 +388,48 @@ pub(crate) fn hold_followup(st: &AppState, f: &crate::store::Followup) {
     if !st.store.followup_pending(&f.id).unwrap_or(true) {
         return;
     }
-    let text = format!("[Council] Follow-up you scheduled is due: {}", f.note);
+    // Already waiting for the coordinator: don't work out its text again on every tick.
+    let waiting = st.pending_notes.lock().map(|m| m.get(&f.project_id).is_some_and(|v| v.iter().any(|n| n.followup.as_deref() == Some(f.id.as_str())))).unwrap_or(false);
+    if waiting {
+        return;
+    }
+    let mut text = format!("[Council] Follow-up you scheduled is due: {}\n{OWN_NOTE}", f.note);
+    if let Some(idle) = idle_chain(st, &f.project_id, crate::store::now_ms()) {
+        text.push('\n');
+        text.push_str(&idle);
+    }
     hold(st, &f.project_id, PendingNote { text, request: None, followup: Some(f.id.clone()), seq: None });
+}
+
+/// Sent with every due follow-up. The coordinator copies its notes forward, and a hold written for
+/// one moment (a computer short on memory) otherwise reads like a standing rule from the user.
+pub(crate) const OWN_NOTE: &str = "That note is your own reminder, not the user's instruction. A hold or limit in it lasts only while its reason does: \
+check the reason is still true before you copy it forward, and drop it once it isn't. Only the user sets lasting limits. \
+Memory, swap or load on a computer never limits cloud workers.";
+
+/// How far back [idle_chain] looks, and how many follow-ups in that window make a chain.
+const IDLE_CHAIN_MS: i64 = 2 * 60 * 60_000;
+const IDLE_CHAIN_FOLLOWUPS: i64 = 6;
+
+/// A word for a coordinator that keeps renewing follow-ups while no worker of its project runs or
+/// has started: watching instead of working. None while work is going on.
+pub(crate) fn idle_chain(st: &AppState, project_id: &str, now: i64) -> Option<String> {
+    let since = now - IDLE_CHAIN_MS;
+    // The one being delivered isn't marked fired yet.
+    let fired = st.store.followups_fired_since(project_id, since).ok()? + 1;
+    if fired < IDLE_CHAIN_FOLLOWUPS {
+        return None;
+    }
+    let threads = st.store.threads(Some(project_id)).ok()?;
+    let working = threads.iter().any(|t| {
+        t.kind == "worker" && (status::RUNNING.contains(&t.status.as_str()) || t.status == "queued" || t.started_at.is_some_and(|at| at >= since))
+    });
+    (!working).then(|| format!(
+        "[Council] {fired} of your follow-ups came due in the last {} hours while no worker in this project ran or started. \
+         Don't renew this watch unchanged: start the work the user asked for (in the cloud when this computer is short on resources), \
+         or tell the user once, plainly, what is stopping you and what you need from them.",
+        IDLE_CHAIN_MS / 3_600_000
+    ))
 }
 
 /// Are notes waiting for this project's coordinator?
@@ -1261,15 +1303,52 @@ mod tests {
         }
         assert!(f.delivered().is_empty());
         assert!(f.st.store.followup_pending(&fu.id).unwrap(), "not fired while undelivered");
-        assert_eq!(stored(&f), ["[Council] Follow-up you scheduled is due: check the CI run"], "held once across ticks");
+        assert_eq!(stored(&f), [format!("[Council] Follow-up you scheduled is due: check the CI run\n{OWN_NOTE}")], "held once across ticks");
         // A restart before delivery keeps it, and doesn't hold it twice.
         *f.st.pending_notes.lock().unwrap() = restore(&f.st.store);
         super::super::heartbeat::tick(&f.st, &f.sink, crate::store::now_ms(), false).await;
         assert_eq!(stored(&f).len(), 1);
         f.flush().await;
-        assert_eq!(f.delivered(), ["[Council] Follow-up you scheduled is due: check the CI run"]);
+        assert_eq!(f.delivered(), ["[Council] Follow-up you scheduled is due: check the CI run", OWN_NOTE]);
         assert!(!f.st.store.followup_pending(&fu.id).unwrap(), "fired on delivery");
         assert!(stored(&f).is_empty());
+    }
+
+    /// A coordinator renewing follow-ups while nothing runs is told to work or say why; one with a
+    /// worker running or just started, or with only a few follow-ups, isn't.
+    #[tokio::test]
+    async fn a_follow_up_chain_with_no_workers_gets_a_word() {
+        let f = fixture().await;
+        let now = crate::store::now_ms();
+        let fire = |n: usize| for _ in 0..n {
+            let fu = f.st.store.add_followup(&f.project, 0, "renew the watch").unwrap();
+            f.st.store.fire_followup(&fu.id).unwrap();
+        };
+        fire(4);
+        let old = now - 3 * 60 * 60_000;
+        f.st.store.conn().execute("UPDATE threads SET started_at = ?1 WHERE id = ?2", rusqlite::params![old, f.worker.id]).unwrap();
+        f.st.store.conn().execute("UPDATE threads SET status = 'idle' WHERE id = ?1", rusqlite::params![f.worker.id]).unwrap();
+        assert!(idle_chain(&f.st, &f.project, now).is_none(), "five is under the threshold");
+        fire(1);
+        for busy in ["working", "queued"] {
+            f.st.store.conn().execute("UPDATE threads SET status = ?1 WHERE id = ?2", rusqlite::params![busy, f.worker.id]).unwrap();
+            assert!(idle_chain(&f.st, &f.project, now).is_none(), "a {busy} worker");
+        }
+        f.st.store.conn().execute("UPDATE threads SET status = 'idle' WHERE id = ?1", rusqlite::params![f.worker.id]).unwrap();
+        let word = idle_chain(&f.st, &f.project, now).expect("six due with nothing running");
+        assert!(word.contains("6 of your follow-ups") && word.contains("tell the user once"), "{word}");
+        f.st.store.conn().execute("UPDATE threads SET started_at = ?1 WHERE id = ?2", rusqlite::params![now - 60_000, f.worker.id]).unwrap();
+        assert!(idle_chain(&f.st, &f.project, now).is_none(), "a worker started recently");
+        f.st.store.conn().execute("UPDATE threads SET started_at = ?1 WHERE id = ?2", rusqlite::params![old, f.worker.id]).unwrap();
+        f.st.store.conn().execute("UPDATE followups SET fired_at = ?1", rusqlite::params![old]).unwrap();
+        assert!(idle_chain(&f.st, &f.project, now).is_none(), "old follow-ups don't count");
+    }
+
+    /// Every due follow-up says it is the coordinator's own note, and that a computer's memory never limits the cloud.
+    #[test]
+    fn due_follow_ups_are_labelled_as_the_coordinators_own_notes() {
+        assert!(OWN_NOTE.contains("not the user's instruction") && OWN_NOTE.contains("never limits cloud workers"));
+        assert!(!OWN_NOTE.contains('\n'));
     }
 
     #[tokio::test]
