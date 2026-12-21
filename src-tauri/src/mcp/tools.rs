@@ -567,12 +567,24 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let t = worker_of(st, g, s(args, "id")?)?;
             // Local workers only: a cloud worker's changes aren't in a worktree here.
             let delivery = projects::delivery_of(&t);
-            if delivery.as_ref().is_some_and(|d| d.uncommitted) && !args["force"].as_bool().unwrap_or(false) {
-                bail!(
-                    "Not stopped: thread {} ({}) has {}. A stopped worker can't commit them, so reviewers and GitHub never see that work. \
-                     Ask it to commit first with message_worker, or call stop_worker again with force true to stop it anyway (the changes stay in its worktree).",
-                    t.number, t.title, delivery.as_ref().and_then(|d| d.summary()).unwrap_or_else(|| "uncommitted changes".into())
-                );
+            if !args["force"].as_bool().unwrap_or(false) && !t.cloud && t.branch.is_some() {
+                // Checked on its own, so a failure elsewhere in `delivery_of` (counting commits
+                // against a deleted base, say) can't pass for a clean worktree.
+                let dirty = t.worktree_path.as_deref()
+                    .context("its worktree path is missing")
+                    .and_then(|wt| projects::git::has_uncommitted_work(std::path::Path::new(wt)));
+                match dirty {
+                    Ok(false) => {}
+                    Ok(true) => bail!(
+                        "Not stopped: thread {} ({}) has {}. A stopped worker can't commit them, so reviewers and GitHub never see that work. \
+                         Ask it to commit first with message_worker, or call stop_worker again with force true to stop it anyway (the changes stay in its worktree).",
+                        t.number, t.title, delivery.as_ref().and_then(|d| d.summary()).unwrap_or_else(|| "uncommitted changes".into())
+                    ),
+                    Err(e) => bail!(
+                        "Not stopped: Council couldn't check thread {} ({}) for uncommitted changes ({e:#}). Call stop_worker again with force true to stop it anyway (its worktree is kept).",
+                        t.number, t.title
+                    ),
+                }
             }
             projects::stop(st, &t.id).await?;
             if t.cloud && t.backend == "codex" {

@@ -293,6 +293,15 @@ mod tests {
         let out = stop(&st, &p.id, serde_json::json!({"id": t.id})).await.unwrap();
         assert!(!out.contains("Not on GitHub"), "{out}");
         assert!(matches!(rx.try_recv(), Ok(super::super::worker::Cmd::Stop)));
+
+        // A worktree Council can't check is not taken for a clean one.
+        let (t, wt, mut rx) = worker(&st, &p, "Gone").await;
+        std::fs::remove_dir_all(&wt).unwrap();
+        let err = stop(&st, &p.id, serde_json::json!({"id": t.id})).await.unwrap_err().to_string();
+        assert!(err.contains("couldn't check") && err.contains("force true"), "{err}");
+        assert!(rx.try_recv().is_err());
+        stop(&st, &p.id, serde_json::json!({"id": t.id, "force": true})).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(super::super::worker::Cmd::Stop)));
     }
 
     #[tokio::test]
