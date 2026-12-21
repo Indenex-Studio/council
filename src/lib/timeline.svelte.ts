@@ -325,6 +325,15 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       if (v && "thread" in v && !v.thread.cloud && !this.opening) void this.metadata();
       return;
     }
+    if (e.kind === "process" && e.requeued) {
+      // A refused cloud launch went back to the queue and restarts at generation 0, below the
+      // seat's dead run. Drop that run's state and load the worker afresh.
+      this.recovery.delete(id);
+      delete this.live[id];
+      this.opening?.record(e);
+      this.schedule();
+      return;
+    }
     const patch = progressPatch(e);
     const newer = seat && (e.generation ?? -1) > (seat.generation ?? -1);
     if (seat && !newer && !matchesRun(seat, e)) return;

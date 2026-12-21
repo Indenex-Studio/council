@@ -873,6 +873,16 @@ impl Store {
         self.conn().execute(&format!("UPDATE threads SET {col} = ?1, updated_at = ?2 WHERE id = ?3"), params![v, now_ms(), id])?;
         Ok(())
     }
+    /// Undo `requeue_refused_cloud` when the queue entry couldn't follow: failed and sent again,
+    /// so the next queue pass finds the refused launch and tries the move once more.
+    pub(crate) fn unrequeue_refused_cloud(&self, id: &str, error: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE threads SET status='failed', cloud_phase='sent', error=?2, updated_at=?3
+             WHERE id=?1 AND status='queued' AND cloud=1 AND session_id IS NULL",
+            params![id, error, now_ms()],
+        )?;
+        Ok(())
+    }
     pub fn set_thread_status(&self, id: &str, status: &str, error: Option<&str>) -> Result<()> {
         self.set_thread(id, "status", &status)?;
         self.set_thread(id, "error", &error)

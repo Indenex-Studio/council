@@ -57,6 +57,8 @@ const STUCK_REVIEWER_MS: i64 = 30 * 60_000;
 /// is progress, so it starts a new budget, up to `CRASH_RESUMES_TOTAL` for the worker's lifetime.
 pub const CRASH_RESUMES: u32 = 2;
 pub const CRASH_RESUMES_TOTAL: u32 = 6;
+/// Times a cloud patch is tried again after GitHub couldn't be reached.
+const PATCH_TRIES: usize = 5;
 /// Wait before the first resume after a crash; it doubles for each further one at the same commit.
 #[cfg(not(test))]
 const RESUME_BACKOFF_MS: i64 = 15_000;
@@ -678,7 +680,7 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
             } else if answered_without_change(st, t, &head, "correct") {
                 // A cloud task that can't push sends its fix as a patch instead.
                 let asked = completed_at(st, &t.id, &head, "correct").unwrap_or(0);
-                if t.cloud && apply_cloud_patch(st, sink, t, Some(&head), asked).await? {
+                if t.cloud && apply_cloud_patch(st, sink, t, Some(&head), asked).await? != Patch::None {
                     return Ok(());
                 }
                 return escalate(st, sink, t, &head, "it ended its turn without a new commit after the correction request").await;
@@ -1003,7 +1005,7 @@ pub(crate) fn correction_route(st: &AppState, t: &Thread) -> Result<()> {
 /// sent one; otherwise ask it once to push (or send a patch); then escalate.
 async fn publish_cloud(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
     // Any reply since the task started counts: its brief already asks for a patch.
-    if apply_cloud_patch(st, sink, t, None, 0).await? {
+    if apply_cloud_patch(st, sink, t, None, 0).await? != Patch::None {
         return Ok(());
     }
     let branch = t.branch.as_deref().unwrap_or_default();
@@ -1024,24 +1026,39 @@ async fn publish_cloud(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()
     Ok(())
 }
 
+#[derive(PartialEq)]
+enum Patch {
+    /// The branch was pushed from the patch.
+    Pushed,
+    /// No new patch, or it couldn't be applied.
+    None,
+    /// GitHub couldn't be reached; a later pass tries the same patch again.
+    Waiting,
+}
+
 /// Apply and push the patch in a cloud worker's latest reply, once per patch. `onto` is the
-/// branch's reviewed head, or None for its first push. True when the branch was pushed.
-async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Option<&str>, after: i64) -> Result<bool> {
-    let Some(patch) = super::cloud_rescue::latest_patch(st, t, after)? else { return Ok(false) };
+/// branch's reviewed head, or None for its first push. Only replies after `after` count.
+async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Option<&str>, after: i64) -> Result<Patch> {
+    let Some(patch) = super::cloud_rescue::latest_patch(st, t, after)? else { return Ok(Patch::None) };
     let key = super::cloud_rescue::key(&patch);
     let sha = onto.unwrap_or("");
+    // Transient failures retry, a bounded number of times (one claim attempt per pass).
+    let tries = history(st, &t.id)?.iter().filter(|c| c.sha == sha && c.action.starts_with(&format!("{key}:try:"))).count();
     if !claim(st, &t.id, sha, &key, None)? {
-        return Ok(false);
+        // Applied (or failed for good) already, or another pass is on it.
+        return Ok(if completed_at(st, &t.id, sha, &key).is_some() { Patch::None } else { Patch::Waiting });
     }
     let project = st.store.project(&t.project_id)?;
     let branch = t.branch.as_deref().unwrap_or_default();
     let pushed = tokio::task::block_in_place(|| super::cloud_rescue::push_patch(st, &project, t, &patch, onto));
     // GitHub unreachable or a sign-in problem: a later pass tries the same patch again.
-    if let Err(e) = pushed.as_ref().map_err(|e| e.downcast_ref::<super::cloud_rescue::Transient>()) {
-        if let Some(transient) = e {
+    if let Err(e) = &pushed {
+        if let Some(transient) = e.downcast_ref::<super::cloud_rescue::Transient>().filter(|_| tries < PATCH_TRIES) {
             release(st, &t.id, sha, &key);
+            let _ = claim(st, &t.id, sha, &format!("{key}:try:{tries}"), None);
             eprintln!("council: cloud patch for thread {} waits: {transient}", t.number);
-            return Ok(false);
+            schedule(st, sink, &t.id, (RESUME_BACKOFF_MS << tries.min(6)) as u64);
+            return Ok(Patch::Waiting);
         }
     }
     complete(st, &t.id, sha, &key);
@@ -1049,11 +1066,11 @@ async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Op
         Ok(head) => {
             super::note(st, sink, &t.id, &format!("The cloud task couldn't push, so Council applied the patch from its reply on this computer and pushed `{branch}` at {}.", &head[..8.min(head.len())]));
             schedule(st, sink, &t.id, 0);
-            Ok(true)
+            Ok(Patch::Pushed)
         }
         Err(e) => {
             super::note(st, sink, &t.id, &format!("Council couldn't apply the patch from the cloud task's reply: {e:#}"));
-            Ok(false)
+            Ok(Patch::None)
         }
     }
 }

@@ -1,6 +1,6 @@
-//! Resilient Codex cloud launches: a per-account cap and cooldown, a refused launch retried and
-//! then moved to this computer as the same worker, a correction's routing fallback, and finished
-//! cloud work that can't push brought to GitHub from the patch in its reply.
+//! Resilient Codex cloud launches: a per-account cap and cooldown, a refused launch put back in the
+//! cloud queue as the same worker (never moved to this computer), a correction's routing fallback,
+//! and finished cloud work that can't push brought to GitHub from the patch in its reply.
 use super::*;
 use crate::store::{now_ms, CloudMonitor};
 use std::fs;

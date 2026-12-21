@@ -144,12 +144,19 @@ pub fn never_created(error: Option<&str>) -> bool {
 /// waiting fixes. Sign-in, environment, model and usage errors don't match.
 pub fn capacity_refusal(stderr: &str) -> bool {
     let e = stderr.to_ascii_lowercase();
-    if e.contains("usage limit") || e.contains("unauthorized") || e.contains("log in") || e.contains("login") {
+    // A crash or a lost connection may come after Codex accepted the task: never a refusal.
+    const UNCERTAIN: [&str; 14] = ["usage limit", "unauthorized", "log in", "login", "panicked", "panic", "error sending request",
+        "connection", "reset", "timed out", "timeout", "broken pipe", "eof", "stream"];
+    if UNCERTAIN.iter().any(|p| e.contains(p)) {
         return false;
     }
-    ["too many", "concurrent", "rate limit", "rate-limit", "ratelimit", "429", "try again later", "at capacity", "capacity reached", "slow down"]
-        .iter()
-        .any(|p| e.contains(p))
+    const CAPACITY: [&str; 6] = ["too many concurrent", "concurrent task limit", "concurrent tasks limit", "rate limit", "rate-limited", "too many requests"];
+    if CAPACITY.iter().any(|p| e.contains(p)) {
+        return true;
+    }
+    // An HTTP 429 named as a status, never just the digits somewhere in an id or a path.
+    let words: Vec<&str> = e.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.windows(2).any(|w| matches!(w[0], "http" | "status" | "code") && w[1] == "429")
 }
 
 /// A short, safe summary of what the Codex CLI wrote to stderr: its last few diagnostic lines (an
@@ -182,7 +189,7 @@ pub fn excerpt(stderr: &str) -> Option<String> {
 /// without their surrounding quotes and punctuation.
 fn scrub(line: &str) -> String {
     const NAMES: [&str; 9] = ["token", "key", "secret", "password", "passwd", "auth", "session", "cookie", "credential"];
-    const PREFIXES: [&str; 12] = ["sk-", "sk_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "xox", "akia", "eyj", "glpat-"];
+    const PREFIXES: [&str; 13] = ["sk-", "sk_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "xox", "akia", "eyj", "glpat-", "rt_"];
     let secret_name = |w: &str| {
         let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_ascii_lowercase();
         !w.is_empty() && NAMES.iter().any(|n| w.contains(n))
@@ -201,12 +208,6 @@ fn scrub(line: &str) -> String {
             out.push("[redacted]".to_string());
             break;
         }
-        // `--token value`, `password: value`, `Bearer value`
-        if lower == "bearer" || lower == "basic" || (lower.starts_with("--") && secret_name(&lower)) || (lower.ends_with(':') && secret_name(&lower)) {
-            out.push(word.to_string());
-            redact_next = true;
-            continue;
-        }
         // scheme://user:pass@host
         if let Some(at) = core.find("://").and_then(|i| core[i + 3..].find('@').map(|j| (i + 3, i + 3 + j))) {
             if core[at.0..at.1].contains(':') || at.1 > at.0 {
@@ -221,6 +222,12 @@ fn scrub(line: &str) -> String {
                 out.push(format!("{}=[redacted]", core[..i].trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')));
                 continue;
             }
+        }
+        // `--token value`, `password: value`, `password value`, `Bearer value`
+        if lower == "bearer" || lower == "basic" || (!lower.contains('=') && !lower.contains("\":") && secret_name(&lower)) {
+            out.push(if lower.contains("secret") { "[redacted]".to_string() } else { word.to_string() });
+            redact_next = true;
+            continue;
         }
         let opaque = core.len() >= 16
             && core.chars().all(|c| c.is_ascii_alphanumeric() || "-_.+/=".contains(c))
@@ -250,9 +257,14 @@ mod tests {
             "OPENAI_API_KEY is sk_live_abc",
             "OPENAI_API_KEY=abc",
             "token: plain",
+            "password hunter2",
+            "invalid token abcd1234efgh",
+            "refresh_token expired: rt_abcdefg",
+            "x-api-key abc123",
+            "api key 'sk1234'",
         ] {
             let e = excerpt(&format!("error: {line}")).unwrap();
-            for leaked in ["ghs_", "hunter2xyz", "abcdEFGHijklMNOP", "sk_live_abc", "=abc", "plain"] {
+            for leaked in ["ghs_", "hunter2", "abcdEFGHijklMNOP", "sk_live_abc", "=abc", "plain", "abcd1234efgh", "rt_abcdefg", "abc123", "sk1234"] {
                 assert!(!e.contains(leaked), "{leaked} in {e} from {line}");
             }
         }
@@ -262,8 +274,13 @@ mod tests {
     #[test]
     fn only_capacity_errors_count_as_refusals() {
         assert!(capacity_refusal("Error: too many concurrent cloud tasks (limit 30)"));
-        assert!(capacity_refusal("HTTP 429: rate limit exceeded, try again later"));
-        for other in ["Error: not logged in", "invalid --env", "unknown model", "Usage limit reached", "", "panicked at main.rs"] {
+        assert!(capacity_refusal("HTTP 429: rate limit exceeded"));
+        assert!(capacity_refusal("Error: request failed with status 429"));
+        assert!(capacity_refusal("Error: too many concurrent tasks"));
+        for other in ["Error: not logged in", "invalid --env", "unknown model", "Usage limit reached", "", "panicked at main.rs",
+            "panicked at /src/lib.rs:429:17", "request 7f3a4290 failed: internal error", "req_4f429abc failed",
+            "thread 'main' panicked: concurrent map access", "error sending request: connection reset; try again later",
+            "rate limit: stream disconnected"] {
             assert!(!capacity_refusal(other), "{other}");
         }
     }

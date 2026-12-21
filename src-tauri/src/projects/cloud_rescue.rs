@@ -53,7 +53,9 @@ pub(super) async fn requeue_refused(st: &Arc<AppState>, sink: &Sink) {
         let refusals = items.iter().filter(|i| i.kind == "error" && i.text.starts_with(super::cloud_capacity::REFUSED)).count();
         if refusals >= MAX_REFUSALS {
             const GAVE_UP: &str = "Codex kept refusing this cloud task";
-            if !items.last().is_some_and(|i| i.text.starts_with(GAVE_UP)) {
+            let last_refusal = items.iter().rposition(|i| i.kind == "error" && i.text.starts_with(super::cloud_capacity::REFUSED));
+            let told = items.iter().enumerate().any(|(n, i)| Some(n) > last_refusal && i.text.starts_with(GAVE_UP));
+            if !told {
                 super::note(st, sink, &t.id, &format!("{GAVE_UP} ({refusals} times), so Council stopped retrying it. Resume or restart it when Codex has room."));
             }
             continue;
@@ -66,7 +68,11 @@ pub(super) async fn requeue_refused(st: &Arc<AppState>, sink: &Sink) {
             continue;
         }
         if let Err(e) = crate::optimization::admission::retry_refused(st, &t) {
+            // A queued thread whose queue entry can't follow would wait forever: leave it failed
+            // (stranded again) so the next pass tries the whole move once more.
             eprintln!("council: could not return refused cloud launch {} to the queue: {e:#}", t.number);
+            let _ = st.store.unrequeue_refused_cloud(&t.id, t.error.as_deref());
+            continue;
         }
         // A fresh launch starts again at generation 0: let the app forget the dead run first.
         super::worker::emit(sink, &t.id, "process", json!({"generation":0,"running":false,"requeued":true}));
@@ -101,6 +107,17 @@ impl std::fmt::Display for Transient {
 }
 impl std::error::Error for Transient {}
 
+/// A git network failure: transient (network, sign-in) unless GitHub definitively refused it.
+fn classify(what: &str, e: &anyhow::Error) -> anyhow::Error {
+    let detail = e.to_string().lines().last().unwrap_or_default().to_string();
+    let lower = detail.to_ascii_lowercase();
+    let message = format!("{what}: {detail}");
+    let permanent = ["rejected", "non-fast-forward", "protected", "denied", "not found", "couldn't find remote ref", "fetch first"]
+        .iter()
+        .any(|p| lower.contains(p));
+    if permanent { anyhow::anyhow!(message) } else { anyhow::Error::new(Transient(message)) }
+}
+
 /// The project's local repository's `origin` is the project's GitHub repository.
 fn check_origin(repo: &Path, github: &str) -> Result<()> {
     // The configured URL, as written (before any insteadOf rewriting).
@@ -130,8 +147,11 @@ pub fn push_patch(st: &AppState, project: &Project, t: &Thread, patch: &str, ont
     let branch = t.branch.as_deref().context("Missing branch")?;
     let base = t.base.as_deref().context("Missing base")?;
     let refs = format!("refs/council/publish/{}", t.id);
-    let fetch = |src: &str| git::git(repo, &["fetch", "--quiet", "--no-tags", "--recurse-submodules=no", "origin", &format!("+refs/heads/{src}:{refs}/start")])
-        .map_err(|e| anyhow::Error::new(Transient(format!("Couldn't fetch from GitHub: {}", e.to_string().lines().last().unwrap_or_default()))));
+    // Fetch from and push to the project's GitHub URL itself, never whatever `origin` (or a
+    // pushurl or pushInsteadOf) points at.
+    let url = format!("https://github.com/{}.git", project.github_repo.as_deref().unwrap_or_default());
+    let fetch = |src: &str| git::git(repo, &["fetch", "--quiet", "--no-tags", "--recurse-submodules=no", &url, &format!("+refs/heads/{src}:{refs}/start")])
+        .map_err(|e| classify("Couldn't fetch from GitHub", &e));
     let start = match onto {
         Some(head) => {
             fetch(branch)?;
@@ -153,7 +173,7 @@ pub fn push_patch(st: &AppState, project: &Project, t: &Thread, patch: &str, ont
         let file = dir.with_extension("patch");
         std::fs::write(&file, patch)?;
         let file = file.to_str().context("Bad path")?;
-        let mut args = vec!["-c", "core.hooksPath=/dev/null"];
+        let mut args = vec!["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false"];
         if git::git(&dir, &["config", "user.email"]).is_err() {
             args.extend(["-c", "user.name=Council", "-c", "user.email=council@localhost"]);
         }
@@ -164,8 +184,8 @@ pub fn push_patch(st: &AppState, project: &Project, t: &Thread, patch: &str, ont
         }
         let head = git::git(&dir, &["rev-parse", "HEAD"])?.trim().to_string();
         ensure!(head != start, "The patch has no commits");
-        git::git(repo, &["-c", "core.hooksPath=/dev/null", "push", "--quiet", "--no-verify", "--no-follow-tags", "--recurse-submodules=no", "origin", &format!("{head}:refs/heads/{branch}")])
-            .map_err(|e| anyhow::Error::new(Transient(format!("Couldn't push to GitHub: {}", e.to_string().lines().last().unwrap_or_default()))))?;
+        git::git(repo, &["-c", "core.hooksPath=/dev/null", "push", "--quiet", "--no-verify", "--no-follow-tags", "--recurse-submodules=no", &url, &format!("{head}:refs/heads/{branch}")])
+            .map_err(|e| classify("Couldn't push to GitHub", &e))?;
         Ok(head)
     })();
     clear(repo, &dir);

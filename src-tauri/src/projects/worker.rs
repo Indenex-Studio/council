@@ -1433,7 +1433,9 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             let wait = super::cloud_capacity::refused(&st, account, others);
             eprintln!("council: Codex refused a cloud task for thread {} ({why})", thread.number);
             super::queue::recheck_after(st.clone(), sink.clone(), wait as u64 + 50);
-            detached(&ctx, &mut monitor, true)?;
+            // No "task status unknown" notice: Codex created nothing, so there is nothing to check.
+            monitor.detach(now_ms());
+            publish(&ctx, &monitor)?;
             let mins = (wait + 59_999) / 60_000;
             bail!("{}: {why}. Nothing was created in Codex. New cloud tasks on this account wait {mins} min.", super::cloud_capacity::REFUSED);
         }

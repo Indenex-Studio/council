@@ -381,7 +381,7 @@
       <div class="col">
         <label class="check"><input type="checkbox" bind:checked={draft.cloud_overflow} /> When every worker slot on this computer is busy, move waiting work to a Codex cloud task instead of letting it wait. Only new, writable work in a project on GitHub moves (not reviews, graphical work, work with a chosen model or another computer); it keeps its branch and is reviewed and handed off like any cloud worker</label>
         <div class="row small">At most <input type="number" min="1" max="32" bind:value={draft.cloud_overflow_limit} class="narrow" disabled={!draft.cloud_overflow && !draft.cloud_first} /> cloud tasks at once per Codex account</div>
-        <div class="row small">Start a new Codex cloud task only while fewer than <input type="number" min="1" max="64" bind:value={draft.cloud_task_limit} class="narrow" /> run on its account; the rest wait their turn. When Codex refuses one anyway, Council waits and tries again, then runs it on this computer</div>
+        <div class="row small">Start a new Codex cloud task only while fewer than <input type="number" min="1" max="64" bind:value={draft.cloud_task_limit} class="narrow" /> run on its account; the rest wait their turn. When Codex refuses one anyway, it stays in the cloud queue and Council tries it again after a cooldown (up to 12 times, then it waits for you). Work never moves to this computer for this</div>
       </div>
       <span>Model choice</span>
       <label class="check"><input type="checkbox" bind:checked={draft.adaptive_routing} /> Learn from finished work: for routed tasks, prefer the model and effort that have needed the fewest corrections in this project (after three finished tasks each)</label>
