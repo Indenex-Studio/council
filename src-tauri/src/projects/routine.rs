@@ -967,28 +967,24 @@ fn reader_only_reads(prog: &str, args: &[&str]) -> bool {
         "file" => !joined(args, "C") && !args.iter().any(|a| a.starts_with("--c")),
         // No commands (`+cmd`), lesskey files (they can set LESSOPEN) or log files. On macOS `more` is less.
         "less" | "more" => pager(),
-        // Plain files only: no -o output, -report log, forced format (`-f lavfi` filters write files),
-        // filters, or inputs with `=` or `:` (filter graphs, protocols such as `pipe:` and `http:`).
+        // Only listed options, spelled exactly (ffmpeg reads `-o:x` as `-o`, `-noreport` turns the log on),
+        // values that aren't options, and plain file inputs: no `=` or `:` (filter graphs, `pipe:`, URLs).
         "ffprobe" => {
-            let valued = ["-show_entries", "-of", "-print_format", "-select_streams", "-read_intervals", "-v", "-loglevel", "-i", "-show_optional_fields", "-sections"];
+            const FLAGS: &[&str] = &["-hide_banner", "-pretty", "-unit", "-prefix", "-byte_binary_prefix", "-sexagesimal", "-count_frames", "-count_packets", "-bitexact"];
+            const VALUED: &[&str] = &["-v", "-loglevel", "-of", "-print_format", "-output_format", "-show_entries", "-select_streams", "-read_intervals", "-i"];
             let mut it = args.iter();
             while let Some(a) = it.next() {
-                if *a == "-i" {
-                    match it.next() {
-                        Some(input) if !input.contains(['=', ':']) && !input.starts_with('-') => continue,
-                        _ => return false,
-                    }
-                }
-                if valued.contains(a) {
-                    if it.next().is_none() {
+                if VALUED.contains(a) {
+                    let Some(v) = it.next() else { return false };
+                    if v.starts_with('-') || v.contains("report") || (*a == "-i" && v.contains(['=', ':'])) {
                         return false;
                     }
-                    continue;
-                }
-                if *a == "-o" || *a == "-f" || a.starts_with("-report") || a.starts_with("-filter") || matches!(*a, "-vf" | "-af" | "-lavfi" | "--") {
-                    return false;
-                }
-                if !a.starts_with('-') && a.contains(['=', ':']) {
+                } else if a.starts_with('-') {
+                    let show = a.strip_prefix("-show_").is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+                    if !(FLAGS.contains(a) || show) {
+                        return false;
+                    }
+                } else if a.contains(['=', ':']) {
                     return false;
                 }
             }
@@ -999,7 +995,7 @@ fn reader_only_reads(prog: &str, args: &[&str]) -> bool {
             a.starts_with('|') || a.starts_with('@') || a.split_once(':').is_some_and(|(c, _)| c.len() >= 2 && c.chars().all(|ch| ch.is_ascii_alphanumeric()))
         }),
         // Writes a report next to the model unless it prints to stdout (the last of these wins).
-        "gltf-validator" => !args.contains(&"--") && args.iter().rev().find(|a| matches!(**a, "-o" | "--stdout" | "--no-stdout")).is_some_and(|a| *a != "--no-stdout"),
+        "gltf-validator" => !args.iter().any(|a| *a == "--" || *a == "-c" || a.starts_with("--config")) && args.iter().rev().find(|a| matches!(**a, "-o" | "--stdout" | "--no-stdout")).is_some_and(|a| *a != "--no-stdout"),
         _ => true,
     }
 }
@@ -1022,7 +1018,9 @@ mod tests {
             "xxd -s {0,Cargo.toml,src/lib.rs}", "tree {-o,out.txt}", "file {-C,-m} x", "ffprobe {-report,a.mp4}", "less {-o,log} f",
             "sort {-o,x} y", "ffprobe -f lavfi -i 'testsrc=d=1,metadata=mode=print:file=src/lib.rs'", "ffprobe 'pipe:0'",
             "ffprobe -vf x a.mp4", "more -o log f", "more -k keys f", "more --lesskey-src=keys f", "date -r 010112002020 010112002020",
-            "xxd in -a", "uniq in -c", "gltf-validator m.gltf -- -o", "ls $HOME/x >&2 | uniq $A $B",
+            "xxd in -a", "uniq in -c", "gltf-validator m.gltf -- -o", "ls $HOME/x >&2 | uniq $A $B", "ffprobe -o:x out.txt a.mp4",
+            "ffprobe -f:x lavfi -i testsrc", "ffprobe -noreport a.mp4", "ffprobe -sections -report a.mp4", "ffprobe -v -report a.mp4",
+            "ffprobe -/o names.txt a.mp4", "gltf-validator -c -o m.gltf",
         ] {
             assert!(read_only("Bash", &json!({"command": c})).is_none(), "{c}");
         }
@@ -1032,7 +1030,8 @@ mod tests {
             "less f", "git branch", "git branch -a", "git branch --list 'feat*'", "git branch --contains abc", "git branch --contains=abc",
             "xxd -l 64 a.bin", "xxd -s 0x100 -l 32 f", "uniq -f 1 a.txt", "uniq -c -", "identify -format '%w:%h' x.png", "date -Iseconds",
             "date -Ins", "date --iso-8601=seconds", "date -u", "date -R", "less -N -S f", "rg -n verify src", "more f",
-            "ffprobe -v error -show_entries format=duration -of csv a.mp4", "ffprobe -i a.mp4", "date -d @0 +%s", "sort -u *.txt",
+            "ffprobe -v error -show_entries format=duration -of csv a.mp4", "ffprobe -i a.mp4",
+            "ffprobe -v quiet -print_format json -show_format -show_streams a.mp4", "ffprobe -hide_banner -count_frames -show_streams a.mp4", "date -d @0 +%s", "sort -u *.txt",
         ] {
             assert!(read_only("Bash", &json!({"command": c})).is_some(), "{c}");
         }
