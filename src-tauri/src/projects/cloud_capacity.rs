@@ -88,7 +88,12 @@ pub fn hold(st: &AppState, t: &Thread) -> Option<String> {
     if !creates(t) {
         return None;
     }
-    let account = t.account_id.as_deref()?;
+    account_hold(st, t.account_id.as_deref()?)
+}
+
+/// Why this account can't take a new Codex cloud task now (a cooldown after a refusal, or its
+/// running-task limit), or None when it can.
+pub fn account_hold(st: &AppState, account: &str) -> Option<String> {
     let until = book(st).accounts.get(account).map_or(0, |a| a.until);
     let now = now_ms();
     if until > now {

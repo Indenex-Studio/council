@@ -123,8 +123,17 @@ async fn unsafe_work_and_full_accounts_stay_local() {
     assert_eq!((saved.status.as_str(), saved.cloud), ("queued", false));
     assert_eq!(launches(&d), 0);
 
-    // Room again: it moves.
+    // Room again, but Codex just refused a launch on the account: it waits out the cooldown
+    // locally instead of being moved, refused again and requeued.
     st.store.set_thread_status(&other.id, "idle", None).unwrap();
+    let wait = crate::projects::cloud_capacity::refused(&st, &codex.id, 0);
+    coordinator::start_queued(&st, &sink).await;
+    let saved = st.store.thread(&fresh.id).unwrap();
+    assert_eq!((saved.status.as_str(), saved.cloud), ("queued", false));
+    assert_eq!(launches(&d), 0);
+
+    // The cooldown is over: it moves.
+    std::thread::sleep(Duration::from_millis(wait as u64 + 10));
     coordinator::start_queued(&st, &sink).await;
     wait_status(&st, &fresh.id, &["idle", "failed"]).await;
     let saved = st.store.thread(&fresh.id).unwrap();

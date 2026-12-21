@@ -44,6 +44,10 @@ Council applies that patch here (`git am --3way` in a throwaway worktree, all ho
 base on GitHub, or on the reviewed head for a correction, and pushes the branch without forcing,
 only when the local repository's configured `origin` is the project's GitHub repository. Each
 patch is applied once; a fetch or push that fails (network, sign-in) is retried on a later pass.
+Pushing the patch is a GitHub write Council makes by itself, so it happens only while "Ask before
+changing GitHub" (`github_confirm_writes`) is off. With it on, the patch waits, Council says so
+once (thread, coordinator, desktop notice), and pushes it on a later pass after the setting is
+turned off.
 Only replies after the request count for a correction. A finished turn with no branch and no patch gets one push request, then an
 escalation.
 

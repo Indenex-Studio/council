@@ -77,6 +77,7 @@ pub struct Settings {
     pub github_enabled: bool,
     /// Ask the user before the coordinator changes anything on GitHub. Per computer: never backed up or
     /// synced (see backup::keep_local).
+    /// Off by default; a saved choice (on or off) is kept as it is.
     pub github_confirm_writes: bool,
     pub notifications: bool,
     /// Branch name pattern per backend. `{ticket}` and `{slug}` are filled in.
@@ -192,7 +193,7 @@ pub struct Settings {
 }
 
 /// See `Settings::migrate`.
-pub const SETTINGS_VERSION: u32 = 1;
+pub const SETTINGS_VERSION: u32 = 2;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -213,7 +214,7 @@ impl Default for Settings {
             theme_light: "paper".into(),
             theme_dark: "navy".into(),
             github_enabled: false,
-            github_confirm_writes: true,
+            github_confirm_writes: false,
             notifications: true,
             claude_branch_pattern: "claude/{ticket}-{slug}".into(),
             codex_branch_pattern: "codex/{ticket}-{slug}".into(),
@@ -303,6 +304,12 @@ impl Settings {
             // Handoffs were off by default and every save wrote that default, so `false` here
             // can't be told apart from a choice. It's on by default now.
             self.autonomous_handoffs = true;
+        }
+        if self.settings_version < 2 {
+            // "Ask before changing GitHub" was on by default and every save wrote it, so `true`
+            // here can't be told apart from a choice either. It's off by default now; turning it
+            // on again after this is kept.
+            self.github_confirm_writes = false;
         }
         self.settings_version = self.settings_version.max(SETTINGS_VERSION);
         self
@@ -508,6 +515,35 @@ mod tests {
         assert_eq!(back.auto_approve, "all");
     }
 
+    /// "Ask before changing GitHub" became off by default. Files saved before that always held
+    /// `true` (the old default), so it is turned off once, with Everything and the rest unchanged;
+    /// a choice to turn it on afterwards is kept.
+    #[test]
+    fn github_asks_turn_off_once_for_older_files() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("settings.toml");
+        assert!(!Settings::default().github_confirm_writes);
+        for version in ["", "settings_version = 1\n"] {
+            fs::write(&f, format!("auto_approve = \"all\"\ngithub_confirm_writes = true\nautonomous_handoffs = false\nmax_workers = 6\n{version}")).unwrap();
+            for s in [Settings::load(&f).unwrap(), Settings::load_lenient(&f).unwrap().0] {
+                assert!(!s.github_confirm_writes, "{version}");
+                assert_eq!((s.auto_approve.as_str(), s.max_workers, s.settings_version), ("all", 6, SETTINGS_VERSION));
+                // Version 1 already had its handoffs migration: a later "off" is kept.
+                assert_eq!(s.autonomous_handoffs, version.is_empty(), "{version}");
+            }
+        }
+        // The user turns it on again: kept across saves and loads, also when sent back without the version.
+        let mut s = Settings::load(&f).unwrap();
+        s.github_confirm_writes = true;
+        s.save(&f).unwrap();
+        assert!(Settings::load(&f).unwrap().github_confirm_writes);
+        s.settings_version = 0;
+        s.save(&f).unwrap();
+        let back = Settings::load(&f).unwrap();
+        assert!(back.github_confirm_writes);
+        assert_eq!(back.auto_approve, "all");
+    }
+
     #[test]
     fn website_names() {
         for ok in ["example.com", "docs.godotengine.org", "*.github.io", "a-b.co.uk"] {
@@ -631,7 +667,7 @@ mod tests {
         assert_eq!(s.auto_approve, "all");
         // Before approval choices existed: the defaults.
         let s: Settings = toml::from_str("user_name = \"Old\"\n").unwrap();
-        assert_eq!((s.auto_approve.as_str(), s.github_confirm_writes), ("reads", true));
+        assert_eq!((s.auto_approve.as_str(), s.github_confirm_writes), ("reads", false));
     }
 
     /// Downgrades and sync with a newer computer: a newer Council may add keys or change the type of

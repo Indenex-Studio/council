@@ -35,6 +35,9 @@ A Codex account takes overflow only while:
 - it has fewer than `cloud_overflow_limit` (default 2) Codex cloud tasks starting, running or
   waiting;
 - it isn't at a usage limit and has no exhausted usage window;
+- it isn't in a launch cooldown after Codex refused a new task, and is under its running-task
+  limit (`cloud_task_limit`, see [cloud-launches.md](cloud-launches.md)); until then the work
+  waits here for a local slot instead of being refused and requeued;
 - routing policy allows a cloud launch for the work, without an effort override;
 - the planner would not hold the moved worker (dependencies, file reservations, provider caps).
 

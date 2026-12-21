@@ -1182,6 +1182,23 @@ async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Op
     let Some(patch) = super::cloud_rescue::latest_patch(st, t, after)? else { return Ok(Patch::None) };
     let key = super::cloud_rescue::key(&patch);
     let sha = onto.unwrap_or("");
+    // Pushing the patch is a write Council makes to GitHub on its own: only without "Ask before
+    // changing GitHub". With it on, the patch waits (told once) and is pushed on a later pass
+    // after the setting is turned off. A patch already handled stays handled.
+    if st.settings().github_confirm_writes && completed_at(st, &t.id, sha, &key).is_none() {
+        let asks = format!("{key}:asks");
+        if claim(st, &t.id, sha, &asks, None)? {
+            let text = format!(
+                "The cloud task for thread {} \"{}\" couldn't push and sent a patch instead. Council didn't push it because \"Ask before changing GitHub\" is on (Settings). Turn that off and Council pushes it, or apply the patch from the task's reply yourself.",
+                t.number, t.title
+            );
+            super::note(st, sink, &t.id, &text);
+            coordinator::note(st, sink, &t.project_id, format!("[Council] {text}")).await;
+            coordinator::notify_desktop(st, "Cloud patch waiting", &text);
+            complete(st, &t.id, sha, &asks);
+        }
+        return Ok(Patch::Waiting);
+    }
     // Transient failures retry, a bounded number of times (one claim attempt per pass).
     let tries = history(st, &t.id)?.iter().filter(|c| c.sha == sha && c.action.starts_with(&format!("{key}:try:"))).count();
     if !claim(st, &t.id, sha, &key, None)? {
@@ -1191,6 +1208,11 @@ async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Op
     let project = st.store.project(&t.project_id)?;
     let branch = t.branch.as_deref().unwrap_or_default();
     let pushed = tokio::task::block_in_place(|| super::cloud_rescue::push_patch(st, &project, t, &patch, onto));
+    // The setting was turned on while this pass ran: push_patch refused, and the patch waits.
+    if pushed.is_err() && st.settings().github_confirm_writes {
+        release(st, &t.id, sha, &key);
+        return Ok(Patch::Waiting);
+    }
     // GitHub unreachable or a sign-in problem: a later pass tries the same patch again.
     if let Err(e) = &pushed {
         if let Some(transient) = e.downcast_ref::<super::cloud_rescue::Transient>().filter(|_| tries < PATCH_TRIES) {

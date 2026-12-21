@@ -170,6 +170,8 @@ pub fn key(patch: &str) -> String {
 /// on its base on GitHub when it isn't there yet, and push the result to the branch. Never forces:
 /// the push fails if the branch moved. Returns the pushed commit.
 pub fn push_patch(st: &AppState, project: &Project, t: &Thread, patch: &str, onto: Option<&str>) -> Result<String> {
+    // A push Council makes on its own, like every other: never with "Ask before changing GitHub" on.
+    ensure!(!st.settings().github_confirm_writes, "Council asks before writing to GitHub (Settings), so it doesn't push a cloud patch by itself");
     let repo = Path::new(project.repo_path.as_deref().context("Applying a cloud patch needs the project's local repository (Project → Settings)")?);
     ensure!(crate::devices::split(&repo.to_string_lossy()).is_none(), "Cloud patches are applied only in a repository on this computer");
     check_origin(repo, project.github_repo.as_deref().context("The project isn't on GitHub")?)?;
