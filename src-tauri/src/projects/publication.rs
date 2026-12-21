@@ -93,7 +93,7 @@ pub(crate) async fn local_completion_gate(st: &AppState, t: &Thread) -> Result<S
     let wt = Path::new(t.worktree_path.as_deref().context("Missing worker checkout")?);
     ensure!(wt.is_absolute(), "Council cannot verify a worker checkout on a device");
     ensure!(
-        git::git(wt, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty(),
+        !git::has_uncommitted_work(wt)?,
         "The worktree has uncommitted changes"
     );
     let (commit, review, signoff) = evidence(st, &st.sink(), t).await?;
@@ -194,7 +194,7 @@ impl Approval {
                 "Worker checkout belongs to a different repository"
             );
             ensure!(
-                git::git(wt, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty(),
+                !git::has_uncommitted_work(wt)?,
                 "The worktree has uncommitted changes"
             );
             github::publication::prepare(&self.repo, t.proven_original(&self.repo)?, branch, &self.commit, |args| {

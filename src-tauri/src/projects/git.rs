@@ -97,7 +97,7 @@ fn managed(path: &str) -> bool {
 /// Whether the worktree has uncommitted work: like `is_dirty`, but untracked files in
 /// `MANAGED_UNTRACKED` don't count.
 pub fn has_uncommitted_work(wt: &Path) -> Result<bool> {
-    let out = git(wt, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    let out = git(wt, &["status", "--porcelain=v1", "-z", "--untracked-files=normal"])?;
     Ok(out.split('\0').filter(|e| !e.is_empty()).any(|e| match e.strip_prefix("?? ") {
         Some(path) => !managed(path),
         // A rename's second NUL-separated field is its source path: tracked, so it counts too.

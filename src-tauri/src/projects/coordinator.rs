@@ -490,7 +490,8 @@ async fn on_request(st: &Arc<AppState>, sink: &Sink, t: &Thread, r: &WaitingRequ
         // here). A request that still reached the supervisor (it opened before Everything was
         // switched on, or its automatic answer was lost) is approved now rather than reported as
         // waiting for the user, which would have the coordinator ask the user for nothing.
-        let everything = st.settings().auto_approve == "all";
+        let reviewer = crate::orchestration::review_host::assigned(t) || super::autopilot::is_reviewer(t);
+        let everything = st.settings().auto_approve == "all" && !reviewer;
         let mut unapproved = None;
         if everything {
             match super::answer(st, &t.id, &i.id, true, false).await {

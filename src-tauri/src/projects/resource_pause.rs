@@ -76,12 +76,19 @@ impl Memory {
     }
 }
 
+/// A recovery only counts this long after the stop: stopping workers frees memory by itself, and a
+/// prompt right away would have the coordinator resume what it just stopped.
+#[cfg(not(test))]
+const SETTLE_MS: i64 = 5 * 60_000;
+#[cfg(test)]
+const SETTLE_MS: i64 = 0;
+
 /// Did the coordinator say it stopped the worker for resources?
 pub fn is_resource_reason(reason: &str) -> bool {
     reason
         .split(|c: char| !c.is_ascii_alphanumeric())
         .map(|w| w.to_ascii_lowercase())
-        .any(|w| ["resource", "resources", "memory", "swap", "ram", "oom", "pressure", "cpu"].contains(&w.as_str()))
+        .any(|w| ["resource", "resources", "memory", "swap", "ram", "oom"].contains(&w.as_str()))
 }
 
 fn init(c: &rusqlite::Connection) -> Result<()> {
@@ -136,26 +143,41 @@ pub(crate) async fn check_with(st: &Arc<AppState>, sink: &Sink, now: Option<Memo
         if init(&c).is_err() {
             return;
         }
-        let Ok(mut q) = c.prepare("SELECT thread_id, project_id, generation FROM resource_pauses ORDER BY stopped_at") else { return };
-        let Ok(rows) = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) else { return };
+        let settled = crate::store::now_ms() - SETTLE_MS;
+        let Ok(mut q) = c.prepare("SELECT thread_id, project_id, generation FROM resource_pauses WHERE stopped_at <= ?1 ORDER BY stopped_at") else { return };
+        let Ok(rows) = q.query_map([settled], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) else { return };
         rows.filter_map(|r| r.ok()).collect()
     };
     let mut by_project: Vec<(String, Vec<Thread>)> = vec![];
+    // Rows this pass settles: reported, or whose stop is over (resumed, restarted or deleted).
+    let mut done: Vec<(String, i64)> = vec![];
     for (thread_id, project_id, generation) in &rows {
-        // Still the stop we recorded: not resumed, deleted, or stopped again since.
-        let Ok(t) = st.store.thread(thread_id) else { continue };
-        if t.generation != *generation || t.status != "stopped" {
+        let Ok(t) = st.store.thread(thread_id) else {
+            done.push((thread_id.clone(), *generation));
+            continue;
+        };
+        if t.generation != *generation {
+            done.push((thread_id.clone(), *generation));
             continue;
         }
+        // Still on its way to "stopped": look again next time.
+        if t.status != "stopped" {
+            if super::status::RUNNING.contains(&t.status.as_str()) || t.status == "idle" {
+                continue;
+            }
+            done.push((thread_id.clone(), *generation));
+            continue;
+        }
+        done.push((thread_id.clone(), *generation));
         match by_project.iter_mut().find(|(p, _)| p == project_id) {
             Some((_, list)) => list.push(t),
             None => by_project.push((project_id.clone(), vec![t])),
         }
     }
-    // Each recorded stop is reported at most once, whether or not the worker still needs it.
+    // Each recorded stop is reported at most once.
     {
         let c = st.store.conn();
-        for (thread_id, _, generation) in &rows {
+        for (thread_id, generation) in &done {
             let _ = c.execute("DELETE FROM resource_pauses WHERE thread_id=?1 AND generation=?2", params![thread_id, generation]);
         }
     }
@@ -219,10 +241,10 @@ mod tests {
 
     #[test]
     fn resource_reasons() {
-        for r in ["resources", "Swap pressure", "low memory", "free RAM"] {
+        for r in ["resources", "Swap pressure", "low memory", "free RAM", "OOM risk"] {
             assert!(is_resource_reason(r), "{r}");
         }
-        for r in ["done", "wrong approach", "user asked", "bad parameters", "reprogram it"] {
+        for r in ["done", "wrong approach", "user asked", "bad parameters", "reprogram it", "time pressure"] {
             assert!(!is_resource_reason(r), "{r}");
         }
     }
@@ -284,6 +306,9 @@ mod tests {
         let (b, _, _rx_b) = worker(&st, &p, "Docs").await;
         let (c, _, _rx_c) = worker(&st, &p, "CLI").await;
         let (d, _, _rx_d) = worker(&st, &p, "Done").await;
+        // Its stop was sent but it hasn't exited yet.
+        let (e, _, _rx_e) = worker(&st, &p, "Exiting").await;
+        assert!(stopped_with(&st, &e, true, None));
         let out = stop(&st, &p.id, serde_json::json!({"id": a.id, "reason": "swap pressure"})).await.unwrap();
         assert!(out.contains("Stopped for resources"), "{out}");
         // Not said, but memory was short when it stopped.
@@ -313,9 +338,16 @@ mod tests {
         assert!(n.contains(&format!("thread {} \"Parser\"", a.number)) && n.contains(&format!("thread {} \"Docs\"", b.number)), "{n}");
         assert!(!n.contains("\"CLI\"") && !n.contains("\"Done\""), "{n}");
         assert!(n.contains("message_worker"), "{n}");
-        // Once.
-        assert!(!has_pauses(&st));
+        assert!(!n.contains("\"Exiting\""), "{n}");
+        // Reported once; the one still exiting is kept and reported once it has stopped.
         check_with(&st, &sink, Some(mem(10, 12))).await;
         assert_eq!(held(&st).len(), 1);
+        assert!(has_pauses(&st));
+        st.store.set_run_status(&e.id, e.generation, "stopped", None).unwrap();
+        check_with(&st, &sink, Some(mem(10, 12))).await;
+        let notes = held(&st);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[1].contains("1 worker you stopped to save resources is still stopped") && notes[1].contains("\"Exiting\""), "{notes:?}");
+        assert!(!has_pauses(&st));
     }
 }
