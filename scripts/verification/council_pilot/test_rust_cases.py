@@ -72,6 +72,15 @@ class Classify(unittest.TestCase):
         self.assertEqual(self.outcome(None, "", launch_error="FileNotFoundError"),
                          (rc.ENVIRONMENT, "tool_not_runnable"))
 
+    def test_cargo_missing_behind_nice_or_ionice_is_a_tool_failure(self):
+        for code, output in ((127, "nice: 'cargo': No such file or directory\n"),
+                             (127, "ionice: failed to execute cargo: No such file or directory\n"),
+                             (127, ""), (126, "nice: 'cargo': Permission denied\n"),
+                             (1, "sh: 1: cargo: not found\n")):
+            self.assertEqual(self.outcome(code, output), (rc.ENVIRONMENT, "tool_not_runnable"))
+        self.assertEqual(rc.diagnostics("nice: 'cargo': No such file or directory\n"),
+                         ["nice: 'cargo': No such file or directory"])
+
     def test_a_failing_test_wins_over_environment_words_in_its_output(self):
         noisy = FAILED + "note: offline mode\nfailed to download\n"
         self.assertEqual(self.outcome(101, noisy)[0], rc.TEST_FAILURE)
@@ -127,6 +136,45 @@ class Command(unittest.TestCase):
         self.assertTrue(timed_out)
         self.assertIsNone(error)
         self.assertNotEqual(code, 0)
+
+
+class Probe(unittest.TestCase):
+    def test_wrappers_report_a_missing_cargo_as_a_tool_failure(self):
+        # The real thing: nice (and ionice) asked to start a cargo that is not there.
+        if not shutil.which("nice"):
+            self.skipTest("nice is needed")
+        with tempfile.TemporaryDirectory() as empty:
+            os.symlink(shutil.which("nice"), Path(empty) / "nice")
+            if shutil.which("ionice"):
+                os.symlink(shutil.which("ionice"), Path(empty) / "ionice")
+            code, output, timed_out, error = rc.run(rc.cargo_argv(), empty, {"PATH": empty})
+        result = rc.classify(code, output, timed_out, error)
+        self.assertEqual((result["outcome"], result["reason"]),
+                         (rc.ENVIRONMENT, "tool_not_runnable"), (code, output))
+
+    def test_version_probes_use_the_restricted_environment(self):
+        seen = []
+        real = rc.run
+
+        def spy(argv, cwd, env=None, timeout=None):
+            if argv[-1] == "--version":
+                seen.append((argv[0], env))
+                return 0, argv[0] + " 0.0.0\n", False, None
+            return real(argv, cwd, env, timeout)
+        rc.run = spy
+        self.addCleanup(setattr, rc, "run", real)
+        root = Path(tempfile.mkdtemp(prefix="council-pilot-test-")).resolve()
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "scratch").mkdir()
+        plan = rc.Plan("none", root / "absent-repo", "0" * 40, ".", "src/lib.rs")
+        report = rc.observe(plan, root / "scratch",
+                            {"PATH": "/nowhere", "HTTPS_PROXY": "http://p", "GH_TOKEN": "x"})
+        self.assertEqual(report["status"], "blocked")
+        self.assertEqual([tool for tool, _ in seen], ["cargo", "rustc"])
+        for _, env in seen:
+            self.assertEqual(set(env), {"PATH", "CARGO_TARGET_DIR", *rc.ENV_FIXED})
+            self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
+            self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
 
 
 class Text(unittest.TestCase):
@@ -194,9 +242,14 @@ class Checkout(unittest.TestCase):
         self.assertEqual(rc.regress(plan, missing)(checkout), "history_unavailable")
 
     def test_a_blocked_reference_blocks_the_other_cases(self):
-        # No cargo (or anything else) on the run's PATH: a tool failure, not a test failure.
-        (self.root / "empty").mkdir()
-        environ = {"PATH": str(self.root / "empty"), "HOME": str(self.root)}
+        # nice and ionice are on the run's PATH, cargo is not: a tool failure, never a test
+        # failure and never indeterminate.
+        tools = self.root / "tools"
+        tools.mkdir()
+        for name in ("nice", "ionice"):
+            if shutil.which(name):
+                os.symlink(shutil.which(name), tools / name)
+        environ = {"PATH": str(tools), "HOME": str(self.root)}
         plan = rc.Plan("fixture", self.root / "repo", self.commit, ".", "src/lib.rs",
                        self.historical)
         scratch = self.root / "scratch"
@@ -205,6 +258,10 @@ class Checkout(unittest.TestCase):
         cases = {case["case"]: case for case in report["cases"]}
         self.assertEqual(report["status"], "blocked")
         self.assertEqual(cases["reference"]["outcome"], rc.ENVIRONMENT)
+        self.assertEqual(cases["reference"]["reason"], "tool_not_runnable")
+        self.assertEqual(cases["reference"]["diagnostics"], [rc.MISSING_CARGO])
+        self.assertEqual(rc.EXIT[report["status"]], 2)
+        self.assertEqual(report["toolchain"], {"cargo": "unavailable", "rustc": "unavailable"})
         self.assertEqual(cases["injected"],
                          {"case": "injected", "outcome": rc.BLOCKED,
                           "reason": "reference_dependency_or_tool_failure"})

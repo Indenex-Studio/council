@@ -7,7 +7,8 @@
     "council_injected_failure": "BLOCKED (not attempted): needs the reference build.",
     "council_historical_failure": "IDENTIFIED, replay BLOCKED (not attempted): needs the reference build. The replay's source edit was checked without building: 24 fixed production lines go back to the 4 pre-fix lines, the test module is byte-identical to the fix commit's.",
     "fixture": "EXPECTED. On a generated crate with no dependencies, real cargo gave: reference passed (2 passed, 0 failed, 1 ignored), injected assertion detected (exactly the injected test failed, 2 still passed), historical replay detected (exactly the regression test failed), absent registry crate classified dependency_or_tool_failure. The reference checkout was clean afterwards.",
-    "repeatability": "Each mode was run twice; outcomes, reasons, exit codes, counts and failed test names were identical between runs (only timings and the fixture's generated commit ids differ)."
+    "repeatability": "Each mode was run twice; outcomes, reasons, exit codes, counts and failed test names were identical between runs (only timings and the fixture's generated commit ids differ).",
+    "real_run_follow_up": "BLOCKED before fetching crates: gtk+-3.0 and webkit2gtk-4.1 development packages are absent and nothing in the environment provides them. See real_run_prerequisites."
   },
   "sources": {
     "repository": "Indenex-Studio/council",
@@ -82,7 +83,7 @@
       "exit_codes": [
         0
       ],
-      "result": "21 tests, 0 failures, 0 skipped (without the variable: 21 tests, 1 skipped)"
+      "result": "24 tests, 0 failures, 0 skipped (without the variable: 24 tests, 1 skipped)"
     },
     {
       "argv": [
@@ -100,6 +101,23 @@
         0
       ],
       "result": "64 tests, 0 failures (existing suite, unchanged)"
+    },
+    {
+      "argv": [
+        "python3",
+        "-IB",
+        "scripts/verification/council_pilot/rust_cases.py",
+        "council",
+        "--repo",
+        "."
+      ],
+      "env": {
+        "PATH": "a folder holding only nice, ionice, git and python3 (no cargo)"
+      },
+      "exit_codes": [
+        2
+      ],
+      "result": "status blocked; reference dependency_or_tool_failure / tool_not_runnable; diagnostics name the missing cargo; toolchain reported unavailable"
     }
   ],
   "environment_observations": {
@@ -444,6 +462,97 @@
     "Classification reads cargo's text output. A build-script failure is counted as a dependency or tool failure; a test binary that dies without a result line is indeterminate, never passed.",
     "The historical replay supports a fix confined to one file whose tests sit in a trailing `#[cfg(test)] mod tests`; it runs only the named regression test, at the fix commit rather than the pinned commit.",
     "The fixture proves the helper's mechanics with real cargo, not anything about Council's tests.",
-    "Ignored (real-CLI) tests are never requested. The helper is opt-in and observation-only: not in CI, no approval or skip authority, no production Rust or workflow changes."
-  ]
+    "Ignored (real-CLI) tests are never requested. The helper is opt-in and observation-only: not in CI, no approval or skip authority, no production Rust or workflow changes.",
+    "The cargo and rustc version probes run with the same restricted environment as the builds (allowlist, CARGO_NET_OFFLINE=true, RUSTUP_AUTO_INSTALL=0)."
+  ],
+  "real_run_prerequisites": {
+    "recorded": "2026-12-21",
+    "status": "blocked_before_dependency_fetch",
+    "summary": "The existing cloud environment cannot build Tauri: the GTK/WebKit development packages are absent and nothing already present provides them. Per instruction, work stopped before any crate was fetched. No cargo build, no Council test and no rust_cases council run happened in this follow-up. The earlier results in this file are unchanged.",
+    "checks": [
+      {
+        "argv": [
+          "pkg-config",
+          "--modversion",
+          "<package>"
+        ],
+        "note": "one call per package, default search path only",
+        "found": {
+          "glib-2.0": "2.80.0",
+          "gobject-2.0": "2.80.0",
+          "gio-2.0": "2.80.0",
+          "cairo": "1.18.0",
+          "openssl": "3.0.13"
+        },
+        "missing": [
+          "gtk+-3.0",
+          "gdk-3.0",
+          "webkit2gtk-4.1",
+          "javascriptcoregtk-4.1",
+          "libsoup-3.0",
+          "pango",
+          "atk",
+          "gdk-pixbuf-2.0",
+          "librsvg-2.0",
+          "ayatana-appindicator3-0.1",
+          "vulkan",
+          "xdo"
+        ]
+      },
+      {
+        "what": "installed packages (dpkg -l)",
+        "result": "runtime libgtk-3-0t64 3.24.41 and libgtk-3-common only; no libgtk-3-dev, no libwebkit2gtk-4.1, libsoup-3.0 or libjavascriptcoregtk-4.1 package of any kind"
+      },
+      {
+        "what": "filesystem search for webkit2gtk*.pc, gtk+-3.0.pc, libwebkit2gtk-4.1*",
+        "result": "none; only the runtime libgtk-3.so.0"
+      },
+      {
+        "what": "build tools on PATH",
+        "found": [
+          "cc",
+          "gcc",
+          "clang",
+          "libclang 18",
+          "cmake",
+          "cargo 1.97.0",
+          "rustc 1.97.0"
+        ],
+        "missing": [
+          "glslc"
+        ]
+      },
+      {
+        "what": "preconfigured build images",
+        "result": "docker client present but no daemon socket (exit 1), so no images are available; starting one would be a new service. The nix store holds no gtk or webkit entries."
+      },
+      {
+        "what": "cargo registry cache",
+        "result": "still empty; nothing fetched"
+      }
+    ],
+    "missing_prerequisites": {
+      "blocking_tauri": [
+        "libgtk-3-dev (gtk+-3.0, gdk-3.0, pango, atk, gdk-pixbuf-2.0)",
+        "libwebkit2gtk-4.1-dev (webkit2gtk-4.1)",
+        "libjavascriptcoregtk-4.1-dev",
+        "libsoup-3.0-dev"
+      ],
+      "also_listed_by_ci_setup_and_absent": [
+        "librsvg2-dev",
+        "libayatana-appindicator3-dev",
+        "libxdo-dev",
+        "libvulkan-dev",
+        "glslc"
+      ],
+      "source": ".github/actions/setup/action.yml, step 'System libraries'"
+    },
+    "not_done": [
+      "apt-get, nix or container installs (system installs and new services are excluded)",
+      "cargo fetch or any crate download",
+      "any cargo build or test of src-tauri"
+    ],
+    "unblock": "A cloud environment whose image or setup script already installs the packages CI installs; then: cargo fetch --locked (timed as setup), followed by rust_cases.py council --repo . (offline, one job).",
+    "os": "Ubuntu 24.04, x86_64"
+  }
 }

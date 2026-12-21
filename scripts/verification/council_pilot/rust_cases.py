@@ -66,6 +66,7 @@ mod {INJECTED_MODULE} {{
 }}
 """
 TEST_MODULE_MARKER = "\n#[cfg(test)]\nmod tests"
+MISSING_CARGO = "error: cargo was not found on the PATH given to the run"
 
 # Outcomes. Only the first two say anything about the tests themselves.
 PASSED = "passed"
@@ -100,6 +101,8 @@ ENVIRONMENT_MARKERS = (
         "requires rustc", "is not supported by the following package", "no such command",
         "can't find crate for `std`", "could not find `cargo.toml`", "no space left on device")),
 )
+TOOL_MARKERS = ("'cargo': no such file or directory", "failed to execute cargo",
+                "cargo: command not found", "cargo: not found", "'cargo': permission denied")
 COMPILE_MARKERS = ("error: could not compile", "error[e", "error: aborting due to")
 
 
@@ -134,6 +137,9 @@ def classify(exit_code, output, timed_out=False, launch_error=None):
     if reported_failure:
         return done(TEST_FAILURE, "test_harness_reported_failures")
     lowered = text.lower()
+    # nice, ionice and rustup proxies report a program they could not start this way.
+    if exit_code in (126, 127) or any(marker in lowered for marker in TOOL_MARKERS):
+        return done(ENVIRONMENT, "tool_not_runnable")
     for reason, markers in ENVIRONMENT_MARKERS:
         if any(marker in lowered for marker in markers):
             return done(ENVIRONMENT, reason)
@@ -190,8 +196,10 @@ def diagnostics(output, limit=8, width=240):
     keep = []
     for line in (output or "").splitlines():
         stripped = line.strip()
+        lowered = stripped.lower()
         if (stripped.startswith(("error", "Caused by:", "assertion ", "test result:"))
-                or " panicked at " in stripped or "offline" in stripped.lower()):
+                or " panicked at " in stripped or "offline" in lowered
+                or any(marker in lowered for marker in TOOL_MARKERS)):
             if stripped not in keep:
                 keep.append(stripped[:width])
         if len(keep) >= limit:
@@ -322,8 +330,12 @@ class Session:
             return record, checkout
         argv = cargo_argv(test_filter)
         ran = self.clock()
-        code, output, timed_out, launch_error = run(
-            argv, checkout / self.plan.crate_dir, self.env, self.plan.timeout)
+        if shutil.which("cargo", path=self.env.get("PATH", "")) is None:
+            # Never hand a missing cargo to nice or ionice: their error would hide the cause.
+            code, output, timed_out, launch_error = None, MISSING_CARGO, False, "cargo_not_found"
+        else:
+            code, output, timed_out, launch_error = run(
+                argv, checkout / self.plan.crate_dir, self.env, self.plan.timeout)
         ended = self.clock()
         result = classify(code, output, timed_out, launch_error)
         passed = result.pop("passed_tests")
@@ -410,8 +422,9 @@ def observe(plan, scratch, environ=None, extra=None):
         "command": list(CARGO_TEST),
         "environment_passed": sorted(name for name in session.env if name in ENV_PASSTHROUGH),
         "environment_set": dict(ENV_FIXED, CARGO_TARGET_DIR="<scratch>/target"),
-        "toolchain": {tool: run([tool, "--version"], scratch)[1].strip() or "unavailable"
-                      for tool in ("cargo", "rustc")},
+        # Same restricted environment as the builds, so a probe can never fetch a toolchain.
+        "toolchain": {tool: run([tool, "--version"], scratch, session.env, 60)[1].strip()
+                      or "unavailable" for tool in ("cargo", "rustc")},
         "historical": None if not historical else {
             "fix_commit": historical.fix, "path": historical.path, "test": historical.test,
             "summary": historical.summary},
