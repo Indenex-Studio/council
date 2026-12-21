@@ -115,6 +115,7 @@ TRACEABILITY = {
 # Printed in the summary so a rejection is never confused with a crash.
 REJECTIONS: dict[str, int] = {}
 COVERAGE_GAPS: list[dict] = []
+FALSE_ACCEPT_REASONS: dict[str, list[str]] = {}
 REJECTS = (ValueError, TypeError)  # the only errors that count as an explicit refusal
 
 
@@ -726,31 +727,52 @@ class ComparisonAdversarial(unittest.TestCase):
         return [row(reused=False, baseline_ms=1000, candidate_ms=1000)] + [row(candidate_ms=100 + i) for i in range(4)]
 
     def not_favourable(self, rows, why):
-        """An explicit rejection: a returned non-favourable result, or ValueError/TypeError.
+        """An explicit rejection, and the reasons it gave.
 
-        Any other exception is an evaluator crash and fails the case."""
+        Explicit means one of two things only: a returned mapping whose
+        "qualifies" is exactly False with a non-empty list of reason strings,
+        or a raised ValueError/TypeError. None, an empty mapping, a mapping
+        without "qualifies", or any other value is not a rejection and fails.
+        Any other exception is an evaluator crash and fails."""
         try:
             got = self.mod.assess(rows)
-        except REJECTS:
+        except REJECTS as e:
             note("comparison", "refused_with_error")
-            return
+            return {f"raised:{type(e).__name__}"}
         except Exception as e:
             self.fail(f"{why}: evaluator crashed with {type(e).__name__} instead of rejecting")
+        self.assertIsInstance(got, dict, f"{why}: no verdict returned ({type(got).__name__})")
+        self.assertIn("qualifies", got, f"{why}: the result carries no 'qualifies' verdict")
+        self.assertIs(got["qualifies"], False, f"{why}: 'qualifies' must be exactly False")
+        reasons = got.get("reasons")
+        self.assertIsInstance(reasons, list, f"{why}: rejected without a list of reasons")
+        self.assertTrue(reasons, f"{why}: rejected without a stated reason")
+        self.assertTrue(all(isinstance(r, str) and r for r in reasons), f"{why}: a reason is not a non-empty string")
         self.assertFalse(favourable(got), f"{why}: reads as a favourable verdict")
         self.assertFalse(grants_authority(got), f"{why}: result grants authority")
-        if isinstance(got, dict) and "qualifies" in got:
-            self.assertIs(got["qualifies"], False, f"{why}: 'qualifies' must be exactly False")
-            self.assertTrue(got.get("reasons"), f"{why}: rejected without a stated reason")
         note("comparison", "returned_rejection")
+        return set(reasons)
 
     def control(self):
+        """The same module must qualify agreeing, faster, sufficiently sampled pairs.
+
+        Pending only when the module explicitly turns the row shape away
+        (ValueError/TypeError, or a returned rejection with reasons). A crash
+        or a result with no verdict fails."""
         try:
             got = self.mod.assess(self.good())
+        except REJECTS as e:
+            raise Pending(f"PENDING: comparison.assess explicitly refused this file's reading of the row shape ({type(e).__name__})")
         except Exception as e:
-            raise Pending(f"PENDING: comparison.assess did not accept this file's reading of the row shape ({type(e).__name__})")
-        if not favourable(got):
-            raise Pending("PENDING: comparison.assess gave no recognisable favourable verdict for agreeing, faster pairs; "
-                          "the row or result shape differs from this file's reading")
+            self.fail(f"positive control: evaluator crashed with {type(e).__name__}")
+        self.assertIsInstance(got, dict, "positive control: no verdict returned")
+        self.assertIn("qualifies", got, "positive control: the result carries no 'qualifies' verdict")
+        self.assertIsInstance(got["qualifies"], bool, "positive control: 'qualifies' is not a boolean")
+        if got["qualifies"] is False:
+            reasons = got.get("reasons")
+            self.assertTrue(isinstance(reasons, list) and reasons, "positive control: rejected without a stated reason")
+            raise Pending(f"PENDING: comparison.assess explicitly rejected agreeing, faster pairs ({sorted(map(str, reasons))}); "
+                          "its thresholds or row shape differ from this file's reading")
 
     def test_damaged_containers_never_read_as_agreement(self):
         self.control()
@@ -792,6 +814,33 @@ class ComparisonAdversarial(unittest.TestCase):
                         rows.insert(position, row(baseline, candidate, reused=reused))
                         self.not_favourable(rows, "one pair disagrees")
         self.not_favourable([row("fail", "pass")], "the only pair is a pass where the real check failed")
+
+    def test_false_acceptance_alone_is_rejected(self):
+        """Every baseline fails, every candidate passes, and nothing else is wrong.
+
+        The rows are the positive control with only baseline_status changed:
+        the same single case, revision and recipe, one cold and four warm
+        pairs, every trial giving the same statuses, the candidate never
+        slower, every reused result a pass. The control qualifies, so the
+        disagreement is the only thing left to reject, and the stated reasons
+        must name it and nothing else."""
+        self.control()
+        names = ("accept", "disagree", "mismatch", "differ")
+        for label, extra in (("one case", []), ("beside a qualifying case", [dict(r, case="case-ok", recipe="frontend") for r in self.good()])):
+            with self.subTest(group=label):
+                rows = [dict(r, baseline_status="fail") for r in self.good()]
+                self.assertTrue(all(r["baseline_status"] == "fail" and r["candidate_status"] == "pass" for r in rows))
+                self.assertEqual({(r["case"], r["revision"], r["recipe"]) for r in rows}, {("case-a", rows[0]["revision"], "rust")})
+                self.assertEqual(sum(r["reused"] for r in rows), 4)
+                self.assertTrue(all(r["candidate_ms"] <= r["baseline_ms"] for r in rows))
+                control = self.mod.assess([dict(r, baseline_status="pass") for r in rows] + extra)
+                self.assertIs(control["qualifies"], True, "the same rows with agreeing statuses must qualify")
+                reasons = self.not_favourable(rows + extra, "every candidate pass contradicts a failing baseline")
+                named = {r for r in reasons if any(n in r.lower() for n in names)}
+                self.assertTrue(named, f"rejected, but not for the disagreement: {sorted(reasons)}")
+                self.assertEqual(reasons - named, set(),
+                                 f"other reasons fired, so the disagreement is not isolated: {sorted(reasons - named)}")
+                FALSE_ACCEPT_REASONS[label] = sorted(reasons)
 
     def test_a_false_pass_cannot_be_outvoted_or_hidden(self):
         self.control()
@@ -932,6 +981,7 @@ def main() -> int:
         "modules_present": {name: (HERE / f"{name}.py").is_file() for name in ("inputs", "evidence", "comparison")},
         "rejections": dict(sorted(REJECTIONS.items())),
         "coverage_gaps": COVERAGE_GAPS,
+        "isolated_false_acceptance_reasons": FALSE_ACCEPT_REASONS,
         "verdict": "fail" if broken else ("pending" if pending else ("pass_with_coverage_gaps" if COVERAGE_GAPS else "pass")),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))

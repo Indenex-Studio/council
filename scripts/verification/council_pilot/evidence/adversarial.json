@@ -1,5 +1,5 @@
 {
-  "schema": "council-pilot-adversarial-evidence/2",
+  "schema": "council-pilot-adversarial-evidence/3",
   "task": "T436",
   "observation_only": true,
   "authorizes": {
@@ -16,7 +16,7 @@
   ],
   "suite": {
     "path": "scripts/verification/council_pilot/test_adversarial.py",
-    "sha256": "5eb6f748bda740b49befc9b0520e4d565f025a17f5d3050215b74138dbcc55f5",
+    "sha256": "7a9687e68fcf65b54de2a65739d0d64f364f5658ce36c1ea0d05bca4a56c94a6",
     "python": "3.13",
     "dependencies": "standard library only; git on PATH for `git ls-files`",
     "network": "none",
@@ -38,10 +38,10 @@
       ],
       "dir": "repository root",
       "exit_code": 2,
-      "tests_run": 35,
+      "tests_run": 36,
       "passed": 3,
       "failed": 0,
-      "pending": 32,
+      "pending": 33,
       "subtest_cases_run": 8,
       "failed_cases": 0,
       "failed_tests": [],
@@ -50,7 +50,7 @@
         "Traceability": 3
       },
       "pending_by_class": {
-        "ComparisonAdversarial": 9,
+        "ComparisonAdversarial": 10,
         "EvidenceAdversarial": 10,
         "InputsAdversarial": 13
       },
@@ -78,9 +78,9 @@
       ],
       "dir": "scripts/verification/council_pilot",
       "exit_code": 0,
-      "tests_run": 35,
-      "skipped": 32,
-      "note": "unittest prints 'OK (skipped=32)' and exits 0 for pending cases; use the direct command for a verdict."
+      "tests_run": 36,
+      "skipped": 33,
+      "note": "unittest prints 'OK (skipped=33)' and exits 0 for pending cases; use the direct command for a verdict."
     },
     {
       "name": "pinned real sibling modules",
@@ -147,16 +147,16 @@
       ],
       "dir": "root of the temporary tree",
       "exit_code": 3,
-      "tests_run": 35,
-      "passed": 35,
+      "tests_run": 36,
+      "passed": 36,
       "failed": 0,
       "pending": 0,
-      "subtest_cases_run": 710,
+      "subtest_cases_run": 712,
       "failed_cases": 0,
       "failed_tests": [],
       "verdict": "pass_with_coverage_gaps",
       "passed_by_class": {
-        "ComparisonAdversarial": 9,
+        "ComparisonAdversarial": 10,
         "EvidenceAdversarial": 10,
         "InputsAdversarial": 13,
         "Traceability": 3
@@ -169,12 +169,22 @@
         "inputs": true
       },
       "rejections": {
-        "comparison:returned_rejection": 86,
+        "comparison:returned_rejection": 88,
         "evidence:answered_false": 187,
         "inputs:selected_every_recipe": 47
       },
       "coverage_gaps": 4,
-      "note": "No case failed and none is pending. Exit 3 because the omission cases found coverage gaps, listed below."
+      "note": "No case failed and none is pending. Exit 3 because the omission cases found coverage gaps, listed below.",
+      "isolated_false_acceptance_reasons": {
+        "beside a qualifying case": [
+          "disagreement",
+          "false_accept"
+        ],
+        "one case": [
+          "disagreement",
+          "false_accept"
+        ]
+      }
     },
     {
       "name": "sibling branch tips at the time of this run",
@@ -206,16 +216,16 @@
       ],
       "dir": "root of the temporary tree",
       "exit_code": 3,
-      "tests_run": 35,
-      "passed": 35,
+      "tests_run": 36,
+      "passed": 36,
       "failed": 0,
       "pending": 0,
-      "subtest_cases_run": 710,
+      "subtest_cases_run": 712,
       "failed_cases": 0,
       "failed_tests": [],
       "verdict": "pass_with_coverage_gaps",
       "passed_by_class": {
-        "ComparisonAdversarial": 9,
+        "ComparisonAdversarial": 10,
         "EvidenceAdversarial": 10,
         "InputsAdversarial": 13,
         "Traceability": 3
@@ -228,12 +238,22 @@
         "inputs": true
       },
       "rejections": {
-        "comparison:returned_rejection": 86,
+        "comparison:returned_rejection": 88,
         "evidence:answered_false": 187,
         "inputs:selected_every_recipe": 47
       },
       "coverage_gaps": 4,
-      "note": "Same result as the pinned run. Later sibling commits are not covered."
+      "note": "Same result as the pinned run. Later sibling commits are not covered.",
+      "isolated_false_acceptance_reasons": {
+        "beside a qualifying case": [
+          "disagreement",
+          "false_accept"
+        ],
+        "one case": [
+          "disagreement",
+          "false_accept"
+        ]
+      }
     }
   ],
   "counting": "Sub-case counts no longer depend on how many files sit outside src/ and src-tauri/, so the pinned run gives the same count however the modules are laid out.",
@@ -342,19 +362,21 @@
     ]
   },
   "rejection_handling": {
-    "rule": "A damaged request must be turned away explicitly: a returned refusal, or ValueError/TypeError. Any other exception is an evaluator crash and fails the case.",
+    "rule": "A damaged or disagreeing comparison must be rejected explicitly: a returned mapping with 'qualifies' exactly False and a non-empty list of reason strings, or ValueError/TypeError. None, an empty mapping, a mapping without 'qualifies' and any other exception fail the case. The positive control fails on a crash or a missing verdict and is pending only when the module explicitly refuses the row shape.",
     "observed_on_pinned_modules": {
-      "comparison:returned_rejection": 86,
+      "comparison:returned_rejection": 88,
       "evidence:answered_false": 187,
       "inputs:selected_every_recipe": 47
     },
-    "reading": "All three modules answered every damaged request with a returned refusal; none raised and none crashed. For comparison, each refusal had 'qualifies' exactly False and a stated reason."
+    "reading": "All three modules answered every damaged request with a returned refusal; none raised and none crashed. Every comparison rejection carried 'qualifies' False and at least one reason."
   },
   "review_fixes": [
     "Omitted changed paths: added a deterministic incomplete-change-list case with independently derived required recipes; the gap is reported in the summary, in the exit code and here.",
     "Comparison: only ValueError/TypeError count as an explicit rejection, other exceptions fail; the damaged-container test now runs the positive control first. The same rule now applies to evidence.",
     "Input mutation: the purity test passes the caller's own list and changes the returned set itself, without copies.",
-    "Evidence: the earlier section recording throwaway evaluator implementations is removed; this file records runs of the real modules only."
+    "Evidence: the earlier section recording throwaway evaluator implementations is removed; this file records runs of the real modules only.",
+    "Second review: comparison rejections must now carry an explicit verdict and reasons; None, {} and results without 'qualifies' fail, and a crash in the positive control fails instead of being pending.",
+    "Second review: added a stable, sufficiently sampled group where every baseline fails and every candidate passes, rejected for the disagreement alone on both the pinned and the newer comparison revision."
   ],
   "stress_coverage": {
     "actual repo indirect paths": [
@@ -393,6 +415,7 @@
       "EvidenceAdversarial.test_self_approval"
     ],
     "paired statuses and inclusive timings": [
+      "ComparisonAdversarial.test_false_acceptance_alone_is_rejected",
       "ComparisonAdversarial.test_status_disagreement",
       "ComparisonAdversarial.test_a_false_pass_cannot_be_outvoted_or_hidden",
       "ComparisonAdversarial.test_reuse_must_be_exercised_and_be_a_pass",
@@ -467,13 +490,40 @@
     "comparison.assess qualifies pairs with equal timings (candidate_ms == baseline_ms) and never sets authorizes_activation."
   ],
   "limitations": [
-    "On this branch alone the three modules are absent, so 32 of 35 tests are pending. The results above come from temporary combinations of branches and must be repeated once they are integrated.",
+    "On this branch alone the three modules are absent, so 33 of 36 tests are pending. The results above come from temporary combinations of branches and must be repeated once they are integrated.",
     "The suite's ability to fail was not demonstrated with faulty evaluators in this evidence, because no stand-in evaluator may be used; the real modules produced no failure to show.",
     "Black-box only: the modules' own files and tests were not reviewed line by line. Only the comparison row and result shape was taken from that module's docstring, because the brief did not fix it.",
     "Exact boundaries the brief leaves open are not asserted: now_ms == expires_ms, equal timings, and whether an empty path list means nothing or everything.",
     "The required recipes for shared files (lockfiles, config files, .github/actions/setup) are this suite's reading of what each real check consumes. Over-selection is always accepted; precision is not measured.",
     "The repo scan is regex based: it finds literal include_str!/include_bytes! and relative imports, not paths built at run time or read by build scripts.",
     "No Rust or front-end file changed, so `cargo test --lib`, `npm test` and `npm run check` were not run.",
-    "Passing this suite is not approval and grants no skip or reuse authority."
-  ]
+    "Passing this suite is not approval and grants no skip or reuse authority.",
+    "A false rejection (baseline pass, candidate fail) is not isolated the same way: a failing candidate cannot be a reused result, so such a group always also lacks exercised reuse."
+  ],
+  "isolated_false_acceptance": {
+    "test": "ComparisonAdversarial.test_false_acceptance_alone_is_rejected",
+    "rows": "The positive-control group with only baseline_status changed to fail: one case, one revision, one recipe, 1 cold and 4 warm pairs, identical statuses in every trial, candidate never slower, every reused result a pass. Run alone and beside a second, qualifying case.",
+    "control": "The same rows with baseline_status pass qualify, asserted in the same test.",
+    "required": "An explicit rejection whose reasons all name the disagreement; any other reason fails the case as not isolated.",
+    "reasons_on_pinned_modules": {
+      "beside a qualifying case": [
+        "disagreement",
+        "false_accept"
+      ],
+      "one case": [
+        "disagreement",
+        "false_accept"
+      ]
+    },
+    "reasons_on_sibling_tips": {
+      "beside a qualifying case": [
+        "disagreement",
+        "false_accept"
+      ],
+      "one case": [
+        "disagreement",
+        "false_accept"
+      ]
+    }
+  }
 }
