@@ -1,0 +1,74 @@
+# Verification v1 contract compatibility
+
+**Tests only.** Nothing here plans, executes, authenticates or approves. The
+tests read two published commits from the local Git object store and check
+that the Council adapter's fixtures and the Verification v1 contract agree
+across their boundary. Neither commit is part of `main`.
+
+| Side | Commit | Read from it |
+| --- | --- | --- |
+| Contract (T199) | `8ad18e999d9be9c2419d7fef612f90dc0089385d` | `docs/verification/v1/` schemas, `verify.py`, examples, conformance corpus |
+| Council adapter (T214) | `c820e9fa85783178b736f0d1445b5deb8f076ad3` | `scripts/verification/council/examples/` and README |
+
+Earlier contract pins `fb516678`, `ec0adaf9`, `8190d326` and `c8546634` are
+ancestors of the T199 commit and are read for the revision comparisons.
+
+## Run from the Council root
+
+Use Python 3.10+, `jsonschema` 4.18+ and Git. Make the two commits available
+once. This is the only step that needs the network.
+
+```sh
+git fetch origin 8ad18e999d9be9c2419d7fef612f90dc0089385d c820e9fa85783178b736f0d1445b5deb8f076ad3
+COUNCIL_COMPAT_REQUIRE=1 timeout 30s python3 -I -B -m unittest discover \
+  -s scripts/verification/compatibility -p 'test_*.py' -v
+```
+
+Without `COUNCIL_COMPAT_REQUIRE=1` the suite **skips** when a commit or
+`jsonschema` is missing, so a plain checkout of `main` stays green. A skip
+is not a pass. The run takes about one second, fetches nothing and reads
+Git objects with lazy fetch, prompts and replacement objects disabled.
+The published `verify.py` and its three schemas are written to a private
+directory (in `/dev/shm` when writable) that is removed afterwards. The
+adapter's code is never executed, only its published JSON.
+
+## What is covered
+
+Existing tests already cover each side alone. T199 tests its own examples,
+mock and 25 vectors. T214 optionally checks its plans against the plan
+schema only. These tests add the crossing.
+
+* **Pins.** The contract commit that T214 names serves the same three schema
+  blobs as the published T199 tip. Every revision keeps the same URN,
+  version constant, mandatory fields and closed field set.
+* **Backward compatibility.** Every published T199 document that the current
+  schemas accept is also accepted by the original `fb516678` schemas. The
+  revision only narrowed v1. A reader still holding the original schema
+  accepts seven-digit fractions, hour 24, second 60, a `passed` result with
+  failure text and a `ready` decision with nothing reused. The published
+  observer rejects each of them on adapter-shaped records.
+* **Adapter plan.** The observer and its CLI accept the published ten-check
+  plan byte for byte and return `requires_verification` with every check
+  missing, with or without well-formed unauthenticated results.
+* **Unknown versions.** Ten non-v1 `schema_version` values and six wire
+  spellings are refused for plans, results and decisions. One such result
+  invalidates the whole batch in either order. The adapter's local
+  documents (`council.shadow.v1`, `council.pr5.v1`, deferral, inputs) are
+  not readable as any v1 document.
+* **Omitted mandatory fields.** Each of the 78 plan fields in the adapter
+  plan, both exclusion fields, all 26 result fields including the six
+  measured inputs and provenance, the three artifact fields and each
+  decision field. Dropping or excluding any prerequisite check blocks.
+
+## Limits
+
+* Results use the published T199 example rebound to real adapter check IDs
+  and fingerprints. T214 publishes no result or decision fixture and does
+  not consume decisions, so that direction has no real consumer to test.
+* The pinned adapter plan has no exclusions and no SHA-256 object IDs.
+  Exclusions are exercised by moving its real last check.
+* No trust provider exists on either side, so `ready` and authenticated
+  `blocked` outcomes across the boundary are not reachable here.
+* An in-memory float `1.0` equals the integer constant in JSON Schema. Only
+  the wire decoder refuses it. Callers must decode with the published
+  `decode` before validating.
