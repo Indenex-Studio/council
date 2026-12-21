@@ -104,7 +104,8 @@ pub fn extract_patch(text: &str) -> Option<String> {
     }
     let closing = |l: &str| {
         let text = l.trim_end_matches('\r');
-        text.trim_start() == "```" && &text[..text.len() - text.trim_start().len()] == opening.unwrap_or("")
+        let fence = text.trim();
+        fence.len() >= 3 && fence.chars().all(|c| c == '`') && &text[..text.len() - text.trim_start().len()] == opening.unwrap_or("")
     };
     while body.last().is_some_and(|l| l.trim_end_matches('\r').is_empty()) {
         body.pop();
