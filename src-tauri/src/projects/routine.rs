@@ -970,20 +970,23 @@ fn reader_only_reads(prog: &str, args: &[&str]) -> bool {
         // Only listed options, spelled exactly (ffmpeg reads `-o:x` as `-o`, `-noreport` turns the log on),
         // values that aren't options, and plain file inputs: no `=` or `:` (filter graphs, `pipe:`, URLs).
         "ffprobe" => {
-            const FLAGS: &[&str] = &["-hide_banner", "-pretty", "-unit", "-prefix", "-byte_binary_prefix", "-sexagesimal", "-count_frames", "-count_packets", "-bitexact"];
+            // Exactly these: ffprobe hands unknown options (`-show_region`) to formats, which take the next word.
+            const FLAGS: &[&str] = &[
+                "-hide_banner", "-pretty", "-unit", "-prefix", "-byte_binary_prefix", "-sexagesimal", "-count_frames", "-count_packets", "-bitexact",
+                "-show_data", "-show_error", "-show_format", "-show_frames", "-show_packets", "-show_programs", "-show_stream_groups",
+                "-show_streams", "-show_chapters", "-show_private_data", "-show_program_version", "-show_library_versions", "-show_versions",
+                "-show_pixel_formats",
+            ];
             const VALUED: &[&str] = &["-v", "-loglevel", "-of", "-print_format", "-output_format", "-show_entries", "-select_streams", "-read_intervals", "-i"];
             let mut it = args.iter();
             while let Some(a) = it.next() {
                 if VALUED.contains(a) {
                     let Some(v) = it.next() else { return false };
-                    if v.starts_with('-') || v.contains("report") || (*a == "-i" && v.contains(['=', ':'])) {
+                    if v.starts_with('-') || v.contains("report") || v.contains("://") || (*a == "-i" && v.contains(['=', ':'])) {
                         return false;
                     }
-                } else if a.starts_with('-') {
-                    let show = a.strip_prefix("-show_").is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
-                    if !(FLAGS.contains(a) || show) {
-                        return false;
-                    }
+                } else if a.starts_with('-') && !FLAGS.contains(a) {
+                    return false;
                 } else if a.contains(['=', ':']) {
                     return false;
                 }
@@ -1020,7 +1023,8 @@ mod tests {
             "ffprobe -vf x a.mp4", "more -o log f", "more -k keys f", "more --lesskey-src=keys f", "date -r 010112002020 010112002020",
             "xxd in -a", "uniq in -c", "gltf-validator m.gltf -- -o", "ls $HOME/x >&2 | uniq $A $B", "ffprobe -o:x out.txt a.mp4",
             "ffprobe -f:x lavfi -i testsrc", "ffprobe -noreport a.mp4", "ffprobe -sections -report a.mp4", "ffprobe -v -report a.mp4",
-            "ffprobe -/o names.txt a.mp4", "gltf-validator -c -o m.gltf",
+            "ffprobe -/o names.txt a.mp4", "gltf-validator -c -o m.gltf", "ffprobe -show_region -of 'http://127.0.0.1:8765/x'",
+            "ffprobe -show_log 1 a.mp4",
         ] {
             assert!(read_only("Bash", &json!({"command": c})).is_none(), "{c}");
         }
