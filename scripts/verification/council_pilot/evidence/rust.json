@@ -1,0 +1,449 @@
+{
+  "schema": "council-pilot/rust-evidence/1",
+  "authority": "observation-only: no approval, no skip authority, not part of CI",
+  "recorded": "2026-12-21",
+  "summary": {
+    "council_baseline": "BLOCKED. cargo test --lib --frozen --offline -j 1 at the pinned commit stopped before compiling anything: exit 101, 'no matching package named `anyhow` found'. Classified dependency_or_tool_failure / offline_dependency_unavailable, not a test failure. 0 tests ran, so there is no pass/fail/ignored count for Council's backend from this environment.",
+    "council_injected_failure": "BLOCKED (not attempted): needs the reference build.",
+    "council_historical_failure": "IDENTIFIED, replay BLOCKED (not attempted): needs the reference build. The replay's source edit was checked without building: 24 fixed production lines go back to the 4 pre-fix lines, the test module is byte-identical to the fix commit's.",
+    "fixture": "EXPECTED. On a generated crate with no dependencies, real cargo gave: reference passed (2 passed, 0 failed, 1 ignored), injected assertion detected (exactly the injected test failed, 2 still passed), historical replay detected (exactly the regression test failed), absent registry crate classified dependency_or_tool_failure. The reference checkout was clean afterwards.",
+    "repeatability": "Each mode was run twice; outcomes, reasons, exit codes, counts and failed test names were identical between runs (only timings and the fixture's generated commit ids differ)."
+  },
+  "sources": {
+    "repository": "Indenex-Studio/council",
+    "pinned_commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+    "read_first": [
+      "docs/verification.md",
+      "src-tauri/src/verify/",
+      "scripts/verification/environment/",
+      "scripts/verification/eligibility-review/",
+      "scripts/verification/instruction-recovery/",
+      ".github/workflows/main.yml",
+      ".github/actions/setup/action.yml",
+      "src-tauri/Cargo.toml",
+      "src-tauri/Cargo.lock"
+    ],
+    "ci_reference_command": "cd src-tauri && cargo test --lib (job 'test' in .github/workflows/main.yml, after apt system libraries and a restored Rust cache)",
+    "historical_fix": {
+      "fix_commit": "e1f5cdf15970dd82ceb0dff5d2b47af7e5453799",
+      "path": "src-tauri/src/projects/cloud_rescue.rs",
+      "summary": "Accept indented outer fences around cloud patches (#74): extract_patch dropped or kept the wrong fence lines; the fix added assertions to the existing test.",
+      "test": "projects::cloud_rescue::tests::a_patch_is_read_from_between_the_markers_only",
+      "parent_commit": "690bb4c1de8a64e6d138ce24216fd011e33790ba",
+      "pull_request": 74
+    },
+    "helper": "scripts/verification/council_pilot/rust_cases.py",
+    "tests": "scripts/verification/council_pilot/test_rust_cases.py"
+  },
+  "commands": [
+    {
+      "argv": [
+        "python3",
+        "-IB",
+        "scripts/verification/council_pilot/rust_cases.py",
+        "council",
+        "--repo",
+        "."
+      ],
+      "exit_codes": [
+        2,
+        2
+      ],
+      "meaning": "2 = blocked"
+    },
+    {
+      "argv": [
+        "python3",
+        "-IB",
+        "scripts/verification/council_pilot/rust_cases.py",
+        "fixture"
+      ],
+      "exit_codes": [
+        0,
+        0
+      ],
+      "meaning": "0 = expected observations"
+    },
+    {
+      "argv": [
+        "python3",
+        "-EsB",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/verification/council_pilot",
+        "-p",
+        "test_rust_cases.py"
+      ],
+      "env": {
+        "COUNCIL_PILOT_CARGO": "1"
+      },
+      "exit_codes": [
+        0
+      ],
+      "result": "21 tests, 0 failures, 0 skipped (without the variable: 21 tests, 1 skipped)"
+    },
+    {
+      "argv": [
+        "python3",
+        "-EsB",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/verification/environment",
+        "-p",
+        "test_*.py"
+      ],
+      "exit_codes": [
+        0
+      ],
+      "result": "64 tests, 0 failures (existing suite, unchanged)"
+    }
+  ],
+  "environment_observations": {
+    "toolchain": {
+      "cargo": "cargo 1.97.0 (c980f4866 2026-06-30)",
+      "rustc": "rustc 1.97.0 (2d8144b78 2026-07-07)"
+    },
+    "cores": 4,
+    "lockfile_packages": 485,
+    "cargo_registry_cache": "absent before the run (no registry folder in the cargo home); cargo left only an empty cache marker, nothing was downloaded",
+    "system_libraries": "pkg-config reports webkit2gtk-4.1 and gtk+-3.0 not found, so the build would also stop at system libraries even with crates cached",
+    "network": "cargo ran with --frozen --offline, CARGO_NET_OFFLINE=true and without proxy variables"
+  },
+  "repeat_runs_identical": {
+    "council": true,
+    "fixture": true
+  },
+  "runs": {
+    "council": {
+      "authority": "observation-only: no approval, no skip authority, not part of CI",
+      "cases": [
+        {
+          "argv": [
+            "nice",
+            "-n",
+            "19",
+            "ionice",
+            "-c",
+            "3",
+            "cargo",
+            "test",
+            "--lib",
+            "--frozen",
+            "--offline",
+            "-j",
+            "1"
+          ],
+          "case": "reference",
+          "commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+          "counts": {
+            "failed": 0,
+            "filtered_out": 0,
+            "ignored": 0,
+            "passed": 0
+          },
+          "cwd": "src-tauri",
+          "diagnostics": [
+            "error: no matching package named `anyhow` found",
+            "note: offline mode (via `--frozen`) can sometimes cause surprising resolution failures"
+          ],
+          "exit_code": 101,
+          "failed_tests": [],
+          "outcome": "dependency_or_tool_failure",
+          "reason": "offline_dependency_unavailable",
+          "result_lines": 0,
+          "run_seconds": 0.051,
+          "setup_seconds": 0.225,
+          "wall_seconds": 0.276
+        },
+        {
+          "case": "injected",
+          "outcome": "blocked",
+          "reason": "reference_dependency_or_tool_failure"
+        },
+        {
+          "case": "historical",
+          "outcome": "blocked",
+          "reason": "reference_dependency_or_tool_failure"
+        }
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "--lib",
+        "--frozen",
+        "--offline",
+        "-j",
+        "1"
+      ],
+      "commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+      "crate_dir": "src-tauri",
+      "environment_passed": [
+        "HOME",
+        "PATH",
+        "RUSTUP_HOME",
+        "TMPDIR"
+      ],
+      "environment_set": {
+        "CARGO_BUILD_JOBS": "1",
+        "CARGO_INCREMENTAL": "0",
+        "CARGO_NET_OFFLINE": "true",
+        "CARGO_TARGET_DIR": "<scratch>/target",
+        "CARGO_TERM_COLOR": "never",
+        "RUSTUP_AUTO_INSTALL": "0"
+      },
+      "historical": {
+        "fix_commit": "e1f5cdf15970dd82ceb0dff5d2b47af7e5453799",
+        "path": "src-tauri/src/projects/cloud_rescue.rs",
+        "summary": "Accept indented outer fences around cloud patches (#74): extract_patch dropped or kept the wrong fence lines; the fix added assertions to the existing test.",
+        "test": "projects::cloud_rescue::tests::a_patch_is_read_from_between_the_markers_only"
+      },
+      "plan": "council",
+      "reference_clean_after": {
+        "head_matches": true,
+        "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+        "worktree_clean": true
+      },
+      "schema": "council-pilot/rust-cases/1",
+      "status": "blocked",
+      "toolchain": {
+        "cargo": "cargo 1.97.0 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.0 (2d8144b78 2026-07-07)"
+      },
+      "wall_seconds_including_setup": 0.375
+    },
+    "fixture": {
+      "authority": "observation-only: no approval, no skip authority, not part of CI",
+      "cases": [
+        {
+          "argv": [
+            "nice",
+            "-n",
+            "19",
+            "ionice",
+            "-c",
+            "3",
+            "cargo",
+            "test",
+            "--lib",
+            "--frozen",
+            "--offline",
+            "-j",
+            "1"
+          ],
+          "case": "reference",
+          "commit": "0fcac231f8e748efc12c2ee32fb999c7f1e3f00f",
+          "counts": {
+            "failed": 0,
+            "filtered_out": 0,
+            "ignored": 1,
+            "passed": 2
+          },
+          "cwd": ".",
+          "diagnostics": [
+            "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+          ],
+          "exit_code": 0,
+          "failed_tests": [],
+          "outcome": "passed",
+          "reason": "all_tests_passed",
+          "result_lines": 1,
+          "run_seconds": 0.165,
+          "setup_seconds": 0.016,
+          "wall_seconds": 0.181
+        },
+        {
+          "argv": [
+            "nice",
+            "-n",
+            "19",
+            "ionice",
+            "-c",
+            "3",
+            "cargo",
+            "test",
+            "--lib",
+            "--frozen",
+            "--offline",
+            "-j",
+            "1"
+          ],
+          "case": "injected",
+          "commit": "0fcac231f8e748efc12c2ee32fb999c7f1e3f00f",
+          "counts": {
+            "failed": 1,
+            "filtered_out": 0,
+            "ignored": 1,
+            "passed": 2
+          },
+          "cwd": ".",
+          "detected": true,
+          "diagnostics": [
+            "thread 'council_pilot_injected::controlled_assertion_failure' (1542) panicked at src/lib.rs:30:9:",
+            "assertion `left == right` failed: council-pilot controlled failure",
+            "test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+            "error: test failed, to rerun pass `--lib`"
+          ],
+          "exit_code": 101,
+          "expected_failed_tests": [
+            "council_pilot_injected::controlled_assertion_failure"
+          ],
+          "failed_tests": [
+            "council_pilot_injected::controlled_assertion_failure"
+          ],
+          "outcome": "test_failure",
+          "reason": "test_harness_reported_failures",
+          "result_lines": 1,
+          "run_seconds": 0.129,
+          "setup_seconds": 0.017,
+          "wall_seconds": 0.146
+        },
+        {
+          "argv": [
+            "nice",
+            "-n",
+            "19",
+            "ionice",
+            "-c",
+            "3",
+            "cargo",
+            "test",
+            "--lib",
+            "--frozen",
+            "--offline",
+            "-j",
+            "1",
+            "--",
+            "--exact",
+            "tests::negative_is_zero"
+          ],
+          "case": "historical",
+          "commit": "0fcac231f8e748efc12c2ee32fb999c7f1e3f00f",
+          "counts": {
+            "failed": 1,
+            "filtered_out": 2,
+            "ignored": 0,
+            "passed": 0
+          },
+          "cwd": ".",
+          "detected": true,
+          "diagnostics": [
+            "thread 'tests::negative_is_zero' (1576) panicked at src/lib.rs:22:9:",
+            "assertion `left == right` failed",
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s",
+            "error: test failed, to rerun pass `--lib`"
+          ],
+          "exit_code": 101,
+          "expected_failed_tests": [
+            "tests::negative_is_zero"
+          ],
+          "failed_tests": [
+            "tests::negative_is_zero"
+          ],
+          "outcome": "test_failure",
+          "reason": "test_harness_reported_failures",
+          "reference_passes_regression_test": true,
+          "result_lines": 1,
+          "run_seconds": 0.136,
+          "setup_seconds": 0.021,
+          "wall_seconds": 0.157
+        },
+        {
+          "argv": [
+            "nice",
+            "-n",
+            "19",
+            "ionice",
+            "-c",
+            "3",
+            "cargo",
+            "test",
+            "--lib",
+            "--frozen",
+            "--offline",
+            "-j",
+            "1"
+          ],
+          "case": "missing_dependency",
+          "commit": "0fcac231f8e748efc12c2ee32fb999c7f1e3f00f",
+          "counts": {
+            "failed": 0,
+            "filtered_out": 0,
+            "ignored": 0,
+            "passed": 0
+          },
+          "cwd": ".",
+          "detected": true,
+          "diagnostics": [
+            "error: no matching package named `council-pilot-absent-crate` found",
+            "note: offline mode (via `--frozen`) can sometimes cause surprising resolution failures"
+          ],
+          "exit_code": 101,
+          "failed_tests": [],
+          "outcome": "dependency_or_tool_failure",
+          "reason": "offline_dependency_unavailable",
+          "result_lines": 0,
+          "run_seconds": 0.018,
+          "setup_seconds": 0.017,
+          "wall_seconds": 0.035
+        }
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "--lib",
+        "--frozen",
+        "--offline",
+        "-j",
+        "1"
+      ],
+      "commit": "0fcac231f8e748efc12c2ee32fb999c7f1e3f00f",
+      "crate_dir": ".",
+      "environment_passed": [
+        "CARGO_HOME",
+        "HOME",
+        "PATH",
+        "RUSTUP_HOME",
+        "TMPDIR"
+      ],
+      "environment_set": {
+        "CARGO_BUILD_JOBS": "1",
+        "CARGO_INCREMENTAL": "0",
+        "CARGO_NET_OFFLINE": "true",
+        "CARGO_TARGET_DIR": "<scratch>/target",
+        "CARGO_TERM_COLOR": "never",
+        "RUSTUP_AUTO_INSTALL": "0"
+      },
+      "historical": {
+        "fix_commit": "0fcac231f8e748efc12c2ee32fb999c7f1e3f00f",
+        "path": "src/lib.rs",
+        "summary": "fixture: negative values were not clamped to zero",
+        "test": "tests::negative_is_zero"
+      },
+      "plan": "fixture",
+      "reference_clean_after": {
+        "head_matches": true,
+        "tree": "4d04ef85ce8bc5bfc423b40e6f63bfbca1b443ae",
+        "worktree_clean": true
+      },
+      "schema": "council-pilot/rust-cases/1",
+      "status": "expected",
+      "toolchain": {
+        "cargo": "cargo 1.97.0 (c980f4866 2026-06-30)",
+        "rustc": "rustc 1.97.0 (2d8144b78 2026-07-07)"
+      },
+      "wall_seconds_including_setup": 0.603
+    }
+  },
+  "limitations": [
+    "No Council backend test was compiled or run here: the pass/fail/ignored baseline, the injected-failure detection and the historical replay on Council itself remain unmeasured. They need a runner with the 484 registry crates cached and the system libraries CI installs.",
+    "Timings are wall-clock from one small cloud machine and cover clone, checkout, edit and cargo; the Council timings measure only a failed dependency resolution (well under a second), not a build.",
+    "Classification reads cargo's text output. A build-script failure is counted as a dependency or tool failure; a test binary that dies without a result line is indeterminate, never passed.",
+    "The historical replay supports a fix confined to one file whose tests sit in a trailing `#[cfg(test)] mod tests`; it runs only the named regression test, at the fix commit rather than the pinned commit.",
+    "The fixture proves the helper's mechanics with real cargo, not anything about Council's tests.",
+    "Ignored (real-CLI) tests are never requested. The helper is opt-in and observation-only: not in CI, no approval or skip authority, no production Rust or workflow changes."
+  ]
+}
