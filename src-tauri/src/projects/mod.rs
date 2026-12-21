@@ -691,6 +691,33 @@ pub(crate) fn prepare_thread(st:&AppState,n:&NewThread,options:serde_json::Value
     Ok(thread)
 }
 
+/// Which computer a new local worker runs on: the request's choice (`Some("")` is this computer),
+/// else the default in Settings → Devices (`default`, the graphical one for graphical work).
+/// A default device without a repo folder for this project can't run it, so when the project's
+/// repo is on this computer the work runs here instead, with the reason for its thread, rather
+/// than failing. A device the request named is never changed.
+pub(crate) fn local_device(
+    requested: Option<&str>,
+    default: &str,
+    devices: &[crate::devices::DeviceConfig],
+    project_id: &str,
+    repo_here: bool,
+) -> (Option<String>, Option<String>) {
+    if let Some(d) = requested {
+        return (Some(d.to_string()).filter(|d| !d.is_empty()), None);
+    }
+    if default.is_empty() {
+        return (None, None);
+    }
+    let ready = devices.iter().any(|d| d.name == default && d.repos.contains_key(project_id));
+    if ready || !repo_here {
+        return (Some(default.to_string()), None);
+    }
+    (None, Some(format!(
+        "Runs on this computer instead of {default}: {default} has no repo folder for this project (Settings → Devices)."
+    )))
+}
+
 pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, mut options: serde_json::Value) -> Result<Thread> {
     crate::orchestration::review_host::prepare(&st, &mut n, &mut options)?;
     let thread=prepare_thread(&st,&n,options)?;
@@ -713,8 +740,8 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     // Which computer: the request's, else Settings → Devices (graphical work has its own choice: it uses
     // that computer's apps; its images come back through share_media).
     let s = st.settings();
-    let device = n.device.clone().unwrap_or_else(|| if thread.visual { s.visual_device.clone() } else { s.default_device.clone() });
-    let device = Some(device).filter(|d| !d.is_empty());
+    let default = if thread.visual { &s.visual_device } else { &s.default_device };
+    let (device, moved) = local_device(n.device.as_deref(), default, &s.devices, &project.id, project.repo_path.is_some());
     let setup = (|| -> Result<()> {
         let base = project.base_branch.as_deref().unwrap_or("main");
         let pattern = match account.kind {
@@ -768,6 +795,9 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
         None => "in a scratch folder (this project has no git repo)".into(),
     };
     note(&st, &sink, &thread.id, &format!("Started {} on {} {where_}, profile: {}.", account.kind_label(), account.name, thread.profile.replace('_', " ")));
+    if let Some(why) = moved {
+        note(&st, &sink, &thread.id, &why);
+    }
     // Issue work: claim it on GitHub (labels, assignee, CLAIM comment) when GitHub features are on.
     if let (Some(issue), Some(repo), Some(branch)) = (thread.issue, project.github_repo.clone(), thread.branch.clone()) {
         if st.settings().github_enabled {
@@ -3559,6 +3589,49 @@ done
         review_gate(&st, &one).await.unwrap();
         std::fs::write(d.path().join("head"), "b".repeat(40)).unwrap();
         assert!(review_gate(&st, &one).await.is_err());
+    }
+
+    #[test]
+    fn default_device_without_this_projects_repo_runs_here() {
+        use crate::devices::DeviceConfig;
+        let laptop = |repos: &[&str]| DeviceConfig {
+            name: "laptop".into(), host: "laptop".into(), council: String::new(),
+            repos: repos.iter().map(|p| (p.to_string(), "~/repo".to_string())).collect(),
+        };
+        // The default device has this project's repo: it runs there.
+        assert_eq!(local_device(None, "laptop", &[laptop(&["p"])], "p", true), (Some("laptop".into()), None));
+        // It has another project's repo only (Justin's Council project on a Hearthwood laptop): here.
+        let (dev, why) = local_device(None, "laptop", &[laptop(&["other"])], "p", true);
+        assert_eq!(dev, None);
+        assert!(why.unwrap().contains("laptop has no repo folder for this project"));
+        // A default that no longer exists also runs here.
+        assert_eq!(local_device(None, "laptop", &[], "p", true).0, None);
+        // Without a repo on this computer there's nowhere better: keep the device and its clear error.
+        assert_eq!(local_device(None, "laptop", &[laptop(&["other"])], "p", false), (Some("laptop".into()), None));
+        // An explicit choice is never changed; Some("") is this computer.
+        assert_eq!(local_device(Some("laptop"), "", &[laptop(&["other"])], "p", true), (Some("laptop".into()), None));
+        assert_eq!(local_device(Some(""), "laptop", &[laptop(&["p"])], "p", true), (None, None));
+        assert_eq!(local_device(None, "", &[], "p", true), (None, None));
+    }
+
+    #[tokio::test]
+    async fn default_device_without_the_repo_starts_the_worker_here() {
+        let (_t, st, sink, _ev, proj) = setup(true);
+        {
+            let mut s = st.settings.write().unwrap();
+            s.default_device = "laptop".into();
+            s.devices = vec![crate::devices::DeviceConfig {
+                name: "laptop".into(), host: "laptop".into(), council: String::new(),
+                repos: [("another-project".to_string(), "~/elsewhere".to_string())].into(),
+            }];
+        }
+        let th = start_thread(st.clone(), sink.clone(), new(&proj, &st, BackendKind::Claude, "Fix login")).await.unwrap();
+        let wt = PathBuf::from(th.worktree_path.clone().unwrap());
+        assert!(crate::devices::split(th.worktree_path.as_deref().unwrap()).is_none(), "not on the laptop");
+        assert!(wt.join("a.txt").exists(), "a real worktree on this computer");
+        assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text.contains("Runs on this computer instead of laptop")));
+        wait_status(&st, &th.id, &["waiting_for_you"]).await;
+        stop(&st, &th.id).await.ok();
     }
 
     #[tokio::test]
