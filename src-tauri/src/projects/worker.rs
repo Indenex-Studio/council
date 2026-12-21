@@ -590,6 +590,7 @@ impl Ctx {
                 }
                 for item in cancelled {
                     self.approvals.remove(&item);
+                    self.deny_notes.remove(&item);
                     if let Ok(it) = self.st.store.update_item(&item, None, None, Some("expired")) {
                         emit(&self.sink, &self.thread_id, "item_updated", json!({"item": it}));
                     }

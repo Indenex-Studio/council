@@ -755,7 +755,10 @@ pub(super) fn split_unquoted(c: &str) -> Option<Vec<Vec<String>>> {
             *in_word = false;
         }
     };
+    // The character just before this one: `&` joins a redirect only straight after `>` (`2>&1`, `>&2`).
+    let mut prev: Option<char> = None;
     while let Some(ch) = it.next() {
+        let before = prev.replace(ch);
         match (q, ch) {
             (Some(qc), x) if x == qc => q = None,
             (Some(_), '\\') if q == Some('"') => {
@@ -789,7 +792,7 @@ pub(super) fn split_unquoted(c: &str) -> Option<Vec<Vec<String>>> {
                 if it.peek() == Some(&'&') {
                     it.next();
                     cmds.push(std::mem::take(&mut words));
-                } else if words.last().is_some_and(|x| x.ends_with('>') || x.ends_with('2')) || w.ends_with('>') {
+                } else if before == Some('>') {
                     w.push('&');
                     in_word = true;
                 } else {
@@ -881,6 +884,14 @@ pub(super) fn only_reads(prog: &str, args: &[&str]) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_background_ampersand_never_hides_a_second_command() {
+        for c in ["ls x2 & rm -rf src", "echo hi 2 & git commit -am x", "cat a & rm b"] {
+            assert!(read_only("Bash", &json!({"command": c})).is_none(), "{c}");
+        }
+        assert!(read_only("Bash", &json!({"command": "git log 2>&1"})).is_some());
+    }
 
     #[test]
     fn approve_by_itself_modes() {

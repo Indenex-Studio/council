@@ -43,11 +43,14 @@ pub fn decide(tool: &str, input: &Value) -> Gate {
     let Some(raw) = input["command"].as_str() else {
         return Gate::Ask;
     };
-    if let Some(c) = routine::read_only(tool, input) {
+    let cmd = routine::unwrap_shell(raw);
+    // Reads run only if the stricter review check finds nothing that writes: the read-only list was
+    // made for "Approve by itself: reads", and a review must never write.
+    let unchanged = changes(&cmd).is_none();
+    if let Some(c) = routine::read_only(tool, input).filter(|_| unchanged) {
         return Gate::Allow(c);
     }
-    let cmd = routine::unwrap_shell(raw);
-    if let Some(c) = git_elsewhere_reads(tool, &cmd) {
+    if let Some(c) = git_elsewhere_reads(tool, &cmd).filter(|_| unchanged) {
         return Gate::Allow(c);
     }
     if let Some((check, dir)) = verifiable(&cmd) {
@@ -153,13 +156,43 @@ fn git_elsewhere_reads(tool: &str, cmd: &str) -> Option<String> {
     Some(cmd.to_string())
 }
 
+/// An unquoted `&` that isn't `&&` or part of a redirect (`2>&1`, `>&2`, `&>`): a command sent to the
+/// background, which can hide a second command after it.
+fn backgrounds(c: &str) -> bool {
+    let chars: Vec<char> = c.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '&' => {
+                if chars.get(i + 1) == Some(&'&') {
+                    i += 2;
+                    continue;
+                }
+                let redirect = i > 0 && chars[i - 1] == '>' || chars.get(i + 1) == Some(&'>');
+                if !redirect {
+                    return true;
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Programs that change files, the system or other processes whatever their arguments, or run other
 /// commands Council doesn't look through.
 const CHANGERS: &[&str] = &[
     "rm", "rmdir", "unlink", "shred", "truncate", "dd", "mkfs", "wipefs", "srm", "mv", "cp", "ln", "chmod", "chown", "chgrp", "touch",
     "mkdir", "tee", "install", "patch", "rsync", "curl", "wget", "scp", "sudo", "su", "doas", "pkexec", "kill", "pkill", "killall",
     "systemctl", "service", "launchctl", "crontab", "mount", "umount", "reboot", "shutdown", "poweroff", "xargs", "eval", "exec", "source",
-    ".", "env", "nohup", "setsid", "timeout", "nice", "parallel",
+    ".", "env", "nohup", "setsid", "timeout", "nice", "parallel", "command", "builtin", "busybox", "toybox", "zsh", "fish", "dash", "ksh",
+    "csh", "tcsh",
 ];
 
 /// What in this command plainly changes the checkout, Git state or the system, if anything.
@@ -173,6 +206,9 @@ pub fn changes(cmd: &str) -> Option<String> {
         if !(rest.starts_with("/dev/null") || rest.starts_with('&')) {
             return Some("writing a file with a redirect".into());
         }
+    }
+    if backgrounds(c) {
+        return Some("running a command in the background (`&`)".into());
     }
     let Some(parts) = routine::split_unquoted(c) else {
         return Some("a command it can't read".into());
@@ -197,6 +233,12 @@ fn changer(prog: &str, args: &[&str]) -> Option<String> {
         p if CHANGERS.contains(&p) => named(p.to_string()),
         "sed" | "gsed" if routine::joined(args, "i") || args.iter().any(|a| a.starts_with("--in-place")) => named(format!("{prog} -i")),
         "perl" if routine::joined(args, "i") => named("perl -i".into()),
+        "awk" | "gawk" if args.iter().any(|a| a.starts_with("-i") || a.starts_with("--include")) => named(format!("{prog} -i")),
+        "sort" if routine::joined(args, "o") || args.iter().any(|a| a.starts_with("--o")) => named("sort -o".into()),
+        // Write to their second file, or with an option.
+        "uniq" | "xxd" if args.iter().filter(|a| !a.starts_with('-')).count() >= 2 => named(format!("{prog} <in> <out>")),
+        "tree" if routine::joined(args, "o") => named("tree -o".into()),
+        "file" if routine::joined(args, "C") || args.iter().any(|a| a.starts_with("--comp")) => named("file -C".into()),
         "git" => {
             // `git -C <dir>` and `--no-pager` don't change what the subcommand does; `-c` can.
             let mut rest = args;
@@ -211,7 +253,9 @@ fn changer(prog: &str, args: &[&str]) -> Option<String> {
                 }
             }
             let sub = rest.first().copied().unwrap_or("");
-            (!routine::only_reads("git", rest)).then(|| format!("`git {sub}`"))
+            // `git branch <name>` creates one; a review only lists them.
+            let creates_branch = sub == "branch" && rest[1..].iter().any(|a| !a.starts_with('-') && !rest.contains(&"--contains") && !rest.contains(&"--merged"));
+            (creates_branch || !routine::only_reads("git", rest)).then(|| format!("`git {sub}`"))
         }
         "find" | "fd" | "fdfind" if routine::bad_subcommand(prog, args) => named(format!("{prog} {}", args.iter().find(|a| routine::FIND_ACTS.contains(a) || a.starts_with("-x") || a.starts_with("-X") || a.starts_with("--exec")).copied().unwrap_or("-exec"))),
         "cargo" if matches!(a1, "clean" | "install" | "uninstall" | "add" | "remove" | "rm" | "update" | "fix" | "publish" | "yank" | "login" | "owner" | "vendor" | "generate-lockfile")
@@ -244,7 +288,10 @@ mod tests {
 
     #[test]
     fn reading_runs_without_asking() {
-        for c in ["git diff main...abc", "git show abc", "cat src/lib.rs", "rg verify src", "ls -la", "git -C /repo diff main...abc", "git -C /repo show abc --stat"] {
+        for c in [
+            "git diff main...abc", "git show abc", "cat src/lib.rs", "rg verify src", "ls -la", "git -C /repo diff main...abc",
+            "git -C /repo show abc --stat", "git log 2>&1", "git branch -a", "git branch --contains abc", "uniq -c x", "sort x",
+        ] {
             assert!(matches!(bash(c), Gate::Allow(_)), "{c}");
         }
     }
@@ -305,6 +352,22 @@ mod tests {
             "xargs rm < list",
             "cd src && git commit -m x",
             "env FOO=1 python3 x.py",
+            "ls x2 & rm -rf src",
+            "echo hi 2 & git commit -am x",
+            "git -C /repo diff 2 & rm -rf src",
+            "ls x2 & python3 -c 1",
+            "cat x & ls",
+            "git branch evil",
+            "git -C /repo branch evil abc",
+            "uniq a.txt src/lib.rs",
+            "xxd src/lib.rs out.bin",
+            "tree -o out.txt",
+            "file -C -m src/x",
+            "command rm -rf src",
+            "busybox rm x",
+            "zsh -c 'rm x'",
+            "gawk -i inplace '{print}' x",
+            "sort -o x y",
         ] {
             assert!(refused(&bash(c)), "{c}: {:?}", bash(c));
             if let Gate::Refuse(n) = bash(c) {

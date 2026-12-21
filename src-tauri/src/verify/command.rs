@@ -93,6 +93,9 @@ fn escapes(arg: &str) -> bool {
         || runs_other_programs(arg)
         || arg.starts_with('/')
         || arg.split(['/', '=']).any(|part| part == "..")
+        // A path given as an option's value: `--start-directory=/x`, `-s/x`, `-t=/x`.
+        || arg.split_once('=').is_some_and(|(_, v)| v.starts_with(['/', '~']))
+        || (arg.starts_with('-') && !arg.starts_with("--") && arg.get(2..).is_some_and(|v| v.starts_with(['/', '~'])))
 }
 
 /// Runner options that hand the build or its tests to a program named on the command line
