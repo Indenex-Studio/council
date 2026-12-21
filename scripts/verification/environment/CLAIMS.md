@@ -45,7 +45,7 @@ Each caller checks the profile scope, workspace, manifest, lock, tool files
 and execution identity before joining. The existing execution key covers
 the dependency identity, platform, policy, flags and exact workspace and
 output path. In scratch mode it also binds source and run ID. Different
-scratch siblings therefore prepare independently even if their
+scratch siblings with distinct run IDs therefore prepare independently even if their
 `dependency_key` matches. The owner rechecks through `Batch.prepare` and
 compares the resulting execution key before committing. T219 still requires
 all 36 archives. No tool, package script or caller command runs.
@@ -68,11 +68,17 @@ still needs its own authorization, fresh private writable directories and
 independent checks. If the owner dies after committing but before consuming
 its bytes, retry with a new request. There is no durable delivery guarantee.
 
+Within a session and host, overlapping distinct scratch claims block on a
+shared path or directory identity (`repeated_workspace`) or reuse of a run ID
+under the same scratch root (`repeated_run`). This includes completions during
+validation. Exact duplicates still join. The host must still reserve fresh
+paths and IDs across sessions and after completion or lease expiry.
+
 ## Claim lifetime and failure handling
 
-- One anonymous 784-byte record area holds at most 16 attempts, including
+- One anonymous 2,320-byte record area holds at most 16 attempts, including
   failures and replacements. Waiting and suppressed requests consume no slots.
-  Only scope digests, deadlines, completion times and state markers are stored.
+  Only scope and scratch identity digests, deadlines, completion times and state markers are stored.
   The last descriptor close releases it. There is no named store, filesystem
   cleanup or reuse across unrelated processes, restarts, hosts or sessions.
 - A nonblocking process record lock serializes only short state transitions.

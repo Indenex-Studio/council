@@ -23,7 +23,9 @@ _EMPTY = MappingProxyType({})
 # Commit each transition with a single marker byte *after* staging its fields.
 # A killed writer leaves either an unused slot or an expiring active lease.
 _UNUSED, _ACTIVE, _DONE, _FAILED, _EXPIRED = range(5)
-_SLOT = struct.Struct("!B32sQQ")  # marker, scope digest, expiry ns, completion ns
+# Marker, scope, scratch path/directory/run digests, expiry and completion.
+_SLOT = struct.Struct("!B32s32s32s32sQQ")
+_NO_SCRATCH = (bytes(32),) * 3
 _STAMP = struct.Struct("!Q")
 _SIZE = MAX_ATTEMPTS * _SLOT.size
 
@@ -49,6 +51,7 @@ class _Lease:
     key: bytes
     expires: int
     pid: int
+    scratch: tuple[bytes, bytes, bytes]
 
 
 def _validate(scope, kind, workspace, profile, scratch_root):
@@ -59,7 +62,7 @@ def _validate(scope, kind, workspace, profile, scratch_root):
     workspace = preflight.absolute(workspace)
     if scratch_root is not None:
         scratch_root = preflight.absolute(scratch_root)
-        preflight.scratch_scope(scratch_root, workspace, kind)
+        directory, = preflight.scratch_scope(scratch_root, workspace, kind)
     preflight.require(profile is not None, "missing_profile")
     preflight.require(not preflight.absolute(profile).is_relative_to(scratch_root or workspace),
                       "unsafe_profile")
@@ -69,10 +72,19 @@ def _validate(scope, kind, workspace, profile, scratch_root):
         spec.get(name) == getattr(scope, name) for name in ("project", "runner", "trust_domain")
     ), "scope_mismatch")
     pins, _ = preflight.inventory(kind, workspace)
-    execution = preflight.environment(kind, workspace, pins, profile, scratch_root)[1]
+    _, execution, _, run_id = preflight.environment(kind, workspace, pins, profile, scratch_root)
     preflight.require(execution == scope.execution_key, "execution_mismatch")
     preflight.require(raw == preflight.read_small(profile, "profile", 64 * 1024), "changed_profile")
-    return key
+    if scratch_root is None:
+        return key, _NO_SCRATCH
+
+    # Direct children only. Host labels separate independent claim authorities.
+    def identity(field, value):
+        return bytes.fromhex(preflight.fingerprint(
+            b"council/offline-scratch/v1", {"host": scope.host, field: value}))
+
+    return key, (identity("path", str(workspace)), identity("directory", directory),
+                 identity("run", (str(scratch_root), run_id)))
 
 
 def _pause(deadline):
@@ -131,30 +143,37 @@ class Session:
         if os.pwrite(self._fd, data, offset) != len(data):
             raise OSError
 
-    def _claim(self, key, arrived, lease_ns, deadline):
+    def _claim(self, key, arrived, lease_ns, deadline, scratch=_NO_SCRATCH):
         with self._locked(deadline):
             data = os.pread(self._fd, _SIZE, 0)
             preflight.require(len(data) == _SIZE, "invalid_state")
-            for index, (marker, digest, expires, completed) in enumerate(_SLOT.iter_unpack(data)):
+            for index, row in enumerate(_SLOT.iter_unpack(data)):
+                marker, digest, path, directory, run, expires, completed = row
                 offset = index * _SLOT.size
                 if marker == _UNUSED:
                     now = time.monotonic_ns()
                     if now >= deadline:
                         raise TimeoutError
                     expires = now + lease_ns
-                    self._write(offset + 1, _SLOT.pack(_UNUSED, key, expires, 0)[1:])
+                    self._write(offset + 1, _SLOT.pack(_UNUSED, key, *scratch, expires, 0)[1:])
                     self._write(offset, bytes([_ACTIVE]))
-                    return _Lease(offset, key, expires, os.getpid())
+                    return _Lease(offset, key, expires, os.getpid(), scratch)
                 preflight.require(marker in (_ACTIVE, _EXPIRED, _DONE, _FAILED), "invalid_state")
-                if digest != key or marker == _EXPIRED:
+                if marker == _EXPIRED or (marker != _ACTIVE and completed <= arrived):
+                    continue
+                if marker == _ACTIVE and time.monotonic_ns() >= expires:
+                    self._write(offset, bytes([_EXPIRED]))
+                    continue
+                if digest != key:
+                    if scratch != _NO_SCRATCH:
+                        preflight.require(path != scratch[0] and directory != scratch[1],
+                                          "repeated_workspace")
+                        preflight.require(run != scratch[2], "repeated_run")
                     continue
                 if marker == _ACTIVE:
-                    if time.monotonic_ns() < expires:
-                        return None  # Wait without the lock, then retry.
-                    self._write(offset, bytes([_EXPIRED]))
-                elif completed > arrived:
-                    # First overlapping completion, even if another wave has started.
-                    return "suppressed" if marker == _DONE else "duplicate_failed"
+                    return None  # Wait without the lock, then retry.
+                # First overlapping completion, even if another wave has started.
+                return "suppressed" if marker == _DONE else "duplicate_failed"
             raise preflight.Blocked("attempt_limit")
 
     def _finish(self, lease, success):
@@ -163,7 +182,7 @@ class Session:
         try:
             with self._locked(lease.expires):
                 row = os.pread(self._fd, _SLOT.size, lease.offset)
-                if row != _SLOT.pack(_ACTIVE, lease.key, lease.expires, 0):
+                if row != _SLOT.pack(_ACTIVE, lease.key, *lease.scratch, lease.expires, 0):
                     return False
                 now = time.monotonic_ns()
                 self._write(lease.offset + _SLOT.size - _STAMP.size, _STAMP.pack(now))
@@ -187,9 +206,9 @@ class Session:
             preflight.require(all(type(t) is int and 1 <= t <= MAX_MS for t in (lease_ms, wait_ms)),
                               "invalid_duration")
             deadline = arrived + wait_ms * _NS
-            key = _validate(scope, kind, workspace, profile, scratch_root)
+            key, scratch = _validate(scope, kind, workspace, profile, scratch_root)
             while True:
-                claim = self._claim(key, arrived, lease_ms * _NS, deadline)
+                claim = self._claim(key, arrived, lease_ms * _NS, deadline, scratch)
                 if claim is not None:
                     break
                 _pause(deadline)
