@@ -236,7 +236,7 @@ fn changer(prog: &str, args: &[&str]) -> Option<String> {
         "awk" | "gawk" if args.iter().any(|a| a.starts_with("-i") || a.starts_with("--include")) => named(format!("{prog} -i")),
         "sort" if routine::joined(args, "o") || args.iter().any(|a| a.starts_with("--o")) => named("sort -o".into()),
         // Write to their second file, or with an option.
-        "uniq" | "xxd" if args.iter().filter(|a| !a.starts_with('-')).count() >= 2 => named(format!("{prog} <in> <out>")),
+        "uniq" | "xxd" if args.iter().filter(|a| !a.starts_with('-') || **a == "-").count() >= 2 => named(format!("{prog} <in> <out>")),
         "tree" if routine::joined(args, "o") => named("tree -o".into()),
         "file" if routine::joined(args, "C") || args.iter().any(|a| a.starts_with("--comp")) => named("file -C".into()),
         "git" => {

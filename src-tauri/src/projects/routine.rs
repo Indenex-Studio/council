@@ -883,54 +883,94 @@ pub(super) fn only_reads(prog: &str, args: &[&str]) -> bool {
         "git" => matches!(args.first().copied().unwrap_or(""), "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "blame" | "grep" | "describe" | "shortlog" | "cat-file" | "merge-base" | "rev-list" | "name-rev")
             || (args.first() == Some(&"branch")
                 // A name lists matching branches only with --list/--contains/--merged; alone it creates one.
-                && (args.iter().skip(1).all(|a| a.starts_with('-')) || args.iter().any(|a| matches!(*a, "--list" | "--contains" | "--merged")))
-                && args.iter().skip(1).all(|a| matches!(*a, "-a" | "-r" | "-v" | "-vv" | "--list" | "--show-current" | "--contains" | "--merged") || !a.starts_with('-')) && args.len() <= 3 && !args.iter().any(|a| matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f"))),
+                && (args.iter().skip(1).all(|a| a.starts_with('-')) || args.iter().any(|a| matches!(*a, "--list" | "--contains" | "--merged") || a.starts_with("--contains=") || a.starts_with("--merged=")))
+                && args.iter().skip(1).all(|a| matches!(*a, "-a" | "-r" | "-v" | "-vv" | "--list" | "--show-current" | "--contains" | "--merged") || a.starts_with("--contains=") || a.starts_with("--merged=") || !a.starts_with('-')) && args.len() <= 3 && !args.iter().any(|a| matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f"))),
         "find" | "fd" | "fdfind" => !bad_subcommand(prog, args),
         "sort" => !joined(args, "o") && !args.iter().any(|a| a.starts_with("--o") || a.starts_with("--co")),
-        "rg" => !args.iter().any(|a| a.starts_with("--pre")),
+        // --pre and --hostname-bin run a program; --hyperlink-format is what invokes the latter.
+        "rg" => !args.iter().any(|a| a.starts_with("--pre") || a.starts_with("--host") || a.starts_with("--hyper")),
         p if READERS.contains(&p) => reader_only_reads(p, args),
         _ => false,
     }
 }
 
 /// Programs on the read list that write, delete, run something or change the system with some
-/// arguments: only their reading forms count.
+/// arguments: only their known reading forms count. Long options must be spelled in full (GNU tools
+/// accept abbreviations such as `date --s=…`), so anything not listed here is refused.
 fn reader_only_reads(prog: &str, args: &[&str]) -> bool {
-    let operands = || args.iter().filter(|a| !a.starts_with('-'));
-    let long = |x: &str| args.iter().any(|a| a.starts_with(x));
+    // Options that are fine bare, options that take the next word, and options joined to a value.
+    let known = |flags: &[&str], valued: &[&str], joined_values: &[&str]| -> Option<usize> {
+        let mut operands = 0;
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if flags.contains(a) || joined_values.iter().any(|p| a.starts_with(p) && a.len() > p.len()) {
+                continue;
+            }
+            if valued.contains(a) {
+                it.next()?;
+                continue;
+            }
+            if a.starts_with('-') && *a != "-" {
+                return None;
+            }
+            operands += 1;
+        }
+        Some(operands)
+    };
     match prog {
-        // The second file is the output.
-        "uniq" | "xxd" => operands().count() <= 1,
-        "tree" => !joined(args, "o") && !long("--o"),
-        // -C compiles a magic file next to the input.
-        "file" => !joined(args, "C") && !long("--comp"),
-        // Writes a log of piped input.
-        "less" => !joined(args, "oO") && !long("--log") && !long("--LOG"),
         // Only reading formats: `date -s`/`--set` and BSD `date 0101…` set the clock.
         "date" => {
-            let mut it = args.iter();
-            while let Some(a) = it.next() {
-                match *a {
-                    "-d" | "-r" | "--date" | "--reference" => {
-                        it.next();
-                    }
-                    a if a.starts_with('+') || a.starts_with("--date=") || a.starts_with("--reference=") => {}
-                    a if a.starts_with('-') && !joined(&[a], "sf") && !a.starts_with("--set") && !a.starts_with("--file") => {}
-                    _ => return false,
-                }
-            }
-            true
+            args.iter().filter(|a| a.starts_with('+')).count() <= 1
+                && known(
+                    &["-u", "--utc", "--universal", "-R", "--rfc-email", "-I", "--iso-8601", "--debug"],
+                    &["-d", "--date", "-r", "--reference"],
+                    &["-I", "--iso-8601=", "--rfc-3339=", "--date=", "--reference=", "-d", "-r"],
+                )
+                .is_some_and(|_| args.iter().all(|a| !a.starts_with('+') || !a.contains('\n')))
+                && args.iter().filter(|a| !a.starts_with('-')).all(|a| a.starts_with('+') || is_value_of(args, a, &["-d", "--date", "-r", "--reference"]))
         }
         // A name, -F/--file or -b sets the hostname.
-        "hostname" => args.iter().all(|a| a.starts_with('-')) && !joined(args, "Fb") && !long("--file") && !long("--boot"),
+        "hostname" => known(
+            &["-s", "-f", "-i", "-I", "-d", "-a", "-A", "-y", "--short", "--fqdn", "--long", "--ip-address", "--all-ip-addresses", "--domain", "--alias", "--all-fqdns", "--nis", "--yp"],
+            &[],
+            &[],
+        ) == Some(0),
+        // The second file (`-` for stdin counts) is the output.
+        "uniq" => known(
+            &["-c", "-d", "-D", "-u", "-i", "-z", "--count", "--repeated", "--unique", "--ignore-case", "--zero-terminated"],
+            &["-f", "-s", "-w"],
+            &["-f", "-s", "-w", "--skip-fields=", "--skip-chars=", "--check-chars=", "--all-repeated=", "--group="],
+        )
+        .is_some_and(|n| n <= 1),
+        "xxd" => known(
+            &["-a", "-b", "-C", "-e", "-E", "-i", "-p", "-ps", "-u", "-r", "-d", "-R"],
+            &["-c", "-g", "-l", "-s", "-o", "-n", "-cols", "-len", "-seek", "-groupsize", "-name"],
+            &["-c", "-g", "-l", "-s", "-o"],
+        )
+        .is_some_and(|n| n <= 1),
+        // -o writes a file; -R writes 00Tree.html into every folder.
+        "tree" => !joined(args, "oR") && !args.iter().any(|a| a.starts_with("--o") || a.starts_with("--R")),
+        // -C / --compile (any abbreviation) writes a compiled magic file.
+        "file" => !joined(args, "C") && !args.iter().any(|a| a.starts_with("--c")),
+        // No commands (`+cmd`), lesskey files (they can set LESSOPEN) or log files.
+        "less" => known(&["-N", "-S", "-R", "-r", "-X", "-F", "-i", "-I", "-n", "-M", "-m", "-e", "-E", "-K", "-q", "-Q", "-s", "-x4"], &[], &[]).is_some()
+            && !args.iter().any(|a| a.starts_with('+')),
+        "more" => !args.iter().any(|a| a.starts_with('+') && a.contains(['!', '|'])),
         // -o names an output file, -report writes a log into the folder; no network inputs.
         "ffprobe" => !args.iter().any(|a| *a == "-o" || a.starts_with("-report") || a.contains("://")),
-        // ImageMagick coders (`ephemeral:` deletes, `msl:` runs a script) and `|cmd` filenames.
-        "identify" => !operands().any(|a| a.contains(':') || a.starts_with('|') || a.starts_with('@')),
-        // Writes a report next to the model unless it prints to stdout.
-        "gltf-validator" => args.iter().any(|a| matches!(*a, "-o" | "--stdout")),
+        // ImageMagick coders (`ephemeral:` deletes, `msl:` runs a script) and `|cmd` / `@file` names.
+        "identify" => !args.iter().any(|a| {
+            a.starts_with('|') || a.starts_with('@') || a.split_once(':').is_some_and(|(c, _)| c.len() >= 2 && c.chars().all(|ch| ch.is_ascii_alphanumeric()))
+        }),
+        // Writes a report next to the model unless it prints to stdout (the last of these wins).
+        "gltf-validator" => args.iter().rev().find(|a| matches!(**a, "-o" | "--stdout" | "--no-stdout")).is_some_and(|a| *a != "--no-stdout"),
         _ => true,
     }
+}
+
+/// Is `w` the value of one of these options (`-d <w>`)?
+fn is_value_of(args: &[&str], w: &str, opts: &[&str]) -> bool {
+    args.windows(2).any(|p| opts.contains(&p[0]) && p[1] == w)
 }
 
 #[cfg(test)]
@@ -944,14 +984,19 @@ mod tests {
             "ffprobe -o out.txt a.mp4", "ffprobe -report a.mp4", "ffprobe https://example.org/a.mp4", "identify ephemeral:src/x.png",
             "identify '|touch x'", "identify msl:x.msl", "gltf-validator m.gltf", "date -s 2020-01-01", "date --set=2020-01-01",
             "date 010112002020", "hostname evil", "hostname -F f", "uniq a.txt src/lib.rs", "xxd a out.bin", "tree -o out.txt",
-            "file -C -m src/x", "less -o log f", "git branch evil", "ls; hostname foo",
+            "file -C -m src/x", "less -o log f", "git branch evil", "ls; hostname foo", "date --s=2020-01-01", "date --se=2020-01-01",
+            "hostname --fi=a.txt", "xxd - out.bin", "xxd -r - src/lib.rs", "uniq - out.txt", "file --co -m mymagic", "less --lesskey-src=keys a",
+            "less -k keys a", "less '+!cmd' f", "tree -R -H . -L 1", "gltf-validator -o --no-stdout m.gltf",
+            "rg --hostname-bin=./h.sh --hyperlink-format=default x",
         ] {
             assert!(read_only("Bash", &json!({"command": c})).is_none(), "{c}");
         }
         for c in [
             "ffprobe -v error -show_streams a.mp4", "identify src/x.png", "gltf-validator -o m.gltf", "date", "date +%Y-%m-%d",
             "date -u -d @0 +%s", "date -r Cargo.toml", "hostname", "hostname -f", "uniq -c a.txt", "xxd a.bin", "tree -L 2", "file src/x",
-            "less f", "git branch", "git branch -a", "git branch --list 'feat*'", "git branch --contains abc",
+            "less f", "git branch", "git branch -a", "git branch --list 'feat*'", "git branch --contains abc", "git branch --contains=abc",
+            "xxd -l 64 a.bin", "xxd -s 0x100 -l 32 f", "uniq -f 1 a.txt", "uniq -c -", "identify -format '%w:%h' x.png", "date -Iseconds",
+            "date -Ins", "date --iso-8601=seconds", "date -u", "date -R", "less -N -S f", "rg -n verify src",
         ] {
             assert!(read_only("Bash", &json!({"command": c})).is_some(), "{c}");
         }
