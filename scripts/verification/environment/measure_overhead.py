@@ -11,7 +11,8 @@ CPU is the sum of two kernel counters that never overlap.
 The kernel moves a child's time into the second counter once, when it is
 reaped, and never into the first. A phase with a child still running or not yet
 reaped therefore has an incomplete total, reported as unavailable, not as zero.
-A descendant whose parent ended first is billed to whichever process adopts it.
+While SIGCHLD is ignored the kernel discards ended children unbilled, so the
+same counters are withheld. A descendant whose parent ended first is billed to whichever process adopts it.
 Unless this process could make itself that adopter, descendant CPU and every
 total built on it are withheld, because such a descendant would go unseen.
 """
@@ -20,9 +21,23 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import platform
+import signal
 from statistics import median
+import sys
 import tempfile
 import time
+
+# Loaded here, never inside a phase, so their own file reads are not measured.
+try:
+    import ctypes
+    _libc = ctypes.CDLL(None, use_errno=True)
+except (ImportError, OSError):
+    _libc = None
+try:
+    import resource
+except ImportError:
+    resource = None
 
 from benchmark import fixture
 from benchmark_scratch import ScratchFixture
@@ -53,9 +68,8 @@ def cpu_self_ns():
 
 def cpu_children_ns():
     try:
-        import resource
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-    except (ImportError, AttributeError, OSError):
+    except (AttributeError, OSError):
         raise Unavailable("no_children_rusage") from None
     # The kernel reports whole microseconds. Round each back before adding.
     return (round(usage.ru_utime * 1e6) + round(usage.ru_stime * 1e6)) * 1000
@@ -109,17 +123,37 @@ def read_syscall_bytes():
 def adopt_orphans():
     """Ask Linux to reparent orphaned descendants here, so they stay visible."""
     try:
-        import ctypes
-        libc = ctypes.CDLL(None, use_errno=True)
-        return libc.prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
-    except (ImportError, OSError, AttributeError):
+        return _libc.prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    except (OSError, AttributeError):
         return False
+
+
+def children_auto_reaped():
+    """True when the kernel discards ended children without billing them here.
+
+    That happens while SIGCHLD is ignored or carries SA_NOCLDWAIT. The kernel's
+    own record is read, since a setting made outside Python is otherwise unseen.
+    """
+    if (_libc is None or not sys.platform.startswith("linux")
+            or platform.machine() not in ("x86_64", "aarch64")):
+        raise Unavailable("no_sigchld_inspection")
+    # Linux struct sigaction on these machines: handler, 128-byte mask, int flags.
+    action = ctypes.create_string_buffer(256)
+    try:
+        if _libc.sigaction(int(signal.SIGCHLD), None, action) != 0:
+            raise OSError
+    except (OSError, AttributeError):
+        raise Unavailable("no_sigchld_inspection") from None
+    handler = int.from_bytes(action.raw[:8], sys.byteorder)
+    flags = int.from_bytes(action.raw[136:140], sys.byteorder)
+    return handler == 1 or bool(flags & 2)  # SIG_IGN or SA_NOCLDWAIT
 
 
 SOURCES = {"elapsed_ns": elapsed_ns, "cpu_self_ns": cpu_self_ns,
            "cpu_children_ns": cpu_children_ns, "read_syscall_bytes": read_syscall_bytes,
            "children_outstanding": children_outstanding,
-           "descendants_adopted": adopt_orphans}
+           "descendants_adopted": adopt_orphans,
+           "children_auto_reaped": children_auto_reaped}
 # Counters that also cover reaped children, so an unreaped one leaves them short.
 TREE = ("cpu_children_ns", "read_syscall_bytes")
 
@@ -136,6 +170,13 @@ class Meter:
         if unknown:
             raise TypeError("unknown source " + sorted(unknown)[0])
         self._sources = {**SOURCES, **sources}
+        # Use every real counter once now, so first-use costs precede any phase.
+        for name, source in SOURCES.items():
+            if name not in sources:
+                try:
+                    source()
+                except Unavailable:
+                    pass
 
     def _read(self):
         values = {}
@@ -170,12 +211,16 @@ class Meter:
                 values[name] = last - first
         adopted = (before["descendants_adopted"], after["descendants_adopted"])
         states = (before["children_outstanding"], after["children_outstanding"])
+        discarded = (before["children_auto_reaped"], after["children_auto_reaped"])
         for name in TREE:
             if name not in values:
                 continue
-            failure = next((s for s in adopted + states if isinstance(s, Unavailable)), None)
+            failure = next((s for s in discarded + adopted + states
+                            if isinstance(s, Unavailable)), None)
             if failure is not None:
                 reasons[name] = str(failure)
+            elif any(discarded):
+                reasons[name] = "children_auto_reaped"
             elif not all(adopted):
                 reasons[name] = "descendant_adoption_failed"
             elif any(states):

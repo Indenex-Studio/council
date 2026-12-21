@@ -35,7 +35,8 @@ def scripted(**series):
     defaults = {"elapsed_ns": (100, 1100), "cpu_self_ns": (10, 310),
                 "cpu_children_ns": (5, 45), "read_syscall_bytes": (7, 9),
                 "children_outstanding": (False, False),
-                "descendants_adopted": (True, True)}
+                "descendants_adopted": (True, True),
+                "children_auto_reaped": (False, False)}
     return Meter(**{name: source(series.get(name, values)) for name, values in defaults.items()})
 
 
@@ -108,6 +109,24 @@ class ArithmeticTests(unittest.TestCase):
                     "cpu_total_ns": "incomplete_cpu:cpu_children_ns"})
                 for name in ("cpu_children_ns", "cpu_total_ns", "read_syscall_bytes"):
                     self.assertIsNone(sample[name])
+
+    def test_auto_reaped_children_withhold_tree_counters_and_total(self):
+        for states, reason in (((True, False), "children_auto_reaped"),
+                               ((False, True), "children_auto_reaped"),
+                               ((False, Unavailable("no_sigchld_inspection")),
+                                "no_sigchld_inspection")):
+            with self.subTest(states=states):
+                sample = run(scripted(children_auto_reaped=states))
+                self.assertEqual((sample["elapsed_ns"], sample["cpu_self_ns"]), (1000, 300))
+                self.assertEqual(sample["unavailable"], {
+                    "cpu_children_ns": reason, "read_syscall_bytes": reason,
+                    "cpu_total_ns": "incomplete_cpu:cpu_children_ns"})
+                for name in ("cpu_children_ns", "cpu_total_ns", "read_syscall_bytes"):
+                    self.assertIsNone(sample[name])
+
+    def test_scripted_meter_never_touches_a_replaced_source(self):
+        with patch.dict(overhead.SOURCES, {name: self.fail for name in overhead.SOURCES}):
+            self.assertEqual(run(scripted())["unavailable"], {})
 
     def test_counter_reads_of_any_length_are_not_charged_to_a_phase(self):
         # Each read of the counter costs a different amount and lands in the next value.
@@ -289,6 +308,77 @@ class ReadByteTests(unittest.TestCase):
         self.assertEqual(sample["read_syscall_bytes"], 1050)
 
 
+def fresh(body):
+    """Run a snippet in a new interpreter where nothing has been measured yet."""
+    code = ("import json, os, signal, subprocess, sys\nimport measure_overhead as overhead\n"
+            + body + "\nprint(json.dumps(sample))\n")
+    done = subprocess.run([sys.executable, "-EsB", "-c", code], cwd=Path(__file__).parent,
+                          stdout=subprocess.PIPE, timeout=30)
+    if done.returncode:
+        raise AssertionError(f"fresh interpreter exited {done.returncode}")
+    return json.loads(done.stdout)
+
+
+FIRST_PHASE = "with overhead.Meter().phase() as sample:\n    {}\n"
+CHILD = "subprocess.run([sys.executable, '-IBc', " + repr(BURN) + "])"
+SUPPORTED = (sys.platform.startswith("linux") and os.path.exists("/proc/self/io")
+             and overhead.adopt_orphans())
+
+
+@unittest.skipUnless(SUPPORTED, "needs Linux process counters and orphan adoption")
+class FreshProcessTests(unittest.TestCase):
+    def setUp(self):
+        reap_all()
+        try:
+            overhead.children_auto_reaped()
+        except Unavailable as error:
+            self.skipTest(str(error))
+
+    def test_first_empty_phase_reads_nothing(self):
+        sample = fresh(FIRST_PHASE.format("pass"))
+        self.assertEqual(sample["unavailable"], {})
+        self.assertEqual(sample["read_syscall_bytes"], 0)
+        self.assertEqual(sample["cpu_children_ns"], 0)
+
+    def test_first_phase_reports_a_known_read_exactly(self):
+        sample = fresh("zero = os.open('/dev/zero', os.O_RDONLY)\n"
+                       + FIRST_PHASE.format("os.read(zero, 12345)"))
+        self.assertEqual((sample["read_syscall_bytes"], sample["unavailable"]), (12345, {}))
+
+    def test_first_phase_counts_a_joined_child(self):
+        sample = fresh(FIRST_PHASE.format(CHILD))
+        self.assertEqual(sample["unavailable"], {})
+        self.assertGreater(sample["cpu_children_ns"], 1_000_000)
+
+    def check_withheld(self, sample):
+        self.assertGreater(sample["cpu_self_ns"], 0)
+        self.assertGreater(sample["elapsed_ns"], 0)
+        for name in ("cpu_children_ns", "cpu_total_ns", "read_syscall_bytes"):
+            self.assertIsNone(sample[name])
+        self.assertEqual(sample["unavailable"], {
+            "cpu_children_ns": "children_auto_reaped",
+            "read_syscall_bytes": "children_auto_reaped",
+            "cpu_total_ns": "incomplete_cpu:cpu_children_ns"})
+
+    def test_ignored_sigchld_withholds_child_cpu(self):
+        self.check_withheld(fresh("signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+                                  + FIRST_PHASE.format(CHILD)))
+
+    def test_sigchld_ignored_only_during_the_phase_start_is_withheld(self):
+        self.check_withheld(fresh(
+            "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n" + FIRST_PHASE.format(
+                CHILD + "; signal.signal(signal.SIGCHLD, signal.SIG_DFL)")))
+
+    def test_no_child_wait_flag_set_outside_python_withholds_child_cpu(self):
+        # Default handler plus SA_NOCLDWAIT, installed directly so Python cannot know.
+        self.check_withheld(fresh(
+            "import ctypes\naction = ctypes.create_string_buffer(256)\n"
+            "action[136:140] = (2).to_bytes(4, sys.byteorder)\n"
+            "assert ctypes.CDLL(None).sigaction(int(signal.SIGCHLD), action, None) == 0\n"
+            "assert signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL\n"
+            + FIRST_PHASE.format(CHILD)))
+
+
 class SmokeTests(unittest.TestCase):
     def setUp(self):
         reap_all()
@@ -326,7 +416,7 @@ class SmokeTests(unittest.TestCase):
             return read
         meter = Meter(elapsed_ns=counter(50), cpu_self_ns=counter(7),
                       cpu_children_ns=lambda: 0, children_outstanding=lambda: False,
-                      descendants_adopted=lambda: True,
+                      descendants_adopted=lambda: True, children_auto_reaped=lambda: False,
                       read_syscall_bytes=lambda: (_ for _ in ()).throw(Unavailable("no_io")))
         result = overhead.measure(self.root, "rust", pairs=1, size=64, meter=meter)
         for phase in ("cold", "warm"):
