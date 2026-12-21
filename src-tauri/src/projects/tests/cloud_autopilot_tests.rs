@@ -1,6 +1,7 @@
 //! Autonomous handoffs for cloud workers: a Codex cloud worker's pushed commit is reviewed
 //! locally, a failure goes back to the same cloud session, the corrected push is reviewed again,
-//! and a pass marks it done. Claude Code cloud sessions are left to the user with one note.
+//! and a pass marks it done. Claude Code cloud sessions follow the same path once their pushed head
+//! carries their finish trailer or has stayed unchanged long enough.
 use super::*;
 use crate::store::{now_ms, CloudMonitor};
 use std::fs;
@@ -226,31 +227,143 @@ async fn codex_cloud_worker_is_reviewed_corrected_and_completed() {
     assert!(history.iter().any(|c| c.sha == second && c.action == "done"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn claude_cloud_worker_gets_one_manual_handoff_note() {
-    let (_d, st, sink, t) = delivered_cloud_fixture(BackendKind::Claude).await;
-    enable_handoffs(&st, &t);
-    for _ in 0..3 {
-        autopilot::advance(&st, &sink, &t.id).await;
+/// A delivered Claude cloud worker with handoffs and cloud first on, a Codex account to review it
+/// in the cloud through the fake launcher, and a pushed head on the fake GitHub.
+async fn claude_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread) {
+    let (d, mut st, sink, t) = delivered_cloud_fixture(BackendKind::Claude).await;
+    Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
+    let p = st.store.project(&t.project_id).unwrap();
+    let mut config = project_input(&p);
+    config.worker_tools.codex_cloud_env = "frozen".into();
+    st.store.update_project(&p.id, &config).unwrap();
+    {
+        let mut s = st.settings.write().unwrap();
+        s.notifications = false;
+        s.cloud_first = true;
+        s.codex_path = s.claude_path.clone();
     }
-    let notes = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.text.contains("Claude Code cloud session has finished")).count();
-    assert_eq!(notes, 1);
-    assert!(reviewers(&st, &t).is_empty());
-    // The note's claim is complete, so a later pass never takes it over as a cut-off launch.
-    st.store.conn().execute("UPDATE autopilot_actions SET created_at=0 WHERE thread_id=?1 AND action='cloud-manual'", [&t.id]).unwrap();
+    assert_eq!(t.status, "cloud_pending", "{t:?}");
+    fs::write(d.path().join("comparison"), "ahead").unwrap();
+    enable_handoffs(&st, &t);
+    let t = st.store.thread(&t.id).unwrap();
+    (d, st, sink, t)
+}
+
+/// Pin a cloud reviewer's task as a real launch would and give it a verdict line for `sha`.
+async fn cloud_verdict(st: &Arc<AppState>, sink: &Sink, r: &Thread, sha: &str, passed: bool) {
+    if r.session_id.is_none() {
+        let _ = st.store.begin_cloud_dispatch(&r.id);
+        st.store.pin_codex_session(&r.id, r.generation, &format!("cloud-review-{}", &sha[..6])).unwrap();
+    }
+    let r = st.store.thread(&r.id).unwrap();
+    let word = if passed { "PASS" } else { "FAIL" };
+    st.store.add_item(&r.id, "assistant", "Codex", &format!("Checked it.\nCOUNCIL_VERDICT: {word} {sha}"), None, None, None).unwrap();
+    completed_turn(st, &r);
+    autopilot::advance(st, sink, &r.id).await;
+}
+
+/// A Claude web session has no end of turn: a pushed checkpoint waits, the commit carrying the
+/// session's `Council-Done` trailer is reviewed in the cloud, a failure goes back to the same web
+/// session (and holds that head), and the marked fix passes and completes the worker.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_cloud_worker_is_reviewed_once_it_marks_its_finish() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let root = d.path();
+    let (first, second) = ("c".repeat(40), "d".repeat(40));
+
+    // A checkpoint: pushed, but not marked and not quiet for long.
+    fs::write(root.join("head"), &first).unwrap();
     autopilot::advance(&st, &sink, &t.id).await;
-    let notes = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.text.contains("Claude Code cloud session has finished")).count();
-    assert_eq!(notes, 1, "the note is never repeated");
+    assert!(reviewers(&st, &t).is_empty(), "a checkpoint is never reviewed");
+
+    // Marked finished: one cloud reviewer on that exact commit.
+    fs::write(root.join("message"), format!("Finish the task\n\n{}\n", claude_cloud::done_line(&t))).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    let started = reviewers(&st, &t);
+    assert_eq!(started.len(), 1, "{:?}", autopilot::history(&st, &t.id));
+    let r1 = st.store.thread(&started[0].id).unwrap();
+    assert!(r1.cloud && r1.backend == "codex" && r1.task.contains(&first), "{r1:?}");
+
+    // A failed verdict goes to the web session as a follow-up that asks for the trailer again.
+    cloud_verdict(&st, &sink, &r1, &first, false).await;
+    let asked = || st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.text.contains("independent review of your commit")).collect::<Vec<_>>();
+    autopilot::advance(&st, &sink, &t.id).await;
+    if asked().is_empty() {
+        let items: Vec<_> = st.store.items(&t.id, None).unwrap().into_iter().map(|i| (i.kind, i.text)).collect();
+        panic!("no correction: {:?}\n{items:?}", autopilot::history(&st, &t.id));
+    }
+    let followups = asked();
+    assert_eq!(followups.len(), 1, "one correction request");
+    assert!(followups[0].text.contains(&claude_cloud::done_line(&t)), "{}", followups[0].text);
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "cloud_pending");
+    assert!(!autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action == "escalate"), "waiting for the fix is not an escalation");
+
+    // The marked fix is reviewed by a fresh reviewer, and its pass completes the worker.
+    fs::write(root.join("head"), &second).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    let started = reviewers(&st, &t);
+    assert_eq!(started.len(), 2, "{:?}", autopilot::history(&st, &t.id));
+    let r2 = started.into_iter().find(|r| r.id != r1.id).unwrap();
+    assert!(r2.task.contains(&second));
+    cloud_verdict(&st, &sink, &r2, &second, true).await;
+    autopilot::advance(&st, &sink, &t.id).await;
+    eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
+    assert!(autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.sha == second && c.action == "done"));
+}
+
+/// Sessions launched before the trailer existed finish by going quiet: a head unchanged for 45
+/// minutes is reviewed, and the thread says why. A session that was asked for the trailer waits
+/// longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_cloud_worker_without_a_trailer_is_reviewed_after_a_quiet_period() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let head = "e".repeat(40);
+    fs::write(d.path().join("head"), &head).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert!(reviewers(&st, &t).is_empty());
+    let age = |minutes: i64| {
+        st.store.conn().execute(
+            "UPDATE autopilot_actions SET created_at=?2 WHERE thread_id=?1 AND action='seen'",
+            rusqlite::params![t.id, now_ms() - minutes * 60_000],
+        ).unwrap();
+    };
+    // Its launch asked for the trailer, so 46 quiet minutes are not enough.
+    age(46);
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert!(reviewers(&st, &t).is_empty(), "a session asked for the trailer gets longer");
+    // A legacy session (no trailer requested) is reviewed after 45 quiet minutes.
+    st.store.conn().execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND action='finish-marker'", [&t.id]).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    let started = reviewers(&st, &t);
+    assert_eq!(started.len(), 1, "{:?}", autopilot::history(&st, &t.id));
+    assert!(started[0].task.contains(&head));
+    let said = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.text.contains("No new push to this branch")).count();
+    assert_eq!(said, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn claude_cloud_worker_started_before_handoffs_gets_no_note() {
-    let (_d, st, sink, t) = delivered_cloud_fixture(BackendKind::Claude).await;
+async fn claude_cloud_worker_started_before_handoffs_is_left_alone() {
+    let (d, st, sink, t) = delivered_cloud_fixture(BackendKind::Claude).await;
     st.store.conn().execute("UPDATE threads SET started_at=1 WHERE id=?1", [&t.id]).unwrap();
     st.settings.write().unwrap().autonomous_handoffs = true;
+    fs::write(d.path().join("comparison"), "ahead").unwrap();
+    fs::write(d.path().join("head"), "f".repeat(40)).unwrap();
+    fs::write(d.path().join("message"), claude_cloud::done_line(&t)).unwrap();
     autopilot::advance(&st, &sink, &t.id).await;
-    let notes = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.text.contains("Claude Code cloud session has finished")).count();
-    assert_eq!(notes, 0, "turning handoffs on never sweeps existing work");
+    assert!(reviewers(&st, &t).is_empty(), "turning handoffs on never sweeps existing work");
+    assert!(autopilot::history(&st, &t.id).unwrap().iter().all(|c| c.action == "finish-marker"));
+}
+
+#[test]
+fn claude_finish_trailer_must_name_this_worker_on_its_own_line() {
+    let (_d, st, _sink, _, p) = setup(true);
+    let t = st.store.create_thread(&p.id, "Fix", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+    let line = claude_cloud::done_line(&t);
+    assert!(claude_cloud::marks_done(&format!("Fix it\n\n{line}"), &t));
+    assert!(claude_cloud::marks_done(&format!("Fix it\n  {line}  \n"), &t));
+    assert!(!claude_cloud::marks_done("Fix it", &t));
+    assert!(!claude_cloud::marks_done(&format!("Fix it: {line} later"), &t), "a mention is not the trailer");
+    assert!(!claude_cloud::marks_done("Council-Done: someone-else", &t));
 }
 
 #[tokio::test(flavor = "multi_thread")]

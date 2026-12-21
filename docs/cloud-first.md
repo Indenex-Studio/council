@@ -92,9 +92,11 @@ cloud worker or reviewer instead. Workers and reviewers that had to run on this 
 ## Why Codex cloud
 
 Codex cloud tasks report when a turn ends, so autonomous handoffs review and complete them by
-themselves. Claude Code on the web has no reliable end-of-turn signal yet, so Council never picks
-it by itself; it is still used when the project's Claude cloud setting is on or a request says
-`backend=claude, cloud=true`, and those workers are handed off by hand.
+themselves. Claude Code on the web has no end-of-turn signal, so Council never picks it by itself;
+it is still used when the project's Claude cloud setting is on or a request says
+`backend=claude, cloud=true`. Those workers mark their finished commit with a
+`Council-Done: <thread id>` trailer (or go quiet long enough), and are then reviewed and completed
+like Codex cloud work (see the orchestration contract).
 
 ## What doesn't change
 

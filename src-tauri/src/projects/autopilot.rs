@@ -37,8 +37,17 @@
 //! branch head on GitHub). Council never publishes anything from a reviewer, so its sandbox doesn't
 //! have to be read-only. Only when no cloud reviewer can run (no Codex account, a policy that
 //! requires another provider) does the review run on this computer, on the commit fetched from
-//! GitHub, and Council says why. Corrections go back to the same cloud session. Claude Code cloud sessions report no reliable end of turn, so Council
-//! tells the user once that their review and completion stay manual.
+//! GitHub, and Council says why. Corrections go back to the same cloud session.
+//!
+//! Claude Code cloud (web) sessions report no end of turn. Their brief asks them to end the commit
+//! that finishes the assignment with a `Council-Done: <thread id>` trailer (`claude_cloud::finish_rule`).
+//! Council polls the assigned branch on GitHub (`claude_facts`, at most every `CLAUDE_POLL_MS`):
+//! a head carrying that trailer is finished at once. A head that stays unchanged for
+//! `CLAUDE_QUIET_MS` (sessions launched before the trailer existed) or `CLAUDE_QUIET_MARKED_MS`
+//! (sessions that were asked for it but never added it) counts as finished too. From there the
+//! lifecycle is the Codex cloud one: a cloud reviewer, corrections sent to the same web session as
+//! a follow-up, and done on a pass. A later push moves the head, so a review never covers a commit
+//! the session has since replaced.
 use super::{coordinator, git, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
@@ -64,6 +73,18 @@ pub const CRASH_RESUMES: u32 = 2;
 pub const CRASH_RESUMES_TOTAL: u32 = 6;
 /// Times a cloud patch is tried again after GitHub couldn't be reached.
 const PATCH_TRIES: usize = 5;
+/// A Claude cloud worker's branch is read from GitHub at most this often.
+#[cfg(not(test))]
+const CLAUDE_POLL_MS: i64 = 2 * 60_000;
+#[cfg(test)]
+const CLAUDE_POLL_MS: i64 = 0;
+/// A pushed Claude cloud head unchanged this long counts as finished, for sessions launched before
+/// Council asked for the finish trailer.
+const CLAUDE_QUIET_MS: i64 = 45 * 60_000;
+/// The same for sessions that were asked for the trailer and pushed without it.
+const CLAUDE_QUIET_MARKED_MS: i64 = 3 * 60 * 60_000;
+/// A Claude cloud worker that pushes nothing new this long after a correction request is escalated.
+const CLAUDE_CORRECTION_WAIT_MS: i64 = 3 * 60 * 60_000;
 /// Wait before the first resume after a crash; it doubles for each further one at the same commit.
 #[cfg(not(test))]
 const RESUME_BACKOFF_MS: i64 = 15_000;
@@ -328,7 +349,99 @@ fn eligible(t: &Thread, since: i64) -> bool {
         && t.created_by != crate::orchestration::review_host::OWNER_REVIEW
         && matches!(t.profile.as_str(), "edit_in_worktree" | "edit_and_push")
         && t.branch.is_some()
-        && if t.cloud { codex_cloud(t) } else { t.worktree_path.is_some() }
+        && if t.cloud { codex_cloud(t) || claude_cloud(t) } else { t.worktree_path.is_some() }
+}
+
+/// A Claude Code web session with a verified launch receipt.
+fn claude_cloud(t: &Thread) -> bool {
+    super::claude_cloud::applies(t) && super::claude_cloud::session(t).is_ok() && t.status != "starting"
+}
+
+/// The Claude cloud launch asked this session for the finish trailer.
+pub(crate) fn promise_finish_marker(st: &AppState, thread: &str) -> Result<()> {
+    let c = st.store.conn();
+    init(&c)?;
+    c.execute(
+        "INSERT OR IGNORE INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,'','finish-marker',?2,1)",
+        params![thread, now_ms()],
+    )?;
+    Ok(())
+}
+
+fn promised_finish_marker(st: &AppState, thread: &str) -> bool {
+    completed_at(st, thread, "", "finish-marker").is_some()
+}
+
+/// What a verified push by a Claude cloud worker means, for its thread and the coordinator.
+pub(crate) fn claude_push_note(st: &AppState) -> &'static str {
+    if enabled(st) {
+        "Council starts an independent review once the session marks its last commit finished, or when the branch stays unchanged for a while."
+    } else {
+        "This may be a checkpoint. Confirm completion in Claude before review."
+    }
+}
+
+/// Whether this Claude cloud worker's branch is due another GitHub read. Each read is two or three
+/// GitHub requests, and the heartbeat visits every pending session each 30 seconds.
+fn claude_poll_due(st: &AppState, thread: &str) -> bool {
+    let now = now_ms();
+    let mut polls = st.claude_polls.lock().unwrap_or_else(|p| p.into_inner());
+    if polls.get(thread).is_some_and(|at| now - at < CLAUDE_POLL_MS) {
+        return false;
+    }
+    polls.insert(thread.to_string(), now);
+    true
+}
+
+/// A Claude cloud worker's facts, read from its branch on GitHub. Its session never reports an end
+/// of turn: the head counts as finished when its commit carries the finish trailer, or once it has
+/// stayed unchanged long enough (see the module docs). A correction sent at this head waits for
+/// the next push.
+async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Facts> {
+    let wait = || facts_at(st, t, false, String::new(), false, false);
+    if t.status != "cloud_pending" || !claude_poll_due(st, &t.id) {
+        return wait();
+    }
+    let project = st.store.project(&t.project_id)?;
+    let Some(head) = super::claude_cloud::delivery(st, &project, t).await? else {
+        return wait();
+    };
+    let now = now_ms();
+    if claim(st, &t.id, &head, "seen", None)? {
+        complete(st, &t.id, &head, "seen");
+    }
+    if let Some(asked) = completed_at(st, &t.id, &head, "correct") {
+        if now - asked >= CLAUDE_CORRECTION_WAIT_MS {
+            let hours = CLAUDE_CORRECTION_WAIT_MS / 3_600_000;
+            escalate(st, sink, t, &head, &format!("it pushed nothing new in {hours} hours after the correction request")).await?;
+        }
+        return wait();
+    }
+    // A commit message never changes: read it until the head is marked, quiet or under review.
+    let handled = history(st, &t.id)?.iter().any(|c| c.sha == head && (c.action == "quiet" || c.action.starts_with("review:")));
+    let marked = if completed_at(st, &t.id, &head, "marked").is_some() {
+        true
+    } else if handled {
+        false
+    } else {
+        let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
+        let marked = super::claude_cloud::finished(st, repo, &head, t).await?;
+        if marked && claim(st, &t.id, &head, "marked", None)? {
+            complete(st, &t.id, &head, "marked");
+        }
+        marked
+    };
+    let seen = completed_at(st, &t.id, &head, "seen").unwrap_or(now);
+    let quiet = if promised_finish_marker(st, &t.id) { CLAUDE_QUIET_MARKED_MS } else { CLAUDE_QUIET_MS };
+    if !marked && !handled && now - seen < quiet {
+        return wait();
+    }
+    if !marked && claim(st, &t.id, &head, "quiet", None)? {
+        complete(st, &t.id, &head, "quiet");
+        super::note(st, sink, &t.id, &format!("No new push to this branch for {} minutes, so Council treats {} as finished and sends it for review.", quiet / 60_000, &head[..8]));
+    }
+    // A push since the read above replaces this head; the next poll sees it.
+    facts_at(st, t, true, head, true, false)
 }
 
 fn codex_cloud(t: &Thread) -> bool {
@@ -346,6 +459,11 @@ fn cloud_turn_completed(t: &Thread) -> bool {
 /// next queued message at once, which would start a new turn on top of the reviewed head).
 fn cloud_settled(st: &AppState, seen: &Thread) -> Result<bool> {
     let now = st.store.thread(&seen.id)?;
+    // A Claude web session has no turns to compare. Its head is pinned by every later step
+    // (reviewer, completion gate), so only check that nobody stopped or relaunched it.
+    if super::claude_cloud::applies(seen) {
+        return Ok(now.status == "cloud_pending" && now.generation == seen.generation);
+    }
     let turn = |t: &Thread| t.cloud_monitor.as_ref().map(|m| (m.since, m.last_event));
     Ok(now.status == "idle"
         && cloud_turn_completed(&now)
@@ -548,18 +666,6 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
         reviewer_finished(st, sink, &t, &target).await;
         return;
     }
-    if super::claude_cloud::applies(&t)
-        && t.kind == "worker"
-        && t.status != "done"
-        && t.created_by != ORIGIN
-        && t.started_at.map_or(true, |at| at >= since)
-    {
-        if claim(st, &t.id, "", "cloud-manual", None).unwrap_or(false) {
-            super::note(st, sink, &t.id, "Council can't tell when a Claude Code cloud session has finished, so it won't review or complete this worker by itself. Confirm completion in Claude, then start a review and mark it done as usual.");
-            complete(st, &t.id, "", "cloud-manual");
-        }
-        return;
-    }
     if !eligible(&t, since) || t.status == "done" {
         return;
     }
@@ -573,7 +679,9 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
 }
 
 async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
-    let f = if t.cloud {
+    let f = if super::claude_cloud::applies(t) {
+        claude_facts(st, sink, t).await?
+    } else if t.cloud {
         cloud_facts(st, t).await?
     } else {
         // Marked done (and its files moved) by a concurrent pass since this thread was read.
@@ -694,7 +802,14 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                     release(st, &t.id, &head, "correct");
                     return Ok(());
                 };
-                let mut text = if t.cloud {
+                let mut text = if super::claude_cloud::applies(t) {
+                    format!(
+                        "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, commit, and push to `{}`. Council will send the pushed commit for review again. {}\n",
+                        &head[..8],
+                        t.branch.as_deref().unwrap_or_default(),
+                        super::claude_cloud::finish_rule(t),
+                    )
+                } else if t.cloud {
                     format!(
                         "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, commit, and push to `{}`. Council will send the pushed commit for review again. {}\n",
                         &head[..8],
@@ -737,6 +852,11 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 });
                 if let Err(e) = gate {
                     release(st, &t.id, &head, "done");
+                    // A Claude web session that pushed again since its review isn't stuck: its new
+                    // head is read on the next poll and reviewed in turn.
+                    if super::claude_cloud::applies(t) && matches!(super::cloud::remote_head(st, &st.store.project(&t.project_id)?, t).await, Ok(Some(h)) if h != head) {
+                        return Ok(());
+                    }
                     return escalate(st, sink, t, &head, &format!("it passed review but its completion gate failed: {e:#}")).await;
                 }
                 if let Err(e) = super::mark_done(st, sink, &t.id).await {
@@ -1052,7 +1172,8 @@ pub(crate) fn correction_route(st: &AppState, t: &Thread) -> Result<()> {
     let check = || -> Result<()> {
         let account = st.store.account(t.account_id.as_deref().context("Missing account")?)?;
         let choice = crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&t.project_id), Some(&t.id), t.model.as_deref(), None)?;
-        if t.cloud {
+        // Codex cloud keeps its launch's model evidence; a Claude web session has none.
+        if codex_cloud(t) {
             crate::orchestration::events::cloud_model(&st.store, t, choice)?;
         }
         Ok(())
@@ -1067,15 +1188,12 @@ pub(crate) fn correction_route(st: &AppState, t: &Thread) -> Result<()> {
 }
 
 /// Codex accounts for `count` cloud reviewers of `author`, or why the review can't run in the
-/// cloud. Cloud reviews need cloud first on, a Codex cloud author (its commit is already on
-/// GitHub), and Codex accounts that independence rules allow: never the author's account when
+/// cloud. Cloud reviews need cloud first on, a cloud author (its commit is already on GitHub) or
+/// local work Council can push, and Codex accounts that independence rules allow: never the author's account when
 /// another exists (always for critical work), and not at all when policy requires another provider.
 pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Project, author: &Thread, count: usize, used: &[String]) -> std::result::Result<Vec<Account>, String> {
     if !st.settings().cloud_first {
         return Err("cloud first is off".into());
-    }
-    if author.cloud && author.backend != "codex" {
-        return Err("Claude cloud work is handed off by hand".into());
     }
     if !author.cloud && author.worktree_path.as_deref().is_none_or(|w| crate::devices::split(w).is_some()) {
         return Err("the work ran on another computer, so Council can't push it for a cloud review".into());
@@ -1084,7 +1202,8 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
         return Err("the project isn't on GitHub".into());
     }
     let require = crate::orchestration::dispatch::review_mode(&st.store, author).map_err(|e| format!("{e:#}"))? == "require";
-    if require {
+    // A Claude cloud author's Codex reviewer is already another provider.
+    if require && !super::claude_cloud::applies(author) {
         return Err("review policy requires a provider other than Codex, and only Codex reviews in the cloud".into());
     }
     let limited: Vec<String> = crate::chats::limits(st).into_iter().filter(|l| l.limited).map(|l| l.account_id).collect();
@@ -1422,8 +1541,8 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
     let Ok(projects) = st.store.projects() else { return };
     for p in projects {
         let Ok(threads) = st.store.threads(Some(&p.id)) else { continue };
-        // Claude cloud workers are visited only for their one-time manual-handoff note; crashed local
-        // workers to be resumed (see `resume_crashed`).
+        // Claude cloud workers are polled on GitHub (see `claude_facts`); crashed local workers to be
+        // resumed (see `resume_crashed`).
         let visit = |t: &Thread| {
             t.status == "idle" || (t.status == "stopped" && is_reviewer(t)) || (super::claude_cloud::applies(t) && t.status == "cloud_pending")
                 || (t.status == "failed" && !t.cloud)

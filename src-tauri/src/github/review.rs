@@ -134,8 +134,12 @@ pub async fn read(st: &AppState, repo: &str, name: &str, args: &Value) -> Result
     let result = match name {
         "github_branch_head" => {
             let Branch { branch } = serde_json::from_value(args.clone())?;
-            let head = branch_head(st, repo, &branch).await?.context("Branch not found")?;
-            json!({"branch": branch, "sha": head})
+            // A branch that isn't pushed yet is an answer, not a failure: workers are polled with this.
+            match branch_head(st, repo, &branch).await? {
+                Some(head) => json!({"branch": branch, "sha": head, "exists": true}),
+                None => json!({"branch": branch, "sha": null, "exists": false,
+                    "note": "No such branch on GitHub (not pushed yet, or a different name). Check the name; a review needs an existing branch."}),
+            }
         }
         "github_compare" => {
             let Compare { base, head, page } = serde_json::from_value(args.clone())?;

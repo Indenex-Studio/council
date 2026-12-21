@@ -130,6 +130,7 @@ elif a[0]=='api':
     assert a[1].startswith((f'repos/{configured}/', f'repos/{canonical}/'))
     if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))
     elif '/compare/' in a[1]: print((root/'comparison').read_text())
+    elif '/commits/' in a[1]: print((root/'message').read_text() if (root/'message').exists() else 'checkpoint')
     elif (root/'head').exists(): print((root/'head').read_text())
     else: sys.exit('Branch not found')
 elif a==['--help']: print('--cloud [description|session_id|url] --print --strict-mcp-config --setting-sources --output-format')
