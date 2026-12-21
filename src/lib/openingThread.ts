@@ -25,6 +25,11 @@ export class OpeningThread {
 
   record(e: ThreadEvent) {
     if (e.thread_id !== this.id) return;
+    if (e.kind === "process" && e.requeued) {
+      // A refused cloud launch back in the queue: its next run starts again from generation 0.
+      this.resetRun();
+      this.generation = undefined;
+    }
     if (e.generation !== undefined) {
       if (this.generation !== undefined && e.generation < this.generation) return;
       if (this.generation !== undefined && e.generation > this.generation) this.resetRun();

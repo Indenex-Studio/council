@@ -4,6 +4,9 @@
 # Council ships as one signed executable (the web front end is built in), installed into a distrobox
 # by scripts/install.sh. Not an AppImage: its bundled Ubuntu text libraries hang under Bazzite's
 # newer fontconfig and the window stays blank.
+#
+# The tests and the build run side by side, each starting from the compile cache that main.yml keeps
+# warm on every push to main. Only the publish step waits for the tests.
 name: Release
 
 on:
@@ -11,38 +14,26 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  linux:
+  test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: System libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
-            libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev \
-            libssl-dev libxdo-dev file \
-            cmake clang libclang-dev libvulkan-dev glslc \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pulseaudio gstreamer1.0-pipewire
-
-      - uses: actions/setup-node@v4
+      - uses: ./.github/actions/setup
         with:
-          node-version: 22
-          cache: npm
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-
-      - run: npm ci
-
+          cache-key: test
       - name: Unit tests
         run: cd src-tauri && cargo test --lib
+
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: release
 
       - name: Build
         run: npx tauri build --no-bundle
@@ -71,7 +62,24 @@ jobs:
           }, open("out/latest.json", "w"), indent=2)
           PY
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: out
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${{ github.ref_name }}" out/* --title "Council ${{ github.ref_name }}" --notes "See the commits since the last release for what changed."
+        run: gh release create "${{ github.ref_name }}" out/* --repo "${{ github.repository }}" --title "Council ${{ github.ref_name }}" --notes "See the commits since the last release for what changed."

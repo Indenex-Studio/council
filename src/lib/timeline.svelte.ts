@@ -143,6 +143,12 @@ export function observeThreads(cb: Observer) {
   if (!listening) {
     listening = true;
     void onEvent<ThreadEvent>("thread-event", e => {
+      // A cloud launch Codex refused went back to the queue as a fresh, never-run launch
+      // (generation 0). Forget the dead run so the next one's events are not taken as stale.
+      if (e.kind === "process" && e.requeued) {
+        processes.delete(e.thread_id);
+        clearStream(e.thread_id);
+      }
       const last = processes.get(e.thread_id);
       if (last && e.generation !== undefined && e.generation < last.generation) return;
       if (e.kind === "process") {
@@ -317,6 +323,15 @@ export class Timeline<T extends ProjectChat | ThreadView> {
       if (v && "thread" in v) this.view = { ...v, thread: { ...v.thread, pr_url: e.url } };
       this.opening?.record(e);
       if (v && "thread" in v && !v.thread.cloud && !this.opening) void this.metadata();
+      return;
+    }
+    if (e.kind === "process" && e.requeued) {
+      // A refused cloud launch went back to the queue and restarts at generation 0, below the
+      // seat's dead run. Drop that run's state and load the worker afresh.
+      this.recovery.delete(id);
+      delete this.live[id];
+      this.opening?.record(e);
+      this.schedule();
       return;
     }
     const patch = progressPatch(e);

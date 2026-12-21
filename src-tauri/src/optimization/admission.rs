@@ -548,6 +548,35 @@ pub(crate) fn never_launched(st: &AppState, t: &Thread) -> Result<()> {
     Ok(())
 }
 
+/// Codex refused a cloud launch and created nothing (see projects::cloud_rescue), and the worker
+/// is back in the cloud queue as a fresh launch. Return its durable entry to the queue too: the
+/// attempt ended without effects (WorkerDied) and its owner authorizes a fresh one (RetryCleared).
+/// Retry limits and every host gate still apply to the new attempt.
+pub(crate) fn retry_refused(st: &AppState, t: &Thread) -> Result<()> {
+    if st.settings().heartbeat_minutes == 0 {
+        return Ok(());
+    }
+    let mut c = st.store.conn();
+    let installed: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='optimization_work_queue')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !installed {
+        return Ok(());
+    }
+    let Some(entry) = queue::lookup(&c, &t.project_id, &t.id)? else {
+        return Ok(());
+    };
+    if entry.phase == Phase::Queued {
+        return Ok(());
+    }
+    let attempt = entry.attempt();
+    queue::reconcile(&mut c, &attempt, Observation::WorkerDied)?;
+    queue::reconcile(&mut c, &attempt, Observation::RetryCleared)?;
+    Ok(())
+}
+
 /// Release reservations left by workers that older versions deleted. Runs
 /// before every admission pass, not only on a heartbeat.
 pub(crate) fn repair(st: &AppState) -> Result<()> {
