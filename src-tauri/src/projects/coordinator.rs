@@ -422,7 +422,7 @@ pub(crate) fn idle_chain(st: &AppState, project_id: &str, now: i64) -> Option<St
     }
     let threads = st.store.threads(Some(project_id)).ok()?;
     let working = threads.iter().any(|t| {
-        t.kind == "worker" && (status::RUNNING.contains(&t.status.as_str()) || t.status == "queued" || t.started_at.is_some_and(|at| at >= since))
+        t.kind == "worker" && (status::RUNNING.contains(&t.status.as_str()) || matches!(t.status.as_str(), "queued" | "cloud_pending") || t.started_at.is_some_and(|at| at >= since))
     });
     (!working).then(|| format!(
         "[Council] {fired} of your follow-ups came due in the last {} hours while no worker in this project ran or started. \
@@ -1330,7 +1330,7 @@ mod tests {
         f.st.store.conn().execute("UPDATE threads SET status = 'idle' WHERE id = ?1", rusqlite::params![f.worker.id]).unwrap();
         assert!(idle_chain(&f.st, &f.project, now).is_none(), "five is under the threshold");
         fire(1);
-        for busy in ["working", "queued"] {
+        for busy in ["working", "queued", "cloud_pending"] {
             f.st.store.conn().execute("UPDATE threads SET status = ?1 WHERE id = ?2", rusqlite::params![busy, f.worker.id]).unwrap();
             assert!(idle_chain(&f.st, &f.project, now).is_none(), "a {busy} worker");
         }
