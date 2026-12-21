@@ -382,6 +382,10 @@ pub(crate) fn hold_plain(st: &AppState, project_id: &str, text: String) {
 
 /// Hold a due follow-up. It stays pending (unfired) until the coordinator takes the note.
 pub(crate) fn hold_followup(st: &AppState, f: &crate::store::Followup) {
+    // Read as due before another path delivered it (a tool result, the other heartbeat path).
+    if !st.store.followup_pending(&f.id).unwrap_or(true) {
+        return;
+    }
     let text = format!("[Council] Follow-up you scheduled is due: {}", f.note);
     hold(st, &f.project_id, PendingNote { text, request: None, followup: Some(f.id.clone()), seq: None });
 }

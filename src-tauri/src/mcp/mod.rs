@@ -126,10 +126,10 @@ pub async fn handle_line(st: &Arc<AppState>, line: &str) -> Value {
                 Err(e) => (format!("{e:#}"), true),
             };
             // A coordinator in a long turn gets its due follow-ups and notes now, not at its end.
+            // First, so a CLI that shortens long tool output never cuts them off.
             if grant.owner == Owner::Coordinator {
                 if let Some(notes) = crate::projects::coordinator::take_for_tool(st, &st.sink(), &grant.thread_id) {
-                    text.push_str("\n\n[Council] Updates that arrived while you were working:\n");
-                    text.push_str(&notes);
+                    text = format!("[Council] Updates that arrived while you were working:\n{notes}\n\n[Tool result]\n{text}");
                 }
             }
             json!({"content": [{"type": "text", "text": text}], "isError": failed})

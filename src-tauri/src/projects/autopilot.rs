@@ -417,8 +417,12 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
         }
         return wait();
     }
+    // A commit message never changes: read it until the head is marked, quiet or under review.
+    let handled = history(st, &t.id)?.iter().any(|c| c.sha == head && (c.action == "quiet" || c.action.starts_with("review:")));
     let marked = if completed_at(st, &t.id, &head, "marked").is_some() {
         true
+    } else if handled {
+        false
     } else {
         let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
         let marked = super::claude_cloud::finished(st, repo, &head, t).await?;
@@ -429,7 +433,7 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
     };
     let seen = completed_at(st, &t.id, &head, "seen").unwrap_or(now);
     let quiet = if promised_finish_marker(st, &t.id) { CLAUDE_QUIET_MARKED_MS } else { CLAUDE_QUIET_MS };
-    if !marked && now - seen < quiet {
+    if !marked && !handled && now - seen < quiet {
         return wait();
     }
     if !marked && claim(st, &t.id, &head, "quiet", None)? {
@@ -848,6 +852,11 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 });
                 if let Err(e) = gate {
                     release(st, &t.id, &head, "done");
+                    // A Claude web session that pushed again since its review isn't stuck: its new
+                    // head is read on the next poll and reviewed in turn.
+                    if super::claude_cloud::applies(t) && matches!(super::cloud::remote_head(st, &st.store.project(&t.project_id)?, t).await, Ok(Some(h)) if h != head) {
+                        return Ok(());
+                    }
                     return escalate(st, sink, t, &head, &format!("it passed review but its completion gate failed: {e:#}")).await;
                 }
                 if let Err(e) = super::mark_done(st, sink, &t.id).await {

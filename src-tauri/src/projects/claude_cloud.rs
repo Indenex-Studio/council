@@ -276,7 +276,9 @@ pub async fn create(
     let task = format!("Council requires {repo} at {base} commit {expected}. Check HEAD before editing. Stop on mismatch. Push only the assigned branch, never open a PR. {}\n{brief}", finish_rule(t));
     // From here on the session has been asked to mark its finish, so silence is no longer the
     // only evidence of completion (see autopilot::claude_facts).
-    super::autopilot::promise_finish_marker(st, &t.id)?;
+    if let Err(e) = super::autopilot::promise_finish_marker(st, &t.id) {
+        eprintln!("council: couldn't record the finish-trailer request for thread {}: {e:#}", t.number);
+    }
     Client {
         program: &program,
         account,

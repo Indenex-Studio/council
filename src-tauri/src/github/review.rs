@@ -138,7 +138,7 @@ pub async fn read(st: &AppState, repo: &str, name: &str, args: &Value) -> Result
             match branch_head(st, repo, &branch).await? {
                 Some(head) => json!({"branch": branch, "sha": head, "exists": true}),
                 None => json!({"branch": branch, "sha": null, "exists": false,
-                    "note": "No such branch on GitHub (not pushed yet, or a different name). Nothing to review."}),
+                    "note": "No such branch on GitHub (not pushed yet, or a different name). Check the name; a review needs an existing branch."}),
             }
         }
         "github_compare" => {
