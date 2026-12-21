@@ -1,0 +1,20 @@
+## variant 1: scratch crate per header prose, no lockfile
+[package]
+name = "council-cloud-review-1"
+version = "0.0.0"
+edition = "2021"
+[workspace]
+[lib]
+path = "<scratch>/snap-949e994c7d909ee58bacbc7c451bc8476cfdfaa0/scripts/verification/regressions/cloud_review_1.rs"
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+$ (cd scratch && cargo test --locked --offline -j1 -- --test-threads=1)
+error: cannot create the lock file <scratch>/hdr/cr1-nolock/Cargo.lock because --locked was passed to prevent this
+help: to generate the lock file without accessing the network, remove the --locked flag and use --offline instead.
+exit=101
+## variant 2: same crate plus copy of pinned eligibility-review/Cargo.lock
+error: cannot update the lock file <scratch>/hdr/cr1-lock/Cargo.lock because --locked was passed to prevent this
+help: to generate the lock file without accessing the network, remove the --locked flag and use --offline instead.
+exit=101

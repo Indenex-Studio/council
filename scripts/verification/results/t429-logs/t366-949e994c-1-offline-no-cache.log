@@ -1,0 +1,19 @@
+### 949e994c7d909ee58bacbc7c451bc8476cfdfaa0 cloud_review_1
+path = "<scratch>/snap-949e994c7d909ee58bacbc7c451bc8476cfdfaa0/scripts/verification/regressions/cloud_review_1.rs"
+$ cargo test --manifest-path <scratch>/crate-cloud_review_1/Cargo.toml --locked --offline -j1 -- --test-threads=1
+error: no matching package named `rusqlite` found
+location searched: crates.io index
+required by package `council-offline-review-checks v0.1.0 (<scratch>/crate-cloud_review_1)`
+note: offline mode (via `--offline`) can sometimes cause surprising resolution failures
+help: if this error is too confusing you may wish to retry without `--offline`
+exit=101
+$ rustc --edition 2021 --test cloud_review_1.rs (no externs available)
+      1 <scratch>/snap-949e994c7d909ee58bacbc7c451bc8476cfdfaa0/scripts/verification/regressions/../../../src-tauri/src/optimization/cloud_review.rs:39:5: error[E0432]: unresolved import `rusqlite`: use of unresolved module or unlinked crate `rusqlite`
+      1 <scratch>/snap-949e994c7d909ee58bacbc7c451bc8476cfdfaa0/scripts/verification/regressions/../../../src-tauri/src/optimization/cloud_review.rs:40:5: error[E0432]: unresolved import `sha2`: use of unresolved module or unlinked crate `sha2`
+      1 <scratch>/snap-949e994c7d909ee58bacbc7c451bc8476cfdfaa0/scripts/verification/regressions/../../../src-tauri/src/optimization/cloud_review.rs:42:5: error[E0432]: unresolved import `uuid`: use of unresolved module or unlinked crate `uuid`
+      1 <scratch>/snap-949e994c7d909ee58bacbc7c451bc8476cfdfaa0/scripts/verification/regressions/../../../src-tauri/src/optimization/cloud_review.rs:612:11: error[E0433]: cannot find module or crate `rusqlite` in this scope: use of unresolved module or unlinked crate `rusqlite`
+      1 <scratch>/snap-949e994c7d909ee58bacbc7c451bc8476cfdfaa0/scripts/verification/regressions/../../../src-tauri/src/optimization/cloud_review.rs:613:16: error[E0433]: cannot find module or crate `rusqlite` in this scope: use of unresolved module or unlinked crate `rusqlite`
+      1 <scratch>/snap-949e994c7d909ee58bacbc7c451bc8476cfdfaa0/scripts/verification/regressions/cloud_review_1.rs:24:5: error[E0432]: unresolved import `rusqlite`: use of unresolved module or unlinked crate `rusqlite`
+      1 <scratch>/snap-949e994c7d909ee58bacbc7c451bc8476cfdfaa0/scripts/verification/regressions/cloud_review_1.rs:26:5: error[E0432]: unresolved import `uuid`: use of unresolved module or unlinked crate `uuid`
+      1 error: aborting due to 7 previous errors
+exit=1

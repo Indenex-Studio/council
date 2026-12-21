@@ -1,0 +1,106 @@
+$ cargo fetch --locked --manifest-path crate-cloud_review_1/Cargo.toml
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded wasm-bindgen-macro-support v0.2.130
+  Downloaded wasm-bindgen-macro v0.2.130
+  Downloaded cfg-if v1.0.5
+  Downloaded futures-core v0.3.34
+  Downloaded itoa v1.0.19
+  Downloaded futures-task v0.3.34
+  Downloaded block-buffer v0.10.4
+  Downloaded generic-array v0.14.7
+  Downloaded cpufeatures v0.2.17
+  Downloaded fallible-streaming-iterator v0.1.9
+  Downloaded version_check v0.9.5
+  Downloaded wasm-bindgen-shared v0.2.130
+  Downloaded crypto-common v0.1.7
+  Downloaded sha2 v0.10.9
+  Downloaded digest v0.10.7
+  Downloaded pkg-config v0.3.34
+  Downloaded shlex v2.0.1
+  Downloaded rustversion v1.0.23
+  Downloaded quote v1.0.47
+  Downloaded slab v0.4.12
+  Downloaded foldhash v0.1.5
+  Downloaded hashlink v0.10.0
+  Downloaded fallible-iterator v0.3.0
+  Downloaded zmij v1.0.23
+  Downloaded pin-project-lite v0.2.19
+  Downloaded unicode-ident v1.0.27
+  Downloaded smallvec v1.16.6
+  Downloaded bitflags v2.13.2
+  Downloaded serde_derive v1.0.230
+  Downloaded getrandom v0.4.4
+  Downloaded r-efi v7.2.0
+  Downloaded serde_core v1.0.230
+  Downloaded find-msvc-tools v0.1.18
+  Downloaded uuid v1.29.3
+  Downloaded proc-macro2 v1.0.107
+  Downloaded wasm-bindgen v0.2.130
+  Downloaded serde v1.0.230
+  Downloaded memchr v2.8.4
+  Downloaded bumpalo v3.20.4
+  Downloaded typenum v1.20.1
+  Downloaded hashbrown v0.15.5
+  Downloaded futures-util v0.3.34
+  Downloaded serde_json v1.0.157
+  Downloaded js-sys v0.3.107
+  Downloaded rusqlite v0.37.0
+  Downloaded cc v1.14.0
+  Downloaded vcpkg v0.2.15
+  Downloaded syn v3.0.10
+  Downloaded libc v0.2.191
+  Downloaded libsqlite3-sys v0.35.0
+exit=0
+50
+bitflags-2.13.2.crate
+block-buffer-0.10.4.crate
+bumpalo-3.20.4.crate
+cc-1.14.0.crate
+cfg-if-1.0.5.crate
+cpufeatures-0.2.17.crate
+crypto-common-0.1.7.crate
+digest-0.10.7.crate
+fallible-iterator-0.3.0.crate
+fallible-streaming-iterator-0.1.9.crate
+find-msvc-tools-0.1.18.crate
+foldhash-0.1.5.crate
+futures-core-0.3.34.crate
+futures-task-0.3.34.crate
+futures-util-0.3.34.crate
+generic-array-0.14.7.crate
+getrandom-0.4.4.crate
+hashbrown-0.15.5.crate
+hashlink-0.10.0.crate
+itoa-1.0.19.crate
+js-sys-0.3.107.crate
+libc-0.2.191.crate
+libsqlite3-sys-0.35.0.crate
+memchr-2.8.4.crate
+pin-project-lite-0.2.19.crate
+pkg-config-0.3.34.crate
+proc-macro2-1.0.107.crate
+quote-1.0.47.crate
+r-efi-7.2.0.crate
+rusqlite-0.37.0.crate
+rustversion-1.0.23.crate
+serde-1.0.230.crate
+serde_core-1.0.230.crate
+serde_derive-1.0.230.crate
+serde_json-1.0.157.crate
+sha2-0.10.9.crate
+shlex-2.0.1.crate
+slab-0.4.12.crate
+smallvec-1.16.6.crate
+syn-3.0.10.crate
+typenum-1.20.1.crate
+unicode-ident-1.0.27.crate
+uuid-1.29.3.crate
+vcpkg-0.2.15.crate
+version_check-0.9.5.crate
+wasm-bindgen-0.2.130.crate
+wasm-bindgen-macro-0.2.130.crate
+wasm-bindgen-macro-support-0.2.130.crate
+wasm-bindgen-shared-0.2.130.crate
+zmij-1.0.23.crate
+lock-unchanged

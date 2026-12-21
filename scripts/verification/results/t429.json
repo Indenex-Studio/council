@@ -1,5 +1,5 @@
 {
- "schema": "council.verification.report/1",
+ "schema": "council.verification.report/2",
  "task": "T429",
  "issue": "Hearthwood #5813",
  "scope": "test-only independent execution of delivered regression branches; no review verdict",
@@ -15,15 +15,8 @@
  "classifications": {
   "verified_pass": "compiled and ran; all tests ok",
   "unavailable_tooling": "could not run because a prerequisite was absent from the environment",
-  "execution_failure": "command as documented failed before any test ran, with prerequisites present"
- },
- "dependency_fetch": {
-  "note": "initial environment had no Cargo registry cache; user approved one fetch after the first offline attempts",
-  "command": "cargo fetch --locked --manifest-path <scratch>/Cargo.toml",
-  "exit_code": 0,
-  "crates_downloaded": 50,
-  "lockfile_unchanged": true,
-  "subsequent_runs_offline": true
+  "execution_failure": "command as documented failed before any test ran, with prerequisites present",
+  "nonconforming_pass": "compiled and ran with all tests ok, but only after dependencies were downloaded in this session; violates the task's pre-existing-cache requirement and is supplementary evidence only, not offline execution evidence"
  },
  "compilation_reuse": "the two pinned-manifest runs shared one target directory (identical manifest dependencies and lockfile); header-command runs used separate fresh target directories",
  "results": [
@@ -76,7 +69,13 @@
      "tests_executed": 0,
      "missing_prerequisites": [
       "populated Cargo registry cache for the 50 packages in scripts/verification/eligibility-review/Cargo.lock"
-     ]
+     ],
+     "conforms_to_offline_requirement": true,
+     "log": {
+      "path": "scripts/verification/results/t429-logs/t366-949e994c-1-offline-no-cache.log",
+      "sha256": "ec0ef915e2b184db30bf37262a87ed9e28de31ee8969dfd17b980c2c9a6c76fb",
+      "lines": 19
+     }
     },
     {
      "phase": "1-offline-no-cache",
@@ -88,11 +87,17 @@
      "tests_executed": 0,
      "missing_prerequisites": [
       "populated Cargo registry cache for the 50 packages in scripts/verification/eligibility-review/Cargo.lock"
-     ]
+     ],
+     "conforms_to_offline_requirement": true,
+     "log": {
+      "path": "scripts/verification/results/t429-logs/t366-949e994c-1-offline-no-cache.log",
+      "sha256": "ec0ef915e2b184db30bf37262a87ed9e28de31ee8969dfd17b980c2c9a6c76fb",
+      "lines": 19
+     }
     },
     {
      "phase": "2-offline-after-fetch",
-     "classification": "verified_pass",
+     "classification": "nonconforming_pass",
      "setup": "scratch crate = scripts/verification/eligibility-review/Cargo.toml and Cargo.lock from the same SHA, unchanged except [lib] path set to the regression file inside a git-archive export of the SHA; scratch CARGO_HOME; CARGO_NET_OFFLINE=true",
      "command": "cargo test --manifest-path <scratch>/Cargo.toml --locked --offline -j1 -- --test-threads=1",
      "exit_code": 0,
@@ -142,6 +147,13 @@
         ]
        }
       }
+     },
+     "conforms_to_offline_requirement": false,
+     "depends_on_downloaded_crates": true,
+     "log": {
+      "path": "scripts/verification/results/t429-logs/t366-949e994c-2-after-fetch-nonconforming.log",
+      "sha256": "fdad8e0866eef91a1ba0f6ca0ba8cf0efe52d20e1322bbe1fd454d24d7abc82f",
+      "lines": 73
      }
     },
     {
@@ -154,7 +166,14 @@
      "tests_executed": 0,
      "missing_prerequisites": [
       "a Cargo.lock matching the header-described manifest; the header supplies none"
-     ]
+     ],
+     "conforms_to_offline_requirement": false,
+     "depends_on_downloaded_crates": true,
+     "log": {
+      "path": "scripts/verification/results/t429-logs/t366-949e994c-3-header-command-nonconforming.log",
+      "sha256": "52d7611275751e410293dffba0ff7e1f6acca93bc1b78a239960d672a7863b91",
+      "lines": 20
+     }
     },
     {
      "phase": "3-header-command-as-written",
@@ -166,9 +185,37 @@
      "tests_executed": 0,
      "missing_prerequisites": [
       "a Cargo.lock matching the header-described manifest; the pinned lockfile also contains serde_json, which that manifest does not declare"
-     ]
+     ],
+     "conforms_to_offline_requirement": false,
+     "depends_on_downloaded_crates": true,
+     "log": {
+      "path": "scripts/verification/results/t429-logs/t366-949e994c-3-header-command-nonconforming.log",
+      "sha256": "52d7611275751e410293dffba0ff7e1f6acca93bc1b78a239960d672a7863b91",
+      "lines": 20
+     }
     }
-   ]
+   ],
+   "outcome_under_task_constraints": {
+    "classification": "unavailable_tooling",
+    "executed": false,
+    "tests_run": 0,
+    "passed": null,
+    "failed": null,
+    "exit_codes": [
+     101,
+     1
+    ],
+    "missing_prerequisites": [
+     "populated Cargo registry cache for the 50 packages in scripts/verification/eligibility-review/Cargo.lock"
+    ]
+   },
+   "supplementary_nonconforming_outcome": {
+    "classification": "nonconforming_pass",
+    "passed": 26,
+    "failed": 0,
+    "ignored": 0,
+    "not_valid_as_offline_evidence": true
+   }
   },
   {
    "task": "T367",
@@ -224,7 +271,13 @@
      "tests_executed": 0,
      "missing_prerequisites": [
       "populated Cargo registry cache for the 50 packages in scripts/verification/eligibility-review/Cargo.lock"
-     ]
+     ],
+     "conforms_to_offline_requirement": true,
+     "log": {
+      "path": "scripts/verification/results/t429-logs/t367-05356005-1-offline-no-cache.log",
+      "sha256": "a567d24e968f02ba6779c0357053a928b8d4fc2aee9c61f9901d3427662d09a0",
+      "lines": 18
+     }
     },
     {
      "phase": "1-offline-no-cache",
@@ -236,11 +289,17 @@
      "tests_executed": 0,
      "missing_prerequisites": [
       "populated Cargo registry cache for the 50 packages in scripts/verification/eligibility-review/Cargo.lock"
-     ]
+     ],
+     "conforms_to_offline_requirement": true,
+     "log": {
+      "path": "scripts/verification/results/t429-logs/t367-05356005-1-offline-no-cache.log",
+      "sha256": "a567d24e968f02ba6779c0357053a928b8d4fc2aee9c61f9901d3427662d09a0",
+      "lines": 18
+     }
     },
     {
      "phase": "2-offline-after-fetch",
-     "classification": "verified_pass",
+     "classification": "nonconforming_pass",
      "setup": "scratch crate = scripts/verification/eligibility-review/Cargo.toml and Cargo.lock from the same SHA, unchanged except [lib] path set to the regression file inside a git-archive export of the SHA; scratch CARGO_HOME; CARGO_NET_OFFLINE=true",
      "command": "cargo test --manifest-path <scratch>/Cargo.toml --locked --offline -j1 -- --test-threads=1",
      "exit_code": 0,
@@ -320,11 +379,18 @@
         ]
        }
       }
+     },
+     "conforms_to_offline_requirement": false,
+     "depends_on_downloaded_crates": true,
+     "log": {
+      "path": "scripts/verification/results/t429-logs/t367-05356005-2-after-fetch-nonconforming.log",
+      "sha256": "f16d0229c9b3622c7902ff58e31c0777cf4eb8426567d1a03fc37f5a8def3c7d",
+      "lines": 67
      }
     },
     {
      "phase": "3-header-command-as-written",
-     "classification": "verified_pass",
+     "classification": "nonconforming_pass",
      "setup": "fenced sh block from the file header run verbatim with a git-archive export of the SHA as working directory; environment overrides: scratch CARGO_HOME, CARGO_NET_OFFLINE=true, TMPDIR, and CARGO_TARGET_DIR (header keeps build outputs in the scratch directory)",
      "command": "cargo test --manifest-path \"$scratch/Cargo.toml\" --offline -j1 --test eligibility_6 -- --test-threads=1",
      "exit_code": 0,
@@ -404,20 +470,97 @@
         ]
        }
       }
+     },
+     "conforms_to_offline_requirement": false,
+     "depends_on_downloaded_crates": true,
+     "log": {
+      "path": "scripts/verification/results/t429-logs/t367-05356005-3-header-command-nonconforming.log",
+      "sha256": "05b2ff72de1412943bb6984091ba8767549502ea1d9d872810d244cd5ddc5952",
+      "lines": 74
      }
     }
-   ]
+   ],
+   "outcome_under_task_constraints": {
+    "classification": "unavailable_tooling",
+    "executed": false,
+    "tests_run": 0,
+    "passed": null,
+    "failed": null,
+    "exit_codes": [
+     101,
+     1
+    ],
+    "missing_prerequisites": [
+     "populated Cargo registry cache for the 50 packages in scripts/verification/eligibility-review/Cargo.lock"
+    ]
+   },
+   "supplementary_nonconforming_outcome": {
+    "classification": "nonconforming_pass",
+    "passed": 51,
+    "failed": 0,
+    "ignored": 0,
+    "not_valid_as_offline_evidence": true
+   }
   }
  ],
  "gaps": [
+  "offline execution requirement not met: no pre-existing dependency cache; under the task constraints neither regression was executed",
+  "all recorded passes depend on crates downloaded in this session and are non-conforming",
+  "the rustc portion of each 1-offline-no-cache log was captured already filtered to error lines with counts; the full compiler output was not kept",
   "T366 header run recipe is not reproducible as written: --locked fails without a matching lockfile; tests pass only with the pinned eligibility-review manifest",
   "T367 header script omits --locked; Cargo rewrote the scratch lockfile copy from 51 to 22 packages (serde_json and sha2 versions unchanged)",
   "T367 header run deviated from the header by redirecting CARGO_TARGET_DIR",
-  "dependency crates were fetched from crates.io once in this session rather than taken from a pre-existing cache",
   "commit signatures not verified: no allowed-signers file configured",
   "rustfmt --check exits 1 for each regression file together with its included modules (parses; formatting differences not localised)",
   "imported module tests ran against module snapshots that are byte-identical to base main; they are not new coverage",
   "results are from single runs on one host; no repeat runs",
-  "raw logs are session-local and not included"
- ]
+  "logs are path-redacted copies (scratch location replaced by <scratch>, trailing whitespace stripped); otherwise as captured"
+ ],
+ "revision": {
+  "supersedes_report_at_commit": "035fe1ace6a1de4fd7225eb237a2007caf33b240",
+  "reason": "independent review failed revision 1: dependencies were downloaded although the task required pre-existing cached dependencies, and per-SHA logs were omitted",
+  "changes": [
+   "per-SHA outcome under the task constraints is now stated explicitly as not executed (unavailable tooling)",
+   "runs that depended on downloaded crates are retained but marked non-conforming and excluded from the conforming outcome",
+   "path-redacted per-SHA logs added",
+   "no experiment was rerun and nothing further was downloaded"
+  ]
+ },
+ "offline_requirement": {
+  "required": "offline execution with pre-existing cached tools and dependencies; no installs",
+  "met": false,
+  "pre_existing_state": {
+   "cargo": "present",
+   "rustc": "present",
+   "c_toolchain": "present",
+   "cargo_registry_cache": "absent",
+   "vendored_crates": "absent",
+   "prebuilt_dependency_artifacts": "absent"
+  },
+  "missing_prerequisites": [
+   "populated Cargo registry cache for the 50 packages in scripts/verification/eligibility-review/Cargo.lock",
+   "or prebuilt rlibs for rusqlite 0.37.0 (bundled), serde_json 1.0.157, sha2 0.10.9, uuid 1.29.3 and their transitive dependencies"
+  ],
+  "conforming_outcome": "neither regression was executed; both offline attempts per SHA failed at dependency resolution before compiling any test",
+  "deviation": {
+   "what": "50 crates were downloaded from crates.io with cargo fetch --locked into a scratch Cargo home after the conforming attempts failed",
+   "authorisation": "approved interactively in the session, but outside the task's offline constraint",
+   "effect": "all later runs are non-conforming; the cache they used did not pre-exist",
+   "cannot_be_undone": "a pre-existing-cache run cannot be produced from this environment"
+  }
+ },
+ "nonconforming_dependency_fetch": {
+  "note": "initial environment had no Cargo registry cache; user approved one fetch after the first offline attempts",
+  "command": "cargo fetch --locked --manifest-path <scratch>/Cargo.toml",
+  "exit_code": 0,
+  "crates_downloaded": 50,
+  "lockfile_unchanged": true,
+  "subsequent_runs_offline": true,
+  "conforms_to_offline_requirement": false,
+  "log": {
+   "path": "scripts/verification/results/t429-logs/shared-2-dependency-fetch-nonconforming.log",
+   "sha256": "b18c96aaf7a1c184fdf65a3875fe5d594b74b64b9329533044ea424bc7aa6336",
+   "lines": 106
+  }
+ }
 }

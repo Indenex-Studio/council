@@ -1,0 +1,18 @@
+### 05356005d669e6a8ce6201c4f5373785651cece0 eligibility_6
+path = "<scratch>/snap-05356005d669e6a8ce6201c4f5373785651cece0/scripts/verification/regressions/eligibility_6.rs"
+$ cargo test --manifest-path <scratch>/crate-eligibility_6/Cargo.toml --locked --offline -j1 -- --test-threads=1
+error: no matching package named `rusqlite` found
+location searched: crates.io index
+required by package `council-offline-review-checks v0.1.0 (<scratch>/crate-eligibility_6)`
+note: offline mode (via `--offline`) can sometimes cause surprising resolution failures
+help: if this error is too confusing you may wish to retry without `--offline`
+exit=101
+$ rustc --edition 2021 --test eligibility_6.rs (no externs available)
+      1 <scratch>/snap-05356005d669e6a8ce6201c4f5373785651cece0/scripts/verification/regressions/../../../src-tauri/src/optimization/evidence.rs:1210:24: error[E0433]: cannot find module or crate `serde_json` in this scope: use of unresolved module or unlinked crate `serde_json`
+      1 <scratch>/snap-05356005d669e6a8ce6201c4f5373785651cece0/scripts/verification/regressions/../../../src-tauri/src/optimization/evidence.rs:1799:32: error[E0433]: cannot find module or crate `serde_json` in this scope: use of unresolved module or unlinked crate `serde_json`
+      1 <scratch>/snap-05356005d669e6a8ce6201c4f5373785651cece0/scripts/verification/regressions/../../../src-tauri/src/optimization/evidence.rs:295:24: error[E0433]: cannot find module or crate `serde_json` in this scope: use of unresolved module or unlinked crate `serde_json`
+      1 <scratch>/snap-05356005d669e6a8ce6201c4f5373785651cece0/scripts/verification/regressions/../../../src-tauri/src/optimization/evidence.rs:6:5: error[E0432]: unresolved import `serde_json`: use of unresolved module or unlinked crate `serde_json`
+      1 <scratch>/snap-05356005d669e6a8ce6201c4f5373785651cece0/scripts/verification/regressions/../../../src-tauri/src/optimization/evidence.rs:7:5: error[E0432]: unresolved import `sha2`: use of unresolved module or unlinked crate `sha2`
+      1 <scratch>/snap-05356005d669e6a8ce6201c4f5373785651cece0/scripts/verification/regressions/eligibility_6.rs:44:5: error[E0432]: unresolved import `serde_json`: use of unresolved module or unlinked crate `serde_json`
+      1 error: aborting due to 6 previous errors
+exit=1

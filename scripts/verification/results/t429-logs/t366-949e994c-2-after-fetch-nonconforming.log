@@ -1,0 +1,73 @@
+$ cargo test --manifest-path <scratch>/crate-cloud_review_1/Cargo.toml --locked --offline -j1 -- --test-threads=1
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+   Compiling typenum v1.20.1
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.18
+   Compiling cc v1.14.0
+   Compiling pkg-config v0.3.34
+   Compiling libc v0.2.191
+   Compiling vcpkg v0.2.15
+   Compiling libsqlite3-sys v0.35.0
+   Compiling getrandom v0.4.4
+   Compiling zmij v1.0.23
+   Compiling cfg-if v1.0.5
+   Compiling serde_core v1.0.230
+   Compiling foldhash v0.1.5
+   Compiling hashbrown v0.15.5
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling serde_json v1.0.157
+   Compiling digest v0.10.7
+   Compiling hashlink v0.10.0
+   Compiling memchr v2.8.4
+   Compiling itoa v1.0.19
+   Compiling smallvec v1.16.6
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling cpufeatures v0.2.17
+   Compiling bitflags v2.13.2
+   Compiling fallible-iterator v0.3.0
+   Compiling rusqlite v0.37.0
+   Compiling sha2 v0.10.9
+   Compiling uuid v1.29.3
+   Compiling council-offline-review-checks v0.1.0 (<scratch>/crate-cloud_review_1)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 16.78s
+     Running unittests <scratch>/snap-949e994c7d909ee58bacbc7c451bc8476cfdfaa0/scripts/verification/regressions/cloud_review_1.rs (target/debug/deps/council_offline_review_checks-7a9fa0b3c934c637)
+
+running 26 tests
+test advisory_completion_never_produces_a_proposal_without_identity ... ok
+test cloud_review::tests::advisory_cannot_supply_a_verdict_even_with_a_live_handoff ... ok
+test cloud_review::tests::concurrent_replay_has_only_one_winner ... ok
+test cloud_review::tests::conflicting_or_malformed_replacement_never_exposes_an_older_pass ... ok
+test cloud_review::tests::delayed_evidence_cannot_restart_or_replace_a_run ... ok
+test cloud_review::tests::exact_evidence_at_receipt_and_again_at_proposal ... ok
+test cloud_review::tests::head_change_racing_delivery_cannot_survive_a_rewind ... ok
+test cloud_review::tests::journal_commit_failure_quarantines_and_never_calls_the_observer ... ok
+test cloud_review::tests::journal_duplicate_and_failed_delivery_consume_only_once ... ok
+test cloud_review::tests::journal_failed_stop_requires_redelivery_before_new_work ... ok
+test cloud_review::tests::journal_missing_storage_or_changed_fence_never_yields_a_proposal ... ok
+test cloud_review::tests::journal_restart_retires_preparation_issued_and_received ... ok
+test cloud_review::tests::journal_rewind_needs_a_new_head_generation_and_the_exact_plan ... ok
+test cloud_review::tests::journal_stop_is_scoped_to_run_session_and_generation_after_restart ... ok
+test cloud_review::tests::lost_observation_expiry_or_invalid_reassignment_retires_results ... ok
+test cloud_review::tests::pass_and_failure_map_once_to_the_target_worker_and_inspected_head ... ok
+test cloud_review::tests::rejects_ambiguous_targets_and_unverified_artifacts ... ok
+test cloud_review::tests::rejects_self_review_aliases_and_ineligible_assignments ... ok
+test cloud_review::tests::sender_is_independent_of_an_exact_echo ... ok
+test cloud_review::tests::stop_before_or_after_receipt_fences_both_runs_but_ignores_old_stop ... ok
+test cloud_review::tests::superseded_nonce_cannot_deliver_or_consume_the_next_result ... ok
+test completion_with_missing_or_changed_live_identity_retires_the_handoff ... ok
+test issue_without_the_exact_reserved_identity_yields_no_handoff ... ok
+test missing_or_ambiguous_identity_never_reserves_a_review ... ok
+test stop_with_unidentifiable_run_does_not_retire_or_fence_anything ... ok
+test unrecognised_nonce_neither_consumes_nor_retires_the_real_handoff ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+   Doc-tests council_offline_review_checks
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+exit=0 wall=17s
