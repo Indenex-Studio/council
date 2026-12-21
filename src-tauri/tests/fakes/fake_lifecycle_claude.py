@@ -93,8 +93,11 @@ while True:
     crashed = os.path.join(control, "crashed." + os.getcwd().replace(os.sep, "_"))
     crashy = os.path.join(control, "crashy." + os.getcwd().replace(os.sep, "_"))
     if "Independently review" in text:
-        with open(os.path.join(control, f"ready.{os.getpid()}"), "w") as f:
+        # Written whole, then renamed: the test must never read half a task.
+        partial = os.path.join(control, f"partial.{os.getpid()}")
+        with open(partial, "w") as f:
             f.write(text)
+        os.replace(partial, os.path.join(control, f"ready.{os.getpid()}"))
         release = os.path.join(control, f"release.{os.getpid()}")
         crash = os.path.join(control, f"crash.{os.getpid()}")
         while not os.path.exists(release):
