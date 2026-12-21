@@ -418,7 +418,9 @@ pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
             c.execute("UPDATE orchestration_models SET body=json_set(body,'$.context_window',?1,'$.context_source',?2) WHERE account=?3 AND model=?4 AND json_extract(body,'$.provider')=?5",params![n,source,account,id,provider])?;
         }
     }
-    if let Some(mut u) = sample {
+    // A worker on another device runs that device's own CLI login (devices.rs), which need not be
+    // the Council account it is filed under: its balance says nothing about this account.
+    if let Some(mut u) = sample.filter(|_| !on_device(&c, id)) {
         u["provider"] = json!(provider);
         u["account_id"] = json!(account);
         u["thread_id"] = json!(id);
@@ -426,6 +428,26 @@ pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
         insert_usage(&c, &account, &u)?;
     }
     Ok(())
+}
+
+/// The thread runs on another computer (Settings → Devices). Seats and unknown ids don't.
+pub(crate) fn on_device(c: &rusqlite::Connection, id: &str) -> bool {
+    c.query_row("SELECT worktree_path FROM threads WHERE id=?1", [id], |r| r.get::<_, Option<String>>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+        .is_some_and(|w| crate::devices::split(&w).is_some())
+}
+
+/// Forget balances that device workers recorded before Council stopped reading them: they
+/// described the device's own login, not the account (an exhausted one blocked launches for days).
+pub(crate) fn forget_device_usage(c: &rusqlite::Connection) -> Result<usize> {
+    Ok(c.execute(
+        "DELETE FROM orchestration_usage WHERE json_extract(body,'$.thread_id') IN
+            (SELECT id FROM threads WHERE worktree_path LIKE '@%:%')",
+        [],
+    )?)
 }
 
 pub fn limits(store: &Store, account: &str, r: &Value) -> Result<()> {

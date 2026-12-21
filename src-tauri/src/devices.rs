@@ -4,7 +4,8 @@
 //! Council reaches a device over SSH (Tailscale SSH, or any SSH that logs in without a prompt) and
 //! only ever runs the fixed command `council node` there (see node.rs): the request is a JSON line
 //! on stdin, never a shell string. A worker on a device runs its CLI there, in a worktree of that
-//! device's checkout of the repo, signed in with that device's CLI accounts; its stdio comes back
+//! device's checkout of the repo, with the account's config folder mapped to that device's home
+//! (check_account refuses a device signed in there as another account); its stdio comes back
 //! over SSH, so the timeline, approvals and the coordinator work as for a local worker. Council's
 //! tools reach this computer through a forwarded socket (`ssh -R`).
 //!
@@ -293,5 +294,127 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
         assert!(a.windows(2).any(|w| w == ["-R", "~/.cache/council/fwd.sock:/run/c.sock"]));
         assert_eq!(&a[a.len() - 3..], ["laptop", "council", "node"]);
+    }
+}
+
+/// The account's config folder as the device should see it: a folder under this computer's home
+/// is the same folder under the device's home (`~/…`, which the device's node expands). None means
+/// the CLI's default folder there: for the default account, and for a folder outside the home,
+/// whose path means nothing on another computer (check_account still verifies the sign-in).
+pub(crate) fn account_folder(account: &crate::backends::Account) -> Option<String> {
+    let folder = account.folder.as_ref()?;
+    let rest = folder.strip_prefix(dirs::home_dir()?).ok()?;
+    (!rest.as_os_str().is_empty()).then(|| format!("~/{}", rest.to_string_lossy()))
+}
+
+/// The file that says who an account's CLI is signed in as, relative to a config folder (or the
+/// default one under `home`).
+fn identity_file(kind: crate::backends::BackendKind, folder: Option<&str>, home: &str) -> String {
+    use crate::backends::BackendKind;
+    let join = |dir: &str, file: &str| format!("{}/{file}", dir.trim_end_matches('/'));
+    match (kind, folder) {
+        (BackendKind::Claude, Some(f)) => join(f, ".claude.json"),
+        (BackendKind::Claude, None) => join(home, ".claude.json"),
+        (BackendKind::Codex, Some(f)) => join(f, "auth.json"),
+        (BackendKind::Codex, None) => join(home, ".codex/auth.json"),
+    }
+}
+
+/// The signed-in account's id in that file: Claude's `oauthAccount.accountUuid`, Codex's
+/// `tokens.account_id`. None when the file isn't a sign-in Council can read.
+pub(crate) fn signed_in_as(kind: crate::backends::BackendKind, bytes: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(bytes).ok()?;
+    let id = match kind {
+        crate::backends::BackendKind::Claude => &v["oauthAccount"]["accountUuid"],
+        crate::backends::BackendKind::Codex => &v["tokens"]["account_id"],
+    };
+    id.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+}
+
+/// A worker on a device runs that device's CLI with the account's config folder. Refuse the
+/// launch unless the device is signed in there as the same account this computer is: otherwise
+/// the work (and its usage) would land on whatever account the device happens to use. When this
+/// computer's own sign-in can't be read there is nothing to compare, and the launch goes ahead.
+pub(crate) async fn check_account(d: &DeviceConfig, account: &crate::backends::Account, home: &std::path::Path) -> Result<()> {
+    let dev = d.clone();
+    check_account_with(d, account, home, move |path| async move {
+        tokio::task::spawn_blocking(move || run_blocking(&dev, &json!({"op": "read_file", "path": path}), Duration::from_secs(30))).await?
+    })
+    .await
+}
+
+async fn check_account_with<F, Fut>(d: &DeviceConfig, account: &crate::backends::Account, home: &std::path::Path, read_there: F) -> Result<()>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    let local_home = home.to_string_lossy().into_owned();
+    let local_folder = account.folder.as_ref().map(|f| f.to_string_lossy().into_owned());
+    let local = identity_file(account.kind, local_folder.as_deref(), &local_home);
+    let Some(want) = std::fs::read(&local).ok().and_then(|b| signed_in_as(account.kind, &b)) else {
+        return Ok(());
+    };
+    let folder = account_folder(account);
+    let there = identity_file(account.kind, folder.as_deref(), "~");
+    let read = read_there(there.clone()).await;
+    let var = account.kind.account_env();
+    let login = match &folder {
+        Some(f) => format!("{var}={f} {} login", account.kind.as_str()),
+        None => format!("{} login (its default folder)", account.kind.as_str()),
+    };
+    let got = match read {
+        Ok(b) => signed_in_as(account.kind, &b),
+        Err(e) => bail!("{} isn't signed in on {} ({there} can't be read: {e:#}). Sign it in there with `{login}`, or run this work elsewhere.", account.name, d.name),
+    };
+    match got {
+        Some(g) if g == want => Ok(()),
+        Some(_) => bail!("On {}, {there} is signed in as a different account than {}, so Council won't start this worker there. Sign {} in on {} with `{login}`, or run this work elsewhere.", d.name, account.name, account.name, d.name),
+        None => bail!("{} isn't signed in on {} ({there} has no sign-in). Sign it in there with `{login}`, or run this work elsewhere.", account.name, d.name),
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use crate::backends::{Account, BackendKind};
+
+    #[test]
+    fn account_folders_map_to_the_device_home() {
+        let home = dirs::home_dir().unwrap();
+        let acct = |folder: Option<PathBuf>| Account { id: "a".into(), kind: BackendKind::Claude, name: "A".into(), folder };
+        assert_eq!(account_folder(&acct(None)), None);
+        assert_eq!(account_folder(&acct(Some(home.join(".claude-new")))).as_deref(), Some("~/.claude-new"));
+        assert_eq!(account_folder(&acct(Some("/srv/claude".into()))), None);
+        assert_eq!(identity_file(BackendKind::Claude, None, "~"), "~/.claude.json");
+        assert_eq!(identity_file(BackendKind::Claude, Some("~/.claude-new/"), "~"), "~/.claude-new/.claude.json");
+        assert_eq!(identity_file(BackendKind::Codex, None, "/home/k"), "/home/k/.codex/auth.json");
+    }
+
+    #[test]
+    fn reads_who_a_cli_is_signed_in_as() {
+        assert_eq!(signed_in_as(BackendKind::Claude, br#"{"oauthAccount":{"accountUuid":"33dbcda7"}}"#).as_deref(), Some("33dbcda7"));
+        assert_eq!(signed_in_as(BackendKind::Claude, br#"{"oauthAccount":{}}"#), None);
+        assert_eq!(signed_in_as(BackendKind::Claude, b"not json"), None);
+        assert_eq!(signed_in_as(BackendKind::Codex, br#"{"tokens":{"account_id":"acc-1"}}"#).as_deref(), Some("acc-1"));
+    }
+
+    /// A device signed in as another account is refused before anything starts there.
+    #[tokio::test]
+    async fn refuses_a_device_signed_in_as_another_account() {
+        let here = tempfile::tempdir().unwrap();
+        std::fs::write(here.path().join(".claude.json"), r#"{"oauthAccount":{"accountUuid":"apple"}}"#).unwrap();
+        let account = Account { id: "a".into(), kind: BackendKind::Claude, name: "Claude-Apple".into(), folder: None };
+        let d = DeviceConfig { name: "laptop".into(), host: "laptop".into(), ..Default::default() };
+        let answer = |body: &'static str| move |path: String| async move {
+            assert_eq!(path, "~/.claude.json");
+            Ok(body.as_bytes().to_vec())
+        };
+        let e = check_account_with(&d, &account, here.path(), answer(r#"{"oauthAccount":{"accountUuid":"lgus"}}"#)).await.unwrap_err().to_string();
+        assert!(e.contains("different account"), "{e}");
+        let e = check_account_with(&d, &account, here.path(), answer("{}")).await.unwrap_err().to_string();
+        assert!(e.contains("isn't signed in"), "{e}");
+        check_account_with(&d, &account, here.path(), answer(r#"{"oauthAccount":{"accountUuid":"apple"}}"#)).await.unwrap();
+        // Nothing to compare with on this computer: the launch isn't held back.
+        check_account_with(&d, &account, &here.path().join("nowhere"), |_| async { anyhow::bail!("unreachable") }).await.unwrap();
     }
 }

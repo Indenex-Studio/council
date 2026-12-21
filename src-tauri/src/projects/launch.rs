@@ -96,11 +96,16 @@ pub(super) async fn prepare(
 fn feature_request(spec: &LaunchSpec) -> Result<serde_json::Value> {
     let checkout = spec.checkout.as_deref().context("Device probe requires a checkout")?;
     ensure!(checkout.local_project.is_none() && checkout.cwd == spec.cwd, "Device checkout changed");
-    Ok(json!({
+    let mut req = json!({
         "op": "run_worker", "program": "codex", "args": ["features", "list"],
         "checkout": checkout, "cwd": spec.cwd,
         "env_remove": ["CODEX_HOME", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]
-    }))
+    });
+    if let Some(folder) = devices::account_folder(&spec.account) {
+        req["env_remove"] = json!(["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]);
+        req["env_set"] = json!([["CODEX_HOME", folder]]);
+    }
+    Ok(req)
 }
 
 pub(super) async fn device_codex_features(spec: &LaunchSpec, device: &DeviceConfig) -> Result<String> {
