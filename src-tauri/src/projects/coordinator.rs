@@ -510,15 +510,20 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
             let released = (was_running || ch.old == "cloud_pending")
                 && !is_running && ch.new != "cloud_pending";
             if released || matches!(ch.new.as_str(), "done" | "failed") {
-                start_queued(st, sink).await;
-            }
-            if released && !t.cloud && super::autopilot::enabled(st) {
-                // A local slot freed: handoff messages (a correction, say) that found every slot
-                // taken try again, each in its own task so none delays the queue or the loop.
-                // The queue pass above goes first; queued work keeps its place.
-                for id in super::autopilot::take_held(st) {
+                let held = if super::autopilot::enabled(st) { super::autopilot::take_held(st) } else { vec![] };
+                if held.is_empty() {
+                    start_queued(st, sink).await;
+                } else {
+                    // A handoff message (a correction, say) that found every slot taken goes first:
+                    // it finishes work already in flight, which releases its dependents sooner.
+                    // Then the queue fills what is left. Off the loop, like other handoffs.
                     let (st, sink) = (st.clone(), sink.clone());
-                    tokio::spawn(async move { super::autopilot::advance(&st, &sink, &id).await });
+                    tokio::spawn(async move {
+                        for id in held {
+                            super::autopilot::advance(&st, &sink, &id).await;
+                        }
+                        start_queued(&st, &sink).await;
+                    });
                 }
             }
             if was_running && ch.new == "idle" && super::autopilot::enabled(st) {

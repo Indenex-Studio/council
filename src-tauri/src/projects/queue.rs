@@ -12,11 +12,21 @@ const PAGES: usize = 8;
 
 /// Startup and slot releases always start with the oldest waiter.
 pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
+    // Council's own waiting turns (corrections, reminders) take freed slots first.
+    super::autopilot::run_waiting(st, sink).await;
+    drain(st, sink, false).await;
+}
+
+/// Only the queue's own pass, without waiting Council turns. For a start that was just put back in
+/// the queue (`start_configured`), whose future can't also contain the autopilot's.
+pub(super) async fn recheck(st: &Arc<AppState>, sink: &Sink) {
     drain(st, sink, false).await;
 }
 
 /// Returns what this pass learned about waiting workers, for diagnostics only.
 pub(super) async fn catch_up(st: &Arc<AppState>, sink: &Sink) -> Option<Pass> {
+    // Also runs (or clears) Council turns left waiting when no release followed.
+    super::autopilot::run_waiting(st, sink).await;
     drain(st, sink, true).await
 }
 
@@ -44,7 +54,7 @@ pub(crate) fn eligible(st: &AppState, t: &Thread) -> bool {
     if t.codex_history_only() {
         return false;
     }
-    if !t.cloud && coordinator::running_workers(st, None) >= st.settings().max_workers as usize {
+    if !t.cloud && coordinator::running_workers(st, None) + super::autopilot::reserved_slots(st) >= st.settings().max_workers as usize {
         return false;
     }
     let Some(account) = t.account_id.as_deref() else {

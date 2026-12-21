@@ -40,7 +40,7 @@ pub struct AppState {
     /// Worker status changes for the supervisor (notes, queue, notifications).
     pub status_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::projects::StatusChange>>>,
     /// Threads whose autonomous handoff message found no free worker slot. Advanced again on
-    /// each local slot release, after that release's queue pass (no priority over queued work).
+    /// the next slot release, ahead of the queue.
     pub(crate) autopilot_held: Mutex<crate::projects::autopilot::Held>,
     /// Notes for each project's coordinator, held until it can take them.
     pub pending_notes: Mutex<HashMap<String, Vec<crate::projects::coordinator::PendingNote>>>,
@@ -50,8 +50,13 @@ pub struct AppState {
     /// Serializes admission. A heartbeat can continue past a page of held workers.
     pub(crate) queue_lock: tokio::sync::Mutex<crate::optimization::admission::Cursor>,
     pub(crate) recovery_after: Mutex<Option<i64>>,
+    /// Workers whose next Council turn (a correction, a commit request, a reminder) waits for a
+    /// free local slot, oldest first. They take the next slots ahead of new work.
+    pub(crate) slot_waiters: Mutex<crate::projects::autopilot::SlotBook>,
     /// Transient scan positions and ready clocks for the heartbeat's diagnostics.
     pub(crate) dispatch_health: Mutex<crate::projects::queue_health::State>,
+    /// Where the next instruction reconcile pass resumes its walk over waiting workers.
+    pub(crate) instruction_cursor: Mutex<String>,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
     pub selftest: Option<String>,
 }
@@ -86,7 +91,9 @@ impl AppState {
             interrupted: Default::default(),
             queue_lock: Default::default(),
             recovery_after: Default::default(),
+            slot_waiters: Default::default(),
             dispatch_health: Default::default(),
+            instruction_cursor: Default::default(),
             selftest: crate::selftest::mode(),
         }
     }

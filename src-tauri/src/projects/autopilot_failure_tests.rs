@@ -368,6 +368,74 @@ async fn a_worker_that_keeps_crashing_is_resumed_a_bounded_number_of_times_then_
     r.assert_everything_kept();
 }
 
+/// Council's own turns respect `max_workers` but go ahead of new work. With both slots taken (a
+/// long-running worker and a reviewer still in its turn), a correction that comes due waits
+/// instead of starting a third process. When the reviewer's slot frees, the correction runs before
+/// work that was spawned while it waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_correction_waits_for_a_slot_and_goes_ahead_of_new_work() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut r = rig(2, 1);
+    let peak = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let (st, peak, stop) = (r.st().clone(), peak.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                // Registered worker processes in a turn. A new thread reads "starting" before its
+                // admission check, so the status alone would count workers that never launched.
+                let ids: Vec<String> = st.workers.lock().await.keys().cloned().collect();
+                let n = ids.iter().filter(|id| st.store.thread(id).is_ok_and(|t| {
+                    t.kind == "worker" && !t.cloud && status::RUNNING.contains(&t.status.as_str())
+                })).count();
+                peak.fetch_max(n, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+    }
+    // One slot stays busy until the test lets it go.
+    let c = r.spawn("Lexer", "Write the lexer. [hang]", &[]).await;
+    let a = r.spawn("Parser", "Implement the parser.", &[]).await;
+    let reviewer = until("the parser's reviewer to start its turn", LIMIT, || {
+        let rv = r.reviewers_of(&a).into_iter().find(|x| x.status == "working")?;
+        let ready = std::fs::read_dir(r.control()).unwrap().flatten().find(|e| {
+            e.file_name().to_string_lossy().starts_with("ready.") && std::fs::read_to_string(e.path()).unwrap_or_default().contains(&rv.task)
+        })?;
+        Some((rv, ready.file_name().to_string_lossy().trim_start_matches("ready.").to_string()))
+    })
+    .await;
+    let (rv, pid) = reviewer;
+
+    // The reviewer fails the work but is still in its turn: both slots are taken.
+    let target = r.st().store.thread(&a).unwrap();
+    let sha = current_head(r.st(), &target).await.unwrap();
+    let grant = Grant { owner: Owner::Worker, project_id: r.project.id.clone(), thread_id: rv.id.clone() };
+    crate::mcp::tools::call(r.st(), &grant, "record_review", &json!({"id": a, "expected_sha": sha, "passed": false, "summary": "Empty input panics in parse()."}))
+        .await
+        .unwrap();
+    until("the correction to wait for a slot", LIMIT, || {
+        r.st().store.items(&a, None).unwrap().iter().any(|i| i.text.contains("Every local worker slot is busy")).then_some(())
+    })
+    .await;
+    assert_eq!(r.status(&a), "idle", "the correction did not start a third process");
+    assert!(!r.actions(&a).contains(&"correct".to_string()), "{:?}", r.actions(&a));
+
+    // New work spawned meanwhile waits behind the correction, even once a slot frees.
+    let d = r.spawn("Docs", "Write the docs.", &[]).await;
+    assert_eq!(r.status(&d), "queued");
+    std::fs::write(r.control().join(format!("release.{pid}")), "").unwrap();
+    until("the correction to be sent", LIMIT, || r.actions(&a).contains(&"correct".to_string()).then_some(())).await;
+    assert_eq!(r.status(&d), "queued", "the correction took the freed slot ahead of new work");
+
+    std::fs::write(r.control().join("unhang"), "").unwrap();
+    let log = Mutex::new(vec![]);
+    r.drive("everything to finish", false, &mut pass, &log, |r| [&a, &c, &d].iter().all(|id| r.status(id) == "done")).await;
+    stop.store(true, Ordering::Relaxed);
+    assert!(peak.load(Ordering::Relaxed) <= 2, "running workers peaked at {} of 2", peak.load(Ordering::Relaxed));
+    assert_eq!(r.launches_in(&a), 1, "the correction reused the worker's process");
+    r.assert_everything_kept();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uncommitted_work_is_committed_once_before_review() {
     let mut r = rig(3, 1);
@@ -568,8 +636,18 @@ fn sampler(st: Arc<AppState>, project: String, started: Instant) -> (Arc<Mutex<V
     let (s, x) = (samples.clone(), stop.clone());
     tokio::spawn(async move {
         while !x.load(std::sync::atomic::Ordering::Relaxed) {
+            let registered: std::collections::HashSet<String> = st.workers.lock().await.keys().cloned().collect();
             if let Ok(threads) = st.store.threads(Some(&project)) {
-                let threads = threads.into_iter().map(|t| (t.id.clone(), t.status.clone(), autopilot::is_reviewer(&t))).collect();
+                // A new thread reads "starting" from creation until its admission check queues or
+                // launches it. Without a registered process it isn't running anything yet.
+                let status = |t: &Thread| {
+                    if !t.cloud && status::RUNNING.contains(&t.status.as_str()) && !registered.contains(&t.id) {
+                        "unlaunched".to_string()
+                    } else {
+                        t.status.clone()
+                    }
+                };
+                let threads = threads.into_iter().map(|t| (t.id.clone(), status(&t), autopilot::is_reviewer(&t))).collect();
                 s.lock().unwrap().push(Sample { at: started.elapsed(), threads });
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
