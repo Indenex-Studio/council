@@ -12,9 +12,12 @@ Recipe IDs (the checks an answer refers to, as this module understands them):
 - ``types``       ``npx svelte-check --threshold error``.
 - ``environment`` ``python3 -m unittest discover -s scripts/verification/environment``.
 
-The answer is the union over every path given. The caller passes both sides of
-a rename and the path of a delete. Anything the table below doesn't recognise
-exactly returns every recipe, and one such path decides the whole answer.
+The caller passes both sides of a rename and the path of a delete. Paths that
+all fall under one answer return it. Anything the table below doesn't recognise
+exactly returns every recipe, and one such path decides the whole answer. A
+mixed change (paths with different non-empty answers, such as a Rust file with
+a front-end file) returns every recipe too: the table is audited per area, not
+for interactions between areas.
 
 The table was audited against Council main at 1cee2608. What made it this shape:
 
@@ -29,7 +32,8 @@ The table was audited against Council main at 1cee2608. What made it this shape:
   are compile inputs. All of ``src-tauri`` outside the rules below is "all".
 - The front end reads Rust's folder: vitest files import
   ``src-tauri/src/optimization/*.snapshot.json`` (one through
-  ``import.meta.glob``), and svelte-check type-checks those imports.
+  ``import.meta.glob``), and svelte-check type-checks those imports. Those
+  snapshots are recorded output, so like every generated name they are "all".
 - vitest collects ``*.test.*`` files and svelte-check collects ``*.svelte``
   files from the whole checkout, so script and component extensions are only
   narrowed under ``src``.
@@ -85,6 +89,9 @@ _CANONICAL = re.compile(r"[A-Za-z0-9_@.][A-Za-z0-9._@-]*(/[A-Za-z0-9_@.][A-Za-z0
 _GENERATED_SEGMENTS = frozenset({"target", "node_modules", "dist", "gen", ".git"})
 # Generated but committed.
 _GENERATED_FILES = frozenset({"src-tauri/src/remote/dispatch.rs"})
+# Names that mark generated or recorded output (x.generated.ts, x.snapshot.json, x.min.js,
+# __snapshots__/...), in any letter case. Checked before any narrowing by extension.
+_GENERATED_NAME = re.compile(r"generated|autogen|snapshot|(^|[._-])gen[._]|\.min\.|\.snap\Z", re.I)
 
 # Manifests, lockfiles, build scripts and tool configuration, under any folder.
 _TOOLING_NAMES = frozenset({
@@ -108,7 +115,8 @@ def classify(path: object) -> tuple[frozenset[str], str]:
     parts = path.split("/")
     if any(p in (".", "..") or p.endswith(".") for p in parts):
         return ALL, "malformed path"
-    if not _GENERATED_SEGMENTS.isdisjoint(parts) or path in _GENERATED_FILES:
+    if (not _GENERATED_SEGMENTS.isdisjoint(parts) or path in _GENERATED_FILES
+            or any(_GENERATED_NAME.search(p) for p in parts)):
         return ALL, "generated path"
     name = parts[-1]
     if name in _TOOLING_NAMES or _TOOLING_PATTERN.match(name) or name.startswith("."):
@@ -128,7 +136,7 @@ def classify(path: object) -> tuple[frozenset[str], str]:
         if ext == "rs":
             return _RUST, "Rust source"
         if parts[1] == "src" and ext == "json":
-            return _RUST_FRONT_TYPES, "Rust fixture also imported by front-end tests"
+            return _RUST_FRONT_TYPES, "Rust fixture, importable by front-end tests"
         if parts[:3] == ["src-tauri", "tests", "fakes"] and depth == 4 and ext in ("py", "sh"):
             return _RUST, "fake CLI started by Rust tests"
     if path == "scripts/gen-remote-dispatch.py":
@@ -141,15 +149,21 @@ def classify(path: object) -> tuple[frozenset[str], str]:
 def affected(paths: list[str]) -> set[str]:
     """Union of the recipe IDs that need a fresh run for these changed paths.
 
-    Never raises. An empty, oversized or non-list input returns every recipe,
-    as does any path that is malformed, unknown, generated, or tooling.
+    Never raises. An empty, oversized or non-list input (a tuple included)
+    returns every recipe, as does any path that is malformed, unknown,
+    generated, or tooling. A mixed change, one whose paths fall under rules
+    with different non-empty answers, also returns every recipe; prose next to
+    one kind of change keeps that kind's answer.
     """
-    if not isinstance(paths, (list, tuple)) or not paths or len(paths) > MAX_PATHS:
+    if type(paths) is not list or not paths or len(paths) > MAX_PATHS:
         return set(ALL)
-    out: set[str] = set()
+    answers: set[frozenset[str]] = set()
     for path in paths:
         recipes, _ = classify(path)
         if recipes == ALL:
             return set(ALL)
-        out |= recipes
-    return out
+        if recipes:
+            answers.add(recipes)
+    if len(answers) > 1:
+        return set(ALL)
+    return set(next(iter(answers))) if answers else set()

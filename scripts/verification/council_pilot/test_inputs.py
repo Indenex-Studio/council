@@ -57,19 +57,32 @@ class Narrowing(unittest.TestCase):
                      "scripts/arrival/README.md", "src-tauri/README.md", "docs/x.txt"):
             self.assertEqual(affected([path]), EVERY, path)
 
-    def test_union_across_paths(self):
-        self.assertEqual(affected(["src/main.ts", "src-tauri/src/lib.rs"]), {RUST, FRONTEND, TYPES})
+    def test_same_answer_paths_and_prose_stay_narrow(self):
+        self.assertEqual(affected(["src/main.ts", "src/App.svelte", "src/app.css"]), {FRONTEND, TYPES})
+        self.assertEqual(affected(["src-tauri/src/lib.rs", "docs/samples/claude-chat.jsonl",
+                                   "src-tauri/tests/fakes/fake_gh.sh", "scripts/gen-remote-dispatch.py"]), {RUST})
         self.assertEqual(affected(["README.md", "scripts/verification/environment/claims.py"]), {ENVIRONMENT})
-        self.assertEqual(affected(["public/sw.js", "docs/samples/claude-chat.jsonl"]), {RUST, FRONTEND})
-        self.assertEqual(
-            affected(["src/main.ts", "src-tauri/src/lib.rs", "scripts/verification/environment/claims.py"]), EVERY)
+        self.assertEqual(affected(["docs/PLAN.md", "src/main.ts", "README.md"]), {FRONTEND, TYPES})
         self.assertEqual(affected(["src/main.ts"] * 3), {FRONTEND, TYPES})
-        self.assertEqual(affected(("src/main.ts",)), {FRONTEND, TYPES})
+
+    def test_mixed_changes_are_all(self):
+        for paths in (["src/main.ts", "src-tauri/src/lib.rs"],
+                      ["src-tauri/src/lib.rs", "src/main.ts"],
+                      ["public/sw.js", "docs/samples/claude-chat.jsonl"],
+                      ["index.html", "src/main.ts"],
+                      ["src/main.ts", "scripts/verification/environment/claims.py"],
+                      ["src-tauri/src/lib.rs", "scripts/verification/environment/claims.py"],
+                      ["src-tauri/src/optimization/t199.mock.plan.json", "src-tauri/src/lib.rs"],
+                      ["src-tauri/src/optimization/t199.mock.plan.json", "src/main.ts"],
+                      ["README.md", "src/main.ts", "src-tauri/src/lib.rs"],
+                      ["src/main.ts", "src-tauri/src/lib.rs", "scripts/verification/environment/claims.py"]):
+            self.assertEqual(affected(paths), EVERY, paths)
 
     def test_rename_and_delete_use_both_sides(self):
         # A rename is reported as its old and its new path; a delete as its path.
         self.assertEqual(affected(["docs/notes.md", "src/lib/notes.ts"]), {FRONTEND, TYPES})
-        self.assertEqual(affected(["src/lib/a.ts", "src-tauri/src/a.rs"]), {RUST, FRONTEND, TYPES})
+        self.assertEqual(affected(["src/lib/a.ts", "src/views/a.ts"]), {FRONTEND, TYPES})
+        self.assertEqual(affected(["src/lib/a.ts", "src-tauri/src/a.rs"]), EVERY)
         self.assertEqual(affected(["src-tauri/src/a.rs", "scripts/a.rs"]), EVERY)
         self.assertEqual(affected(["docs/old.md", "old.md"]), EVERY)
         self.assertEqual(affected(["docs/samples/codex-chat.jsonl"]), {RUST})
@@ -83,10 +96,12 @@ class Narrowing(unittest.TestCase):
 
 class Transitive(unittest.TestCase):
     def test_cross_language_inputs(self):
-        # Rust fixtures the front-end tests import, and svelte-check type-checks.
+        # Recorded snapshots that Rust includes and front-end tests import: generated, so all.
         for name in ("desktop.snapshot.json", "routing.snapshot.json", "mixed-project.snapshot.json",
-                     "t199.mock.plan.json"):
-            self.assertEqual(affected([f"src-tauri/src/optimization/{name}"]), {RUST, FRONTEND, TYPES}, name)
+                     "evidence.snapshot.json", "scheduling.snapshot.json", "verification.snapshot.json"):
+            self.assertEqual(affected([f"src-tauri/src/optimization/{name}"]), EVERY, name)
+        # A hand-written Rust fixture is still reachable from front-end imports.
+        self.assertEqual(affected(["src-tauri/src/optimization/t199.mock.plan.json"]), {RUST, FRONTEND, TYPES})
         # commands.rs feeds the dispatch generator, checked inside the Rust tests.
         self.assertEqual(affected(["src-tauri/src/commands.rs"]), {RUST})
         # The generated file itself.
@@ -128,8 +143,24 @@ class Everything(unittest.TestCase):
         for path in ("dist/index.html", "dist/assets/a.js", "src-tauri/target/debug/council",
                      "src-tauri/gen/schemas/desktop-schema.json", "target/x", "node_modules/svelte/package.json",
                      "src/lib/dist/a.ts", "src/node_modules/a.ts", "src-tauri/src/target/a.rs",
-                     "src/gen/a.ts", ".git/HEAD", "src/.git/a.ts"):
+                     "src/gen/a.ts", ".git/HEAD", "src/.git/a.ts",
+                     "src/lib/api.generated.ts", "src/lib/Api.Generated.ts", "src/lib/generated/api.ts",
+                     "src/lib/__generated__/api.ts", "src/lib/api_generated.ts", "src/lib/api.gen.ts",
+                     "src/lib/gen_api.ts", "src/lib/autogen.ts", "src/lib/a.min.css",
+                     "src/lib/__snapshots__/a.test.ts", "src/lib/a.snapshot.ts", "src/lib/a.test.ts.snap",
+                     "src-tauri/src/bindings.generated.rs", "src-tauri/src/generated/mod.rs",
+                     "src-tauri/src/gen.rs", "src-tauri/tests/generated_cases.rs",
+                     "src-tauri/src/optimization/mixed-project.snapshot.json",
+                     "src-tauri/src/optimization/new.SNAPSHOT.json",
+                     "docs/generated.md", "docs/api.generated.md", "docs/samples/generated.jsonl",
+                     "public/app.min.js", "scripts/verification/environment/generated.py",
+                     "src-tauri/tests/fakes/fake_generated.py"):
             self.assertEqual(affected([path]), EVERY, path)
+            self.assertEqual(classify(path)[1], "generated path", path)
+        # The generator is a source, and these names only look close.
+        self.assertEqual(affected(["scripts/gen-remote-dispatch.py"]), {RUST})
+        for path in ("src/lib/agent.ts", "src/lib/genre.ts", "src/lib/regen.svelte", "src/lib/minimum.ts"):
+            self.assertEqual(affected([path]), {FRONTEND, TYPES}, path)
 
     def test_unknown_paths(self):
         for path in ("LICENSE", "new-folder/a.rs", "scripts/release.sh", "scripts/install.sh",
@@ -164,7 +195,7 @@ class Everything(unittest.TestCase):
             self.assertEqual(affected([path]), EVERY, repr(path))
 
     def test_bad_input_shapes_never_raise(self):
-        for paths in ([], (), None, "src/main.ts", b"src/main.ts", 7, {"src/main.ts"}, {"src/main.ts": 1},
+        for paths in ([], (), ("src/main.ts",), ("src/main.ts", "src/App.svelte"), None, "src/main.ts", b"src/main.ts", 7, {"src/main.ts"}, {"src/main.ts": 1},
                       iter(["src/main.ts"]), [None], [7], [b"src/main.ts"], [["src/main.ts"]],
                       ["src/main.ts", None], ["src/main.ts"] * (inputs.MAX_PATHS + 1)):
             self.assertEqual(affected(paths), EVERY, repr(paths)[:60])

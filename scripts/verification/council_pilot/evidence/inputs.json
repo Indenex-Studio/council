@@ -8,7 +8,7 @@
     "scripts/verification/council_pilot/test_inputs.py",
     "scripts/verification/council_pilot/evidence/inputs.json"
   ],
-  "api": "inputs.affected(paths: list[str]) -> set[str]; inputs.classify(path) -> (recipes, reason)",
+  "api": "inputs.affected(paths: list[str]) -> set[str] (a list only; a tuple or any other type returns all); inputs.classify(path) -> (recipes, reason)",
   "recipes_as_understood": {
     "rust": "cargo test --lib in src-tauri (dev profile; the CI test job)",
     "frontend": "npm test (vitest run) and npm run build (vite build)",
@@ -16,44 +16,164 @@
     "environment": "python3 -m unittest discover -s scripts/verification/environment"
   },
   "sources_inspected": [
-    {"path": "docs/verification.md", "finding": "verify keys a run on the whole git tree id; this module is not wired into it"},
-    {"path": "src-tauri/src/verify/", "finding": "read mod.rs, lanes.rs; no path-based narrowing exists today"},
-    {"path": ".github/workflows/main.yml", "finding": "test job runs cargo test --lib after npm ci with no front-end build; build job runs tauri build"},
-    {"path": ".github/actions/setup/action.yml", "finding": "system libraries, Node 22, stable Rust, npm ci: all outside what a path can show"},
-    {"path": "src-tauri/build.rs", "finding": "tauri_build::build(); tauri.conf.json, capabilities and icons are compile inputs"},
-    {"path": "src-tauri/src/lib.rs", "finding": "generate_context!() reads tauri.conf.json; frontendDist ../dist is embedded outside the dev profile"},
-    {"path": "src-tauri/src/artifacts/protocol.rs", "finding": "include_str! of node_modules/mermaid/dist/mermaid.min.js: npm manifest and lockfile are Rust inputs"},
-    {"path": "src-tauri/src/backends/claude.rs, codex.rs, oneshot.rs, turn.rs; src-tauri/src/chats.rs; src-tauri/src/orchestration/events.rs", "finding": "include_str! and run-time reads of docs/samples/*.jsonl"},
-    {"path": "src-tauri/src/orchestration/mod.rs", "finding": "include_str! of scripts/orchestration-bench/baseline.json (left as all)"},
-    {"path": "src-tauri/src/remote/mod.rs", "finding": "unit test runs scripts/gen-remote-dispatch.py --check over commands.rs and the generated remote/dispatch.rs"},
-    {"path": "scripts/gen-remote-dispatch.py", "finding": "reads only src-tauri/src/commands.rs and remote/dispatch.rs"},
-    {"path": "src/lib/optimization/SettingsPanel.mounted.test.ts, Dashboard.mounted.test.ts", "finding": "import src-tauri/src/optimization/*.snapshot.json, one through import.meta.glob"},
-    {"path": "tsconfig.json, vite.config.ts, vitest.config.ts, svelte.config.js, package.json, index.html, public/", "finding": "shared configuration is all; vitest and svelte-check collect files from the whole checkout"},
-    {"path": "scripts/verification/environment/", "finding": "tests use synthetic fixtures; preflight.py reads the Cargo and npm manifests and lockfiles"},
-    {"path": "src-tauri/src/optimization/impact.rs", "finding": "advisory only, not in the app module tree; read for its fallback rules, not called"}
+    {
+      "path": "docs/verification.md",
+      "finding": "verify keys a run on the whole git tree id; this module is not wired into it"
+    },
+    {
+      "path": "src-tauri/src/verify/",
+      "finding": "read mod.rs, lanes.rs; no path-based narrowing exists today"
+    },
+    {
+      "path": ".github/workflows/main.yml",
+      "finding": "test job runs cargo test --lib after npm ci with no front-end build; build job runs tauri build"
+    },
+    {
+      "path": ".github/actions/setup/action.yml",
+      "finding": "system libraries, Node 22, stable Rust, npm ci: all outside what a path can show"
+    },
+    {
+      "path": "src-tauri/build.rs",
+      "finding": "tauri_build::build(); tauri.conf.json, capabilities and icons are compile inputs"
+    },
+    {
+      "path": "src-tauri/src/lib.rs",
+      "finding": "generate_context!() reads tauri.conf.json; frontendDist ../dist is embedded outside the dev profile"
+    },
+    {
+      "path": "src-tauri/src/artifacts/protocol.rs",
+      "finding": "include_str! of node_modules/mermaid/dist/mermaid.min.js: npm manifest and lockfile are Rust inputs"
+    },
+    {
+      "path": "src-tauri/src/backends/claude.rs, codex.rs, oneshot.rs, turn.rs; src-tauri/src/chats.rs; src-tauri/src/orchestration/events.rs",
+      "finding": "include_str! and run-time reads of docs/samples/*.jsonl"
+    },
+    {
+      "path": "src-tauri/src/orchestration/mod.rs",
+      "finding": "include_str! of scripts/orchestration-bench/baseline.json (left as all)"
+    },
+    {
+      "path": "src-tauri/src/remote/mod.rs",
+      "finding": "unit test runs scripts/gen-remote-dispatch.py --check over commands.rs and the generated remote/dispatch.rs"
+    },
+    {
+      "path": "scripts/gen-remote-dispatch.py",
+      "finding": "reads only src-tauri/src/commands.rs and remote/dispatch.rs"
+    },
+    {
+      "path": "src/lib/optimization/SettingsPanel.mounted.test.ts, Dashboard.mounted.test.ts",
+      "finding": "import src-tauri/src/optimization/*.snapshot.json, one through import.meta.glob"
+    },
+    {
+      "path": "tsconfig.json, vite.config.ts, vitest.config.ts, svelte.config.js, package.json, index.html, public/",
+      "finding": "shared configuration is all; vitest and svelte-check collect files from the whole checkout"
+    },
+    {
+      "path": "scripts/verification/environment/",
+      "finding": "tests use synthetic fixtures; preflight.py reads the Cargo and npm manifests and lockfiles"
+    },
+    {
+      "path": "src-tauri/src/optimization/impact.rs",
+      "finding": "advisory only, not in the app module tree; read for its fallback rules, not called"
+    }
   ],
   "rules": [
-    {"paths": "README.md, docs/<name>.md", "recipes": []},
-    {"paths": "docs/samples/<name>.jsonl", "recipes": ["rust"]},
-    {"paths": "src/**/*.{ts,svelte,css}", "recipes": ["frontend", "types"]},
-    {"paths": "index.html, public/<name>.{png,svg,ico,webmanifest,js}", "recipes": ["frontend"]},
-    {"paths": "src-tauri/src/**/*.rs, src-tauri/tests/**/*.rs", "recipes": ["rust"]},
-    {"paths": "src-tauri/tests/fakes/<name>.{py,sh}", "recipes": ["rust"]},
-    {"paths": "src-tauri/src/**/*.json", "recipes": ["rust", "frontend", "types"]},
-    {"paths": "scripts/gen-remote-dispatch.py", "recipes": ["rust"]},
-    {"paths": "scripts/verification/environment/<name>.{py,md}", "recipes": ["environment"]},
-    {"paths": "empty or non-list input, more than 2000 paths, malformed or non-ASCII path, any target/node_modules/dist/gen/.git segment, src-tauri/src/remote/dispatch.rs, manifests, lockfiles, build.rs, tauri.conf.json, tsconfig*, *.config.*, dotfiles, .github, everything else", "recipes": ["rust", "frontend", "types", "environment"]}
+    {
+      "paths": "README.md, docs/<name>.md",
+      "recipes": []
+    },
+    {
+      "paths": "docs/samples/<name>.jsonl",
+      "recipes": [
+        "rust"
+      ]
+    },
+    {
+      "paths": "src/**/*.{ts,svelte,css}",
+      "recipes": [
+        "frontend",
+        "types"
+      ]
+    },
+    {
+      "paths": "index.html, public/<name>.{png,svg,ico,webmanifest,js}",
+      "recipes": [
+        "frontend"
+      ]
+    },
+    {
+      "paths": "src-tauri/src/**/*.rs, src-tauri/tests/**/*.rs",
+      "recipes": [
+        "rust"
+      ]
+    },
+    {
+      "paths": "src-tauri/tests/fakes/<name>.{py,sh}",
+      "recipes": [
+        "rust"
+      ]
+    },
+    {
+      "paths": "src-tauri/src/**/*.json (hand-written fixtures; *.snapshot.json is generated, so all)",
+      "recipes": [
+        "rust",
+        "frontend",
+        "types"
+      ]
+    },
+    {
+      "paths": "scripts/gen-remote-dispatch.py",
+      "recipes": [
+        "rust"
+      ]
+    },
+    {
+      "paths": "scripts/verification/environment/<name>.{py,md}",
+      "recipes": [
+        "environment"
+      ]
+    },
+    {
+      "paths": "empty or non-list input (tuples included), more than 2000 paths, a mixed change, malformed or non-ASCII path, any target/node_modules/dist/gen/.git segment, any segment naming generated or recorded output (generated, autogen, snapshot, .gen., gen_ prefix, .min., .snap; any letter case), src-tauri/src/remote/dispatch.rs, manifests, lockfiles, build.rs, tauri.conf.json, tsconfig*, *.config.*, dotfiles, .github, everything else",
+      "recipes": [
+        "rust",
+        "frontend",
+        "types",
+        "environment"
+      ]
+    }
   ],
   "commands": [
     {
-      "argv": ["python3", "-EsB", "-m", "unittest", "discover", "-s", "scripts/verification/council_pilot", "-p", "test_inputs.py", "-v"],
+      "argv": [
+        "python3",
+        "-EsB",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/verification/council_pilot",
+        "-p",
+        "test_inputs.py",
+        "-v"
+      ],
       "cwd": "repository root",
       "exit_code": 0,
-      "result": "Ran 22 tests, OK",
+      "result": "Ran 23 tests, OK",
       "python": "3.13"
     },
     {
-      "argv": ["python3", "-EsB", "-m", "unittest", "discover", "-s", "scripts/verification/environment", "-p", "test_*.py"],
+      "argv": [
+        "python3",
+        "-EsB",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/verification/environment",
+        "-p",
+        "test_*.py"
+      ],
       "cwd": "repository root",
       "exit_code": 0,
       "result": "Ran 64 tests, OK",
@@ -61,28 +181,28 @@
     }
   ],
   "counts": {
-    "tests": 22,
+    "tests": 23,
     "tracked_files_at_base": 407,
     "tracked_files_by_answer": {
-      "all four": 45,
+      "all four": 51,
       "none": 17,
       "rust": 184,
       "frontend": 5,
       "environment": 17,
-      "rust+frontend+types": 7,
+      "rust+frontend+types": 1,
       "frontend+types": 132
     },
     "tracked_files_by_rule": {
       "unknown path": 31,
       "tooling, lockfile or configuration": 13,
-      "generated path": 1,
+      "generated path": 7,
       "prose, read by no recipe": 17,
       "CLI samples included by Rust tests": 10,
       "front-end entry or static asset": 5,
       "generator checked by a Rust test": 1,
       "environment preflight tool": 17,
       "Rust source": 162,
-      "Rust fixture also imported by front-end tests": 7,
+      "Rust fixture, importable by front-end tests": 1,
       "fake CLI started by Rust tests": 11,
       "front-end source": 132
     },
@@ -90,7 +210,12 @@
       "description": "one rule weakened in memory at a time; the checkout scan in test_inputs.py had to fail",
       "run": 4,
       "detected": 4,
-      "cases": ["docs/samples without rust", "orchestration-bench baseline with no recipe", "dispatch generator with no recipe", "snapshot JSON as rust only"]
+      "cases": [
+        "docs/samples without rust",
+        "orchestration-bench baseline with no recipe",
+        "dispatch generator with no recipe",
+        "snapshot JSON as rust only"
+      ]
     }
   },
   "not_run": [
@@ -105,6 +230,29 @@
     "Callers must pass both sides of a rename and the path of a delete; the function cannot tell if one side is missing.",
     "Prose returns the empty set, which differs from the empty input (all). Only README.md and direct children of docs/ ending .md are treated as prose.",
     "Rust unit tests use src-tauri as a working folder for fake CLIs; no dependence on other repository files was found, but it was not proven.",
-    "Non-ASCII, spaced or otherwise unusual file names always return all, even when the file is harmless."
+    "Non-ASCII, spaced or otherwise unusual file names always return all, even when the file is harmless.",
+    "Mixed changes always return all four, so a change touching Rust and the front end gets no narrowing even when the two edits are unrelated.",
+    "Generated output is recognised by name only. A generated file with an ordinary name (other than remote/dispatch.rs, listed explicitly) is not recognised, and a hand-written file whose name contains generated, snapshot or similar returns all."
+  ],
+  "combination": "Paths that share one answer return it. Prose adds nothing. Paths with different non-empty answers (a mixed change) return all four.",
+  "review_fixes": [
+    {
+      "reviewed_commit": "c89890ae8b36f791f0703495373886db0b826fc2",
+      "finding": "mixed changes returned a three-recipe union",
+      "fix": "paths with different non-empty answers return all four",
+      "check": "affected(['src/main.ts','src-tauri/src/lib.rs']) is all four; Narrowing.test_mixed_changes_are_all"
+    },
+    {
+      "reviewed_commit": "c89890ae8b36f791f0703495373886db0b826fc2",
+      "finding": "*.generated.ts, *.generated.rs and mixed-project.snapshot.json were narrowed",
+      "fix": "generated and recorded-output names are matched before any narrowing by extension",
+      "check": "Everything.test_generated_paths; Transitive.test_cross_language_inputs"
+    },
+    {
+      "reviewed_commit": "c89890ae8b36f791f0703495373886db0b826fc2",
+      "finding": "tuples were accepted",
+      "fix": "only a list is accepted",
+      "check": "Everything.test_bad_input_shapes_never_raise"
+    }
   ]
 }
