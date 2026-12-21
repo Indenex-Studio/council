@@ -219,7 +219,7 @@ async fn cloud_first_keeps_local_work_local() {
     let other = st.store.insert_thread(&p.id, "Cloud", "task", "codex", &codex.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
     st.store.set_thread_status(&other.id, "working", None).unwrap();
     let (t, row) = spawn(&st, &p, json!({"title": "Full", "task": "Refactor the parser."})).await;
-    assert_eq!(row["placement"], "local: no Codex account has room for another cloud task");
+    assert_eq!(row["placement"], "local: no Codex account can take it now (each is at its cloud task limit or a usage limit, or routing policy doesn't allow a cloud launch)");
     assert!(!t.cloud);
     // Off: the old behavior, with no note.
     st.store.set_thread_status(&other.id, "idle", None).unwrap();

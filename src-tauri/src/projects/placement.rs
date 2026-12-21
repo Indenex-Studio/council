@@ -45,7 +45,7 @@ const LOCAL_SIGNS: &[(&str, &[&str])] = &[
         "it needs software or hardware on this computer",
         &[
             "xcode", "ios simulator", "android emulator", "adb", "usb", "bluetooth", "serial port",
-            "webcam", "microphone", "gamepad", "game controller", "ollama", "lm studio", "local model",
+            "webcam", "microphone", "gamepad", "game controller", "ollama", "lm studio",
             "this computer", "this machine", "local machine", "my desktop", "my laptop",
         ],
     ),
@@ -114,7 +114,7 @@ pub fn choose(st: &AppState, project: &Project, args: &Value, task: &Value, dele
     let prefer = (delegated.kind == BackendKind::Codex).then_some(delegated.id.as_str());
     match overflow::codex_account(st, &project.id, &facts, prefer, args.get("account").is_some())? {
         Some(a) => Ok(Placement::Cloud(a)),
-        None => local("no Codex account has room for another cloud task"),
+        None => local("no Codex account can take it now (each is at its cloud task limit or a usage limit, or routing policy doesn't allow a cloud launch)"),
     }
 }
 

@@ -26,12 +26,12 @@ worker slots are kept for work that only a desktop or laptop can do.
        Substance Painter/Designer, Photoshop, Krita, GIMP, Aseprite, ZBrush, Houdini, Maya,
        Unreal/Unity/Godot editor, texture painting*;
      - local software or hardware: *Xcode, iOS simulator, Android emulator, adb, USB, Bluetooth,
-       serial port, webcam, microphone, gamepad, game controller, Ollama, LM Studio, local model,
+       serial port, webcam, microphone, gamepad, game controller, Ollama, LM Studio,
        this computer, this machine, local machine, my desktop, my laptop*.
    - **Explicit choices the cloud can't honor:** a `device`, `start_from_branch`, `model`,
      `effort` or `speed`; or a Claude backend or account named in the request.
    - **The project isn't on GitHub** (no GitHub repo or no local repository).
-   - **No Codex account has room:** each account takes up to `cloud_overflow_limit` (default 2)
+   - **No Codex account can take it:** each account takes up to `cloud_overflow_limit` (default 2)
      cloud tasks starting, running or waiting, must not be at a usage limit or have an exhausted
      window, and routing policy must allow the cloud route without an effort override. The
      routed account is tried first if it's a Codex account, then the least busy one. If the
