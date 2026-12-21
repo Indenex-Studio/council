@@ -235,8 +235,6 @@ fn changer(prog: &str, args: &[&str]) -> Option<String> {
         "perl" if routine::joined(args, "i") => named("perl -i".into()),
         "awk" | "gawk" if args.iter().any(|a| a.starts_with("-i") || a.starts_with("--include")) => named(format!("{prog} -i")),
         "sort" if routine::joined(args, "o") || args.iter().any(|a| a.starts_with("--o")) => named("sort -o".into()),
-        // Write to their second file, or with an option.
-        "uniq" | "xxd" if args.iter().filter(|a| !a.starts_with('-') || **a == "-").count() >= 2 => named(format!("{prog} <in> <out>")),
         "tree" if routine::joined(args, "o") => named("tree -o".into()),
         "file" if routine::joined(args, "C") || args.iter().any(|a| a.starts_with("--comp")) => named("file -C".into()),
         "git" => {
@@ -359,8 +357,6 @@ mod tests {
             "cat x & ls",
             "git branch evil",
             "git -C /repo branch evil abc",
-            "uniq a.txt src/lib.rs",
-            "xxd src/lib.rs out.bin",
             "tree -o out.txt",
             "file -C -m src/x",
             "command rm -rf src",
@@ -389,6 +385,8 @@ mod tests {
             "python3 -c 'import json; print(1)'",
             "node scripts/check.mjs",
             "make check",
+            "uniq a.txt src/lib.rs",
+            "xxd src/lib.rs out.bin",
             "ffprobe -report a.mp4",
             "identify ephemeral:src/x.png",
             "date -s 2020-01-01",
