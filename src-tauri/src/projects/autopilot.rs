@@ -62,6 +62,8 @@ const STUCK_REVIEWER_MS: i64 = 30 * 60_000;
 /// is progress, so it starts a new budget, up to `CRASH_RESUMES_TOTAL` for the worker's lifetime.
 pub const CRASH_RESUMES: u32 = 2;
 pub const CRASH_RESUMES_TOTAL: u32 = 6;
+/// Times a cloud patch is tried again after GitHub couldn't be reached.
+const PATCH_TRIES: usize = 5;
 /// Wait before the first resume after a crash; it doubles for each further one at the same commit.
 #[cfg(not(test))]
 const RESUME_BACKOFF_MS: i64 = 15_000;
@@ -581,6 +583,10 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         tokio::task::block_in_place(|| local_facts(st, t))?
     };
     let head = f.head.clone();
+    // A finished cloud turn whose branch never reached GitHub: its work is only in the cloud.
+    if t.cloud && f.idle && head.is_empty() && !f.failed {
+        return publish_cloud(st, sink, t).await;
+    }
     match decide(&f) {
         Step::Wait => {}
         Step::Commit => {
@@ -670,15 +676,22 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         }
         Step::Correct { findings } => {
             if claim(st, &t.id, &head, "correct", None)? {
+                // A correction resumes the worker on its route. When routing now blocks that route,
+                // fall back as a reviewer launch does, rather than let the send fail the worker.
+                if let Err(e) = correction_route(st, t) {
+                    release(st, &t.id, &head, "correct");
+                    return escalate(st, sink, t, &head, &format!("its correction can't be sent: {e:#}")).await;
+                }
                 let Some(_slot) = take_slot(st, sink, t).await else {
                     release(st, &t.id, &head, "correct");
                     return Ok(());
                 };
                 let mut text = if t.cloud {
                     format!(
-                        "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, commit, and push to `{}`. Council will send the pushed commit for review again.\n",
+                        "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, commit, and push to `{}`. Council will send the pushed commit for review again. {}\n",
                         &head[..8],
-                        t.branch.as_deref().unwrap_or_default()
+                        t.branch.as_deref().unwrap_or_default(),
+                        super::cloud_rescue::patch_help("<your last commit before this request>..HEAD"),
                     )
                 } else {
                     format!(
@@ -693,6 +706,11 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 complete(st, &t.id, &head, "correct");
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" failed review at {}. Council sent the findings back for correction.", t.number, t.title, &head[..8])).await;
             } else if answered_without_change(st, t, &head, "correct") {
+                // A cloud task that can't push sends its fix as a patch instead.
+                let asked = completed_at(st, &t.id, &head, "correct").unwrap_or(0);
+                if t.cloud && apply_cloud_patch(st, sink, t, Some(&head), asked).await? != Patch::None {
+                    return Ok(());
+                }
                 return escalate(st, sink, t, &head, "it ended its turn without a new commit after the correction request").await;
             }
         }
@@ -1019,6 +1037,27 @@ async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store:
     }
 }
 
+/// Check a correction's route before sending it. When policy routing blocks the worker's route and
+/// the work isn't critical, record the same fallback a reviewer launch takes (the account's CLI
+/// defaults, `routing_fallback`) and check again. Critical work never loses its routing.
+pub(crate) fn correction_route(st: &AppState, t: &Thread) -> Result<()> {
+    let check = || -> Result<()> {
+        let account = st.store.account(t.account_id.as_deref().context("Missing account")?)?;
+        let choice = crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&t.project_id), Some(&t.id), t.model.as_deref(), None)?;
+        if t.cloud {
+            crate::orchestration::events::cloud_model(&st.store, t, choice)?;
+        }
+        Ok(())
+    };
+    match check() {
+        Err(e) if e.to_string().contains("Routing blocked") && !crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(true) => {
+            crate::orchestration::dispatch::set_routing_fallback(&st.store, &t.id)?;
+            check().context("Routing is blocked even on the account's defaults")
+        }
+        other => other,
+    }
+}
+
 /// Codex accounts for `count` cloud reviewers of `author`, or why the review can't run in the
 /// cloud. Cloud reviews need cloud first on, a Codex cloud author (its commit is already on
 /// GitHub), and Codex accounts that independence rules allow: never the author's account when
@@ -1088,6 +1127,80 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
             super::start_configured(st.clone(), sink.clone(), n, json!({})).await
         }
         other => other,
+    }
+}
+
+/// A finished cloud turn whose branch isn't on GitHub. Apply the patch from its reply, if it
+/// sent one; otherwise ask it once to push (or send a patch); then escalate.
+async fn publish_cloud(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
+    // Any reply since the task started counts: its brief already asks for a patch.
+    if apply_cloud_patch(st, sink, t, None, 0).await? != Patch::None {
+        return Ok(());
+    }
+    let branch = t.branch.as_deref().unwrap_or_default();
+    if claim(st, &t.id, "", "publish", None)? {
+        if !cloud_settled(st, t)? {
+            release(st, &t.id, "", "publish");
+            return Ok(());
+        }
+        let text = format!(
+            "Your branch `{branch}` isn't on GitHub, so Council can't review your work. Commit everything and push it now: `git push origin {branch}`. {}",
+            super::cloud_rescue::patch_help(&format!("<the {} commit you started from>..HEAD", t.base.as_deref().unwrap_or("main")))
+        );
+        send_step(st, sink, &t.id, &text, || release(st, &t.id, "", "publish")).await?;
+        complete(st, &t.id, "", "publish");
+    } else if answered_without_change(st, t, "", "publish") {
+        return escalate(st, sink, t, "", &format!("its branch `{branch}` never reached GitHub and its reply had no patch Council could apply, so its work is only in Codex. Open it on chatgpt.com/codex")).await;
+    }
+    Ok(())
+}
+
+#[derive(PartialEq)]
+enum Patch {
+    /// The branch was pushed from the patch.
+    Pushed,
+    /// No new patch, or it couldn't be applied.
+    None,
+    /// GitHub couldn't be reached; a later pass tries the same patch again.
+    Waiting,
+}
+
+/// Apply and push the patch in a cloud worker's latest reply, once per patch. `onto` is the
+/// branch's reviewed head, or None for its first push. Only replies after `after` count.
+async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Option<&str>, after: i64) -> Result<Patch> {
+    let Some(patch) = super::cloud_rescue::latest_patch(st, t, after)? else { return Ok(Patch::None) };
+    let key = super::cloud_rescue::key(&patch);
+    let sha = onto.unwrap_or("");
+    // Transient failures retry, a bounded number of times (one claim attempt per pass).
+    let tries = history(st, &t.id)?.iter().filter(|c| c.sha == sha && c.action.starts_with(&format!("{key}:try:"))).count();
+    if !claim(st, &t.id, sha, &key, None)? {
+        // Applied (or failed for good) already, or another pass is on it.
+        return Ok(if completed_at(st, &t.id, sha, &key).is_some() { Patch::None } else { Patch::Waiting });
+    }
+    let project = st.store.project(&t.project_id)?;
+    let branch = t.branch.as_deref().unwrap_or_default();
+    let pushed = tokio::task::block_in_place(|| super::cloud_rescue::push_patch(st, &project, t, &patch, onto));
+    // GitHub unreachable or a sign-in problem: a later pass tries the same patch again.
+    if let Err(e) = &pushed {
+        if let Some(transient) = e.downcast_ref::<super::cloud_rescue::Transient>().filter(|_| tries < PATCH_TRIES) {
+            release(st, &t.id, sha, &key);
+            let _ = claim(st, &t.id, sha, &format!("{key}:try:{tries}"), None);
+            eprintln!("council: cloud patch for thread {} waits: {transient}", t.number);
+            schedule(st, sink, &t.id, (RESUME_BACKOFF_MS << tries.min(6)) as u64);
+            return Ok(Patch::Waiting);
+        }
+    }
+    complete(st, &t.id, sha, &key);
+    match pushed {
+        Ok(head) => {
+            super::note(st, sink, &t.id, &format!("The cloud task couldn't push, so Council applied the patch from its reply on this computer and pushed `{branch}` at {}.", &head[..8.min(head.len())]));
+            schedule(st, sink, &t.id, 0);
+            Ok(Patch::Pushed)
+        }
+        Err(e) => {
+            super::note(st, sink, &t.id, &format!("Council couldn't apply the patch from the cloud task's reply: {e:#}"));
+            Ok(Patch::None)
+        }
     }
 }
 

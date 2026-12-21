@@ -778,6 +778,9 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
             }
             let codex_cloud = t.cloud && t.backend == "codex";
             let what = match ch.new.as_str() {
+                // Codex refused the launch and created nothing: it goes back to the cloud queue by
+                // itself (cloud_rescue). Nothing for the coordinator to do or duplicate.
+                "failed" if codex_cloud && super::cloud_rescue::stranded(&t) => None,
                 "stopped" if codex_cloud && was_running => Some("stopped local monitoring. The Codex task may continue remotely.".into()),
                 "failed" if codex_cloud => Some(format!(
                     "encountered a Codex cloud error. Current remote status unknown. Check chatgpt.com/codex before taking action. {}",

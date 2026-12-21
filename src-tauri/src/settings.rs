@@ -182,6 +182,9 @@ pub struct Settings {
     /// Codex cloud tasks at once per account, counting the ones already starting, running or
     /// waiting, before cloud first and overflow stop sending work to that account.
     pub cloud_overflow_limit: u32,
+    /// New Codex cloud tasks start only while fewer than this many run on their account; the rest
+    /// wait in the queue (see projects::cloud_capacity). Lowered for a while when Codex refuses one.
+    pub cloud_task_limit: u32,
     /// Which one-time default changes (`migrate`) this file has had. Missing in files written
     /// before the first one, so it reads as 0 there; new settings start at the current version.
     #[serde(default)]
@@ -250,6 +253,7 @@ impl Default for Settings {
             cloud_first: true,
             cloud_overflow: false,
             cloud_overflow_limit: crate::projects::overflow::DEFAULT_LIMIT,
+            cloud_task_limit: crate::projects::cloud_capacity::DEFAULT_LIMIT,
             coordinator_delegates: true,
             web_research: true,
             auto_approve: "reads".into(),
@@ -407,6 +411,9 @@ impl Settings {
         }
         if !(1..=32).contains(&self.cloud_overflow_limit) {
             bail!("Cloud tasks per account must be between 1 and 32");
+        }
+        if !(1..=64).contains(&self.cloud_task_limit) {
+            bail!("Running cloud tasks per account must be between 1 and 64");
         }
         if !theme_id_ok(&self.theme) || !theme_id_ok(&self.theme_light) || !theme_id_ok(&self.theme_dark) {
             bail!("Unknown theme");

@@ -60,6 +60,8 @@ pub struct AppState {
     pub(crate) dispatch_health: Mutex<crate::projects::queue_health::State>,
     /// Where the next instruction reconcile pass resumes its walk over waiting workers.
     pub(crate) instruction_cursor: Mutex<String>,
+    /// Codex cloud launch cooldowns and learned per-account limits (projects::cloud_capacity).
+    pub(crate) cloud_capacity: Mutex<crate::projects::cloud_capacity::Book>,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
     pub selftest: Option<String>,
 }
@@ -100,6 +102,7 @@ impl AppState {
             slot_waiters: Default::default(),
             dispatch_health: Default::default(),
             instruction_cursor: Default::default(),
+            cloud_capacity: Default::default(),
             selftest: crate::selftest::mode(),
         }
     }
