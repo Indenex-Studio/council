@@ -1,0 +1,174 @@
+{
+  "schema": "council-pilot/frontend-evidence/1",
+  "observation_only": true,
+  "authority": "none",
+  "date": "2026-12-21",
+  "source": {
+    "repository": "Indenex-Studio/council",
+    "commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+    "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+    "npm_scripts": {
+      "test": "vitest run",
+      "check": "svelte-check --tsconfig ./tsconfig.json"
+    },
+    "frontend_test_files_under_src": 27,
+    "ci_coverage_note": ".github/workflows/main.yml runs only `cd src-tauri && cargo test --lib` in its test job; no job runs npm test or npm run check."
+  },
+  "environment": {
+    "kind": "cloud worker container, Linux",
+    "node": "v22.23.5",
+    "npm": "10.9.9",
+    "python": "3.13.18",
+    "node_modules_in_checkout": false,
+    "npm_cache_entries": 0,
+    "dependency_downloads_performed": 0
+  },
+  "baseline_on_pinned_main": {
+    "status": "unavailable",
+    "reason": "Dependencies are not installed and the npm cache is empty; downloads were not allowed. The exit codes below are missing-tool failures, not test or type-check results.",
+    "commands": [
+      {
+        "argv": [
+          "npm",
+          "test"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.28,
+        "last_output_line": "sh: 1: vitest: not found",
+        "classification": "unavailable",
+        "counts": null
+      },
+      {
+        "argv": [
+          "npm",
+          "run",
+          "check"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.1,
+        "last_output_line": "sh: 1: svelte-check: not found",
+        "classification": "unavailable",
+        "counts": null
+      },
+      {
+        "argv": [
+          "npm",
+          "ci",
+          "--offline",
+          "--ignore-scripts",
+          "--no-audit",
+          "--no-fund"
+        ],
+        "cwd": "disposable git-archive snapshot of the commit, removed afterwards",
+        "exit_code": 1,
+        "wall_seconds": 0.59,
+        "npm_error_code": "ENOTCACHED",
+        "classification": "unavailable",
+        "packages_installed": 0,
+        "note": "Cache-only probe; nothing was fetched and no lockfile was changed."
+      }
+    ]
+  },
+  "historical_failure_search": {
+    "method": "git log subject search (fix|regress|broken|fail) over commits touching src/, 135 commits reachable from the pinned commit",
+    "candidates_found": 0,
+    "decision": "No historical fixed front-end failure with test coverage was identified from history alone, and none could be executed without dependencies. The helper uses controlled injected defects instead and never runs historical npm scripts."
+  },
+  "helper": {
+    "path": "scripts/verification/council_pilot/frontend_cases.py",
+    "argv": [
+      "python3",
+      "-IB",
+      "scripts/verification/council_pilot/frontend_cases.py",
+      "--repo",
+      ".",
+      "--commit",
+      "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+    ],
+    "exit_code": 3,
+    "cases": {
+      "baseline": "unmodified snapshot; runs the tools behind npm test and npm run check",
+      "ts_error": "adds src/lib/council_pilot_injected.ts with a string assigned to a number; detector: check",
+      "test_failure": "adds src/lib/council_pilot_injected.test.ts asserting 1 + 1 is 3; detector: test"
+    },
+    "report": {
+      "schema": "council-pilot/frontend-cases/1",
+      "observation_only": true,
+      "authority": "none",
+      "commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+      "timeout_seconds_per_command": 300,
+      "cases": [
+        {
+          "case": "baseline",
+          "detector": null,
+          "commands": [],
+          "setup_seconds": 0.097,
+          "verdict": "unavailable",
+          "reason": "node_modules_missing",
+          "cleanup_seconds": 0.007,
+          "cleaned_up": true,
+          "total_seconds": 0.104
+        },
+        {
+          "case": "ts_error",
+          "detector": "check",
+          "commands": [],
+          "setup_seconds": 0.104,
+          "verdict": "unavailable",
+          "reason": "node_modules_missing",
+          "cleanup_seconds": 0.013,
+          "cleaned_up": true,
+          "total_seconds": 0.116
+        },
+        {
+          "case": "test_failure",
+          "detector": "test",
+          "commands": [],
+          "setup_seconds": 0.104,
+          "verdict": "unavailable",
+          "reason": "node_modules_missing",
+          "cleanup_seconds": 0.012,
+          "cleaned_up": true,
+          "total_seconds": 0.116
+        }
+      ],
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "summary": {
+        "unavailable": 3
+      },
+      "total_seconds": 0.343,
+      "exit_status": 3
+    }
+  },
+  "helper_tests": {
+    "argv": [
+      "python3",
+      "-EsB",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "scripts/verification/council_pilot",
+      "-p",
+      "test_*.py"
+    ],
+    "exit_code": 0,
+    "tests_run": 10,
+    "failures": 0,
+    "errors": 0,
+    "wall_seconds": 4.9,
+    "fixtures": "A tiny temporary git repository and stand-in vitest/svelte-check tools written in Python; no Node.js package or network is used."
+  },
+  "limitations": [
+    "No real vitest or svelte-check run happened in this environment, so there are no real pass/fail counts or tool wall times for Council's front end yet. Rerun the helper where node_modules is already installed to obtain them.",
+    "The helper's output parsing and injected-defect detection are verified only against stand-in tools that imitate vitest and svelte-check output, not against the real tools.",
+    "The helper runs the tools directly (node plus the package's declared bin) for the two recognised script texts instead of invoking npm; any other script text is reported unavailable.",
+    "The tools execute the pinned commit's own test code and Vite configuration, so only a trusted commit should be pinned.",
+    "node_modules is linked into the snapshot, not copied; the real tools may write their own cache folders inside it.",
+    "The dependency check compares six key package versions with the commit's lockfile, not the whole tree.",
+    "Injected cases add new files only; they show that each command notices a defect of that kind, not that existing tests cover existing code.",
+    "Results are observations. They change no CI job, approve nothing and justify skipping nothing."
+  ]
+}
