@@ -1,0 +1,114 @@
+{
+  "schema": 1,
+  "task": "T426",
+  "subject": "Rollback and reactivation replay of the shadow eligibility journal",
+  "repository": "Indenex-Studio/council",
+  "branch": "claude/council-t426-5813-verification-failure-replay-and-rol",
+  "base": "dc4386a65a5c7c6593cad8f66108d96a8818a622",
+  "status_values": {
+    "verified_pass": "The command ran to completion, exited 0 and every counted test passed.",
+    "execution_failure": "The command ran and at least one test failed.",
+    "tooling_unavailable": "The command could not build or start, so no test ran."
+  },
+  "environment": {
+    "os": "Linux x86_64, ephemeral cloud container",
+    "cargo": "1.97.0",
+    "network_during_tests": "none (--offline)",
+    "dependency_cache": "Empty at start. Filled once with cargo fetch --locked from the eligibility-review lockfile."
+  },
+  "evaluators": {
+    "src-tauri/src/optimization/eligibility.rs": "b9050610d609822c01a855e45ec354589fac88fe",
+    "src-tauri/src/optimization/eligibility_store.rs": "ded11617d12d3e651cfeabad3ac27190ef8ed658",
+    "note": "Git blob ids. Identical at the base commit and at a9dba64519d12f5445422a5fae8c37c4c12ca586. Included unchanged by the harness."
+  },
+  "runs": [
+    {
+      "id": "missing-journal",
+      "round": 2,
+      "tested_sha": "97307fd0765d8442a533fced6918238dcb5e3a07",
+      "tree_state": "Working tree with the same test sources that were then committed as tested_sha; the README was edited afterwards.",
+      "command": "cargo test --manifest-path scripts/verification/rollback-replay/Cargo.toml --locked --offline",
+      "status": "verified_pass",
+      "exit_status": 0,
+      "tests": { "passed": 31, "failed": 0, "ignored": 1 },
+      "new_tests": ["replay::missing_journal_at_reopen_yields_no_prediction_and_keeps_a_new_failure"],
+      "observed": [
+        "With the journal missing at reopen, the already predicted revision, five changed revisions and a second enrolled project were each Blocked(Storage).",
+        "The same held with an empty file, and with a correctly laid out journal holding no rows, in the journal's place.",
+        "No ShadowReady decision occurred after the journal was removed.",
+        "The store did not create a file in the journal's place, and observations did not change the registry file.",
+        "A failure confirmed while the journal was missing was queued in the registry, blocked predictions after the intact journal returned, and disabled the scope once redelivered."
+      ]
+    },
+    {
+      "id": "replay",
+      "round": 1,
+      "tested_sha": "e2de4451e45631eab7b7df5646b13f06ba5f02f1",
+      "command": "cargo test --manifest-path scripts/verification/rollback-replay/Cargo.toml --locked --offline -- --test-threads=1",
+      "status": "verified_pass",
+      "exit_status": 0,
+      "tests": { "passed": 30, "failed": 0, "ignored": 1 },
+      "also_run": "Same result without --test-threads=1 and with ROLLBACK_REPLAY_SCRATCH set to a folder on disk.",
+      "new_tests": [
+        "replay::false_accept_stays_latched_through_rollback_restart_and_reactivation",
+        "replay::failure_confirmed_while_rolled_back_survives_restart_and_blocks_reactivation",
+        "replay::failure_cut_short_by_a_crash_blocks_reactivation_until_redelivered",
+        "replay::failure_without_a_prior_accept_blocks_only_its_own_revision_until_a_false_accept",
+        "replay::dependencies_match_the_desktop_lockfile"
+      ]
+    },
+    {
+      "id": "existing-harness",
+      "round": 1,
+      "tested_sha": "dc4386a65a5c7c6593cad8f66108d96a8818a622",
+      "command": "cargo test --manifest-path scripts/verification/eligibility-review/Cargo.toml --locked --offline",
+      "status": "verified_pass",
+      "exit_status": 0,
+      "tests": { "passed": 52, "failed": 0, "ignored": 0 },
+      "note": "Unchanged existing harness, run as a baseline and again at e2de4451 with the same result."
+    },
+    {
+      "id": "replay-first-draft",
+      "round": 1,
+      "tested_sha": null,
+      "tree_state": "Uncommitted first draft of the replay tests.",
+      "command": "cargo test --manifest-path scripts/verification/rollback-replay/Cargo.toml --locked --offline -j4 -- --test-threads=1",
+      "status": "execution_failure",
+      "exit_status": "nonzero (code not recorded)",
+      "tests": { "passed": 28, "failed": 2, "ignored": 1 },
+      "cause": "Fault in the draft tests, not in the evaluators: redelivery results and the other project's decisions were counted in the retained-CI check. Corrected before the first commit."
+    },
+    {
+      "id": "existing-harness-empty-cache",
+      "round": 1,
+      "tested_sha": "dc4386a65a5c7c6593cad8f66108d96a8818a622",
+      "command": "cargo test --manifest-path scripts/verification/eligibility-review/Cargo.toml --locked --offline -j4 -- --test-threads=1",
+      "status": "tooling_unavailable",
+      "exit_status": "nonzero (code not recorded)",
+      "tests": null,
+      "cause": "The dependency cache was empty, so the locked crates could not be resolved offline. No test ran."
+    }
+  ],
+  "sensitivity_checks": {
+    "round": 1,
+    "tested_sha": null,
+    "tree_state": "Scratch copies of the two evaluator files with one deliberate fault each, run against the replay tests of e2de4451. The repository files were not modified.",
+    "results": [
+      { "fault": "A failure after a prediction no longer disables the scope", "replay_tests_failed": 4 },
+      { "fault": "A queued failure no longer blocks predictions", "replay_tests_failed": 1 },
+      { "fault": "Rollback writes the journal", "replay_tests_failed": 3 }
+    ],
+    "not_done": "No sensitivity check was run for the missing-journal test."
+  },
+  "limitations": [
+    "The host view is synthetic. Nothing here shows that a live coordinator supplies authenticated inputs.",
+    "Scratch files default to a memory-backed folder and the crash is a process abort, so power loss is not exercised.",
+    "A crash between a transition's commit and its acknowledgement is not replayed across processes. The store's own single-process tests cover it.",
+    "A journal rewound to an older copy or with some rows removed is not replayed across processes. The store's own single-process tests cover it.",
+    "A missing registry, and restoring registry and journal together to an older pair, are not tested.",
+    "T365 to T380 were not found in this repository, so overlap with them could not be checked.",
+    "The repository's CI workflows were neither run nor changed. Retained CI means the evaluator never answered ShadowReady for the scope after a confirmed failure.",
+    "The first commit on this branch (e2de4451) carries a session link in its message. It was already pushed and is left as is because history is not rewritten."
+  ],
+  "changes_outside_scripts_verification": "none"
+}
