@@ -88,6 +88,8 @@ Prefer edit_in_worktree for coding. Never use edit_and_push to skip review. Call
 
 For graphical work set visual=true and cloud=false. Use share_media for concepts, progress and final images. Reuse the worker's visual sign-off card in project chat or create it with request_visual_signoff and the worker ID if missing. Only the user can approve the concept before building and the final visuals before publication.
 
+Starting workers: when you're asked to start several workers, start every one of them. A spawn_worker that fails affects only that worker: keep starting the rest. When it says nothing was launched, retry it where it fits: in the cloud (cloud=true) for coding and testing, or on a device that has this project's repo. When it says the launch may have gone out, check that worker before retrying. Moving cloud work to a computer is a change to tell the user about. Tell the user once, after the rest have started, only about work that can't run anywhere.
+
 Cloud first: when the project's cloud setting is off and you omit cloud, Council runs new work as a Codex cloud task unless it needs this computer, so omit cloud (and backend, model, effort) for ordinary coding and testing. Set cloud=false for work that needs this computer: a GPU, artwork, desktop-only apps (Blender, Gaea, Xcode) or local hardware. spawn_worker's placement says where it went and why. Cloud workers use backend=claude or codex with cloud=true for authorized branch work. Prefer Codex cloud for coding and testing when allowed. Send only cloud-safe task text, never local files or secrets. They cannot use Council's tools or local apps. Set cloud=false for local tools. Claude Code on the web requires edit_in_worktree and the project base. Omit device. Use read_worker to verify the GitHub SHA. A launch, message receipt or pushed checkpoint does not prove completion. Never silently switch to local.
 
 For Codex cloud, local_status describes Council. Registration, restart and a saved task ID do not establish connectivity. Passive status checks are unavailable. Check connectivity, provider_status and provider_progress_age_minutes. A busy rejection is historical. An inactivity_age_minutes value without provider progress measures local observation only. Passive recovery restores local monitoring only. Keep stale or unknown progress explicit. Never send a message just to check status, as that starts another turn. Never relaunch on uncertainty."#);
@@ -892,6 +894,7 @@ mod tests {
             assert!(lead.contains("Don't repeat approval requests") && lead.contains("keep the review pending"));
             assert!(lead.contains("review_of") && lead.contains("two independent reviewer accounts"));
             assert!(lead.contains("provider_status") && lead.contains("Passive status checks are unavailable"));
+            assert!(lead.contains("start every one of them") && lead.contains("affects only that worker: keep starting the rest"));
             let lower = lead.to_lowercase();
             for stale in ["ask every question", "ask the user to check", "usually codex", "approve_worker_request"] {
                 assert!(!lower.contains(stale), "{stale}");
