@@ -831,6 +831,10 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
 
 /// The command, when this open approval is one the coordinator may decide.
 pub fn approval_routine(t: &Thread, i: &crate::store::Item) -> Option<String> {
+    // A review's requests reach the user only when Council couldn't settle them; only the user answers.
+    if super::worker::is_review(t) {
+        return None;
+    }
     let d = i.data.as_ref()?;
     super::routine::routine(d["tool"].as_str()?, &d["input"], super::folder_of(t).as_deref())
 }
