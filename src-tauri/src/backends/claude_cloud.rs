@@ -102,7 +102,16 @@ fn readable(raw: &[u8]) -> String {
                     while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
                 }
                 Some(']') => {
-                    while chars.next().is_some_and(|c| c != '\x07' && c != '\x1b') {}
+                    // An OSC ends at BEL or at ESC \ (string terminator).
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' {
+                            chars.next_if_eq(&'\\');
+                            break;
+                        }
+                    }
                 }
                 Some('(' | ')') => {
                     chars.next();
@@ -115,7 +124,17 @@ fn readable(raw: &[u8]) -> String {
             out.push(c);
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Never repeat a link or a session ID from a line Council refused to adopt.
+    out.split_whitespace()
+        .map(|w| {
+            if w.contains("://") || w.contains("session_") || w.contains("cse_") {
+                "[link removed]"
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The session ID in a recovery link. The CLI may add a plain query, such as
@@ -214,18 +233,30 @@ impl Receipts {
 /// Mark `dir` trusted and onboarded in the account's Claude config, as
 /// accepting the prompts once by hand would, so a launch never meets them.
 /// Only an account that is already signed in is touched (see Client::check),
-/// and only the keys Claude Code itself writes for that folder change.
+/// and only the keys Claude Code itself writes for onboarding and for that
+/// folder change.
 pub fn seed_folder(account: &Account, home: &Path, dir: &Path) -> Result<()> {
     let config = match &account.folder {
         Some(folder) => folder.join(".claude.json"),
         None => home.join(".claude.json"),
     };
-    let Ok(text) = std::fs::read_to_string(&config) else {
+    // One seed at a time in this process, so two launches can't lose each other's folder.
+    static SEEDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = SEEDING.lock().unwrap_or_else(|e| e.into_inner());
+    // Write through a symlinked config rather than replacing the link.
+    let Ok(config) = config.canonicalize() else {
         return Ok(()); // Not set up yet: Client::check reports the sign-in.
     };
-    let mut v: serde_json::Value = serde_json::from_str(&text)
-        .with_context(|| format!("Cannot read Claude settings {}", config.display()))?;
-    let root = v.as_object_mut().context("Unexpected Claude settings shape")?;
+    let Ok(text) = std::fs::read_to_string(&config) else {
+        return Ok(());
+    };
+    // A file Council can't read is left alone; Claude's own prompt still stops the launch.
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(());
+    };
+    let Some(root) = v.as_object_mut() else {
+        return Ok(());
+    };
     if root.get("oauthAccount").is_none() {
         return Ok(());
     }
@@ -264,11 +295,17 @@ pub fn seed_folder(account: &Account, home: &Path, dir: &Path) -> Result<()> {
     }
     // Replace the file whole, with its own permissions, so a reader never sees half of it.
     let parent = config.parent().context("Invalid Claude settings path")?;
+    let read_at = std::fs::metadata(&config)?.modified()?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     std::io::Write::write_all(&mut tmp, serde_json::to_string_pretty(&v)?.as_bytes())?;
     tmp.as_file().sync_all()?;
     tmp.as_file()
         .set_permissions(std::fs::metadata(&config)?.permissions())?;
+    // Claude Code rewrites this file itself. If it did so meanwhile, keep its
+    // version; the next launch seeds again.
+    if std::fs::metadata(&config)?.modified()? != read_at {
+        return Ok(());
+    }
     tmp.persist(&config)
         .with_context(|| format!("Cannot save Claude settings {}", config.display()))?;
     Ok(())
@@ -638,6 +675,15 @@ mod tests {
         let err = parser.finish().unwrap_err().to_string();
         assert!(err.contains("Claude printed: \"Please accept the new terms\""), "{err}");
         assert!(!err.contains("session_12345678"));
+        let mut parser = Receipts::default();
+        parser
+            .push(
+                format!("\x1b[KView: {URL}session_12345678\r\n\x1b]8;;{URL}cse_abcdefgh\x1b\\x\x1b]8;;\x1b\\\r\n").as_bytes(),
+                &|_| Ok(()),
+            )
+            .unwrap();
+        let err = parser.finish().unwrap_err().to_string();
+        assert!(!err.contains("session_") && !err.contains("cse_") && !err.contains("claude.ai") && !err.contains('\\'), "{err}");
     }
 
     #[test]
