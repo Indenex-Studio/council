@@ -1774,9 +1774,13 @@ pub fn orchestration_set(st: State<'_, Shared>, input: serde_json::Value) -> R<s
 }
 
 /// Live orchestration dashboard: a read-only snapshot of one project.
+///
+/// Async and off the main thread: the dashboard polls it every few seconds, and
+/// waiting for the database while workers write would freeze the window.
 #[tauri::command]
-pub fn orchestration_dashboard(st: State<'_, Shared>, project_id: String) -> R<crate::orchestration::dashboard::Snapshot> {
-    crate::orchestration::dashboard::for_project(&st, &project_id).map_err(err)
+pub async fn orchestration_dashboard(st: State<'_, Shared>, project_id: String) -> R<crate::orchestration::dashboard::Snapshot> {
+    let st = st.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || crate::orchestration::dashboard::for_project(&st, &project_id)).await.map_err(err)?.map_err(err)
 }
 
 /// Worker slot utilization, idle slots and launch latency over the last `window_minutes`.
