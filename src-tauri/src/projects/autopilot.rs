@@ -378,7 +378,8 @@ fn local_facts(st: &AppState, t: &Thread) -> Result<Facts> {
     let base = t.base.as_deref().context("Missing base")?;
     let head = git::git(wt, &["rev-parse", "HEAD"])?.trim().to_string();
     let ahead = git::git(wt, &["rev-list", "--count", &format!("{base}..HEAD")])?.trim().parse::<u64>().unwrap_or(0) > 0;
-    let dirty = git::is_dirty(wt)?;
+    // Agent tooling files alone (AGENTS.md, .codex/, ...) are not work to commit.
+    let dirty = git::has_uncommitted_work(wt)?;
     facts_at(st, t, t.status == "idle", head, ahead, dirty)
 }
 
