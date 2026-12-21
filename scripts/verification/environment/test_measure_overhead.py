@@ -8,11 +8,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import measure_overhead as overhead
 from measure_overhead import Meter, Unavailable
 
 BURN = "x = 0\nfor i in range(300000):\n    x += i * i\n"
+# Start a grandchild that waits for this parent to end, then works. Print its id.
+ORPHAN = ("import subprocess, sys\n"
+          "g = subprocess.Popen([sys.executable, '-IBc', 'import sys; sys.stdin.read()\\n' + "
+          + repr(BURN) + "], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)\n"
+          "print(g.pid, flush=True)\n")
 
 
 def scripted(**series):
@@ -28,7 +34,8 @@ def scripted(**series):
         return read
     defaults = {"elapsed_ns": (100, 1100), "cpu_self_ns": (10, 310),
                 "cpu_children_ns": (5, 45), "read_syscall_bytes": (7, 9),
-                "children_outstanding": (False, False)}
+                "children_outstanding": (False, False),
+                "descendants_adopted": (True, True)}
     return Meter(**{name: source(series.get(name, values)) for name, values in defaults.items()})
 
 
@@ -89,6 +96,33 @@ class ArithmeticTests(unittest.TestCase):
         sample = run(scripted(children_outstanding=(False, Unavailable("no_child_inspection"))))
         self.assertEqual(sample["unavailable"]["cpu_children_ns"], "no_child_inspection")
         self.assertIsNone(sample["cpu_total_ns"])
+
+    def test_failed_adoption_withholds_tree_counters_and_total(self):
+        for states in ((False, False), (True, False), (False, True)):
+            with self.subTest(states=states):
+                sample = run(scripted(descendants_adopted=states))
+                self.assertEqual((sample["elapsed_ns"], sample["cpu_self_ns"]), (1000, 300))
+                self.assertEqual(sample["unavailable"], {
+                    "cpu_children_ns": "descendant_adoption_failed",
+                    "read_syscall_bytes": "descendant_adoption_failed",
+                    "cpu_total_ns": "incomplete_cpu:cpu_children_ns"})
+                for name in ("cpu_children_ns", "cpu_total_ns", "read_syscall_bytes"):
+                    self.assertIsNone(sample[name])
+
+    def test_counter_reads_of_any_length_are_not_charged_to_a_phase(self):
+        # Each read of the counter costs a different amount and lands in the next value.
+        raw = iter([(1000, 90), (1090 + 500, 97), (1687, 101), (1788, 3)])
+        with patch.object(overhead, "_read_io", lambda: next(raw)), \
+                patch.object(overhead, "_own_reads", 0):
+            first, second, third, fourth = (overhead.read_syscall_bytes() for _ in range(4))
+        self.assertEqual((second - first, third - second, fourth - third), (500, 0, 0))
+
+    def test_unreadable_counter_is_unavailable(self):
+        def broken():
+            raise OSError("absent")
+        with patch.object(overhead, "_read_io", broken):
+            with self.assertRaisesRegex(Unavailable, "no_process_io_counter"):
+                overhead.read_syscall_bytes()
 
     def test_backward_counter_is_unavailable_not_negative(self):
         sample = run(scripted(cpu_self_ns=(310, 10)))
@@ -171,6 +205,36 @@ class ChildTests(unittest.TestCase):
         self.assertNotEqual(sample["cpu_total_ns"],
                             sample["elapsed_ns"] + sample["cpu_self_ns"] + sample["cpu_children_ns"])
 
+    def test_grandchild_with_failed_adoption_withholds_descendant_cpu(self):
+        # The child starts a grandchild and ends first, so nobody here is billed for it.
+        with Meter(descendants_adopted=lambda: False).phase() as sample:
+            child = subprocess.run([sys.executable, "-IBc", ORPHAN], stdout=subprocess.PIPE)
+        self.assertEqual(child.returncode, 0)
+        self.assertGreater(int(child.stdout), 0)
+        self.assertGreater(sample["cpu_self_ns"], 0)
+        self.assertGreater(sample["elapsed_ns"], 0)
+        for name in ("cpu_children_ns", "cpu_total_ns", "read_syscall_bytes"):
+            self.assertIsNone(sample[name])
+        self.assertEqual(sample["unavailable"], {
+            "cpu_children_ns": "descendant_adoption_failed",
+            "read_syscall_bytes": "descendant_adoption_failed",
+            "cpu_total_ns": "incomplete_cpu:cpu_children_ns"})
+
+    def test_adopted_grandchild_is_withheld_until_reaped_then_counted(self):
+        if not overhead.adopt_orphans():
+            self.skipTest("this host cannot adopt orphaned descendants")
+        with Meter().phase() as whole:
+            with Meter().phase() as early:
+                child = subprocess.run([sys.executable, "-IBc", ORPHAN], stdout=subprocess.PIPE)
+            _, status, usage = os.wait4(int(child.stdout), 0)  # The adopted grandchild.
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        self.assertIsNone(early["cpu_total_ns"])
+        self.assertEqual(early["unavailable"]["cpu_children_ns"], "children_outstanding")
+        self.assertEqual(whole["unavailable"], {})
+        billed = (round(usage.ru_utime * 1e6) + round(usage.ru_stime * 1e6)) * 1000
+        self.assertGreater(billed, 1_000_000)
+        self.assertGreaterEqual(whole["cpu_children_ns"], billed)
+
     def test_running_child_makes_the_total_unavailable(self):
         reader, writer = os.pipe()
         child = subprocess.Popen([sys.executable, "-IBc", "import sys; sys.stdin.read()"],
@@ -191,6 +255,38 @@ class ChildTests(unittest.TestCase):
         self.assertTrue(overhead.children_outstanding())
         self.assertEqual(child.wait(timeout=10), 0)
         self.assertFalse(overhead.children_outstanding())
+
+
+@unittest.skipUnless(os.path.exists("/proc/self/io"), "needs the Linux process I/O counter")
+class ReadByteTests(unittest.TestCase):
+    def setUp(self):
+        reap_all()
+        self.zero = os.open("/dev/zero", os.O_RDONLY)
+        self.addCleanup(os.close, self.zero)
+
+    def read(self, sizes, meter=None):
+        with (meter or Meter()).phase() as sample:
+            for size in sizes:
+                os.read(self.zero, size)
+        self.assertEqual(sample["unavailable"], {})
+        return sample["read_syscall_bytes"]
+
+    def test_empty_phase_reads_nothing(self):
+        for _ in range(3):
+            self.assertEqual(self.read([]), 0)
+
+    def test_known_size_reads_are_reported_exactly(self):
+        for sizes in ([1], [4096], [12345], [7, 100, 65536]):
+            with self.subTest(sizes=sizes):
+                self.assertEqual(self.read(sizes), sum(sizes))
+
+    def test_inner_phases_do_not_leak_into_an_outer_one(self):
+        outer = Meter()
+        with outer.phase() as sample:
+            os.read(self.zero, 1000)
+            self.assertEqual(self.read([]), 0)
+            self.assertEqual(self.read([50]), 50)
+        self.assertEqual(sample["read_syscall_bytes"], 1050)
 
 
 class SmokeTests(unittest.TestCase):
@@ -230,6 +326,7 @@ class SmokeTests(unittest.TestCase):
             return read
         meter = Meter(elapsed_ns=counter(50), cpu_self_ns=counter(7),
                       cpu_children_ns=lambda: 0, children_outstanding=lambda: False,
+                      descendants_adopted=lambda: True,
                       read_syscall_bytes=lambda: (_ for _ in ()).throw(Unavailable("no_io")))
         result = overhead.measure(self.root, "rust", pairs=1, size=64, meter=meter)
         for phase in ("cold", "warm"):

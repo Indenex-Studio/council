@@ -11,6 +11,9 @@ CPU is the sum of two kernel counters that never overlap.
 The kernel moves a child's time into the second counter once, when it is
 reaped, and never into the first. A phase with a child still running or not yet
 reaped therefore has an incomplete total, reported as unavailable, not as zero.
+A descendant whose parent ended first is billed to whichever process adopts it.
+Unless this process could make itself that adopter, descendant CPU and every
+total built on it are withheld, because such a descendant would go unseen.
 """
 import argparse
 from contextlib import contextmanager
@@ -69,14 +72,38 @@ def children_outstanding():
     return True
 
 
-def read_syscall_bytes():
-    """Bytes requested through read calls by this process and its reaped children."""
+def _read_io():
+    """Return the kernel's read counter and how many bytes reading it consumed."""
+    descriptor = os.open("/proc/self/io", os.O_RDONLY)
     try:
-        with open("/proc/self/io", "rb") as stream:
-            fields = dict(line.split(b": ") for line in stream.read().splitlines())
-        return int(fields[b"rchar"])
+        chunks = []
+        while chunk := os.read(descriptor, 4096):
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+    data = b"".join(chunks)
+    fields = dict(line.split(b": ") for line in data.splitlines())
+    return int(fields[b"rchar"]), len(data)
+
+
+_own_reads = 0  # Bytes this module itself has read from the counter file so far.
+
+
+def read_syscall_bytes():
+    """Bytes returned by read calls to this process and its reaped children.
+
+    Reading the counter is itself a read, and the kernel adds it once that read
+    has returned. Each such read is tallied at its actual length and taken off
+    later values, so no phase is charged for the meter's own reads.
+    """
+    global _own_reads
+    try:
+        value, consumed = _read_io()
     except (OSError, KeyError, ValueError):
         raise Unavailable("no_process_io_counter") from None
+    measured = value - _own_reads
+    _own_reads += consumed
+    return measured
 
 
 def adopt_orphans():
@@ -91,13 +118,18 @@ def adopt_orphans():
 
 SOURCES = {"elapsed_ns": elapsed_ns, "cpu_self_ns": cpu_self_ns,
            "cpu_children_ns": cpu_children_ns, "read_syscall_bytes": read_syscall_bytes,
-           "children_outstanding": children_outstanding}
+           "children_outstanding": children_outstanding,
+           "descendants_adopted": adopt_orphans}
 # Counters that also cover reaped children, so an unreaped one leaves them short.
 TREE = ("cpu_children_ns", "read_syscall_bytes")
 
 
 class Meter:
-    """Take each counter before and after a phase. Sources can be replaced in tests."""
+    """Take each counter before and after a phase. Sources can be replaced in tests.
+
+    The default meter makes this process the adopter of orphaned descendants,
+    which lasts for the life of the process.
+    """
 
     def __init__(self, **sources):
         unknown = set(sources) - set(SOURCES)
@@ -136,13 +168,16 @@ class Meter:
                 reasons[name] = "counter_went_backwards"
             else:
                 values[name] = last - first
+        adopted = (before["descendants_adopted"], after["descendants_adopted"])
         states = (before["children_outstanding"], after["children_outstanding"])
         for name in TREE:
             if name not in values:
                 continue
-            failure = next((s for s in states if isinstance(s, Unavailable)), None)
+            failure = next((s for s in adopted + states if isinstance(s, Unavailable)), None)
             if failure is not None:
                 reasons[name] = str(failure)
+            elif not all(adopted):
+                reasons[name] = "descendant_adoption_failed"
             elif any(states):
                 reasons[name] = "children_outstanding"
             if name in reasons:
@@ -225,7 +260,6 @@ def main(argv=None):
     options = parser.parse_args(argv)
     if options.pairs < 1 or options.size < 1:
         parser.error("--pairs and --size must be positive")
-    orphans = adopt_orphans()
     meter = Meter()
     results = {}
     with meter.phase() as run:
@@ -233,7 +267,7 @@ def main(argv=None):
             with tempfile.TemporaryDirectory(dir=options.dir, prefix="overhead-") as directory:
                 results[name] = measure(Path(directory), name, pairs=options.pairs,
                                         size=options.size, meter=meter)
-    print(json.dumps({"note": NOTE, "orphaned_descendants_visible": orphans,
+    print(json.dumps({"note": NOTE, "orphaned_descendants_visible": adopt_orphans(),
                       "whole_run_including_setup": run, "workloads": results},
                      sort_keys=True))
 
