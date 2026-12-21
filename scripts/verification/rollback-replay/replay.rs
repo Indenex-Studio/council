@@ -749,9 +749,11 @@ fn missing_journal_at_reopen_yields_no_prediction_and_keeps_a_new_failure() {
     assert!(!journal.exists(), "a missing journal was recreated");
     assert!(fs::read(&registry).unwrap() == registry_before);
 
-    // 2. An empty file where the journal was.
+    // 2. An empty file where the journal was: the same revision, all five
+    // changed revisions and the other project.
     fs::File::create_new(&journal).unwrap();
-    assert_eq!(replay.process(&[SAME, CHANGED[0], other]), [blocked; 3]);
+    assert_eq!(replay.process(&[SAME, other]), [blocked; 2]);
+    assert_eq!(replay.process(&CHANGED), [blocked; 5]);
     assert_eq!(fs::metadata(&journal).unwrap().len(), 0);
     fs::remove_file(&journal).unwrap();
 
@@ -769,11 +771,17 @@ fn missing_journal_at_reopen_yields_no_prediction_and_keeps_a_new_failure() {
     assert!(fs::read(&registry).unwrap() == registry_before);
 
     // 4. CI fails the accepted revision while the journal is missing. The
-    // write cannot complete, but the failure is queued in the registry.
+    // write cannot complete, but that first observation alone must leave the
+    // failure queued in the registry. Nothing was queued before it, and it is
+    // checked before any redelivery could queue the failure a second time.
+    assert_eq!(replay.queued(), 0);
     assert_eq!(
         replay.process(&["observe on accepted ci-failed:accepted"]),
         [blocked]
     );
+    assert_eq!(replay.queued(), 1, "the first observation lost the failure");
+    assert!(!journal.exists(), "a missing journal was recreated");
+    // A redelivery while still missing fails too and queues no duplicate.
     assert_eq!(replay.process(&["redeliver accepted"]), ["Unavailable"]);
     assert_eq!(replay.queued(), 1);
     assert!(!journal.exists(), "a missing journal was recreated");
