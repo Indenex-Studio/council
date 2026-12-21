@@ -422,7 +422,7 @@ class ComparisonTests(unittest.TestCase):
         ]
         merged = [{"pr": 7, "merged": True}, {"pr": 8, "merged": True}]
         complete = actions_import.report(import_actions(
-            [rerun_runs], rerun_jobs, observations={"merges": merged, "shadow": [ready(7, A)]},
+            [rerun_runs], rerun_jobs, observations={"merges": merged[:1], "shadow": [ready(7, A)]},
         ), metrics)
         overall = complete["comparison"]["overall"]
         self.assertEqual(complete["diagnostics"], {"carried_over_jobs": 1, "retries": 1})
