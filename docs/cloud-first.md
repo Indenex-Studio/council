@@ -30,7 +30,9 @@ worker slots are kept for work that only a desktop or laptop can do.
        this computer, this machine, local machine, my desktop, my laptop*.
    - **Explicit choices the cloud can't honor:** a `device`, `start_from_branch`, `model`,
      `effort` or `speed`; or a Claude backend or account named in the request.
-   - **The project isn't on GitHub** (no GitHub repo or no local repository).
+   - **The project isn't on GitHub** (no GitHub repo or no local repository), or **its base has
+     commits GitHub doesn't have** (the local base isn't contained in `origin/<base>`): the cloud
+     task would start without them.
    - **No Codex account can take it:** each account takes up to `cloud_overflow_limit` (default 2)
      cloud tasks starting, running or waiting, must not be at a usage limit or have an exhausted
      window, and routing policy must allow the cloud route without an effort override. The

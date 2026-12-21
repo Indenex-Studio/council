@@ -213,6 +213,15 @@ async fn cloud_first_keeps_local_work_local() {
             assert!(st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.starts_with("Runs locally, not in the cloud")), "{args}");
         }
     }
+    // A local base with commits GitHub doesn't have: local, since the cloud would start without them.
+    let repo = PathBuf::from(p.repo_path.clone().unwrap());
+    fs::write(repo.join("c.txt"), "unpushed").unwrap();
+    git::git(&repo, &["add", "."]).unwrap();
+    git::git(&repo, &["commit", "-qm", "unpushed base"]).unwrap();
+    let (t, row) = spawn(&st, &p, json!({"title": "Unpushed", "task": "Refactor the parser."})).await;
+    assert_eq!(row["placement"], "local: its base has commits that aren't on GitHub yet");
+    assert!(!t.cloud);
+    git::git(&repo, &["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
     // A Codex account at its limit: local.
     st.settings.write().unwrap().cloud_overflow_limit = 1;
     let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();

@@ -109,6 +109,16 @@ pub fn choose(st: &AppState, project: &Project, args: &Value, task: &Value, dele
     if project.github_repo.as_deref().is_none_or(|r| r.trim().is_empty()) || project.repo_path.is_none() {
         return local("the project isn't on GitHub");
     }
+    // The cloud task starts from the base on GitHub, while local work starts from the local
+    // base. Local commits GitHub doesn't have would silently be missing in the cloud.
+    if let Some(repo) = project.repo_path.as_deref() {
+        let base = project.base_branch.as_deref().unwrap_or("main");
+        let pushed = format!("refs/remotes/origin/{base}");
+        let local_base = format!("refs/heads/{base}");
+        if super::git::git(std::path::Path::new(repo), &["merge-base", "--is-ancestor", &local_base, &pushed]).is_err() {
+            return local("its base has commits that aren't on GitHub yet");
+        }
+    }
     let mut facts = task.clone();
     facts["visual"] = serde_json::json!(false);
     let prefer = (delegated.kind == BackendKind::Codex).then_some(delegated.id.as_str());
