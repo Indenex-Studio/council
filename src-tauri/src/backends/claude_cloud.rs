@@ -28,17 +28,50 @@ struct Receipts {
     created: bool,
     unexpected: bool,
     resume: Option<String>,
+    /// What Claude printed that Council didn't recognise, cleaned for display.
+    shown: Vec<String>,
 }
 
-// Accept PTY line endings and SGR styling only. Cursor motion, embedded
-// carriage returns and malformed bytes could conceal a prompt or another ID.
-fn terminal_line(raw: &[u8]) -> Option<String> {
-    let raw = raw.strip_suffix(b"\n")?;
-    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-    let mut rest = std::str::from_utf8(raw).ok()?;
+/// The longest excerpt of unrecognised Claude output an error repeats.
+const SHOWN_LIMIT: usize = 400;
+
+// The CLI saves and restores the cursor around a scroll-region reset as it
+// starts. Taken together the three leave the cursor where it was.
+const RESET_SCROLL: &str = "\x1b7\x1b[r\x1b8";
+
+/// Escape sequences that only switch terminal modes (DEC private modes,
+/// keyboard protocols, the ASCII character set) and print nothing. Returns
+/// what follows the sequence, or None for anything else.
+fn skip_mode(escape: &str) -> Option<&str> {
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit() || b == b';');
+    if let Some(rest) = escape.strip_prefix("(B") {
+        return Some(rest);
+    }
+    let csi = escape.strip_prefix('[')?;
+    for (lead, finals) in [("?", "hl"), (">", "m"), ("<", "u")] {
+        if let Some(body) = csi.strip_prefix(lead) {
+            let end = body.find(|c: char| !(c.is_ascii_digit() || c == ';'))?;
+            let (params, rest) = body.split_at(end);
+            let f = rest.chars().next()?;
+            return (digits(params) && finals.contains(f)).then(|| &rest[1..]);
+        }
+    }
+    None
+}
+
+// Accept SGR styling and mode switches that print nothing. Cursor motion,
+// embedded carriage returns and malformed bytes could conceal a prompt or
+// another ID.
+fn plain_text(raw: &[u8]) -> Option<String> {
+    let raw = std::str::from_utf8(raw).ok()?.replace(RESET_SCROLL, "");
+    let mut rest = raw.as_str();
     let mut text = String::new();
     while let Some((plain, escape)) = rest.split_once('\x1b') {
         text.push_str(plain);
+        if let Some(next) = skip_mode(escape) {
+            rest = next;
+            continue;
+        }
         let (params, next) = escape.strip_prefix('[')?.split_once('m')?;
         if !params.bytes().all(|b| b.is_ascii_digit() || b == b';') {
             return None;
@@ -46,26 +79,93 @@ fn terminal_line(raw: &[u8]) -> Option<String> {
         rest = next;
     }
     text.push_str(rest);
+    // SI (shift in) selects the standard character set and prints nothing.
+    let text = text.replace('\x0f', "");
     (!text.chars().any(|c| c.is_control() && c != '\t')).then_some(text)
 }
 
+fn terminal_line(raw: &[u8]) -> Option<String> {
+    let raw = raw.strip_suffix(b"\n")?;
+    plain_text(raw.strip_suffix(b"\r").unwrap_or(raw))
+}
+
+/// Readable text for an error, whatever the terminal sent: escape sequences
+/// dropped, other control characters turned into spaces.
+fn readable(raw: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(raw);
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.next() {
+                Some('[') => {
+                    while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
+                }
+                Some(']') => {
+                    while chars.next().is_some_and(|c| c != '\x07' && c != '\x1b') {}
+                }
+                Some('(' | ')') => {
+                    chars.next();
+                }
+                _ => {}
+            }
+        } else if c.is_control() {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The session ID in a recovery link. The CLI may add a plain query, such as
+/// `?from=cli&m=0`; anything else after the ID rejects the link.
+fn link_id(link: &str) -> Option<&str> {
+    let rest = link.strip_prefix(URL)?;
+    let (id, query) = rest.split_once('?').unwrap_or((rest, ""));
+    (valid_id(id)
+        && query
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"=&_.-".contains(&b)))
+    .then_some(id)
+}
+
 impl Receipts {
+    fn show(&mut self, raw: &[u8]) {
+        let text = readable(raw);
+        let used: usize = self.shown.iter().map(|s| s.len()).sum();
+        if !text.is_empty() && used < SHOWN_LIMIT {
+            self.shown.push(text.chars().take(SHOWN_LIMIT - used).collect());
+        }
+    }
+
+    /// The unrecognised output so far, including an unterminated prompt.
+    fn excerpt(&self) -> Option<String> {
+        let mut parts = self.shown.clone();
+        let tail = readable(&self.partial);
+        if !tail.is_empty() && plain_text(&self.partial).is_none_or(|t| !t.trim().is_empty()) {
+            parts.push(tail.chars().take(SHOWN_LIMIT).collect());
+        }
+        let text = parts.join(" | ");
+        (!text.is_empty()).then(|| format!(" Claude printed: \"{}\".", text.chars().take(SHOWN_LIMIT).collect::<String>()))
+    }
+
     fn push(&mut self, chunk: &[u8], remember: &impl Fn(&str) -> Result<()>) -> Result<()> {
         for part in chunk.split_inclusive(|b| *b == b'\n') {
             self.partial.extend_from_slice(part);
             if !part.ends_with(b"\n") {
                 continue;
             }
-            let line = terminal_line(&self.partial);
-            self.partial.clear();
-            let Some(line) = line else {
+            let raw = std::mem::take(&mut self.partial);
+            let Some(line) = terminal_line(&raw) else {
                 self.unexpected = true;
+                self.show(&raw);
                 continue;
             };
             let line = line.trim();
             if let Some(value) = line.strip_prefix("View:") {
                 self.views += 1;
-                if let Some(id) = value.trim().strip_prefix(URL).filter(|id| valid_id(id)) {
+                if let Some(id) = link_id(value.trim()) {
                     remember(id).with_context(|| format!("Cannot save recovery link {URL}{id}"))?;
                     self.first.get_or_insert_with(|| id.to_owned());
                 }
@@ -85,7 +185,10 @@ impl Receipts {
                             && !title.contains("Created cloud session:")
                     },
                 );
-                self.unexpected |= !banner || self.created;
+                if !banner || self.created {
+                    self.unexpected = true;
+                    self.show(line.as_bytes());
+                }
                 self.created = true;
             }
         }
@@ -93,16 +196,82 @@ impl Receipts {
     }
 
     fn finish(self) -> Result<String> {
-        let tail = String::from_utf8_lossy(&self.partial);
+        // Mode resets after the last line print nothing, so they end cleanly.
+        let tail = plain_text(&self.partial)
+            .unwrap_or_else(|| String::from_utf8_lossy(&self.partial).into_owned());
         let tail = tail.trim();
         ensure!(
             self.views <= 1 && (tail.is_empty() || !(tail.starts_with("View:") || "View:".starts_with(tail))),
             "Ambiguous Claude receipts. Check the recovery links manually. No session was selected."
         );
         ensure!(!self.unexpected && tail.is_empty() && (self.resume.is_none() || self.resume == self.first),
-            "Unexpected Claude prompt or launch output. Check permissions and recovery links manually.");
+            "Unexpected Claude prompt or launch output.{} Check permissions and recovery links manually.",
+            self.excerpt().unwrap_or_default());
         self.first.context("Claude launch unconfirmed. Check permissions, sign-in and claude.ai/code before creating another worker.")
     }
+}
+
+/// Mark `dir` trusted and onboarded in the account's Claude config, as
+/// accepting the prompts once by hand would, so a launch never meets them.
+/// Only an account that is already signed in is touched (see Client::check),
+/// and only the keys Claude Code itself writes for that folder change.
+pub fn seed_folder(account: &Account, home: &Path, dir: &Path) -> Result<()> {
+    let config = match &account.folder {
+        Some(folder) => folder.join(".claude.json"),
+        None => home.join(".claude.json"),
+    };
+    let Ok(text) = std::fs::read_to_string(&config) else {
+        return Ok(()); // Not set up yet: Client::check reports the sign-in.
+    };
+    let mut v: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("Cannot read Claude settings {}", config.display()))?;
+    let root = v.as_object_mut().context("Unexpected Claude settings shape")?;
+    if root.get("oauthAccount").is_none() {
+        return Ok(());
+    }
+    let mut changed = false;
+    if root.get("hasCompletedOnboarding") != Some(&serde_json::Value::Bool(true)) {
+        root.insert("hasCompletedOnboarding".into(), true.into());
+        changed = true;
+    }
+    let projects = root
+        .entry("projects")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .context("Unexpected Claude settings shape")?;
+    let mut paths = vec![dir.to_path_buf()];
+    if let Ok(real) = dir.canonicalize() {
+        if real != dir {
+            paths.push(real);
+        }
+    }
+    for path in paths {
+        let key = path.to_str().context("Invalid launcher path")?.to_owned();
+        let entry = projects
+            .entry(key)
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .context("Unexpected Claude settings shape")?;
+        for flag in ["hasTrustDialogAccepted", "hasCompletedProjectOnboarding"] {
+            if entry.get(flag) != Some(&serde_json::Value::Bool(true)) {
+                entry.insert(flag.into(), true.into());
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    // Replace the file whole, with its own permissions, so a reader never sees half of it.
+    let parent = config.parent().context("Invalid Claude settings path")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::Write::write_all(&mut tmp, serde_json::to_string_pretty(&v)?.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.as_file()
+        .set_permissions(std::fs::metadata(&config)?.permissions())?;
+    tmp.persist(&config)
+        .with_context(|| format!("Cannot save Claude settings {}", config.display()))?;
+    Ok(())
 }
 
 pub struct Client<'a> {
@@ -262,9 +431,12 @@ impl Client<'_> {
             .stdout(terminal.try_clone()?)
             .stderr(terminal)
             .spawn()?;
-        // Only fixed descriptions go into the timeout. Even an unterminated
-        // prompt counts as output, but only a validated View counts as a receipt.
+        // Fixed descriptions go into the timeout, and, before any receipt, the
+        // cleaned text Claude printed, so an owner sees the prompt itself. Even
+        // an unterminated prompt counts as output, but only a validated View
+        // counts as a receipt.
         let mut stage: &'static str = "no output";
+        let mut shown = String::new();
         let result = timeout(limit, async {
             let mut receipts = Receipts::default();
             let mut total = 0;
@@ -277,8 +449,10 @@ impl Client<'_> {
                         ensure!(total < 256 * 1024, "Unexpected Claude terminal output");
                         receipts.push(&buf[..n], &remember)?;
                         stage = if receipts.first.is_some() {
+                            shown.clear();
                             "receipt seen, awaiting terminal EOF"
                         } else {
+                            shown = receipts.excerpt().unwrap_or_default();
                             "output without a receipt, possible interaction"
                         };
                     }
@@ -312,7 +486,7 @@ impl Client<'_> {
                 Err(_) => "launcher status unknown",
             };
             format!(
-                "Claude launch timed out after --cloud ({stage}, {status}). \
+                "Claude launch timed out after --cloud ({stage}, {status}).{shown} \
                  Check claude.ai/code manually. No automatic retry."
             )
         });
@@ -425,6 +599,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn current_cli_transcript_is_a_clean_receipt() {
+        // Claude Code 2.1.353, byte for byte apart from the ID.
+        let out = format!(
+            "\x1b7\x1b[r\x1b8\x1b[?25hCreated cloud session: Council launcher probe\r\n\
+             View: {URL}session_12345678?from=cli&m=0\r\n\
+             Resume with: claude --teleport session_12345678\r\n\
+             \x1b(B\x0f\x1b[0m\x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[>4m\
+             \x1b[?1004l\x1b[?2031l\x1b[?2004l\x1b[?7h\x1b[<u\x1b[?25h\x1b7\x1b[r\x1b8"
+        );
+        for split in 0..=out.len() {
+            let mut parser = Receipts::default();
+            parser.push(&out.as_bytes()[..split], &|_| Ok(())).unwrap();
+            parser.push(&out.as_bytes()[split..], &|_| Ok(())).unwrap();
+            assert_eq!(parser.finish().unwrap(), "session_12345678", "split {split}");
+        }
+    }
+
+    #[test]
+    fn unexpected_output_is_reported_and_bad_links_rejected() {
+        for bad in [
+            "session_12345678?x=<y>",
+            "session_12345678/x?from=cli",
+            "session_12345678#frag",
+        ] {
+            assert_eq!(link_id(&format!("{URL}{bad}")), None, "{bad}");
+        }
+        assert_eq!(link_id(&format!("{URL}session_12345678?from=cli&m=0")), Some("session_12345678"));
+        // Cursor motion still rejects a line, and its text reaches the error.
+        let mut parser = Receipts::default();
+        parser
+            .push(
+                format!("\x1b[2KPlease accept the new terms\r\nView: {URL}session_12345678\r\n").as_bytes(),
+                &|_| Ok(()),
+            )
+            .unwrap();
+        let err = parser.finish().unwrap_err().to_string();
+        assert!(err.contains("Claude printed: \"Please accept the new terms\""), "{err}");
+        assert!(!err.contains("session_12345678"));
+    }
+
+    #[test]
+    fn seeding_marks_the_folder_trusted_once_and_keeps_everything_else() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("launch");
+        std::fs::create_dir(&dir).unwrap();
+        let config = home.path().join(".claude.json");
+        let account = Account { id: "a".into(), name: "A".into(), folder: None, kind: BackendKind::Claude };
+        // Signed out: untouched.
+        std::fs::write(&config, r#"{"numStartups":3}"#).unwrap();
+        seed_folder(&account, home.path(), &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), r#"{"numStartups":3}"#);
+        std::fs::write(&config, r#"{"oauthAccount":{"x":1},"keep":[1,2],"projects":{"/other":{"hasTrustDialogAccepted":false}}}"#).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        seed_folder(&account, home.path(), &dir).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(v["keep"], serde_json::json!([1, 2]));
+        assert_eq!(v["hasCompletedOnboarding"], true);
+        assert_eq!(v["projects"]["/other"]["hasTrustDialogAccepted"], false);
+        let key = dir.to_str().unwrap();
+        assert_eq!(v["projects"][key]["hasTrustDialogAccepted"], true);
+        assert_eq!(v["projects"][key]["hasCompletedProjectOnboarding"], true);
+        assert_eq!(std::fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600);
+        let before = std::fs::metadata(&config).unwrap().modified().unwrap();
+        seed_folder(&account, home.path(), &dir).unwrap();
+        assert_eq!(std::fs::metadata(&config).unwrap().modified().unwrap(), before);
+    }
+
     #[tokio::test]
     async fn fake_cli_cloud_only() {
         let d = tempfile::tempdir().unwrap();
@@ -508,14 +750,15 @@ else:
                 .await
                 .unwrap_err();
             let message = format!("{err:#}");
-            assert!(message.len() < 256);
+            assert!(message.len() < 256 + SHOWN_LIMIT);
+            assert_eq!(message.contains("Claude printed: \"Do you trust private-sentinel?\""), mode == "prompt", "{message}");
             assert!(
                 message.contains("timed out") && message.contains(stage),
                 "{mode}"
             );
             assert!(message.contains("launcher still running"));
             assert!(message.contains("No automatic retry"));
-            for private in ["private-sentinel", "Council task", "session_12345678"] {
+            for private in ["Council task", "session_12345678"] {
                 assert!(!message.contains(private));
             }
             assert_eq!(recovery.get(), links);
