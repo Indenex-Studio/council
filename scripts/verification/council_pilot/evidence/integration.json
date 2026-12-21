@@ -1,0 +1,2801 @@
+{
+ "findings": [
+  "The sibling modules inputs, evidence and comparison were not present, so every candidate check was forced, nothing was reused and no assessment was produced. Both runs are incomplete (exit 1) by design.",
+  "environment ran for real on both sides in every case: 64 tests pass at the pinned commit, and the deliberate failing test (65 run) fails on both sides.",
+  "rust, frontend and types could not run here: Cargo's dependencies are not downloaded and node_modules is not installed. They are reported unknown, never pass. No heavy build was attempted.",
+  "Reuse, selection, expiry, dirty-tree and mismatch handling are exercised only by the driver's unit tests, with test-double sibling modules on a tiny throwaway repository. No reuse result exists yet for real Council source."
+ ],
+ "limitations": [
+  "Observation only: no result here approves, skips or gates anything, and CI is unchanged.",
+  "Covers only the listed recipes on the machine that ran them: no Tauri build, bundle, release, installer, updater, clippy, fmt, ignored real-CLI tests, GUI or cross-platform checks.",
+  "Nothing is installed or downloaded; a recipe whose runtime or dependencies are absent is reported unknown (incomplete), never pass.",
+  "Producer and reviewer are operator-supplied facts the harness cannot authenticate; without two distinct ones no result is ever reused.",
+  "Evidence lives in memory for one run id and one trial; it is never read from or written to the tested repository.",
+  "Each row's candidate_ms carries the whole shared selection cost (clean check, diff, affected), so sums over rows overstate candidate time. Workspace checkout is excluded from both sides.",
+  "Baseline and candidate run in separate clones with separate Cargo target folders, one after the other, alternating who goes first; the operating system's file cache is shared.",
+  "Toolchain identity is version output only, plus the installed package lock for npm recipes; binaries, system libraries and global Cargo caches are not hashed.",
+  "Timings are single wall-clock samples on a shared machine.",
+  "No producer or reviewer identity was supplied for these runs.",
+  "Timings come from one shared cloud container and say nothing about the user's computer."
+ ],
+ "observation_only": true,
+ "runs": [
+  {
+   "command": [
+    "python3",
+    "-EsB",
+    "scripts/verification/council_pilot/run.py",
+    "--revision",
+    "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+    "--source-label",
+    "Indenex-Studio/council",
+    "--work-parent",
+    "<scratch>",
+    "--out",
+    "<report>"
+   ],
+   "exit_code": 1,
+   "name": "all_recipes",
+   "report": {
+    "assessment": {
+     "reason": "missing_component:comparison",
+     "status": "incomplete"
+    },
+    "details": [
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "selection_ms": 41,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "cold",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "rust",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 41,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "cold",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "frontend",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 41,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "cold",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "types",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "978d445023d760ee072365adc2a8ae1f20855eaa58ce598062e295bc9c6f58f8",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "68d8dcb451f3960d397e20baaebe73cbbc4a2bfd2d74496fb818ac43cb2a44b2",
+       "reason": null,
+       "selection_ms": 41,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "cold",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "selection_ms": 46,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "repeat",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "rust",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 46,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "repeat",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "frontend",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 46,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "repeat",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "types",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "24e043a58086b22bf6b35698f475fee69ac21832871a8e988fb62f22383a2db2",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "ef6496972ae1a3433e0927742da913f2624f0782e384de994ce7eb677dd62d03",
+       "reason": null,
+       "selection_ms": 46,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "repeat",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "selection_ms": 37,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "repeat",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "rust",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 37,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "repeat",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "frontend",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 37,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "repeat",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "types",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "2f5beb08bfb96a3eec165087624dd3557ea2b92b89ea7006470446328ca7a01e",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "800d4ad16d74e87b2899f9d634179873bc7ff14e256d6bb03a57179b01338259",
+       "reason": null,
+       "selection_ms": 37,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "repeat",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "selection_ms": 42,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "unrelated_change",
+      "changed_paths": 1,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "rust",
+      "tree": "a65b56a0d12854e7b66faaf32876473ea30feb4c",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 42,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "unrelated_change",
+      "changed_paths": 1,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "frontend",
+      "tree": "a65b56a0d12854e7b66faaf32876473ea30feb4c",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 42,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "unrelated_change",
+      "changed_paths": 1,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "types",
+      "tree": "a65b56a0d12854e7b66faaf32876473ea30feb4c",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "7caef6b356d0628c372a6008cb62d073075eb19dd539bf275602572afc184a6d",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "13a1ef5c466a8c151e0afd1a14fbfe315d609d792b391d8c1c04acdab28ca5ee",
+       "reason": null,
+       "selection_ms": 42,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "unrelated_change",
+      "changed_paths": 1,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "a65b56a0d12854e7b66faaf32876473ea30feb4c",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "selection_ms": 4,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "dirty",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": true,
+      "first_lane": "baseline",
+      "forced": [
+       "dirty_tree",
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "rust",
+      "tree": "a65b56a0d12854e7b66faaf32876473ea30feb4c",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 4,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "dirty",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": true,
+      "first_lane": "baseline",
+      "forced": [
+       "dirty_tree",
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "frontend",
+      "tree": "a65b56a0d12854e7b66faaf32876473ea30feb4c",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 4,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "dirty",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": true,
+      "first_lane": "baseline",
+      "forced": [
+       "dirty_tree",
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "types",
+      "tree": "a65b56a0d12854e7b66faaf32876473ea30feb4c",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "1fd30f476b2a1ab1965611cd8d803268a83d1b2f139ccfa34b5830c68fe22ff2",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "84fb21a6e897204395fbd338aeb4b1e1d4a1cd6cd4f8182f79cb998a9d128a5e",
+       "reason": null,
+       "selection_ms": 4,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "dirty",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": true,
+      "first_lane": "baseline",
+      "forced": [
+       "dirty_tree",
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "a65b56a0d12854e7b66faaf32876473ea30feb4c",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "selection_ms": 39,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "expired",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "rust",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 39,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "expired",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "frontend",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 39,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "expired",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "types",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "aea06f6353b612b2601b6a7b0d01b58a4ae18edf508066cc60cf90974404ebe6",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "513665a0614fb2be97e07bbe6358f9f1a48dd2f1d0b099b4ae16c09d415a2683",
+       "reason": null,
+       "selection_ms": 39,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "expired",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "selection_ms": 36,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "fail_rust",
+      "changed_paths": 1,
+      "deliberate_failure": "rust",
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "rust",
+      "tree": "fc818f7de17c2ec09aa6bc3623928f5287ea4fef",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 36,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "fail_rust",
+      "changed_paths": 1,
+      "deliberate_failure": "rust",
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "frontend",
+      "tree": "fc818f7de17c2ec09aa6bc3623928f5287ea4fef",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 36,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "fail_rust",
+      "changed_paths": 1,
+      "deliberate_failure": "rust",
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "types",
+      "tree": "fc818f7de17c2ec09aa6bc3623928f5287ea4fef",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "8041bb2d3b6b6d6316942015df3d2e65a891d4b4c623da559918cb4662dc2b33",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "6a687539088c2212cf24b874981988d4af54356444c3298c472f54898e3e4ec6",
+       "reason": null,
+       "selection_ms": 36,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "fail_rust",
+      "changed_paths": 1,
+      "deliberate_failure": "rust",
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "fc818f7de17c2ec09aa6bc3623928f5287ea4fef",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "selection_ms": 35,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "fail_frontend",
+      "changed_paths": 1,
+      "deliberate_failure": "frontend",
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "rust",
+      "tree": "fcd089b206b07b416377a2b1f4babd3d464e294e",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 35,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "fail_frontend",
+      "changed_paths": 1,
+      "deliberate_failure": "frontend",
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "frontend",
+      "tree": "fcd089b206b07b416377a2b1f4babd3d464e294e",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 35,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "fail_frontend",
+      "changed_paths": 1,
+      "deliberate_failure": "frontend",
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "types",
+      "tree": "fcd089b206b07b416377a2b1f4babd3d464e294e",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "8ba993388938a5db9739ca60129c466b63ac952d701f8095ab343b65ee33bdf5",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "84fb21a6e897204395fbd338aeb4b1e1d4a1cd6cd4f8182f79cb998a9d128a5e",
+       "reason": null,
+       "selection_ms": 35,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "fail_frontend",
+      "changed_paths": 1,
+      "deliberate_failure": "frontend",
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "fcd089b206b07b416377a2b1f4babd3d464e294e",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "selection_ms": 34,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "fail_types",
+      "changed_paths": 1,
+      "deliberate_failure": "types",
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "rust",
+      "tree": "0f58c8796539e022c8784bf45ea14b28ec4644b4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 34,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "fail_types",
+      "changed_paths": 1,
+      "deliberate_failure": "types",
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "frontend",
+      "tree": "0f58c8796539e022c8784bf45ea14b28ec4644b4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 34,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "fail_types",
+      "changed_paths": 1,
+      "deliberate_failure": "types",
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "types",
+      "tree": "0f58c8796539e022c8784bf45ea14b28ec4644b4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "7490d694e456d6e46a6354f293a9144c94d996da495a603dc9b89833e06ee74f",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "ae5bd5198c2dbee64765633e211b93c0b52b5f27a1c1992924083d6846c04603",
+       "reason": null,
+       "selection_ms": 34,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "fail_types",
+      "changed_paths": 1,
+      "deliberate_failure": "types",
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "0f58c8796539e022c8784bf45ea14b28ec4644b4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:cargo_dependencies",
+       "selection_ms": 43,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "fail_environment",
+      "changed_paths": 1,
+      "deliberate_failure": "environment",
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "rust",
+      "tree": "3cf07975760a79e873a0ff519fb2dca36c48eac3",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 43,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "fail_environment",
+      "changed_paths": 1,
+      "deliberate_failure": "environment",
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "frontend",
+      "tree": "3cf07975760a79e873a0ff519fb2dca36c48eac3",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": null,
+       "log_bytes": null,
+       "log_sha256": null,
+       "reason": "missing_runtime:node_modules",
+       "selection_ms": 43,
+       "tests_ran": null,
+       "tree_changed": false
+      },
+      "case": "fail_environment",
+      "changed_paths": 1,
+      "deliberate_failure": "environment",
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "types",
+      "tree": "3cf07975760a79e873a0ff519fb2dca36c48eac3",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 1,
+       "log_bytes": 776,
+       "log_sha256": "fb83a4da20a533b2efd78b1facc19a43eef2aa21f81f79fdc2453c8d5365c512",
+       "reason": null,
+       "tests_ran": 65,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 1,
+       "log_bytes": 777,
+       "log_sha256": "0effc3947ceb0594ab6a5433e52db578a684a112a5b871e035355ebfcdd50dac",
+       "reason": null,
+       "selection_ms": 43,
+       "tests_ran": 65,
+       "tree_changed": false
+      },
+      "case": "fail_environment",
+      "changed_paths": 1,
+      "deliberate_failure": "environment",
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "3cf07975760a79e873a0ff519fb2dca36c48eac3",
+      "trial": 1
+     }
+    ],
+    "harness": {
+     "components_sha256": {
+      "comparison": null,
+      "evidence": null,
+      "inputs": null
+     },
+     "environment": "2777fff123da5a3adb0f59c75c8bc8c461799ae59832fcd80a005bf7205262fc",
+     "policy": "628d46e1a90083e0c7fbb8bf24cb6abe2abad245b1dfe1b0d789c0276e12b981",
+     "run_py_sha256": "48e64b0ec74d3422f132d15be3b073b5869ceebd64aa8a675f30da5f448f822a"
+    },
+    "limitations": [
+     "Observation only: no result here approves, skips or gates anything, and CI is unchanged.",
+     "Covers only the listed recipes on the machine that ran them: no Tauri build, bundle, release, installer, updater, clippy, fmt, ignored real-CLI tests, GUI or cross-platform checks.",
+     "Nothing is installed or downloaded; a recipe whose runtime or dependencies are absent is reported unknown (incomplete), never pass.",
+     "Producer and reviewer are operator-supplied facts the harness cannot authenticate; without two distinct ones no result is ever reused.",
+     "Evidence lives in memory for one run id and one trial; it is never read from or written to the tested repository.",
+     "Each row's candidate_ms carries the whole shared selection cost (clean check, diff, affected), so sums over rows overstate candidate time. Workspace checkout is excluded from both sides.",
+     "Baseline and candidate run in separate clones with separate Cargo target folders, one after the other, alternating who goes first; the operating system's file cache is shared.",
+     "Toolchain identity is version output only, plus the installed package lock for npm recipes; binaries, system libraries and global Cargo caches are not hashed.",
+     "Timings are single wall-clock samples on a shared machine."
+    ],
+    "observation_only": true,
+    "parameters": {
+     "cases": [
+      "cold",
+      "repeat",
+      "unrelated_change",
+      "dirty",
+      "expired",
+      "fail"
+     ],
+     "node_modules_supplied": false,
+     "producer_supplied": false,
+     "recipes": [
+      "rust",
+      "frontend",
+      "types",
+      "environment"
+     ],
+     "repeats": 2,
+     "reviewer_supplied": false,
+     "trials": 1,
+     "ttl_ms": 3600000
+    },
+    "recipes": {
+     "environment": {
+      "command": [
+       "python3",
+       "-EsB",
+       "-m",
+       "unittest",
+       "discover",
+       "-s",
+       "scripts/verification/environment",
+       "-p",
+       "test_*.py"
+      ],
+      "dir": "",
+      "needs": [],
+      "preflight": null,
+      "tools": {
+       "python3": "Python 3.13.18"
+      }
+     },
+     "frontend": {
+      "command": [
+       "npm",
+       "test"
+      ],
+      "dir": "",
+      "needs": [
+       "node_modules"
+      ],
+      "preflight": null,
+      "tools": {
+       "node": "v22.23.5",
+       "npm": "10.9.9"
+      }
+     },
+     "rust": {
+      "command": [
+       "cargo",
+       "test",
+       "--lib"
+      ],
+      "dir": "src-tauri",
+      "needs": [],
+      "preflight": [
+       "cargo",
+       "metadata",
+       "--offline",
+       "--format-version",
+       "1"
+      ],
+      "tools": {
+       "cargo": "cargo 1.97.0 (c980f4866 2026-06-30)",
+       "rustc": "rustc 1.97.0 (2d8144b78 2026-07-07)"
+      }
+     },
+     "types": {
+      "command": [
+       "npm",
+       "run",
+       "check"
+      ],
+      "dir": "",
+      "needs": [
+       "node_modules"
+      ],
+      "preflight": null,
+      "tools": {
+       "node": "v22.23.5",
+       "npm": "10.9.9"
+      }
+     }
+    },
+    "rows": [
+     {
+      "baseline_ms": 105,
+      "baseline_status": "unknown",
+      "candidate_ms": 134,
+      "candidate_status": "unknown",
+      "case": "cold",
+      "recipe": "rust",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 42,
+      "candidate_status": "unknown",
+      "case": "cold",
+      "recipe": "frontend",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 41,
+      "candidate_status": "unknown",
+      "case": "cold",
+      "recipe": "types",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1575,
+      "baseline_status": "pass",
+      "candidate_ms": 1653,
+      "candidate_status": "pass",
+      "case": "cold",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 101,
+      "baseline_status": "unknown",
+      "candidate_ms": 136,
+      "candidate_status": "unknown",
+      "case": "repeat",
+      "recipe": "rust",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 47,
+      "candidate_status": "unknown",
+      "case": "repeat",
+      "recipe": "frontend",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 46,
+      "candidate_status": "unknown",
+      "case": "repeat",
+      "recipe": "types",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1676,
+      "baseline_status": "pass",
+      "candidate_ms": 1711,
+      "candidate_status": "pass",
+      "case": "repeat",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 91,
+      "baseline_status": "unknown",
+      "candidate_ms": 119,
+      "candidate_status": "unknown",
+      "case": "repeat",
+      "recipe": "rust",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 37,
+      "candidate_status": "unknown",
+      "case": "repeat",
+      "recipe": "frontend",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 37,
+      "candidate_status": "unknown",
+      "case": "repeat",
+      "recipe": "types",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1784,
+      "baseline_status": "pass",
+      "candidate_ms": 1663,
+      "candidate_status": "pass",
+      "case": "repeat",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 100,
+      "baseline_status": "unknown",
+      "candidate_ms": 132,
+      "candidate_status": "unknown",
+      "case": "unrelated_change",
+      "recipe": "rust",
+      "reused": false,
+      "revision": "90c6408629a203479fed59b69e53618455cb1410"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 43,
+      "candidate_status": "unknown",
+      "case": "unrelated_change",
+      "recipe": "frontend",
+      "reused": false,
+      "revision": "90c6408629a203479fed59b69e53618455cb1410"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 42,
+      "candidate_status": "unknown",
+      "case": "unrelated_change",
+      "recipe": "types",
+      "reused": false,
+      "revision": "90c6408629a203479fed59b69e53618455cb1410"
+     },
+     {
+      "baseline_ms": 1617,
+      "baseline_status": "pass",
+      "candidate_ms": 1650,
+      "candidate_status": "pass",
+      "case": "unrelated_change",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "90c6408629a203479fed59b69e53618455cb1410"
+     },
+     {
+      "baseline_ms": 99,
+      "baseline_status": "unknown",
+      "candidate_ms": 87,
+      "candidate_status": "unknown",
+      "case": "dirty",
+      "recipe": "rust",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 4,
+      "candidate_status": "unknown",
+      "case": "dirty",
+      "recipe": "frontend",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 4,
+      "candidate_status": "unknown",
+      "case": "dirty",
+      "recipe": "types",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1845,
+      "baseline_status": "pass",
+      "candidate_ms": 1691,
+      "candidate_status": "pass",
+      "case": "dirty",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 82,
+      "baseline_status": "unknown",
+      "candidate_ms": 133,
+      "candidate_status": "unknown",
+      "case": "expired",
+      "recipe": "rust",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 40,
+      "candidate_status": "unknown",
+      "case": "expired",
+      "recipe": "frontend",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 39,
+      "candidate_status": "unknown",
+      "case": "expired",
+      "recipe": "types",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1700,
+      "baseline_status": "pass",
+      "candidate_ms": 1688,
+      "candidate_status": "pass",
+      "case": "expired",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 90,
+      "baseline_status": "unknown",
+      "candidate_ms": 120,
+      "candidate_status": "unknown",
+      "case": "fail_rust",
+      "recipe": "rust",
+      "reused": false,
+      "revision": "64b55151ef24ef32c48e0644658764f4c7cd9893"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 37,
+      "candidate_status": "unknown",
+      "case": "fail_rust",
+      "recipe": "frontend",
+      "reused": false,
+      "revision": "64b55151ef24ef32c48e0644658764f4c7cd9893"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 36,
+      "candidate_status": "unknown",
+      "case": "fail_rust",
+      "recipe": "types",
+      "reused": false,
+      "revision": "64b55151ef24ef32c48e0644658764f4c7cd9893"
+     },
+     {
+      "baseline_ms": 1607,
+      "baseline_status": "pass",
+      "candidate_ms": 1670,
+      "candidate_status": "pass",
+      "case": "fail_rust",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "64b55151ef24ef32c48e0644658764f4c7cd9893"
+     },
+     {
+      "baseline_ms": 86,
+      "baseline_status": "unknown",
+      "candidate_ms": 113,
+      "candidate_status": "unknown",
+      "case": "fail_frontend",
+      "recipe": "rust",
+      "reused": false,
+      "revision": "d09d8a32325aae9ada4a2b7092b41ea3bdd40009"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 35,
+      "candidate_status": "unknown",
+      "case": "fail_frontend",
+      "recipe": "frontend",
+      "reused": false,
+      "revision": "d09d8a32325aae9ada4a2b7092b41ea3bdd40009"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 35,
+      "candidate_status": "unknown",
+      "case": "fail_frontend",
+      "recipe": "types",
+      "reused": false,
+      "revision": "d09d8a32325aae9ada4a2b7092b41ea3bdd40009"
+     },
+     {
+      "baseline_ms": 1583,
+      "baseline_status": "pass",
+      "candidate_ms": 1742,
+      "candidate_status": "pass",
+      "case": "fail_frontend",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "d09d8a32325aae9ada4a2b7092b41ea3bdd40009"
+     },
+     {
+      "baseline_ms": 103,
+      "baseline_status": "unknown",
+      "candidate_ms": 112,
+      "candidate_status": "unknown",
+      "case": "fail_types",
+      "recipe": "rust",
+      "reused": false,
+      "revision": "0f7e60923aa875783a591d88ef4a4d52462e6711"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 37,
+      "candidate_status": "unknown",
+      "case": "fail_types",
+      "recipe": "frontend",
+      "reused": false,
+      "revision": "0f7e60923aa875783a591d88ef4a4d52462e6711"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 34,
+      "candidate_status": "unknown",
+      "case": "fail_types",
+      "recipe": "types",
+      "reused": false,
+      "revision": "0f7e60923aa875783a591d88ef4a4d52462e6711"
+     },
+     {
+      "baseline_ms": 1715,
+      "baseline_status": "pass",
+      "candidate_ms": 1837,
+      "candidate_status": "pass",
+      "case": "fail_types",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "0f7e60923aa875783a591d88ef4a4d52462e6711"
+     },
+     {
+      "baseline_ms": 98,
+      "baseline_status": "unknown",
+      "candidate_ms": 132,
+      "candidate_status": "unknown",
+      "case": "fail_environment",
+      "recipe": "rust",
+      "reused": false,
+      "revision": "b36ba582dc0d7c2c0a1afaf4ebda4e38b4e17de6"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 44,
+      "candidate_status": "unknown",
+      "case": "fail_environment",
+      "recipe": "frontend",
+      "reused": false,
+      "revision": "b36ba582dc0d7c2c0a1afaf4ebda4e38b4e17de6"
+     },
+     {
+      "baseline_ms": 0,
+      "baseline_status": "unknown",
+      "candidate_ms": 43,
+      "candidate_status": "unknown",
+      "case": "fail_environment",
+      "recipe": "types",
+      "reused": false,
+      "revision": "b36ba582dc0d7c2c0a1afaf4ebda4e38b4e17de6"
+     },
+     {
+      "baseline_ms": 1685,
+      "baseline_status": "fail",
+      "candidate_ms": 1633,
+      "candidate_status": "fail",
+      "case": "fail_environment",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "b36ba582dc0d7c2c0a1afaf4ebda4e38b4e17de6"
+     }
+    ],
+    "run_id": "4147179e9bd97dc756e7f4a23dd3a4ec",
+    "schema": "council-pilot-report-v1",
+    "source": {
+     "label": "Indenex-Studio/council",
+     "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+     "tree": "666cbf4343131b9a80150fefc30014352a3d25d4"
+    },
+    "summary": {
+     "baseline": {
+      "fail": 1,
+      "pass": 9,
+      "unknown": 30
+     },
+     "baseline_ms": 17742,
+     "candidate": {
+      "fail": 1,
+      "pass": 9,
+      "unknown": 30
+     },
+     "candidate_ms": 18879,
+     "complete": false,
+     "deliberate_failures": [
+      {
+       "baseline_detected": false,
+       "candidate_detected": false,
+       "case": "fail_rust",
+       "recipe": "rust"
+      },
+      {
+       "baseline_detected": false,
+       "candidate_detected": false,
+       "case": "fail_frontend",
+       "recipe": "frontend"
+      },
+      {
+       "baseline_detected": false,
+       "candidate_detected": false,
+       "case": "fail_types",
+       "recipe": "types"
+      },
+      {
+       "baseline_detected": true,
+       "candidate_detected": true,
+       "case": "fail_environment",
+       "recipe": "environment"
+      }
+     ],
+     "incomplete_reasons": [
+      "deliberate_failure_not_detected_by_reference",
+      "missing_component:comparison",
+      "missing_component:evidence",
+      "missing_component:inputs",
+      "missing_runtime:cargo_dependencies",
+      "missing_runtime:node_modules",
+      "unknown_rows"
+     ],
+     "mismatched_rows": [],
+     "notes": [
+      "no two distinct producer and reviewer identities were supplied, so reuse was never allowed",
+      "no result was reused in this run"
+     ],
+     "reused_rows": 0,
+     "rows": 40,
+     "unknown_rows": 30
+    }
+   },
+   "stderr": "council pilot: 40 rows, 0 reused, 30 unknown, 0 mismatched, incomplete (observation only)"
+  },
+  {
+   "command": [
+    "python3",
+    "-EsB",
+    "scripts/verification/council_pilot/run.py",
+    "--revision",
+    "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+    "--source-label",
+    "Indenex-Studio/council",
+    "--recipes",
+    "environment",
+    "--trials",
+    "2",
+    "--work-parent",
+    "<scratch>",
+    "--out",
+    "<report>"
+   ],
+   "exit_code": 1,
+   "name": "environment_two_trials",
+   "report": {
+    "assessment": {
+     "reason": "missing_component:comparison",
+     "status": "incomplete"
+    },
+    "details": [
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "42fca4476ad2fc896f2b9af5861d8844dac474111c1158d4a23ca7aa27833c8e",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "f69f92eaac4c8ef62811ae8155d338d508f18594b85cd4a3285e66d7e65847b4",
+       "reason": null,
+       "selection_ms": 32,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "cold",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "7f890e0cecb822ad4b02c7df997d4bb9d3f249a022b8daef8748d4ce5d75b5b6",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "bf4a6672b0d175846bb5f8431ab3055ccc2362f0d40c631509c80c6ccc2b8ad6",
+       "reason": null,
+       "selection_ms": 44,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "repeat",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "dd1f8c3c18e71f9893e9f676d2537038b3dc24a3b376a75e332197c7353c2f20",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "028fbb071c2b19e62b0ff514d80acd395b0c14a636a5f00cba9e353b633c95f4",
+       "reason": null,
+       "selection_ms": 48,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "repeat",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "82c143084783bde6cf4080481099bbbcffc86db1001a71a643fcf4dc5fceccb1",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "e3b354b4d53f66974a0a79b8454b546c7501618b2da7707f9f27b7a2821e812d",
+       "reason": null,
+       "selection_ms": 42,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "unrelated_change",
+      "changed_paths": 1,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "a65b56a0d12854e7b66faaf32876473ea30feb4c",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "bd991a14767aa2a60af1316446548dd3b5f9b0a17607a36d4cdac394a5497fff",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "d044f14e09d497d5a0e2e0a6a41ad09561f5793e0daee4ffc9877e1c40cf9c3b",
+       "reason": null,
+       "selection_ms": 4,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "dirty",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": true,
+      "first_lane": "baseline",
+      "forced": [
+       "dirty_tree",
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "a65b56a0d12854e7b66faaf32876473ea30feb4c",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "1686cdc2dfbbd6313a2aeb2816198403e73ae2a3946f33b687ba0027c95e34dc",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "0e35b686d3c6f3eef8a958cfde13731fb48e9c28cf9844939ac32ab18cfecd56",
+       "reason": null,
+       "selection_ms": 45,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "expired",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 1,
+       "log_bytes": 776,
+       "log_sha256": "51991faf52e9ccda43886e364f7b0f6bd17afe36574881cd83f8e418f0034f09",
+       "reason": null,
+       "tests_ran": 65,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 1,
+       "log_bytes": 777,
+       "log_sha256": "0c2ebeddacd6994e43b42141290dcf4714605a2f84aa6d64147fd2c3abcbd72b",
+       "reason": null,
+       "selection_ms": 31,
+       "tests_ran": 65,
+       "tree_changed": false
+      },
+      "case": "fail_environment",
+      "changed_paths": 1,
+      "deliberate_failure": "environment",
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "3cf07975760a79e873a0ff519fb2dca36c48eac3",
+      "trial": 1
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "a1f24fb21f4ac7a02a0776266c2bfc7257752c66346a40d60b4af508ca98d9f8",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "245e197029f65d9c0354d880f0954f3654aa52289fae873e80c3e94cfebabf2c",
+       "reason": null,
+       "selection_ms": 36,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "cold",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 2
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "85d2e711636feeb6138d2bd496222f9232e72030706732ac457bd1fe97fa4a79",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "be941d31319a618feba9421066cb6be0926cd4cd010e276cb92106cce23d318c",
+       "reason": null,
+       "selection_ms": 34,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "repeat",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 2
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "e608e952fa8f87d96a993548fe774d13c6c5b257c85d69d3d01ebbaa8acae978",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "c331dbc8676979f7cb0aa9077d935bc00eba87d9a23d9cf36d06cb560bccab47",
+       "reason": null,
+       "selection_ms": 32,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "repeat",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 2
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "42fca4476ad2fc896f2b9af5861d8844dac474111c1158d4a23ca7aa27833c8e",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "7537891e104f5cb95f3235ad42a05925fea4797148a1c2cae9856e9d4f08358a",
+       "reason": null,
+       "selection_ms": 37,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "unrelated_change",
+      "changed_paths": 1,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "a65b56a0d12854e7b66faaf32876473ea30feb4c",
+      "trial": 2
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "c52e74fba422470472b59d0ca979af6f7638006c128d701b5f2387b615712f86",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "2ca86695b3de840801c307d0a0688cf365a4d9d9475c6fb6016d400da584d02d",
+       "reason": null,
+       "selection_ms": 4,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "dirty",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": true,
+      "first_lane": "candidate",
+      "forced": [
+       "dirty_tree",
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "a65b56a0d12854e7b66faaf32876473ea30feb4c",
+      "trial": 2
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "d542ed0f2f21b6a3b905e44ff246edbca4cdc51cd71663cf4b5b7fa69225e5eb",
+       "reason": null,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 0,
+       "log_bytes": 163,
+       "log_sha256": "d76d5f14589930c958c2aa2c058bbe0a07cf736e69234b956b8f1d6ccf5bbc1e",
+       "reason": null,
+       "selection_ms": 43,
+       "tests_ran": 64,
+       "tree_changed": false
+      },
+      "case": "expired",
+      "changed_paths": 0,
+      "deliberate_failure": null,
+      "dirty": false,
+      "first_lane": "baseline",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
+      "trial": 2
+     },
+     {
+      "affected": null,
+      "baseline": {
+       "exit_code": 1,
+       "log_bytes": 776,
+       "log_sha256": "fbacbeca61d051ff813a7ec4e0e5a65f4b658fb78847731a737ec06de3ef8f7a",
+       "reason": null,
+       "tests_ran": 65,
+       "tree_changed": false
+      },
+      "candidate": {
+       "exit_code": 1,
+       "log_bytes": 777,
+       "log_sha256": "aab056e825aed4a5f22539e272bcc5650960c3e89c3f925ac66bce5c88af71d5",
+       "reason": null,
+       "selection_ms": 38,
+       "tests_ran": 65,
+       "tree_changed": false
+      },
+      "case": "fail_environment",
+      "changed_paths": 1,
+      "deliberate_failure": "environment",
+      "dirty": false,
+      "first_lane": "candidate",
+      "forced": [
+       "missing_component:comparison",
+       "missing_component:evidence",
+       "missing_component:inputs",
+       "no_independent_identities"
+      ],
+      "recipe": "environment",
+      "tree": "3cf07975760a79e873a0ff519fb2dca36c48eac3",
+      "trial": 2
+     }
+    ],
+    "harness": {
+     "components_sha256": {
+      "comparison": null,
+      "evidence": null,
+      "inputs": null
+     },
+     "environment": "2777fff123da5a3adb0f59c75c8bc8c461799ae59832fcd80a005bf7205262fc",
+     "policy": "628d46e1a90083e0c7fbb8bf24cb6abe2abad245b1dfe1b0d789c0276e12b981",
+     "run_py_sha256": "48e64b0ec74d3422f132d15be3b073b5869ceebd64aa8a675f30da5f448f822a"
+    },
+    "limitations": [
+     "Observation only: no result here approves, skips or gates anything, and CI is unchanged.",
+     "Covers only the listed recipes on the machine that ran them: no Tauri build, bundle, release, installer, updater, clippy, fmt, ignored real-CLI tests, GUI or cross-platform checks.",
+     "Nothing is installed or downloaded; a recipe whose runtime or dependencies are absent is reported unknown (incomplete), never pass.",
+     "Producer and reviewer are operator-supplied facts the harness cannot authenticate; without two distinct ones no result is ever reused.",
+     "Evidence lives in memory for one run id and one trial; it is never read from or written to the tested repository.",
+     "Each row's candidate_ms carries the whole shared selection cost (clean check, diff, affected), so sums over rows overstate candidate time. Workspace checkout is excluded from both sides.",
+     "Baseline and candidate run in separate clones with separate Cargo target folders, one after the other, alternating who goes first; the operating system's file cache is shared.",
+     "Toolchain identity is version output only, plus the installed package lock for npm recipes; binaries, system libraries and global Cargo caches are not hashed.",
+     "Timings are single wall-clock samples on a shared machine."
+    ],
+    "observation_only": true,
+    "parameters": {
+     "cases": [
+      "cold",
+      "repeat",
+      "unrelated_change",
+      "dirty",
+      "expired",
+      "fail"
+     ],
+     "node_modules_supplied": false,
+     "producer_supplied": false,
+     "recipes": [
+      "environment"
+     ],
+     "repeats": 2,
+     "reviewer_supplied": false,
+     "trials": 2,
+     "ttl_ms": 3600000
+    },
+    "recipes": {
+     "environment": {
+      "command": [
+       "python3",
+       "-EsB",
+       "-m",
+       "unittest",
+       "discover",
+       "-s",
+       "scripts/verification/environment",
+       "-p",
+       "test_*.py"
+      ],
+      "dir": "",
+      "needs": [],
+      "preflight": null,
+      "tools": {
+       "python3": "Python 3.13.18"
+      }
+     }
+    },
+    "rows": [
+     {
+      "baseline_ms": 1661,
+      "baseline_status": "pass",
+      "candidate_ms": 1661,
+      "candidate_status": "pass",
+      "case": "cold",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1662,
+      "baseline_status": "pass",
+      "candidate_ms": 1792,
+      "candidate_status": "pass",
+      "case": "repeat",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1629,
+      "baseline_status": "pass",
+      "candidate_ms": 1806,
+      "candidate_status": "pass",
+      "case": "repeat",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1757,
+      "baseline_status": "pass",
+      "candidate_ms": 1814,
+      "candidate_status": "pass",
+      "case": "unrelated_change",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "90c6408629a203479fed59b69e53618455cb1410"
+     },
+     {
+      "baseline_ms": 1643,
+      "baseline_status": "pass",
+      "candidate_ms": 1813,
+      "candidate_status": "pass",
+      "case": "dirty",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1760,
+      "baseline_status": "pass",
+      "candidate_ms": 1691,
+      "candidate_status": "pass",
+      "case": "expired",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1697,
+      "baseline_status": "fail",
+      "candidate_ms": 1645,
+      "candidate_status": "fail",
+      "case": "fail_environment",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "b36ba582dc0d7c2c0a1afaf4ebda4e38b4e17de6"
+     },
+     {
+      "baseline_ms": 1620,
+      "baseline_status": "pass",
+      "candidate_ms": 1623,
+      "candidate_status": "pass",
+      "case": "cold",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1733,
+      "baseline_status": "pass",
+      "candidate_ms": 1723,
+      "candidate_status": "pass",
+      "case": "repeat",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1736,
+      "baseline_status": "pass",
+      "candidate_ms": 1666,
+      "candidate_status": "pass",
+      "case": "repeat",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1664,
+      "baseline_status": "pass",
+      "candidate_ms": 1753,
+      "candidate_status": "pass",
+      "case": "unrelated_change",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "90c6408629a203479fed59b69e53618455cb1410"
+     },
+     {
+      "baseline_ms": 1651,
+      "baseline_status": "pass",
+      "candidate_ms": 1839,
+      "candidate_status": "pass",
+      "case": "dirty",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1659,
+      "baseline_status": "pass",
+      "candidate_ms": 1726,
+      "candidate_status": "pass",
+      "case": "expired",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd"
+     },
+     {
+      "baseline_ms": 1588,
+      "baseline_status": "fail",
+      "candidate_ms": 1644,
+      "candidate_status": "fail",
+      "case": "fail_environment",
+      "recipe": "environment",
+      "reused": false,
+      "revision": "b36ba582dc0d7c2c0a1afaf4ebda4e38b4e17de6"
+     }
+    ],
+    "run_id": "48515da644fd4d1233d17b69c3162817",
+    "schema": "council-pilot-report-v1",
+    "source": {
+     "label": "Indenex-Studio/council",
+     "revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+     "tree": "666cbf4343131b9a80150fefc30014352a3d25d4"
+    },
+    "summary": {
+     "baseline": {
+      "fail": 2,
+      "pass": 12,
+      "unknown": 0
+     },
+     "baseline_ms": 23460,
+     "candidate": {
+      "fail": 2,
+      "pass": 12,
+      "unknown": 0
+     },
+     "candidate_ms": 24196,
+     "complete": false,
+     "deliberate_failures": [
+      {
+       "baseline_detected": true,
+       "candidate_detected": true,
+       "case": "fail_environment",
+       "recipe": "environment"
+      },
+      {
+       "baseline_detected": true,
+       "candidate_detected": true,
+       "case": "fail_environment",
+       "recipe": "environment"
+      }
+     ],
+     "incomplete_reasons": [
+      "missing_component:comparison",
+      "missing_component:evidence",
+      "missing_component:inputs"
+     ],
+     "mismatched_rows": [],
+     "notes": [
+      "no two distinct producer and reviewer identities were supplied, so reuse was never allowed",
+      "no result was reused in this run"
+     ],
+     "reused_rows": 0,
+     "rows": 14,
+     "unknown_rows": 0
+    }
+   },
+   "stderr": "council pilot: 14 rows, 0 reused, 0 unknown, 0 mismatched, incomplete (observation only)"
+  }
+ ],
+ "schema": "council-pilot-integration-v1",
+ "source": {
+  "driver_commit": "16e2ef47926491265e46925ec5edbaa44fe323dc",
+  "pinned_revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+  "repository": "Indenex-Studio/council"
+ },
+ "unit_tests": [
+  {
+   "command": [
+    "python3",
+    "-EsB",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "scripts/verification/council_pilot",
+    "-p",
+    "test_*.py"
+   ],
+   "exit_code": 0,
+   "name": "driver",
+   "result": "OK",
+   "tests_ran": 26
+  },
+  {
+   "command": [
+    "python3",
+    "-EsB",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "scripts/verification/environment",
+    "-p",
+    "test_*.py"
+   ],
+   "exit_code": 0,
+   "name": "environment_suite_on_branch",
+   "result": "OK",
+   "tests_ran": 64
+  }
+ ],
+ "where": "Council cloud worker container (Linux x86_64), offline for dependencies"
+}
