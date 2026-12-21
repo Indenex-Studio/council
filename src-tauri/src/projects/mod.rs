@@ -21,6 +21,7 @@ pub mod heartbeat;
 pub mod instructions;
 pub(crate) mod queue;
 mod recovery;
+pub mod resource_pause;
 pub(crate) mod queue_health;
 mod publication;
 pub use publication::{open_pr, review_gate};
@@ -2692,6 +2693,34 @@ done
         assert!(notes.iter().any(|n| n.contains("check the CI run")), "the earlier one is delivered too: {notes:?}");
         assert!(st.store.pending_followups(Some(&proj.id)).unwrap().is_empty());
         // It was started with the notes (the fake CLI then asks for an approval).
+        wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
+        let _ = stop(&st, &c.id).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_coordinator_is_restarted_for_its_notes_a_few_times() {
+        let (_t, st, sink, _ev, proj) = setup(false);
+        let claude = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap();
+        let mut input = project_input(&proj);
+        input.coordinator_account_id = Some(claude.id.clone());
+        let proj = update_project(&st, &proj.id, input).unwrap();
+        let c = coordinator::seat(&st, &proj, "coordinator").unwrap();
+        st.store.set_thread_session(&c.id, Some("sess-1")).unwrap();
+        st.store.set_thread_status(&c.id, "failed", Some("API Error: 500")).unwrap();
+        // Out of restarts: the note waits on disk and nothing starts.
+        st.note_delivery.lock().unwrap().entry(proj.id.clone()).or_default().failed_restarts_for_test(3);
+        st.store.add_followup(&proj.id, 0, "check the build").unwrap();
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        assert!(!is_running(&st, &c.id).await);
+        assert_eq!(st.store.coordinator_notes().unwrap().len(), 1);
+        assert_eq!(st.store.pending_followups(Some(&proj.id)).unwrap().len(), 1, "not fired");
+        // With restarts left it is started in its session with the note.
+        st.note_delivery.lock().unwrap().entry(proj.id.clone()).or_default().failed_restarts_for_test(0);
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        let notes: Vec<String> = st.store.items(&c.id, None).unwrap().into_iter().filter(|i| i.kind == "note").map(|i| i.text).collect();
+        assert!(notes.iter().any(|n| n.contains("check the build")), "{notes:?}");
+        assert!(st.store.pending_followups(Some(&proj.id)).unwrap().is_empty(), "fired once delivered");
+        assert!(st.store.coordinator_notes().unwrap().is_empty());
         wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
         let _ = stop(&st, &c.id).await;
     }
