@@ -103,7 +103,7 @@ static LAST_SPAWN: Mutex<Option<Instant>> = Mutex::new(None);
 /// Wait for this start's turn: starts are at least the gap apart. The slot is
 /// claimed before waiting, so concurrent callers queue up one gap after another.
 pub async fn stagger() {
-    let gap = env_num::<u64>("COUNCIL_SPAWN_GAP_MS").map(Duration::from_millis).unwrap_or(SPAWN_GAP);
+    let gap = env_num::<u64>("COUNCIL_SPAWN_GAP_MS").map(|ms| Duration::from_millis(ms.min(60_000))).unwrap_or(SPAWN_GAP);
     if let Some(wait) = claim(&LAST_SPAWN, Instant::now(), gap) {
         tokio::time::sleep(wait).await;
     }
