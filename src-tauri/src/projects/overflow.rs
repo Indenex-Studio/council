@@ -46,7 +46,7 @@ fn unsuitable(st: &AppState, t: &Thread) -> Result<Option<&'static str>> {
         return Ok(Some("reviews run on this computer"));
     }
     if t.visual {
-        return Ok(Some("graphical work runs on this computer"));
+        return Ok(Some("graphical work is placed when it starts (cloud first), not moved"));
     }
     if t.model.is_some() {
         return Ok(Some("a model was chosen for it"));

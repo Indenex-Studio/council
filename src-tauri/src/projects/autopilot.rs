@@ -610,7 +610,15 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 .filter_map(|c| c.detail)
                 .filter_map(|id| st.store.thread(&id).ok().and_then(|r| r.account_id))
                 .collect();
-            let (accounts, cloud) = match cloud_reviewer_accounts(st, &project, t, count, &used) {
+            // Local work is pushed to its branch on GitHub first, so a cloud reviewer can fetch it.
+            let cloud_accounts = match cloud_reviewer_accounts(st, &project, t, count, &used) {
+                Ok(a) if !t.cloud => match push_for_review(st, t, &head).await {
+                    Ok(()) => Ok(a),
+                    Err(e) => Err(format!("Council couldn't push its branch to GitHub for a cloud review: {e:#}")),
+                },
+                other => other,
+            };
+            let (accounts, cloud) = match cloud_accounts {
                 Ok(a) => (a, true),
                 Err(why) => {
                     if claim(st, &t.id, &head, "local-review", Some(&why)).unwrap_or(false) {
@@ -1066,8 +1074,11 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
     if !st.settings().cloud_first {
         return Err("cloud first is off".into());
     }
-    if !(author.cloud && author.backend == "codex") {
-        return Err("the work ran on this computer and its branch isn't on GitHub".into());
+    if author.cloud && author.backend != "codex" {
+        return Err("Claude cloud work is handed off by hand".into());
+    }
+    if !author.cloud && author.worktree_path.as_deref().is_none_or(|w| crate::devices::split(w).is_some()) {
+        return Err("the work ran on another computer, so Council can't push it for a cloud review".into());
     }
     if project.github_repo.as_deref().is_none_or(|r| r.trim().is_empty()) {
         return Err("the project isn't on GitHub".into());
@@ -1215,6 +1226,62 @@ pub fn pin_review_head(st: &AppState, reviewer: &str, head: &str) {
     if claim(st, reviewer, head, "review-head", None).unwrap_or(false) {
         complete(st, reviewer, head, "review-head");
     }
+}
+
+/// Push a local worker's exact commit to its own branch on GitHub, so a cloud reviewer can fetch
+/// it. A plain push of that one commit to that one branch: never forced, never another branch. A
+/// branch on GitHub that has moved elsewhere refuses it, and the review stays local.
+pub(crate) async fn push_for_review(st: &AppState, t: &Thread, head: &str) -> Result<()> {
+    anyhow::ensure!(!t.cloud, "Cloud work is already on GitHub");
+    // A push creates or moves a branch on GitHub: only without the "ask before GitHub writes"
+    // setting, as for every other write Council makes on its own.
+    anyhow::ensure!(!st.settings().github_confirm_writes, "Council asks before writing to GitHub (Settings), so it doesn't push work for a cloud review by itself");
+    let wt = t.worktree_path.as_deref().filter(|w| crate::devices::split(w).is_none()).context("No worktree on this computer")?;
+    let branch = t.branch.as_deref().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).context("Missing branch")?;
+    let base = t.base.as_deref().context("Missing base")?;
+    anyhow::ensure!(head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid commit");
+    // The same checked, isolated push publication uses: the reserved repository only (origin and
+    // push URLs verified, no redirects or user git config), that exact commit, never forced.
+    let mut t = t.clone();
+    crate::github::reservation::verify(st, &mut t).await?;
+    let project = st.store.project(&t.project_id)?;
+    let repo = project.github_repo.as_deref().context("The project isn't on GitHub")?;
+    let destination = crate::github::publication::Destination::for_worker(st, &t, repo).await?;
+    crate::github::publication::push_branch(st, &destination, Path::new(wt), branch, base, t.pr_url.as_deref(), head, || Ok(())).await?;
+    Ok(())
+}
+
+/// A file a cloud worker committed (a screenshot under `.council/visuals/`, say), read from its
+/// branch on GitHub at its current head: fetched into the project's repository under Council's
+/// own ref, then read from that exact commit. At most 64 MB.
+pub(crate) async fn file_at_cloud_head(st: &AppState, t: &Thread, path: &str) -> Result<Vec<u8>> {
+    anyhow::ensure!(t.cloud, "Not a cloud worker");
+    let rel = path.trim_start_matches("./");
+    anyhow::ensure!(
+        !rel.is_empty() && !rel.starts_with('/') && !rel.starts_with('-') && !rel.split('/').any(|p| p == ".." || p.is_empty()) && !rel.contains(':'),
+        "Give the image's path in the worker's repository, e.g. .council/visuals/concept.png"
+    );
+    let project = st.store.project(&t.project_id)?;
+    let repo = project.repo_path.clone().context("The project needs its local repository to read a cloud worker's images")?;
+    let head = super::current_head(st, t).await?;
+    let branch = t.branch.clone().context("Missing cloud branch")?;
+    let refname = format!("refs/council/visual/{}", t.id);
+    let repo2 = repo.clone();
+    let head2 = head.clone();
+    tokio::task::block_in_place(move || {
+        git::git(Path::new(&repo2), &["fetch", "--quiet", "--no-tags", "origin", &format!("+refs/heads/{branch}:{refname}")])
+            .context("Council could not fetch the cloud worker's branch")?;
+        git::git(Path::new(&repo2), &["cat-file", "-e", &format!("{head2}^{{commit}}")]).context("The fetched branch doesn't contain the commit GitHub reported; it may have moved")
+    })?;
+    let out = tokio::process::Command::new("git")
+        .arg("-C").arg(&repo)
+        .args(["cat-file", "blob", &format!("{head}:{rel}")])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await?;
+    anyhow::ensure!(out.status.success(), "No file {rel} on the worker's branch at {}", &head[..8]);
+    anyhow::ensure!(out.stdout.len() <= 64 << 20, "{rel} is too large");
+    Ok(out.stdout)
 }
 
 /// The worker a cloud reviewer reviews, for a read-only Codex cloud worker with `review_of`.

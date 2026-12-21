@@ -343,7 +343,7 @@ const CLOUD_OPEN: &str = "kind='user' AND status IN ('cloud_pending','cloud_queu
 // permitted only for Codex, after the v23 classifier established provenance.
 pub(super) const UNSENT_LAUNCH: &str = "
     kind='worker' AND generation=0 AND session_id IS NULL AND error IS NULL
-    AND visual=0 AND cloud_monitor IS NULL
+    AND (visual=0 OR backend='codex') AND cloud_monitor IS NULL
     AND (backend='codex' OR (backend='claude' AND started_at IS NULL))
     AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review')))
     AND length(trim(branch))>0 AND length(trim(base))>0

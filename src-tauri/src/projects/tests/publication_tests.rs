@@ -1319,3 +1319,32 @@ async fn concurrent_fetch_wins_over_publication_tracking() {
     );
     assert_eq!(delivery_of(&t).unwrap().unpushed, 1);
 }
+
+/// Work from this computer is pushed for a cloud review through the checked publication push:
+/// only when Council may write to GitHub without asking, that exact commit, its own branch, to the
+/// reserved repository, never forced.
+#[tokio::test]
+async fn local_work_is_pushed_for_a_cloud_review_only_with_writes_allowed() {
+    let (d, st, _sink, t, _) = local_fixture();
+    let wt = d.path().join("worker");
+    let bare = st.paths.runtime.join("test-origin.git");
+    git::git(&wt, &["init", "--bare", bare.to_str().unwrap()]).unwrap();
+    git::git(&wt, &["commit", "--allow-empty", "-qm", "work"]).unwrap();
+    let sha = publication::local_head(&t).unwrap();
+    fs::write(d.path().join("head"), &sha).unwrap();
+    {
+        let mut s = st.settings.write().unwrap();
+        s.github_enabled = true;
+        s.github_confirm_writes = true;
+    }
+    let err = crate::projects::autopilot::push_for_review(&st, &t, &sha).await.unwrap_err();
+    assert!(err.to_string().contains("asks before writing to GitHub"), "{err:#}");
+    assert!(git::git(&bare, &["rev-parse", "--verify", "refs/heads/codex/task"]).is_err());
+    st.settings.write().unwrap().github_confirm_writes = false;
+    crate::projects::autopilot::push_for_review(&st, &t, &sha).await.unwrap();
+    assert_eq!(git::git(&bare, &["rev-parse", "refs/heads/codex/task"]).unwrap().trim(), sha);
+    // Cloud work is never pushed from here.
+    let mut cloud = t.clone();
+    cloud.cloud = true;
+    assert!(crate::projects::autopilot::push_for_review(&st, &cloud, &sha).await.is_err());
+}

@@ -884,8 +884,8 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     if let Err(e) = cloud::check_cloud_ok(project) {
         return fail(e);
     }
-    if thread.visual {
-        return fail(anyhow::anyhow!("Graphical work needs Council's image tools and your apps, so it runs on one of your computers, not in the cloud"));
+    if thread.visual && account.kind == BackendKind::Claude {
+        return fail(anyhow::anyhow!("Graphical Claude cloud work is unsupported. Codex cloud workers capture screenshots and commit them under .council/visuals/"));
     }
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let claude = account.kind == BackendKind::Claude;

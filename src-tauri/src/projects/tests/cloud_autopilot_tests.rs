@@ -338,3 +338,33 @@ async fn coordinator_cloud_review_counts_only_for_its_start_commit() {
     assert_eq!(reviews[0].data.as_ref().unwrap()["expected_sha"], head.as_str());
     assert_eq!(reviews[0].data.as_ref().unwrap()["passed"], false);
 }
+
+/// Work from this computer is pushed (that exact commit, its own branch, never forced) so a cloud
+/// reviewer can fetch it; a cloud worker's committed screenshot is read from its pushed head.
+#[tokio::test(flavor = "multi_thread")]
+async fn cloud_images_are_read_from_the_branch() {
+    let (d, st, _sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let root = d.path();
+    let repo = root.join("repo");
+    let origin = root.join("origin.git");
+    git::git(root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["push", "-q", "origin", "main"]).unwrap();
+
+    // A cloud worker's screenshot, committed and pushed to its branch.
+    let work = root.join("cloud");
+    git::git(root, &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]).unwrap();
+    fs::create_dir_all(work.join(".council/visuals")).unwrap();
+    fs::write(work.join(".council/visuals/concept.png"), b"\x89PNG fake").unwrap();
+    let head = push(root, &work, "feature");
+    let bytes = autopilot::file_at_cloud_head(&st, &t, ".council/visuals/concept.png").await.unwrap();
+    assert_eq!(bytes, b"\x89PNG fake");
+    for bad in ["../etc/passwd", "/etc/passwd", "-x", "a//b", "HEAD:x"] {
+        assert!(autopilot::file_at_cloud_head(&st, &t, bad).await.is_err(), "{bad}");
+    }
+    assert!(autopilot::file_at_cloud_head(&st, &t, ".council/visuals/missing.png").await.is_err());
+    let _ = head;
+
+    // Cloud work and work on another computer are never pushed from here.
+    assert!(autopilot::push_for_review(&st, &t, &"a".repeat(40)).await.is_err());
+}
