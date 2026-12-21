@@ -209,8 +209,10 @@ class Malformed(unittest.TestCase):
     def test_multiline_toolchain_output_is_accepted(self):
         for good in ["rustc 1.90.0 (1159e78c4 2025-09-14)\nbinary: rustc\ncommit-date: 2025-09-14\n"
                      "host: x86_64-unknown-linux-gnu\nrelease: 1.90.0\nLLVM version: 20.1.8\n",
-                     "v22.1.0\n", "v22.1.0", "\nPython 3.13.18\n", "go version go1.23 linux/amd64", "cargo unavailable",
-                     "rustc 1.90.0 \u2014 caf\u00e9\n", "x" * 4096]:
+                     "v22.1.0\n", "v22.1.0", "\nPython 3.13.18\n", "go version go1.23 linux/amd64",
+                     "rustc 1.90.0 \u2014 caf\u00e9\n", "x" * 4096,
+                     "rustc 1.90.0\nhost: x86_64-unknown-linux-gnu\n", "node v22 (errors: 0)", "tool 1.0\nnotes: none found\n",
+                     "1.0 found", "terror 1.0"]:
             self.assertTrue(self.both(toolchain=good), repr(good))
 
     def test_blank_placeholder_and_unprintable_toolchains_are_refused(self):
@@ -233,6 +235,25 @@ class Malformed(unittest.TestCase):
     def test_oversized_commands_are_refused(self):
         self.assertFalse(self.both(command=["a"] * 257))
         self.assertFalse(self.both(command=["cargo", "x" * 4097]))
+
+
+    def test_a_toolchain_that_could_not_be_probed_is_refused(self):
+        # src-tauri/src/verify/mod.rs writes "<program> unavailable" for each program in toolchain_probe.
+        council = ["rustc unavailable", "node unavailable", "python3 unavailable", "go unavailable"]
+        others = ["cargo unavailable", "unavailable", "Unavailable", "RUSTC UNAVAILABLE", "rustc unavailable\n",
+                  " rustc unavailable ", "\nrustc unavailable\n", "rustc  unavailable", "toolchain is unavailable",
+                  "rustc 1.90.0\nnode unavailable\n", "node unavailable\nrustc 1.90.0\n",
+                  "rustc 1.90.0\nunknown\n", "none\nrustc 1.90.0", "rustc 1.90.0\n n/a \n",
+                  "sh: 1: rustc: not found", "bash: node: command not found\n", "rustc: No such file or directory",
+                  "error: rustup could not choose a version of rustc to run\n", "Error: no toolchain",
+                  "fatal: not a toolchain", "rustc 1.90.0\nerror: component missing\n",
+                  "error: toolchain 'stable' is not installed", "toolchain 'stable' is not installed\n"]
+        for bad in council + others:
+            self.assertFalse(self.both(toolchain=bad), repr(bad))
+            self.assertFalse(reusable(expected(), record(toolchain=bad), NOW), repr(bad))
+            self.assertFalse(reusable(expected(toolchain=bad), record(), NOW), repr(bad))
+        for key in evidence.TOKENS:
+            self.assertFalse(self.both(**{key: "unavailable"}), key)
 
 
 class Substitution(unittest.TestCase):
@@ -353,7 +374,22 @@ MUTANTS = [
     ('and value.replace("\\n", "").isprintable()', 'and "\\x00" not in value'),
     ('and value.replace("\\n", "").isprintable()', 'and value.replace("\\n", "").replace("\\t", "").isprintable()'),
     ('and value.replace("\\n", "").isprintable()', "and value.isprintable()"),
-    ('        and value.replace("\\n", "").isprintable()\n        and not _placeholder(value)', '        and value.replace("\\n", "").isprintable()'),
+    ('        and value.replace("\\n", "").isprintable()\n        and not any(_placeholder(line) or _failed_probe(line) for line in value.split("\\n"))', '        and value.replace("\\n", "").isprintable()'),
+    ("any(_placeholder(line) or _failed_probe(line) for line", "any(_failed_probe(line) for line"),
+    ("any(_placeholder(line) or _failed_probe(line) for line", "any(_placeholder(line) for line"),
+    ('for line in value.split("\\n"))', "for line in [value])"),
+    ("words = line.strip().casefold()", "words = line.strip()"),
+    ("words = line.strip().casefold()", "words = line.casefold()"),
+    ("return words.endswith(FAILED_PROBE_ENDINGS) or words.startswith(FAILED_PROBE_STARTS)", "return words.endswith(FAILED_PROBE_ENDINGS)"),
+    ("return words.endswith(FAILED_PROBE_ENDINGS) or words.startswith(FAILED_PROBE_STARTS)", "return words.startswith(FAILED_PROBE_STARTS)"),
+    ("return words.endswith(FAILED_PROBE_ENDINGS) or words.startswith(FAILED_PROBE_STARTS)", "return words in FAILED_PROBE_ENDINGS or words.startswith(FAILED_PROBE_STARTS)"),
+    ('FAILED_PROBE_ENDINGS = ("unavailable", ', "FAILED_PROBE_ENDINGS = ("),
+    ('"not found", "no such', '"no such'),
+    ('"no such file or directory", ', ""),
+    (', "not installed")', ")"),
+    ('FAILED_PROBE_STARTS = ("error", "fatal")', 'FAILED_PROBE_STARTS = ("fatal",)'),
+    ('FAILED_PROBE_STARTS = ("error", "fatal")', 'FAILED_PROBE_STARTS = ("error",)'),
+    ('"placeholder", "unavailable", "-"', '"placeholder", "-"'),
     ("word = value.strip().casefold()", "word = value.casefold()"),
     ("word = value.strip().casefold()", "word = value.strip()"),
     (' or (word != "" and word.strip("0") == "")', ""),
@@ -416,7 +452,7 @@ class Mutation(unittest.TestCase):
         source = Path(evidence.__file__).read_text(encoding="utf-8")
         result = self.run_cases(self.load(source))
         self.assertTrue(result.wasSuccessful())
-        self.assertEqual(result.testsRun, 35)
+        self.assertEqual(result.testsRun, 36)
 
     def test_every_edit_is_caught(self):
         source = Path(evidence.__file__).read_text(encoding="utf-8")

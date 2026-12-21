@@ -31,7 +31,10 @@ Fields
   the evidence.
 - ``toolchain`` is the tool's version output, which may span lines
   (``rustc -vV``): a ``str`` of at most ``MAX_TOOLCHAIN`` characters that is
-  printable apart from newlines, is not blank and is not a placeholder.
+  printable apart from newlines and is not blank. No line of it may be a
+  placeholder or read like a failed probe (``rustc unavailable``,
+  ``node: command not found``, ``error: ...``): a toolchain that could not be
+  identified is unknown, and unknown is never reusable.
 - ``command`` is an argument list, never a shell string: a ``list`` of 1 to
   ``MAX_ARGS`` ``str``, each printable (no NUL, newline or other control
   character), not blank and at most ``MAX_ARG`` characters.
@@ -55,7 +58,9 @@ same rules where they overlap.
 ``src-tauri/src/verify`` (the ``verify`` tool) keys a run by key version,
 platform, project, git tree id, folder, argument list and toolchain version
 output, and reuses only a ``passed`` run whose tree did not change while it
-ran. The pilot keeps ``tree``, ``toolchain`` and ``command``; ``environment``
+ran. When it cannot run the version probe it keys the run by the marker
+``<program> unavailable`` and may still reuse it; the pilot refuses that
+marker. The pilot keeps ``tree``, ``toolchain`` and ``command``; ``environment``
 and ``recipe`` stand for platform, project and folder. A ``verify`` row has
 ``state: "passed"``, a joined command string and no producer, reviewer or
 expiry, so one passed in unchanged is refused.
@@ -102,13 +107,24 @@ MAX_ARG = 4096
 # Words that say a value was never established.
 PLACEHOLDERS = frozenset((
     "unknown", "none", "null", "nil", "undefined", "unset", "unspecified", "missing", "default", "any",
-    "n/a", "na", "tbd", "todo", "placeholder", "-", "?", "*",
+    "n/a", "na", "tbd", "todo", "placeholder", "unavailable", "-", "?", "*",
 ))
+
+# How a failed version probe reads. Council's verify tool writes "<program> unavailable" when it
+# cannot run the probe (src-tauri/src/verify/mod.rs, fn toolchain); the others are what a shell,
+# rustup or the tool itself prints instead of a version.
+FAILED_PROBE_ENDINGS = ("unavailable", "not found", "no such file or directory", "not installed")
+FAILED_PROBE_STARTS = ("error", "fatal")
 
 
 def _placeholder(value: str) -> bool:
     word = value.strip().casefold()
     return word in PLACEHOLDERS or (word != "" and word.strip("0") == "")
+
+
+def _failed_probe(line: str) -> bool:
+    words = line.strip().casefold()
+    return words.endswith(FAILED_PROBE_ENDINGS) or words.startswith(FAILED_PROBE_STARTS)
 
 
 def _token(value) -> bool:
@@ -126,7 +142,7 @@ def _toolchain(value) -> bool:
         and len(value) <= MAX_TOOLCHAIN
         and value.strip() != ""
         and value.replace("\n", "").isprintable()
-        and not _placeholder(value)
+        and not any(_placeholder(line) or _failed_probe(line) for line in value.split("\n"))
     )
 
 
