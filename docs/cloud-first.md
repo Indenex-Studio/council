@@ -11,13 +11,18 @@ and local hardware.
 
 `spawn_worker` places a worker in this order; the first rule that applies wins.
 
-1. **`cloud` in the request.** `cloud=true` or `cloud=false` is always followed. The coordinator
-   is told to set `cloud=false` only for work the cloud can't do.
+1. **`cloud=true` in the request** is always followed. **`cloud=false`** is followed only when
+   cloud first is off. With cloud first on, a coordinator's `cloud=false` or `device` is placed
+   by the rules below like any other request: asking for "this computer" isn't a reason to run
+   here. A test or build it wanted on the user's machine (for example a headless Godot test "on
+   the affected computer") runs in the cloud, and the placement tells the coordinator to ask the
+   user to run it themselves if something really has to be checked on their computer. Council
+   never runs local tests or builds by itself.
 2. **The project's setting.** If the project runs the chosen backend's workers in the cloud by
    default (Project → Settings), that still applies, unchanged.
 3. **Cloud first** (this setting). The work goes to a Codex cloud task. Only these keep it here,
    and each is logged with its reason:
-   - **A local `task_kind`:** `gpu`, `art`, `artwork`, `hardware`, `desktop` or `local`.
+   - **A local `task_kind`:** `gpu`, `art`, `artwork`, `hardware` or `desktop` (not `local`).
    - **The title or task names something only this computer has**, matched on whole words,
      case-insensitively:
      - a GPU: *gpu, cuda, cudnn, rocm, opencl, tensorrt, nvidia, vram*;
@@ -26,7 +31,7 @@ and local hardware.
        Unreal/Unity/Godot editor, texture painting*;
      - local software or hardware: *Xcode, iOS simulator, Android emulator, adb, USB, Bluetooth,
        serial port, webcam, microphone, gamepad, game controller, Ollama, LM Studio*.
-   - **An explicit `device` or `start_from_branch`.**
+   - **An explicit `start_from_branch`.** (A `device` alone isn't a reason; see rule 1.)
    - **A review of work on another computer**, which Council can't push to GitHub from here.
    - **The project isn't on GitHub** (no GitHub repo or no local repository).
    - **No Codex account is set up**, or routing policy doesn't allow a cloud launch for the work.
@@ -105,3 +110,18 @@ like Codex cloud work (see the orchestration contract).
 - The owner's explicit single-use local review (`review_host`) stays local by design.
 - [Cloud overflow](cloud-overflow.md) stays opt-in. It moves waiting local work when every local
   slot is busy, and leaves work that needs this computer (the same rules) where it is.
+
+## Local workers
+
+When work does run here, the worker gets what a terminal on this computer has. Council is
+usually started from the desktop, so it misses what shell startup files add: local workers get
+the PATH entries and `DOTNET_ROOT` from the user's login shell (read once, at most 3 seconds),
+and `~/.dotnet` when the .NET SDK is installed there. Without them Godot mono can't load
+hostfxr. Council's own PATH order is kept; entries are only added. Code:
+[user_env.rs](../src-tauri/src/user_env.rs).
+
+Each local launch also gets a random `COUNCIL_WORKER_RUN` id that everything it starts
+inherits. When the worker stops, is retired after idling, or Council quits, Council ends its
+process group and every process of this user whose starting environment holds exactly that id,
+including ones that left the group (`timeout`, `setsid`, tool shells). Nothing else is matched.
+Code: [projects/lifecycle.rs](../src-tauri/src/projects/lifecycle.rs) (Linux).

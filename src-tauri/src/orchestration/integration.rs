@@ -1487,6 +1487,8 @@ async fn check_mcp_launches(upgrade_queued: bool) {
     state.paths.ensure().unwrap();
     state.selftest = Some("offline-cloud-queue".into());
     state.settings.get_mut().unwrap().max_workers = 1;
+    // These probe an explicit local spawn, which cloud first would send to the cloud.
+    state.settings.get_mut().unwrap().cloud_first = false;
     project.github_repo = Some("fixture/repo".into());
     project.repo_path = Some(launcher.path().display().to_string());
     project.worker_tools.codex_cloud_env = "fake-env".into();

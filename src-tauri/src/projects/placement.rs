@@ -10,8 +10,14 @@
 //! work is reviewed and handed off by itself (projects::autopilot). Claude Code on the web has
 //! no such signal yet, so Claude cloud stays a project setting or an explicit `cloud=true`.
 //!
-//! Explicit `cloud` and `device` choices always win. A `model`, `effort`, `speed`, or a Claude
-//! backend or account, can't be honored by a Codex cloud task, so they are dropped and the work
+//! An explicit `cloud=true` always wins. A coordinator's `cloud=false` or `device` doesn't keep
+//! work here by itself: under cloud first it is placed like any other request, so a test or
+//! build it wanted "on this computer" runs in the cloud, and the reply tells the coordinator to
+//! ask the user if it really must run here. Nothing runs on the user's computers automatically
+//! unless it needs them (a GPU, desktop art software, local hardware), or the project isn't on
+//! GitHub.
+//!
+//! A `model`, `effort`, `speed`, or a Claude backend or account, can't be honored by a Codex cloud task, so they are dropped and the work
 //! still goes to the cloud; the placement says so.
 
 use super::overflow;
@@ -20,6 +26,9 @@ use crate::state::AppState;
 use crate::store::Project;
 use anyhow::Result;
 use serde_json::Value;
+
+/// Placement note when a coordinator asked for this computer and cloud first ran it in the cloud.
+pub const OVERRULED: &str = "a run on this computer was asked for, but nothing in it needs this computer (a GPU, desktop art software or local hardware), so it runs in the cloud. If the user must check something on their own computer, ask them to run it; Council never runs local tests or builds by itself";
 
 pub enum Placement {
     /// Run it as a Codex cloud task on this account. The note says what was dropped or changed
@@ -30,7 +39,8 @@ pub enum Placement {
 }
 
 /// `task_kind` values that name work only this computer can do.
-const LOCAL_KINDS: &[&str] = &["gpu", "art", "artwork", "hardware", "desktop", "local"];
+/// ("local" isn't one: wanting this computer isn't a reason to run here.)
+const LOCAL_KINDS: &[&str] = &["gpu", "art", "artwork", "hardware", "desktop"];
 
 /// Words and phrases in a task that mean it needs this computer, with the reason. Matched on
 /// whole words, case-insensitively. Running here is a last resort, so the list is only what the
@@ -99,9 +109,6 @@ fn decide(st: &AppState, project: &Project, args: &Value, task: &Value, delegate
     }
     if let Some(reason) = local_only(args) {
         return Ok(Placement::Local(reason));
-    }
-    if args.get("device").is_some() {
-        return local("a computer was chosen for it");
     }
     // A cloud reviewer fetches the reviewed branch from GitHub. Council pushes work from this
     // computer there first (spawn_worker); work on another computer can't be pushed from here.
@@ -180,6 +187,9 @@ mod tests {
             // Graphical work is screenshotted headlessly in the cloud...
             json!({"title": "Settings page", "task": "Restyle the settings page.", "visual": true}),
             json!({"title": "Menu", "task": "x", "task_kind": "visual"}),
+            // Headless engine tests and builds, even asked for "on this computer".
+            json!({"title": "launcher-build-18020-local-authentication", "task": "On the affected computer, run tools/release/test-launcher-auth-rejected.sh: fake-stdb.py, then Godot mono --headless --auto --no-play --quit.", "task_kind": "local"}),
+            json!({"title": "Build", "task": "dotnet build and run the Godot tests locally."}),
         ] {
             assert_eq!(local_only(&args), None, "{args}");
         }

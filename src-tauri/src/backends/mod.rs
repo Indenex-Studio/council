@@ -270,7 +270,8 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         if spec.remote.is_none() {
             // Workers' own builds and tests run here: let the desktop and Council's window go first.
             p.background = true;
-            for (k, v) in crate::priority::worker_env() {
+            // The PATH and DOTNET_ROOT a terminal here has (Council may be started from the desktop).
+            for (k, v) in crate::priority::worker_env().into_iter().chain(crate::user_env::worker_env()) {
                 if !p.env_set.iter().any(|(e, _)| *e == k) {
                     p.env_set.push((k, v));
                 }

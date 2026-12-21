@@ -762,7 +762,13 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, spec: LaunchSpec, mu
         if !review_host::assigned(&thread) {
             events::begin_spec(&st.store, &thread_id, Some(&thread.project_id), Some(generation), &spec)?;
         }
-        let plan = crate::backends::plan(&spec);
+        let mut plan = crate::backends::plan(&spec);
+        // Everything a local worker starts carries its run id, so stopping it can end what left
+        // its process group too (lifecycle::signal_run).
+        let run = spec.remote.is_none().then(super::lifecycle::new_run);
+        if let Some(run) = &run {
+            plan.env_set.push((super::lifecycle::RUN_VAR.to_string(), run.clone()));
+        }
         // SSH itself starts in Council's runtime folder. The device pins its
         // own directory in council node. Locally hold the fd through spawn.
         let local = spec.checkout.as_deref().filter(|_| spec.remote.is_none());
@@ -796,7 +802,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, spec: LaunchSpec, mu
             verify_route(&st,&t,&Prepared {account:&spec.account,model:spec.model.as_deref(),effort:spec.effort.as_deref()},true)
         }).await.with_context(|| format!("could not start {}", plan.program.display()))?;
         drop(pin);
-        let group = super::lifecycle::LocalGroup::new(child.id());
+        let group = super::lifecycle::LocalGroup::new(child.id(), run);
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
