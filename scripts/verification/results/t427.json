@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "task": "T427",
+  "subject": "T217 receipt output consumed by the T202 evidence evaluator",
+  "status": "unavailable_tooling",
+  "verified_passes": 0,
+  "execution_failures": 0,
+  "interoperable": "unverified",
+  "tested": {
+    "main": "dc4386a65a5c7c6593cad8f66108d96a8818a622",
+    "t217": {
+      "commit": "68ea733a8288dff61f5166d2d8608e62fffbfc65",
+      "path": "src-tauri/src/optimization/execution.rs",
+      "blob": "74e73d42356cd464bb190dfd8cff42eea8a5c0f8"
+    },
+    "t202": {
+      "commit": "9860ec139f35c56f5e17843d5cb32c72f8b026c5",
+      "path": "src-tauri/src/optimization/evidence.rs",
+      "blob": "15d8a846b9d1e18b49fb9725537a6db79bf52f46"
+    }
+  },
+  "commands": [
+    {
+      "command": "python3 -I -B scripts/verification/receipt-compat/run.py",
+      "exit_status": 2,
+      "outcome": "unavailable_tooling",
+      "detail": "Pins resolved and blobs staged. Offline Cargo could not resolve the locked crates because none are cached. Nothing was compiled.",
+      "tests": {"defined": 5, "run": 0, "passed": 0, "failed": 0}
+    },
+    {
+      "command": "rustfmt --check --edition 2021 scripts/verification/receipt-compat/compat.rs",
+      "exit_status": 0,
+      "outcome": "verified_pass",
+      "detail": "Syntax and formatting only. No type checking."
+    },
+    {
+      "command": "python3 -I -B -m py_compile scripts/verification/receipt-compat/run.py",
+      "exit_status": 0,
+      "outcome": "verified_pass",
+      "detail": "Syntax only."
+    }
+  ],
+  "verified_facts": [
+    "The checkout was at the main commit above before any edit.",
+    "Both source branches resolve to the commits above.",
+    "evidence.rs has the same blob at the T202 commit, at main and in this checkout.",
+    "execution.rs is absent from main."
+  ],
+  "unverified_findings_from_source_reading": [
+    "The T217 result document and Evidence fields match what T202 result parsing and Attestation require, so no schema mismatch is expected.",
+    "T217 Host and Pilot.host are private, so a real receipt can only be produced inside its own test module.",
+    "No caller on main or either branch joins Pending::handoff to evidence::evaluate.",
+    "T202 Attestation carries no head generation or plan binding. Only the aggregate covers them, so the caller must compare those Evidence fields itself."
+  ],
+  "limitations": [
+    "The five compatibility tests have never been compiled or run. Their expected decisions are predictions.",
+    "No network use, download or install was attempted. Permission to fetch the 21 locked crates was asked for and not given.",
+    "Main's assessment.rs wrapper is not covered because it needs the whole desktop crate.",
+    "T217's Python runner-measurements bridge is not covered.",
+    "No live host, transport, signing or durable replay ledger is involved."
+  ],
+  "next_step": "Rerun the first command where the locked crates are cached, then replace this summary with the observed counts."
+}
