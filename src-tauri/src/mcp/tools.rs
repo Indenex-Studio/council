@@ -319,6 +319,25 @@ fn with_cloud_progress(t: &Thread, mut row: Value) -> Value {
     row
 }
 
+/// A `spawn_worker` launch that failed before anything went out (Council removed its thread),
+/// worded so the coordinator carries on: only this worker didn't start, the others are
+/// unaffected, and how to retry it. A launch that may have gone out (its thread is still there,
+/// failed or unconfirmed) keeps its own error: it isn't safe to retry blindly.
+pub(crate) fn spawn_failed(e: anyhow::Error, left_behind: bool) -> anyhow::Error {
+    if left_behind {
+        return anyhow::anyhow!(
+            "{e:#}\n\nThis launch may have gone out: check this worker (list_workers, read_worker) before retrying it, \
+             never relaunch on uncertainty. Other workers are unaffected: keep starting the other independent and required workers."
+        );
+    }
+    anyhow::anyhow!(
+        "This worker didn't start: {e:#}\n\nNothing was launched and only this worker is affected. Keep starting the other independent and required workers. \
+         Retry this one where it fits: in the cloud (cloud=true) for coding and testing, or on a device that has this project's repo (list_devices). \
+         Moving work the user wanted in the cloud to a computer is a change to tell the user about. \
+         Tell the user once, in one message, only about work that can't run anywhere."
+    )
+}
+
 pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Result<String> {
     let Some(tool) = list(g.owner).into_iter().find(|t| t["name"] == name) else {
         bail!("The tool {name:?} isn't available to this session");
@@ -326,58 +345,73 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
     let sink = st.sink();
     match name {
         "spawn_worker" => {
-            // The line protocol doesn't apply JSON Schema. Never silently
-            // discard a misspelled override or choose between two providers.
-            for key in args.as_object().context("Expected worker arguments")?.keys() {
-                if tool["inputSchema"]["properties"].get(key).is_none() {
-                    bail!("Unknown spawn_worker field {key}");
+            {
+                // The line protocol doesn't apply JSON Schema. Never silently
+                // discard a misspelled override or choose between two providers.
+                for key in args.as_object().context("Expected worker arguments")?.keys() {
+                    if tool["inputSchema"]["properties"].get(key).is_none() {
+                        bail!("Unknown spawn_worker field {key}");
+                    }
                 }
+                let project = st.store.project(&g.project_id)?;
+                let profile = match args.get("permission_profile") {
+                    Some(value) => value.as_str().context("permission_profile must be a string")?,
+                    None => "edit_in_worktree",
+                }.to_string();
+                let issue = args["issue"].as_i64();
+                let mut task = json!({});
+                for key in ["task_kind","risk","complexity","dependencies","files","acceptance","context_tokens","blocking","max_retries","review_of"] {
+                    if let Some(v) = args.get(key) { task[key] = v.clone(); }
+                }
+                let mut options = json!({"task":task});
+                for key in ["effort","speed","pinned","model"] {
+                    if let Some(v) = args.get(key) { options[key] = v.clone(); }
+                }
+                let mut account = crate::orchestration::delegate(st,&project,args,&options)?;
+                if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"]=json!(account.kind.as_str()); }
+                if args.get("account").is_some() { options["account_id"]=json!(account.id); }
+                // Unless the request or the project's setting says, cloud first decides
+                // (projects::placement): a Codex cloud task unless the work needs this computer.
+                let (cloud, placement) = match args.get("cloud") {
+                    Some(value) => { let c = value.as_bool().context("cloud must be a boolean")?; (c, if c { "cloud: requested".to_string() } else { "local: requested".to_string() }) }
+                    None if account.kind.as_str() == "claude" && project.worker_tools.claude_cloud_default => (true, "cloud: project setting".into()),
+                    None if account.kind.as_str() == "codex" && project.worker_tools.cloud_default => (true, "cloud: project setting".into()),
+                    None => match projects::placement::choose(st, &project, args, &task, &account)? {
+                        projects::placement::Placement::Cloud(a) => { account = a; (true, "cloud: cloud first".into()) }
+                        projects::placement::Placement::Local(why) => (false, format!("local: {why}")),
+                    },
+                };
+                let backend = account.kind.as_str();
+                let before: Vec<String> = st.store.threads(Some(&g.project_id))?.into_iter().map(|t| t.id).collect();
+                if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
+                    bail!("Claude cloud starts only from the configured base");
+                }
+                let t = projects::start_configured(
+                    st.clone(),
+                    sink.clone(),
+                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: args["model"].as_str().map(String::from), created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                    options,
+                )
+                .await
+                // A failed launch only concerns this one worker: say so, so the coordinator
+                // keeps starting the rest instead of stopping the whole rollout.
+                .map_err(|e| {
+                    // A new thread with this title that's still there: the launch may have gone out.
+                    // Other starts in this project at the same time have other titles; if the
+                    // store can't be read, assume it may have gone out.
+                    let title = args["title"].as_str().unwrap_or_default();
+                    let left_behind = st.store.threads(Some(&g.project_id))
+                        .map(|ts| ts.iter().any(|t| t.title == title && !before.contains(&t.id)))
+                        .unwrap_or(true);
+                    spawn_failed(e, left_behind)
+                })?;
+                if placement == "cloud: cloud first" {
+                    projects::note(st, &sink, &t.id, &format!("Cloud first: runs as a Codex cloud task on {}.", account.name));
+                } else if let Some(why) = placement.strip_prefix("local: ").filter(|w| !["requested", "cloud first is off", "the project isn't on GitHub"].contains(w)) {
+                    projects::note(st, &sink, &t.id, &format!("Runs locally, not in the cloud: {why}."));
+                }
+                Ok(with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend, "placement": placement, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }})).to_string())
             }
-            let project = st.store.project(&g.project_id)?;
-            let profile = match args.get("permission_profile") {
-                Some(value) => value.as_str().context("permission_profile must be a string")?,
-                None => "edit_in_worktree",
-            }.to_string();
-            let issue = args["issue"].as_i64();
-            let mut task = json!({});
-            for key in ["task_kind","risk","complexity","dependencies","files","acceptance","context_tokens","blocking","max_retries","review_of"] {
-                if let Some(v) = args.get(key) { task[key] = v.clone(); }
-            }
-            let mut options = json!({"task":task});
-            for key in ["effort","speed","pinned","model"] {
-                if let Some(v) = args.get(key) { options[key] = v.clone(); }
-            }
-            let mut account = crate::orchestration::delegate(st,&project,args,&options)?;
-            if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"]=json!(account.kind.as_str()); }
-            if args.get("account").is_some() { options["account_id"]=json!(account.id); }
-            // Unless the request or the project's setting says, cloud first decides
-            // (projects::placement): a Codex cloud task unless the work needs this computer.
-            let (cloud, placement) = match args.get("cloud") {
-                Some(value) => { let c = value.as_bool().context("cloud must be a boolean")?; (c, if c { "cloud: requested".to_string() } else { "local: requested".to_string() }) }
-                None if account.kind.as_str() == "claude" && project.worker_tools.claude_cloud_default => (true, "cloud: project setting".into()),
-                None if account.kind.as_str() == "codex" && project.worker_tools.cloud_default => (true, "cloud: project setting".into()),
-                None => match projects::placement::choose(st, &project, args, &task, &account)? {
-                    projects::placement::Placement::Cloud(a) => { account = a; (true, "cloud: cloud first".into()) }
-                    projects::placement::Placement::Local(why) => (false, format!("local: {why}")),
-                },
-            };
-            let backend = account.kind.as_str();
-            if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
-                bail!("Claude cloud starts only from the configured base");
-            }
-            let t = projects::start_configured(
-                st.clone(),
-                sink.clone(),
-                projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: args["model"].as_str().map(String::from), created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
-                options,
-            )
-            .await?;
-            if placement == "cloud: cloud first" {
-                projects::note(st, &sink, &t.id, &format!("Cloud first: runs as a Codex cloud task on {}.", account.name));
-            } else if let Some(why) = placement.strip_prefix("local: ").filter(|w| !["requested", "cloud first is off", "the project isn't on GitHub"].contains(w)) {
-                projects::note(st, &sink, &t.id, &format!("Runs locally, not in the cloud: {why}."));
-            }
-            Ok(with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend, "placement": placement})).to_string())
         }
         "queue_throughput" => {
             let minutes = args["window_minutes"].as_u64().map(|m| m.min(u32::MAX as u64) as u32);
@@ -1012,6 +1046,29 @@ mod tests {
         for t in list(Owner::Coordinator) {
             assert_eq!(t["inputSchema"]["type"], "object");
         }
+    }
+}
+
+#[cfg(test)]
+mod spawn_failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_spawn_tells_the_coordinator_to_carry_on() {
+        let e = spawn_failed(anyhow::anyhow!("Set this project's repo folder on laptop first (Settings → Devices)"), false);
+        let text = format!("{e:#}");
+        assert!(text.starts_with("This worker didn't start: Set this project's repo folder on laptop first"));
+        assert!(text.contains("Nothing was launched") && text.contains("Keep starting the other independent and required workers"));
+        assert!(text.contains("cloud=true") && text.contains("only about work that can't run anywhere"));
+    }
+
+    #[test]
+    fn a_launch_that_may_have_gone_out_is_not_called_unstarted() {
+        let e = spawn_failed(anyhow::anyhow!("Claude Code on the web didn't confirm the session. Check claude.ai/code before retrying."), true);
+        let text = format!("{e:#}");
+        assert!(text.starts_with("Claude Code on the web didn't confirm the session."));
+        assert!(!text.contains("didn't start") && !text.contains("Retry this one"));
+        assert!(text.contains("never relaunch on uncertainty") && text.contains("keep starting the other"));
     }
 }
 

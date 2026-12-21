@@ -194,6 +194,9 @@ pub struct CommandPlan {
     pub cwd: PathBuf,
     /// Written to stdin first (a request to `council node` on another computer).
     pub preamble: Option<String>,
+    /// Background work on this computer (a local worker): started at lower CPU and I/O
+    /// priority, with starts staggered (see `priority`).
+    pub background: bool,
 }
 
 impl CommandPlan {
@@ -207,6 +210,9 @@ impl CommandPlan {
     /// Release it before any I/O or retry delay and reacquire on each attempt.
     pub async fn spawn_checked<G>(&self, check: impl Fn() -> anyhow::Result<G>) -> anyhow::Result<tokio::process::Child> {
         use std::process::Stdio;
+        if self.background {
+            crate::priority::stagger().await;
+        }
         let mut tries = 0;
         loop {
             let mut command = self.to_command();
@@ -243,6 +249,9 @@ impl CommandPlan {
         }
         // Own process group, so Stop can end the CLI and anything it started.
         c.process_group(0);
+        if self.background {
+            crate::priority::lower(&mut c, crate::priority::worker_nice());
+        }
         c
     }
 
@@ -258,6 +267,15 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
     };
     if spec.role == Role::Worker {
         p.env_remove.extend(["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"].map(String::from));
+        if spec.remote.is_none() {
+            // Workers' own builds and tests run here: let the desktop and Council's window go first.
+            p.background = true;
+            for (k, v) in crate::priority::worker_env() {
+                if !p.env_set.iter().any(|(e, _)| *e == k) {
+                    p.env_set.push((k, v));
+                }
+            }
+        }
     }
     match &spec.remote {
         Some(r) => remote_plan(spec, p, r),

@@ -128,6 +128,7 @@ pub fn node_plan(d: &DeviceConfig, request: &Value, forwards: &[(String, PathBuf
         env_remove: vec![],
         cwd: RUNTIME.get().cloned().unwrap_or_else(std::env::temp_dir),
         preamble: Some(format!("{request}\n")),
+        background: false,
     }
 }
 

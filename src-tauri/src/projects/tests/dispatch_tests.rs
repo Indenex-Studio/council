@@ -1456,3 +1456,15 @@ async fn claude_cloud_destination_pin_cannot_override_restrictions() {
     assert!(st.store.threads(Some(&p.id)).unwrap().is_empty());
     assert!(!d.path().join("launches").exists());
 }
+
+#[tokio::test]
+async fn a_failed_spawn_says_only_that_worker_is_affected() {
+    let (_d, st, _, p) = web_fixture();
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: p.id.clone(), thread_id: "fixture".into() };
+    let args = json!({"title":"Somewhere","task":"probe","cloud":false,"device":"nowhere"});
+    let e = crate::mcp::tools::call(&st, &grant, "spawn_worker", &args).await.unwrap_err();
+    let text = format!("{e:#}");
+    assert!(text.starts_with("This worker didn't start: "), "{text}");
+    assert!(text.contains("nowhere") && text.contains("Keep starting the other independent and required workers"), "{text}");
+    assert!(st.store.threads(Some(&p.id)).unwrap().is_empty(), "nothing left behind");
+}
