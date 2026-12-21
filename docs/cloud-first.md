@@ -70,12 +70,14 @@ worker's branch, and a push to the reviewed branch makes the verdict stale. Clau
 has no reliable end of turn, so read-only Claude cloud work stays unsupported.
 
 Work that ran on this computer is reviewed in the cloud too: Council first pushes the exact
-reviewed commit to the worker's own branch on GitHub (a plain push, never forced, never another
-branch), and pins the reviewer to that commit.
+reviewed commit to the worker's own branch on GitHub, through the same checked, isolated push
+publication uses (the reserved repository only, never forced, never another branch), and pins
+the reviewer to that commit. A push is a GitHub write, so Council only does it by itself when
+"Ask before changing GitHub" (`github_confirm_writes`) is off; otherwise the review stays local.
 
 A review runs on this computer only when the cloud can't do it, and Council logs why
 (`local-review` in the worker's handoff history): cloud first is off, the work is on another
-computer, the push was refused (the branch on GitHub moved elsewhere), the review policy requires
+computer, GitHub writes need your confirmation, the push was refused (the branch on GitHub moved elsewhere), the review policy requires
 a provider other than Codex (`cross_provider_review = "require"`), or no Codex account is set up.
 
 ## Builds and tests

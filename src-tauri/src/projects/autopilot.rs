@@ -1120,21 +1120,21 @@ pub fn pin_review_head(st: &AppState, reviewer: &str, head: &str) {
 /// branch on GitHub that has moved elsewhere refuses it, and the review stays local.
 pub(crate) async fn push_for_review(st: &AppState, t: &Thread, head: &str) -> Result<()> {
     anyhow::ensure!(!t.cloud, "Cloud work is already on GitHub");
+    // A push creates or moves a branch on GitHub: only without the "ask before GitHub writes"
+    // setting, as for every other write Council makes on its own.
+    anyhow::ensure!(!st.settings().github_confirm_writes, "Council asks before writing to GitHub (Settings), so it doesn't push work for a cloud review by itself");
     let wt = t.worktree_path.as_deref().filter(|w| crate::devices::split(w).is_none()).context("No worktree on this computer")?;
     let branch = t.branch.as_deref().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).context("Missing branch")?;
+    let base = t.base.as_deref().context("Missing base")?;
     anyhow::ensure!(head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid commit");
-    let mut c = tokio::process::Command::new("git");
-    c.arg("-C").arg(wt).args(["-c", "credential.helper="]);
-    if let Ok(helper) = super::cloud::gh_helper(st) {
-        c.args(["-c", &helper]);
-    }
-    let out = c
-        .args(["push", "--quiet", "--no-verify", "--no-follow-tags", "origin", &format!("{head}:refs/heads/{branch}")])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await?;
-    anyhow::ensure!(out.status.success(), "git push failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    // The same checked, isolated push publication uses: the reserved repository only (origin and
+    // push URLs verified, no redirects or user git config), that exact commit, never forced.
+    let mut t = t.clone();
+    crate::github::reservation::verify(st, &mut t).await?;
+    let project = st.store.project(&t.project_id)?;
+    let repo = project.github_repo.as_deref().context("The project isn't on GitHub")?;
+    let destination = crate::github::publication::Destination::for_worker(st, &t, repo).await?;
+    crate::github::publication::push_branch(st, &destination, Path::new(wt), branch, base, t.pr_url.as_deref(), head, || Ok(())).await?;
     Ok(())
 }
 

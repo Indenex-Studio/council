@@ -49,7 +49,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there"},
-                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Running on this computer is a last resort. Default follows the selected backend’s project setting; when that is off, cloud first (Settings → Workers) runs the work as a Codex cloud task unless it truly needs this computer (a GPU, desktop art software, local hardware, or graphical work with visual sign-off). Reviews and read-only checks run in the cloud too. When every Codex account is busy the work waits in the cloud queue. The reply's placement says where and why. Set false only for work that truly needs this computer. For Claude omit device and start_from_branch, use edit_in_worktree. Read-only cloud work is Codex only. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
+                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Running on this computer is a last resort. Default follows the selected backend’s project setting; when that is off, cloud first (Settings → Workers) runs the work as a Codex cloud task unless it truly needs this computer (a GPU, desktop art software or local hardware). Reviews, read-only checks and graphical work (screenshots committed under .council/visuals/) run in the cloud too. When every Codex account is busy the work waits in the cloud queue. The reply's placement says where and why. Set false only for work that truly needs this computer. For Claude omit device and start_from_branch, use edit_in_worktree. Read-only cloud work is Codex only. Cloud workers can't use Council's tools or local apps (Blender, Gaea, Cascadeur, Tripo in the browser); they push their branch, the coordinator shares their committed images with share_media, and Council handles review and the PR"}
             }),
             &["title", "task"],
         ));
@@ -447,7 +447,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let mut review_head = None;
                 if cloud && profile_is_read_only {
                     if let Some(id) = args["review_of"].as_str() {
-                        let target = st.store.thread(id)?;
+                        let target = worker_of(st, g, id)?;
                         // Work on this computer is pushed to its branch on GitHub first: the
                         // same commit that is pushed is the one the reviewer is pinned to.
                         let pushed = match projects::current_head(st, &target).await {
