@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { mount, tick, unmount } from "svelte";
+import { flushSync, mount, tick, unmount } from "svelte";
 import { api, type Artifact, type Chat, type ChatView, type Project, type ProjectChat, type ThreadView } from "./api.svelte";
 import { chat, groupDraft } from "./chat.svelte";
 import { forgetHistory, historyCache } from "./historyCache";
@@ -203,6 +203,14 @@ it.each(["linked", "unlinked", "navigated"])("uses the current chat association 
     expect(get).toHaveBeenCalledTimes(mode === "navigated" ? 0 : 1);
   } finally { await unmount(component); }
 });
+
+// The compact sidebar keeps recent and group chats behind dropdowns.
+function openSidebarMenu(label: "Recent" | "Group chats") {
+  flushSync(); // let the sidebar's mount effects settle before opening
+  [...target.querySelectorAll<HTMLButtonElement>(".sidebar button[aria-expanded]")]
+    .find(b => b.textContent.includes(label))!.click();
+  flushSync();
+}
 
 function action(label: string) {
   const button = [...target.querySelectorAll("button")].find(b => b.textContent.trim() === label);
@@ -420,10 +428,13 @@ it.each([false, true])("removes a deleted project group from the mounted sidebar
   const group = mount(ProjectGroup, { target, props: { chatId: id } });
   try {
     await vi.waitFor(() => expect(action("Delete").disabled).toBe(false));
+    openSidebarMenu("Group chats");
     expect(target.querySelector('button[title="Hearthwood: Plan the bridge level"]')).toBeTruthy();
     action("Delete").click();
     if (switched) app.view = { kind: "artifacts" };
     await vi.waitFor(() => expect(projects.groupChats[projectId]).toEqual([]));
+    // Navigation closes the dropdown; reopen it so the check sees the live list.
+    if (!switched) openSidebarMenu("Group chats");
     expect(target.querySelector('button[title="Hearthwood: Plan the bridge level"]')).toBeNull();
     expect(app.view).toEqual(switched ? { kind: "artifacts" } : { kind: "project", id: projectId, section: "chat" });
     expect(chat.view).toBeNull();
@@ -683,6 +694,7 @@ it.each([[0, 75, 2], [10, 75, 6], [50, 75, 26], [10, 250, 5]])("publishes sideba
   vi.useFakeTimers();
   await chat.init();
   const component = mount(Sidebar, { target });
+  openSidebarMenu("Recent");
   let version = 0;
   let active = 0;
   let peak = 0;
@@ -785,6 +797,7 @@ it.each([false, true])("moves the mounted sidebar group A to B across a relink b
   const button = () => target.querySelector<HTMLButtonElement>('button[title="Synthetic group"]');
   try {
     await tick();
+    openSidebarMenu("Group chats");
     expect(button()).toBeTruthy();
     if (pending) {
       void projects.loadGroupChats("A");
@@ -807,6 +820,7 @@ it.each([false, true])("moves the mounted sidebar group A to B across a relink b
     expect(projects.groupChats.B).toEqual([moved]);
     show("B");
     await tick();
+    openSidebarMenu("Group chats");
     expect(button()).toBeTruthy();
     relink({ chat_id: "moved", previous_project_id: "B", project_id: "A", association_generation: 1 });
     events.get("history-removed")!({ kind: "project", id: "A" });

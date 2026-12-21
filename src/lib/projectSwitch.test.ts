@@ -54,8 +54,8 @@ it("switches the shell before history arrives and ignores superseded responses",
   vi.mocked(api.projectChat).mockImplementation(() => new Promise(resolve => requests.push(resolve)));
   const shell = mount(App, { target: document.body });
   flushSync();
-  const buttons = document.querySelectorAll<HTMLButtonElement>(".sidebar > button.item");
-  const button = (id: string) => Array.from(buttons).find(b => b.textContent.endsWith("Project " + id))!;
+  const buttons = document.querySelectorAll<HTMLButtonElement>(".sidebar .switcher button.project");
+  const button = (id: string) => Array.from(buttons).find(b => b.querySelector(".t")?.textContent === "Project " + id)!;
   const a = button("199"), b = button("198");
   const times: number[] = [];
   function click(el: HTMLButtonElement) {
