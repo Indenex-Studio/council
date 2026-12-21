@@ -410,6 +410,50 @@ class ComparisonTests(unittest.TestCase):
         self.assertIsNone(unknown["overall"]["runner_minutes_per_merged_pr"])
         self.assertEqual(unknown["overall"]["unknown_merges"], 1)
 
+    @unittest.skipUnless(Path(__file__).with_name("shadow_metrics.py").is_file(), "T329 shadow_metrics.py not present")
+    def test_partial_rerun_and_missing_attempt_through_t329(self):
+        metrics = actions_import._load_metrics(Path(__file__).with_name("shadow_metrics.py"))
+        ready = lambda pr, sha: {"pr": pr, "head_sha": sha, "decision": "ShadowReady"}
+        # PR 7: attempt 1 fails; the re-run of the failed job carries the successful job forward.
+        rerun_runs = [run(100, conclusion="failure"), run(100, attempt=2, started=600)]
+        rerun_jobs = [
+            jobs(job(1, 100, seconds=120), job(2, 100, seconds=30, conclusion="failure")),
+            jobs(job(11, 100, attempt=2, start=0, seconds=120), job(12, 100, attempt=2, start=600, seconds=40)),
+        ]
+        merged = [{"pr": 7, "merged": True}, {"pr": 8, "merged": True}]
+        complete = actions_import.report(import_actions(
+            [rerun_runs], rerun_jobs, observations={"merges": merged, "shadow": [ready(7, A)]},
+        ), metrics)
+        overall = complete["comparison"]["overall"]
+        self.assertEqual(complete["diagnostics"], {"carried_over_jobs": 1, "retries": 1})
+        self.assertEqual((overall["attempts"], overall["retries"]), (2, 1))
+        self.assertEqual(overall["runner"]["total_ms"], 190_000)  # Not 310,000: the carried job is paid once.
+        self.assertEqual(overall["runner_minutes_per_merged_pr"], 190_000 / 60_000)
+        self.assertEqual((overall["false_accepts"], overall["confirmed"]), (1, 0))
+
+        # PR 8: only attempt 2 was exported. It passed, was merged and was predicted ready.
+        partial = actions_import.report(import_actions(
+            [rerun_runs + [run(200, attempt=2, sha=B, pr=8, created=20, started=700)]],
+            rerun_jobs + [jobs(job(21, 200, attempt=2, sha=B, start=700, seconds=10))],
+            observations={"merges": merged, "shadow": [ready(7, A), ready(8, B)]},
+        ), metrics)
+        self.assertEqual(
+            [(a["outcome"], a["runner_ms"]) for a in partial["ci"][f"pr8@{B}"]], [("missing", None), ("pass", 10_000)],
+        )
+        self.assertIn("attempts_missing", partial["gaps"])
+        self.assertIn("runner_time_unknown", partial["gaps"])
+        comparison = partial["comparison"]
+        overall = comparison["overall"]
+        # The visible pass confirms nothing and the cheaper-looking total is withheld.
+        self.assertEqual((overall["confirmed"], overall["fallback"], overall["unknown_pairs"]), (0, 1, 1))
+        self.assertEqual(overall["matrix"]["unknown"]["ShadowReady"], 1)
+        self.assertEqual((overall["attempts"], overall["retries"], overall["merged_prs"]), (4, 2, 2))
+        self.assertEqual((overall["runner"]["known_prs"], overall["runner"]["missing_prs"]), (1, 1))
+        self.assertIsNone(overall["runner"]["total_ms"])
+        self.assertIsNone(overall["runner_minutes_per_merged_pr"])
+        for blocker in ("synthetic_only", "false_accept", "unknown_pair"):
+            self.assertIn(blocker, comparison["activation_blockers"])
+
 
 class FileTests(unittest.TestCase):
     def test_document_parsing_is_strict(self):
