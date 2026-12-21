@@ -1140,7 +1140,9 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
     };
     if started.as_deref() != Some(sha.as_str()) {
         complete(st, &r.id, &sha, "cloud-verdict");
-        anyhow::bail!("the verdict names another commit than the one it was started on");
+        let why = "its verdict names another commit than the one it was started on";
+        refused(st, r, target, why).await;
+        anyhow::bail!("{why}");
     }
     let mut t = st.store.thread(target)?;
     let summary: String = last.text.chars().take(4000).collect();
@@ -1148,20 +1150,45 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
     match crate::mcp::tools::record_verdict(st, r, &mut t, passed, &summary, &sha, &r.backend, &by).await {
         Ok(_) => {
             complete(st, &r.id, &sha, "cloud-verdict");
+            // Autopilot's reviewers are finished by `reviewer_finished`; the coordinator's here.
+            if r.created_by != ORIGIN {
+                let _ = super::mark_done(st, &st.sink(), &r.id).await;
+            }
             Ok(())
         }
         Err(e) => {
-            // Refused (stale head, independence): keep the claim so the same answer isn't retried.
-            // A GitHub or network failure may pass later: release it for the next pass.
-            let text = format!("{e:#}");
-            if ["GitHub", "gh ", "network", "timed out", "connect"].iter().any(|w| text.contains(w)) && !text.contains("expected_sha") && !text.contains("moved") {
+            // A network failure may pass later: retried on the next passes, a few times. Anything
+            // else (a moved head, independence, GitHub off) is a refusal and final.
+            let text = format!("{e:#}").to_lowercase();
+            let transient = ["timed out", "timeout", "connection", "temporarily", "rate limit", "502", "503", "504"].iter().any(|w| text.contains(w));
+            let retries = history(st, &r.id)?.into_iter().filter(|c| c.sha == sha && c.action.starts_with("cloud-verdict-retry:")).count();
+            if transient && retries < VERDICT_RETRIES {
+                let n = format!("cloud-verdict-retry:{}", retries + 1);
+                if claim(st, &r.id, &sha, &n, None)? {
+                    complete(st, &r.id, &sha, &n);
+                }
                 release(st, &r.id, &sha, "cloud-verdict");
             } else {
                 complete(st, &r.id, &sha, "cloud-verdict");
+                refused(st, r, target, &format!("{e:#}")).await;
             }
             Err(e)
         }
     }
+}
+
+/// Network failures a cloud verdict is retried through before it counts as refused.
+const VERDICT_RETRIES: usize = 3;
+
+/// Tell the coordinator once that a cloud reviewer's verdict wasn't recorded, so it doesn't read the
+/// verdict line and assume the review counts. Autopilot's own reviewers get the reminder path.
+async fn refused(st: &Arc<AppState>, r: &Thread, target: &str, why: &str) {
+    if r.created_by == ORIGIN {
+        return;
+    }
+    let Ok(t) = st.store.thread(target) else { return };
+    let sink = st.sink();
+    coordinator::note(st, &sink, &r.project_id, format!("[Council] The cloud review by thread {} of thread {} \"{}\" was not recorded: {why}. Start a new review for the current commit.", r.number, t.number, t.title)).await;
 }
 
 /// Bring a cloud worker's pushed commit (and its base) into the project's local repository, under

@@ -419,7 +419,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if args.get("account").is_some() { options["account_id"]=json!(account.id); }
                 // Unless the request or the project's setting says, cloud first decides
                 // (projects::placement): a Codex cloud task unless the work needs this computer.
-                let (cloud, placement) = match args.get("cloud") {
+                let (mut cloud, mut placement) = match args.get("cloud") {
                     Some(value) => { let c = value.as_bool().context("cloud must be a boolean")?; (c, if c { "cloud: requested".to_string() } else { "local: requested".to_string() }) }
                     None if account.kind.as_str() == "claude" && project.worker_tools.claude_cloud_default => (true, "cloud: project setting".into()),
                     None if account.kind.as_str() == "codex" && project.worker_tools.cloud_default => (true, "cloud: project setting".into()),
@@ -441,6 +441,27 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 // A read-only cloud worker is a cloud reviewer: its verdict is read from its final
                 // message (projects::autopilot), and only threads with this origin may run that way.
                 let profile_is_read_only = profile == "read_only";
+                // A cloud reviewer fetches the reviewed branch from GitHub, so only Codex cloud work
+                // is reviewed in the cloud. Its verdict counts only for the head read here, before
+                // the launch: nothing it pushes afterwards can be what it passes.
+                let mut review_head = None;
+                if cloud && profile_is_read_only {
+                    if let Some(id) = args["review_of"].as_str() {
+                        let target = st.store.thread(id)?;
+                        if !(target.cloud && target.backend == "codex") {
+                            if args.get("cloud").is_some() { bail!("Only Codex cloud work can be reviewed in the cloud; review this worker with cloud=false"); }
+                            cloud = false;
+                            placement = "local: it reviews work that ran on a computer, whose branch isn't on GitHub".into();
+                        } else {
+                            let head = projects::current_head(st, &target).await.context("Council couldn't read the reviewed branch's head on GitHub, so it can't start a cloud review now")?;
+                            review_head = Some(head);
+                        }
+                    }
+                }
+                let task_text = match &review_head {
+                    Some(head) => format!("{}\n\nReview exactly commit {head} and name it in your COUNCIL_VERDICT line.", s(args, "task")?),
+                    None => s(args, "task")?.to_string(),
+                };
                 let before: Vec<String> = st.store.threads(Some(&g.project_id))?.into_iter().map(|t| t.id).collect();
                 if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
                     bail!("Claude cloud starts only from the configured base");
@@ -448,7 +469,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let t = projects::start_configured(
                     st.clone(),
                     sink.clone(),
-                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
                     options,
                 )
                 .await
@@ -465,14 +486,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     spawn_failed(e, left_behind)
                 })?;
                 // A cloud reviewer counts only for the head it was started on (projects::autopilot).
-                if t.cloud && t.created_by == "cloud-review" {
-                    if let Some(target) = args["review_of"].as_str() {
-                        if let Ok(target) = st.store.thread(target) {
-                            if let Ok(head) = projects::current_head(st, &target).await {
-                                projects::autopilot::pin_review_head(st, &t.id, &head);
-                            }
-                        }
-                    }
+                if let (true, Some(head)) = (t.cloud, &review_head) {
+                    projects::autopilot::pin_review_head(st, &t.id, head);
                 }
                 if let Some(rest) = placement.strip_prefix("cloud: cloud first") {
                     let why = rest.trim().trim_start_matches('(').trim_end_matches(')');
