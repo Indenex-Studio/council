@@ -86,8 +86,17 @@ pub(super) async fn requeue_refused(st: &Arc<AppState>, sink: &Sink) {
 pub fn extract_patch(text: &str) -> Option<String> {
     let start = text.rfind(PATCH_BEGIN)? + PATCH_BEGIN.len();
     let end = start + text[start..].find(PATCH_END)?;
-    let body: Vec<&str> = text[start..end].lines().filter(|l| !l.trim_start().starts_with("```")).collect();
-    let patch = body.join("\n").trim().to_string();
+    // Only the optional fences around the patch go: a fence line inside it is patch content.
+    let mut body: Vec<&str> = text[start..end].lines().collect();
+    // A patch line starts with a space, `+`, `-` or a header word, never a bare fence or nothing.
+    let outer = |l: &&str| l.trim_end_matches('\r').is_empty() || l.starts_with("```");
+    while body.first().is_some_and(outer) {
+        body.remove(0);
+    }
+    while body.last().is_some_and(outer) {
+        body.pop();
+    }
+    let patch = body.join("\n");
     (patch.starts_with("From ") && patch.contains("diff --git")).then(|| patch + "\n")
 }
 
@@ -220,6 +229,10 @@ mod tests {
         assert_eq!(extract_patch("no patch here"), None);
         assert_eq!(extract_patch(&format!("{PATCH_BEGIN}\nnot a patch\n{PATCH_END}")), None);
         assert_eq!(extract_patch(&format!("{PATCH_BEGIN}\n{patch}")), None, "unterminated");
+        // Fence lines inside the patch (context in a Markdown file) are patch content.
+        let fenced = "From 1234 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] x\n\ndiff --git a/README.md b/README.md\n@@ -1,3 +1,3 @@\n ```python\n-a\n+b\n ```\n";
+        let reply = format!("{PATCH_BEGIN}\n```\n{fenced}```\n{PATCH_END}");
+        assert_eq!(extract_patch(&reply).as_deref(), Some(fenced));
         assert_ne!(key("a"), key("b"));
     }
 }

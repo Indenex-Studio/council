@@ -572,8 +572,16 @@ pub(crate) fn retry_refused(st: &AppState, t: &Thread) -> Result<()> {
         return Ok(());
     }
     let attempt = entry.attempt();
-    queue::reconcile(&mut c, &attempt, Observation::WorkerDied)?;
-    queue::reconcile(&mut c, &attempt, Observation::RetryCleared)?;
+    if entry.phase == Phase::Unsent {
+        queue::reconcile(&mut c, &attempt, Observation::AbandonedUnsent)?;
+    } else {
+        queue::reconcile(&mut c, &attempt, Observation::WorkerDied)?;
+        queue::reconcile(&mut c, &attempt, Observation::RetryCleared)?;
+    }
+    // A queued thread whose entry isn't queued would never be picked again: say so, and the caller
+    // puts the thread back as it was.
+    let after = queue::lookup(&c, &t.project_id, &t.id)?.map(|e| e.phase);
+    anyhow::ensure!(after.is_none_or(|p| p == Phase::Queued), "its queue entry stayed {after:?}");
     Ok(())
 }
 
