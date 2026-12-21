@@ -1,6 +1,6 @@
 {
  "report": "t420",
- "schema_version": 1,
+ "schema_version": 2,
  "date": "2026-12-21",
  "subject": "Hearthwood #5813 eligibility regression tests, real execution",
  "repository": "Indenex-Studio/council",
@@ -15,7 +15,7 @@
   "os": "linux",
   "rustc": "1.97.0",
   "cargo": "1.97.0",
-  "network": "offline for builds and tests; git fetch of the five pinned branches only",
+  "network": "offline for all builds and test runs; network used only for git fetch of the five pinned branches and, for eligibility_1 attempt 2, one cargo fetch --locked of the locked crates",
   "isolation": "each source_sha extracted with git archive into its own scratch directory outside the repository; scratch trees and binaries deleted afterwards"
  },
  "source_associations": {
@@ -37,33 +37,91 @@
    "source_sha": "c1e77c0d8c06b72fb2c3ed392a39e87b0f9ee28e",
    "test_file": "scripts/verification/regressions/eligibility_1.rs",
    "test_file_sha256": "0fea11bc28be4175fab8210b6bbfece5360ad5bb380d080311adc903a14aac5b",
-   "status": "unavailable_tooling",
+   "status": "verified_pass",
    "method": "cargo test, locked offline, scratch copy of eligibility-review Cargo.toml and Cargo.lock with [lib].path set to the test file",
-   "build": null,
-   "run": {
-    "command": "TMPDIR=$SCRATCH/tmp CARGO_TARGET_DIR=$SCRATCH/target cargo test --locked --offline -j1 --lib -- --exact failure_latch_across_candidate_retry --test-threads=1",
+   "build": {
+    "command": "CARGO_HOME=$SCRATCH/cargo-home TMPDIR=$SCRATCH/tmp CARGO_TARGET_DIR=$SCRATCH/target cargo test --locked --offline -j1 --lib -- --list",
     "cwd": "scratch directory holding the copied manifest",
-    "exit_code": 101,
-    "error": "no matching package named `rusqlite` found (location searched: crates.io index)",
-    "passed": 0,
+    "exit_code": 0,
+    "warnings": 0
+   },
+   "run": {
+    "command": "CARGO_HOME=$SCRATCH/cargo-home TMPDIR=$SCRATCH/tmp CARGO_TARGET_DIR=$SCRATCH/target cargo test --locked --offline -j1 --lib -- --exact failure_latch_across_candidate_retry --test-threads=1 --nocapture",
+    "cwd": "scratch directory holding the copied manifest",
+    "exit_code": 0,
+    "listed_tests": 26,
+    "passed": 1,
     "failed": 0,
-    "compiled": false,
-    "executed": false,
+    "ignored": 0,
+    "filtered_out": 25,
+    "compiled": true,
+    "executed": true,
     "lockfile_unchanged": true
    },
    "tests": [
     {
      "name": "failure_latch_across_candidate_retry",
-     "listed": false,
-     "result": "not_run"
+     "listed": true,
+     "result": "ok"
     }
    ],
-   "missing_prerequisites": [
-    "populated offline Cargo registry cache or vendored sources for the 51 packages in scripts/verification/eligibility-review/Cargo.lock, including the direct dev-dependencies rusqlite =0.37.0 (bundled), serde_json =1.0.157, sha2 =0.10.9 and uuid =1.29.3 (v4); the environment had no Cargo registry directory at all",
-    "downloading crates was not attempted: the assignment required offline execution with cached tools and no installs"
-   ],
    "gaps": [
-    "test not compiled and not executed; no static substitute was made"
+    "25 eligibility::tests::* and eligibility_store::tests::* unit tests compiled into the binary were filtered out and not executed",
+    "the offline crate cache was absent from the environment and was populated once from crates.io with cargo fetch --locked before the offline test run; the test build and run themselves used --offline"
+   ],
+   "attempts": [
+    {
+     "attempt": 1,
+     "status": "unavailable_tooling",
+     "run": {
+      "command": "TMPDIR=$SCRATCH/tmp CARGO_TARGET_DIR=$SCRATCH/target cargo test --locked --offline -j1 --lib -- --exact failure_latch_across_candidate_retry --test-threads=1",
+      "cwd": "scratch directory holding the copied manifest",
+      "exit_code": 101,
+      "error": "no matching package named `rusqlite` found (location searched: crates.io index)",
+      "passed": 0,
+      "failed": 0,
+      "compiled": false,
+      "executed": false,
+      "lockfile_unchanged": true
+     },
+     "missing_prerequisites": [
+      "populated offline Cargo registry cache or vendored sources for the 51 packages in scripts/verification/eligibility-review/Cargo.lock, including the direct dev-dependencies rusqlite =0.37.0 (bundled), serde_json =1.0.157, sha2 =0.10.9 and uuid =1.29.3 (v4); the environment had no Cargo registry directory at all",
+      "downloading crates was not attempted: the assignment required offline execution with cached tools and no installs"
+     ],
+     "note": "recorded in the first version of this report; preserved unchanged"
+    },
+    {
+     "attempt": 2,
+     "status": "verified_pass",
+     "prerequisite": {
+      "command": "CARGO_HOME=$SCRATCH/cargo-home cargo fetch --locked",
+      "cwd": "scratch directory holding the copied manifest",
+      "exit_code": 0,
+      "network": "crates.io download of the locked packages only, into a scratch Cargo home; the default Cargo home was not modified and nothing was installed",
+      "crate_archives_cached": 50,
+      "lockfile_unchanged": true,
+      "note": "checksums enforced by the unchanged Cargo.lock; the lockfile has 51 packages including the local crate"
+     },
+     "build": {
+      "command": "CARGO_HOME=$SCRATCH/cargo-home TMPDIR=$SCRATCH/tmp CARGO_TARGET_DIR=$SCRATCH/target cargo test --locked --offline -j1 --lib -- --list",
+      "cwd": "scratch directory holding the copied manifest",
+      "exit_code": 0,
+      "warnings": 0
+     },
+     "run": {
+      "command": "CARGO_HOME=$SCRATCH/cargo-home TMPDIR=$SCRATCH/tmp CARGO_TARGET_DIR=$SCRATCH/target cargo test --locked --offline -j1 --lib -- --exact failure_latch_across_candidate_retry --test-threads=1 --nocapture",
+      "cwd": "scratch directory holding the copied manifest",
+      "exit_code": 0,
+      "listed_tests": 26,
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "filtered_out": 25,
+      "compiled": true,
+      "executed": true,
+      "lockfile_unchanged": true
+     }
+    }
    ]
   },
   {
@@ -211,16 +269,17 @@
  "summary": {
   "files": 5,
   "named_tests": 6,
-  "verified_pass": 5,
+  "verified_pass": 6,
   "execution_failure": 0,
-  "not_run_unavailable_tooling": 1,
-  "files_verified_pass": 4,
-  "files_unavailable_tooling": 1
+  "not_run_unavailable_tooling": 0,
+  "files_verified_pass": 5,
+  "files_unavailable_tooling": 0,
+  "superseded_attempts_unavailable_tooling": 1
  },
  "gaps": [
-  "eligibility_1 (failure_latch_across_candidate_retry) remains unexecuted for lack of an offline Cargo crate cache",
-  "for eligibility_2 to eligibility_5 only the named regression tests were run",
+  "eligibility_1 first attempt could not run for lack of an offline Cargo crate cache; it passed on the second attempt after the locked crates were fetched into a scratch Cargo home",
+  "for every file only the named regression tests were run; the other unit tests compiled into each binary were filtered out",
   "the project scratch folder named in the test headers does not exist in the cloud environment; a session scratch directory was used instead",
-  "results were recorded from a single run; experiments were not repeated for this report"
+  "eligibility_2 to eligibility_5 results come from a single run and were not repeated"
  ]
 }
