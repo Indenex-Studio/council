@@ -41,9 +41,13 @@ LIMITATIONS = [
     "-B writes no bytecode, so warm runs differ from clean runs only by skipped preparation.",
     "CPU is user plus system time of reaped child processes; a child killed on timeout may be "
     "undercounted.",
+    "A timed-out run is interrupted so the interpreter removes its own temporary directories. "
+    "A run that ignores the interrupt is killed after a grace period and may leave some; those "
+    "are counted, never deleted, because they cannot be told apart from another process's.",
+    "new_dev_shm_entries counts every new name, so a concurrent unrelated process can raise it.",
     "One negative control with one edit. It shows this change is caught, not that others are.",
-    "The suite uses private directories in /dev/shm that it removes itself; this helper only "
-    "counts new entries there and never deletes them.",
+    "The negative control is accepted only with the exact expected failures (count, subtest "
+    "and final assertion line); any other failing run is reported as unexpected or an error.",
     "The import chain is read statically; dynamic imports are not followed.",
 ]
 
@@ -57,8 +61,9 @@ class Case:
     old: str
     new: str
     witness: str               # test module that never imports `target` itself
-    failures: frozenset        # exact test identities expected to fail
+    failures: frozenset        # exact (identity, subtest or None, final assertion line)
     remove: str                # a module whose absence breaks imports (cold probe)
+    interrupt_after: float | None = None   # seconds before a forced timeout probe, if any
 
 
 COUNCIL = Case(
@@ -70,10 +75,13 @@ COUNCIL = Case(
     new='"project": "second"',
     witness="test_nested",
     failures=frozenset({
-        "test_nested.NestedTests.test_no_reuse_across_scopes",
-        "test_scratch.ScratchTests.test_changed_dependency_scope_always_cold",
+        ("test_nested.NestedTests.test_no_reuse_across_scopes", "(field='project')",
+         "AssertionError: {'reused': 36} != {'verified': 36}"),
+        ("test_scratch.ScratchTests.test_changed_dependency_scope_always_cold",
+         "(field='project')", "AssertionError: 147456 != 0"),
     }),
     remove="claims.py",
+    interrupt_after=0.4,
 )
 
 
@@ -153,32 +161,48 @@ def command(start="."):
     return [sys.executable, "-B", "-m", "unittest", "discover", "-s", start, "-p", PATTERN, "-v"]
 
 
-def run_suite(directory, *, start=".", timeout=120.0):
-    """Run discovery once. Returns the exit code, times and parsed outcome."""
+def run_suite(directory, *, start=".", timeout=120.0, grace=10.0):
+    """Run discovery once. Returns the exit code, times and parsed outcome.
+
+    On timeout the run's process group first gets SIGINT, so the interpreter
+    exits normally and removes the temporary directories it created itself.
+    Only then is the group killed. Nothing outside the run is ever deleted.
+    """
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     began = time.perf_counter()
     child = subprocess.Popen(
         command(start), cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, start_new_session=True,
         env={"PATH": os.environ.get("PATH", os.defpath), "LANG": "C.UTF-8"})
-    timed_out = False
+    stop = None
     try:
         output, _ = child.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        timed_out = True
+        stop = "interrupted"
+        _signal(child.pid, signal.SIGINT)
         try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+            child.communicate(timeout=grace)
+        except subprocess.TimeoutExpired:
+            if child.poll() is None:
+                stop = "killed"       # it could not clean up; leftovers are reported
+        _signal(child.pid, signal.SIGKILL)  # the run itself or stragglers holding the pipe
         output, _ = child.communicate()
     wall = time.perf_counter() - began
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     result = parse(output.decode(errors="replace"))
     result.update(
-        argv=["python3", *command(start)[1:]], exit_code=child.returncode, timed_out=timed_out,
+        argv=["python3", *command(start)[1:]], exit_code=child.returncode,
+        timed_out=stop is not None, stop=stop,
         test_wall_s=round(wall, 4), test_cpu_user_s=round(after.ru_utime - before.ru_utime, 4),
         test_cpu_sys_s=round(after.ru_stime - before.ru_stime, 4))
     return result
+
+
+def _signal(group, number):
+    try:
+        os.killpg(group, number)
+    except ProcessLookupError:
+        pass
 
 
 LINE = re.compile(r"^\s*(\w+) \(([\w.]+)\)")
@@ -250,24 +274,27 @@ def judge_pass(result, identities=None, tests=None):
 
 
 def judge_failure(result, identities, expected):
-    """`failure_detected` needs the whole real suite to run and only assertions to fail."""
+    """`failure_detected` needs the whole real suite to run and exactly the expected
+    assertions to fail: same count, same subtests, same final assertion lines."""
     reasons = consistent(result)
     if result["exit_code"] != 1 or result["summary"] != "FAILED":
         reasons.append("not_a_test_failure_exit")
     if result["identities"] != identities:
         reasons.append("identities_changed")
-    failed = {b["id"] for b in result["blocks"] if b["kind"] == "FAIL"}
+    failed = sorted((b["id"], b["subtest"], b["message"]) for b in result["blocks"]
+                    if b["kind"] == "FAIL")
     if any(b["exception"] != "AssertionError" for b in result["blocks"]):
         reasons.append("non_assertion_exception")
     if reasons:
         return "environment_error", reasons
-    if failed != set(expected):
+    if failed != sorted(expected, key=lambda f: (f[0], f[1] or "", f[2])) \
+            or result["summary_counts"] != {"failures": len(expected)}:
         return "unexpected", ["failure_set_differs"]
     return "failure_detected", []
 
 
 def public(result, verdict, reasons, **extra):
-    keep = ("argv", "exit_code", "timed_out", "ran", "summary", "summary_counts",
+    keep = ("argv", "exit_code", "timed_out", "stop", "ran", "summary", "summary_counts",
             "test_wall_s", "test_cpu_user_s", "test_cpu_sys_s")
     entry = {k: result[k] for k in keep}
     entry.update(verdict=verdict, reasons=reasons,
@@ -377,7 +404,8 @@ def _controls(repo, scratch, case, repeats, timeout):
                      files_match_pin=restored_bytes)
 
     probes = _probes(repo, scratch, case, identities, timeout)
-    witnessed = any(f.startswith(case.witness + ".") for f in case.failures)
+    interrupted = _interrupt(repo, scratch, case, identities)
+    witnessed = any(f[0].startswith(case.witness + ".") for f in case.failures)
     checks = {
         "clean_runs_pass": all(r["verdict"] == "pass" for r in clean),
         "warm_runs_pass": all(r["verdict"] == "pass" for r in warm),
@@ -390,6 +418,11 @@ def _controls(repo, scratch, case, repeats, timeout):
         "cold_errors_never_detected": all(
             p["as_negative_control"] == "environment_error"
             and p["as_positive_control"] == "environment_error" for p in probes),
+        "timeout_is_an_error_and_leaves_nothing": interrupted is None or (
+            interrupted["timed_out"] and interrupted["stop"] == "interrupted"
+            and interrupted["as_negative_control"] == "environment_error"
+            and interrupted["as_positive_control"] == "environment_error"
+            and interrupted["new_dev_shm_entries"] == 0),
     }
     return {
         "schema": "council-pilot/environment-cases/v1",
@@ -408,9 +441,12 @@ def _controls(repo, scratch, case, repeats, timeout):
         "negative_control": {
             "file": case.target, "old": case.old, "new": case.new,
             "witness_module": case.witness, "import_chain": path,
-            "expected_failures": sorted(case.failures),
+            "expected_failures": [
+                {"id": f[0], "subtest": f[1], "message": f[2]}
+                for f in sorted(case.failures, key=lambda f: (f[0], f[1] or "", f[2]))],
             "before": before, "changed": changed, "restored": restored},
         "clean_runs": clean, "warm_runs": warm, "cold_error_probes": probes,
+        "timeout_probe": interrupted,
         "checks": checks, "all_checks_hold": all(checks.values()),
     }
 
@@ -446,6 +482,22 @@ def _probes(repo, scratch, case, identities, timeout):
         probes.append(public(result, negative, reasons, probe=name,
                              as_negative_control=negative, as_positive_control=positive))
     return probes
+
+
+def _interrupt(repo, scratch, case, identities):
+    """Force a timeout on the changed copy. It must be an error and leave nothing behind."""
+    if case.interrupt_after is None:
+        return None
+    copy = scratch / "interrupted"
+    materialize(repo, case, copy)
+    edit(copy / case.target, case.old, case.new)
+    before = shm_entries()
+    result = run_suite(copy, timeout=case.interrupt_after)
+    negative, reasons = judge_failure(result, identities, case.failures)
+    positive, _ = judge_pass(result, identities, case.tests)
+    return public(result, negative, reasons, timeout_s=case.interrupt_after,
+                  as_negative_control=negative, as_positive_control=positive,
+                  new_dev_shm_entries=len(shm_entries() - before))
 
 
 def main(argv=None):

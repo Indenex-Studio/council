@@ -20,8 +20,8 @@ FILES = {
         "    def test_other(self):\n        self.assertTrue(other.READY)\n"),
 }
 TINY = dict(suite="suite", tests=2, target="leaf.py", old="VALUE = 1", new="VALUE = 2",
-            witness="test_tiny", failures=frozenset({"test_tiny.Tiny.test_value"}),
-            remove="other.py")
+            witness="test_tiny", remove="other.py",
+            failures=frozenset({("test_tiny.Tiny.test_value", None, "AssertionError: 2 != 1")}))
 
 
 class CaseTests(unittest.TestCase):
@@ -50,8 +50,8 @@ class CaseTests(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", "fixture")
         return self.git("rev-parse", "HEAD")
 
-    def run_case(self, **changes):
-        case = cases.Case(**{"commit": self.commit(), **TINY, **changes})
+    def run_case(self, files=FILES, **changes):
+        case = cases.Case(**{"commit": self.commit(files), **TINY, **changes})
         return cases.experiment(self.repo, self.scratch, case, repeats=1, timeout=30)
 
     def test_controls_hold_and_scratch_is_removed(self):
@@ -88,7 +88,8 @@ class CaseTests(unittest.TestCase):
         self.assertFalse(evidence["all_checks_hold"])
 
     def test_other_failures_and_direct_imports_do_not_satisfy_the_control(self):
-        evidence = self.run_case(failures=frozenset({"test_tiny.Tiny.test_other"}))
+        evidence = self.run_case(failures=frozenset(
+            {("test_tiny.Tiny.test_other", None, "AssertionError: 2 != 1")}))
         self.assertEqual(evidence["negative_control"]["changed"][0]["verdict"], "unexpected")
         self.assertFalse(evidence["all_checks_hold"])
         evidence = self.run_case(target="mid.py", old="return leaf.VALUE",
@@ -129,8 +130,10 @@ class CaseTests(unittest.TestCase):
         result = cases.run_suite(suite, timeout=0.5)
         self.assertTrue(result["timed_out"])
         self.assertLess(result["test_wall_s"], 10)
+        self.assertEqual(result["stop"], "interrupted")
         ids = ["test_slow.Slow.test_wait"]
-        self.assertEqual(cases.judge_failure(result, ids, ids)[0], "environment_error")
+        expected = {(ids[0], None, "AssertionError: late")}
+        self.assertEqual(cases.judge_failure(result, ids, expected)[0], "environment_error")
         self.assertEqual(cases.judge_pass(result, ids)[0], "environment_error")
 
     def test_inconsistent_reports_are_never_a_verdict(self):
@@ -143,7 +146,7 @@ class CaseTests(unittest.TestCase):
 
         def verdict(text, code=1):
             result = dict(cases.parse(text), exit_code=code, timed_out=False)
-            return cases.judge_failure(result, ids, ids)
+            return cases.judge_failure(result, ids, {(ids[0], None, "AssertionError: 1 != 2")})
 
         self.assertEqual(verdict(line + block + tail), ("failure_detected", []))
         self.assertEqual(verdict(line + block + tail, code=0)[0], "environment_error")
@@ -164,6 +167,101 @@ class CaseTests(unittest.TestCase):
             "test_a (unittest.loader._FailedTest.test_a) ... ERROR\n" + block + tail)[1])
         self.assertEqual(verdict("")[0], "environment_error")
 
+    def test_only_the_exact_expected_assertions_count_as_detection(self):
+        """A broken fixture that fails more assertions in the same tests is not the control."""
+        suite = self.root / "fields"
+        suite.mkdir()
+        (suite / "test_fields.py").write_text(
+            "import unittest\n\nimport leaf\n\n\nclass Fields(unittest.TestCase):\n"
+            "    def test_fields(self):\n        for field in sorted(leaf.VALUES):\n"
+            "            with self.subTest(field=field):\n"
+            "                self.assertEqual(leaf.VALUES[field], None, 'reason')\n")
+        ids = ["test_fields.Fields.test_fields"]
+        expected = {(ids[0], "(field='a')", "AssertionError: 'changed' != None : reason")}
+
+        def verdict(values, wanted=expected):
+            (suite / "leaf.py").write_text(f"VALUES = {values!r}\n")
+            result = cases.run_suite(suite, timeout=30)
+            self.assertEqual((result["ran"], result["exit_code"]), (1, 1))
+            return cases.judge_failure(result, ids, wanted)
+
+        one = {"a": "changed", "b": None, "c": None}
+        self.assertEqual(verdict(one), ("failure_detected", []))
+        differs = ("unexpected", ["failure_set_differs"])
+        # Every subtest fails for another reason, as with a missing tool: same test, 3 failures.
+        self.assertEqual(verdict(dict.fromkeys("abc", "missing_tool")), differs)
+        # The expected failure is present, with extra failures beside it.
+        self.assertEqual(verdict({**one, "b": "missing_tool"}), differs)
+        # Same test and subtest, different assertion.
+        self.assertEqual(verdict({**one, "a": "missing_tool"}), differs)
+        # Same assertion in another subtest, or the expected one twice over.
+        self.assertEqual(verdict({"a": None, "b": "changed", "c": None}), differs)
+        twice = expected | {(ids[0], "(field='b')", "AssertionError: 'changed' != None : reason")}
+        self.assertEqual(verdict(one, twice), differs)
+        self.assertEqual(verdict({**one, "b": "changed"}, twice), ("failure_detected", []))
+
+    def test_extra_assertion_failures_fail_the_whole_experiment(self):
+        files = dict(FILES, **{"test_tiny.py": FILES["test_tiny.py"].replace(
+            "assertTrue(other.READY)", "assertEqual(mid.value(), 1)")})
+        evidence = self.run_case(files)
+        changed = evidence["negative_control"]["changed"]
+        self.assertEqual({r["summary_counts"]["failures"] for r in changed}, {2})
+        self.assertEqual({r["ran"] for r in changed}, {2})
+        self.assertEqual({r["verdict"] for r in changed}, {"unexpected"})
+        self.assertFalse(evidence["checks"]["failure_detected_every_time"])
+        self.assertFalse(evidence["all_checks_hold"])
+
+    def fixture_suite(self, shared, body):
+        """A test that makes its own temporary directory in `shared`, as Council's do."""
+        suite = self.root / "holder"
+        suite.mkdir()
+        (suite / "test_hold.py").write_text(
+            "import multiprocessing\nfrom pathlib import Path\nimport signal\nimport tempfile\n"
+            "import time\nimport unittest\n\n\nclass Hold(unittest.TestCase):\n"
+            "    def test_hold(self):\n"
+            f"        made = tempfile.TemporaryDirectory(dir={str(shared)!r})\n"
+            "        root = Path(self.enterContext(made))\n"
+            "        for index in range(20):\n"
+            "            (root / f'file{index}').write_text('fixture')\n"
+            "        (root / 'locked').mkdir(mode=0o500)\n"
+            "        worker = multiprocessing.Process(target=time.sleep, args=(60,))\n"
+            "        worker.start()\n"
+            f"{body}"
+            "        time.sleep(60)\n")
+        return suite
+
+    def test_timed_out_run_removes_its_own_fixtures_and_nothing_else(self):
+        shared = self.root / "shared"
+        shared.mkdir()
+        unrelated = Path(tempfile.mkdtemp(dir=shared))  # same shape as a fixture directory
+        (unrelated / "keep").write_text("not ours")
+        suite = self.fixture_suite(shared, "        Path(__file__).with_name('ready').touch()\n")
+        result = cases.run_suite(suite, timeout=3)
+        self.assertTrue((suite / "ready").exists())  # the fixture existed when time ran out
+        self.assertEqual((result["timed_out"], result["stop"]), (True, "interrupted"))
+        self.assertLess(result["test_wall_s"], 10)
+        self.assertEqual(sorted(shared.iterdir()), [unrelated])
+        self.assertEqual((unrelated / "keep").read_text(), "not ours")
+        self.assertEqual(cases.judge_pass(result)[0], "environment_error")
+
+    def test_run_ignoring_the_interrupt_is_killed_and_nothing_is_swept(self):
+        shared = self.root / "shared"
+        shared.mkdir()
+        unrelated = Path(tempfile.mkdtemp(dir=shared))
+        suite = self.fixture_suite(
+            shared, "        signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                    "        Path(__file__).with_name('ready').touch()\n")
+        result = cases.run_suite(suite, timeout=3, grace=0.5)
+        self.assertTrue((suite / "ready").exists())
+        self.assertEqual((result["timed_out"], result["stop"]), (True, "killed"))
+        self.assertLess(result["test_wall_s"], 10)
+        # Leftovers cannot be attributed, so they stay for the caller to see. Nothing is swept.
+        self.assertEqual(len(list(shared.iterdir())), 2)
+        self.assertTrue(unrelated.is_dir())
+        self.assertEqual(cases.judge_pass(result)[0], "environment_error")
+        for path in shared.rglob("locked"):
+            path.chmod(0o700)
+
     def test_nothing_runs_without_opt_in(self):
         with patch("subprocess.Popen", side_effect=AssertionError("unexpected command")), \
                 patch("subprocess.run", side_effect=AssertionError("unexpected command")), \
@@ -175,7 +273,8 @@ class CaseTests(unittest.TestCase):
     def test_pinned_case_names_a_transitive_witness(self):
         case = cases.COUNCIL
         self.assertRegex(case.commit, r"^[0-9a-f]{40}$")
-        self.assertTrue(any(f.startswith(case.witness + ".") for f in case.failures))
+        self.assertTrue(any(f[0].startswith(case.witness + ".") for f in case.failures))
+        self.assertTrue(all(f[1] and f[2].startswith("AssertionError: ") for f in case.failures))
         self.assertNotEqual(Path(case.target).stem, case.witness)
 
     @unittest.skipUnless(os.environ.get("COUNCIL_PILOT_REAL") == "1", "opt-in real run")
@@ -184,6 +283,9 @@ class CaseTests(unittest.TestCase):
         evidence = cases.experiment(repo, self.scratch, repeats=1)
         self.assertTrue(evidence["all_checks_hold"], evidence["checks"])
         self.assertEqual(evidence["tests"]["count"], 64)
+        probe = evidence["timeout_probe"]
+        self.assertEqual((probe["timed_out"], probe["stop"], probe["new_dev_shm_entries"]),
+                         (True, "interrupted", 0))
 
 
 if __name__ == "__main__":

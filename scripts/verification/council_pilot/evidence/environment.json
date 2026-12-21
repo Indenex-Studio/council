@@ -9,6 +9,7 @@
   "failure_detected_every_time": true,
   "identities_stable": true,
   "restored_control_passes": true,
+  "timeout_is_an_error_and_leaves_nothing": true,
   "warm_copy_unchanged": true,
   "warm_runs_pass": true
  },
@@ -29,17 +30,18 @@
    "errored": [],
    "exit_code": 0,
    "failed": [],
-   "prep_cpu_s": 0.012,
-   "prep_wall_s": 0.0113,
+   "prep_cpu_s": 0.0109,
+   "prep_wall_s": 0.0109,
    "ran": 64,
    "reasons": [],
+   "stop": null,
    "summary": "OK",
    "summary_counts": {},
-   "test_cpu_sys_s": 0.1379,
-   "test_cpu_user_s": 0.9519,
-   "test_wall_s": 1.468,
+   "test_cpu_sys_s": 0.166,
+   "test_cpu_user_s": 1.2463,
+   "test_wall_s": 1.7745,
    "timed_out": false,
-   "total_wall_s": 1.4793,
+   "total_wall_s": 1.7854,
    "verdict": "pass"
   },
   {
@@ -58,17 +60,18 @@
    "errored": [],
    "exit_code": 0,
    "failed": [],
-   "prep_cpu_s": 0.0093,
-   "prep_wall_s": 0.0092,
+   "prep_cpu_s": 0.0108,
+   "prep_wall_s": 0.011,
    "ran": 64,
    "reasons": [],
+   "stop": null,
    "summary": "OK",
    "summary_counts": {},
-   "test_cpu_sys_s": 0.1888,
-   "test_cpu_user_s": 1.0179,
-   "test_wall_s": 1.5793,
+   "test_cpu_sys_s": 0.1707,
+   "test_cpu_user_s": 1.1953,
+   "test_wall_s": 1.737,
    "timed_out": false,
-   "total_wall_s": 1.5885,
+   "total_wall_s": 1.748,
    "verdict": "pass"
   },
   {
@@ -87,17 +90,18 @@
    "errored": [],
    "exit_code": 0,
    "failed": [],
-   "prep_cpu_s": 0.0107,
-   "prep_wall_s": 0.0108,
+   "prep_cpu_s": 0.0113,
+   "prep_wall_s": 0.0107,
    "ran": 64,
    "reasons": [],
+   "stop": null,
    "summary": "OK",
    "summary_counts": {},
-   "test_cpu_sys_s": 0.1871,
-   "test_cpu_user_s": 1.203,
-   "test_wall_s": 1.7636,
+   "test_cpu_sys_s": 0.1466,
+   "test_cpu_user_s": 1.2097,
+   "test_wall_s": 1.7482,
    "timed_out": false,
-   "total_wall_s": 1.7744,
+   "total_wall_s": 1.7589,
    "verdict": "pass"
   }
  ],
@@ -137,13 +141,14 @@
     "identities_changed",
     "non_assertion_exception"
    ],
+   "stop": null,
    "summary": "FAILED",
    "summary_counts": {
     "errors": 4
    },
-   "test_cpu_sys_s": 0.031,
-   "test_cpu_user_s": 0.1018,
-   "test_wall_s": 0.1382,
+   "test_cpu_sys_s": 0.0121,
+   "test_cpu_user_s": 0.1586,
+   "test_wall_s": 0.1734,
    "timed_out": false,
    "verdict": "environment_error"
   },
@@ -182,14 +187,15 @@
     "identities_changed",
     "non_assertion_exception"
    ],
+   "stop": null,
    "summary": "FAILED",
    "summary_counts": {
     "errors": 2,
     "failures": 1
    },
-   "test_cpu_sys_s": 0.0466,
-   "test_cpu_user_s": 0.4301,
-   "test_wall_s": 0.4922,
+   "test_cpu_sys_s": 0.0433,
+   "test_cpu_user_s": 0.5331,
+   "test_wall_s": 0.5888,
    "timed_out": false,
    "verdict": "environment_error"
   },
@@ -218,11 +224,12 @@
     "not_a_test_failure_exit",
     "identities_changed"
    ],
+   "stop": null,
    "summary": "NO TESTS RAN",
    "summary_counts": {},
-   "test_cpu_sys_s": 0.0041,
-   "test_cpu_user_s": 0.0368,
-   "test_wall_s": 0.0415,
+   "test_cpu_sys_s": 0.0157,
+   "test_cpu_user_s": 0.0472,
+   "test_wall_s": 0.0637,
    "timed_out": false,
    "verdict": "environment_error"
   },
@@ -252,11 +259,12 @@
     "not_a_test_failure_exit",
     "identities_changed"
    ],
+   "stop": null,
    "summary": null,
    "summary_counts": {},
-   "test_cpu_sys_s": 0.0038,
-   "test_cpu_user_s": 0.038,
-   "test_wall_s": 0.0424,
+   "test_cpu_sys_s": 0.0079,
+   "test_cpu_user_s": 0.0465,
+   "test_wall_s": 0.0558,
    "timed_out": false,
    "verdict": "environment_error"
   }
@@ -294,8 +302,10 @@
   "Clean means a fresh copy from Git objects. The interpreter, standard library and OS file cache are already present, so no first-ever start is measured.",
   "-B writes no bytecode, so warm runs differ from clean runs only by skipped preparation.",
   "CPU is user plus system time of reaped child processes; a child killed on timeout may be undercounted.",
+  "A timed-out run is interrupted so the interpreter removes its own temporary directories. A run that ignores the interrupt is killed after a grace period and may leave some; those are counted, never deleted, because they cannot be told apart from another process's.",
+  "new_dev_shm_entries counts every new name, so a concurrent unrelated process can raise it.",
   "One negative control with one edit. It shows this change is caught, not that others are.",
-  "The suite uses private directories in /dev/shm that it removes itself; this helper only counts new entries there and never deletes them.",
+  "The negative control is accepted only with the exact expected failures (count, subtest and final assertion line); any other failing run is reported as unexpected or an error.",
   "The import chain is read statically; dynamic imports are not followed."
  ],
  "negative_control": {
@@ -317,11 +327,12 @@
    "failed": [],
    "ran": 64,
    "reasons": [],
+   "stop": null,
    "summary": "OK",
    "summary_counts": {},
-   "test_cpu_sys_s": 0.1871,
-   "test_cpu_user_s": 0.78,
-   "test_wall_s": 1.351,
+   "test_cpu_sys_s": 0.1475,
+   "test_cpu_user_s": 1.298,
+   "test_wall_s": 1.8116,
    "timed_out": false,
    "verdict": "pass"
   },
@@ -353,19 +364,20 @@
       "subtest": "(field='project')"
      }
     ],
-    "prep_cpu_s": 0.0003,
-    "prep_wall_s": 0.0007,
+    "prep_cpu_s": 0.0006,
+    "prep_wall_s": 0.0012,
     "ran": 64,
     "reasons": [],
+    "stop": null,
     "summary": "FAILED",
     "summary_counts": {
      "failures": 2
     },
-    "test_cpu_sys_s": 0.1548,
-    "test_cpu_user_s": 0.8807,
-    "test_wall_s": 1.4215,
+    "test_cpu_sys_s": 0.1707,
+    "test_cpu_user_s": 1.2271,
+    "test_wall_s": 1.7732,
     "timed_out": false,
-    "total_wall_s": 1.4222,
+    "total_wall_s": 1.7744,
     "verdict": "failure_detected"
    },
    {
@@ -396,18 +408,19 @@
      }
     ],
     "prep_cpu_s": 0.0004,
-    "prep_wall_s": 0.0008,
+    "prep_wall_s": 0.0018,
     "ran": 64,
     "reasons": [],
+    "stop": null,
     "summary": "FAILED",
     "summary_counts": {
      "failures": 2
     },
-    "test_cpu_sys_s": 0.1268,
-    "test_cpu_user_s": 0.8038,
-    "test_wall_s": 1.3113,
+    "test_cpu_sys_s": 0.1971,
+    "test_cpu_user_s": 1.2568,
+    "test_wall_s": 1.8243,
     "timed_out": false,
-    "total_wall_s": 1.3121,
+    "total_wall_s": 1.8261,
     "verdict": "failure_detected"
    },
    {
@@ -437,25 +450,34 @@
       "subtest": "(field='project')"
      }
     ],
-    "prep_cpu_s": 0.0004,
-    "prep_wall_s": 0.001,
+    "prep_cpu_s": 0.0006,
+    "prep_wall_s": 0.0049,
     "ran": 64,
     "reasons": [],
+    "stop": null,
     "summary": "FAILED",
     "summary_counts": {
      "failures": 2
     },
-    "test_cpu_sys_s": 0.1558,
-    "test_cpu_user_s": 0.9746,
-    "test_wall_s": 1.5297,
+    "test_cpu_sys_s": 0.1477,
+    "test_cpu_user_s": 1.2284,
+    "test_wall_s": 1.7556,
     "timed_out": false,
-    "total_wall_s": 1.5307,
+    "total_wall_s": 1.7605,
     "verdict": "failure_detected"
    }
   ],
   "expected_failures": [
-   "test_nested.NestedTests.test_no_reuse_across_scopes",
-   "test_scratch.ScratchTests.test_changed_dependency_scope_always_cold"
+   {
+    "id": "test_nested.NestedTests.test_no_reuse_across_scopes",
+    "message": "AssertionError: {'reused': 36} != {'verified': 36}",
+    "subtest": "(field='project')"
+   },
+   {
+    "id": "test_scratch.ScratchTests.test_changed_dependency_scope_always_cold",
+    "message": "AssertionError: 147456 != 0",
+    "subtest": "(field='project')"
+   }
   ],
   "file": "benchmark.py",
   "import_chain": [
@@ -483,16 +505,17 @@
    "failed": [],
    "files_match_pin": true,
    "prep_cpu_s": 0.0003,
-   "prep_wall_s": 0.0008,
+   "prep_wall_s": 0.0006,
    "ran": 64,
    "reasons": [],
+   "stop": null,
    "summary": "OK",
    "summary_counts": {},
-   "test_cpu_sys_s": 0.1747,
-   "test_cpu_user_s": 0.9466,
-   "test_wall_s": 1.4976,
+   "test_cpu_sys_s": 0.1784,
+   "test_cpu_user_s": 1.172,
+   "test_wall_s": 1.7286,
    "timed_out": false,
-   "total_wall_s": 1.4984,
+   "total_wall_s": 1.7292,
    "verdict": "pass"
   },
   "witness_module": "test_nested"
@@ -597,6 +620,43 @@
    "test_suitability.SuitabilityTests.test_untrusted_and_tampered_bytes"
   ]
  },
+ "timeout_probe": {
+  "argv": [
+   "python3",
+   "-B",
+   "-m",
+   "unittest",
+   "discover",
+   "-s",
+   ".",
+   "-p",
+   "test_*.py",
+   "-v"
+  ],
+  "as_negative_control": "environment_error",
+  "as_positive_control": "environment_error",
+  "errored": [],
+  "exit_code": -2,
+  "failed": [],
+  "new_dev_shm_entries": 0,
+  "ran": null,
+  "reasons": [
+   "timed_out",
+   "unreadable_report",
+   "no_tests_ran",
+   "not_a_test_failure_exit",
+   "identities_changed"
+  ],
+  "stop": "interrupted",
+  "summary": null,
+  "summary_counts": {},
+  "test_cpu_sys_s": 0.0308,
+  "test_cpu_user_s": 0.2111,
+  "test_wall_s": 0.431,
+  "timed_out": true,
+  "timeout_s": 0.4,
+  "verdict": "environment_error"
+ },
  "warm_runs": [
   {
    "argv": [
@@ -618,13 +678,14 @@
    "prep_wall_s": 0.0,
    "ran": 64,
    "reasons": [],
+   "stop": null,
    "summary": "OK",
    "summary_counts": {},
-   "test_cpu_sys_s": 0.1651,
-   "test_cpu_user_s": 0.9247,
-   "test_wall_s": 1.4621,
+   "test_cpu_sys_s": 0.1639,
+   "test_cpu_user_s": 1.3095,
+   "test_wall_s": 1.8369,
    "timed_out": false,
-   "total_wall_s": 1.4621,
+   "total_wall_s": 1.8369,
    "verdict": "pass"
   },
   {
@@ -647,13 +708,14 @@
    "prep_wall_s": 0.0,
    "ran": 64,
    "reasons": [],
+   "stop": null,
    "summary": "OK",
    "summary_counts": {},
-   "test_cpu_sys_s": 0.1836,
-   "test_cpu_user_s": 0.9649,
-   "test_wall_s": 1.5285,
+   "test_cpu_sys_s": 0.1664,
+   "test_cpu_user_s": 1.1995,
+   "test_wall_s": 1.7291,
    "timed_out": false,
-   "total_wall_s": 1.5285,
+   "total_wall_s": 1.7291,
    "verdict": "pass"
   },
   {
@@ -676,13 +738,14 @@
    "prep_wall_s": 0.0,
    "ran": 64,
    "reasons": [],
+   "stop": null,
    "summary": "OK",
    "summary_counts": {},
-   "test_cpu_sys_s": 0.0932,
-   "test_cpu_user_s": 0.8672,
-   "test_wall_s": 1.3575,
+   "test_cpu_sys_s": 0.1384,
+   "test_cpu_user_s": 1.1888,
+   "test_wall_s": 1.7008,
    "timed_out": false,
-   "total_wall_s": 1.3575,
+   "total_wall_s": 1.7008,
    "verdict": "pass"
   }
  ]
