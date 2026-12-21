@@ -608,7 +608,7 @@ export interface WorkerRow {
 export type ThreadEvent = { generation?: number; project_id?: string; account_id?: string | null; thread_kind?: Thread["kind"] } & (
   | { thread_id: string; kind: "cloud_monitor"; monitor: CloudMonitor; cloud_status?: CloudStatus | null; session_id: string | null }
   | { thread_id: string; kind: "pr"; url: string }
-  | { thread_id: string; kind: "process"; generation: number; running: boolean }
+  | { thread_id: string; kind: "process"; generation: number; running: boolean; requeued?: boolean }
   | { thread_id: string; kind: "item" | "item_updated"; item: Item }
   | { thread_id: string; kind: "status"; status: ThreadStatus; cloud_status?: CloudStatus | null; session_id?: string | null; error?: string | null; turn_id?: string }
   | { thread_id: string; kind: "delta" | "activity"; text: string; turn_id?: string; message_id?: string }

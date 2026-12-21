@@ -2038,9 +2038,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     if stopping {
         return Ok(Some(CloudTurn::Stopped));
     }
-    // A new task whose launcher exited after closing an empty stdout: no thread.started, no
-    // event, not even an unreadable line. Codex created nothing, so the brief can be sent again.
-    if !resume && ctx.codex_thread.is_none() && !any_output && eof && exited {
+    // A new task whose launcher exited after closing an empty stdout (no thread.started, no event,
+    // not even an unreadable line) and said on stderr that it hit a capacity or rate limit: Codex
+    // refused it, so the brief can be sent again later. Any other empty exit (a crash, a sign-in
+    // or usage error) stays an uncertain launch that may exist in Codex.
+    if !resume && ctx.codex_thread.is_none() && !any_output && eof && exited
+        && super::cloud_capacity::capacity_refusal(&err) {
         return Ok(Some(CloudTurn::Refused));
     }
     let explicit_rejection = if err.trim().is_empty() { busy } else {

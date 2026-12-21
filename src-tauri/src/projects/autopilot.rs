@@ -677,7 +677,8 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" failed review at {}. Council sent the findings back for correction.", t.number, t.title, &head[..8])).await;
             } else if answered_without_change(st, t, &head, "correct") {
                 // A cloud task that can't push sends its fix as a patch instead.
-                if t.cloud && apply_cloud_patch(st, sink, t, Some(&head)).await? {
+                let asked = completed_at(st, &t.id, &head, "correct").unwrap_or(0);
+                if t.cloud && apply_cloud_patch(st, sink, t, Some(&head), asked).await? {
                     return Ok(());
                 }
                 return escalate(st, sink, t, &head, "it ended its turn without a new commit after the correction request").await;
@@ -1001,7 +1002,8 @@ pub(crate) fn correction_route(st: &AppState, t: &Thread) -> Result<()> {
 /// A finished cloud turn whose branch isn't on GitHub. Apply the patch from its reply, if it
 /// sent one; otherwise ask it once to push (or send a patch); then escalate.
 async fn publish_cloud(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
-    if apply_cloud_patch(st, sink, t, None).await? {
+    // Any reply since the task started counts: its brief already asks for a patch.
+    if apply_cloud_patch(st, sink, t, None, 0).await? {
         return Ok(());
     }
     let branch = t.branch.as_deref().unwrap_or_default();
@@ -1024,8 +1026,8 @@ async fn publish_cloud(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()
 
 /// Apply and push the patch in a cloud worker's latest reply, once per patch. `onto` is the
 /// branch's reviewed head, or None for its first push. True when the branch was pushed.
-async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Option<&str>) -> Result<bool> {
-    let Some(patch) = super::cloud_rescue::latest_patch(st, t)? else { return Ok(false) };
+async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Option<&str>, after: i64) -> Result<bool> {
+    let Some(patch) = super::cloud_rescue::latest_patch(st, t, after)? else { return Ok(false) };
     let key = super::cloud_rescue::key(&patch);
     let sha = onto.unwrap_or("");
     if !claim(st, &t.id, sha, &key, None)? {
@@ -1034,6 +1036,14 @@ async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Op
     let project = st.store.project(&t.project_id)?;
     let branch = t.branch.as_deref().unwrap_or_default();
     let pushed = tokio::task::block_in_place(|| super::cloud_rescue::push_patch(st, &project, t, &patch, onto));
+    // GitHub unreachable or a sign-in problem: a later pass tries the same patch again.
+    if let Err(e) = pushed.as_ref().map_err(|e| e.downcast_ref::<super::cloud_rescue::Transient>()) {
+        if let Some(transient) = e {
+            release(st, &t.id, sha, &key);
+            eprintln!("council: cloud patch for thread {} waits: {transient}", t.number);
+            return Ok(false);
+        }
+    }
     complete(st, &t.id, sha, &key);
     match pushed {
         Ok(head) => {

@@ -23,8 +23,6 @@ use std::collections::HashMap;
 pub const DEFAULT_LIMIT: u32 = 12;
 /// Starts every error a refused launch leaves on its worker, so the autopilot can recognize it.
 pub const REFUSED: &str = "Codex did not accept the cloud task";
-/// Older builds failed a launch without any task ID with this text.
-pub const LEGACY_NO_ID: &str = "No cloud task ID received";
 /// How long a limit learned from a refusal holds.
 const LEARNED_MS: i64 = 30 * 60_000;
 
@@ -61,18 +59,11 @@ pub fn backoff(strikes: u32) -> i64 {
 /// Codex cloud tasks on this account that are starting or running now. Idle tasks have finished
 /// their turn in Codex, and queued ones haven't started.
 pub fn running(st: &AppState, account: &str) -> usize {
-    st.store
-        .threads(None)
-        .unwrap_or_default()
-        .iter()
-        .filter(|t| {
-            t.kind == "worker"
-                && t.cloud
-                && t.backend == "codex"
-                && t.account_id.as_deref() == Some(account)
-                && status::RUNNING.contains(&t.status.as_str())
-        })
-        .count()
+    let sql = format!(
+        "SELECT count(*) FROM threads WHERE kind='worker' AND cloud=1 AND backend='codex' AND account_id=?1 AND status IN ({})",
+        status::RUNNING.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(",")
+    );
+    st.store.conn().query_row(&sql, [account], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize
 }
 
 /// The running-task limit for an account now: the setting, or one below the count Codex last
@@ -113,8 +104,11 @@ pub fn refused(st: &AppState, account: &str, running: usize) -> i64 {
     let now = now_ms();
     let mut b = book(st);
     let a = b.accounts.entry(account.to_string()).or_default();
-    a.strikes += 1;
-    let wait = backoff(a.strikes);
+    // Launches refused in one burst (started before this cooldown) count as one strike.
+    if a.until <= now {
+        a.strikes += 1;
+    }
+    let wait = backoff(a.strikes.max(1));
     a.until = a.until.max(now + wait);
     // A refusal with nothing else running says nothing about concurrency (sign-in, an outage).
     if running > 0 {
@@ -139,19 +133,37 @@ pub fn accepted(st: &AppState, account: &str) {
     }
 }
 
-/// True when the worker's error says that Codex never created its task: a refused launch, or an
-/// older build's launch that ended without a task ID.
+/// True when the worker's error says that Codex refused to create its task. A launch that ended
+/// without a task ID for any other reason (including every one older builds failed with
+/// "No cloud task ID received") may exist in Codex, so it is never retried by itself.
 pub fn never_created(error: Option<&str>) -> bool {
-    error.is_some_and(|e| e.contains(REFUSED) || e.contains(LEGACY_NO_ID))
+    error.is_some_and(|e| e.starts_with(REFUSED))
 }
 
-/// A short, safe summary of what the Codex CLI wrote to stderr: its last few lines, with anything
-/// that looks like a credential removed, at most 300 characters. None when it wrote nothing.
+/// What the Codex CLI wrote on stderr names a capacity or rate limit, the only refusal that
+/// waiting fixes. Sign-in, environment, model and usage errors don't match.
+pub fn capacity_refusal(stderr: &str) -> bool {
+    let e = stderr.to_ascii_lowercase();
+    if e.contains("usage limit") || e.contains("unauthorized") || e.contains("log in") || e.contains("login") {
+        return false;
+    }
+    ["too many", "concurrent", "rate limit", "rate-limit", "ratelimit", "429", "try again later", "at capacity", "capacity reached", "slow down"]
+        .iter()
+        .any(|p| e.contains(p))
+}
+
+/// A short, safe summary of what the Codex CLI wrote to stderr: its last few diagnostic lines (an
+/// error, a limit, a refusal), with anything that looks like a credential removed, at most 300
+/// characters. None when it wrote no such line.
 pub fn excerpt(stderr: &str) -> Option<String> {
+    // Only lines that read as a diagnostic, never arbitrary output.
+    const DIAGNOSTIC: [&str; 18] = ["error", "limit", "denied", "refused", "invalid", "unknown", "not found", "failed",
+        "unauthorized", "forbidden", "too many", "rate", "try again", "capacity", "429", "403", "401", "503"];
     let lines: Vec<String> = stderr
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
+        .filter(|l| { let l = l.to_ascii_lowercase(); DIAGNOSTIC.iter().any(|d| l.contains(d)) })
         .map(scrub)
         .collect();
     if lines.is_empty() {
@@ -165,8 +177,16 @@ pub fn excerpt(stderr: &str) -> Option<String> {
     Some(out)
 }
 
-/// Remove secrets from one line: bearer tokens, key=value secrets, and long opaque tokens.
+/// Remove secrets from one line: URL credentials, bearer tokens, `key=value` and `key: value`
+/// secrets, secret-bearing flags, known token prefixes and long opaque tokens. Words are judged
+/// without their surrounding quotes and punctuation.
 fn scrub(line: &str) -> String {
+    const NAMES: [&str; 9] = ["token", "key", "secret", "password", "passwd", "auth", "session", "cookie", "credential"];
+    const PREFIXES: [&str; 12] = ["sk-", "sk_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "xox", "akia", "eyj", "glpat-"];
+    let secret_name = |w: &str| {
+        let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_ascii_lowercase();
+        !w.is_empty() && NAMES.iter().any(|n| w.contains(n))
+    };
     let mut out = Vec::new();
     let mut redact_next = false;
     for word in line.split_whitespace() {
@@ -175,29 +195,38 @@ fn scrub(line: &str) -> String {
             redact_next = false;
             continue;
         }
-        let lower = word.to_ascii_lowercase();
+        let core = word.trim_matches(|c: char| "\"'`()[]{}<>,;".contains(c));
+        let lower = core.to_ascii_lowercase();
         if lower.starts_with("authorization") || lower.starts_with("cookie") {
-            out.push(word.to_string());
             out.push("[redacted]".to_string());
             break;
         }
-        if lower == "bearer" || lower.ends_with("token:") || lower.ends_with("key:") {
+        // `--token value`, `password: value`, `Bearer value`
+        if lower == "bearer" || lower == "basic" || (lower.starts_with("--") && secret_name(&lower)) || (lower.ends_with(':') && secret_name(&lower)) {
             out.push(word.to_string());
             redact_next = true;
             continue;
         }
-        if let Some((k, _)) = word.split_once('=') {
-            let k = k.to_ascii_lowercase();
-            if ["token", "key", "secret", "password", "auth", "session", "cookie"].iter().any(|s| k.contains(s)) {
-                out.push(format!("{}=[redacted]", &word[..word.find('=').unwrap_or(0)]));
+        // scheme://user:pass@host
+        if let Some(at) = core.find("://").and_then(|i| core[i + 3..].find('@').map(|j| (i + 3, i + 3 + j))) {
+            if core[at.0..at.1].contains(':') || at.1 > at.0 {
+                out.push(format!("{}[redacted]{}", &core[..at.0], &core[at.1..]));
                 continue;
             }
         }
-        let opaque = word.len() >= 24
-            && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_.+/=".contains(c))
-            && word.chars().any(|c| c.is_ascii_digit())
-            && word.chars().any(|c| c.is_ascii_alphabetic());
-        let keyish = ["sk-", "ghp_", "gho_", "github_pat_", "eyj"].iter().any(|p| lower.starts_with(p));
+        // key=value or "key":"value"
+        let split = core.find('=').or_else(|| core.find("\":")).or_else(|| core.find(':').filter(|&i| i + 1 < core.len()));
+        if let Some(i) = split {
+            if secret_name(&core[..i]) {
+                out.push(format!("{}=[redacted]", core[..i].trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')));
+                continue;
+            }
+        }
+        let opaque = core.len() >= 16
+            && core.chars().all(|c| c.is_ascii_alphanumeric() || "-_.+/=".contains(c))
+            && core.chars().any(|c| c.is_ascii_digit())
+            && core.chars().any(|c| c.is_ascii_alphabetic());
+        let keyish = PREFIXES.iter().any(|p| lower.starts_with(p));
         if opaque || keyish || lower.contains("secret") {
             out.push("[redacted]".to_string());
         } else {
@@ -212,15 +241,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn common_credential_shapes_never_survive() {
+        for line in [
+            r#"{"access_token":"ghs_abcdefghijklmnop"}"#,
+            "https://x-access-token:ghs_AbCdEfGhIjKl@github.com/o/r",
+            "password: hunter2xyz",
+            "--api-key abcdEFGHijklMNOP",
+            "OPENAI_API_KEY is sk_live_abc",
+            "OPENAI_API_KEY=abc",
+            "token: plain",
+        ] {
+            let e = excerpt(&format!("error: {line}")).unwrap();
+            for leaked in ["ghs_", "hunter2xyz", "abcdEFGHijklMNOP", "sk_live_abc", "=abc", "plain"] {
+                assert!(!e.contains(leaked), "{leaked} in {e} from {line}");
+            }
+        }
+        assert_eq!(excerpt("Error: too many concurrent tasks").unwrap(), "Error: too many concurrent tasks");
+    }
+
+    #[test]
+    fn only_capacity_errors_count_as_refusals() {
+        assert!(capacity_refusal("Error: too many concurrent cloud tasks (limit 30)"));
+        assert!(capacity_refusal("HTTP 429: rate limit exceeded, try again later"));
+        for other in ["Error: not logged in", "invalid --env", "unknown model", "Usage limit reached", "", "panicked at main.rs"] {
+            assert!(!capacity_refusal(other), "{other}");
+        }
+    }
+
+    #[test]
     fn excerpts_keep_the_reason_and_drop_credentials() {
-        let err = "Starting…\n\nError: Too many concurrent tasks (limit 30). Retry later.\nAuthorization: Bearer abc.def\nfixture-secret token=xyz sk-live123 9f8e7d6c5b4a39281706f5e4d3c2b1a0\n";
+        let err = "Starting…\n\nError: Too many concurrent tasks (limit 30). Retry later.\nAuthorization error: Bearer abc.def\nerror fixture-secret token=xyz sk-live123 9f8e7d6c5b4a39281706f5e4d3c2b1a0\n";
         let e = excerpt(err).unwrap();
         assert!(e.contains("Too many concurrent tasks (limit 30)"), "{e}");
         for leaked in ["abc.def", "fixture-secret", "xyz", "sk-live123", "9f8e7d6c5b4a39281706f5e4d3c2b1a0", "Starting"] {
             assert!(!e.contains(leaked), "{leaked} in {e}");
         }
         assert_eq!(excerpt(" \n\n"), None);
-        assert!(excerpt(&"x".repeat(1000)).unwrap().chars().count() <= 301);
+        assert_eq!(excerpt("secret-detail: no active turn"), None, "not a diagnostic");
+        assert!(excerpt(&format!("error {}", "x ".repeat(500))).unwrap().chars().count() <= 301);
     }
 
     #[test]
@@ -234,7 +292,7 @@ mod tests {
     #[test]
     fn refused_and_legacy_launches_are_recognized() {
         assert!(never_created(Some("Codex did not accept the cloud task: limit")));
-        assert!(never_created(Some("No cloud task ID received. Verify the task in Codex before creating another worker.")));
+        assert!(!never_created(Some("No cloud task ID received. Verify the task in Codex before creating another worker.")), "may exist in Codex");
         assert!(!never_created(Some("Routing blocked: no route")));
         assert!(!never_created(None));
     }

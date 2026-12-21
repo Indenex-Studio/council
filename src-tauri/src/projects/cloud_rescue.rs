@@ -40,12 +40,24 @@ pub fn stranded(t: &Thread) -> bool {
         && super::cloud_capacity::never_created(t.error.as_deref())
 }
 
-/// Put every refused launch that no monitor owns back in the cloud queue. Called by the queue's
-/// pass under the queue lock, before it reads the queue. Returns the workers put back.
-pub(super) async fn requeue_refused(st: &Arc<AppState>, sink: &Sink) -> Vec<Thread> {
+/// Times Codex may refuse one worker's launch before it stays failed for the user to retry.
+pub const MAX_REFUSALS: usize = 12;
+
+/// Put every refused launch that no monitor owns back in the cloud queue, where the ordinary
+/// admission pass starts it once its account has room. Called by the queue's pass under the queue
+/// lock, before it reads the queue.
+pub(super) async fn requeue_refused(st: &Arc<AppState>, sink: &Sink) {
     let stranded: Vec<Thread> = st.store.threads(None).unwrap_or_default().into_iter().filter(stranded).collect();
-    let mut out = vec![];
     for t in stranded {
+        let items = st.store.items(&t.id, None).unwrap_or_default();
+        let refusals = items.iter().filter(|i| i.kind == "error" && i.text.starts_with(super::cloud_capacity::REFUSED)).count();
+        if refusals >= MAX_REFUSALS {
+            const GAVE_UP: &str = "Codex kept refusing this cloud task";
+            if !items.last().is_some_and(|i| i.text.starts_with(GAVE_UP)) {
+                super::note(st, sink, &t.id, &format!("{GAVE_UP} ({refusals} times), so Council stopped retrying it. Resume or restart it when Codex has room."));
+            }
+            continue;
+        }
         let requeued = {
             let registry = st.workers.lock().await;
             !registry.contains_key(&t.id) && st.store.requeue_refused_cloud(&t).unwrap_or(false)
@@ -53,15 +65,15 @@ pub(super) async fn requeue_refused(st: &Arc<AppState>, sink: &Sink) -> Vec<Thre
         if !requeued {
             continue;
         }
-        let why = t.error.as_deref().unwrap_or_default().lines().next().unwrap_or_default().to_string();
-        super::note(st, sink, &t.id, &format!("{why}\nIt's back in the cloud queue as the same worker and starts again when its Codex account has room."));
-        super::worker::emit(sink, &t.id, "status", json!({"status":"queued","generation":0,"project_id":t.project_id}));
-        super::status_changed(st, &t.id, "failed", "queued");
-        if let Ok(saved) = st.store.thread(&t.id) {
-            out.push(saved);
+        if let Err(e) = crate::optimization::admission::retry_refused(st, &t) {
+            eprintln!("council: could not return refused cloud launch {} to the queue: {e:#}", t.number);
         }
+        // A fresh launch starts again at generation 0: let the app forget the dead run first.
+        super::worker::emit(sink, &t.id, "process", json!({"generation":0,"running":false,"requeued":true}));
+        super::note(st, sink, &t.id, "Codex refused this cloud task, so it's back in the cloud queue as the same worker. It starts again when its Codex account has room.");
+        super::worker::emit(sink, &t.id, "status", json!({"status":"queued","project_id":t.project_id}));
+        super::status_changed(st, &t.id, "failed", "queued");
     }
-    out
 }
 
 /// The patch between the markers in a reply, if any. Code fences around it are dropped.
@@ -73,10 +85,32 @@ pub fn extract_patch(text: &str) -> Option<String> {
     (patch.starts_with("From ") && patch.contains("diff --git")).then(|| patch + "\n")
 }
 
-/// The patch in the worker's latest reply, if that reply has one.
-pub fn latest_patch(st: &AppState, t: &Thread) -> Result<Option<String>> {
+/// The patch in the worker's latest reply, if that reply came after `after` (ms) and has one.
+pub fn latest_patch(st: &AppState, t: &Thread, after: i64) -> Result<Option<String>> {
     let items = st.store.items(&t.id, None)?;
-    Ok(items.iter().rev().find(|i| i.kind == "assistant").and_then(|i| extract_patch(&i.text)))
+    Ok(items.iter().rev().find(|i| i.kind == "assistant").filter(|i| i.created_at > after).and_then(|i| extract_patch(&i.text)))
+}
+
+/// A fetch or push that failed for a reason that may pass (network, sign-in): try the patch again.
+#[derive(Debug)]
+pub struct Transient(pub String);
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Transient {}
+
+/// The project's local repository's `origin` is the project's GitHub repository.
+fn check_origin(repo: &Path, github: &str) -> Result<()> {
+    // The configured URL, as written (before any insteadOf rewriting).
+    let url = git::git(repo, &["config", "--get", "remote.origin.url"])?.trim().to_ascii_lowercase();
+    let want = github.to_ascii_lowercase();
+    let ok = [format!("https://github.com/{want}"), format!("git@github.com:{want}"), format!("ssh://git@github.com/{want}")]
+        .iter()
+        .any(|u| url == *u || url == format!("{u}.git"));
+    ensure!(ok, "The local repository's origin isn't {github} on GitHub, so Council won't push the patch there");
+    Ok(())
 }
 
 /// A short stable key for a patch, so each one is applied once.
@@ -91,18 +125,22 @@ pub fn key(patch: &str) -> String {
 /// the push fails if the branch moved. Returns the pushed commit.
 pub fn push_patch(st: &AppState, project: &Project, t: &Thread, patch: &str, onto: Option<&str>) -> Result<String> {
     let repo = Path::new(project.repo_path.as_deref().context("Applying a cloud patch needs the project's local repository (Project → Settings)")?);
+    ensure!(crate::devices::split(&repo.to_string_lossy()).is_none(), "Cloud patches are applied only in a repository on this computer");
+    check_origin(repo, project.github_repo.as_deref().context("The project isn't on GitHub")?)?;
     let branch = t.branch.as_deref().context("Missing branch")?;
     let base = t.base.as_deref().context("Missing base")?;
     let refs = format!("refs/council/publish/{}", t.id);
+    let fetch = |src: &str| git::git(repo, &["fetch", "--quiet", "--no-tags", "--recurse-submodules=no", "origin", &format!("+refs/heads/{src}:{refs}/start")])
+        .map_err(|e| anyhow::Error::new(Transient(format!("Couldn't fetch from GitHub: {}", e.to_string().lines().last().unwrap_or_default()))));
     let start = match onto {
         Some(head) => {
-            git::git(repo, &["fetch", "--quiet", "--no-tags", "origin", &format!("+refs/heads/{branch}:{refs}/start")])?;
+            fetch(branch)?;
             let fetched = git::git(repo, &["rev-parse", "--verify", &format!("{refs}/start^{{commit}}")])?.trim().to_string();
             ensure!(fetched == head, "The branch moved on GitHub since it was reviewed");
             fetched
         }
         None => {
-            git::git(repo, &["fetch", "--quiet", "--no-tags", "origin", &format!("+refs/heads/{base}:{refs}/start")])?;
+            fetch(base)?;
             git::git(repo, &["rev-parse", "--verify", &format!("{refs}/start^{{commit}}")])?.trim().to_string()
         }
     };
@@ -110,7 +148,8 @@ pub fn push_patch(st: &AppState, project: &Project, t: &Thread, patch: &str, ont
     let result = (|| -> Result<String> {
         clear(repo, &dir);
         std::fs::create_dir_all(dir.parent().context("Bad scratch path")?)?;
-        git::git(repo, &["worktree", "add", "--quiet", "--detach", dir.to_str().context("Bad path")?, &start])?;
+        // Never run the repository's hooks on worker-authored commits.
+        git::git(repo, &["-c", "core.hooksPath=/dev/null", "worktree", "add", "--quiet", "--detach", dir.to_str().context("Bad path")?, &start])?;
         let file = dir.with_extension("patch");
         std::fs::write(&file, patch)?;
         let file = file.to_str().context("Bad path")?;
@@ -125,7 +164,8 @@ pub fn push_patch(st: &AppState, project: &Project, t: &Thread, patch: &str, ont
         }
         let head = git::git(&dir, &["rev-parse", "HEAD"])?.trim().to_string();
         ensure!(head != start, "The patch has no commits");
-        git::git(repo, &["push", "--quiet", "origin", &format!("{head}:refs/heads/{branch}")])?;
+        git::git(repo, &["-c", "core.hooksPath=/dev/null", "push", "--quiet", "--no-verify", "--no-follow-tags", "--recurse-submodules=no", "origin", &format!("{head}:refs/heads/{branch}")])
+            .map_err(|e| anyhow::Error::new(Transient(format!("Couldn't push to GitHub: {}", e.to_string().lines().last().unwrap_or_default()))))?;
         Ok(head)
     })();
     clear(repo, &dir);

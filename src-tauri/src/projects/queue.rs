@@ -130,12 +130,8 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Pass>
         return None;
     }
     // Refused cloud launches go back in the cloud queue (never to this computer) and start like
-    // any new cloud task once their account has room. Same checks as a direct cloud start.
-    for t in super::cloud_rescue::requeue_refused(st, sink).await {
-        if matches!(dispatch::hold(st, &t), Ok(None)) && eligible(st, &t) {
-            let _ = super::dispatch_cloud_queue(st, sink, &t).await;
-        }
-    }
+    // any new cloud task once their account has room.
+    super::cloud_rescue::requeue_refused(st, sink).await;
     let after = if heartbeat {
         *cursor
     } else {

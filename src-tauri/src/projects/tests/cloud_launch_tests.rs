@@ -45,11 +45,17 @@ fn texts(st: &AppState, id: &str) -> Vec<String> {
 async fn a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker() {
     let (d, st, sink, proj) = web_fixture();
     let (th, codex) = new_cloud_worker(&st, &proj, "codex/dm-1-cloud-fix");
+    // Enrolled in the durable queue, as every queued cloud start is.
+    st.store.conn().execute("UPDATE threads SET status='queued' WHERE id=?1", [&th.id]).unwrap();
+    assert!(queue::stage(&st, &sink, &st.store.thread(&th.id).unwrap()).unwrap());
+    st.store.conn().execute("UPDATE threads SET status='starting' WHERE id=?1", [&th.id]).unwrap();
     let launcher = d.path().join("launcher");
     fake_launcher(&launcher);
     let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: launcher.clone(), env: None, model: None };
     worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), th.generation, launch, Some("refused-always: build the thing".into()), true).await.unwrap();
     until("the launch to fail", || st.store.thread(&th.id).unwrap().status == "failed").await;
+    // A real launch leaves its queue entry running.
+    st.store.conn().execute("UPDATE optimization_work_queue SET phase='running', generation=1, starts=1 WHERE id=?1", [&th.id]).unwrap();
     let failed = st.store.thread(&th.id).unwrap();
     let error = failed.error.clone().unwrap();
     assert!(error.starts_with(cloud_capacity::REFUSED), "{error}");
@@ -72,6 +78,8 @@ async fn a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker() {
     assert_eq!(requeued.branch.as_deref(), Some("codex/dm-1-cloud-fix"));
     assert!(texts(&st, &th.id).iter().any(|t| t.contains("back in the cloud queue as the same worker")));
     assert!(!st.store.conn().query_row("SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?1)", [&th.id], |r| r.get::<_, bool>(0)).unwrap());
+    let phase: String = st.store.conn().query_row("SELECT phase FROM optimization_work_queue WHERE id=?1", [&th.id], |r| r.get(0)).unwrap();
+    assert_eq!(phase, "queued", "its queue entry is back in the queue too");
     // Once the cooldown has passed, an ordinary queue pass launches it again in the cloud.
     std::thread::sleep(Duration::from_millis(cloud_capacity::backoff(1) as u64 + 10));
     assert_eq!(cloud_capacity::hold(&st, &requeued), None);
@@ -80,6 +88,26 @@ async fn a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker() {
     let relaunched = st.store.thread(&th.id).unwrap();
     assert!(relaunched.cloud, "{relaunched:?}");
     assert!(texts(&st, &th.id).iter().filter(|t| t.starts_with("Requesting a codex cloud task")).count() >= 1, "{:?}", texts(&st, &th.id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_exit_without_a_capacity_error_is_never_relaunched() {
+    let (d, st, sink, proj) = web_fixture();
+    let (th, codex) = new_cloud_worker(&st, &proj, "codex/dm-1-cloud-fix");
+    let launcher = d.path().join("launcher");
+    fake_launcher(&launcher);
+    let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: launcher.clone(), env: None, model: None };
+    // `transport*`: nothing on stdout, an unrelated error on stderr. It may exist in Codex.
+    worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), th.generation, launch, Some("transport: build".into()), true).await.unwrap();
+    until("the launch to fail", || st.store.thread(&th.id).unwrap().status == "failed").await;
+    let failed = st.store.thread(&th.id).unwrap();
+    assert!(failed.error.as_deref().unwrap().starts_with("No cloud task ID received"), "{:?}", failed.error);
+    assert!(!failed.error.as_deref().unwrap().contains("secret-detail"), "only diagnostic lines are shown: {:?}", failed.error);
+    assert!(!cloud_rescue::stranded(&failed));
+    let (other, _) = queued_cloud_worker(&st, &proj, "codex/dm-2-other");
+    assert_eq!(cloud_capacity::hold(&st, &other), None, "no cooldown for a non-capacity failure");
+    queue::recheck(&st, &sink).await;
+    assert_eq!(st.store.thread(&th.id).unwrap().status, "failed", "never relaunched by itself");
 }
 
 #[tokio::test]
@@ -111,7 +139,9 @@ async fn the_cap_holds_new_cloud_tasks_and_a_refusal_lowers_it_for_a_while() {
     let wait = cloud_capacity::refused(&st, &codex.id, 2);
     assert_eq!(wait, cloud_capacity::backoff(1));
     assert!(cloud_capacity::hold(&st, &next).unwrap().contains("waiting"));
-    assert_eq!(cloud_capacity::refused(&st, &codex.id, 2), cloud_capacity::backoff(2), "the wait doubles");
+    assert_eq!(cloud_capacity::refused(&st, &codex.id, 2), cloud_capacity::backoff(1), "one burst is one strike");
+    std::thread::sleep(Duration::from_millis(cloud_capacity::backoff(1) as u64 + 5));
+    assert_eq!(cloud_capacity::refused(&st, &codex.id, 2), cloud_capacity::backoff(2), "the next cooldown doubles");
     std::thread::sleep(Duration::from_millis(cloud_capacity::backoff(2) as u64 + 5));
     assert_eq!(cloud_capacity::limit(&st, &codex.id), 2);
     assert!(cloud_capacity::hold(&st, &next).unwrap().contains("limit 2"));
@@ -157,7 +187,9 @@ async fn finished_cloud_work_that_cant_push_reaches_github_from_its_patch() {
     let repo = root.join("repo");
     let origin = root.join("origin.git");
     git::git(root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]).unwrap();
-    git::git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+    // origin is the project's GitHub repository, served here by a bare repository.
+    git::git(&repo, &["remote", "add", "origin", "https://github.com/org/demo.git"]).unwrap();
+    git::git(&repo, &["config", &format!("url.{}.insteadOf", origin.display()), "https://github.com/org/demo.git"]).unwrap();
     git::git(&repo, &["push", "-q", "origin", "main"]).unwrap();
     // The cloud task's own checkout, which can't push.
     let work = root.join("cloud");
