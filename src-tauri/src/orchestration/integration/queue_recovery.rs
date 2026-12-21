@@ -22,6 +22,9 @@ fn host(root: &Path) -> (Arc<AppState>, [String; 2], Account) {
     settings.notifications = false;
     settings.parking_auto = false;
     settings.index_auto = false;
+    // These tests count store writes per heartbeat; handoffs (on by default) record when they
+    // were turned on at the first one.
+    settings.autonomous_handoffs = false;
     config.name = "Second".into();
     config.short = "sc".into();
     let second = state.store.create_project(&config).unwrap();

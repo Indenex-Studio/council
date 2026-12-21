@@ -157,3 +157,91 @@ fn overflow_settings_default_off_and_keep_everything() {
     bad.cloud_overflow_limit = 0;
     assert!(bad.validate().is_err());
 }
+
+fn coordinator_grant(p: &Project) -> crate::mcp::Grant {
+    crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: p.id.clone(), thread_id: "fixture".into() }
+}
+
+async fn spawn(st: &Arc<AppState>, p: &Project, args: serde_json::Value) -> (Thread, serde_json::Value) {
+    let reply = crate::mcp::tools::call(st, &coordinator_grant(p), "spawn_worker", &args).await.unwrap();
+    let row: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    (st.store.thread(row["id"].as_str().unwrap()).unwrap(), row)
+}
+
+/// Cloud first: the coordinator's ordinary work goes straight to a Codex cloud task, even with a
+/// local slot free and Claude routed, and says so.
+#[tokio::test]
+async fn cloud_first_sends_ordinary_work_to_codex_cloud() {
+    let (d, st, _sink, p) = overflow_fixture();
+    {
+        let mut s = st.settings.write().unwrap();
+        s.cloud_first = true;
+        s.max_workers = 8;
+    }
+    let (t, row) = spawn(&st, &p, json!({"title": "Fix login", "task": "Do the thing: make the login form accept plus addresses."})).await;
+    assert_eq!(row["placement"], "cloud: cloud first", "{row}");
+    assert!(t.cloud && t.backend == "codex", "{t:?}");
+    assert!(t.worktree_path.is_none());
+    wait_status(&st, &t.id, &["idle", "failed"]).await;
+    let saved = st.store.thread(&t.id).unwrap();
+    assert_eq!(saved.status, "idle", "{:?}", saved.error);
+    assert_eq!(launches(&d), 1);
+    assert!(st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.contains("Cloud first: runs as a Codex cloud task")));
+    stop_and_wait(&st, &t.id).await;
+}
+
+/// Work that needs this computer, explicit choices, a full account and the setting turned off all
+/// keep the work local, and nothing launches in the cloud.
+#[tokio::test]
+async fn cloud_first_keeps_local_work_local() {
+    let (d, st, _sink, p) = overflow_fixture();
+    {
+        let mut s = st.settings.write().unwrap();
+        s.cloud_first = true;
+        s.max_workers = 1;
+    }
+    for (args, why) in [
+        (json!({"title": "Train", "task": "Benchmark the CUDA build."}), "local: it needs a GPU"),
+        (json!({"title": "Terrain", "task": "Export the heightmap from Gaea."}), "local: it uses artwork"),
+        (json!({"title": "Plain", "task": "Refactor the parser.", "cloud": false}), "local: requested"),
+        (json!({"title": "Claude", "task": "Refactor the parser.", "backend": "claude"}), "local: a Claude account was chosen"),
+    ] {
+        let (t, row) = spawn(&st, &p, args.clone()).await;
+        assert!(row["placement"].as_str().unwrap().starts_with(why), "{args}: {row}");
+        assert!(!t.cloud, "{args}");
+        if why != "local: requested" {
+            assert!(st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.starts_with("Runs locally, not in the cloud")), "{args}");
+        }
+    }
+    // A Codex account at its limit: local.
+    st.settings.write().unwrap().cloud_overflow_limit = 1;
+    let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+    let other = st.store.insert_thread(&p.id, "Cloud", "task", "codex", &codex.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
+    st.store.set_thread_status(&other.id, "working", None).unwrap();
+    let (t, row) = spawn(&st, &p, json!({"title": "Full", "task": "Refactor the parser."})).await;
+    assert_eq!(row["placement"], "local: no Codex account has room for another cloud task");
+    assert!(!t.cloud);
+    // Off: the old behavior, with no note.
+    st.store.set_thread_status(&other.id, "idle", None).unwrap();
+    st.settings.write().unwrap().cloud_first = false;
+    let (t, row) = spawn(&st, &p, json!({"title": "Off", "task": "Refactor the parser."})).await;
+    assert_eq!(row["placement"], "local: cloud first is off");
+    assert!(!t.cloud);
+    assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.starts_with("Runs locally")));
+    assert_eq!(launches(&d), 0);
+}
+
+/// Overflow leaves work that needs this computer where it is.
+#[tokio::test]
+async fn overflow_keeps_gpu_work_local() {
+    let (d, st, sink, p) = overflow_fixture();
+    let mut req = new(&p, &st, BackendKind::Claude, "Kernels");
+    req.task = "Tune the CUDA kernels.".into();
+    let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+    assert_eq!(t.status, "queued");
+    st.settings.write().unwrap().cloud_overflow = true;
+    coordinator::start_queued(&st, &sink).await;
+    let saved = st.store.thread(&t.id).unwrap();
+    assert_eq!((saved.status.as_str(), saved.cloud), ("queued", false));
+    assert_eq!(launches(&d), 0);
+}

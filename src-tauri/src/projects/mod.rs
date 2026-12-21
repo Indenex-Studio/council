@@ -15,6 +15,7 @@ pub mod files;
 pub mod git;
 mod launch;
 pub(crate) mod overflow;
+pub mod placement;
 pub(crate) mod workspace;
 pub mod heartbeat;
 pub mod instructions;
