@@ -10,6 +10,7 @@ use crate::store::{Item, Project, Thread};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -262,7 +263,9 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
                 let mut notes = PendingNotes { st: &st, project: project_id, lines: take_notes(&st, project_id) };
                 if !notes.lines.is_empty() { sent.text = format!("{}\n\n{text}", joined(&notes.lines)); }
                 enqueue(&st, &sink, t, sent).await?;
-                for note in std::mem::take(&mut notes.lines) {
+                let taken = std::mem::take(&mut notes.lines);
+                delivered(&st, project_id, &taken);
+                for note in taken {
                     if let Ok(it) = st.store.add_item(&t.id, "note", "Council", &note.text, None, None, None) {
                         emit_item(&sink, &it);
                     }
@@ -287,7 +290,7 @@ pub async fn chat_send_with(st: Arc<AppState>, sink: Sink, project_id: &str, tex
 
 /// One request a worker waits on. It stands for exactly this request in this run, not for whatever
 /// the worker happens to wait on later.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct WaitingRequest {
     pub thread_id: String,
     pub generation: i64,
@@ -308,21 +311,171 @@ impl WaitingRequest {
     }
 }
 
-/// A note held for the coordinator. One about a request is dropped if that was settled meanwhile.
+/// A note held for the coordinator. One about a request is dropped if that was settled meanwhile,
+/// and one for a follow-up if the follow-up was cancelled.
 #[derive(Debug, Clone)]
 pub struct PendingNote {
     text: String,
     request: Option<WaitingRequest>,
+    /// The follow-up it delivers. Marked fired only once the coordinator took the note.
+    followup: Option<String>,
+    /// Its row in `coordinator_notes`. None only if it couldn't be stored.
+    seq: Option<i64>,
 }
 
 impl PendingNote {
     /// A note about no particular request.
     pub(crate) fn plain(text: String) -> Self {
-        Self { text, request: None }
+        Self { text, request: None, followup: None, seq: None }
     }
 
     fn current(&self, st: &AppState) -> bool {
         self.request.as_ref().is_none_or(|r| r.open(st))
+            && self.followup.as_deref().is_none_or(|f| st.store.followup_pending(f).unwrap_or(true))
+    }
+}
+
+/// The notes a previous run of Council left undelivered, by project, oldest first.
+pub(crate) fn restore(store: &crate::store::Store) -> HashMap<String, Vec<PendingNote>> {
+    let mut out: HashMap<String, Vec<PendingNote>> = HashMap::new();
+    match store.coordinator_notes() {
+        Ok(rows) => {
+            for n in rows {
+                let request = n.request.as_deref().and_then(|r| serde_json::from_str(r).ok());
+                out.entry(n.project_id).or_default().push(PendingNote { text: n.text, request, followup: n.followup_id, seq: Some(n.seq) });
+            }
+        }
+        Err(e) => eprintln!("council: couldn't read the coordinator's waiting notes: {e:#}"),
+    }
+    out
+}
+
+/// Keep a note for the coordinator, in memory and on disk, until it takes it. False when the
+/// same request or follow-up is waiting already.
+fn hold(st: &AppState, project_id: &str, mut note: PendingNote) -> bool {
+    let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+    let held = pending.entry(project_id.to_string()).or_default();
+    if (note.request.is_some() && held.iter().any(|n| n.request == note.request))
+        || (note.followup.is_some() && held.iter().any(|n| n.followup == note.followup)) {
+        return false;
+    }
+    let request = note.request.as_ref().and_then(|r| serde_json::to_string(r).ok());
+    match st.store.add_coordinator_note(project_id, &note.text, note.followup.as_deref(), request.as_deref()) {
+        Ok(Some(seq)) => note.seq = Some(seq),
+        // Taken by a send that is still in flight; it comes back here if that fails.
+        Ok(None) => return false,
+        Err(e) => eprintln!("council: couldn't store a note for the coordinator, holding it in memory only: {e:#}"),
+    }
+    held.push(note);
+    true
+}
+
+/// Hold a note about no particular request (the heartbeat's findings).
+pub(crate) fn hold_plain(st: &AppState, project_id: &str, text: String) {
+    hold(st, project_id, PendingNote::plain(text));
+}
+
+/// Hold a due follow-up. It stays pending (unfired) until the coordinator takes the note.
+pub(crate) fn hold_followup(st: &AppState, f: &crate::store::Followup) {
+    let text = format!("[Council] Follow-up you scheduled is due: {}", f.note);
+    hold(st, &f.project_id, PendingNote { text, request: None, followup: Some(f.id.clone()), seq: None });
+}
+
+/// Are notes waiting for this project's coordinator?
+pub(crate) fn has_notes(st: &AppState, project_id: &str) -> bool {
+    st.pending_notes.lock().map(|m| m.get(project_id).is_some_and(|v| !v.is_empty())).unwrap_or(false)
+}
+
+/// The coordinator took these notes.
+fn delivered(st: &AppState, project_id: &str, notes: &[PendingNote]) {
+    let seqs: Vec<i64> = notes.iter().filter_map(|n| n.seq).collect();
+    if let Err(e) = st.store.deliver_coordinator_notes(&seqs) {
+        eprintln!("council: couldn't record the coordinator's notes as delivered: {e:#}");
+    }
+    reached(st, project_id);
+}
+
+/// First retry after a failed start or send. Doubles per failure, capped at [MAX_RETRY_MS].
+const RETRY_MS: i64 = 30_000;
+const MAX_RETRY_MS: i64 = 10 * 60_000;
+/// A failed coordinator is started again with its notes at most this many times in a row.
+const FAILED_RESTARTS: u32 = 3;
+/// Tell the user once when notes have waited this long for a coordinator that can't take them.
+const ESCALATE_AFTER_MS: i64 = 30 * 60_000;
+/// The same for a coordinator that is in a turn: it takes them when the turn ends, so only a turn
+/// this long is worth a word.
+const ESCALATE_BUSY_AFTER_MS: i64 = 2 * 60 * 60_000;
+
+/// How note delivery to one project's coordinator is going, while it isn't.
+#[derive(Debug, Default)]
+pub(crate) struct Delivery {
+    /// Failed starts or sends in a row, for the backoff.
+    failures: u32,
+    /// No new start attempt before this.
+    retry_at: i64,
+    /// Starts of a failed coordinator since it last ran normally.
+    failed_restarts: u32,
+    /// Why the last offer didn't reach it. Logged when it changes.
+    reason: Option<String>,
+    /// The user was told about this outage.
+    escalated: bool,
+}
+
+#[cfg(test)]
+impl Delivery {
+    pub(crate) fn failed_restarts_for_test(&mut self, n: u32) {
+        self.failed_restarts = n;
+        self.retry_at = 0;
+    }
+}
+
+fn backoff(failures: u32) -> i64 {
+    RETRY_MS.saturating_mul(1 << failures.saturating_sub(1).min(10)).min(MAX_RETRY_MS)
+}
+
+/// Notes didn't reach the coordinator. Log why (once per reason), back off after a real failure,
+/// and tell the user once when they have waited too long.
+fn blocked(st: &AppState, sink: &Sink, c: &Thread, reason: &str, failed: bool, escalate_after: Option<i64>) {
+    let now = crate::store::now_ms();
+    let since = st.store.oldest_coordinator_note(&c.project_id).ok().flatten();
+    let tell = {
+        let mut map = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner());
+        let d = map.entry(c.project_id.clone()).or_default();
+        if failed {
+            d.failures += 1;
+            d.retry_at = now + backoff(d.failures);
+        }
+        if d.reason.as_deref() != Some(reason) {
+            eprintln!("council: the coordinator of project {} can't take its notes: {reason}", c.project_id);
+            d.reason = Some(reason.to_string());
+        }
+        let tell = !d.escalated && since.zip(escalate_after).is_some_and(|(s, after)| now - s >= after);
+        d.escalated |= tell;
+        tell
+    };
+    if tell {
+        let waiting = st.pending_notes.lock().map(|m| m.get(&c.project_id).map_or(0, Vec::len)).unwrap_or(0);
+        let minutes = since.map_or(0, |s| (now - s) / 60_000);
+        let text = format!(
+            "The coordinator hasn't received Council's updates for {minutes} minutes ({waiting} waiting): {reason}. \
+             Council keeps them and keeps trying. Check the coordinator, or write to it."
+        );
+        eprintln!("council: {text}");
+        super::note(st, sink, &c.id, &text);
+        notify_desktop(st, "Coordinator isn't getting updates", &text);
+    }
+}
+
+/// Notes reach the coordinator again.
+fn reached(st: &AppState, project_id: &str) {
+    let mut map = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(d) = map.get_mut(project_id) {
+        if d.reason.is_some() {
+            eprintln!("council: the coordinator of project {project_id} takes its notes again");
+        }
+        // A restart of a failed coordinator counts as delivered; keep its backoff and count until
+        // it ends a turn normally (on_status).
+        *d = Delivery { failed_restarts: d.failed_restarts, retry_at: d.retry_at, ..Default::default() };
     }
 }
 
@@ -350,25 +503,26 @@ impl Drop for PendingNotes<'_> {
 
 /// The waiting notes, without those about requests that no longer need an answer.
 fn take_notes(st: &AppState, project_id: &str) -> Vec<PendingNote> {
-    let mut notes = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id).unwrap_or_default();
-    notes.retain(|n| n.current(st));
-    notes
+    let notes = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).remove(project_id).unwrap_or_default();
+    retain_current(st, notes)
+}
+
+fn retain_current(st: &AppState, notes: Vec<PendingNote>) -> Vec<PendingNote> {
+    let (current, stale): (Vec<_>, Vec<_>) = notes.into_iter().partition(|n| n.current(st));
+    if let Err(e) = st.store.drop_coordinator_notes(&stale.iter().filter_map(|n| n.seq).collect::<Vec<_>>()) {
+        eprintln!("council: couldn't forget settled coordinator notes: {e:#}");
+    }
+    current
 }
 
 /// Tell the coordinator something happened. Delivered now if it is idle, otherwise held until it is.
 pub async fn note(st: &Arc<AppState>, sink: &Sink, project_id: &str, text: String) {
-    hold_note(st, sink, project_id, PendingNote { text, request: None }).await;
+    hold_note(st, sink, project_id, PendingNote::plain(text)).await;
 }
 
 async fn hold_note(st: &Arc<AppState>, sink: &Sink, project_id: &str, note: PendingNote) {
     let Ok(Some(c)) = st.store.seat_thread(project_id, "coordinator") else { return };
-    {
-        let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
-        let held = pending.entry(project_id.to_string()).or_default();
-        if note.request.is_none() || !held.iter().any(|n| n.request == note.request) {
-            held.push(note);
-        }
-    }
+    hold(st, project_id, note);
     if c.status == "idle" && super::is_running(st, &c.id).await {
         flush_notes(st, sink, &c).await;
     }
@@ -382,17 +536,60 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
         if let Ok(t) = st.store.thread(&c.id) {
             if t.status == "idle" {
                 flush_notes(st, sink, &t).await;
+            } else if has_notes(st, &t.project_id) {
+                // Delivered when its turn ends (see on_status). A turn that never ends is reported.
+                blocked(st, sink, &t, &format!("it has been {} since they arrived", t.status), false, Some(ESCALATE_BUSY_AFTER_MS));
             }
         }
         return;
     }
     let Ok(t) = st.store.thread(&c.id) else { return };
+    let waiting = has_notes(st, &t.project_id);
+    if !waiting && !notices::pending(st, &t.project_id) {
+        return;
+    }
     // Only the previous startup failure is recoverable. Never replay a prompt.
     let legacy_start = t.kind == "coordinator" && t.backend == "codex" && t.status == "failed"
         && t.error.as_deref() == Some("Codex refused to start with Council's settings (see the thread's raw events)");
-    if t.session_id.as_deref().unwrap_or("").is_empty() || st.settings().heartbeat_minutes == 0
-        || !(legacy_start || matches!(t.status.as_str(), "idle" | "stopped")) {
+    let now = crate::store::now_ms();
+    let (retry_at, failed_restarts) = {
+        let mut map = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner());
+        let d = map.entry(t.project_id.clone()).or_default();
+        if t.status != "failed" {
+            d.failed_restarts = 0;
+        }
+        (d.retry_at, d.failed_restarts)
+    };
+    // A coordinator that failed takes its notes in a new turn of the same session (no prompt is
+    // replayed), a few times in a row and with a backoff, before Council waits for the user.
+    let restart_failed = t.status == "failed" && !legacy_start && waiting;
+    if t.session_id.as_deref().unwrap_or("").is_empty() || st.settings().heartbeat_minutes == 0 {
+        // Council never starts a coordinator nobody has used, or with the heartbeat off.
+        if waiting {
+            let why = if st.settings().heartbeat_minutes == 0 { "the heartbeat is off" } else { "it hasn't been started yet" };
+            blocked(st, sink, &t, why, false, None);
+        }
         return;
+    }
+    if !(legacy_start || matches!(t.status.as_str(), "idle" | "stopped") || (restart_failed && failed_restarts < FAILED_RESTARTS)) {
+        if waiting {
+            let why = match t.status.as_str() {
+                "failed" => format!("it failed ({}) and Council already restarted it {FAILED_RESTARTS} times", t.error.as_deref().unwrap_or("no error recorded")),
+                s => format!("it is {s}"),
+            };
+            blocked(st, sink, &t, &why, false, Some(ESCALATE_AFTER_MS));
+        }
+        return;
+    }
+    if now < retry_at {
+        return;
+    }
+    if restart_failed {
+        let mut map = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner());
+        let d = map.entry(t.project_id.clone()).or_default();
+        d.failed_restarts += 1;
+        d.retry_at = now + backoff(d.failed_restarts);
+        eprintln!("council: starting the failed coordinator of project {} to deliver its notes ({} of {FAILED_RESTARTS})", t.project_id, d.failed_restarts);
     }
     let mut notes = take_notes(st, &t.project_id);
     if notes.is_empty() && !notices::pending(st, &t.project_id) {
@@ -402,7 +599,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     let started = async {
         let spec = super::worker_spec(st, &t).await?;
         // Preparing takes a while: a request may have been answered meanwhile.
-        notes.retain(|n| n.current(st));
+        notes = retain_current(st, std::mem::take(&mut notes));
         page = notices::take(st, sink, &t);
         let Some(prompt) = combined_prompt(&notes, &page) else { return Ok(()) };
         super::worker::spawn(st.clone(), sink.clone(), t.id.clone(), t.generation, spec, Some(prompt.into())).await
@@ -413,7 +610,13 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
 
 async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
     let workers = st.workers.lock().await;
-    let Some(seat) = workers.get(&coordinator.id).filter(|e| e.accepts_notes(coordinator.generation)) else { return };
+    let Some(seat) = workers.get(&coordinator.id).filter(|e| e.accepts_notes(coordinator.generation)) else {
+        // Not registered at all: it just exited, and the next wake starts it.
+        if workers.contains_key(&coordinator.id) && has_notes(st, &coordinator.project_id) {
+            blocked(st, sink, coordinator, "its process stopped taking messages but is still registered", false, Some(ESCALATE_AFTER_MS));
+        }
+        return;
+    };
     if !st.store.thread(&coordinator.id).is_ok_and(|t| t.generation == coordinator.generation && t.status == "idle") {
         return;
     }
@@ -447,8 +650,10 @@ fn finish_notes(st: &AppState, sink: &Sink, c: &Thread, mut notes: Vec<PendingNo
             notes.append(later);
             *later = notes;
         }
+        blocked(st, sink, c, &format!("{e:#}"), true, Some(ESCALATE_AFTER_MS));
         return;
     }
+    delivered(st, &c.project_id, &notes);
     // The durable page already has a receipt. Only ordinary notes need one.
     for n in notes {
         if let Ok(it) = st.store.add_item(&c.id, "note", "Council", &n.text, None, None, None) {
@@ -492,7 +697,7 @@ async fn on_request(st: &Arc<AppState>, sink: &Sink, t: &Thread, r: &WaitingRequ
         }
     };
     let text = format!("[Council] Thread {} \"{}\" {what}", t.number, t.title);
-    hold_note(st, sink, &t.project_id, PendingNote { text, request: Some(r.clone()) }).await;
+    hold_note(st, sink, &t.project_id, PendingNote { request: Some(r.clone()), ..PendingNote::plain(text) }).await;
     notify_desktop(st, "Worker needs you", &format!("{}: {}", t.title, t.last_activity.clone().unwrap_or_default()));
 }
 
@@ -582,7 +787,15 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 }
             }
         }
-        "coordinator" if ch.new == "idle" => flush_notes(st, sink, &t).await,
+        "coordinator" if ch.new == "idle" => {
+            if was_running {
+                // A turn ended normally: a later failure gets its restarts again.
+                if let Some(d) = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&t.project_id) {
+                    d.failed_restarts = 0;
+                }
+            }
+            flush_notes(st, sink, &t).await
+        }
         _ => {}
     }
 }
@@ -875,6 +1088,115 @@ mod tests {
         let got = f.delivered();
         assert_eq!(got.len(), 1, "{got:?}");
         assert!(got[0].ends_with("is waiting for the user: Spaces?"), "{got:?}");
+    }
+
+    fn stored(f: &Fixture) -> Vec<String> {
+        f.st.store.coordinator_notes().unwrap().into_iter().map(|n| n.text).collect()
+    }
+
+    #[tokio::test]
+    async fn held_notes_survive_a_restart_and_are_delivered_once() {
+        let mut f = fixture().await;
+        f.coordinator_is("working");
+        note(&f.st, &f.sink, &f.project, "[Council] thread 4 finished".into()).await;
+        let r = f.ask("git push");
+        f.report(&r).await;
+        assert!(f.delivered().is_empty(), "a busy coordinator gets nothing yet");
+        assert_eq!(stored(&f).len(), 2, "held on disk, not only in memory");
+        // Council restarts: the memory is gone, the store isn't.
+        f.st.pending_notes.lock().unwrap().clear();
+        *f.st.pending_notes.lock().unwrap() = restore(&f.st.store);
+        f.flush().await;
+        let got = f.delivered();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], "[Council] thread 4 finished");
+        assert!(got[1].ends_with("is waiting for the user: git push"), "the request survives too: {got:?}");
+        assert!(stored(&f).is_empty(), "forgotten once delivered");
+        f.flush().await;
+        assert!(f.delivered().is_empty());
+    }
+
+    #[tokio::test]
+    async fn settled_requests_are_forgotten_on_disk_too() {
+        let mut f = fixture().await;
+        f.coordinator_is("working");
+        let r = f.ask("git push");
+        f.report(&r).await;
+        f.st.store.update_item(&r.id, None, None, Some("approved")).unwrap();
+        f.flush().await;
+        assert!(f.delivered().is_empty());
+        assert!(stored(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_due_followup_is_fired_only_once_the_coordinator_takes_it() {
+        let mut f = fixture().await;
+        f.coordinator_is("working");
+        let fu = f.st.store.add_followup(&f.project, 0, "check the CI run").unwrap();
+        for _ in 0..2 {
+            super::super::heartbeat::tick(&f.st, &f.sink, crate::store::now_ms(), false).await;
+        }
+        assert!(f.delivered().is_empty());
+        assert!(f.st.store.followup_pending(&fu.id).unwrap(), "not fired while undelivered");
+        assert_eq!(stored(&f), ["[Council] Follow-up you scheduled is due: check the CI run"], "held once across ticks");
+        // A restart before delivery keeps it, and doesn't hold it twice.
+        *f.st.pending_notes.lock().unwrap() = restore(&f.st.store);
+        super::super::heartbeat::tick(&f.st, &f.sink, crate::store::now_ms(), false).await;
+        assert_eq!(stored(&f).len(), 1);
+        f.flush().await;
+        assert_eq!(f.delivered(), ["[Council] Follow-up you scheduled is due: check the CI run"]);
+        assert!(!f.st.store.followup_pending(&fu.id).unwrap(), "fired on delivery");
+        assert!(stored(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_followup_is_not_delivered() {
+        let mut f = fixture().await;
+        f.coordinator_is("working");
+        let fu = f.st.store.add_followup(&f.project, 0, "check the CI run").unwrap();
+        super::super::heartbeat::tick(&f.st, &f.sink, crate::store::now_ms(), false).await;
+        assert!(f.st.store.cancel_followup(&f.project, &fu.id).unwrap(), "still cancellable while waiting");
+        f.flush().await;
+        assert!(f.delivered().is_empty());
+        assert!(stored(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_that_cant_take_notes_is_reported_once() {
+        let mut f = fixture().await;
+        f.coordinator_is("working");
+        note(&f.st, &f.sink, &f.project, "[Council] thread 4 finished".into()).await;
+        let c = f.st.store.thread(&f.coordinator).unwrap();
+        let escalations = |f: &Fixture| f.st.store.items(&f.coordinator, None).unwrap().into_iter()
+            .filter(|i| i.kind == "system" && i.text.contains("hasn't received Council's updates")).count();
+        wake(&f.st, &f.sink, &c).await;
+        assert_eq!(escalations(&f), 0, "a busy coordinator is fine for a while");
+        // Half an hour later it is still in the same turn: still fine.
+        f.st.store.conn().execute("UPDATE coordinator_notes SET created_at = created_at - ?1", [ESCALATE_AFTER_MS + 1]).unwrap();
+        wake(&f.st, &f.sink, &c).await;
+        assert_eq!(escalations(&f), 0);
+        // Two hours in the same turn is worth a word.
+        f.st.store.conn().execute("UPDATE coordinator_notes SET created_at = created_at - ?1", [ESCALATE_BUSY_AFTER_MS]).unwrap();
+        wake(&f.st, &f.sink, &c).await;
+        wake(&f.st, &f.sink, &c).await;
+        assert_eq!(escalations(&f), 1, "told once per outage");
+        // Its process went away but is still registered: the notes stay on disk.
+        drop(std::mem::replace(&mut f.sent, tokio::sync::mpsc::unbounded_channel().1));
+        f.flush().await;
+        assert_eq!(stored(&f).len(), 1);
+        assert_eq!(escalations(&f), 1);
+        // Delivery works again: the outage ends, and the next one is reported again.
+        let (tx, sent) = tokio::sync::mpsc::unbounded_channel();
+        f.st.workers.lock().await.insert(f.coordinator.clone(), super::super::worker::Registration::fixture(c.generation, tx));
+        f.sent = sent;
+        f.flush().await;
+        assert_eq!(f.delivered(), ["[Council] thread 4 finished"]);
+        assert!(f.st.note_delivery.lock().unwrap().get(&f.project).is_none_or(|d| !d.escalated && d.reason.is_none()));
+    }
+
+    #[test]
+    fn retries_back_off() {
+        assert_eq!([1, 2, 3, 4, 5, 6, 99].map(backoff), [30_000, 60_000, 120_000, 240_000, 480_000, MAX_RETRY_MS, MAX_RETRY_MS]);
     }
 
     #[test]
