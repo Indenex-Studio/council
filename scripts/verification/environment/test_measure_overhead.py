@@ -36,7 +36,8 @@ def scripted(**series):
                 "cpu_children_ns": (5, 45), "read_syscall_bytes": (7, 9),
                 "children_outstanding": (False, False),
                 "descendants_adopted": (True, True),
-                "children_auto_reaped": (False, False)}
+                "children_auto_reaped": (False, False),
+                "process_ids_issued": (500, 500)}
     return Meter(**{name: source(series.get(name, values)) for name, values in defaults.items()})
 
 
@@ -124,6 +125,79 @@ class ArithmeticTests(unittest.TestCase):
                 for name in ("cpu_children_ns", "cpu_total_ns", "read_syscall_bytes"):
                     self.assertIsNone(sample[name])
 
+    def test_process_started_without_a_join_withholds_tree_counters(self):
+        for issued in ((500, 501), (500, 502), (500, 499)):
+            with self.subTest(issued=issued):
+                sample = run(scripted(process_ids_issued=issued))
+                self.assertEqual((sample["elapsed_ns"], sample["cpu_self_ns"]), (1000, 300))
+                self.assertEqual(sample["unavailable"], {
+                    "cpu_children_ns": "unaccounted_process_start",
+                    "read_syscall_bytes": "unaccounted_process_start",
+                    "cpu_total_ns": "incomplete_cpu:cpu_children_ns"})
+                self.assertIsNone(sample["cpu_total_ns"])
+
+    def test_every_start_matched_by_a_join_is_reported(self):
+        for issued, joins in (((500, 502), 2), ((500, 502), 1), ((500, 500), 1)):
+            with self.subTest(issued=issued, joins=joins):
+                meter = scripted(process_ids_issued=issued)
+                with patch.object(os, "wait4", lambda pid, options: (pid, 0, None)):
+                    with meter.phase() as sample:
+                        for pid in range(joins):
+                            meter.join(900 + pid)
+                complete = issued[1] - issued[0] == joins
+                self.assertEqual(sample["cpu_total_ns"], 340 if complete else None)
+                self.assertEqual(sample["unavailable"].get("cpu_children_ns"),
+                                 None if complete else "unaccounted_process_start")
+
+    def test_joins_before_a_phase_do_not_cover_starts_inside_it(self):
+        meter = scripted(process_ids_issued=(500, 501))
+        with patch.object(os, "wait4", lambda pid, options: (pid, 0, None)):
+            meter.join(900)
+        self.assertEqual(run(meter)["unavailable"]["cpu_children_ns"],
+                         "unaccounted_process_start")
+
+    def test_missing_process_start_counter_withholds_tree_counters(self):
+        sample = run(scripted(process_ids_issued=(500, Unavailable("no_process_start_counter"))))
+        self.assertEqual((sample["elapsed_ns"], sample["cpu_self_ns"]), (1000, 300))
+        self.assertEqual(sample["unavailable"], {
+            "cpu_children_ns": "no_process_start_counter",
+            "read_syscall_bytes": "no_process_start_counter",
+            "cpu_total_ns": "incomplete_cpu:cpu_children_ns"})
+
+    def test_slow_counters_never_fall_inside_a_clock_interval(self):
+        clock = {"wall": 0, "cpu": 0}
+        order = []
+
+        def slow(name, value):
+            def read():
+                order.append(name)
+                clock["wall"] += 1000  # Every other probe is slow and burns CPU.
+                clock["cpu"] += 700
+                return value
+            return read
+
+        def cpu():
+            order.append("cpu_self_ns")
+            clock["wall"] += 10  # Reading the CPU clock takes time too.
+            return clock["cpu"]
+
+        def wall():
+            order.append("elapsed_ns")
+            return clock["wall"]
+        others = {"cpu_children_ns": 0, "read_syscall_bytes": 0, "children_outstanding": False,
+                  "descendants_adopted": True, "children_auto_reaped": False,
+                  "process_ids_issued": 9}
+        meter = Meter(elapsed_ns=wall, cpu_self_ns=cpu,
+                      **{name: slow(name, value) for name, value in others.items()})
+        with meter.phase() as sample:
+            clock["wall"] += 5
+            clock["cpu"] += 3
+        self.assertEqual(sample, {"elapsed_ns": 5, "cpu_self_ns": 3, "cpu_children_ns": 0,
+                                  "cpu_total_ns": 3, "read_syscall_bytes": 0, "unavailable": {}})
+        self.assertEqual(order[6:10], ["cpu_self_ns", "elapsed_ns", "elapsed_ns", "cpu_self_ns"])
+        self.assertEqual(sorted(order[:6]), sorted(others))
+        self.assertEqual(sorted(order[10:]), sorted(others))
+
     def test_scripted_meter_never_touches_a_replaced_source(self):
         with patch.dict(overhead.SOURCES, {name: self.fail for name in overhead.SOURCES}):
             self.assertEqual(run(scripted())["unavailable"], {})
@@ -176,45 +250,55 @@ class ArithmeticTests(unittest.TestCase):
             "unique": "samples_differ"})
 
 
+
+def settled(attempt, tries=8):
+    """Repeat a real measurement until no unrelated program started a process during it."""
+    for _ in range(tries):
+        sample = attempt()
+        if "unaccounted_process_start" not in sample["unavailable"].values():
+            return sample
+    raise unittest.SkipTest("unrelated processes kept starting on this host")
+
+
+def billed(usage):
+    """One child's own bill from the kernel, in whole microseconds."""
+    return (round(usage.ru_utime * 1e6) + round(usage.ru_stime * 1e6)) * 1000
+
+
+WITHHELD = ("cpu_children_ns", "cpu_total_ns", "read_syscall_bytes")
+
+
+def withheld(reason):
+    return {"cpu_children_ns": reason, "read_syscall_bytes": reason,
+            "cpu_total_ns": "incomplete_cpu:cpu_children_ns"}
+
+
 @unittest.skipUnless(hasattr(os, "wait4") and hasattr(os, "waitid"), "needs POSIX wait calls")
 class ChildTests(unittest.TestCase):
     def setUp(self):
         reap_all()
         self.addCleanup(reap_all)
 
-    def test_reaped_child_is_counted_once_and_only_as_children(self):
-        with Meter().phase() as sample:
+    def joined(self):
+        meter = Meter()
+        with meter.phase() as sample:
             child = subprocess.Popen([sys.executable, "-IBc", BURN])
-            _, status, usage = os.wait4(child.pid, 0)
-            child.returncode = os.waitstatus_to_exitcode(status)
+            _, self.usage = meter.join(child)
         self.assertEqual(child.returncode, 0)
+        return sample
+
+    def test_joined_child_is_counted_once_and_only_as_children(self):
+        sample = settled(self.joined)
         self.assertEqual(sample["unavailable"], {})
-        # The kernel's own bill for that one child, in whole microseconds.
-        billed = (round(usage.ru_utime * 1e6) + round(usage.ru_stime * 1e6)) * 1000
         # User and system time are each rounded to a microsecond, so allow two.
         # Counting the child twice, or not at all, would miss by the whole bill.
-        self.assertGreater(billed, 1_000_000)
-        self.assertAlmostEqual(sample["cpu_children_ns"], billed, delta=2000)
+        self.assertGreater(billed(self.usage), 1_000_000)
+        self.assertAlmostEqual(sample["cpu_children_ns"], billed(self.usage), delta=2000)
         self.assertEqual(sample["cpu_total_ns"],
                          sample["cpu_self_ns"] + sample["cpu_children_ns"])
 
-    def test_joined_child_with_unavailable_children_meter_is_not_zero_or_self_only(self):
-        def absent():
-            raise Unavailable("no_children_rusage")
-        with Meter(cpu_children_ns=absent).phase() as sample:
-            self.assertEqual(subprocess.run([sys.executable, "-IBc", BURN]).returncode, 0)
-        # The child really ran, so neither 0 nor the parent's own CPU is the total.
-        self.assertIsNone(sample["cpu_children_ns"])
-        self.assertIsNone(sample["cpu_total_ns"])
-        self.assertGreater(sample["cpu_self_ns"], 0)
-        self.assertGreater(sample["elapsed_ns"], 0)
-        self.assertEqual(sample["unavailable"], {
-            "cpu_children_ns": "no_children_rusage",
-            "cpu_total_ns": "incomplete_cpu:cpu_children_ns"})
-
     def test_joined_child_time_is_never_folded_into_own_cpu_or_from_elapsed(self):
-        with Meter().phase() as sample:
-            self.assertEqual(subprocess.run([sys.executable, "-IBc", BURN]).returncode, 0)
+        sample = settled(self.joined)
         self.assertEqual(sample["unavailable"], {})
         self.assertGreater(sample["cpu_children_ns"], 1_000_000)
         # Waiting costs the parent almost nothing; the child's work is not in it.
@@ -224,35 +308,73 @@ class ChildTests(unittest.TestCase):
         self.assertNotEqual(sample["cpu_total_ns"],
                             sample["elapsed_ns"] + sample["cpu_self_ns"] + sample["cpu_children_ns"])
 
-    def test_grandchild_with_failed_adoption_withholds_descendant_cpu(self):
-        # The child starts a grandchild and ends first, so nobody here is billed for it.
-        with Meter(descendants_adopted=lambda: False).phase() as sample:
-            child = subprocess.run([sys.executable, "-IBc", ORPHAN], stdout=subprocess.PIPE)
-        self.assertEqual(child.returncode, 0)
-        self.assertGreater(int(child.stdout), 0)
+    def test_joined_child_with_unavailable_children_meter_is_not_zero_or_self_only(self):
+        def absent():
+            raise Unavailable("no_children_rusage")
+        meter = Meter(cpu_children_ns=absent)
+        with meter.phase() as sample:
+            meter.join(subprocess.Popen([sys.executable, "-IBc", BURN]))
+        # The child really ran, so neither 0 nor the parent's own CPU is the total.
+        self.assertIsNone(sample["cpu_children_ns"])
+        self.assertIsNone(sample["cpu_total_ns"])
         self.assertGreater(sample["cpu_self_ns"], 0)
         self.assertGreater(sample["elapsed_ns"], 0)
-        for name in ("cpu_children_ns", "cpu_total_ns", "read_syscall_bytes"):
-            self.assertIsNone(sample[name])
-        self.assertEqual(sample["unavailable"], {
-            "cpu_children_ns": "descendant_adoption_failed",
-            "read_syscall_bytes": "descendant_adoption_failed",
-            "cpu_total_ns": "incomplete_cpu:cpu_children_ns"})
+        self.assertEqual(sample["unavailable"]["cpu_children_ns"], "no_children_rusage")
+        self.assertEqual(sample["unavailable"]["cpu_total_ns"], "incomplete_cpu:cpu_children_ns")
 
-    def test_adopted_grandchild_is_withheld_until_reaped_then_counted(self):
+    def test_child_reaped_elsewhere_is_not_taken_on_trust(self):
+        # Properly waited for, but not through the meter, so nothing proves it was billed.
+        with Meter().phase() as sample:
+            self.assertEqual(subprocess.run([sys.executable, "-IBc", BURN]).returncode, 0)
+        self.assertGreater(sample["cpu_self_ns"], 0)
+        self.assertGreater(sample["elapsed_ns"], 0)
+        for name in WITHHELD:
+            self.assertIsNone(sample[name])
+        self.assertEqual(sample["unavailable"], withheld("unaccounted_process_start"))
+
+    def test_join_of_a_process_that_is_not_a_child_is_not_noted(self):
+        meter = Meter()
+        with self.assertRaises(ChildProcessError):
+            meter.join(os.getpid())
+        self.assertEqual(meter._joined, 0)
+
+    def test_grandchild_with_failed_adoption_withholds_descendant_cpu(self):
+        # The child starts a grandchild and ends first, so nobody here is billed for it.
+        meter = Meter(descendants_adopted=lambda: False)
+        with meter.phase() as sample:
+            child = subprocess.Popen([sys.executable, "-IBc", ORPHAN], stdout=subprocess.PIPE)
+            with child.stdout:
+                self.assertGreater(int(child.stdout.read()), 0)
+            meter.join(child)
+        self.assertEqual(child.returncode, 0)
+        self.assertGreater(sample["cpu_self_ns"], 0)
+        self.assertGreater(sample["elapsed_ns"], 0)
+        for name in WITHHELD:
+            self.assertIsNone(sample[name])
+        self.assertEqual(sample["unavailable"], withheld("descendant_adoption_failed"))
+
+    def test_adopted_grandchild_is_withheld_until_joined_then_counted(self):
         if not overhead.adopt_orphans():
             self.skipTest("this host cannot adopt orphaned descendants")
-        with Meter().phase() as whole:
-            with Meter().phase() as early:
-                child = subprocess.run([sys.executable, "-IBc", ORPHAN], stdout=subprocess.PIPE)
-            _, status, usage = os.wait4(int(child.stdout), 0)  # The adopted grandchild.
-        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
-        self.assertIsNone(early["cpu_total_ns"])
-        self.assertEqual(early["unavailable"]["cpu_children_ns"], "children_outstanding")
-        self.assertEqual(whole["unavailable"], {})
-        billed = (round(usage.ru_utime * 1e6) + round(usage.ru_stime * 1e6)) * 1000
-        self.assertGreater(billed, 1_000_000)
-        self.assertGreaterEqual(whole["cpu_children_ns"], billed)
+
+        def attempt():
+            whole = Meter()
+            with whole.phase() as sample:
+                with Meter().phase() as self.early:
+                    child = subprocess.Popen([sys.executable, "-IBc", ORPHAN],
+                                             stdout=subprocess.PIPE)
+                    with child.stdout:
+                        grandchild = int(child.stdout.read())
+                    whole.join(child)
+                status, self.usage = whole.join(grandchild)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+            self.assertIsNone(self.early["cpu_total_ns"])
+            self.assertEqual(self.early["unavailable"]["cpu_children_ns"], "children_outstanding")
+            return sample
+        sample = settled(attempt)
+        self.assertEqual(sample["unavailable"], {})
+        self.assertGreater(billed(self.usage), 1_000_000)
+        self.assertGreaterEqual(sample["cpu_children_ns"], billed(self.usage))
 
     def test_running_child_makes_the_total_unavailable(self):
         reader, writer = os.pipe()
@@ -283,10 +405,13 @@ class ReadByteTests(unittest.TestCase):
         self.zero = os.open("/dev/zero", os.O_RDONLY)
         self.addCleanup(os.close, self.zero)
 
-    def read(self, sizes, meter=None):
-        with (meter or Meter()).phase() as sample:
-            for size in sizes:
-                os.read(self.zero, size)
+    def read(self, sizes):
+        def attempt():
+            with Meter().phase() as sample:
+                for size in sizes:
+                    os.read(self.zero, size)
+            return sample
+        sample = settled(attempt)
         self.assertEqual(sample["unavailable"], {})
         return sample["read_syscall_bytes"]
 
@@ -300,18 +425,23 @@ class ReadByteTests(unittest.TestCase):
                 self.assertEqual(self.read(sizes), sum(sizes))
 
     def test_inner_phases_do_not_leak_into_an_outer_one(self):
-        outer = Meter()
-        with outer.phase() as sample:
-            os.read(self.zero, 1000)
-            self.assertEqual(self.read([]), 0)
-            self.assertEqual(self.read([50]), 50)
-        self.assertEqual(sample["read_syscall_bytes"], 1050)
+        def attempt():
+            with Meter().phase() as sample:
+                os.read(self.zero, 1000)
+                self.inner = [run(Meter()), run(Meter())]
+                os.read(self.zero, 50)
+            return sample
+        sample = settled(attempt)
+        self.assertEqual((sample["read_syscall_bytes"], sample["unavailable"]), (1050, {}))
+        self.assertEqual([inner["read_syscall_bytes"] for inner in self.inner], [0, 0])
 
 
-def fresh(body):
-    """Run a snippet in a new interpreter where nothing has been measured yet."""
+def fresh(*work):
+    """Run one first phase in a new interpreter where nothing has been measured yet."""
     code = ("import json, os, signal, subprocess, sys\nimport measure_overhead as overhead\n"
-            + body + "\nprint(json.dumps(sample))\n")
+            "zero = os.open('/dev/zero', os.O_RDONLY)\nmeter = overhead.Meter()\n"
+            "with meter.phase() as sample:\n    " + "\n    ".join(work)
+            + "\nprint(json.dumps(sample))\n")
     done = subprocess.run([sys.executable, "-EsB", "-c", code], cwd=Path(__file__).parent,
                           stdout=subprocess.PIPE, timeout=30)
     if done.returncode:
@@ -319,8 +449,10 @@ def fresh(body):
     return json.loads(done.stdout)
 
 
-FIRST_PHASE = "with overhead.Meter().phase() as sample:\n    {}\n"
-CHILD = "subprocess.run([sys.executable, '-IBc', " + repr(BURN) + "])"
+START = "subprocess.Popen([sys.executable, '-IBc', " + repr(BURN) + "])"
+JOINED, LOST = "meter.join(" + START + ")", START + ".wait()"
+IGNORE = "signal.signal(signal.SIGCHLD, signal.SIG_IGN)"
+RESTORE = "signal.signal(signal.SIGCHLD, signal.SIG_DFL)"
 SUPPORTED = (sys.platform.startswith("linux") and os.path.exists("/proc/self/io")
              and overhead.adopt_orphans())
 
@@ -331,52 +463,64 @@ class FreshProcessTests(unittest.TestCase):
         reap_all()
         try:
             overhead.children_auto_reaped()
+            overhead.process_ids_issued()
         except Unavailable as error:
             self.skipTest(str(error))
 
     def test_first_empty_phase_reads_nothing(self):
-        sample = fresh(FIRST_PHASE.format("pass"))
+        sample = settled(lambda: fresh("pass"))
         self.assertEqual(sample["unavailable"], {})
         self.assertEqual(sample["read_syscall_bytes"], 0)
         self.assertEqual(sample["cpu_children_ns"], 0)
 
     def test_first_phase_reports_a_known_read_exactly(self):
-        sample = fresh("zero = os.open('/dev/zero', os.O_RDONLY)\n"
-                       + FIRST_PHASE.format("os.read(zero, 12345)"))
+        sample = settled(lambda: fresh("os.read(zero, 12345)"))
         self.assertEqual((sample["read_syscall_bytes"], sample["unavailable"]), (12345, {}))
 
     def test_first_phase_counts_a_joined_child(self):
-        sample = fresh(FIRST_PHASE.format(CHILD))
+        sample = settled(lambda: fresh(JOINED))
         self.assertEqual(sample["unavailable"], {})
         self.assertGreater(sample["cpu_children_ns"], 1_000_000)
 
-    def check_withheld(self, sample):
+    def check_withheld(self, sample, reason):
         self.assertGreater(sample["cpu_self_ns"], 0)
         self.assertGreater(sample["elapsed_ns"], 0)
-        for name in ("cpu_children_ns", "cpu_total_ns", "read_syscall_bytes"):
+        for name in WITHHELD:
             self.assertIsNone(sample[name])
-        self.assertEqual(sample["unavailable"], {
-            "cpu_children_ns": "children_auto_reaped",
-            "read_syscall_bytes": "children_auto_reaped",
-            "cpu_total_ns": "incomplete_cpu:cpu_children_ns"})
+        self.assertEqual(sample["unavailable"], withheld(reason))
 
     def test_ignored_sigchld_withholds_child_cpu(self):
-        self.check_withheld(fresh("signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
-                                  + FIRST_PHASE.format(CHILD)))
+        self.check_withheld(fresh(LOST, IGNORE), "children_auto_reaped")
 
-    def test_sigchld_ignored_only_during_the_phase_start_is_withheld(self):
-        self.check_withheld(fresh(
-            "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n" + FIRST_PHASE.format(
-                CHILD + "; signal.signal(signal.SIGCHLD, signal.SIG_DFL)")))
+    def test_sigchld_ignored_only_at_the_phase_end_is_withheld(self):
+        self.check_withheld(fresh(IGNORE), "children_auto_reaped")
 
     def test_no_child_wait_flag_set_outside_python_withholds_child_cpu(self):
         # Default handler plus SA_NOCLDWAIT, installed directly so Python cannot know.
         self.check_withheld(fresh(
-            "import ctypes\naction = ctypes.create_string_buffer(256)\n"
-            "action[136:140] = (2).to_bytes(4, sys.byteorder)\n"
-            "assert ctypes.CDLL(None).sigaction(int(signal.SIGCHLD), action, None) == 0\n"
-            "assert signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL\n"
-            + FIRST_PHASE.format(CHILD)))
+            "import ctypes", "action = ctypes.create_string_buffer(256)",
+            "action[136:140] = (2).to_bytes(4, sys.byteorder)",
+            "assert ctypes.CDLL(None).sigaction(int(signal.SIGCHLD), action, None) == 0",
+            "assert signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL", LOST),
+            "children_auto_reaped")
+
+    def test_sigchld_ignored_only_inside_the_phase_is_withheld(self):
+        # Both edges look normal. Only the count of process starts gives it away.
+        self.check_withheld(fresh(IGNORE, LOST, RESTORE), "unaccounted_process_start")
+
+    def test_discarded_child_cannot_be_joined_into_the_count(self):
+        self.check_withheld(fresh(
+            IGNORE, "try:", "    " + JOINED, "    raise SystemExit('join must fail')",
+            "except ChildProcessError:", "    pass", RESTORE), "unaccounted_process_start")
+
+    def test_child_discarded_between_two_joined_children_is_withheld(self):
+        self.check_withheld(fresh(JOINED, IGNORE, LOST, RESTORE, JOINED),
+                            "unaccounted_process_start")
+
+    def test_two_joined_children_with_no_suppression_are_counted(self):
+        sample = settled(lambda: fresh(JOINED, JOINED))
+        self.assertEqual(sample["unavailable"], {})
+        self.assertGreater(sample["cpu_children_ns"], 2_000_000)
 
 
 class SmokeTests(unittest.TestCase):
@@ -417,6 +561,7 @@ class SmokeTests(unittest.TestCase):
         meter = Meter(elapsed_ns=counter(50), cpu_self_ns=counter(7),
                       cpu_children_ns=lambda: 0, children_outstanding=lambda: False,
                       descendants_adopted=lambda: True, children_auto_reaped=lambda: False,
+                      process_ids_issued=lambda: 5,
                       read_syscall_bytes=lambda: (_ for _ in ()).throw(Unavailable("no_io")))
         result = overhead.measure(self.root, "rust", pairs=1, size=64, meter=meter)
         for phase in ("cold", "warm"):

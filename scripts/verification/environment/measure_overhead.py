@@ -11,8 +11,13 @@ CPU is the sum of two kernel counters that never overlap.
 The kernel moves a child's time into the second counter once, when it is
 reaped, and never into the first. A phase with a child still running or not yet
 reaped therefore has an incomplete total, reported as unavailable, not as zero.
-While SIGCHLD is ignored the kernel discards ended children unbilled, so the
-same counters are withheld. A descendant whose parent ended first is billed to whichever process adopts it.
+Completeness needs positive evidence, because a child can be started and
+discarded unbilled (SIGCHLD ignored for a moment) between two readings. The
+namespace's process-id counter is read at both edges. Descendant CPU, read
+bytes and the CPU total are reported only if every process started in between
+was one this meter joined itself with Meter.join. Anything else, including a
+process started by an unrelated program, withholds them with a reason.
+While SIGCHLD is ignored at either edge the same counters are withheld. A descendant whose parent ended first is billed to whichever process adopts it.
 Unless this process could make itself that adopter, descendant CPU and every
 total built on it are withheld, because such a descendant would go unseen.
 """
@@ -120,6 +125,21 @@ def read_syscall_bytes():
     return measured
 
 
+def process_ids_issued():
+    """The last process id handed out in this namespace. It rises with every start."""
+    global _own_reads
+    try:
+        descriptor = os.open("/proc/sys/kernel/ns_last_pid", os.O_RDONLY)
+        try:
+            data = os.read(descriptor, 64)
+            _own_reads += len(data) + len(os.read(descriptor, 64))
+        finally:
+            os.close(descriptor)
+        return int(data)
+    except (OSError, ValueError):
+        raise Unavailable("no_process_start_counter") from None
+
+
 def adopt_orphans():
     """Ask Linux to reparent orphaned descendants here, so they stay visible."""
     try:
@@ -153,7 +173,10 @@ SOURCES = {"elapsed_ns": elapsed_ns, "cpu_self_ns": cpu_self_ns,
            "cpu_children_ns": cpu_children_ns, "read_syscall_bytes": read_syscall_bytes,
            "children_outstanding": children_outstanding,
            "descendants_adopted": adopt_orphans,
-           "children_auto_reaped": children_auto_reaped}
+           "children_auto_reaped": children_auto_reaped,
+           "process_ids_issued": process_ids_issued}
+# Read outermost. The two clocks are read innermost, right around the work.
+CLOCKS = ("cpu_self_ns", "elapsed_ns")
 # Counters that also cover reaped children, so an unreaped one leaves them short.
 TREE = ("cpu_children_ns", "read_syscall_bytes")
 
@@ -170,6 +193,7 @@ class Meter:
         if unknown:
             raise TypeError("unknown source " + sorted(unknown)[0])
         self._sources = {**SOURCES, **sources}
+        self._joined = 0
         # Use every real counter once now, so first-use costs precede any phase.
         for name, source in SOURCES.items():
             if name not in sources:
@@ -178,11 +202,25 @@ class Meter:
                 except Unavailable:
                     pass
 
-    def _read(self):
-        values = {}
-        for name, source in self._sources.items():
+    def join(self, child):
+        """Wait for a direct child and note that the kernel billed it here.
+
+        Takes a process id or a subprocess.Popen. Returns the exit status and the
+        child's own resource usage. A child the kernel already discarded raises
+        ChildProcessError and is not noted, which leaves the phase unverified.
+        """
+        pid = getattr(child, "pid", child)
+        _, status, usage = os.wait4(pid, 0)
+        self._joined += 1
+        if child is not pid:
+            child.returncode = os.waitstatus_to_exitcode(status)
+        return status, usage
+
+    def _read(self, names):
+        values = {"joined": self._joined}
+        for name in names:
             try:
-                values[name] = source()
+                values[name] = self._sources[name]()
             except Unavailable as error:
                 values[name] = error
         return values
@@ -190,16 +228,19 @@ class Meter:
     @contextmanager
     def phase(self):
         result = {}
-        before = self._read()
+        slow = [name for name in self._sources if name not in CLOCKS]
+        # Slow counters first and clocks last, so no probe runs inside a clock interval.
+        before = self._read(slow + list(CLOCKS))
         try:
             yield result
         finally:
-            after = self._read()  # Elapsed is read first, so the other reads add nothing.
+            after = self._read(list(reversed(CLOCKS)) + slow)
             result.update(self._difference(before, after))
 
     @staticmethod
     def _difference(before, after):
         values, reasons = {}, {}
+        started = (before["process_ids_issued"], after["process_ids_issued"])
         for name in TIMES[:3] + TIMES[4:]:
             first, last = before[name], after[name]
             failure = first if isinstance(first, Unavailable) else last
@@ -215,7 +256,7 @@ class Meter:
         for name in TREE:
             if name not in values:
                 continue
-            failure = next((s for s in discarded + adopted + states
+            failure = next((s for s in discarded + adopted + states + started
                             if isinstance(s, Unavailable)), None)
             if failure is not None:
                 reasons[name] = str(failure)
@@ -225,6 +266,8 @@ class Meter:
                 reasons[name] = "descendant_adoption_failed"
             elif any(states):
                 reasons[name] = "children_outstanding"
+            elif started[1] - started[0] != after["joined"] - before["joined"]:
+                reasons[name] = "unaccounted_process_start"
             if name in reasons:
                 del values[name]
         if "cpu_self_ns" in values and "cpu_children_ns" in values:
