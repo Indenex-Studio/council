@@ -1,9 +1,11 @@
 # Runs on every push to main:
 #  - keeps the Rust compile caches warm, so a tagged release (release.yml) only recompiles what changed;
-#  - builds the Linux app and publishes it as the rolling "edge" prerelease once the tests pass.
-#    Install it with `scripts/install.sh edge`. The app's update check reads releases/latest, which
+#  - builds the Linux app with lighter optimization (thin LTO, 16 codegen units instead of fat LTO and
+#    1) and publishes it as the rolling "edge" prerelease once the tests pass. That roughly halves the
+#    build; the binary is a little larger and slower than a release. Tagged releases keep the full
+#    profile from Cargo.toml. Install edge with `scripts/install.sh edge`. The app's update check reads releases/latest, which
 #    never points at a prerelease, so installed copies are never offered an edge build.
-# Pull requests that change the workflows run the test and build jobs too, without publishing.
+# Pull requests that change the workflows run the jobs too, without publishing.
 name: Main
 
 on:
@@ -31,14 +33,31 @@ jobs:
       - name: Unit tests
         run: cd src-tauri && cargo test --lib
 
-  build:
+  # Keeps the release-profile cache (fat LTO, shared with release.yml) warm. rust-cache never overwrites
+  # a key, so this only compiles when Cargo.lock or rustc changed since the last saved cache.
+  warm-release:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
+        id: setup
         with:
           cache-key: release
-      - name: Build
+      - name: Build (release profile, cache warm-up only)
+        if: steps.setup.outputs.cache-hit != 'true'
+        run: npx tauri build --no-bundle
+
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: edge
+      - name: Build (edge profile)
         run: npx tauri build --no-bundle
       - name: Collect
         run: |
@@ -75,4 +94,4 @@ jobs:
           gh release delete edge --repo "$REPO" --yes --cleanup-tag 2>/dev/null || true
           gh release create edge out/* --repo "$REPO" --target "$SHA" --prerelease --latest=false \
             --title "Council edge (${SHA::7})" \
-            --notes "Unreleased build of main at $SHA, built $(date -u +%Y-%m-%dT%H:%MZ). Install with scripts/install.sh edge. Not offered as an update."
+            --notes "Unreleased build of main at $SHA, built $(date -u +%Y-%m-%dT%H:%MZ). Lighter optimization than a release (thin LTO). Install with scripts/install.sh edge. Not offered as an update."
