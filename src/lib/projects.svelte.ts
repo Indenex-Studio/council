@@ -51,6 +51,12 @@ class ProjectStore {
     }
   }
   workers = $state.raw<WorkerRow[]>([]);
+  /** Threads archived from the Orchestration page: left out of thread lists, still found by id. */
+  archived = $state.raw<Set<string>>(new Set());
+  /** A project's threads for lists, without archived ones. */
+  listed(projectId: string): Thread[] {
+    return (this.threads[projectId] ?? []).filter((t) => !this.archived.has(t.id));
+  }
   /** The open thread. */
   view = $state<ThreadView | null>(null);
   /** Streaming text of the open thread's current reply. */
@@ -142,6 +148,7 @@ class ProjectStore {
     const by: Record<string, Thread[]> = {};
     for (const w of this.workers) (by[w.thread.project_id] ??= []).push(w.thread);
     this.threads = by;
+    this.archived = new Set(this.workers.filter((w) => w.archived).map((w) => w.thread.id));
   }
 
   async loadDecisions() {

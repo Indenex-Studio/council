@@ -603,6 +603,8 @@ export interface WorkerRow {
   project_name: string;
   account_name: string;
   running: boolean;
+  /** Hidden from the board and thread lists; still reachable by link. */
+  archived?: boolean;
 }
 
 export type ThreadEvent = { generation?: number; project_id?: string; account_id?: string | null; thread_kind?: Thread["kind"] } & (
@@ -829,7 +831,8 @@ export interface MigrationPreview {
 
 export type DashStage =
   | "blocked" | "ready" | "running" | "reviewing" | "needs_you" | "awaiting_review" | "in_review"
-  | "correcting" | "verified" | "reviewed" | "done" | "failed" | "stopped" | "limited";
+  | "correcting" | "verified" | "reviewed" | "done" | "failed" | "stopped" | "limited"
+  | "unreviewed" | "finished" | "review_failed";
 export interface DashVerdict { passed: boolean; commit: string | null; summary: string; by_thread: string | null; at: number }
 export interface DashTask {
   id: string; number: number; title: string; status: string; stage: DashStage;
@@ -838,11 +841,18 @@ export interface DashTask {
   queue_phase: string | null; attempts: number; started_at: number | null; updated_at: number | null;
   last_activity: string | null; error: string | null; branch: string | null; pr_url: string | null;
   latest_review: DashVerdict | null; reviews_passed: number; reviews_failed: number; ready_since: number | null;
+  archived: boolean; untracked: string | null;
 }
+export interface StaleTask {
+  id: string; number: number; title: string; stage: DashStage; reason: string; idle_ms: number;
+  branch: string | null; pr_url: string | null; dependents: number[];
+}
+export interface ArchiveOutcome { archived: string[]; skipped: [string, string][] }
 export interface DashSummary {
   total: number; stages: Partial<Record<DashStage, number>>; running: number; local_running_all: number;
   max_workers: number; free_slots: number; idle_ready: number; oldest_ready_ms: number | null;
   reviews_passed: number; reviews_failed: number; awaiting_correction: number; retries: number;
+  archived: number;
 }
 export interface OrchestrationDashboard {
   project_id: string; generated_at: number; auto_approve: string; summary: DashSummary; tasks: DashTask[];
@@ -866,6 +876,12 @@ export const api = {
     inTauri ? tauriInvoke<{ action: "confirm" | "revoke" }>("orchestration_subscription", { input }) : Promise.reject(DESKTOP_ONLY),
   orchestrationDashboard: (projectId: string) =>
     isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<OrchestrationDashboard>("orchestration_dashboard", { projectId }),
+  orchestrationStale: (projectId: string) =>
+    isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<StaleTask[]>("orchestration_stale", { projectId }),
+  orchestrationArchive: (projectId: string, ids: string[]) =>
+    isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<ArchiveOutcome>("orchestration_archive", { projectId, ids }),
+  orchestrationRestore: (projectId: string, ids: string[]) =>
+    isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<number>("orchestration_restore", { projectId, ids }),
   orchestrationGet: (input: OrchestrationInput) => invoke<OrchestrationState>("orchestration_get", { input }),
   orchestrationSet: (input: OrchestrationInput & { policy: OrchestrationPolicy }) => invoke<OrchestrationState>("orchestration_set", { input }),
   orchestrationPreview: (input: OrchestrationInput) => invoke<OrchestrationPreview>("orchestration_preview", { input }),

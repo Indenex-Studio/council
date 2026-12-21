@@ -1783,6 +1783,55 @@ pub async fn orchestration_dashboard(st: State<'_, Shared>, project_id: String) 
     tauri::async_runtime::spawn_blocking(move || crate::orchestration::dashboard::for_project(&st, &project_id)).await.map_err(err)?.map_err(err)
 }
 
+/// Finished tasks that look stale, with why. Read-only.
+#[tauri::command]
+pub async fn orchestration_stale(st: State<'_, Shared>, project_id: String) -> R<Vec<crate::orchestration::archive::Candidate>> {
+    let st = st.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let snap = crate::orchestration::dashboard::for_project(&st, &project_id)?;
+        anyhow::Ok(crate::orchestration::archive::stale(&snap, snap.generated_at))
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+/// Hide finished tasks from the board and the sidebar. Nothing is deleted or stopped.
+#[tauri::command]
+pub async fn orchestration_archive(st: State<'_, Shared>, project_id: String, ids: Vec<String>) -> R<crate::orchestration::archive::Outcome> {
+    let st = st.inner().clone();
+    let out = tauri::async_runtime::spawn_blocking({
+        let st = st.clone();
+        move || {
+            st.store.project(&project_id)?;
+            crate::orchestration::archive::archive(&st.store.conn(), &project_id, &ids, "user", crate::store::now_ms())
+        }
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
+    chats::emit_raw(&st, "projects-changed", serde_json::json!({}));
+    Ok(out)
+}
+
+/// Put archived tasks back on the board.
+#[tauri::command]
+pub async fn orchestration_restore(st: State<'_, Shared>, project_id: String, ids: Vec<String>) -> R<usize> {
+    let st = st.inner().clone();
+    let n = tauri::async_runtime::spawn_blocking({
+        let st = st.clone();
+        move || {
+            st.store.project(&project_id)?;
+            crate::orchestration::archive::restore(&st.store.conn(), &project_id, &ids)
+        }
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
+    chats::emit_raw(&st, "projects-changed", serde_json::json!({}));
+    Ok(n)
+}
+
 /// Worker slot utilization, idle slots and launch latency over the last `window_minutes`.
 #[tauri::command]
 pub fn orchestration_throughput(st: State<'_, Shared>, window_minutes: Option<u32>) -> R<serde_json::Value> {

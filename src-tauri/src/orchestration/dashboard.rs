@@ -36,6 +36,10 @@ pub struct Task {
     pub priority: Option<i64>,
     pub review_of: Option<String>,
     pub dependencies: Vec<String>,
+    /// Hidden from the board by the user (see `archive`). Not counted in the summary.
+    pub archived: bool,
+    /// Why automatic handoffs will not review this finished task, when they won't.
+    pub untracked: Option<String>,
     /// Dependencies that are not done yet.
     pub blocked_by: Vec<String>,
     /// Reviewer threads assigned to this implementation.
@@ -99,6 +103,8 @@ pub struct Summary {
     /// Implementations whose latest verdict failed and that are not done.
     pub awaiting_correction: usize,
     pub retries: i64,
+    /// Archived tasks, left out of every other count.
+    pub archived: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -115,7 +121,11 @@ pub struct Snapshot {
 }
 
 /// Lifecycle stage from the worker status and what orchestration knows about it.
-fn stage(status: &str, blocked: bool, review_of: bool, reviewers_active: bool, latest: Option<&Verdict>) -> &'static str {
+///
+/// A finished task is only "awaiting review" when automatic handoffs will actually review it.
+/// `untracked` says why they won't; such a task is "unreviewed" (or "finished" for read-only
+/// work, which has nothing to review) instead of waiting forever for a review that never comes.
+fn stage(status: &str, blocked: bool, review_of: bool, reviewers_active: bool, latest: Option<&Verdict>, untracked: bool, read_only: bool) -> &'static str {
     match status {
         "done" => "done",
         "failed" => "failed",
@@ -123,13 +133,21 @@ fn stage(status: &str, blocked: bool, review_of: bool, reviewers_active: bool, l
         "usage_limit" => "limited",
         "waiting_for_you" => "needs_you",
         "starting" | "working" => if review_of { "reviewing" } else { "running" },
+        // A Claude Code web session keeps this status while it works and while autopilot
+        // reviews and corrects its pushed head.
+        "cloud_pending" if review_of => "reviewing",
+        "cloud_pending" if latest.is_some_and(|v| !v.passed) => "correcting",
+        "cloud_pending" if reviewers_active => "in_review",
+        "cloud_pending" => "running",
         "queued" if blocked => "blocked",
         "queued" => "ready",
         // A finished turn: where the result stands.
         _ if review_of => "reviewed",
-        _ if latest.is_some_and(|v| !v.passed) => "correcting",
+        _ if latest.is_some_and(|v| !v.passed) => if untracked { "review_failed" } else { "correcting" },
         _ if reviewers_active => "in_review",
         _ if latest.is_some_and(|v| v.passed) => "verified",
+        _ if untracked && read_only => "finished",
+        _ if untracked => "unreviewed",
         _ => "awaiting_review",
     }
 }
@@ -143,7 +161,9 @@ fn has_table(db: &Connection, name: &str) -> Result<bool> {
 }
 
 /// `max_workers` and `auto_approve` come from settings, which the database does not hold.
-pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: &str, now: i64) -> Result<Snapshot> {
+/// `untracked` maps finished workers that automatic handoffs won't review to why (see
+/// `autopilot::untracked`); a worker missing from it is tracked.
+pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: &str, untracked: &HashMap<String, &'static str>, now: i64) -> Result<Snapshot> {
     struct Row {
         id: String,
         number: i64,
@@ -153,6 +173,7 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
         model: Option<String>,
         cloud: bool,
         kind: String,
+        profile: String,
         started_at: Option<i64>,
         updated_at: Option<i64>,
         last_activity: Option<String>,
@@ -165,7 +186,7 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
     let rows = db
         .prepare(
             "SELECT t.id,t.number,t.title,t.status,t.backend,t.model,t.cloud,t.kind,t.started_at,
-                    t.updated_at,t.last_activity,t.error,t.branch,t.pr_url,f.body,COALESCE(f.attempts,0)
+                    t.updated_at,t.last_activity,t.error,t.branch,t.pr_url,f.body,COALESCE(f.attempts,0),t.profile
              FROM threads t LEFT JOIN orchestration_tasks f ON f.id=t.id
              WHERE t.project_id=? ORDER BY t.number, t.rowid",
         )?
@@ -189,6 +210,7 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
                 // A malformed body reads as no facts rather than failing the page.
                 facts: body.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or(Value::Null),
                 attempts: r.get(15)?,
+                profile: r.get(16)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -237,6 +259,7 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
         }
     }
 
+    let archived = super::archive::archived(db, Some(project))?;
     let mut review_stmt = db.prepare(
         "SELECT data,status,created_at,text FROM thread_items WHERE thread_id=? AND kind='review' ORDER BY rowid",
     )?;
@@ -281,7 +304,9 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
 
         let mine = reviewers.get(r.id.as_str()).map(Vec::as_slice).unwrap_or_default();
         let reviewers_active = mine.iter().any(|x| matches!(x.status.as_str(), "queued" | "starting" | "working" | "waiting_for_you"));
-        let st = stage(&r.status, !blocked_by.is_empty(), review_of.is_some(), reviewers_active, latest.as_ref());
+        let why = untracked.get(&r.id).copied();
+        let st = stage(&r.status, !blocked_by.is_empty(), review_of.is_some(), reviewers_active, latest.as_ref(), why.is_some(), r.profile == "read_only");
+        let is_archived = archived.contains(&r.id);
         // The later of when the last prerequisite finished and when the task
         // itself was queued: a task made after its prerequisites waits from then.
         let ready_since = (st == "ready").then(|| {
@@ -293,20 +318,25 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
                 .unwrap_or(now)
         });
 
-        summary.total += 1;
-        *summary.stages.entry(st).or_default() += 1;
-        if RUNNING.contains(&r.status.as_str()) {
-            summary.running += 1;
+        if is_archived {
+            summary.archived += 1;
+        }
+        summary.total += usize::from(!is_archived);
+        if !is_archived {
+            *summary.stages.entry(st).or_default() += 1;
+            if RUNNING.contains(&r.status.as_str()) {
+                summary.running += 1;
+            }
+            if st == "correcting" {
+                summary.awaiting_correction += 1;
+            }
+            summary.reviews_passed += passed;
+            summary.reviews_failed += failed;
+            summary.retries += r.attempts;
         }
         if let Some(s) = ready_since {
             summary.oldest_ready_ms = summary.oldest_ready_ms.max(Some(now.saturating_sub(s)));
         }
-        if st == "correcting" {
-            summary.awaiting_correction += 1;
-        }
-        summary.reviews_passed += passed;
-        summary.reviews_failed += failed;
-        summary.retries += r.attempts;
 
         tasks.push(Task {
             id: r.id.clone(),
@@ -320,6 +350,8 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
             task_kind: r.facts["task_kind"].as_str().map(str::to_owned),
             priority: r.facts["priority"].as_i64(),
             review_of,
+            archived: is_archived,
+            untracked: why.map(str::to_owned),
             dependencies,
             blocked_by,
             reviewers: mine.iter().map(|x| x.id.clone()).collect(),
@@ -373,7 +405,15 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
 pub fn for_project(st: &crate::state::AppState, project: &str) -> Result<Snapshot> {
     st.store.project(project)?;
     let settings = st.settings();
-    snapshot(&st.store.conn(), project, settings.max_workers, &settings.auto_approve, crate::store::now_ms())
+    let since = crate::projects::autopilot::handoffs_since(st);
+    let untracked = st
+        .store
+        .threads(Some(project))?
+        .iter()
+        .filter(|t| t.kind == "worker")
+        .filter_map(|t| Some((t.id.clone(), crate::projects::autopilot::untracked(t, since)?)))
+        .collect();
+    snapshot(&st.store.conn(), project, settings.max_workers, &settings.auto_approve, &untracked, crate::store::now_ms())
 }
 
 #[cfg(test)]
@@ -416,7 +456,7 @@ mod tests {
         status(&store, &elsewhere, "working");
         store.add_item(&base, "review", "Reviewer", "Missing test", Some(&json!({"passed":false,"commit":"abc","by_thread":review})), Some("failed"), None).unwrap();
 
-        let s = snapshot(&store.conn(), &p.id, 3, "all", 1_000).unwrap();
+        let s = snapshot(&store.conn(), &p.id, 3, "all", &HashMap::new(), 1_000).unwrap();
         let stage_of = |id: &str| s.tasks.iter().find(|t| t.id == id).unwrap().stage;
         assert_eq!(stage_of(&base), "correcting", "a failed verdict outranks an active reviewer");
         assert_eq!(stage_of(&next), "blocked");
@@ -438,10 +478,10 @@ mod tests {
         // Correction passes review, the base is marked done, and its dependent is released.
         store.add_item(&base, "review", "Reviewer", "Good", Some(&json!({"passed":true,"commit":"def","by_thread":review})), Some("passed"), None).unwrap();
         status(&store, &review, "idle");
-        let s = snapshot(&store.conn(), &p.id, 3, "all", 2_000).unwrap();
+        let s = snapshot(&store.conn(), &p.id, 3, "all", &HashMap::new(), 2_000).unwrap();
         assert_eq!(s.tasks.iter().find(|t| t.id == base).unwrap().stage, "verified");
         status(&store, &base, "done");
-        let s = snapshot(&store.conn(), &p.id, 3, "all", 3_000).unwrap();
+        let s = snapshot(&store.conn(), &p.id, 3, "all", &HashMap::new(), 3_000).unwrap();
         let n = s.tasks.iter().find(|t| t.id == next).unwrap();
         assert_eq!((n.stage, n.blocked_by.len()), ("ready", 0));
         assert!(n.ready_since.is_some());
@@ -451,7 +491,7 @@ mod tests {
         facts(&store, &late, json!({"dependencies":[base]}));
         store.conn().execute("UPDATE threads SET updated_at=10 WHERE id=?", [&base]).unwrap();
         store.conn().execute("UPDATE threads SET status='queued', updated_at=2500 WHERE id=?", [&late]).unwrap();
-        let s4 = snapshot(&store.conn(), &p.id, 3, "all", 3_000).unwrap();
+        let s4 = snapshot(&store.conn(), &p.id, 3, "all", &HashMap::new(), 3_000).unwrap();
         assert_eq!(s4.tasks.iter().find(|t| t.id == late).unwrap().ready_since, Some(2_500));
         assert_eq!(s.summary.stages.get("ready"), Some(&2));
     }
@@ -464,7 +504,7 @@ mod tests {
         let t = task(&store, &p.id, &a, "T", "edit_in_worktree");
         store.conn().execute("INSERT INTO orchestration_tasks(id,body) VALUES(?,'{')", [&t]).unwrap();
         let before = store.change_count();
-        let s = snapshot(&store.conn(), &p.id, 3, "reads", 0).unwrap();
+        let s = snapshot(&store.conn(), &p.id, 3, "reads", &HashMap::new(), 0).unwrap();
         assert_eq!(s.tasks.len(), 1);
         assert_eq!(before, store.change_count());
     }

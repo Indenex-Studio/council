@@ -385,6 +385,12 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       }
       case "seat_stop": case "seat_interrupt": return null;
       case "orchestration_dashboard": return mockDashboard(Date.now());
+      case "orchestration_stale": return [
+        { id: "w10", number: 10, title: "Scoped permission profiles", stage: "unreviewed", reason: "Finished 40 h ago; it started before automatic handoffs were on", idle_ms: 144e6, branch: "codex/t10", pr_url: null, dependents: [] },
+        { id: "w11", number: 11, title: "Research: queue design", stage: "finished", reason: "Read-only task finished 30 h ago; read-only tasks are not reviewed", idle_ms: 108e6, branch: null, pr_url: null, dependents: [5] },
+      ];
+      case "orchestration_archive": return { archived: args.ids, skipped: [] };
+      case "orchestration_restore": return (args.ids as string[]).length;
       case "board_get": case "board_set_status": {
         if (cmd === "board_set_status") { const c = mockBoard.cards.find((x) => x.id === args.itemId); if (c) c.status = String(args.column); }
         return { ...mockBoard, fetched_at: Date.now() - 60000 };

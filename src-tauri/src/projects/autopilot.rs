@@ -352,6 +352,45 @@ fn eligible(t: &Thread, since: i64) -> bool {
         && if t.cloud { codex_cloud(t) || claude_cloud(t) } else { t.worktree_path.is_some() }
 }
 
+/// Why automatic handoffs will never review this finished worker, or None when they will.
+/// `since` is when handoffs were turned on (None: off). Mirrors `eligible`, for the dashboard.
+pub(crate) fn untracked(t: &Thread, since: Option<i64>) -> Option<&'static str> {
+    let Some(since) = since else { return Some("automatic handoffs are off") };
+    if t.created_by == ORIGIN || t.created_by == crate::orchestration::review_host::OWNER_REVIEW {
+        return Some("it is a review");
+    }
+    if !matches!(t.profile.as_str(), "edit_in_worktree" | "edit_and_push") {
+        return Some(if t.profile == "read_only" { "read-only tasks are not reviewed" } else { "this kind of task is not reviewed" });
+    }
+    if t.visual {
+        return Some("visual work waits for your sign-off");
+    }
+    if t.branch.is_none() {
+        return Some("it has no branch");
+    }
+    if t.started_at.is_some_and(|at| at < since) {
+        return Some("it started before automatic handoffs were on");
+    }
+    if !(if t.cloud { codex_cloud(t) || claude_cloud(t) } else { t.worktree_path.is_some() }) {
+        return Some(if t.cloud { "its cloud session was never confirmed" } else { "it has no worktree" });
+    }
+    debug_assert!(eligible(t, since));
+    None
+}
+
+/// When handoffs were turned on, without recording it (for read-only callers).
+pub(crate) fn handoffs_since(st: &AppState) -> Option<i64> {
+    if !enabled(st) {
+        return None;
+    }
+    let c = st.store.conn();
+    // Not recorded yet: the first handoff records now, so everything started earlier is left alone.
+    Some(
+        c.query_row("SELECT created_at FROM autopilot_actions WHERE thread_id='' AND action='enabled_since'", [], |r| r.get(0))
+            .unwrap_or_else(|_| now_ms()),
+    )
+}
+
 /// A Claude Code web session with a verified launch receipt.
 fn claude_cloud(t: &Thread) -> bool {
     super::claude_cloud::applies(t) && super::claude_cloud::session(t).is_ok() && t.status != "starting"
@@ -662,6 +701,10 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     }
     let Ok(since) = enabled_since(st) else { return };
     let Ok(t) = st.store.thread(thread_id) else { return };
+    // Hidden from the board by the user: Council leaves it exactly as it is.
+    if crate::orchestration::archive::is_archived(&st.store.conn(), &t.id) {
+        return;
+    }
     if let Some(target) = review_target(st, &t) {
         reviewer_finished(st, sink, &t, &target).await;
         return;
@@ -1730,8 +1773,18 @@ mod tests {
         t.worktree_path = Some("/w".into());
         t.started_at = Some(since - 1);
         assert!(!eligible(&t, since));
+        assert_eq!(handoffs_since(&st), Some(since));
+        assert_eq!(untracked(&t, Some(since)), Some("it started before automatic handoffs were on"));
+        assert_eq!(untracked(&t, None), Some("automatic handoffs are off"));
         t.started_at = Some(since);
         assert!(eligible(&t, since));
+        assert_eq!(untracked(&t, Some(since)), None, "the dashboard agrees with eligible()");
+        t.profile = "read_only".into();
+        assert_eq!(untracked(&t, Some(since)), Some("read-only tasks are not reviewed"));
+        t.profile = "edit_in_worktree".into();
+        t.worktree_path = None;
+        assert_eq!(untracked(&t, Some(since)), Some("it has no worktree"));
+        t.worktree_path = Some("/w".into());
         st.settings.write().unwrap().autonomous_handoffs = false;
         sync_enabled(&st);
         st.settings.write().unwrap().autonomous_handoffs = true;

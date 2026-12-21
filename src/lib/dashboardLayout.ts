@@ -38,7 +38,8 @@ export function columns(tasks: DashTask[]): Map<string, number> {
 // Active work first in each column, then by number.
 const ORDER: Record<DashStage, number> = {
   needs_you: 0, correcting: 1, running: 2, reviewing: 3, in_review: 4, ready: 5, awaiting_review: 6,
-  blocked: 7, verified: 8, reviewed: 9, failed: 10, limited: 11, stopped: 12, done: 13,
+  blocked: 7, verified: 8, reviewed: 9, review_failed: 10, unreviewed: 11, failed: 12, limited: 13, stopped: 14,
+  finished: 15, done: 16,
 };
 
 export function layout(d: Pick<OrchestrationDashboard, "tasks" | "edges">): Layout {
@@ -84,12 +85,14 @@ export const STAGE_LABEL: Record<DashStage, string> = {
   needs_you: "Needs you", awaiting_review: "Awaiting review", in_review: "In review",
   correcting: "Correcting after review", verified: "Review passed", reviewed: "Review submitted",
   done: "Done", failed: "Failed", stopped: "Stopped", limited: "Usage limit",
+  unreviewed: "Finished, not reviewed", finished: "Finished", review_failed: "Failed review, not being corrected",
 };
 
 export const STAGE_TONE: Record<DashStage, "work" | "ok" | "warn" | "bad" | "idle" | "done"> = {
   blocked: "idle", ready: "warn", running: "work", reviewing: "work", needs_you: "warn",
   awaiting_review: "idle", in_review: "work", correcting: "bad", verified: "ok", reviewed: "ok",
   done: "done", failed: "bad", stopped: "done", limited: "warn",
+  unreviewed: "idle", finished: "done", review_failed: "warn",
 };
 
 export function ago(ms: number | null | undefined): string {

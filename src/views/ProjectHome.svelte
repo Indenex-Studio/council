@@ -6,7 +6,7 @@
   import Markdown from "../lib/Markdown.svelte";
 
   let { project }: { project: Project } = $props();
-  const threads = $derived(projects.threads[project.id] ?? []);
+  const threads = $derived(projects.listed(project.id));
 </script>
 
 <div class="page">

@@ -7,7 +7,7 @@ export function mockDashboard(now: number): OrchestrationDashboard {
     id: `w${n}`, number: n, title, status, stage, backend: n % 3 === 0 ? "codex" : "claude", model: null, cloud: false,
     task_kind: null, priority: null, review_of: null, dependencies: [], blocked_by: [], reviewers: [], queue_phase: null,
     attempts: 0, started_at: now - 20 * m, updated_at: now - 2 * m, last_activity: null, error: null, branch: `claude/w${n}`,
-    pr_url: null, latest_review: null, reviews_passed: 0, reviews_failed: 0, ready_since: null, ...extra,
+    pr_url: null, latest_review: null, reviews_passed: 0, reviews_failed: 0, ready_since: null, archived: false, untracked: null, ...extra,
   });
   const tasks: DashTask[] = [
     t(1, "Schema for task leases", "done", "done", { reviews_passed: 1, updated_at: now - 30 * m }),
@@ -23,13 +23,16 @@ export function mockDashboard(now: number): OrchestrationDashboard {
     t(7, "Review: completion", "reviewing", "working", { review_of: "w2", task_kind: "review", backend: "codex" }),
     t(8, "Review: retries", "reviewed", "idle", { review_of: "w4", task_kind: "review", backend: "codex" }),
     t(9, "End-to-end harness", "needs_you", "waiting_for_you", { last_activity: "Approve: npm ci" }),
+    t(10, "Scoped permission profiles", "unreviewed", "idle", { updated_at: now - 40 * 60 * m, untracked: "it started before automatic handoffs were on" }),
+    t(11, "Research: queue design", "finished", "idle", { updated_at: now - 30 * 60 * m, untracked: "read-only tasks are not reviewed" }),
+    t(12, "Old launch", "failed", "failed", { archived: true, error: "No cloud task ID received." }),
   ];
   return {
     project_id: "p1", generated_at: now, auto_approve: "all",
     summary: {
-      total: tasks.length, stages: tasks.reduce((a, x) => ({ ...a, [x.stage]: (a[x.stage] ?? 0) + 1 }), {} as Record<string, number>),
+      total: tasks.length - 1, stages: tasks.filter((x) => !x.archived).reduce((a, x) => ({ ...a, [x.stage]: (a[x.stage] ?? 0) + 1 }), {} as Record<string, number>),
       running: 3, local_running_all: 3, max_workers: 4, free_slots: 1, idle_ready: 1, oldest_ready_ms: 3 * m,
-      reviews_passed: 2, reviews_failed: 1, awaiting_correction: 1, retries: 1,
+      reviews_passed: 2, reviews_failed: 1, awaiting_correction: 1, retries: 1, archived: 1,
     },
     tasks,
     edges: [

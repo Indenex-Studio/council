@@ -1847,12 +1847,15 @@ pub struct WorkerRow {
     pub project_name: String,
     pub account_name: String,
     pub running: bool,
+    /// Hidden from the board and the thread list (see `orchestration::archive`).
+    pub archived: bool,
 }
 
 pub async fn workers(st: &AppState) -> Result<Vec<WorkerRow>> {
     let projects = st.store.projects()?;
     let accounts = st.store.accounts()?;
     let threads = st.store.threads(None)?;
+    let archived = crate::orchestration::archive::archived(&st.store.conn(), None)?;
     let running = st.workers.lock().await;
     Ok(threads
         .into_iter()
@@ -1861,6 +1864,7 @@ pub async fn workers(st: &AppState) -> Result<Vec<WorkerRow>> {
             project_name: projects.iter().find(|p| p.id == t.project_id).map(|p| p.name.clone()).unwrap_or_default(),
             account_name: accounts.iter().find(|a| Some(&a.id) == t.account_id.as_ref()).map(|a| a.name.clone()).unwrap_or_else(|| "removed account".into()),
             running: running.get(&t.id).is_some_and(|entry| entry.check_generation(t.generation).is_ok()),
+            archived: archived.contains(&t.id),
             thread: t,
         })
         .collect())
