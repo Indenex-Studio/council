@@ -1,5 +1,5 @@
 {
-  "schema": "council-test-report/2",
+  "schema": "council-test-report/3",
   "task": "T430",
   "issue": "Hearthwood #5813",
   "kind": "test-only independent execution of delivered regressions",
@@ -16,8 +16,15 @@
     "execution_failures": 0,
     "unavailable_tooling": 4,
     "verdict": null,
-    "note": "No test binary was built, so there is no pass/fail result for any commit. Three attempts per delivery (Cargo offline, rustc, rustc with an explicit serde_json extern) all stopped before compiling any test, and a machine-wide probe found no cached or compiled copy of the pinned dependency. No defects were found or ruled out.",
-    "attempts_per_delivery": 3
+    "note": "No test binary was built, so there is no pass/fail result for any commit. Three attempts per delivery (Cargo offline, rustc, rustc with an explicit serde_json extern) all stopped before compiling any test, and a machine-wide probe found no cached or compiled copy of the pinned dependency. No runtime defect was found or ruled out. One coverage defect in a delivered test (T372-D1) was found by source review.",
+    "attempts_per_delivery": 3,
+    "defects_found": {
+      "module_under_test": 0,
+      "delivered_tests": 1,
+      "ids": [
+        "T372-D1"
+      ]
+    }
   },
   "outcome_vocabulary": {
     "verified_pass": "test binary ran and tests passed",
@@ -160,7 +167,8 @@
         "execution_failures": 0,
         "verified_passes": 0,
         "blocked_by": "serde_json 1.0.157 absent as source, packaged crate and compiled library"
-      }
+      },
+      "defects": []
     },
     {
       "task": "T372",
@@ -233,7 +241,24 @@
         "execution_failures": 0,
         "verified_passes": 0,
         "blocked_by": "serde_json 1.0.157 absent as source, packaged crate and compiled library"
-      }
+      },
+      "defects": [
+        {
+          "id": "T372-D1",
+          "kind": "test_coverage_defect",
+          "severity": "weakens the regression; not a failure of the module under test",
+          "found_by": "source review of the delivered file at the pinned commit; not confirmed by execution",
+          "location": {
+            "path": "scripts/verification/regressions/impact_12.rs",
+            "lines": "157-166",
+            "test": "impact_12_unowned_change_forces_conservative_full_fallback_in_any_order"
+          },
+          "description": "The expected value is taken from the implementation's own output for one ordering and then compared with its output for the other orderings, so the test checks order-consistency only. It never asserts fallback == true, never compares affected with roots or with a pinned list of every root, and its last assertion only requires the affected count to be at least that of the owned change alone.",
+          "consequence": "An implementation that silently discards the unowned path (docs/readme.md) and reports only the owned root would pass in every ordering, contrary to the test's name and comment.",
+          "contrast": "The other tests in the same file go through assert_invariant, which pins the expected roots and, on fallback, asserts empty edges and affected == roots.",
+          "suggested_correction": "Assert fallback == true and affected == roots against a pinned full root list for this case, for example by routing it through assert_invariant with fallback set. Not applied: the delivered branch was not modified."
+        }
+      ]
     },
     {
       "task": "T377",
@@ -306,7 +331,8 @@
         "execution_failures": 0,
         "verified_passes": 0,
         "blocked_by": "serde_json 1.0.157 absent as source, packaged crate and compiled library"
-      }
+      },
+      "defects": []
     },
     {
       "task": "T378",
@@ -386,7 +412,8 @@
         "execution_failures": 0,
         "verified_passes": 0,
         "blocked_by": "serde_json 1.0.157 absent as source, packaged crate and compiled library"
-      }
+      },
+      "defects": []
     }
   ],
   "gaps": [
@@ -413,9 +440,9 @@
     "production_or_ci_files_changed": false
   },
   "revision": {
-    "number": 2,
-    "supersedes_report_commit": "7264285b4ffd181ce68a89a71205657a7c5cecf0",
-    "changes": "Added a machine-wide probe for cached or compiled pinned dependencies and a third run attempt per delivery (rustc with an explicit serde_json extern). Earlier run records are kept unchanged."
+    "number": 3,
+    "supersedes_report_commit": "85a3c72a54a171d66436c9945e601b8a34e4f5f6",
+    "changes": "Documented a coverage defect in the T372 delivery found by source review. Run records are unchanged; execution is still blocked."
   },
   "dependency_availability_probe": {
     "question": "Is serde_json 1.0.157 or any of its lockfile dependencies (itoa, memchr, serde, serde_core, zmij) available offline as source, packaged crate or compiled library?",
