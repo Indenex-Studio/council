@@ -1,5 +1,5 @@
 {
-  "schema": "council-pilot/frontend-evidence/5",
+  "schema": "council-pilot/frontend-evidence/6",
   "observation_only": true,
   "authority": "none",
   "date": "2026-12-21",
@@ -178,6 +178,33 @@
         "classification": "unavailable",
         "counts": null
       }
+    ],
+    "rerun_after_consistency_correction": [
+      {
+        "argv": [
+          "npm",
+          "test"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.24,
+        "last_output_line": "sh: 1: vitest: not found",
+        "classification": "unavailable",
+        "counts": null
+      },
+      {
+        "argv": [
+          "npm",
+          "run",
+          "check"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.12,
+        "last_output_line": "sh: 1: svelte-check: not found",
+        "classification": "unavailable",
+        "counts": null
+      }
     ]
   },
   "historical_failure_search": {
@@ -307,7 +334,25 @@
         "@tsconfig/svelte",
         "@sveltejs/vite-plugin-svelte"
       ],
-      "compared_package_count": 8
+      "compared_package_count": 8,
+      "report_consistency": {
+        "when": "Before any classification. A report that fails any check is not usable: the command is uncertain, the case inconclusive and the exit status 3, even when the injected failure's file, title and message all match.",
+        "svelte_check": [
+          "exactly one START line, first; exactly one COMPLETED line, last; only ERROR and WARNING lines between; time stamps never go back",
+          "ERRORS equals the ERROR lines printed and WARNINGS the WARNING lines printed",
+          "FILES_WITH_PROBLEMS equals the number of distinct files named by those lines",
+          "FILES (checked) is not smaller than FILES_WITH_PROBLEMS; a report of zero files checked is never a pass"
+        ],
+        "vitest": [
+          "required: numTotalTestSuites, numPassedTestSuites, numFailedTestSuites, numPendingTestSuites, numTotalTests, numPassedTests, numFailedTests, numPendingTests, numTodoTests (non-negative integers), success (boolean), testResults (list); per file name, status, assertionResults; per assertion status, title, fullName, ancestorTitles, failureMessages",
+          "supported statuses: files passed or failed; assertions passed, failed, pending, skipped, todo. Anything else is rejected",
+          "numPassedTests, numFailedTests and numTodoTests equal the assertions with that status; numPendingTests equals pending plus skipped; numTotalTests equals all assertions",
+          "a suite is a file or a describe block: numFailedTestSuites equals the files and blocks holding a failed assertion; passed + failed + pending suites equal numTotalTestSuites, which is not smaller than the files and blocks seen",
+          "a file is failed exactly when one of its assertions is; failure messages are present exactly on failed assertions; no file name twice; success is true exactly when nothing failed",
+          "a run with zero tests is never a pass"
+        ],
+        "valid_semantics_kept": "Skipped, todo and pending tests in a consistent report are counted and do not fail the run (positive control 'skips_always')."
+      }
     },
     "report": {
       "schema": "council-pilot/frontend-cases/2",
@@ -320,41 +365,41 @@
           "case": "baseline",
           "detector": null,
           "commands": [],
-          "setup_seconds": 0.114,
+          "setup_seconds": 0.117,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.008,
+          "cleanup_seconds": 0.011,
           "cleaned_up": true,
-          "total_seconds": 0.122
+          "total_seconds": 0.128
         },
         {
           "case": "ts_error",
           "detector": "check",
           "commands": [],
-          "setup_seconds": 0.115,
+          "setup_seconds": 0.111,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.011,
+          "cleanup_seconds": 0.008,
           "cleaned_up": true,
-          "total_seconds": 0.126
+          "total_seconds": 0.119
         },
         {
           "case": "test_failure",
           "detector": "test",
           "commands": [],
-          "setup_seconds": 0.109,
+          "setup_seconds": 0.115,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.009,
+          "cleanup_seconds": 0.008,
           "cleaned_up": true,
-          "total_seconds": 0.118
+          "total_seconds": 0.123
         }
       ],
       "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
       "summary": {
         "unavailable": 3
       },
-      "total_seconds": 0.37,
+      "total_seconds": 0.375,
       "exit_status": 3
     }
   },
@@ -374,29 +419,54 @@
       {
         "user": "root (the cloud container's default)",
         "exit_code": 0,
-        "tests_run": 27,
+        "tests_run": 32,
         "failures": 0,
         "errors": 0,
         "skipped": 1,
-        "wall_seconds": 21.1,
+        "wall_seconds": 48.1,
         "skipped_test": "cleanup failure from a read-only scratch folder: file permissions do not bind the superuser"
       },
       {
         "user": "unprivileged (setpriv to uid 65534, copies of the two Python files in a throwaway folder)",
         "exit_code": 0,
-        "tests_run": 27,
+        "tests_run": 32,
         "failures": 0,
         "errors": 0,
         "skipped": 0,
-        "wall_seconds": 20.6
+        "wall_seconds": 47.9
       }
     ],
     "fixtures": "A tiny temporary git repository and stand-in vitest/svelte-check tools written in Python that produce the structured results and misbehave on request; no Node.js package or network is used.",
     "actual_outcomes_by_fixture": {
-      "note": "Each row is one real run of the helper with both stand-in tools in that mode (root user): verdicts for baseline, ts_error, test_failure; the helper's exit status; whether every case cleaned up.",
+      "note": "Each row is one real run of the helper (root user) with the named stand-in tool(s) in that mode: verdicts for baseline, ts_error, test_failure; the helper's exit status; cleanup. 'set:FIELD=VALUE' and 'del:FIELD' change one field of the otherwise valid positive-control report in injected runs only, so the case of the tool concerned must be inconclusive while the other tool's case is still caught; '_always' variants also affect the baseline. For svelte-check the fields are those of its COMPLETED line (problems = FILES_WITH_PROBLEMS).",
+      "totals": {
+        "runs": 103,
+        "runs_with_exit_status_0": 4,
+        "exit_status_0_modes": [
+          "ok",
+          "blank100k_always",
+          "cache_always",
+          "skips_always"
+        ],
+        "single_field_or_order_mutations": 69,
+        "mutations_classified_caught_in_their_own_case": 0,
+        "mutations_with_exit_status_3": 69,
+        "runs_with_leftover_folders": 0
+      },
+      "named": {
+        "ok": "positive control: quiet tools, exact injected failures",
+        "blank100k_always": "positive control: 100 kB of spaces and of tabs on both streams",
+        "cache_always": "positive control: read-only cache folder left in the snapshot's node_modules",
+        "skips_always": "positive control: consistent report with a describe block and skipped, todo and pending tests",
+        "samefile": "control: two findings in one file (consistent); the injected type error is then no longer the only change"
+      },
+      "highlighted": {
+        "zero files checked, files affected": "svelte-check set:files=0",
+        "99 pending tests in a report listing none pending": "vitest set:numPendingTests=99 (and a two-test report in test_reports_reconcile_in_isolation)"
+      },
       "rows": [
         {
-          "fixture": "positive control: quiet tools, exact injected failures",
+          "tools_in_mode": "both",
           "mode": "ok",
           "verdicts": [
             "clean",
@@ -408,7 +478,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "positive control: 100 kB of spaces and of tabs on both streams",
+          "tools_in_mode": "both",
           "mode": "blank100k_always",
           "verdicts": [
             "clean",
@@ -420,7 +490,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "positive control: tools leave a read-only cache folder in the snapshot's node_modules",
+          "tools_in_mode": "both",
           "mode": "cache_always",
           "verdicts": [
             "clean",
@@ -432,7 +502,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "assertion reads 'expected 2 to be 30'; diagnostic at 1:140",
+          "tools_in_mode": "both",
           "mode": "be30",
           "verdicts": [
             "clean",
@@ -444,7 +514,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "expected text inside a longer message",
+          "tools_in_mode": "both",
           "mode": "longer",
           "verdicts": [
             "clean",
@@ -456,7 +526,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "failure under another test title / file name",
+          "tools_in_mode": "both",
           "mode": "renamed",
           "verdicts": [
             "clean",
@@ -468,7 +538,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "unknown extra structured failure beside the expected one",
+          "tools_in_mode": "both",
           "mode": "extra_diag",
           "verdicts": [
             "clean",
@@ -480,7 +550,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "unknown extra output line beside valid results",
+          "tools_in_mode": "both",
           "mode": "extra_text",
           "verdicts": [
             "clean",
@@ -492,7 +562,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "EACCES on stderr beside valid results, injected runs only",
+          "tools_in_mode": "both",
           "mode": "eacces",
           "verdicts": [
             "clean",
@@ -504,7 +574,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "EACCES on stderr in every run, baseline exits 0",
+          "tools_in_mode": "both",
           "mode": "eacces_always",
           "verdicts": [
             "inconclusive",
@@ -516,7 +586,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "ENOSPC on stderr beside valid results, injected runs only",
+          "tools_in_mode": "both",
           "mode": "enospc",
           "verdicts": [
             "clean",
@@ -528,7 +598,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "ENOSPC on stderr in every run, baseline exits 0",
+          "tools_in_mode": "both",
           "mode": "enospc_always",
           "verdicts": [
             "inconclusive",
@@ -540,7 +610,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "unhandled worker error on stderr before the results",
+          "tools_in_mode": "both",
           "mode": "worker",
           "verdicts": [
             "clean",
@@ -552,7 +622,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "unhandled worker error on stderr after the results",
+          "tools_in_mode": "both",
           "mode": "late_worker",
           "verdicts": [
             "clean",
@@ -564,7 +634,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "a test file / the check failing outside any assertion or diagnostic",
+          "tools_in_mode": "both",
           "mode": "file_error",
           "verdicts": [
             "clean",
@@ -576,7 +646,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "valid results, then more than 1 MiB on stderr",
+          "tools_in_mode": "both",
           "mode": "flood",
           "verdicts": [
             "clean",
@@ -588,7 +658,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "passing baseline with more than 1 MiB on stderr",
+          "tools_in_mode": "both",
           "mode": "flood_always",
           "verdicts": [
             "inconclusive",
@@ -600,7 +670,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "the expected line behind 100 kB of leading spaces",
+          "tools_in_mode": "both",
           "mode": "padded",
           "verdicts": [
             "clean",
@@ -612,7 +682,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "exit 1 with no structured result",
+          "tools_in_mode": "both",
           "mode": "noresult",
           "verdicts": [
             "clean",
@@ -624,7 +694,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "malformed structured result",
+          "tools_in_mode": "both",
           "mode": "badjson",
           "verdicts": [
             "clean",
@@ -636,7 +706,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "result whose counts contradict its content",
+          "tools_in_mode": "both",
           "mode": "inconsistent",
           "verdicts": [
             "clean",
@@ -648,7 +718,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "test run that ran no tests",
+          "tools_in_mode": "both",
           "mode": "empty_always",
           "verdicts": [
             "inconclusive",
@@ -660,7 +730,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "startup failure: message on stderr, exit 1, no result",
+          "tools_in_mode": "both",
           "mode": "startup",
           "verdicts": [
             "inconclusive",
@@ -672,7 +742,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "crash with exit 134",
+          "tools_in_mode": "both",
           "mode": "abort",
           "verdicts": [
             "inconclusive",
@@ -684,7 +754,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "missing package reported by the tools, injected runs only",
+          "tools_in_mode": "both",
           "mode": "missing",
           "verdicts": [
             "clean",
@@ -696,7 +766,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "missing package reported by the tools in every run",
+          "tools_in_mode": "both",
           "mode": "missing_always",
           "verdicts": [
             "unavailable",
@@ -708,31 +778,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "svelte-check reports @tsconfig/svelte/tsconfig.json not found, injected run only",
-          "mode": "tsconfig",
-          "verdicts": [
-            "clean",
-            "unavailable",
-            "caught"
-          ],
-          "exit_status": 3,
-          "all_cleaned_up": true,
-          "leftover_folders": 0
-        },
-        {
-          "fixture": "svelte-check reports @tsconfig/svelte/tsconfig.json not found in every run",
-          "mode": "tsconfig_always",
-          "verdicts": [
-            "unavailable",
-            "unavailable",
-            "unavailable"
-          ],
-          "exit_status": 3,
-          "all_cleaned_up": true,
-          "leftover_folders": 0
-        },
-        {
-          "fixture": "baseline already has one failing test and one type error",
+          "tools_in_mode": "both",
           "mode": "red",
           "verdicts": [
             "failing",
@@ -744,7 +790,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "tools exit 0 despite the injection",
+          "tools_in_mode": "both",
           "mode": "blind",
           "verdicts": [
             "clean",
@@ -756,7 +802,7 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "the other command crashes only while a defect is injected",
+          "tools_in_mode": "both",
           "mode": "companion_abort",
           "verdicts": [
             "clean",
@@ -768,10 +814,886 @@
           "leftover_folders": 0
         },
         {
-          "fixture": "the other command fails only while a defect is injected",
+          "tools_in_mode": "both",
           "mode": "companion_red",
           "verdicts": [
             "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "skips_always",
+          "verdicts": [
+            "clean",
+            "caught",
+            "caught"
+          ],
+          "exit_status": 0,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numTotalTests=7",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numTotalTests=0",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numPassedTests=4",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numPassedTests=6",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numFailedTests=2",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numFailedTests=0",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numPendingTests=99",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numPendingTests=1",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numTodoTests=1",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numTotalTestSuites=0",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numTotalTestSuites=4",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numTotalTestSuites=2",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numPassedTestSuites=3",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numPassedTestSuites=0",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numFailedTestSuites=0",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numFailedTestSuites=2",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numPendingTestSuites=1",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:success=true",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:filestatus=\"passed\"",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:filestatus=\"skipped\"",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:laststatus=\"disabled\"",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:laststatus=\"skipped\"",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numTotalTests=\"6\"",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numTotalTests=6.0",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numTotalTests=true",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numTodoTests=-1",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:numPendingTests=null",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:success=1",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:testResults={}",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:last.failureMessages=[]",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:last.failureMessages=\"x\"",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:last.ancestorTitles=\"\"",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set:last.title=7",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:numTotalTestSuites",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:numPassedTestSuites",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:numFailedTestSuites",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:numPendingTestSuites",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:numTotalTests",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:numPassedTests",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:numFailedTests",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:numPendingTests",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:numTodoTests",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:success",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:testResults",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:last.status",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:last.title",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:last.ancestorTitles",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:last.failureMessages",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del:last.fullName",
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set_always:numPendingTests=99",
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "del_always:numTodoTests",
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "set_always:numTotalTestSuites=0",
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "set:files=0",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "set:files=1",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "set:errors=0",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "set:errors=2",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "set:warnings=0",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "set:warnings=5",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "set:problems=0",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "set:problems=1",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "set:problems=9",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "nostart",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "twostart",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "latestart",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "twocompleted",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "aftercompleted",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "backwards",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "samefile",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "tsconfig",
+          "verdicts": [
+            "clean",
+            "unavailable",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "tsconfig_always",
+          "verdicts": [
+            "unavailable",
+            "unavailable",
+            "unavailable"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "set_always:files=0",
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "nostart_always",
+          "verdicts": [
+            "inconclusive",
             "inconclusive",
             "inconclusive"
           ],
@@ -789,12 +1711,13 @@
       "cleanup of a folder holding read-only folders and links to outside: removed; the outside folder, its file and its mode unchanged; a replaced work folder is not touched",
       "parsing past the time budget: timeout; a megabyte of blank lines and very long lines parsed in under a second",
       "samples of unexplained output carry no local paths",
-      "links at or above the injection path, absolute links in the archive, tracked node_modules, unknown npm script, missing tool, version mismatch, absent pinned package, missing tsconfig base package, bad commit ids"
+      "links at or above the injection path, absolute links in the archive, tracked node_modules, unknown npm script, missing tool, version mismatch, absent pinned package, missing tsconfig base package, bad commit ids",
+      "two-test report with numPendingTests 99, with and without a matching total, and other single contradictions, rejected by the parser directly; svelte-check lines missing, reordered or with zero files checked rejected directly"
     ]
   },
   "limitations": [
     "No real vitest or svelte-check run is recorded: permitted dependencies are absent, so there are no pass/fail counts or tool wall times for Council's front end in this evidence.",
-    "Runtime gap: the structured formats are implemented from the tools' documented formats and exercised only with stand-ins. Not confirmed against vitest 5.1.2 or svelte-check 4.8.1: the JSON report's field names and per-file message, whether vitest prints anything besides the 'JSON report written to' line, svelte-check's machine line layout and its 1:14 position, and whether real runs keep both streams otherwise silent (compiler or plugin warnings on stderr would make a real run inconclusive). Any difference shows as inconclusive with a sample of the unexplained lines, never as caught.",
+    "Runtime gap: the structured formats and the consistency rules are implemented from the tools' documented formats and exercised only with stand-ins. Not confirmed against vitest 5.1.2 or svelte-check 4.8.1: the JSON report's field names, its status words and per-file message, how it counts pending, todo and suites (in particular that a failed suite is exactly a file or describe block holding a failed test, and that empty describe blocks only ever raise the suite total), whether vitest prints anything besides the 'JSON report written to' line, svelte-check's machine line layout, its 1:14 position, that FILES_WITH_PROBLEMS counts distinct files named and never exceeds FILES, and whether real runs keep both streams otherwise silent. Any difference shows as inconclusive with exit status 3, never as caught.",
     "Runtime gap: giving the tools an owned node_modules folder of links, instead of one link to the whole folder, is untested with the real tools.",
     "The helper adds reporter arguments to the two recognised npm scripts and runs the tools directly (node plus the package's declared bin) instead of invoking npm; any other script text is reported unavailable.",
     "A tool reporting a missing module is always unavailable, so a commit whose own code imports something that does not exist would also read as unavailable rather than failing.",
