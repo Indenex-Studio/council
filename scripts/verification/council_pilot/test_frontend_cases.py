@@ -38,7 +38,12 @@ if hit and mode == "nocounts":  # the expected lines, without a summary to confi
     print(" FAIL  " + bad + " > council_pilot_injected failure\\nAssertionError: expected 2 to be 3")
     print(bad + ":1:14\\nError: Type 'string' is not assignable to type 'number'.")
     sys.exit(1)
-fail = hit or mode == "red"
+other = "src/lib/council_pilot_injected" + (".ts" if tool == "vitest" else ".test.ts")
+if mode == "companion_abort" and pathlib.Path(other).exists():  # dies in the other tool's case
+    print("FATAL ERROR: heap out of memory"); sys.exit(134)
+if mode == "companion_red" and pathlib.Path(other).exists():
+    fail = True
+fail = hit or mode == "red" or globals().get("fail", False)
 more = 2 if hit and mode == "extra" else int(fail)  # "extra": a second, unrelated failure
 if tool == "vitest":
     if hit: print(" FAIL  " + bad + " > council_pilot_injected failure")
@@ -47,6 +52,9 @@ if tool == "vitest":
     extra = (str(more) + " failed | ") if fail else ""
     print(" Test Files  " + extra + "2 passed (" + str(2 + more) + ")")
     print("      Tests  " + extra + "5 passed (" + str(5 + more) + ")")
+    if hit and mode == "unhandled":  # the expected failure plus a worker error
+        print("     Errors  1 error")
+        print("Unhandled Rejection: Error: Worker exited unexpectedly")
 else:
     if hit: print(str(pathlib.Path.cwd() / bad) + ":1:14")
     if hit: print("Error: Type 'string' is not assignable to type 'number'.")
@@ -140,10 +148,9 @@ class FrontendCases(unittest.TestCase):
     def test_missing_tool_and_wrong_version_are_unavailable(self):
         (self.modules / "svelte-check/cli.py").unlink()
         report, cases = self.run_cases()
-        self.assertEqual(report["summary"], {"unavailable": 2, "caught": 1})
-        self.assertEqual(cases["ts_error"]["verdict"], "unavailable")
+        self.assertEqual(report["summary"], {"unavailable": 3})  # no case without both commands
         self.assertEqual(self.command(cases["ts_error"], "check")["reason"], "tool_missing:svelte-check")
-        self.assertEqual(cases["test_failure"]["verdict"], "caught")
+        self.assertEqual(self.command(cases["test_failure"], "test")["exit_code"], 1)
         (self.modules / "vitest/package.json").write_text(
             json.dumps({"version": "0.0.1", "bin": {"vitest": "./cli.py"}}))
         report, cases = self.run_cases()
@@ -186,12 +193,58 @@ class FrontendCases(unittest.TestCase):
                 self.assertTrue(run["mentions_injection"], mode)
                 self.assertEqual(run["expected_failure_seen"], mode != "ambiguous", mode)
 
+    def test_companion_command_must_still_pass(self):
+        # vitest breaks only while the TypeScript error is injected (and the other way round).
+        for mode, status in (("companion_abort", "tool_error"), ("companion_red", "failed")):
+            for tool, case, name in (("vitest", "ts_error", "test"),
+                                     ("svelte-check", "test_failure", "check")):
+                self.mode(**{tool: mode})
+                report, cases = self.run_cases()
+                self.assertEqual(self.command(cases[case], name)["status"], status)
+                self.assertEqual(self.command(cases[case], cases[case]["detector"])["exit_code"], 1)
+                self.assertEqual(cases[case]["verdict"], "inconclusive", (mode, tool))
+                self.assertEqual(report["summary"], {"clean": 1, "caught": 1, "inconclusive": 1})
+                self.assertEqual(report["exit_status"], 3)
+
+    def test_extra_tool_error_beside_the_expected_failure_is_inconclusive(self):
+        self.mode(vitest="unhandled")
+        report, cases = self.run_cases()
+        run = self.command(cases["test_failure"], "test")
+        self.assertTrue(run["expected_failure_seen"] and run["tool_error_seen"])
+        self.assertEqual(run["counts"]["tests"]["failed"], 1)
+        self.assertEqual(cases["test_failure"]["verdict"], "inconclusive")
+        self.assertEqual((report["summary"], report["exit_status"]),
+                         ({"clean": 1, "caught": 1, "inconclusive": 1}, 3))
+
+    def test_injection_never_follows_links_out_of_the_snapshot(self):
+        link = self.repo / "src/lib/council_pilot_injected.ts"
+        link.symlink_to(str(self.root / "deps/leak.ts"))  # absolute: the snapshot is refused
+        self.commit = self.save()
+        report, cases = self.run_cases()
+        self.assertEqual(report["summary"], {"unavailable": 3})
+        self.assertEqual(cases["baseline"]["reason"], "snapshot_unsafe")
+        link.unlink()
+        link.symlink_to("../../node_modules/leak.ts")  # dangling, into the borrowed dependencies
+        self.commit = self.save()
+        report, cases = self.run_cases()
+        self.assertEqual(cases["ts_error"]["reason"], "injection_target_unusable")
+        self.assertEqual(report["summary"], {"clean": 1, "unavailable": 1, "caught": 1})
+        git(self.repo, "rm", "-rq", "src/lib")
+        (self.repo / "src").mkdir(exist_ok=True)
+        (self.repo / "src/lib").symlink_to("../node_modules/vitest", target_is_directory=True)
+        self.commit = self.save()
+        report, cases = self.run_cases()
+        for case in ("ts_error", "test_failure"):
+            self.assertEqual(cases[case]["reason"], "injection_target_unusable")
+        leaked = [p for p in (self.root / "deps").rglob("*") if "leak" in p.name or fc.MARKER in p.name]
+        self.assertEqual(leaked, [])
+
     def test_missing_module_in_the_baseline_is_unavailable(self):
         (self.modules / "vitest/cli.py").write_text(
             "import sys; print(\"Error: Cannot find module 'vite'\"); sys.exit(1)\n")
         report, cases = self.run_cases()
         self.assertEqual(self.command(cases["baseline"], "test")["reason"], "dependency_missing")
-        self.assertEqual(report["summary"], {"unavailable": 2, "caught": 1})
+        self.assertEqual(report["summary"], {"unavailable": 3})
         self.assertEqual(cases["test_failure"]["verdict"], "unavailable")
 
     def test_undetected_injection_is_missed(self):
@@ -214,7 +267,7 @@ class FrontendCases(unittest.TestCase):
         report, cases = self.run_cases()
         self.assertEqual(self.command(cases["baseline"], "test"),
                          {"name": "test", "status": "unavailable", "reason": "script_not_recognized"})
-        self.assertEqual(report["summary"], {"unavailable": 2, "caught": 1})
+        self.assertEqual(report["summary"], {"unavailable": 3})
 
     def test_existing_injection_path_and_tracked_node_modules_refused(self):
         (self.repo / "src/lib/council_pilot_injected.ts").write_text("export {};\n")

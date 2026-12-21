@@ -9,8 +9,10 @@ It never installs or downloads anything, never runs a shell or an npm lifecycle 
 never edits the repository, CI, settings or lockfiles, and its result approves or skips
 nothing. An injection counts as caught only when the tool prints the exact expected
 assertion failure or TypeScript diagnostic for the injected file and its failure counts
-move by exactly that one failure against a passing baseline. A missing dependency is
-``unavailable`` and any other failure is ``inconclusive``, never a caught defect.
+move by exactly that one failure against a passing baseline, while every other command
+of the case still passes with its baseline counts and no command reports a tool error.
+A missing dependency is ``unavailable`` and any other failure is ``inconclusive``,
+never a caught defect.
 
     python3 -IB scripts/verification/council_pilot/frontend_cases.py \
         --repo . --commit <full sha> [--node-modules DIR] [--timeout 300] [--output FILE]
@@ -72,6 +74,10 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # says nothing about the code, whatever else it prints.
 MISSING = re.compile(r"Cannot find (?:module|package)|MODULE_NOT_FOUND|Failed to resolve import"
                      r"|Failed to load url|command not found|: not found\b")
+# Output that means the tool itself went wrong, besides or instead of judging the code.
+TOOL_ERROR = re.compile(r"Unhandled (?:Error|Rejection)|unhandled errors?\b|^\s*Errors\s+\d+ errors?"
+                        r"|FATAL ERROR|Worker (?:exited|terminated)|out of memory|Segmentation fault"
+                        r"|internal error|Internal server error", re.I | re.M)
 
 
 class Unavailable(Exception):
@@ -105,8 +111,11 @@ def lay_out(repo, commit, snapshot):
     with open(archive, "wb") as out:
         if git(repo, "archive", "--format=tar", commit, stdout=out).returncode != 0:
             raise Unavailable("git_archive_failed")
-    with tarfile.open(archive) as tar:
-        tar.extractall(snapshot, filter="data")
+    try:  # The "data" filter refuses links and paths that leave the snapshot.
+        with tarfile.open(archive) as tar:
+            tar.extractall(snapshot, filter="data")
+    except (tarfile.TarError, OSError):
+        raise Unavailable("snapshot_unsafe") from None
     archive.unlink()
 
 
@@ -229,6 +238,7 @@ def run_command(name, step, node, snapshot, home, timeout, redact, expect=()):
     result["exit_code"] = code
     result["counts"] = parse_counts(name, text)
     result["mentions_injection"] = MARKER in text
+    result["tool_error_seen"] = bool(TOOL_ERROR.search(text))
     if expect:  # Every expected line of the injected failure must be printed.
         result["expected_failure_seen"] = all(re.search(p, text) for p in expect)
     result["output_tail"] = [line[:300] for line in text.splitlines() if line.strip()][-15:]
@@ -251,24 +261,35 @@ def verdict(case, commands, baseline):
     """Classify a case. Only a clean differential against the baseline counts as caught."""
     by_name = {c["name"]: c for c in commands}
     detector = CASES[case]["detector"]
+    states = {c["status"] for c in commands}
+    noisy = any(c.get("tool_error_seen") for c in commands)
     if detector is None:
-        states = {c["status"] for c in commands}
-        if states == {"passed"}:
-            return "clean"
         if "unavailable" in states:
             return "unavailable"
+        if noisy:
+            return "inconclusive"
+        if states == {"passed"}:
+            return "clean"
         if states <= {"passed", "failed"} and all(
                 c["counts"] is not None for c in commands if c["status"] == "failed"):
             return "failing"
         return "inconclusive"
-    run = by_name[detector]
-    before = baseline.get(detector) if baseline else None
-    if run["status"] == "unavailable" or (before or {}).get("status") == "unavailable":
+    baseline = baseline or {}
+    if "unavailable" in states or any(c["status"] == "unavailable" for c in baseline.values()):
         return "unavailable"
-    if before is None or before["status"] != "passed":
-        return "inconclusive"  # Without a passing baseline a failure proves nothing.
+    # Every command of the case must have a passing, quiet baseline to compare with.
+    if noisy or set(baseline) != set(by_name) or any(
+            c["status"] != "passed" or c.get("tool_error_seen") or c["counts"] is None
+            for c in baseline.values()):
+        return "inconclusive"
+    # The other commands must still pass exactly as they did on the baseline.
+    for name, run in by_name.items():
+        if name != detector and (run["status"] != "passed"
+                                 or run["counts"] != baseline[name]["counts"]):
+            return "inconclusive"
+    run, before = by_name[detector], baseline[detector]
     if run["status"] == "passed":
-        return "missed"
+        return "missed" if run["counts"] == before["counts"] else "inconclusive"
     if (run["status"] == "failed" and run.get("expected_failure_seen")
             and one_new_failure(detector, before["counts"], run["counts"])):
         return "caught"
@@ -287,6 +308,25 @@ def one_new_failure(name, before, after):
                and after[k]["skipped"] == before[k]["skipped"]
                and None not in (before[k]["total"], after[k]["total"])
                and after[k]["total"] == before[k]["total"] + 1 for k in ("files", "tests"))
+
+
+def write_injection(snapshot, relative, content):
+    """Create the injected file as a new regular file that really is inside the snapshot."""
+    target = snapshot / relative
+    folder = snapshot
+    for part in Path(relative).parts[:-1]:  # No link on the way: it could lead outside.
+        folder = folder / part
+        if folder.is_symlink() or not folder.is_dir():
+            raise Unavailable("injection_target_unusable")
+    if (os.path.lexists(target)
+            or not target.parent.resolve().is_relative_to(snapshot.resolve())):
+        raise Unavailable("injection_target_unusable")
+    try:  # O_EXCL and O_NOFOLLOW refuse anything already there, dangling links included.
+        handle = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        raise Unavailable("injection_target_unusable") from None
+    with os.fdopen(handle, "w") as out:
+        out.write(content)
 
 
 def run_case(case, repo, commit, node, node_modules, scratch, timeout, baseline):
@@ -312,10 +352,7 @@ def run_case(case, repo, commit, node, node_modules, scratch, timeout, baseline)
             os.symlink(node_modules, snapshot / "node_modules", target_is_directory=True)
             inject = CASES[case]["inject"]
             if inject:
-                target = snapshot / inject[0]
-                if target.exists() or not target.parent.is_dir():
-                    raise Unavailable("injection_target_unusable")
-                target.write_text(inject[1])
+                write_injection(snapshot, *inject)
                 report["injected_file"] = inject[0]
             report["setup_seconds"] = round(perf_counter() - start, 3)
             for name, step in plan.items():
