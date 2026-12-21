@@ -32,7 +32,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "dependencies": {"type":"array","items":{"type":"string"},"description":"Worker IDs in this project. Each must be marked done before dispatch."},
                 "files": {"type":"array","items":{"type":"string"},"description":"Exclusive project-relative write paths"},
                 "task_kind": {"type":"string"},
-                "review_of": {"type":"string","description":"Worker ID being reviewed. Requires local read_only."},
+                "review_of": {"type":"string","description":"Worker ID being reviewed. Requires read_only. Reviews of Codex cloud work run in the cloud; reviews of local work run locally."},
                 "risk": {"type":"string","enum":["routine","standard","low","medium","high","critical"]},
                 "complexity": {"type":"string","enum":["low","medium","high","critical"]},
                 "acceptance": {"type":"string"},
@@ -45,7 +45,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "pinned": {"type":"boolean", "description":"Pins only supplied fields. Explicit selections are always exact."},
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
-                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only requires cloud=false for reviewers; edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
+                "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers (a Codex cloud reviewer for Codex cloud work, ending with a COUNCIL_VERDICT line); edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there"},
@@ -304,6 +304,10 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
     if reviewer.id == t.id {
         bail!("A worker can't review its own branch");
     }
+    // A read-only cloud worker's branch is never reviewed or published: a cloud reviewer can push.
+    if t.profile == "read_only" && t.cloud {
+        bail!("Read-only cloud workers are never reviewed or published");
+    }
     let facts = crate::orchestration::dispatch::facts(&st.store,&reviewer.id)?;
     if facts["review_of"].as_str().is_some_and(|id| id != t.id) {
         bail!("This reviewer was assigned to another worker");
@@ -460,6 +464,16 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                         .unwrap_or(true);
                     spawn_failed(e, left_behind)
                 })?;
+                // A cloud reviewer counts only for the head it was started on (projects::autopilot).
+                if t.cloud && t.created_by == "cloud-review" {
+                    if let Some(target) = args["review_of"].as_str() {
+                        if let Ok(target) = st.store.thread(target) {
+                            if let Ok(head) = projects::current_head(st, &target).await {
+                                projects::autopilot::pin_review_head(st, &t.id, &head);
+                            }
+                        }
+                    }
+                }
                 if let Some(rest) = placement.strip_prefix("cloud: cloud first") {
                     let why = rest.trim().trim_start_matches('(').trim_end_matches(')');
                     let why = if why.is_empty() { String::new() } else { format!(" Note: {why}.") };

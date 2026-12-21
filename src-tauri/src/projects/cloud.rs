@@ -94,9 +94,14 @@ pub(crate) fn check_profile(profile: &str) -> Result<()> {
 pub const VERDICT_PREFIX: &str = "COUNCIL_VERDICT:";
 
 /// A cloud reviewer's verdict from its final message: the last `COUNCIL_VERDICT: PASS|FAIL <sha>`
-/// line. Anything else (no line, an unknown word, a short or invalid SHA) is no verdict.
+/// line, which must be the message's last non-empty line. Anything else (no line, an unknown word, a short or invalid SHA) is no verdict.
 pub fn parse_verdict(text: &str) -> Option<(bool, String)> {
-    let line = text.lines().rev().map(str::trim).find(|l| l.starts_with(VERDICT_PREFIX))?;
+    // Only the final non-empty line: quoted text above it can't flip the verdict.
+    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line.strip_prefix('`').unwrap_or(line);
+    if !line.starts_with(VERDICT_PREFIX) {
+        return None;
+    }
     let mut words = line[VERDICT_PREFIX.len()..].split_whitespace();
     let passed = match words.next()?.to_ascii_uppercase().as_str() {
         "PASS" | "PASSED" => true,

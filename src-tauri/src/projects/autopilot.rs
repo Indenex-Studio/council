@@ -525,6 +525,18 @@ pub(crate) fn take_held(st: &AppState) -> Vec<String> {
 
 /// Run one pass for a thread: a worker, or a reviewer this module started.
 pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
+    // A cloud reviewer the coordinator started can't call record_review: record its verdict once
+    // its turn is over, whether or not handoffs are on.
+    if let Ok(t) = st.store.thread(thread_id) {
+        if t.created_by != ORIGIN {
+            if let Some(target) = cloud_reviewer_target(st, &t) {
+                if let Err(e) = cloud_verdict(st, &t, &target).await {
+                    eprintln!("council: cloud review by thread {} not recorded: {e:#}", t.number);
+                }
+                return;
+            }
+        }
+    }
     if !enabled(st) {
         return;
     }
@@ -532,13 +544,6 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     let Ok(t) = st.store.thread(thread_id) else { return };
     if let Some(target) = review_target(st, &t) {
         reviewer_finished(st, sink, &t, &target).await;
-        return;
-    }
-    // A cloud reviewer the coordinator started: record its verdict once its turn is over.
-    if let Some(target) = cloud_reviewer_target(st, &t) {
-        if let Err(e) = cloud_verdict(st, &t, &target).await {
-            eprintln!("council: cloud review by thread {} not recorded: {e:#}", t.number);
-        }
         return;
     }
     if super::claude_cloud::applies(&t)
@@ -870,7 +875,11 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
                 release(st, &r.id, "", "resume");
                 return;
             };
-            let message = "Council restarted while you were reviewing. Continue the review and record your verdict with record_review.";
+            let message = if r.cloud {
+                "Council restarted while you were reviewing. Continue the review and end with `COUNCIL_VERDICT: PASS <full commit SHA>` or `COUNCIL_VERDICT: FAIL <full commit SHA>`."
+            } else {
+                "Council restarted while you were reviewing. Continue the review and record your verdict with record_review."
+            };
             if super::resume(st.clone(), sink.clone(), &r.id, Some(message.into())).await.is_ok() {
                 complete(st, &r.id, "", "resume");
             } else {
@@ -1082,9 +1091,22 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
     }
 }
 
+/// A read-only Codex cloud reviewer started by this version (never a legacy history-only thread).
+pub fn is_cloud_reviewer(t: &Thread) -> bool {
+    t.cloud && t.backend == "codex" && t.kind == "worker" && t.profile == "read_only"
+        && matches!(t.created_by.as_str(), ORIGIN | "cloud-review")
+}
+
+/// The head a coordinator's cloud reviewer was started on. Its verdict counts only for that one.
+pub fn pin_review_head(st: &AppState, reviewer: &str, head: &str) {
+    if claim(st, reviewer, head, "review-head", None).unwrap_or(false) {
+        complete(st, reviewer, head, "review-head");
+    }
+}
+
 /// The worker a cloud reviewer reviews, for a read-only Codex cloud worker with `review_of`.
 fn cloud_reviewer_target(st: &AppState, t: &Thread) -> Option<String> {
-    if !(t.cloud && t.backend == "codex" && t.kind == "worker" && t.profile == "read_only") {
+    if !is_cloud_reviewer(t) {
         return None;
     }
     crate::orchestration::dispatch::facts(&st.store, &t.id).ok()?["review_of"].as_str().map(String::from)
@@ -1097,25 +1119,28 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
     if !(r.cloud && r.status == "idle" && cloud_turn_completed(r)) {
         return Ok(());
     }
-    let items = st.store.items(target, None)?;
-    if verdicts(&items).iter().any(|v| v.by_thread == r.id) {
-        return Ok(());
-    }
     // The reviewer's newest message. An older verdict read again is harmless: each verdict for a
     // commit is recorded once.
     let Some(last) = st.store.items(&r.id, None)?.into_iter().rev().find(|i| i.kind == "assistant") else { return Ok(()) };
     let Some((passed, sha)) = super::cloud::parse_verdict(&last.text) else { return Ok(()) };
+    let items = st.store.items(target, None)?;
+    if verdicts(&items).iter().any(|v| v.by_thread == r.id && v.sha == sha) {
+        return Ok(());
+    }
     // Each answer is handled once, whatever its outcome.
     if !claim(st, &r.id, &sha, "cloud-verdict", None)? {
         return Ok(());
     }
-    // An autopilot reviewer was started for one exact commit: its verdict must name that one.
-    if r.created_by == ORIGIN {
-        let started = history(st, target)?.into_iter().find(|c| c.detail.as_deref() == Some(r.id.as_str())).map(|c| c.sha);
-        if started.as_deref().is_some_and(|s| s != sha) {
-            complete(st, &r.id, &sha, "cloud-verdict");
-            anyhow::bail!("the verdict names another commit than the one it was asked to review");
-        }
+    // A cloud reviewer was started for one exact commit, and can push: its verdict counts only for
+    // that commit (a commit it pushed itself never counts). No recorded start commit: no verdict.
+    let started = if r.created_by == ORIGIN {
+        history(st, target)?.into_iter().find(|c| c.detail.as_deref() == Some(r.id.as_str())).map(|c| c.sha)
+    } else {
+        history(st, &r.id)?.into_iter().find(|c| c.action == "review-head").map(|c| c.sha)
+    };
+    if started.as_deref() != Some(sha.as_str()) {
+        complete(st, &r.id, &sha, "cloud-verdict");
+        anyhow::bail!("the verdict names another commit than the one it was started on");
     }
     let mut t = st.store.thread(target)?;
     let summary: String = last.text.chars().take(4000).collect();
@@ -1126,8 +1151,14 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
             Ok(())
         }
         Err(e) => {
-            // Stale or refused: keep the claim so the same answer isn't retried; a new head gets a new reviewer.
-            complete(st, &r.id, &sha, "cloud-verdict");
+            // Refused (stale head, independence): keep the claim so the same answer isn't retried.
+            // A GitHub or network failure may pass later: release it for the next pass.
+            let text = format!("{e:#}");
+            if ["GitHub", "gh ", "network", "timed out", "connect"].iter().any(|w| text.contains(w)) && !text.contains("expected_sha") && !text.contains("moved") {
+                release(st, &r.id, &sha, "cloud-verdict");
+            } else {
+                complete(st, &r.id, &sha, "cloud-verdict");
+            }
             Err(e)
         }
     }
@@ -1152,6 +1183,11 @@ fn fetch_cloud_commit(repo: &Path, t: &Thread, head: &str) -> Result<String> {
 pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
     if !enabled(st) {
         disabled(st);
+        // Coordinator cloud reviews are recorded with handoffs off too.
+        let Ok(threads) = st.store.threads(None) else { return };
+        for t in threads.into_iter().filter(|t| t.status == "idle" && is_cloud_reviewer(t) && t.created_by != ORIGIN) {
+            advance(st, sink, &t.id).await;
+        }
         return;
     }
     let Ok(projects) = st.store.projects() else { return };

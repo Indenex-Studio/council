@@ -340,7 +340,7 @@ pub fn eligible_reviewer(store: &Store, t: &Thread, r: &Thread) -> Result<()> {
             && t.account_id.is_some()
             && r.account_id != t.account_id
             && r.project_id == t.project_id
-            && (!r.cloud || r.backend == "codex")
+            && (!r.cloud || crate::projects::autopilot::is_cloud_reviewer(r))
             && r.profile == "read_only"
             && matches!(r.kind.as_str(), "worker" | "reviewer")
             && store.account(account)?.kind.as_str() == r.backend,

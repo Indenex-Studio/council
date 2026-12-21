@@ -105,6 +105,13 @@ fn decide(st: &AppState, project: &Project, args: &Value, task: &Value, delegate
     if args.get("device").is_some() {
         return local("a computer was chosen for it");
     }
+    // A cloud reviewer fetches the reviewed branch from GitHub: only Codex cloud work is there.
+    if let Some(id) = args["review_of"].as_str() {
+        let target = st.store.thread(id)?;
+        if !(target.cloud && target.backend == "codex") {
+            return local("it reviews work that ran on a computer, whose branch isn't on GitHub");
+        }
+    }
     if args.get("start_from_branch").is_some() {
         return local("a starting branch was chosen for it, and cloud tasks start from the base on GitHub");
     }
