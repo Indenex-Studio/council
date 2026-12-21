@@ -42,6 +42,10 @@ pub struct AppState {
     /// Threads whose autonomous handoff message found no free worker slot. Advanced again on
     /// the next slot release, ahead of the queue.
     pub(crate) autopilot_held: Mutex<crate::projects::autopilot::Held>,
+    /// When each Claude cloud worker's branch was last read from GitHub (autopilot polling).
+    pub(crate) claude_polls: Mutex<std::collections::HashMap<String, i64>>,
+    /// Held while the heartbeat wakes coordinators, so its two paths never start one twice.
+    pub(crate) heartbeat_wake: tokio::sync::Mutex<()>,
     /// Notes for each project's coordinator, held until it can take them. Each is also stored, so a
     /// restart doesn't lose it; this is the working copy, restored from the store at start-up.
     pub pending_notes: Mutex<HashMap<String, Vec<crate::projects::coordinator::PendingNote>>>,
@@ -93,6 +97,8 @@ impl AppState {
             sink_cell: Default::default(),
             status_tx: Default::default(),
             autopilot_held: Default::default(),
+            claude_polls: Default::default(),
+            heartbeat_wake: Default::default(),
             pending_notes,
             note_delivery: Default::default(),
             notice_timers: Default::default(),

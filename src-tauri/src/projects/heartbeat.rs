@@ -35,18 +35,46 @@ fn first_time(thread: &str, key: &str) -> bool {
 pub fn start(st: Arc<AppState>) {
     tokio::spawn(async move {
         let mut last = std::time::Instant::now();
+        // A tick can take minutes: its queue pass launches waiting cloud work one by one, and a
+        // Claude cloud launch alone can take a few. The clock keeps running meanwhile, so due
+        // follow-ups and waiting notes still reach coordinators every 30 seconds.
+        let busy = Arc::new(tokio::sync::Mutex::new(()));
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
+            let sink = st.sink();
+            let Ok(running) = busy.clone().try_lock_owned() else {
+                deliver_due(&st, &sink, crate::store::now_ms()).await;
+                continue;
+            };
             let every = st.settings().heartbeat_minutes;
             // Only the slower project housekeeping depends on this interval.
             let full = every > 0 && last.elapsed() >= Duration::from_secs(every as u64 * 60);
             if full {
                 last = std::time::Instant::now();
             }
-            let sink = st.sink();
-            tick(&st, &sink, crate::store::now_ms(), full).await;
+            let st = st.clone();
+            tokio::spawn(async move {
+                tick(&st, &sink, crate::store::now_ms(), full).await;
+                drop(running);
+            });
         }
     });
+}
+
+/// The part of a tick that must not wait behind its slower passes: hold due follow-ups and wake
+/// coordinators that have notes waiting.
+pub async fn deliver_due(st: &Arc<AppState>, sink: &Sink, now: i64) {
+    let Ok(projects) = st.store.projects() else { return };
+    let _wake = st.heartbeat_wake.lock().await;
+    for p in projects {
+        let Ok(Some(coord)) = st.store.seat_thread(&p.id, "coordinator") else { continue };
+        for f in st.store.pending_followups(Some(&p.id)).unwrap_or_default().into_iter().filter(|f| f.due_at <= now) {
+            coordinator::hold_followup(st, &f);
+        }
+        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) {
+            coordinator::wake(st, sink, &coord).await;
+        }
+    }
 }
 
 /// Cloud monitors own their persistent warning flag. Keep them out of
@@ -136,12 +164,12 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
                     (t, last)
                 })
                 .collect();
-            // A web session has no reply stream. Report newly verified pushes without inferring completion.
+            // A web session has no reply stream. Report newly verified pushes; autopilot decides completion.
             for (t, _) in &workers {
                 if s.github_enabled && t.status == "cloud_pending" && super::claude_cloud::applies(t) {
                     if let Ok(Some(head)) = super::claude_cloud::delivery(st, &p, t).await {
                         if first_time(&t.id, &head) {
-                            let text = format!("[Council] Claude web thread {} pushed {} at {head}. This may be a checkpoint. Confirm completion on Claude before review.", t.number, t.branch.as_deref().unwrap_or_default());
+                            let text = format!("[Council] Claude web thread {} pushed {} at {head}. {}", t.number, t.branch.as_deref().unwrap_or_default(), super::autopilot::claude_push_note(st));
                             super::note(st, sink, &t.id, &text);
                             notes.push(text);
                         }
@@ -162,6 +190,8 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
         // Wake a coordinator that isn't running when notes are waiting for it (only one the user has
         // already used, so a project nobody talks to never starts spending usage).
         if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) {
+            // One waker at a time (see `deliver_due`), so a coordinator is never started twice.
+            let _wake = st.heartbeat_wake.lock().await;
             coordinator::wake(st, sink, &coord).await;
         }
     }

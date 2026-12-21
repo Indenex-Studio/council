@@ -151,6 +151,10 @@ async fn project_review_reads() {
         for name in ["github_branch_head", "github_compare", "github_file_at_commit"] {
             assert!(list["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == name));
         }
+        // A branch that isn't pushed yet is an answer, not a failed call.
+        let missing = read(&st, token, "github_branch_head", json!({"branch":"not/pushed"})).await;
+        assert_eq!(missing["exists"], false, "{missing}");
+        assert!(missing["sha"].is_null());
         for head in [&first, &second] {
             fs::write(log.with_extension("log.head"), head).unwrap();
             assert_eq!(read(&st, token, "github_branch_head", json!({"branch":branch})).await["sha"], *head);

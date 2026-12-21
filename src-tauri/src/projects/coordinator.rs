@@ -613,6 +613,27 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     finish_notes(st, sink, &t, notes, page, started);
 }
 
+/// Notes waiting for a coordinator that is in a turn, taken to go with the result of a Council
+/// tool it just called. Otherwise a follow-up that falls due during a long turn waits until the
+/// turn ends, however many tools the coordinator calls meanwhile.
+pub(crate) fn take_for_tool(st: &AppState, sink: &Sink, coordinator_id: &str) -> Option<String> {
+    let t = st.store.thread(coordinator_id).ok()?;
+    if t.kind != "coordinator" || !has_notes(st, &t.project_id) {
+        return None;
+    }
+    let notes = take_notes(st, &t.project_id);
+    if notes.is_empty() {
+        return None;
+    }
+    delivered(st, &t.project_id, &notes);
+    for n in &notes {
+        if let Ok(it) = st.store.add_item(&t.id, "note", "Council", &n.text, None, None, None) {
+            emit_item(sink, &it);
+        }
+    }
+    Some(joined(&notes))
+}
+
 async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
     let workers = st.workers.lock().await;
     let Some(seat) = workers.get(&coordinator.id).filter(|e| e.accepts_notes(coordinator.generation)) else {
@@ -1038,6 +1059,34 @@ mod tests {
             }
             out
         }
+    }
+
+    /// A follow-up that falls due while the coordinator is in a long turn reaches it with the result
+    /// of the next Council tool it calls, is marked fired, and isn't repeated when the turn ends.
+    #[tokio::test]
+    async fn a_busy_coordinator_gets_due_follow_ups_with_its_next_tool_result() {
+        let mut f = fixture().await;
+        f.coordinator_is("working");
+        let due = f.st.store.add_followup(&f.project, crate::store::now_ms() - 1, "Check the MVP watch").unwrap();
+        crate::projects::heartbeat::deliver_due(&f.st, &f.sink, crate::store::now_ms()).await;
+        assert!(f.delivered().is_empty(), "nothing is sent into a running turn");
+        assert!(f.st.store.followup_pending(&due.id).unwrap());
+        let token = f.st.grants.issue(crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: f.project.clone(), thread_id: f.coordinator.clone() });
+        let call = |token: &str| json!({"token": token, "msg": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_workers", "arguments": {}}}}).to_string();
+        let reply = crate::mcp::handle_line(&f.st, &call(&token)).await;
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.contains("Follow-up you scheduled is due: Check the MVP watch"), "{text}");
+        assert!(!f.st.store.followup_pending(&due.id).unwrap(), "marked fired once taken");
+        // Taken once: neither the next tool call nor the end of the turn repeats it.
+        let again = crate::mcp::handle_line(&f.st, &call(&token)).await;
+        assert!(!again["result"]["content"][0]["text"].as_str().unwrap().contains("Check the MVP watch"));
+        f.flush().await;
+        assert!(f.delivered().is_empty());
+        // A worker's tool results never carry the coordinator's notes.
+        hold_plain(&f.st, &f.project, "[Council] for the coordinator".into());
+        let worker = f.st.grants.issue(crate::mcp::Grant { owner: crate::mcp::Owner::Worker, project_id: f.project.clone(), thread_id: f.worker.id.clone() });
+        let _ = crate::mcp::handle_line(&f.st, &call(&worker)).await;
+        assert!(has_notes(&f.st, &f.project));
     }
 
     #[tokio::test]

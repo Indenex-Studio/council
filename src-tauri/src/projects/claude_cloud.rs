@@ -108,6 +108,38 @@ pub fn applies(t: &Thread) -> bool {
     t.cloud && t.backend == "claude"
 }
 
+/// A Claude web session reports no end of turn. Its brief asks it to end the commit that finishes
+/// the assignment with this trailer line, so the pushed branch itself says when it is done.
+pub const DONE_TRAILER: &str = "Council-Done";
+
+/// The exact trailer line for this worker.
+pub fn done_line(t: &Thread) -> String {
+    format!("{DONE_TRAILER}: {}", t.id)
+}
+
+/// What the brief and every correction ask of the session about finishing.
+pub fn finish_rule(t: &Thread) -> String {
+    format!(
+        "Push often to `{}`; Council treats a push as a checkpoint. Only when the whole assignment is finished and pushed, end the last commit message with the line `{}` (or push an empty commit with that line) so Council knows you are done and starts an independent review. Never add that line to a checkpoint.",
+        t.branch.as_deref().unwrap_or_default(),
+        done_line(t)
+    )
+}
+
+/// Whether a commit message carries this worker's finish trailer.
+pub fn marks_done(message: &str, t: &Thread) -> bool {
+    let line = done_line(t);
+    message.lines().any(|l| l.trim() == line)
+}
+
+/// Whether the commit at `head` on GitHub is marked finished for this worker.
+pub async fn finished(st: &AppState, repo: &str, head: &str, t: &Thread) -> Result<bool> {
+    ensure!(sha(head), "Invalid Claude branch head");
+    let path = format!("repos/{repo}/commits/{head}");
+    let message = github::gh(st, &["api", &path, "-q", ".commit.message"].map(String::from)).await?;
+    Ok(marks_done(&message, t))
+}
+
 fn sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -241,7 +273,10 @@ pub async fn create(
     // Pin the repository and commit before crossing the launch boundary.
     st.store
         .set_thread_cloud(&t.id, Some(&format!("{repo}@{expected}")), branch, base)?;
-    let task = format!("Council requires {repo} at {base} commit {expected}. Check HEAD before editing. Stop on mismatch. Push only the assigned branch, never open a PR.\n{brief}");
+    let task = format!("Council requires {repo} at {base} commit {expected}. Check HEAD before editing. Stop on mismatch. Push only the assigned branch, never open a PR. {}\n{brief}", finish_rule(t));
+    // From here on the session has been asked to mark its finish, so silence is no longer the
+    // only evidence of completion (see autopilot::claude_facts).
+    super::autopilot::promise_finish_marker(st, &t.id)?;
     Client {
         program: &program,
         account,
@@ -324,7 +359,7 @@ pub async fn refresh(st: &AppState, sink: &Sink, t: &Thread) -> Result<()> {
     let t = &t;
     let head = cloud::remote_head(st, &st.store.project(&t.project_id)?, t).await?;
     let text = match head {
-        Some(head) => format!("Verified {} at {head} on GitHub. This may be a checkpoint. Confirm completion in Claude before review.",t.branch.as_deref().unwrap_or_default()),
+        Some(head) => format!("Verified {} at {head} on GitHub. {}", t.branch.as_deref().unwrap_or_default(), super::autopilot::claude_push_note(st)),
         None => "No pushed branch yet. Check the Claude web session for progress or pending prompts.".into()
     };
     if t.status == "stopped" && st.store.restore_cloud_pending(t)? {
