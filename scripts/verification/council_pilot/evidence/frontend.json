@@ -1,5 +1,5 @@
 {
-  "schema": "council-pilot/frontend-evidence/6",
+  "schema": "council-pilot/frontend-evidence/7",
   "observation_only": true,
   "authority": "none",
   "date": "2026-12-21",
@@ -205,6 +205,33 @@
         "classification": "unavailable",
         "counts": null
       }
+    ],
+    "rerun_after_isolation_and_parity_change": [
+      {
+        "argv": [
+          "npm",
+          "test"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.25,
+        "last_output_line": "sh: 1: vitest: not found",
+        "classification": "unavailable",
+        "counts": null
+      },
+      {
+        "argv": [
+          "npm",
+          "run",
+          "check"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.13,
+        "last_output_line": "sh: 1: svelte-check: not found",
+        "classification": "unavailable",
+        "counts": null
+      }
     ]
   },
   "historical_failure_search": {
@@ -282,7 +309,7 @@
   },
   "helper": {
     "path": "scripts/verification/council_pilot/frontend_cases.py",
-    "report_schema": "council-pilot/frontend-cases/2",
+    "report_schema": "council-pilot/frontend-cases/3",
     "argv": [
       "python3",
       "-IB",
@@ -321,20 +348,10 @@
       "streams": "stdout and stderr are captured separately, at most 1 MiB each, lines at most 8192 characters, read in one linear pass with plain string handling. Blank lines are skipped. Every other line must be one the structured format defines (for vitest only the 'JSON report written to' line; nothing at all on svelte-check's stderr).",
       "uncertain_command": "Any unexplained line, cut-off stream, over-long line, missing, malformed or self-contradicting result, a file failing other than through its failed assertions, an exit status that disagrees with the result, a crash. A timeout covers the run and the reading of its results.",
       "caught": "The baseline is clean and cleaned up; the detector exits 1 and its structured result is the baseline's plus exactly one failure: for the type check the diagnostic (src/lib/council_pilot_injected.ts, 1:14, \"Type 'string' is not assignable to type 'number'.\"), for the tests one failed assertion (src/lib/council_pilot_injected.test.ts, title 'council_pilot_injected failure', one message whose first line is 'AssertionError: expected 2 to be 3 // Object.is equality'); every other command passes with a result identical to its baseline.",
-      "unavailable": "Dependencies absent, a tool missing, one of the eight compared packages missing or at another version than the lockfile, a configuration package the commit's tsconfig.json extends missing, an unrecognised npm script, or a tool reporting a missing module.",
-      "cleanup": "The tools get an owned node_modules folder holding one link per installed package, so their caches land in the snapshot. Afterwards the helper removes only the folder it created (checked by device and inode), making owned folders writable first and never following links, then checks the borrowed folder's entries and change time. A failed cleanup or a changed borrowed folder turns the case inconclusive and the exit status to 3.",
+      "unavailable": "Dependencies absent; any package the commit's lockfile places under node_modules (optional ones and links aside) not installed at the locked version; a tool missing; a configuration package the commit's tsconfig.json extends missing; an unrecognised npm script; isolation not established; or a tool reporting a missing module in its output, a file-level message or a failure message.",
+      "cleanup": "The helper removes only the folder it created (checked by device and inode), making owned folders writable first and never following links. A failed cleanup turns the case inconclusive and the exit status to 3.",
       "exit_status": "0 only when the baseline is clean, every injection is caught and every case cleaned up; 3 for anything unavailable or inconclusive; 1 for a failing baseline or a missed injection.",
-      "compared_packages": [
-        "vitest",
-        "svelte-check",
-        "typescript",
-        "svelte",
-        "vite",
-        "jsdom",
-        "@tsconfig/svelte",
-        "@sveltejs/vite-plugin-svelte"
-      ],
-      "compared_package_count": 8,
+      "compared_packages": "every package the lockfile places under node_modules except those marked optional or as links (at the pinned commit: 196 entries, 41 optional, 155 required); the versions of eight key ones are echoed in the report",
       "report_consistency": {
         "when": "Before any classification. A report that fails any check is not usable: the command is uncertain, the case inconclusive and the exit status 3, even when the injected failure's file, title and message all match.",
         "svelte_check": [
@@ -352,10 +369,22 @@
           "a run with zero tests is never a pass"
         ],
         "valid_semantics_kept": "Skipped, todo and pending tests in a consistent report are counted and do not fail the run (positive control 'skips_always')."
-      }
+      },
+      "isolation": {
+        "rule": "No tool runs against the borrowed dependencies. Each case copies them into its snapshot: regular files byte for byte into new files (never hard-linked), folders made anew, a link kept only if it is relative and resolves inside the folder. The tools are started from the copy.",
+        "unavailable_before_execution": "An absolute or escaping link, a special file, more than 400000 entries or 4 GiB, or any error while copying makes the case unavailable with dependency_isolation_failed and no tool is started.",
+        "proof_per_case": "A digest of every borrowed entry's path, kind, size, mode, change time and link target is taken before the copy and again after cleanup; a difference turns the case inconclusive (borrowed_dependencies_changed) and the exit status to 3. Reported as borrowed_dependencies_unchanged."
+      },
+      "baseline_parity": {
+        "passing_commands": "Must report the same assertions (file, describe path, title, status), the same file, suite and test totals, the same warnings and affected files as the baseline.",
+        "checked_files": "svelte-check's FILES must be the baseline's plus one in both injected cases, the injected file being one more TypeScript file under src; anything less or more is inconclusive.",
+        "detector_deltas": "Type check: errors 0 to 1, files +1, affected files +1, nothing else. Tests: one more file, suite and test, each failed, nothing else.",
+        "either_command": "A loss or gain of coverage in the detector or in the other command makes the case inconclusive."
+      },
+      "failure_message": "vitest's whole failure message is checked: the exact first line, then only stack lines ('at ...') that point into the snapshot (sources or its private dependencies), into Node itself ('node:') or at '<anonymous>'; at most 200 lines. Any other line, a blank one, a trailing or second error, a frame outside the snapshot, makes the case inconclusive. svelte-check's diagnostic message must equal the expected text entirely."
     },
     "report": {
-      "schema": "council-pilot/frontend-cases/2",
+      "schema": "council-pilot/frontend-cases/3",
       "observation_only": true,
       "authority": "none",
       "commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
@@ -365,41 +394,44 @@
           "case": "baseline",
           "detector": null,
           "commands": [],
-          "setup_seconds": 0.117,
+          "setup_seconds": 0.122,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.011,
+          "borrowed_dependencies_unchanged": false,
+          "cleanup_seconds": 0.007,
           "cleaned_up": true,
-          "total_seconds": 0.128
+          "total_seconds": 0.129
         },
         {
           "case": "ts_error",
           "detector": "check",
           "commands": [],
-          "setup_seconds": 0.111,
+          "setup_seconds": 0.107,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.008,
+          "borrowed_dependencies_unchanged": false,
+          "cleanup_seconds": 0.006,
           "cleaned_up": true,
-          "total_seconds": 0.119
+          "total_seconds": 0.113
         },
         {
           "case": "test_failure",
           "detector": "test",
           "commands": [],
-          "setup_seconds": 0.115,
+          "setup_seconds": 0.113,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.008,
+          "borrowed_dependencies_unchanged": false,
+          "cleanup_seconds": 0.006,
           "cleaned_up": true,
-          "total_seconds": 0.123
+          "total_seconds": 0.119
         }
       ],
       "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
       "summary": {
         "unavailable": 3
       },
-      "total_seconds": 0.375,
+      "total_seconds": 0.367,
       "exit_status": 3
     }
   },
@@ -419,46 +451,66 @@
       {
         "user": "root (the cloud container's default)",
         "exit_code": 0,
-        "tests_run": 32,
+        "tests_run": 39,
         "failures": 0,
         "errors": 0,
         "skipped": 1,
-        "wall_seconds": 48.1,
+        "wall_seconds": 58.3,
         "skipped_test": "cleanup failure from a read-only scratch folder: file permissions do not bind the superuser"
       },
       {
         "user": "unprivileged (setpriv to uid 65534, copies of the two Python files in a throwaway folder)",
         "exit_code": 0,
-        "tests_run": 32,
+        "tests_run": 39,
         "failures": 0,
         "errors": 0,
         "skipped": 0,
-        "wall_seconds": 47.9
+        "wall_seconds": 55.9
       }
     ],
     "fixtures": "A tiny temporary git repository and stand-in vitest/svelte-check tools written in Python that produce the structured results and misbehave on request; no Node.js package or network is used.",
     "actual_outcomes_by_fixture": {
-      "note": "Each row is one real run of the helper (root user) with the named stand-in tool(s) in that mode: verdicts for baseline, ts_error, test_failure; the helper's exit status; cleanup. 'set:FIELD=VALUE' and 'del:FIELD' change one field of the otherwise valid positive-control report in injected runs only, so the case of the tool concerned must be inconclusive while the other tool's case is still caught; '_always' variants also affect the baseline. For svelte-check the fields are those of its COMPLETED line (problems = FILES_WITH_PROBLEMS).",
+      "note": "Each row is one real run of the helper (root user) with the named stand-in tool(s) in that mode: verdicts for baseline, ts_error, test_failure; the helper's exit status; cleanup. 'set:FIELD=VALUE' and 'del:FIELD' change one field of the otherwise valid positive-control report in injected runs only, so the case of the tool concerned must be inconclusive while the other tool's case is still caught; '_always' variants also affect the baseline. For svelte-check the fields are those of its COMPLETED line (problems = FILES_WITH_PROBLEMS). source_identical_by_content compares every borrowed entry's bytes, mode, change time, inode and link target before and after the run, independently of the helper's own check (borrowed_unchanged).",
       "totals": {
-        "runs": 103,
-        "runs_with_exit_status_0": 4,
+        "runs": 118,
+        "runs_with_exit_status_0": 6,
         "exit_status_0_modes": [
           "ok",
           "blank100k_always",
           "cache_always",
-          "skips_always"
+          "scribble_always",
+          "skips_always",
+          "noframes"
         ],
+        "runs_with_exit_status_3": 111,
+        "runs_with_exit_status_1": 1,
         "single_field_or_order_mutations": 69,
         "mutations_classified_caught_in_their_own_case": 0,
-        "mutations_with_exit_status_3": 69,
+        "runs_where_borrowed_folder_changed": [
+          "sourcewrite_always"
+        ],
+        "runs_where_borrowed_folder_changed_and_helper_missed_it": [],
         "runs_with_leftover_folders": 0
       },
       "named": {
         "ok": "positive control: quiet tools, exact injected failures",
         "blank100k_always": "positive control: 100 kB of spaces and of tabs on both streams",
         "cache_always": "positive control: read-only cache folder left in the snapshot's node_modules",
+        "scribble_always": "positive control: both tools rewrite, add, delete and replace files and links in the dependencies they were given",
+        "scribble_fail_always": "the same writes, then both tools crash",
+        "dropfile": "detector reports the expected failure but covers fewer tests / checks fewer files",
+        "morefiles": "detector reports the expected failure but covers more",
         "skips_always": "positive control: consistent report with a describe block and skipped, todo and pending tests",
-        "samefile": "control: two findings in one file (consistent); the injected type error is then no longer the only change"
+        "noframes": "positive control: failure message without stack lines",
+        "trail_error": "failure message followed by 'Error: ENOSPC ...'",
+        "trail_cause": "failure message followed by 'Caused by: ...' and more frames",
+        "trail_blank": "failure message followed by a blank line and another error",
+        "outside_frame": "stack line pointing outside the snapshot",
+        "dotdot_frame": "stack line leaving the snapshot through '..'",
+        "relative_frame": "stack line with a relative path",
+        "companion_dropfile": "the other, still passing command covers fewer tests / checks fewer files",
+        "suite_pending": "same tests, one more suite reported pending",
+        "sourcewrite_always": "mixed control: a tool told the borrowed folder's location writes there; detected and success suppressed"
       },
       "highlighted": {
         "zero files checked, files affected": "svelte-check set:files=0",
@@ -468,6 +520,7 @@
         {
           "tools_in_mode": "both",
           "mode": "ok",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -475,11 +528,13 @@
           ],
           "exit_status": 0,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "blank100k_always",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -487,11 +542,13 @@
           ],
           "exit_status": 0,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "cache_always",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -499,11 +556,13 @@
           ],
           "exit_status": 0,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "be30",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -511,11 +570,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "longer",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -523,11 +584,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "renamed",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -535,11 +598,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "extra_diag",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -547,11 +612,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "extra_text",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -559,11 +626,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "eacces",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -571,11 +640,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "eacces_always",
+          "borrowed_unchanged": true,
           "verdicts": [
             "inconclusive",
             "inconclusive",
@@ -583,11 +654,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "enospc",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -595,11 +668,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "enospc_always",
+          "borrowed_unchanged": true,
           "verdicts": [
             "inconclusive",
             "inconclusive",
@@ -607,11 +682,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "worker",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -619,11 +696,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "late_worker",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -631,11 +710,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "file_error",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -643,11 +724,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "flood",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -655,11 +738,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "flood_always",
+          "borrowed_unchanged": true,
           "verdicts": [
             "inconclusive",
             "inconclusive",
@@ -667,11 +752,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "padded",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -679,11 +766,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "noresult",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -691,11 +780,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "badjson",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -703,11 +794,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "inconsistent",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -715,11 +808,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "empty_always",
+          "borrowed_unchanged": true,
           "verdicts": [
             "inconclusive",
             "inconclusive",
@@ -727,11 +822,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "startup",
+          "borrowed_unchanged": true,
           "verdicts": [
             "inconclusive",
             "inconclusive",
@@ -739,11 +836,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "abort",
+          "borrowed_unchanged": true,
           "verdicts": [
             "inconclusive",
             "inconclusive",
@@ -751,11 +850,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "missing",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "unavailable",
@@ -763,11 +864,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "missing_always",
+          "borrowed_unchanged": true,
           "verdicts": [
             "unavailable",
             "unavailable",
@@ -775,11 +878,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "red",
+          "borrowed_unchanged": true,
           "verdicts": [
             "failing",
             "inconclusive",
@@ -787,11 +892,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "blind",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "missed",
@@ -799,11 +906,13 @@
           ],
           "exit_status": 1,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "companion_abort",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -811,11 +920,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "both",
           "mode": "companion_red",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -823,11 +934,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
-          "tools_in_mode": "vitest",
-          "mode": "skips_always",
+          "tools_in_mode": "both",
+          "mode": "scribble_always",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -835,11 +948,223 @@
           ],
           "exit_status": 0,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "both",
+          "mode": "scribble_fail_always",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "both",
+          "mode": "dropfile",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "both",
+          "mode": "morefiles",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "skips_always",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "caught"
+          ],
+          "exit_status": 0,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "noframes",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "caught"
+          ],
+          "exit_status": 0,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "trail_error",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "trail_cause",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "trail_blank",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "outside_frame",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "dotdot_frame",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "relative_frame",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "companion_dropfile",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "suite_pending",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
+        },
+        {
+          "tools_in_mode": "vitest",
+          "mode": "sourcewrite_always",
+          "borrowed_unchanged": false,
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": false,
+          "leftover_folders": 0,
+          "source_identical_by_content": false
+        },
+        {
+          "tools_in_mode": "svelte-check",
+          "mode": "companion_dropfile",
+          "borrowed_unchanged": true,
+          "verdicts": [
+            "clean",
+            "caught",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numTotalTests=7",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -847,11 +1172,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numTotalTests=0",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -859,11 +1186,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numPassedTests=4",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -871,11 +1200,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numPassedTests=6",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -883,11 +1214,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numFailedTests=2",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -895,11 +1228,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numFailedTests=0",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -907,11 +1242,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numPendingTests=99",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -919,11 +1256,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numPendingTests=1",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -931,11 +1270,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numTodoTests=1",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -943,11 +1284,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numTotalTestSuites=0",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -955,11 +1298,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numTotalTestSuites=4",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -967,11 +1312,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numTotalTestSuites=2",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -979,11 +1326,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numPassedTestSuites=3",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -991,11 +1340,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numPassedTestSuites=0",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1003,11 +1354,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numFailedTestSuites=0",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1015,11 +1368,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numFailedTestSuites=2",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1027,11 +1382,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numPendingTestSuites=1",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1039,11 +1396,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:success=true",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1051,11 +1410,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:filestatus=\"passed\"",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1063,11 +1424,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:filestatus=\"skipped\"",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1075,11 +1438,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:laststatus=\"disabled\"",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1087,11 +1452,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:laststatus=\"skipped\"",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1099,11 +1466,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numTotalTests=\"6\"",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1111,11 +1480,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numTotalTests=6.0",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1123,11 +1494,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numTotalTests=true",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1135,11 +1508,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numTodoTests=-1",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1147,11 +1522,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:numPendingTests=null",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1159,11 +1536,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:success=1",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1171,11 +1550,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:testResults={}",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1183,11 +1564,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:last.failureMessages=[]",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1195,11 +1578,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:last.failureMessages=\"x\"",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1207,11 +1592,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:last.ancestorTitles=\"\"",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1219,11 +1606,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set:last.title=7",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1231,11 +1620,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:numTotalTestSuites",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1243,11 +1634,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:numPassedTestSuites",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1255,11 +1648,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:numFailedTestSuites",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1267,11 +1662,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:numPendingTestSuites",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1279,11 +1676,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:numTotalTests",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1291,11 +1690,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:numPassedTests",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1303,11 +1704,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:numFailedTests",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1315,11 +1718,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:numPendingTests",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1327,11 +1732,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:numTodoTests",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1339,11 +1746,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:success",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1351,11 +1760,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:testResults",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1363,11 +1774,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:last.status",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1375,11 +1788,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:last.title",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1387,11 +1802,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:last.ancestorTitles",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1399,11 +1816,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:last.failureMessages",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1411,11 +1830,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del:last.fullName",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "caught",
@@ -1423,11 +1844,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set_always:numPendingTests=99",
+          "borrowed_unchanged": true,
           "verdicts": [
             "inconclusive",
             "inconclusive",
@@ -1435,11 +1858,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "del_always:numTodoTests",
+          "borrowed_unchanged": true,
           "verdicts": [
             "inconclusive",
             "inconclusive",
@@ -1447,11 +1872,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "vitest",
           "mode": "set_always:numTotalTestSuites=0",
+          "borrowed_unchanged": true,
           "verdicts": [
             "inconclusive",
             "inconclusive",
@@ -1459,11 +1886,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "set:files=0",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1471,11 +1900,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "set:files=1",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1483,11 +1914,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "set:errors=0",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1495,11 +1928,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "set:errors=2",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1507,11 +1942,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "set:warnings=0",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1519,11 +1956,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "set:warnings=5",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1531,11 +1970,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "set:problems=0",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1543,11 +1984,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "set:problems=1",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1555,11 +1998,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "set:problems=9",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1567,11 +2012,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "nostart",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1579,11 +2026,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "twostart",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1591,11 +2040,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "latestart",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1603,11 +2054,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "twocompleted",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1615,11 +2068,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "aftercompleted",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1627,11 +2082,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "backwards",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1639,11 +2096,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "samefile",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "inconclusive",
@@ -1651,11 +2110,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "tsconfig",
+          "borrowed_unchanged": true,
           "verdicts": [
             "clean",
             "unavailable",
@@ -1663,11 +2124,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "tsconfig_always",
+          "borrowed_unchanged": true,
           "verdicts": [
             "unavailable",
             "unavailable",
@@ -1675,11 +2138,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "set_always:files=0",
+          "borrowed_unchanged": true,
           "verdicts": [
             "inconclusive",
             "inconclusive",
@@ -1687,11 +2152,13 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         },
         {
           "tools_in_mode": "svelte-check",
           "mode": "nostart_always",
+          "borrowed_unchanged": true,
           "verdicts": [
             "inconclusive",
             "inconclusive",
@@ -1699,7 +2166,8 @@
           ],
           "exit_status": 3,
           "all_cleaned_up": true,
-          "leftover_folders": 0
+          "leftover_folders": 0,
+          "source_identical_by_content": true
         }
       ]
     },
@@ -1707,23 +2175,29 @@
       "forced cleanup failure (removal raises): all cases inconclusive with reason cleanup_failed, exit status 3, the verdict before cleanup kept for reference",
       "only the baseline's cleanup failing: later cases inconclusive too",
       "read-only scratch folder at cleanup (unprivileged run): baseline inconclusive with cleanup_failed:PermissionError",
-      "a tool writing into the borrowed node_modules: inconclusive with borrowed_dependencies_changed",
       "cleanup of a folder holding read-only folders and links to outside: removed; the outside folder, its file and its mode unchanged; a replaced work folder is not touched",
       "parsing past the time budget: timeout; a megabyte of blank lines and very long lines parsed in under a second",
       "samples of unexplained output carry no local paths",
       "links at or above the injection path, absolute links in the archive, tracked node_modules, unknown npm script, missing tool, version mismatch, absent pinned package, missing tsconfig base package, bad commit ids",
-      "two-test report with numPendingTests 99, with and without a matching total, and other single contradictions, rejected by the parser directly; svelte-check lines missing, reordered or with zero files checked rejected directly"
+      "two-test report with numPendingTests 99, with and without a matching total, and other single contradictions, rejected by the parser directly; svelte-check lines missing, reordered or with zero files checked rejected directly",
+      "isolation not established (absolute link, relative escaping links, a link leaving through an inner path, a named pipe, too many entries, too many bytes, an error while copying): unavailable, no command listed and the tool provably never started; control run afterwards caught",
+      "private copy checked directly: no inode shared with the source, every copied file with a single link even where the source had hard links, the inner link kept and resolving inside the copy, writes to the copy not visible in the source",
+      "writes by both tools all over their dependencies, then success, crash, or timeout kill: borrowed folder identical by content, mode, time and link target",
+      "a locked package missing or at another version, top-level or nested: unavailable before anything runs; an optional one may be absent",
+      "a missing package named in an assertion's failure message: unavailable",
+      "the failure-message rule checked directly against accepted and rejected stacks"
     ]
   },
   "limitations": [
     "No real vitest or svelte-check run is recorded: permitted dependencies are absent, so there are no pass/fail counts or tool wall times for Council's front end in this evidence.",
     "Runtime gap: the structured formats and the consistency rules are implemented from the tools' documented formats and exercised only with stand-ins. Not confirmed against vitest 5.1.2 or svelte-check 4.8.1: the JSON report's field names, its status words and per-file message, how it counts pending, todo and suites (in particular that a failed suite is exactly a file or describe block holding a failed test, and that empty describe blocks only ever raise the suite total), whether vitest prints anything besides the 'JSON report written to' line, svelte-check's machine line layout, its 1:14 position, that FILES_WITH_PROBLEMS counts distinct files named and never exceeds FILES, and whether real runs keep both streams otherwise silent. Any difference shows as inconclusive with exit status 3, never as caught.",
-    "Runtime gap: giving the tools an owned node_modules folder of links, instead of one link to the whole folder, is untested with the real tools.",
+    "Runtime gap: untested with the real tools are the private copy of a real dependency folder (its size, time and any link that leaves it, which would make every case unavailable), that svelte-check's FILES grows by exactly one for each injected file, and that vitest's failure message is the first line plus stack lines with absolute paths inside the snapshot. Any difference shows as unavailable or inconclusive.",
+    "The isolation is of paths handed to the tools, not a sandbox: a tool that goes looking for the borrowed folder could still write there. That is detected afterwards by the entry-by-entry comparison (sizes, modes, times, link targets; not file contents) and suppresses success, but it is not prevented.",
+    "Copying the dependencies for every case costs time and disk in proportion to their size; it is counted in setup_seconds.",
     "The helper adds reporter arguments to the two recognised npm scripts and runs the tools directly (node plus the package's declared bin) instead of invoking npm; any other script text is reported unavailable.",
     "A tool reporting a missing module is always unavailable, so a commit whose own code imports something that does not exist would also read as unavailable rather than failing.",
     "A case is unavailable unless both commands can run, so one missing tool hides what the other would have shown.",
     "The tools execute the pinned commit's own test code and Vite configuration, so only a trusted commit should be pinned.",
-    "The dependency check compares eight package versions with the commit's lockfile, not the whole tree. The borrowed-folder check compares its top-level entries and change time, not every file below.",
     "Output files are read up to fixed limits but a tool can still write more to disk until its timeout.",
     "Injected cases add new files only; they show that each command notices a defect of that kind, not that existing tests cover existing code.",
     "None of the six historical candidates was replayed.",
@@ -1732,6 +2206,8 @@
   "withdrawn": {
     "file": "scripts/verification/council_pilot/evidence/frontend_real.json",
     "added_in": "d390d4b3bd749eb331bfa506f34765e608399782",
-    "reason": "It recorded a baseline obtained after downloading dependencies with npm ci. Independent review ruled that outside the authorized experiment, so the file was removed and none of its results are relied on here."
+    "reason": "It recorded a baseline obtained after downloading dependencies with npm ci. Independent review ruled that outside the authorized experiment, so the file was removed and none of its results are relied on here.",
+    "excluded_from_results": true,
+    "note": "Kept only as a record that the file existed and why it was removed. Nothing in this evidence uses it."
   }
 }
