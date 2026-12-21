@@ -49,7 +49,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there"},
-                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Default follows the selected backend’s project setting; when that is off, cloud first (Settings → Workers) runs the work as a Codex cloud task unless it needs this computer (GPU, artwork, desktop-only apps or hardware, reviews) or no Codex account has room. The reply's placement says which and why. Set false for work that needs this computer. For Claude omit device and start_from_branch, use edit_in_worktree. Read-only cloud execution is unsupported. Set false explicitly for local review and graphical work. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
+                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Running on this computer is a last resort. Default follows the selected backend’s project setting; when that is off, cloud first (Settings → Workers) runs the work as a Codex cloud task unless it truly needs this computer (a GPU, desktop art software, local hardware, or graphical work with visual sign-off). Reviews and read-only checks run in the cloud too. When every Codex account is busy the work waits in the cloud queue. The reply's placement says where and why. Set false only for work that truly needs this computer. For Claude omit device and start_from_branch, use edit_in_worktree. Read-only cloud work is Codex only. Cloud workers can't use Council's tools, local apps (Blender, Gaea, Cascadeur, Tripo in the browser) or share media; they push their branch and Council handles review and the PR"}
             }),
             &["title", "task"],
         ));
@@ -295,6 +295,40 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
     (backend, label)
 }
 
+/// Record one reviewer's verdict on worker `t` at `expected`, with every check `record_review`
+/// makes on the reviewer and the worker's current head. Also used for a cloud reviewer's verdict,
+/// which Council reads from the end of its finished turn (projects::autopilot).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mut Thread, passed: bool, summary: &str, expected: &str, backend: &str, by: &str) -> Result<String> {
+    let sink = st.sink();
+    if reviewer.id == t.id {
+        bail!("A worker can't review its own branch");
+    }
+    let facts = crate::orchestration::dispatch::facts(&st.store,&reviewer.id)?;
+    if facts["review_of"].as_str().is_some_and(|id| id != t.id) {
+        bail!("This reviewer was assigned to another worker");
+    }
+    if reviewer.backend == t.backend && (crate::orchestration::dispatch::review_mode(&st.store,t)? == "require" ||
+        crate::orchestration::dispatch::review_mode(&st.store,reviewer)? == "require") {
+        bail!("This review requires an independent provider");
+    }
+    crate::github::reservation::verify(st, t).await?;
+    let head = projects::current_head(st, t).await?;
+    projects::verify_review_sha(Some(expected), &head)?;
+    if crate::orchestration::dispatch::critical(&st.store,t)? {
+        crate::orchestration::dispatch::eligible_reviewer(&st.store,t,reviewer)?;
+    }
+    let it = st.store.add_item(&t.id, "review", by, summary, Some(&json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
+    emit(&sink, &t.id, "item", json!({"item": it}));
+    crate::knowledge::review_recorded(st, t, by, passed, summary, expected);
+    projects::coordinator::note(st, &sink, &t.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &expected[..8], summary)).await;
+    if projects::autopilot::enabled(st) {
+        // The reviewer is still in its turn: hand the verdict on without waiting for it.
+        projects::autopilot::spawn_advance(st.clone(), sink.clone(), t.id.clone());
+    }
+    Ok(format!("Recorded: {} at {}.", if passed { "passed" } else { "failed" }, &expected[..8]))
+}
+
 // The thread lifecycle describes Council's local process. A running
 // monitor alone is no evidence that the remote task is still working.
 fn with_cloud_progress(t: &Thread, mut row: Value) -> Value {
@@ -386,11 +420,23 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     None if account.kind.as_str() == "claude" && project.worker_tools.claude_cloud_default => (true, "cloud: project setting".into()),
                     None if account.kind.as_str() == "codex" && project.worker_tools.cloud_default => (true, "cloud: project setting".into()),
                     None => match projects::placement::choose(st, &project, args, &task, &account)? {
-                        projects::placement::Placement::Cloud(a) => { account = a; (true, "cloud: cloud first".into()) }
+                        projects::placement::Placement::Cloud(a, note) => {
+                            // A Codex cloud task can't honor a model, effort, speed or Claude choice.
+                            for key in ["effort", "speed", "model", "provider", "account_id"] {
+                                if let Some(o) = options.as_object_mut() { o.remove(key); }
+                            }
+                            if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"] = json!("codex"); }
+                            if args.get("account").is_some() { options["account_id"] = json!(a.id); }
+                            account = a;
+                            (true, note.map_or_else(|| "cloud: cloud first".to_string(), |n| format!("cloud: cloud first ({n})")))
+                        }
                         projects::placement::Placement::Local(why) => (false, format!("local: {why}")),
                     },
                 };
                 let backend = account.kind.as_str();
+                // A read-only cloud worker is a cloud reviewer: its verdict is read from its final
+                // message (projects::autopilot), and only threads with this origin may run that way.
+                let profile_is_read_only = profile == "read_only";
                 let before: Vec<String> = st.store.threads(Some(&g.project_id))?.into_iter().map(|t| t.id).collect();
                 if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
                     bail!("Claude cloud starts only from the configured base");
@@ -398,7 +444,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let t = projects::start_configured(
                     st.clone(),
                     sink.clone(),
-                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: args["model"].as_str().map(String::from), created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
                     options,
                 )
                 .await
@@ -414,8 +460,10 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                         .unwrap_or(true);
                     spawn_failed(e, left_behind)
                 })?;
-                if placement == "cloud: cloud first" {
-                    projects::note(st, &sink, &t.id, &format!("Cloud first: runs as a Codex cloud task on {}.", account.name));
+                if let Some(rest) = placement.strip_prefix("cloud: cloud first") {
+                    let why = rest.trim().trim_start_matches('(').trim_end_matches(')');
+                    let why = if why.is_empty() { String::new() } else { format!(" Note: {why}.") };
+                    projects::note(st, &sink, &t.id, &format!("Cloud first: runs as a Codex cloud task on {}.{why}", account.name));
                 } else if let Some(why) = placement.strip_prefix("local: ").filter(|w| !["requested", "cloud first is off", "the project isn't on GitHub"].contains(w)) {
                     projects::note(st, &sink, &t.id, &format!("Runs locally, not in the cloud: {why}."));
                 }
@@ -708,34 +756,11 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 }
             }
             let reviewer = st.store.thread(&g.thread_id)?;
-            let facts = crate::orchestration::dispatch::facts(&st.store,&reviewer.id)?;
-            if facts["review_of"].as_str().is_some_and(|id| id != t.id) {
-                bail!("This reviewer was assigned to another worker");
-            }
-            if reviewer.backend == t.backend && (crate::orchestration::dispatch::review_mode(&st.store,&t)? == "require" ||
-                crate::orchestration::dispatch::review_mode(&st.store,&reviewer)? == "require") {
-                bail!("This review requires an independent provider");
-            }
             let passed = args["passed"].as_bool().context("`passed` is required")?;
             let summary = s(args, "summary")?;
             let expected = s(args, "expected_sha")?;
-            crate::github::reservation::verify(st, &mut t).await?;
-            let head = projects::current_head(st, &t).await?;
-            projects::verify_review_sha(Some(expected), &head)?;
-            if crate::orchestration::dispatch::critical(&st.store,&t)? {
-                crate::orchestration::dispatch::eligible_reviewer(&st.store,&t,&reviewer)?;
-            }
             let (backend, by) = author(st, g);
-            let it = st.store.add_item(&t.id, "review", &by, summary, Some(&json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": g.thread_id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
-            emit(&sink, &t.id, "item", json!({"item": it}));
-            crate::knowledge::review_recorded(st, &t, &by, passed, summary, expected);
-            projects::coordinator::note(st, &sink, &g.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &expected[..8], summary)).await;
-            if projects::autopilot::enabled(st) {
-                // The reviewer is still in its turn: hand the verdict on without waiting for it.
-                let (st, sink, id) = (st.clone(), sink.clone(), t.id.clone());
-                tokio::spawn(async move { projects::autopilot::advance(&st, &sink, &id).await });
-            }
-            Ok(format!("Recorded: {} at {}.", if passed { "passed" } else { "failed" }, &expected[..8]))
+            record_verdict(st, &reviewer, &mut t, passed, summary, expected, &backend, &by).await
         }
         "open_pr" => {
             let mut t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {

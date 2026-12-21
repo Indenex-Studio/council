@@ -1,14 +1,17 @@
 //! Cloud first (Settings → Workers, `cloud_first`, on by default): where the coordinator's new
-//! work runs when it doesn't say. Work goes to a Codex cloud task wherever that's possible, and
-//! stays on this computer only when it needs it: a GPU, artwork or graphical work, desktop-only
-//! software or hardware, or a review. See docs/cloud-first.md.
+//! work runs when it doesn't say. Running on this computer is a last resort: work goes to a Codex
+//! cloud task unless it truly can't run there (a GPU, desktop art software, local hardware,
+//! graphical sign-off work, or a project that isn't on GitHub). Reviews run in the cloud too
+//! (projects::autopilot). When every Codex account is busy, the work waits for the cloud instead
+//! of running here. See docs/cloud-first.md.
 //!
 //! Codex, not Claude Code on the web: Codex cloud tasks report when a turn ends, so finished
 //! work is reviewed and handed off by itself (projects::autopilot). Claude Code on the web has
 //! no such signal yet, so Claude cloud stays a project setting or an explicit `cloud=true`.
 //!
-//! Explicit choices always win: `cloud`, `device`, `model`, `effort`, `speed`, a backend of
-//! `claude`, or an account that isn't a Codex account keep the work where they put it.
+//! Explicit `cloud` and `device` choices always win. A `model`, `effort`, `speed`, or a Claude
+//! backend or account, can't be honored by a Codex cloud task, so they are dropped and the work
+//! still goes to the cloud; the placement says so.
 
 use super::overflow;
 use crate::backends::{Account, BackendKind};
@@ -18,19 +21,19 @@ use anyhow::Result;
 use serde_json::Value;
 
 pub enum Placement {
-    /// Run it as a Codex cloud task on this account.
-    Cloud(Account),
-    /// Run it where the request put it (this computer or its device); the reason, for the
-    /// coordinator and the worker's thread.
+    /// Run it as a Codex cloud task on this account. The note says what was dropped or changed
+    /// to get it there (a model or Claude choice, local commits GitHub doesn't have), if anything.
+    Cloud(Account, Option<String>),
+    /// Run it on this computer (or the device the request named), and why. Logged.
     Local(String),
 }
 
-/// `task_kind` values that name work for this computer.
-const LOCAL_KINDS: &[&str] = &["gpu", "art", "artwork", "visual", "asset", "assets", "hardware", "desktop", "local"];
+/// `task_kind` values that name work only this computer can do.
+const LOCAL_KINDS: &[&str] = &["gpu", "art", "artwork", "visual", "hardware", "desktop", "local"];
 
 /// Words and phrases in a task that mean it needs this computer, with the reason. Matched on
-/// whole words, case-insensitively. A false match only keeps work local, which is always safe;
-/// the coordinator says `cloud=false` for anything this list misses.
+/// whole words, case-insensitively. Running here is a last resort, so the list is only what the
+/// cloud can't do: a GPU, desktop art software, and local hardware or desktop-only software.
 const LOCAL_SIGNS: &[(&str, &[&str])] = &[
     ("it needs a GPU", &["gpu", "gpus", "cuda", "cudnn", "rocm", "opencl", "tensorrt", "nvidia", "vram"]),
     (
@@ -46,7 +49,6 @@ const LOCAL_SIGNS: &[(&str, &[&str])] = &[
         &[
             "xcode", "ios simulator", "android emulator", "adb", "usb", "bluetooth", "serial port",
             "webcam", "microphone", "gamepad", "game controller", "ollama", "lm studio",
-            "this computer", "this machine", "local machine", "my desktop", "my laptop",
         ],
     ),
 ];
@@ -63,15 +65,10 @@ fn words(text: &str) -> String {
 }
 
 /// Why this `spawn_worker` request needs this computer, from what it says about itself, or None.
+/// Reviews and read-only work are not on this list: they run in the cloud.
 pub fn local_only(args: &Value) -> Option<String> {
     if args["visual"] == true {
-        return Some("graphical work runs on this computer".into());
-    }
-    if args["review_of"].is_string()
-        || matches!(args["task_kind"].as_str(), Some("review" | "code_review" | "design_review"))
-        || args["permission_profile"] == "read_only"
-    {
-        return Some("reviews and read-only work run on this computer".into());
+        return Some("graphical work needs visual sign-off on this computer".into());
     }
     if let Some(kind) = args["task_kind"].as_str() {
         if LOCAL_KINDS.contains(&kind.to_ascii_lowercase().as_str()) {
@@ -90,6 +87,14 @@ pub fn local_only(args: &Value) -> Option<String> {
 /// Where a coordinator's new worker runs when its request has no `cloud` and the project's
 /// own cloud default for that backend is off. `delegated` is the account routing picked.
 pub fn choose(st: &AppState, project: &Project, args: &Value, task: &Value, delegated: &Account) -> Result<Placement> {
+    let placement = decide(st, project, args, task, delegated)?;
+    if let Placement::Local(why) = &placement {
+        eprintln!("council: cloud first kept a worker for project {} on this computer: {why}", project.id);
+    }
+    Ok(placement)
+}
+
+fn decide(st: &AppState, project: &Project, args: &Value, task: &Value, delegated: &Account) -> Result<Placement> {
     let local = |r: &str| Ok(Placement::Local(r.to_string()));
     if !st.settings().cloud_first {
         return local("cloud first is off");
@@ -97,35 +102,46 @@ pub fn choose(st: &AppState, project: &Project, args: &Value, task: &Value, dele
     if let Some(reason) = local_only(args) {
         return Ok(Placement::Local(reason));
     }
-    if args.get("device").is_some() || args.get("start_from_branch").is_some() {
-        return local("a computer or starting branch was chosen for it");
+    if args.get("device").is_some() {
+        return local("a computer was chosen for it");
     }
-    if ["model", "effort", "speed"].iter().any(|k| args.get(*k).is_some()) {
-        return local("a model, effort or speed was chosen for it, which cloud tasks can't honor");
-    }
-    if delegated.kind != BackendKind::Codex && (args.get("backend").is_some() || args.get("provider").is_some() || args.get("account").is_some()) {
-        return local("a Claude account was chosen for it, and Claude cloud work can't be handed off by itself yet");
+    if args.get("start_from_branch").is_some() {
+        return local("a starting branch was chosen for it, and cloud tasks start from the base on GitHub");
     }
     if project.github_repo.as_deref().is_none_or(|r| r.trim().is_empty()) || project.repo_path.is_none() {
         return local("the project isn't on GitHub");
     }
-    // The cloud task starts from the base on GitHub, while local work starts from the local
-    // base. Local commits GitHub doesn't have would silently be missing in the cloud.
+    let mut notes = vec![];
+    if ["model", "effort", "speed"].iter().any(|k| args.get(*k).is_some()) {
+        notes.push("its model, effort or speed choice was dropped, because cloud tasks can't honor it".to_string());
+    }
+    let claude_named = delegated.kind != BackendKind::Codex && (args.get("backend").is_some() || args.get("provider").is_some() || args.get("account").is_some());
+    if claude_named {
+        notes.push("it runs on Codex, not the Claude account chosen for it, because Claude cloud work can't be handed off by itself yet".to_string());
+    }
+    // The cloud task starts from the base on GitHub. Local commits GitHub doesn't have are not
+    // a reason to run here: the work starts from GitHub's base, and the placement says so.
     if let Some(repo) = project.repo_path.as_deref() {
         let base = project.base_branch.as_deref().unwrap_or("main");
         let pushed = format!("refs/remotes/origin/{base}");
         let local_base = format!("refs/heads/{base}");
         if super::git::git(std::path::Path::new(repo), &["merge-base", "--is-ancestor", &local_base, &pushed]).is_err() {
-            return local("its base has commits that aren't on GitHub yet");
+            notes.push(format!("it starts from {base} on GitHub; local commits on {base} that aren't pushed yet aren't included"));
         }
     }
     let mut facts = task.clone();
     facts["visual"] = serde_json::json!(false);
+    let named = delegated.kind == BackendKind::Codex && args.get("account").is_some();
     let prefer = (delegated.kind == BackendKind::Codex).then_some(delegated.id.as_str());
-    match overflow::codex_account(st, &project.id, &facts, prefer, args.get("account").is_some())? {
-        Some(a) => Ok(Placement::Cloud(a)),
-        None => local("no Codex account can take it now (each is at its cloud task limit or a usage limit, or routing policy doesn't allow a cloud launch)"),
+    if let Some(a) = overflow::codex_account(st, &project.id, &facts, prefer, named)? {
+        return Ok(Placement::Cloud(a, (!notes.is_empty()).then(|| notes.join("; "))));
     }
+    // Every Codex account is at its cloud task limit or a usage limit: wait for the cloud.
+    if let Some(a) = overflow::codex_account_waiting(st, &project.id, &facts, prefer, named)? {
+        notes.push(format!("{} is busy, so it waits in the cloud queue", a.name));
+        return Ok(Placement::Cloud(a, Some(notes.join("; "))));
+    }
+    local("no Codex account is set up, or routing policy doesn't allow a cloud launch for it")
 }
 
 #[cfg(test)]
@@ -139,8 +155,6 @@ mod tests {
         assert_eq!(local_only(&plain), None);
         for (args, why) in [
             (json!({"title": "Hero sprite", "task": "x", "visual": true}), "graphical"),
-            (json!({"title": "Review 3", "task": "x", "review_of": "3"}), "review"),
-            (json!({"title": "Check", "task": "x", "permission_profile": "read_only"}), "read-only"),
             (json!({"title": "Train", "task": "x", "task_kind": "GPU"}), "task kind"),
             (json!({"title": "Speed up inference", "task": "Profile the CUDA kernels."}), "GPU"),
             (json!({"title": "Terrain", "task": "Export a heightmap from Gaea."}), "art software"),
@@ -150,6 +164,16 @@ mod tests {
         ] {
             let r = local_only(&args);
             assert!(r.as_deref().is_some_and(|r| r.contains(why)), "{args} -> {r:?}");
+        }
+        // Reviews, read-only work and vague mentions of this machine run in the cloud.
+        for args in [
+            json!({"title": "Review 3", "task": "x", "review_of": "3"}),
+            json!({"title": "Check", "task": "x", "permission_profile": "read_only"}),
+            json!({"title": "Review", "task": "x", "task_kind": "review"}),
+            json!({"title": "Assets", "task": "Regenerate the asset manifest", "task_kind": "assets"}),
+            json!({"title": "Speed", "task": "Builds are slow on this machine and my laptop."}),
+        ] {
+            assert_eq!(local_only(&args), None, "{args}");
         }
         // Whole words only: "debugging" isn't "gpu", "adbc" isn't "adb", "mayan" isn't "maya".
         assert_eq!(local_only(&json!({"title": "Debugging", "task": "adbc driver for the Mayan calendar"})), None);
