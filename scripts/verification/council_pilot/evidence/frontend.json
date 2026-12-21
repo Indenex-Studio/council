@@ -1,5 +1,5 @@
 {
-  "schema": "council-pilot/frontend-evidence/4",
+  "schema": "council-pilot/frontend-evidence/5",
   "observation_only": true,
   "authority": "none",
   "date": "2026-12-21",
@@ -151,6 +151,33 @@
         "classification": "unavailable",
         "counts": null
       }
+    ],
+    "rerun_after_redesign": [
+      {
+        "argv": [
+          "npm",
+          "test"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.26,
+        "last_output_line": "sh: 1: vitest: not found",
+        "classification": "unavailable",
+        "counts": null
+      },
+      {
+        "argv": [
+          "npm",
+          "run",
+          "check"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.13,
+        "last_output_line": "sh: 1: svelte-check: not found",
+        "classification": "unavailable",
+        "counts": null
+      }
     ]
   },
   "historical_failure_search": {
@@ -228,6 +255,7 @@
   },
   "helper": {
     "path": "scripts/verification/council_pilot/frontend_cases.py",
+    "report_schema": "council-pilot/frontend-cases/2",
     "argv": [
       "python3",
       "-IB",
@@ -243,8 +271,46 @@
       "ts_error": "adds src/lib/council_pilot_injected.ts with a string assigned to a number; detector: check",
       "test_failure": "adds src/lib/council_pilot_injected.test.ts asserting 1 + 1 is 3; detector: test"
     },
+    "commands_run_per_case": {
+      "test": [
+        "node",
+        "node_modules/vitest/<bin>",
+        "run",
+        "--reporter=json",
+        "--outputFile=<results>/test.json"
+      ],
+      "check": [
+        "node",
+        "node_modules/svelte-check/<bin>",
+        "--tsconfig",
+        "./tsconfig.json",
+        "--output",
+        "machine"
+      ],
+      "note": "The arguments after the npm script's own only select structured results; the report file lies in the helper's own folder."
+    },
+    "judging": {
+      "evidence": "Only structured results count: vitest's JSON report and svelte-check's machine output lines.",
+      "streams": "stdout and stderr are captured separately, at most 1 MiB each, lines at most 8192 characters, read in one linear pass with plain string handling. Blank lines are skipped. Every other line must be one the structured format defines (for vitest only the 'JSON report written to' line; nothing at all on svelte-check's stderr).",
+      "uncertain_command": "Any unexplained line, cut-off stream, over-long line, missing, malformed or self-contradicting result, a file failing other than through its failed assertions, an exit status that disagrees with the result, a crash. A timeout covers the run and the reading of its results.",
+      "caught": "The baseline is clean and cleaned up; the detector exits 1 and its structured result is the baseline's plus exactly one failure: for the type check the diagnostic (src/lib/council_pilot_injected.ts, 1:14, \"Type 'string' is not assignable to type 'number'.\"), for the tests one failed assertion (src/lib/council_pilot_injected.test.ts, title 'council_pilot_injected failure', one message whose first line is 'AssertionError: expected 2 to be 3 // Object.is equality'); every other command passes with a result identical to its baseline.",
+      "unavailable": "Dependencies absent, a tool missing, one of the eight compared packages missing or at another version than the lockfile, a configuration package the commit's tsconfig.json extends missing, an unrecognised npm script, or a tool reporting a missing module.",
+      "cleanup": "The tools get an owned node_modules folder holding one link per installed package, so their caches land in the snapshot. Afterwards the helper removes only the folder it created (checked by device and inode), making owned folders writable first and never following links, then checks the borrowed folder's entries and change time. A failed cleanup or a changed borrowed folder turns the case inconclusive and the exit status to 3.",
+      "exit_status": "0 only when the baseline is clean, every injection is caught and every case cleaned up; 3 for anything unavailable or inconclusive; 1 for a failing baseline or a missed injection.",
+      "compared_packages": [
+        "vitest",
+        "svelte-check",
+        "typescript",
+        "svelte",
+        "vite",
+        "jsdom",
+        "@tsconfig/svelte",
+        "@sveltejs/vite-plugin-svelte"
+      ],
+      "compared_package_count": 8
+    },
     "report": {
-      "schema": "council-pilot/frontend-cases/1",
+      "schema": "council-pilot/frontend-cases/2",
       "observation_only": true,
       "authority": "none",
       "commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
@@ -254,21 +320,21 @@
           "case": "baseline",
           "detector": null,
           "commands": [],
-          "setup_seconds": 0.108,
+          "setup_seconds": 0.114,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.007,
+          "cleanup_seconds": 0.008,
           "cleaned_up": true,
-          "total_seconds": 0.115
+          "total_seconds": 0.122
         },
         {
           "case": "ts_error",
           "detector": "check",
           "commands": [],
-          "setup_seconds": 0.119,
+          "setup_seconds": 0.115,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.007,
+          "cleanup_seconds": 0.011,
           "cleaned_up": true,
           "total_seconds": 0.126
         },
@@ -276,24 +342,21 @@
           "case": "test_failure",
           "detector": "test",
           "commands": [],
-          "setup_seconds": 0.124,
+          "setup_seconds": 0.109,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.01,
+          "cleanup_seconds": 0.009,
           "cleaned_up": true,
-          "total_seconds": 0.135
+          "total_seconds": 0.118
         }
       ],
       "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
       "summary": {
         "unavailable": 3
       },
-      "total_seconds": 0.381,
+      "total_seconds": 0.37,
       "exit_status": 3
-    },
-    "caught_rule": "Precedence over every command of a case and of its baseline: (1) unavailable if any command could not run or a failed command's output reports a missing dependency, including configuration such as @tsconfig/svelte/tsconfig.json; (2) inconclusive if any command timed out, crashed, had its output capture cut off at the 2 MiB limit, or printed an infrastructure or tool error (disk full/ENOSPC, worker error, unhandled error, out of memory), whatever valid lines were also printed; (3) only then caught, which needs the detector to exit 1, to print the exact expected whole lines once (the FAIL heading of the injected test followed by 'AssertionError: expected 2 to be 3 // Object.is equality', or the injected file at 1:14 followed by \"Error: Type 'string' is not assignable to type 'number'.\"), exactly one more error line than its baseline, counts showing exactly one new failure, and every other command passing with baseline counts.",
-    "isolation": "Injected files are created exclusively as new regular files; a link at the path or in any parent folder, or an archive the tar data filter refuses, makes the case unavailable.",
-    "exit_status_rule": "0 only when the baseline is clean and every injection is caught; 3 for anything unavailable or inconclusive; 1 for a failing baseline or a missed injection."
+    }
   },
   "helper_tests": {
     "argv": [
@@ -307,43 +370,440 @@
       "-p",
       "test_*.py"
     ],
-    "exit_code": 0,
-    "tests_run": 21,
-    "failures": 0,
-    "errors": 0,
-    "wall_seconds": 15.9,
-    "fixtures": "A tiny temporary git repository and stand-in vitest/svelte-check tools written in Python; no Node.js package or network is used.",
-    "outcomes_by_fixture": {
-      "positive controls (plain output; one megabyte of output under the limit)": "caught, exit status 0",
-      "assertion reads 'expected 2 to be 30'; position 1:140": "inconclusive, exit status 3",
-      "expected text inside a longer line": "inconclusive, exit status 3",
-      "valid lines and counts, then over 2 MiB of output hiding a worker error": "inconclusive (output_truncated), exit status 3",
-      "valid lines and counts, then over 2 MiB of harmless output": "inconclusive (output_truncated), exit status 3",
-      "passing baseline with over 2 MiB of output": "all three cases inconclusive, exit status 3",
-      "valid lines and counts plus 'ENOSPC: no space left on device'": "inconclusive, exit status 3",
-      "valid lines and counts plus an unrelated TypeError line": "inconclusive, exit status 3",
-      "valid lines and counts plus an unhandled worker error": "inconclusive, exit status 3",
-      "other command exits 134 or fails only while a defect is injected": "inconclusive, exit status 3",
-      "TS6053 for @tsconfig/svelte/tsconfig.json, in the baseline or only in the injected run": "unavailable, exit status 3",
-      "tsconfig.json extends @tsconfig/svelte/tsconfig.json and the package is not installed": "unavailable before anything runs; caught once the file is present",
-      "missing-module errors naming the injected file; missing tool; version mismatch; no node_modules": "unavailable, exit status 3",
-      "different error naming the injected file; expected lines without counts; an extra failure": "inconclusive, exit status 3",
-      "tool exits 0 despite the injection": "missed, exit status 1",
-      "timeout; crash; scratch folder that cannot be written": "inconclusive, exit status 3",
-      "links at or above the injection path; absolute link in the archive": "unavailable, nothing written outside the snapshot"
-    }
+    "runs": [
+      {
+        "user": "root (the cloud container's default)",
+        "exit_code": 0,
+        "tests_run": 27,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 1,
+        "wall_seconds": 21.1,
+        "skipped_test": "cleanup failure from a read-only scratch folder: file permissions do not bind the superuser"
+      },
+      {
+        "user": "unprivileged (setpriv to uid 65534, copies of the two Python files in a throwaway folder)",
+        "exit_code": 0,
+        "tests_run": 27,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "wall_seconds": 20.6
+      }
+    ],
+    "fixtures": "A tiny temporary git repository and stand-in vitest/svelte-check tools written in Python that produce the structured results and misbehave on request; no Node.js package or network is used.",
+    "actual_outcomes_by_fixture": {
+      "note": "Each row is one real run of the helper with both stand-in tools in that mode (root user): verdicts for baseline, ts_error, test_failure; the helper's exit status; whether every case cleaned up.",
+      "rows": [
+        {
+          "fixture": "positive control: quiet tools, exact injected failures",
+          "mode": "ok",
+          "verdicts": [
+            "clean",
+            "caught",
+            "caught"
+          ],
+          "exit_status": 0,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "positive control: 100 kB of spaces and of tabs on both streams",
+          "mode": "blank100k_always",
+          "verdicts": [
+            "clean",
+            "caught",
+            "caught"
+          ],
+          "exit_status": 0,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "positive control: tools leave a read-only cache folder in the snapshot's node_modules",
+          "mode": "cache_always",
+          "verdicts": [
+            "clean",
+            "caught",
+            "caught"
+          ],
+          "exit_status": 0,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "assertion reads 'expected 2 to be 30'; diagnostic at 1:140",
+          "mode": "be30",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "expected text inside a longer message",
+          "mode": "longer",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "failure under another test title / file name",
+          "mode": "renamed",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "unknown extra structured failure beside the expected one",
+          "mode": "extra_diag",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "unknown extra output line beside valid results",
+          "mode": "extra_text",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "EACCES on stderr beside valid results, injected runs only",
+          "mode": "eacces",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "EACCES on stderr in every run, baseline exits 0",
+          "mode": "eacces_always",
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "ENOSPC on stderr beside valid results, injected runs only",
+          "mode": "enospc",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "ENOSPC on stderr in every run, baseline exits 0",
+          "mode": "enospc_always",
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "unhandled worker error on stderr before the results",
+          "mode": "worker",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "unhandled worker error on stderr after the results",
+          "mode": "late_worker",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "a test file / the check failing outside any assertion or diagnostic",
+          "mode": "file_error",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "valid results, then more than 1 MiB on stderr",
+          "mode": "flood",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "passing baseline with more than 1 MiB on stderr",
+          "mode": "flood_always",
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "the expected line behind 100 kB of leading spaces",
+          "mode": "padded",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "exit 1 with no structured result",
+          "mode": "noresult",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "malformed structured result",
+          "mode": "badjson",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "result whose counts contradict its content",
+          "mode": "inconsistent",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "test run that ran no tests",
+          "mode": "empty_always",
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "startup failure: message on stderr, exit 1, no result",
+          "mode": "startup",
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "crash with exit 134",
+          "mode": "abort",
+          "verdicts": [
+            "inconclusive",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "missing package reported by the tools, injected runs only",
+          "mode": "missing",
+          "verdicts": [
+            "clean",
+            "unavailable",
+            "unavailable"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "missing package reported by the tools in every run",
+          "mode": "missing_always",
+          "verdicts": [
+            "unavailable",
+            "unavailable",
+            "unavailable"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "svelte-check reports @tsconfig/svelte/tsconfig.json not found, injected run only",
+          "mode": "tsconfig",
+          "verdicts": [
+            "clean",
+            "unavailable",
+            "caught"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "svelte-check reports @tsconfig/svelte/tsconfig.json not found in every run",
+          "mode": "tsconfig_always",
+          "verdicts": [
+            "unavailable",
+            "unavailable",
+            "unavailable"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "baseline already has one failing test and one type error",
+          "mode": "red",
+          "verdicts": [
+            "failing",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "tools exit 0 despite the injection",
+          "mode": "blind",
+          "verdicts": [
+            "clean",
+            "missed",
+            "missed"
+          ],
+          "exit_status": 1,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "the other command crashes only while a defect is injected",
+          "mode": "companion_abort",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        },
+        {
+          "fixture": "the other command fails only while a defect is injected",
+          "mode": "companion_red",
+          "verdicts": [
+            "clean",
+            "inconclusive",
+            "inconclusive"
+          ],
+          "exit_status": 3,
+          "all_cleaned_up": true,
+          "leftover_folders": 0
+        }
+      ]
+    },
+    "also_covered_by_tests": [
+      "forced cleanup failure (removal raises): all cases inconclusive with reason cleanup_failed, exit status 3, the verdict before cleanup kept for reference",
+      "only the baseline's cleanup failing: later cases inconclusive too",
+      "read-only scratch folder at cleanup (unprivileged run): baseline inconclusive with cleanup_failed:PermissionError",
+      "a tool writing into the borrowed node_modules: inconclusive with borrowed_dependencies_changed",
+      "cleanup of a folder holding read-only folders and links to outside: removed; the outside folder, its file and its mode unchanged; a replaced work folder is not touched",
+      "parsing past the time budget: timeout; a megabyte of blank lines and very long lines parsed in under a second",
+      "samples of unexplained output carry no local paths",
+      "links at or above the injection path, absolute links in the archive, tracked node_modules, unknown npm script, missing tool, version mismatch, absent pinned package, missing tsconfig base package, bad commit ids"
+    ]
   },
   "limitations": [
     "No real vitest or svelte-check run is recorded: permitted dependencies are absent, so there are no pass/fail counts or tool wall times for Council's front end in this evidence.",
-    "The helper's output parsing and its exact-failure patterns are verified only against stand-in tools that imitate vitest and svelte-check output.",
-    "The rules are deliberately strict and unproven against the real tools: a real run could come out inconclusive if vitest or svelte-check word the failure differently, print other error lines, or print over 2 MiB. That errs towards not claiming a catch.",
-    "A failed command whose output reports a missing module or configuration file is always unavailable, so a commit whose own code imports something that does not exist would also read as unavailable rather than failing.",
+    "Runtime gap: the structured formats are implemented from the tools' documented formats and exercised only with stand-ins. Not confirmed against vitest 5.1.2 or svelte-check 4.8.1: the JSON report's field names and per-file message, whether vitest prints anything besides the 'JSON report written to' line, svelte-check's machine line layout and its 1:14 position, and whether real runs keep both streams otherwise silent (compiler or plugin warnings on stderr would make a real run inconclusive). Any difference shows as inconclusive with a sample of the unexplained lines, never as caught.",
+    "Runtime gap: giving the tools an owned node_modules folder of links, instead of one link to the whole folder, is untested with the real tools.",
+    "The helper adds reporter arguments to the two recognised npm scripts and runs the tools directly (node plus the package's declared bin) instead of invoking npm; any other script text is reported unavailable.",
+    "A tool reporting a missing module is always unavailable, so a commit whose own code imports something that does not exist would also read as unavailable rather than failing.",
     "A case is unavailable unless both commands can run, so one missing tool hides what the other would have shown.",
-    "The helper runs the tools directly (node plus the package's declared bin) for the two recognised script texts instead of invoking npm; any other script text is reported unavailable.",
     "The tools execute the pinned commit's own test code and Vite configuration, so only a trusted commit should be pinned.",
-    "node_modules is linked into the snapshot, not copied; the real tools may write their own cache folders inside it.",
-    "The dependency check compares six key package versions with the commit's lockfile, not the whole tree.",
+    "The dependency check compares eight package versions with the commit's lockfile, not the whole tree. The borrowed-folder check compares its top-level entries and change time, not every file below.",
+    "Output files are read up to fixed limits but a tool can still write more to disk until its timeout.",
     "Injected cases add new files only; they show that each command notices a defect of that kind, not that existing tests cover existing code.",
+    "None of the six historical candidates was replayed.",
     "Results are observations. They change no CI job, approve nothing and justify skipping nothing."
   ],
   "withdrawn": {
