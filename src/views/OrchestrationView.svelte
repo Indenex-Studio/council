@@ -12,9 +12,9 @@
   let hover = $state<string | null>(null);
   let filter = $state<"active" | "all">("active");
 
-  // Read-only polling. The snapshot never writes, so a tight interval is safe;
-  // it pauses while the window is hidden.
-  const POLL_MS = 3000;
+  // Read-only polling, off Council's main thread; it pauses while the window is
+  // hidden. Five seconds keeps it live without competing with busy workers.
+  const POLL_MS = 5000;
   async function load() {
     if (typeof document !== "undefined" && document.hidden) return;
     try {

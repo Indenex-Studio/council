@@ -528,6 +528,8 @@ impl Service {
             .stderr(log)
             .kill_on_drop(true)
             .process_group(0);
+        // Builds and tests are background work: the desktop and Council's window go first.
+        crate::priority::lower(&mut c, crate::priority::verify_nice(lane == Lane::Heavy));
         for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
             c.env_remove(k);
         }
