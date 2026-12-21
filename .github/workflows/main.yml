@@ -1,0 +1,78 @@
+# Runs on every push to main:
+#  - keeps the Rust compile caches warm, so a tagged release (release.yml) only recompiles what changed;
+#  - builds the Linux app and publishes it as the rolling "edge" prerelease once the tests pass.
+#    Install it with `scripts/install.sh edge`. The app's update check reads releases/latest, which
+#    never points at a prerelease, so installed copies are never offered an edge build.
+# Pull requests that change the workflows run the test and build jobs too, without publishing.
+name: Main
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: [".github/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: test
+      - name: Unit tests
+        run: cd src-tauri && cargo test --lib
+
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: release
+      - name: Build
+        run: npx tauri build --no-bundle
+      - name: Collect
+        run: |
+          mkdir out
+          cp src-tauri/target/release/council out/council-linux-x86_64
+          cp src-tauri/icons/128x128.png out/council.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: council-linux-x86_64
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  edge:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: edge-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: council-linux-x86_64
+          path: out
+      - name: Publish the edge prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          gh release delete edge --repo "$REPO" --yes --cleanup-tag 2>/dev/null || true
+          gh release create edge out/* --repo "$REPO" --target "$SHA" --prerelease --latest=false \
+            --title "Council edge (${SHA::7})" \
+            --notes "Unreleased build of main at $SHA, built $(date -u +%Y-%m-%dT%H:%MZ). Install with scripts/install.sh edge. Not offered as an update."

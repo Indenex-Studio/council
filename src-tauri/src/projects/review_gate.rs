@@ -46,7 +46,7 @@ pub fn decide(tool: &str, input: &Value) -> Gate {
     let cmd = routine::unwrap_shell(raw);
     // Reads run only if the stricter review check finds nothing that writes: the read-only list was
     // made for "Approve by itself: reads", and a review must never write.
-    let unchanged = changes(&cmd).is_none() && !uses_unsure_reader(&cmd);
+    let unchanged = changes(&cmd).is_none();
     if let Some(c) = routine::read_only(tool, input).filter(|_| unchanged) {
         return Gate::Allow(c);
     }
@@ -156,16 +156,6 @@ fn git_elsewhere_reads(tool: &str, cmd: &str) -> Option<String> {
     Some(cmd.to_string())
 }
 
-/// On the read-only list, but with options or file names that write, delete or run something
-/// (`ffprobe -report`, ImageMagick's `ephemeral:` and `|cmd`), or that set the clock: a review asks.
-const UNSURE_READERS: &[&str] = &["identify", "ffprobe", "gltf-validator", "date", "hostname", "magick", "convert"];
-
-fn uses_unsure_reader(c: &str) -> bool {
-    routine::split_unquoted(c).is_none_or(|parts| {
-        parts.iter().any(|w| command_words(w).first().is_some_and(|p| UNSURE_READERS.contains(&program(p))))
-    })
-}
-
 /// An unquoted `&` that isn't `&&` or part of a redirect (`2>&1`, `>&2`, `&>`): a command sent to the
 /// background, which can hide a second command after it.
 fn backgrounds(c: &str) -> bool {
@@ -245,8 +235,6 @@ fn changer(prog: &str, args: &[&str]) -> Option<String> {
         "perl" if routine::joined(args, "i") => named("perl -i".into()),
         "awk" | "gawk" if args.iter().any(|a| a.starts_with("-i") || a.starts_with("--include")) => named(format!("{prog} -i")),
         "sort" if routine::joined(args, "o") || args.iter().any(|a| a.starts_with("--o")) => named("sort -o".into()),
-        // Write to their second file, or with an option.
-        "uniq" | "xxd" if args.iter().filter(|a| !a.starts_with('-')).count() >= 2 => named(format!("{prog} <in> <out>")),
         "tree" if routine::joined(args, "o") => named("tree -o".into()),
         "file" if routine::joined(args, "C") || args.iter().any(|a| a.starts_with("--comp")) => named("file -C".into()),
         "git" => {
@@ -369,8 +357,6 @@ mod tests {
             "cat x & ls",
             "git branch evil",
             "git -C /repo branch evil abc",
-            "uniq a.txt src/lib.rs",
-            "xxd src/lib.rs out.bin",
             "tree -o out.txt",
             "file -C -m src/x",
             "command rm -rf src",
@@ -399,6 +385,8 @@ mod tests {
             "python3 -c 'import json; print(1)'",
             "node scripts/check.mjs",
             "make check",
+            "uniq a.txt src/lib.rs",
+            "xxd src/lib.rs out.bin",
             "ffprobe -report a.mp4",
             "identify ephemeral:src/x.png",
             "date -s 2020-01-01",

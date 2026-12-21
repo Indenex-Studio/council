@@ -17,7 +17,7 @@ pub fn validate_task(
     store: &Store,
     project: &str,
     profile: &str,
-    cloud: bool,
+    _cloud: bool,
     v: &Value,
 ) -> Result<()> {
     for k in v.as_object().context("Expected task metadata")?.keys() {
@@ -67,10 +67,8 @@ pub fn validate_task(
             Some("review" | "code_review" | "design_review")
         )
     {
-        ensure!(
-            !cloud && profile == "read_only",
-            "Review needs a local read-only worker"
-        );
+        // Codex cloud reviews are read-only by what Council does with them (projects::cloud).
+        ensure!(profile == "read_only", "Review needs a read-only worker");
     }
     let mut probe = v.clone();
     probe["id"] = json!("candidate");
@@ -355,11 +353,11 @@ pub fn eligible_reviewer(store: &Store, t: &Thread, r: &Thread) -> Result<()> {
             && t.account_id.is_some()
             && r.account_id != t.account_id
             && r.project_id == t.project_id
-            && !r.cloud
+            && (!r.cloud || crate::projects::autopilot::is_cloud_reviewer(r))
             && r.profile == "read_only"
             && matches!(r.kind.as_str(), "worker" | "reviewer")
             && store.account(account)?.kind.as_str() == r.backend,
-        "Critical reviews require independent local read-only reviewers"
+        "Critical reviews require independent read-only reviewers"
     );
     let assignment = facts(store, &r.id)?;
     ensure!(

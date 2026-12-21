@@ -196,6 +196,7 @@ pub async fn create(
     brief: &str,
 ) -> Result<String> {
     super::cloud::check_profile(&t.profile)?;
+    anyhow::ensure!(t.profile != "read_only", "Read-only Claude cloud work is unsupported: Council can't tell when its turn ends. Use Codex for cloud reviews.");
     let (repo, base, branch) = target(p, t)?;
     github::enabled(st)?;
     ensure!(
@@ -268,6 +269,7 @@ pub async fn create(
 
 pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Result<()> {
     super::cloud::check_profile(&t.profile)?;
+    anyhow::ensure!(t.profile != "read_only", "Read-only Claude cloud work is unsupported: Council can't tell when its turn ends. Use Codex for cloud reviews.");
     pinned(&st.store.project(&t.project_id)?, t)?;
     github::enabled(st)?;
     let account = st

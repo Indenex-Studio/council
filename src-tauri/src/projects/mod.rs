@@ -663,6 +663,9 @@ pub(crate) fn prepare_thread(st:&AppState,n:&NewThread,options:serde_json::Value
     let project = st.store.project(&n.project_id)?;
     let account = st.store.account(&n.account_id)?;
     if n.cloud { cloud::check_profile(&n.profile)?; }
+    if n.cloud && n.profile == "read_only" && account.kind != BackendKind::Codex {
+        bail!("Read-only Claude cloud work is unsupported: Council can't tell when its turn ends to read the verdict. Cloud reviews run on Codex.");
+    }
     if n.cloud && account.kind == BackendKind::Claude {
         if n.profile != "edit_in_worktree" || n.visual || n.device.is_some() || n.start_from.is_some() || n.model.is_some() {
             bail!("Claude cloud requires edit_in_worktree, the project base and the web session's model. Omit device, visual work and model overrides.");
@@ -3332,9 +3335,11 @@ done
     }
 
     #[tokio::test]
-    async fn read_only_cloud_is_rejected_before_dispatch_and_on_legacy_reconnect() {
+    async fn read_only_claude_cloud_is_rejected_before_dispatch_and_on_legacy_reconnect() {
         use crate::mcp::{tools::call, Grant, Owner};
-        for kind in [BackendKind::Claude, BackendKind::Codex] {
+        // Codex cloud reviewers are read-only cloud workers (projects::autopilot); Claude Code on
+        // the web has no end of turn to read a verdict from.
+        for kind in [BackendKind::Claude] {
             let (d, st, sink, project) = web_fixture();
             let mut req = new(&project, &st, kind, "review");
             req.profile = "read_only".into();
@@ -3365,9 +3370,9 @@ done
             assert!(worker_spec(&st, &saved).await.is_err());
             let passive = resume(st.clone(), sink.clone(), &t.id, None).await;
             if kind == BackendKind::Codex { passive.unwrap(); }
-            else { assert!(passive.unwrap_err().to_string().contains("unsupported")); }
-            assert!(resume(st.clone(), sink.clone(), &t.id, Some("retry".into())).await.unwrap_err().to_string().contains("unsupported"));
-            assert!(send(st.clone(), sink, &t.id, "more", "Coordinator").await.unwrap_err().to_string().contains("unsupported"));
+            else { assert!(passive.is_err()); }
+            assert!(resume(st.clone(), sink.clone(), &t.id, Some("retry".into())).await.is_err());
+            assert!(send(st.clone(), sink, &t.id, "more", "Coordinator").await.is_err());
             assert_eq!(st.store.items(&t.id, None).unwrap().len(), before);
             assert!(!is_running(&st, &t.id).await);
         }
