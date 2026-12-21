@@ -46,7 +46,7 @@ pub fn decide(tool: &str, input: &Value) -> Gate {
     let cmd = routine::unwrap_shell(raw);
     // Reads run only if the stricter review check finds nothing that writes: the read-only list was
     // made for "Approve by itself: reads", and a review must never write.
-    let unchanged = changes(&cmd).is_none() && !uses_unsure_reader(&cmd);
+    let unchanged = changes(&cmd).is_none();
     if let Some(c) = routine::read_only(tool, input).filter(|_| unchanged) {
         return Gate::Allow(c);
     }
@@ -154,16 +154,6 @@ fn git_elsewhere_reads(tool: &str, cmd: &str) -> Option<String> {
     routine::read_only(tool, &serde_json::json!({ "command": plain }))?;
     routine::read_only(tool, &serde_json::json!({ "command": format!("ls {}", quote(dir)) }))?;
     Some(cmd.to_string())
-}
-
-/// On the read-only list, but with options or file names that write, delete or run something
-/// (`ffprobe -report`, ImageMagick's `ephemeral:` and `|cmd`), or that set the clock: a review asks.
-const UNSURE_READERS: &[&str] = &["identify", "ffprobe", "gltf-validator", "date", "hostname", "magick", "convert"];
-
-fn uses_unsure_reader(c: &str) -> bool {
-    routine::split_unquoted(c).is_none_or(|parts| {
-        parts.iter().any(|w| command_words(w).first().is_some_and(|p| UNSURE_READERS.contains(&program(p))))
-    })
 }
 
 /// An unquoted `&` that isn't `&&` or part of a redirect (`2>&1`, `>&2`, `&>`): a command sent to the

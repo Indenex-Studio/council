@@ -881,11 +881,55 @@ pub(super) fn only_reads(prog: &str, args: &[&str]) -> bool {
     match prog {
         "git" if args.iter().any(|a| a.starts_with("--ou") || (args[0] == "grep" && (joined(&[*a], "O") || a.starts_with("--op")))) => false,
         "git" => matches!(args.first().copied().unwrap_or(""), "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "blame" | "grep" | "describe" | "shortlog" | "cat-file" | "merge-base" | "rev-list" | "name-rev")
-            || (args.first() == Some(&"branch") && args.iter().skip(1).all(|a| matches!(*a, "-a" | "-r" | "-v" | "-vv" | "--list" | "--show-current" | "--contains" | "--merged") || !a.starts_with('-')) && args.len() <= 3 && !args.iter().any(|a| matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f"))),
+            || (args.first() == Some(&"branch")
+                // A name lists matching branches only with --list/--contains/--merged; alone it creates one.
+                && (args.iter().skip(1).all(|a| a.starts_with('-')) || args.iter().any(|a| matches!(*a, "--list" | "--contains" | "--merged")))
+                && args.iter().skip(1).all(|a| matches!(*a, "-a" | "-r" | "-v" | "-vv" | "--list" | "--show-current" | "--contains" | "--merged") || !a.starts_with('-')) && args.len() <= 3 && !args.iter().any(|a| matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f"))),
         "find" | "fd" | "fdfind" => !bad_subcommand(prog, args),
         "sort" => !joined(args, "o") && !args.iter().any(|a| a.starts_with("--o") || a.starts_with("--co")),
         "rg" => !args.iter().any(|a| a.starts_with("--pre")),
-        p => READERS.contains(&p),
+        p if READERS.contains(&p) => reader_only_reads(p, args),
+        _ => false,
+    }
+}
+
+/// Programs on the read list that write, delete, run something or change the system with some
+/// arguments: only their reading forms count.
+fn reader_only_reads(prog: &str, args: &[&str]) -> bool {
+    let operands = || args.iter().filter(|a| !a.starts_with('-'));
+    let long = |x: &str| args.iter().any(|a| a.starts_with(x));
+    match prog {
+        // The second file is the output.
+        "uniq" | "xxd" => operands().count() <= 1,
+        "tree" => !joined(args, "o") && !long("--o"),
+        // -C compiles a magic file next to the input.
+        "file" => !joined(args, "C") && !long("--comp"),
+        // Writes a log of piped input.
+        "less" => !joined(args, "oO") && !long("--log") && !long("--LOG"),
+        // Only reading formats: `date -s`/`--set` and BSD `date 0101…` set the clock.
+        "date" => {
+            let mut it = args.iter();
+            while let Some(a) = it.next() {
+                match *a {
+                    "-d" | "-r" | "--date" | "--reference" => {
+                        it.next();
+                    }
+                    a if a.starts_with('+') || a.starts_with("--date=") || a.starts_with("--reference=") => {}
+                    a if a.starts_with('-') && !joined(&[a], "sf") && !a.starts_with("--set") && !a.starts_with("--file") => {}
+                    _ => return false,
+                }
+            }
+            true
+        }
+        // A name, -F/--file or -b sets the hostname.
+        "hostname" => args.iter().all(|a| a.starts_with('-')) && !joined(args, "Fb") && !long("--file") && !long("--boot"),
+        // -o names an output file, -report writes a log into the folder; no network inputs.
+        "ffprobe" => !args.iter().any(|a| *a == "-o" || a.starts_with("-report") || a.contains("://")),
+        // ImageMagick coders (`ephemeral:` deletes, `msl:` runs a script) and `|cmd` filenames.
+        "identify" => !operands().any(|a| a.contains(':') || a.starts_with('|') || a.starts_with('@')),
+        // Writes a report next to the model unless it prints to stdout.
+        "gltf-validator" => args.iter().any(|a| matches!(*a, "-o" | "--stdout")),
+        _ => true,
     }
 }
 
@@ -893,6 +937,25 @@ pub(super) fn only_reads(prog: &str, args: &[&str]) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn read_list_tools_with_writing_options_are_not_reads() {
+        for c in [
+            "ffprobe -o out.txt a.mp4", "ffprobe -report a.mp4", "ffprobe https://example.org/a.mp4", "identify ephemeral:src/x.png",
+            "identify '|touch x'", "identify msl:x.msl", "gltf-validator m.gltf", "date -s 2020-01-01", "date --set=2020-01-01",
+            "date 010112002020", "hostname evil", "hostname -F f", "uniq a.txt src/lib.rs", "xxd a out.bin", "tree -o out.txt",
+            "file -C -m src/x", "less -o log f", "git branch evil", "ls; hostname foo",
+        ] {
+            assert!(read_only("Bash", &json!({"command": c})).is_none(), "{c}");
+        }
+        for c in [
+            "ffprobe -v error -show_streams a.mp4", "identify src/x.png", "gltf-validator -o m.gltf", "date", "date +%Y-%m-%d",
+            "date -u -d @0 +%s", "date -r Cargo.toml", "hostname", "hostname -f", "uniq -c a.txt", "xxd a.bin", "tree -L 2", "file src/x",
+            "less f", "git branch", "git branch -a", "git branch --list 'feat*'", "git branch --contains abc",
+        ] {
+            assert!(read_only("Bash", &json!({"command": c})).is_some(), "{c}");
+        }
+    }
 
     #[test]
     fn a_redirect_into_a_file_is_never_a_read() {
