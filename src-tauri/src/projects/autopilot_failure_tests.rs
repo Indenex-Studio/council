@@ -510,6 +510,15 @@ async fn a_silent_reviewer_cut_off_mid_retirement_is_retired_not_resumed() {
     let mut r = rig(3, 2);
     let a = r.spawn("Parser", "Implement the parser.", &[]).await;
     let first = until("the first reviewer", LIMIT, || r.reviewers_of(&a).into_iter().find(|t| t.status == "working")).await;
+    // Its process is in its turn. ("working" is set before the launch, and a stop that lands
+    // during the launch would let the process start afterwards and review after all.)
+    until("the first reviewer's turn", LIMIT, || {
+        std::fs::read_dir(r.control()).unwrap().flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with("ready.") && std::fs::read_to_string(e.path()).is_ok_and(|text| text.contains(&first.task))
+        })
+        .then_some(())
+    })
+    .await;
     // Its reminder went unanswered and the retirement step began (stale now: Council exited).
     let cut_off = crate::store::now_ms() - 6 * 60_000;
     r.st()
@@ -522,6 +531,13 @@ async fn a_silent_reviewer_cut_off_mid_retirement_is_retired_not_resumed() {
         .unwrap();
     stop(r.st(), &first.id).await.unwrap();
     until("the reviewer to stop", LIMIT, || (r.status(&first.id) == "stopped").then_some(())).await;
+    // Its process is gone. Its turn marker carries the same task text as its replacement's, so
+    // remove it, or the replacement's review would be counted twice.
+    for e in std::fs::read_dir(r.control()).unwrap().flatten() {
+        if e.file_name().to_string_lossy().starts_with("ready.") && std::fs::read_to_string(e.path()).is_ok_and(|text| text.contains(&first.task)) {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
 
     let log = Mutex::new(vec![]);
     r.drive("the parser to be done", true, &mut pass, &log, |r| r.status(&a) == "done").await;
