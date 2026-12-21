@@ -46,7 +46,7 @@ pub fn decide(tool: &str, input: &Value) -> Gate {
     let cmd = routine::unwrap_shell(raw);
     // Reads run only if the stricter review check finds nothing that writes: the read-only list was
     // made for "Approve by itself: reads", and a review must never write.
-    let unchanged = changes(&cmd).is_none();
+    let unchanged = changes(&cmd).is_none() && !uses_unsure_reader(&cmd);
     if let Some(c) = routine::read_only(tool, input).filter(|_| unchanged) {
         return Gate::Allow(c);
     }
@@ -156,6 +156,16 @@ fn git_elsewhere_reads(tool: &str, cmd: &str) -> Option<String> {
     Some(cmd.to_string())
 }
 
+/// On the read-only list, but with options or file names that write, delete or run something
+/// (`ffprobe -report`, ImageMagick's `ephemeral:` and `|cmd`), or that set the clock: a review asks.
+const UNSURE_READERS: &[&str] = &["identify", "ffprobe", "gltf-validator", "date", "hostname", "magick", "convert"];
+
+fn uses_unsure_reader(c: &str) -> bool {
+    routine::split_unquoted(c).is_none_or(|parts| {
+        parts.iter().any(|w| command_words(w).first().is_some_and(|p| UNSURE_READERS.contains(&program(p))))
+    })
+}
+
 /// An unquoted `&` that isn't `&&` or part of a redirect (`2>&1`, `>&2`, `&>`): a command sent to the
 /// background, which can hide a second command after it.
 fn backgrounds(c: &str) -> bool {
@@ -203,7 +213,7 @@ pub fn changes(cmd: &str) -> Option<String> {
     }
     for (i, _) in c.match_indices('>') {
         let rest = c[i + 1..].trim_start_matches('>').trim_start();
-        if !(rest.starts_with("/dev/null") || rest.starts_with('&')) {
+        if !(rest.starts_with("/dev/null") || super::routine::to_descriptor(rest)) {
             return Some("writing a file with a redirect".into());
         }
     }
@@ -368,6 +378,8 @@ mod tests {
             "zsh -c 'rm x'",
             "gawk -i inplace '{print}' x",
             "sort -o x y",
+            "cat x >& src/lib.rs",
+            "cat x >&out.txt",
         ] {
             assert!(refused(&bash(c)), "{c}: {:?}", bash(c));
             if let Gate::Refuse(n) = bash(c) {
@@ -387,6 +399,9 @@ mod tests {
             "python3 -c 'import json; print(1)'",
             "node scripts/check.mjs",
             "make check",
+            "ffprobe -report a.mp4",
+            "identify ephemeral:src/x.png",
+            "date -s 2020-01-01",
         ] {
             assert_eq!(bash(c), Gate::Ask, "{c}");
         }

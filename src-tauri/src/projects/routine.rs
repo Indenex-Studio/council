@@ -842,7 +842,7 @@ fn is_read_only(cmd: &str) -> bool {
     }
     for (i, _) in c.match_indices('>') {
         let rest = c[i + 1..].trim_start_matches('>').trim_start();
-        if !(rest.starts_with("/dev/null") || rest.starts_with('&')) {
+        if !(rest.starts_with("/dev/null") || to_descriptor(rest)) {
             return false;
         }
     }
@@ -868,6 +868,15 @@ fn is_read_only(cmd: &str) -> bool {
 }
 
 /// Does this program, with these arguments, only read?
+/// After a `>`: `&N` or `&-` (another descriptor), not `&file` (bash writes the file).
+pub(super) fn to_descriptor(rest: &str) -> bool {
+    let Some(after) = rest.strip_prefix('&') else { return false };
+    let after = after.trim_start();
+    let end = after.find(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')')).unwrap_or(after.len());
+    let target = &after[..end];
+    target == "-" || (!target.is_empty() && target.chars().all(|c| c.is_ascii_digit()))
+}
+
 pub(super) fn only_reads(prog: &str, args: &[&str]) -> bool {
     match prog {
         "git" if args.iter().any(|a| a.starts_with("--ou") || (args[0] == "grep" && (joined(&[*a], "O") || a.starts_with("--op")))) => false,
@@ -884,6 +893,16 @@ pub(super) fn only_reads(prog: &str, args: &[&str]) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_redirect_into_a_file_is_never_a_read() {
+        for c in ["cat x >& src/lib.rs", "cat x >&out.txt", "ls >&$HOME/x", "ls 2>&1 >& f"] {
+            assert!(read_only("Bash", &json!({"command": c})).is_none(), "{c}");
+        }
+        for c in ["git log 2>&1", "ls >&2", "ls 2>&- | head"] {
+            assert!(read_only("Bash", &json!({"command": c})).is_some(), "{c}");
+        }
+    }
 
     #[test]
     fn a_background_ampersand_never_hides_a_second_command() {
