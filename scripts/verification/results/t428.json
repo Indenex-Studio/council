@@ -1,0 +1,430 @@
+{
+ "schema": "council.verification.report/1",
+ "report": "t428",
+ "subject": "Independent execution of delivered eligibility_store regressions (Hearthwood #5813)",
+ "date": "2026-12-21",
+ "repository": "Indenex-Studio/council",
+ "checkout_commit": "dc4386a65a5c7c6593cad8f66108d96a8818a622",
+ "summary": {
+  "deliveries": 6,
+  "commits_verified": 6,
+  "diffs_add_only_assigned_test": 6,
+  "new_tests_total": 28,
+  "tests_executed": 0,
+  "verified_passes": 0,
+  "execution_failures": 0,
+  "blocked_by_unavailable_tooling": 6,
+  "deliveries_with_compile_defects": [
+   "T375",
+   "T380"
+  ]
+ },
+ "outcome_classes": {
+  "verified_pass": "test binary built and the test ran green (none in this report)",
+  "execution_failure": "test binary built and a test failed (none in this report)",
+  "unavailable_tooling": "build stopped because pinned dependencies were not in the offline Cargo cache",
+  "compile_defect": "compiler error in the regression file that does not involve the missing crates"
+ },
+ "environment": {
+  "rustc": "1.97.0 (2d8144b78 2026-07-07)",
+  "cargo": "1.97.0 (c980f4866 2026-06-30)",
+  "network": "offline",
+  "cargo_registry_cache": "absent",
+  "vendored_crates": "absent"
+ },
+ "module_snapshot": {
+  "identical_across_all_six_commits": true,
+  "unchanged_between_parent_and_checkout_commit": true,
+  "blobs": {
+   "src-tauri/src/optimization/eligibility.rs": "b9050610d609822c01a855e45ec354589fac88fe",
+   "src-tauri/src/optimization/eligibility_store.rs": "ded11617d12d3e651cfeabad3ac27190ef8ed658",
+   "scripts/verification/eligibility-review/Cargo.lock": "ac6f57f160c75eb2b5591691ead395da137cf5e8",
+   "scripts/verification/eligibility-review/Cargo.toml": "262deaa5b65781301194ee88a965299c069807f4"
+  },
+  "imported_tests": {
+   "eligibility.rs": 19,
+   "eligibility_store.rs": 6
+  }
+ },
+ "method": {
+  "isolation": "one disposable `git archive` extraction per commit; manifest copied from scripts/verification/eligibility-review with [lib] path pointed at the regression file and the pinned Cargo.lock",
+  "commands": {
+   "cargo": "cargo test --locked --offline -j1 -- --test-threads=1",
+   "rustc": "rustc --edition 2021 --test scripts/verification/regressions/<file>",
+   "rustfmt": "rustfmt --edition 2021 --check scripts/verification/regressions/<file>"
+  },
+  "test_discovery": "source scan for #[test] functions; no test binary existed to list them",
+  "verification_commands": [
+   "git rev-parse <commit>^",
+   "git diff --name-status <parent> <commit>",
+   "git diff --numstat <parent> <commit>",
+   "git rev-parse <commit>:<path>"
+  ]
+ },
+ "deliveries": [
+  {
+   "task": "T365",
+   "branch": "claude/council-eligibility-store-regression-5vuck8",
+   "commit": "f421b80d8532cd57ad782e0f12b43ddd4142398d",
+   "parent": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+   "diff": {
+    "status": "verified",
+    "files_changed": 1,
+    "added_file": "scripts/verification/regressions/eligibility_store_5.rs",
+    "lines_added": 349,
+    "lines_removed": 0,
+    "blob": "9539b50ceddba5e8f1df3e95c20961b31fdab175"
+   },
+   "new_tests": {
+    "count": 5,
+    "module": "corrupt_durable_rows",
+    "names": [
+     "empty_or_garbage_files_are_refused_and_never_reinitialized",
+     "truncation_never_yields_a_more_permissive_answer_than_the_intact_store",
+     "disagreeing_rows_between_registry_and_journal_are_refused",
+     "lost_registry_rows_cannot_be_replaced_by_a_fresh_enrollment",
+     "failure_queued_before_a_truncated_journal_is_kept_and_still_disables"
+    ],
+    "ignored": 0,
+    "should_panic": 0
+   },
+   "imported_tests": {
+    "count": 25,
+    "note": "compiled in via #[path]; not part of the delivery"
+   },
+   "runs": [
+    {
+     "tool": "cargo",
+     "exit_code": 101,
+     "class": "unavailable_tooling",
+     "first_error": "no matching package named `rusqlite` found"
+    },
+    {
+     "tool": "rustc",
+     "exit_code": 1,
+     "class": "unavailable_tooling",
+     "errors": "E0432/E0433 unresolved rusqlite, uuid, serde_json"
+    },
+    {
+     "tool": "rustfmt",
+     "exit_code": 1,
+     "parse_errors": 0,
+     "note": "formatting differences not examined"
+    }
+   ],
+   "compile_defects": [],
+   "outcome": "not_executed",
+   "tests_executed": 0,
+   "tests_passed": 0,
+   "tests_failed": 0
+  },
+  {
+   "task": "T373",
+   "branch": "claude/council-t373-eligibility-regression-gi72jl",
+   "commit": "b02c5969157e0fee2a66df89e99577968a022dfb",
+   "parent": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+   "diff": {
+    "status": "verified",
+    "files_changed": 1,
+    "added_file": "scripts/verification/regressions/eligibility_store_1.rs",
+    "lines_added": 278,
+    "lines_removed": 0,
+    "blob": "e72c38e3be7749aab5057bdb07f514929ad0dcf8"
+   },
+   "new_tests": {
+    "count": 4,
+    "module": "regression",
+    "names": [
+     "interrupted_prediction_ack_stays_uncertain_across_reopen_until_exact_reconcile",
+     "interrupted_failure_ack_keeps_failure_queued_and_scope_fenced_until_redelivery",
+     "aborted_prediction_write_leaves_no_phantom_state_and_retry_is_exact",
+     "interrupted_ack_after_prior_prediction_cannot_be_bypassed_by_new_failure"
+    ],
+    "ignored": 0,
+    "should_panic": 0
+   },
+   "imported_tests": {
+    "count": 25,
+    "note": "compiled in via #[path]; not part of the delivery"
+   },
+   "runs": [
+    {
+     "tool": "cargo",
+     "exit_code": 101,
+     "class": "unavailable_tooling",
+     "first_error": "no matching package named `rusqlite` found"
+    },
+    {
+     "tool": "rustc",
+     "exit_code": 1,
+     "class": "unavailable_tooling",
+     "errors": "E0432/E0433 unresolved rusqlite, uuid, serde_json"
+    },
+    {
+     "tool": "rustfmt",
+     "exit_code": 1,
+     "parse_errors": 0,
+     "note": "formatting differences not examined"
+    }
+   ],
+   "compile_defects": [],
+   "outcome": "not_executed",
+   "tests_executed": 0,
+   "tests_passed": 0,
+   "tests_failed": 0
+  },
+  {
+   "task": "T374",
+   "branch": "claude/council-t374-eligibility-regression-jxn5up",
+   "commit": "519dbfa3fb9fe57fde2040d0a52b683216aa5923",
+   "parent": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+   "diff": {
+    "status": "verified",
+    "files_changed": 1,
+    "added_file": "scripts/verification/regressions/eligibility_store_2.rs",
+    "lines_added": 215,
+    "lines_removed": 0,
+    "blob": "dc47d3dbbc23c7d994022abf5ea8499d044aec70"
+   },
+   "new_tests": {
+    "count": 5,
+    "module": null,
+    "names": [
+     "same_branch_and_revisions_keep_separate_history_per_repository",
+     "confirmed_failure_in_one_repository_never_latches_the_other",
+     "failure_for_one_repository_does_not_clear_or_flip_the_other_prediction",
+     "tampered_history_for_one_repository_fails_closed_without_trusting_the_other",
+     "repository_must_be_enrolled_explicitly_and_is_not_inherited_from_a_sibling"
+    ],
+    "ignored": 0,
+    "should_panic": 0
+   },
+   "imported_tests": {
+    "count": 25,
+    "note": "compiled in via #[path]; not part of the delivery"
+   },
+   "runs": [
+    {
+     "tool": "cargo",
+     "exit_code": 101,
+     "class": "unavailable_tooling",
+     "first_error": "no matching package named `rusqlite` found"
+    },
+    {
+     "tool": "rustc",
+     "exit_code": 1,
+     "class": "unavailable_tooling",
+     "errors": "E0432/E0433 unresolved rusqlite, uuid, serde_json"
+    },
+    {
+     "tool": "rustfmt",
+     "exit_code": 1,
+     "parse_errors": 0,
+     "note": "formatting differences not examined"
+    }
+   ],
+   "compile_defects": [],
+   "outcome": "not_executed",
+   "tests_executed": 0,
+   "tests_passed": 0,
+   "tests_failed": 0
+  },
+  {
+   "task": "T375",
+   "branch": "claude/council-t375-eligibility-regression-onoo86",
+   "commit": "4b98c9f87e38e72af6f46b9922df6d193df9c67d",
+   "parent": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+   "diff": {
+    "status": "verified",
+    "files_changed": 1,
+    "added_file": "scripts/verification/regressions/eligibility_store_3.rs",
+    "lines_added": 247,
+    "lines_removed": 0,
+    "blob": "61c5ae3727a798ed5826be48a0f8af12235f2c19"
+   },
+   "new_tests": {
+    "count": 4,
+    "module": null,
+    "names": [
+     "registry_rewound_below_journal_fences_every_path",
+     "journal_rewound_below_registry_never_recreates_unseen",
+     "lost_acknowledgement_needs_the_exact_checkpoint_and_never_rolls_back",
+     "lost_failure_checkpoint_stays_disabled_across_generations"
+    ],
+    "ignored": 0,
+    "should_panic": 0
+   },
+   "imported_tests": {
+    "count": 25,
+    "note": "compiled in via #[path]; not part of the delivery"
+   },
+   "runs": [
+    {
+     "tool": "cargo",
+     "exit_code": 101,
+     "class": "unavailable_tooling",
+     "first_error": "no matching package named `rusqlite` found"
+    },
+    {
+     "tool": "rustc",
+     "exit_code": 1,
+     "class": "unavailable_tooling",
+     "errors": "E0432/E0433 unresolved rusqlite, uuid, serde_json"
+    },
+    {
+     "tool": "rustfmt",
+     "exit_code": 1,
+     "parse_errors": 0,
+     "note": "formatting differences not examined"
+    }
+   ],
+   "compile_defects": [
+    {
+     "code": "E0599",
+     "lines": [
+      112,
+      207
+     ],
+     "summary": "no method `update` on EligibilityStore: the `Storage` trait that provides it is not imported by the regression file",
+     "independent_of_missing_crates": true
+    }
+   ],
+   "outcome": "compile_defect_found",
+   "tests_executed": 0,
+   "tests_passed": 0,
+   "tests_failed": 0
+  },
+  {
+   "task": "T379",
+   "branch": "claude/council-t379-eligibility-regression-kix6nw",
+   "commit": "68e1264a3b803beda87d473b37d0d69126e7eab2",
+   "parent": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+   "diff": {
+    "status": "verified",
+    "files_changed": 1,
+    "added_file": "scripts/verification/regressions/eligibility_store_6.rs",
+    "lines_added": 313,
+    "lines_removed": 0,
+    "blob": "e369d5453114ce4d367e84c6318988b8cb0d3ba3"
+   },
+   "new_tests": {
+    "count": 5,
+    "module": "regression",
+    "names": [
+     "repeated_failure_for_unseen_target_stays_failed_and_leaves_no_residue",
+     "repeated_failure_after_prediction_keeps_the_scope_disabled",
+     "lost_failure_acknowledgement_holds_until_exact_recovery_then_redelivery",
+     "repeated_lost_acknowledgements_do_not_duplicate_or_release_the_failure",
+     "a_settled_scope_rejects_stray_recovery_without_changing_state"
+    ],
+    "ignored": 0,
+    "should_panic": 0
+   },
+   "imported_tests": {
+    "count": 25,
+    "note": "compiled in via #[path]; not part of the delivery"
+   },
+   "runs": [
+    {
+     "tool": "cargo",
+     "exit_code": 101,
+     "class": "unavailable_tooling",
+     "first_error": "no matching package named `rusqlite` found"
+    },
+    {
+     "tool": "rustc",
+     "exit_code": 1,
+     "class": "unavailable_tooling",
+     "errors": "E0432/E0433 unresolved rusqlite, uuid, serde_json"
+    },
+    {
+     "tool": "rustfmt",
+     "exit_code": 1,
+     "parse_errors": 0,
+     "note": "formatting differences not examined"
+    }
+   ],
+   "compile_defects": [],
+   "outcome": "not_executed",
+   "tests_executed": 0,
+   "tests_passed": 0,
+   "tests_failed": 0
+  },
+  {
+   "task": "T380",
+   "branch": "claude/council-t380-eligibility-regression-krk8n0",
+   "commit": "32d824e495360d448abe9fc886a1c44d30c54de0",
+   "parent": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+   "diff": {
+    "status": "verified",
+    "files_changed": 1,
+    "added_file": "scripts/verification/regressions/eligibility_store_4.rs",
+    "lines_added": 290,
+    "lines_removed": 0,
+    "blob": "3224cc488acde12dbe50ebeca96f7b221e92a80a"
+   },
+   "new_tests": {
+    "count": 5,
+    "module": null,
+    "names": [
+     "stale_checkpoint_cannot_recover_or_rewind_after_a_newer_commit",
+     "journal_newer_than_registry_is_refused_not_adopted",
+     "journal_epoch_or_disable_latch_ahead_of_registry_blocks_all_writers",
+     "writer_blocked_by_a_held_lock_fails_closed_and_does_not_double_advance",
+     "concurrent_writers_never_share_a_revision_or_leave_files_diverged"
+    ],
+    "ignored": 0,
+    "should_panic": 0
+   },
+   "imported_tests": {
+    "count": 25,
+    "note": "compiled in via #[path]; not part of the delivery"
+   },
+   "runs": [
+    {
+     "tool": "cargo",
+     "exit_code": 101,
+     "class": "unavailable_tooling",
+     "first_error": "no matching package named `rusqlite` found"
+    },
+    {
+     "tool": "rustc",
+     "exit_code": 1,
+     "class": "unavailable_tooling",
+     "errors": "E0432/E0433 unresolved rusqlite, uuid, serde_json"
+    },
+    {
+     "tool": "rustfmt",
+     "exit_code": 1,
+     "parse_errors": 0,
+     "note": "formatting differences not examined"
+    }
+   ],
+   "compile_defects": [
+    {
+     "code": "E0499",
+     "lines": [
+      134
+     ],
+     "summary": "`a` borrowed mutably twice in stale_checkpoint_cannot_recover_or_rewind_after_a_newer_commit: the checkpoint returned by a.update keeps `a` borrowed while a.reconcile is called",
+     "independent_of_missing_crates": true
+    }
+   ],
+   "outcome": "compile_defect_found",
+   "tests_executed": 0,
+   "tests_passed": 0,
+   "tests_failed": 0
+  }
+ ],
+ "gaps": [
+  "No per-commit pass/fail: 0 of 28 new tests and 0 of 25 imported tests ran.",
+  "T365, T373, T374 and T379 showed only missing-crate errors; that does not prove they compile, since later errors can stay hidden until dependencies resolve.",
+  "T375 and T380 defects come from rustc diagnostics on an incomplete build; further errors may exist.",
+  "Test discovery is by source scan, not by a built test binary.",
+  "rustfmt formatting differences were not examined.",
+  "eligibility-review README cites source commit a9dba64519d12f5445422a5fae8c37c4c12ca586, which was not present in the clone, so that provenance claim is unconfirmed."
+ ],
+ "missing_prerequisites": [
+  "Offline Cargo registry cache (or vendored sources) for the pinned eligibility-review Cargo.lock: rusqlite =0.37.0 (bundled), serde_json =1.0.157, sha2 =0.10.9, uuid =1.29.3 (v4) and their transitive dependencies"
+ ]
+}
