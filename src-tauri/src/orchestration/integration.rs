@@ -1592,4 +1592,12 @@ async fn exhausted_accounts_reroute_to_one_with_usage() {
     // With nowhere to go, the original refusal stands.
     chats::set_limit(&st, &st.sink(), &a.id, true, Some(now / 1000 + 3600));
     assert!(pick(json!({"backend":"claude"})).is_err());
+    // An undated 0% reading holds an account for an hour, not until some later reading.
+    chats::set_limit(&st, &st.sink(), &a.id, false, None);
+    let old = json!({"account_id":a.id,"provider":"codex","observed_at_ms":now-2*3_600_000,"remaining_pct":0.0});
+    st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", params![a.id, old.to_string()]).unwrap();
+    assert!(!chats::exhausted(&st, &a.id));
+    let fresh = json!({"account_id":a.id,"provider":"codex","observed_at_ms":now,"remaining_pct":0.0});
+    st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", params![a.id, fresh.to_string()]).unwrap();
+    assert!(chats::exhausted(&st, &a.id));
 }

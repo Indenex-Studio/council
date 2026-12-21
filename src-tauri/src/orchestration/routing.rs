@@ -146,6 +146,36 @@ pub(crate) fn has_exhausted_window(store: &Store, account: &str) -> Result<bool>
         }))
 }
 
+/// How long an undated exhausted reading holds an account in the checks that also survive a
+/// restart (`exhausted_window`). A dated one holds until its reset.
+const UNDATED_HOLD_MS: i64 = 3_600_000;
+
+/// The stored balance says the account is used up right now: a window at 0% that resets in the
+/// future, or an undated one seen within the last hour (nothing launches on a held account, so a
+/// newer reading might never come). An unreadable balance is logged and doesn't hold it.
+pub(crate) fn exhausted_window(store: &Store, account: &str) -> bool {
+    let read = || -> Result<bool> {
+        let kind = store.account(account)?.kind;
+        let now = crate::store::now_ms();
+        Ok(windows(&store.conn(), kind.as_str(), account, true)?.iter().any(|u| {
+            let fresh = u["observed_at_ms"].as_i64().is_some_and(|at| at >= now - UNDATED_HOLD_MS);
+            [("remaining_pct", "reset_at_ms"), ("weekly_remaining_pct", "weekly_reset_at_ms")]
+                .iter()
+                .any(|(pct, reset)| {
+                    u[*pct].as_f64() == Some(0.)
+                        && match u[*reset].as_i64().filter(|r| *r > 0) {
+                            Some(r) => r > now,
+                            None => fresh,
+                        }
+                })
+        }))
+    };
+    read().unwrap_or_else(|e| {
+        eprintln!("council: couldn't read the stored usage of account {account}: {e:#}");
+        false
+    })
+}
+
 // Ask the planner to apply its task-kind and visual risk floors before
 // translating its vocabulary. Never reinterpret unknown levels as routine.
 fn risk(facts: &Value, visual: bool) -> Result<Value> {
@@ -429,11 +459,18 @@ pub fn delegate(
     args: &Value,
     options: &Value,
 ) -> Result<crate::backends::Account> {
-    let e = match delegate_once(st, project, args, options) {
+    let mut fixed = None;
+    let e = match delegate_once(st, project, args, options, &mut fixed) {
         Ok(a) => return Ok(a),
         Err(e) => e,
     };
-    let Some(other) = exhausted_choice(st, args)? else {
+    // Only a request held to one provider by its own words (backend, account) or by the legacy
+    // Claude default reroutes. Ranked requests already skip held accounts; a policy's provider or
+    // account pin is the user's rule and stays.
+    let Some(provider) = fixed else {
+        return Err(e);
+    };
+    let Some(other) = exhausted_choice(st, args, provider)? else {
         return Err(e);
     };
     let mut alt = args.clone();
@@ -444,33 +481,23 @@ pub fn delegate(
         o.insert("backend".into(), json!(other));
     }
     // A choice the other provider can't honor (a Claude model, say) keeps the original error.
-    delegate_once(st, project, &alt, options).map_err(|_| e)
+    delegate_once(st, project, &alt, options, &mut None).map_err(|_| e)
 }
 
-/// The provider to use instead when everything the request is limited to is at a usage limit:
-/// the named account, else every account of the named (or default Claude) backend. None when
-/// one of them still has usage, or the other provider has no account with usage left.
-fn exhausted_choice(st: &crate::state::AppState, args: &Value) -> Result<Option<&'static str>> {
+/// The provider to use instead when everything the request was held to is at a usage limit:
+/// the named account, else every account of `provider`. None when one of them still has usage,
+/// or the other provider has no account with usage left.
+fn exhausted_choice(st: &crate::state::AppState, args: &Value, provider: &str) -> Result<Option<&'static str>> {
     let all = st.store.accounts()?;
-    let backend = args
-        .get("backend")
-        .or_else(|| args.get("provider"))
-        .and_then(Value::as_str);
     let named = args["account"].as_str().filter(|n| !n.trim().is_empty());
     let asked: Vec<_> = all
         .iter()
-        .filter(|a| match named {
-            Some(n) => (a.id == n || a.name.eq_ignore_ascii_case(n)) && backend.is_none_or(|b| b == a.kind.as_str()),
-            None => a.kind.as_str() == backend.unwrap_or("claude"),
-        })
+        .filter(|a| a.kind.as_str() == provider && named.is_none_or(|n| a.id == n || a.name.eq_ignore_ascii_case(n)))
         .collect();
-    let [first, ..] = asked.as_slice() else {
-        return Ok(None);
-    };
-    if !asked.iter().all(|a| crate::chats::exhausted(st, &a.id)) {
+    if asked.is_empty() || !asked.iter().all(|a| crate::chats::exhausted(st, &a.id)) {
         return Ok(None);
     }
-    let other = match first.kind {
+    let other = match BackendKind::parse(provider)? {
         BackendKind::Claude => "codex",
         BackendKind::Codex => "claude",
     };
@@ -491,11 +518,13 @@ pub fn rerouted_from(args: &Value, account: &crate::backends::Account) -> Option
     (backend != account.kind.as_str()).then(|| backend.to_string())
 }
 
+/// `reroutable` receives the provider when the request itself (or the legacy default) fixed it.
 fn delegate_once(
     st: &crate::state::AppState,
     project: &crate::store::Project,
     args: &Value,
     options: &Value,
+    reroutable: &mut Option<&'static str>,
 ) -> Result<crate::backends::Account> {
     use crate::projects::coordinator::pick_account;
     let named = args
@@ -566,6 +595,10 @@ fn delegate_once(
         ]
         .iter()
         .any(|k| common.get(*k).is_some());
+    let own = backend
+        .or_else(|| named.map(|a| a.kind.as_str()))
+        .or((fixed.is_none() && args["cloud"] != true && legacy).then_some("claude"));
+    *reroutable = own.and_then(|p| BackendKind::parse(p).ok()).map(|k| k.as_str());
     let fixed = fixed
         .or((args["cloud"] == true).then_some("codex"))
         .or(legacy.then_some("claude"));
@@ -631,7 +664,7 @@ fn delegate_once(
             }
             // Ranked routes weigh the stored balance below; a fixed one returns early, so check
             // it here, where an in-memory hold may be gone after a restart.
-            if fixed.is_some() && !matches!(has_exhausted_window(&st.store, &account.id), Ok(false)) {
+            if fixed.is_some() && exhausted_window(&st.store, &account.id) {
                 last_error = Some(anyhow::anyhow!("{}: allowance exhausted or reserved", account.name));
                 continue;
             }

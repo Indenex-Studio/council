@@ -561,7 +561,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         if d != dev { bail!("Device changed during discovery"); }
         // The device must be signed in as this worker's account, or its work and usage would
         // land on another one.
-        crate::devices::check_account(&d, &spec.account, &st.paths.home).await?;
+        let verified = crate::devices::check_account(&d, &spec.account, &st.paths.home).await?;
         launch::check_mapping(st, thread, &d, false)?;
         if crate::devices::repo_on(&d, &project.id)? != dir {
             bail!("Device repository changed before launch");
@@ -574,7 +574,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         spec.device_tools = Some(spec.mcp_servers.iter().map(|m| m.name.clone()).collect());
         spec.mcp_servers.clear();
         spec.disable_mcp.clear();
-        spec.remote = Some(crate::backends::RemoteTarget { device: d, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
+        spec.remote = Some(crate::backends::RemoteTarget { device: d, forwards: vec![(fwd, crate::mcp::socket_path(st))], verified });
     }
     Ok(spec)
 }

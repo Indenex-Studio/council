@@ -326,6 +326,9 @@ pub struct RemoteTarget {
     pub device: crate::devices::DeviceConfig,
     /// `ssh -R` socket forwards (Council's tools socket): (path there, path here).
     pub forwards: Vec<(String, PathBuf)>,
+    /// devices::check_account confirmed the device is signed in as this account, so its usage
+    /// limits are the account's own.
+    pub verified: bool,
 }
 
 pub(crate) fn account_env(account: &Account) -> (Vec<(String, String)>, Vec<String>) {

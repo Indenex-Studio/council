@@ -200,7 +200,7 @@ mod tests {
                     let mut spec = worker(kind, profile, &raw);
                     spec.branch = Some(branch.into());
                     apply(&mut spec, serde_json::from_value(json!(checkout))?)?;
-                    spec.remote = Some(RemoteTarget { device: device.clone(), forwards: vec![] });
+                    spec.remote = Some(RemoteTarget { device: device.clone(), forwards: vec![], verified: false });
                     assert_eq!(spec.profile, profile);
                     for resume in [false, true] {
                         spec.resume = resume.then(|| "saved".into());

@@ -365,10 +365,11 @@ async fn codex_usage(program: &std::path::Path, account: &crate::backends::Accou
 }
 
 /// The account can't take new work: it hit a usage limit (this run of Council), or its latest
-/// recorded balance has an exhausted window that hasn't reset yet (which survives a restart).
+/// recorded balance has an exhausted window that hasn't reset yet, which survives a restart
+/// (see orchestration::exhausted_window).
 pub(crate) fn exhausted(st: &AppState, account_id: &str) -> bool {
     limits(st).iter().any(|l| l.account_id == account_id && l.limited)
-        || !matches!(crate::orchestration::has_exhausted_window(&st.store, account_id), Ok(false))
+        || crate::orchestration::exhausted_window(&st.store, account_id)
 }
 
 pub fn limits(st: &AppState) -> Vec<AccountLimit> {

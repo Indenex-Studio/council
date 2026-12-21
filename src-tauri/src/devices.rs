@@ -335,7 +335,8 @@ pub(crate) fn signed_in_as(kind: crate::backends::BackendKind, bytes: &[u8]) -> 
 /// launch unless the device is signed in there as the same account this computer is: otherwise
 /// the work (and its usage) would land on whatever account the device happens to use. When this
 /// computer's own sign-in can't be read there is nothing to compare, and the launch goes ahead.
-pub(crate) async fn check_account(d: &DeviceConfig, account: &crate::backends::Account, home: &std::path::Path) -> Result<()> {
+/// Ok(true) when the sign-in matched, Ok(false) when there was nothing to compare.
+pub(crate) async fn check_account(d: &DeviceConfig, account: &crate::backends::Account, home: &std::path::Path) -> Result<bool> {
     let dev = d.clone();
     check_account_with(d, account, home, move |path| async move {
         tokio::task::spawn_blocking(move || run_blocking(&dev, &json!({"op": "read_file", "path": path}), Duration::from_secs(30))).await?
@@ -343,7 +344,7 @@ pub(crate) async fn check_account(d: &DeviceConfig, account: &crate::backends::A
     .await
 }
 
-async fn check_account_with<F, Fut>(d: &DeviceConfig, account: &crate::backends::Account, home: &std::path::Path, read_there: F) -> Result<()>
+async fn check_account_with<F, Fut>(d: &DeviceConfig, account: &crate::backends::Account, home: &std::path::Path, read_there: F) -> Result<bool>
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<u8>>>,
@@ -352,7 +353,7 @@ where
     let local_folder = account.folder.as_ref().map(|f| f.to_string_lossy().into_owned());
     let local = identity_file(account.kind, local_folder.as_deref(), &local_home);
     let Some(want) = std::fs::read(&local).ok().and_then(|b| signed_in_as(account.kind, &b)) else {
-        return Ok(());
+        return Ok(false);
     };
     let folder = account_folder(account);
     let there = identity_file(account.kind, folder.as_deref(), "~");
@@ -367,7 +368,7 @@ where
         Err(e) => bail!("{} isn't signed in on {} ({there} can't be read: {e:#}). Sign it in there with `{login}`, or run this work elsewhere.", account.name, d.name),
     };
     match got {
-        Some(g) if g == want => Ok(()),
+        Some(g) if g == want => Ok(true),
         Some(_) => bail!("On {}, {there} is signed in as a different account than {}, so Council won't start this worker there. Sign {} in on {} with `{login}`, or run this work elsewhere.", d.name, account.name, account.name, d.name),
         None => bail!("{} isn't signed in on {} ({there} has no sign-in). Sign it in there with `{login}`, or run this work elsewhere.", account.name, d.name),
     }
@@ -413,8 +414,8 @@ mod account_tests {
         assert!(e.contains("different account"), "{e}");
         let e = check_account_with(&d, &account, here.path(), answer("{}")).await.unwrap_err().to_string();
         assert!(e.contains("isn't signed in"), "{e}");
-        check_account_with(&d, &account, here.path(), answer(r#"{"oauthAccount":{"accountUuid":"apple"}}"#)).await.unwrap();
+        assert!(check_account_with(&d, &account, here.path(), answer(r#"{"oauthAccount":{"accountUuid":"apple"}}"#)).await.unwrap());
         // Nothing to compare with on this computer: the launch isn't held back.
-        check_account_with(&d, &account, &here.path().join("nowhere"), |_| async { anyhow::bail!("unreachable") }).await.unwrap();
+        assert!(!check_account_with(&d, &account, &here.path().join("nowhere"), |_| async { anyhow::bail!("unreachable") }).await.unwrap());
     }
 }

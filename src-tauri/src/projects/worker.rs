@@ -401,6 +401,10 @@ fn starts_stream_turn(old: &str, new: &str) -> bool {
 }
 
 impl Ctx {
+    fn unverified_device(&self) -> bool {
+        self.spec.remote.as_ref().is_some_and(|r| !r.verified)
+    }
+
     fn may_retire(&self) -> bool {
         self.spec.remote.is_none() && matches!(self.status.as_str(), "idle" | "failed" | "usage_limit")
             && self.starts_pending.is_empty() && self.codex_inputs.is_empty()
@@ -689,9 +693,9 @@ impl Ctx {
                     emit(&self.sink, &self.thread_id, "plan", json!({"plan": v}));
                 }
             }
-            // A worker on another device is signed in with that device's own CLI login
-            // (devices.rs), which may be a different account: its limits stay its own.
-            BackendEvent::RateLimit { .. } if self.spec.remote.is_some() => {}
+            // A worker on another device runs that device's CLI login (devices.rs). Unless
+            // check_account confirmed it is this account, its limits stay its own.
+            BackendEvent::RateLimit { .. } if self.unverified_device() => {}
             BackendEvent::RateLimit { limited, resets_at, used_pct } => {
                 if limited {
                     crate::chats::set_limit(&self.st, &self.sink, &self.account_id, true, resets_at);
@@ -712,7 +716,7 @@ impl Ctx {
                 if !ok && !self.interrupting {
                     let m = message.unwrap_or_else(|| "The turn failed".into());
                     self.add("error", &self.label.clone(), &m, Some(json!({"error": error})), None, None);
-                    if self.status == "usage_limit" && self.spec.remote.is_none() {
+                    if self.status == "usage_limit" && !self.unverified_device() {
                         crate::chats::set_limit(&self.st, &self.sink, &self.account_id, true, None);
                     }
                 } else if self.interrupting {
@@ -2413,7 +2417,7 @@ mod worker_tests {
         let thread = st.store.create_thread(&project.id, "probe", "test", "claude", &account.id, None, "read_only", "user").unwrap();
         st.store.set_thread_worktree(&thread.id, "@laptop:~/.council/device-worktrees/probe", None, None).unwrap();
         spec.account = account.clone();
-        spec.remote = Some(crate::backends::RemoteTarget { device: crate::devices::DeviceConfig { name: "laptop".into(), ..Default::default() }, forwards: vec![] });
+        spec.remote = Some(crate::backends::RemoteTarget { device: crate::devices::DeviceConfig { name: "laptop".into(), ..Default::default() }, forwards: vec![], verified: false });
         let mut ctx = Ctx::local(&st, &st.sink(), &thread, &account, &spec);
         let g = events::begin_spec(&st.store, &thread.id, Some(&project.id), Some(thread.generation), &spec).unwrap();
         let now = crate::store::now_ms() / 1000;
@@ -2437,6 +2441,12 @@ mod worker_tests {
         assert!(crate::chats::exhausted(&st, &account.id));
         assert_eq!(events::forget_device_usage(&st.store.conn()).unwrap(), 1);
         assert!(!crate::chats::exhausted(&st, &account.id));
+        // Once the device was checked to be signed in as this account, its limit is the account's.
+        if let Some(r) = spec.remote.as_mut() { r.verified = true; }
+        let mut ctx = Ctx::local(&st, &st.sink(), &thread, &account, &spec);
+        let v = json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","resetsAt":now+86400,"unifiedWindows":{"seven_day":{"utilization":1.0,"resetsAt":now+86400}}}});
+        for e in claude::parse_line(&v.to_string()) { ctx.apply(e); }
+        assert!(crate::chats::exhausted(&st, &account.id));
     }
 
     #[tokio::test]
