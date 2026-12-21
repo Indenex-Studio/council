@@ -173,6 +173,148 @@ fn summary(key: &'static str, replay: EvidenceReplay<'_>) -> Value {
 }
 
 #[test]
+fn artifact_requires_the_attested_executor_run_and_scope() {
+    let ledger = Ledger::new("passed");
+    let docs = ledger.runs.each_ref().map(Vec::as_slice);
+    let mut trust = ledger.trust();
+    let executor = trust.runs[BUILD].executor;
+    let other_project = evidence::Scope {
+        project: B,
+        ..SCOPE
+    };
+    let other_domain = evidence::Scope {
+        trust_domain: "other",
+        ..SCOPE
+    };
+
+    // Keep the plan, result bytes and artifact identical. Only the producer's
+    // independent attestation changes, so the replay reaches the evaluator.
+    for (executor, run_id, scope) in [
+        ("other-executor", BUILD, SCOPE),
+        (executor, TEST, SCOPE),
+        (executor, BUILD, other_project),
+        (executor, BUILD, other_domain),
+    ] {
+        let run = trust.runs.get_mut(BUILD).unwrap();
+        run.executor = executor;
+        run.run_id = run_id;
+        run.result_binding = scope.binding(docs[0]);
+        let report = assessment::evaluate(A, AT, &observed(&trust, &docs)).unwrap();
+        assert_eq!(report.decision["status"], "requires_verification");
+        assert_eq!(
+            report.decision["missing"],
+            json!([BUILD]),
+            "{executor} {run_id} {scope:?}"
+        );
+        assert_eq!(
+            report.decision["reasons"],
+            json!(["No independent executor attestation", "Prerequisite requires verification"])
+        );
+        assert_eq!(report.decision["invalidated"], json!([TEST]));
+        assert_eq!(report.decision["reused"], json!([]));
+        assert!(report.components.is_empty() && report.aggregate.is_none());
+    }
+}
+
+fn assert_unverified_artifact(replay: EvidenceReplay<'_>) {
+    let report = assessment::evaluate(A, AT, &replay).unwrap();
+    assert_eq!(report.decision["status"], "requires_verification");
+    assert_eq!(report.decision["invalidated"], json!([BUILD, TEST]));
+    assert_eq!(report.decision["reused"], json!([]));
+    assert_eq!(
+        report.decision["reasons"],
+        json!(["Prerequisite requires verification", "Required artifact missing or corrupt"])
+    );
+    assert!(report.components.is_empty() && report.aggregate.is_none());
+}
+
+#[test]
+fn artifact_declared_by_the_consumer_cannot_satisfy_the_build() {
+    let ledger = Ledger::new("passed");
+    let mut trust = ledger.trust();
+    let [mut build, mut test] = ledger
+        .runs
+        .each_ref()
+        .map(|raw| serde_json::from_slice::<Value>(raw).unwrap());
+    std::mem::swap(&mut build["artifacts"], &mut test["artifacts"]);
+
+    // Authenticate both records so rejection depends on which check owns the output.
+    let build = serde_json::to_vec(&build).unwrap();
+    let test = serde_json::to_vec(&test).unwrap();
+    trust.runs.get_mut(BUILD).unwrap().result_binding = SCOPE.binding(&build);
+    trust.runs.get_mut(TEST).unwrap().result_binding = SCOPE.binding(&test);
+    assert_unverified_artifact(observed(&trust, &[&build, &test]));
+}
+
+fn assert_consumer_invalidated(report: &evidence::Evaluation) {
+    assert_eq!(report.components.len(), 1);
+    assert_eq!(report.decision["status"], "requires_verification");
+    assert_eq!(report.decision["reused"], json!([BUILD]));
+    assert_eq!(report.decision["invalidated"], json!([TEST]));
+    assert_eq!(
+        report.decision["reasons"],
+        json!(["Prerequisite requires verification"])
+    );
+    assert!(report.aggregate.is_none());
+}
+
+#[test]
+fn artifact_digest_cannot_replace_the_attested_build_component() {
+    let ledger = Ledger::new("passed");
+    let mut trust = ledger.trust();
+    let docs = ledger.runs.each_ref().map(Vec::as_slice);
+    let control = assessment::evaluate(A, AT, &observed(&trust, &docs)).unwrap();
+    assert_eq!(control.decision["reused"], json!([BUILD, TEST]));
+    assert_eq!(
+        control.components[BUILD],
+        trust.runs[TEST].dependencies[BUILD]
+    );
+    assert!(control.aggregate.is_some());
+    assert_eq!(control.decision["status"], "requires_verification");
+    assert_eq!(
+        control.decision["reasons"],
+        json!(["No current independent aggregate approval"])
+    );
+
+    let consumer = trust.runs.get_mut(TEST).unwrap();
+    consumer.dependencies.insert(BUILD.into(), sha256(OUTPUT));
+    let report = assessment::evaluate(A, AT, &observed(&trust, &docs)).unwrap();
+    assert_eq!(report.components[BUILD], control.components[BUILD]);
+    assert_consumer_invalidated(&report);
+}
+
+#[test]
+fn artifact_replacement_invalidates_the_original_consumer() {
+    const OTHER: &[u8] = b"OTHER\n";
+    let ledger = Ledger::new("passed");
+    let mut trust = ledger.trust();
+    let docs = ledger.runs.each_ref().map(Vec::as_slice);
+
+    // Change only the attested output digest. The original bytes have the right size.
+    let mut build: Value = serde_json::from_slice(docs[0]).unwrap();
+    build["artifacts"][0]["digest"] = json!(sha256(OTHER));
+    let build = serde_json::to_vec(&build).unwrap();
+    trust.runs.get_mut(BUILD).unwrap().result_binding = SCOPE.binding(&build);
+    let changed = [build.as_slice(), docs[1]];
+    assert_unverified_artifact(observed(&trust, &changed));
+
+    // Even with matching replacement bytes, TEST consumed the original component.
+    let replay = EvidenceReplay {
+        source: EvidenceSource::Observed {
+            trust: &trust,
+            artifacts: &[OTHER],
+        },
+        ..observed(&trust, &changed)
+    };
+    let report = assessment::evaluate(A, AT, &replay).unwrap();
+    assert_ne!(
+        report.components[BUILD],
+        trust.runs[TEST].dependencies[BUILD]
+    );
+    assert_consumer_invalidated(&report);
+}
+
+#[test]
 fn downstream_failure_survives_bad_economics_and_invalid_siblings() {
     let ledger = Ledger::new("failed");
     let mut trust = ledger.trust();
