@@ -232,6 +232,39 @@ class Malformed(unittest.TestCase):
                         ["cargo", "test", "unknown"], ["x" * 4096], ["a"] * 256]:
             self.assertTrue(self.both(command=command), repr(command)[:60])
 
+    def test_no_placeholder_is_a_program_to_run(self):
+        tokens = sorted(evidence.PLACEHOLDERS)
+        self.assertEqual(len(tokens), 19)
+        for token in tokens:
+            for program in [token, token.upper(), token.title(), " " + token, token + " ", "  " + token.upper() + "  "]:
+                for command in [[program], [program, "test"], [program, "test", "--lib"], [program, "cargo", "test"]]:
+                    self.assertIs(self.both(command=command), False, repr(command))
+                    self.assertIs(reusable(expected(), record(command=command), NOW), False, repr(command))
+                    self.assertIs(reusable(expected(command=command), record(), NOW), False, repr(command))
+        for program in ["0", "00", "0" * 40, " 0 "]:
+            self.assertIs(self.both(command=[program, "test"]), False, program)
+
+    def test_placeholders_stay_valid_as_later_arguments(self):
+        self.assertIs(self.both(command=["cargo", "test", "unknown"]), True)
+        for token in sorted(evidence.PLACEHOLDERS):
+            for command in [["cargo", token], ["cargo", "test", token], ["cargo", token, "--lib"],
+                            ["cargo", token.upper(), " " + token + " "], ["cargo", token, token]]:
+                self.assertIs(self.both(command=command), True, repr(command))
+            # A program whose name only contains the word is a name like any other.
+            for program in [token + "-tool", "./" + token, "x" + token, token + "2", token + ".sh", "bin/" + token]:
+                self.assertIs(self.both(command=[program, "test"]), True, program)
+        for command in [["cargo", "0"], ["cargo", "test", "-j", "0"], ["0x", "test"], ["10"], ["true"]]:
+            self.assertIs(self.both(command=command), True, repr(command))
+
+    def test_a_malformed_program_fails_closed(self):
+        for command in [[], [None], [None, "unknown"], [1, "test"], [b"cargo", "test"], [Text("cargo"), "test"],
+                        [Text("unknown")], [["cargo"], "test"], ("unknown",), ("cargo", "test"), "unknown", "cargo",
+                        Argv(["cargo", "test"]), ["", "test"], [" ", "test"], ["\x00", "test"], ["unknown\x00"],
+                        ["unknown\n"], ["cargo\n", "test"], {"unknown": "test"}, None]:
+            self.assertIs(self.both(command=command), False, repr(command))
+            self.assertIs(reusable(expected(), record(command=command), NOW), False, repr(command))
+            self.assertIs(reusable(expected(command=command), record(), NOW), False, repr(command))
+
     def test_oversized_commands_are_refused(self):
         self.assertFalse(self.both(command=["a"] * 257))
         self.assertFalse(self.both(command=["cargo", "x" * 4097]))
@@ -403,9 +436,16 @@ MUTANTS = [
     ("type(value) is int and 0 < value <= MAX_MS", "isinstance(value, int) and 0 < value <= MAX_MS"),
     ("type(value) is int and 0 < value <= MAX_MS", "type(value) is int and 0 < value"),
     ("type(value) is int and 0 < value <= MAX_MS", "type(value) is int and value <= MAX_MS"),
-    ("type(value) is list and 0 < len(value) <= MAX_ARGS and", "isinstance(value, list) and 0 < len(value) <= MAX_ARGS and"),
-    ("type(value) is list and 0 < len(value) <= MAX_ARGS and", "type(value) is list and len(value) <= MAX_ARGS and"),
-    ("type(value) is list and 0 < len(value) <= MAX_ARGS and", "type(value) is list and 0 < len(value) and"),
+    ("type(value) is list\n        and 0 < len(value) <= MAX_ARGS", "isinstance(value, list)\n        and 0 < len(value) <= MAX_ARGS"),
+    ("        and 0 < len(value) <= MAX_ARGS\n", "        and len(value) <= MAX_ARGS\n"),
+    ("        and 0 < len(value) <= MAX_ARGS\n", "        and 0 < len(value)\n"),
+    ("        and all(_arg(a) for a in value)\n        and not _placeholder(value[0])", "        and all(_arg(a) for a in value)"),
+    ("and not _placeholder(value[0])", "and not any(_placeholder(a) for a in value)"),
+    ("and not _placeholder(value[0])", "and not _placeholder(value[-1])"),
+    ("and not _placeholder(value[0])", "and value[0] not in PLACEHOLDERS"),
+    ("and not _placeholder(value[0])", "and value[0].casefold() not in PLACEHOLDERS"),
+    ("and not _placeholder(value[0])", "and value[0].strip() not in PLACEHOLDERS"),
+    ("        and all(_arg(a) for a in value)\n        and not _placeholder", "        and not _placeholder"),
     ("type(fields) is not dict or len(fields) != len(wanted)", "not isinstance(fields, dict) or len(fields) != len(wanted)"),
     ("type(fields) is not dict or len(fields) != len(wanted)", "type(fields) is not dict"),
     ("type(k) is str and k in wanted", "k in wanted"),
@@ -452,7 +492,7 @@ class Mutation(unittest.TestCase):
         source = Path(evidence.__file__).read_text(encoding="utf-8")
         result = self.run_cases(self.load(source))
         self.assertTrue(result.wasSuccessful())
-        self.assertEqual(result.testsRun, 36)
+        self.assertEqual(result.testsRun, 39)
 
     def test_every_edit_is_caught(self):
         source = Path(evidence.__file__).read_text(encoding="utf-8")

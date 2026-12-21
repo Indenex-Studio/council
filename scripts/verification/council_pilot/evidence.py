@@ -37,7 +37,10 @@ Fields
   identified is unknown, and unknown is never reusable.
 - ``command`` is an argument list, never a shell string: a ``list`` of 1 to
   ``MAX_ARGS`` ``str``, each printable (no NUL, newline or other control
-  character), not blank and at most ``MAX_ARG`` characters.
+  character), not blank and at most ``MAX_ARG`` characters. The first, the
+  program to run, may not be a placeholder (same list, case and surrounding
+  whitespace ignored, all zeros included); later arguments may be, as in
+  ``["cargo", "test", "unknown"]``.
 
 ``record`` has the same fields plus ``status`` (must be ``"pass"``),
 ``completed_ms`` and ``expires_ms`` (``int`` milliseconds since the Unix
@@ -155,7 +158,12 @@ def _time(value) -> bool:
 
 
 def _argv(value) -> bool:
-    return type(value) is list and 0 < len(value) <= MAX_ARGS and all(_arg(a) for a in value)
+    return (
+        type(value) is list
+        and 0 < len(value) <= MAX_ARGS
+        and all(_arg(a) for a in value)
+        and not _placeholder(value[0])
+    )
 
 
 def _well_formed(fields, wanted) -> bool:
