@@ -388,6 +388,11 @@ pub(crate) fn hold_followup(st: &AppState, f: &crate::store::Followup) {
     if !st.store.followup_pending(&f.id).unwrap_or(true) {
         return;
     }
+    // Already waiting for the coordinator: don't work out its text again on every tick.
+    let waiting = st.pending_notes.lock().map(|m| m.get(&f.project_id).is_some_and(|v| v.iter().any(|n| n.followup.as_deref() == Some(f.id.as_str())))).unwrap_or(false);
+    if waiting {
+        return;
+    }
     let mut text = format!("[Council] Follow-up you scheduled is due: {}\n{OWN_NOTE}", f.note);
     if let Some(idle) = idle_chain(st, &f.project_id, crate::store::now_ms()) {
         text.push('\n');
@@ -417,7 +422,7 @@ pub(crate) fn idle_chain(st: &AppState, project_id: &str, now: i64) -> Option<St
     }
     let threads = st.store.threads(Some(project_id)).ok()?;
     let working = threads.iter().any(|t| {
-        t.kind == "worker" && (status::RUNNING.contains(&t.status.as_str()) || t.started_at.is_some_and(|at| at >= since))
+        t.kind == "worker" && (status::RUNNING.contains(&t.status.as_str()) || t.status == "queued" || t.started_at.is_some_and(|at| at >= since))
     });
     (!working).then(|| format!(
         "[Council] {fired} of your follow-ups came due in the last {} hours while no worker in this project ran or started. \
@@ -1319,10 +1324,17 @@ mod tests {
             let fu = f.st.store.add_followup(&f.project, 0, "renew the watch").unwrap();
             f.st.store.fire_followup(&fu.id).unwrap();
         };
-        fire(5);
-        assert!(idle_chain(&f.st, &f.project, now).is_none(), "the worker is running");
+        fire(4);
         let old = now - 3 * 60 * 60_000;
-        f.st.store.conn().execute("UPDATE threads SET status = 'idle', started_at = ?1 WHERE id = ?2", rusqlite::params![old, f.worker.id]).unwrap();
+        f.st.store.conn().execute("UPDATE threads SET started_at = ?1 WHERE id = ?2", rusqlite::params![old, f.worker.id]).unwrap();
+        f.st.store.conn().execute("UPDATE threads SET status = 'idle' WHERE id = ?1", rusqlite::params![f.worker.id]).unwrap();
+        assert!(idle_chain(&f.st, &f.project, now).is_none(), "five is under the threshold");
+        fire(1);
+        for busy in ["working", "queued"] {
+            f.st.store.conn().execute("UPDATE threads SET status = ?1 WHERE id = ?2", rusqlite::params![busy, f.worker.id]).unwrap();
+            assert!(idle_chain(&f.st, &f.project, now).is_none(), "a {busy} worker");
+        }
+        f.st.store.conn().execute("UPDATE threads SET status = 'idle' WHERE id = ?1", rusqlite::params![f.worker.id]).unwrap();
         let word = idle_chain(&f.st, &f.project, now).expect("six due with nothing running");
         assert!(word.contains("6 of your follow-ups") && word.contains("tell the user once"), "{word}");
         f.st.store.conn().execute("UPDATE threads SET started_at = ?1 WHERE id = ?2", rusqlite::params![now - 60_000, f.worker.id]).unwrap();
