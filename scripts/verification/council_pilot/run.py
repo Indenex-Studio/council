@@ -461,21 +461,30 @@ class Pilot:
         forced, affected, paths = list(self.problems), None, None
         if not identities_ok(self.producer, self.reviewer):
             forced.append("no_independent_identities")
-        try:
-            head = self.git("candidate", "rev-parse", "HEAD")
-            if dirty or self.tree_of("candidate") != self.git("candidate", "rev-parse", "HEAD^{tree}"):
-                forced.append("dirty_tree")
-            listed = self.git("candidate", "diff", "--name-only", "-z", self.base, head)
-            paths = [p for p in listed.split("\0") if p]
-        except Uncertain as problem:
-            forced.append(f"uncertain:{problem}")
         basis = None
-        if not forced and not paths:
+        if forced:
+            # Reuse is already impossible, so every recipe runs whatever selection would say.
+            # Skip the clean check, diff, selector and evidence work; nothing about running changes.
+            basis = "skipped_upfront"
+            if dirty:
+                forced.append("dirty_tree")
+        else:
+            try:
+                head = self.git("candidate", "rev-parse", "HEAD")
+                if dirty or self.tree_of("candidate") != self.git("candidate", "rev-parse", "HEAD^{tree}"):
+                    forced.append("dirty_tree")
+                listed = self.git("candidate", "diff", "--name-only", "-z", self.base, head)
+                paths = [p for p in listed.split("\0") if p]
+            except Uncertain as problem:
+                forced.append(f"uncertain:{problem}")
+        if forced:
+            pass
+        elif not paths:
             if head == self.base:  # the pinned commit itself, clean: there is no change to select on
                 affected, basis = set(), "identical_tree"
             else:
                 forced.append("uncertain:empty_diff")
-        elif not forced:
+        else:
             try:
                 answer = self.components["inputs"](list(paths))
                 if type(answer) not in (set, frozenset) or not all(
@@ -492,11 +501,13 @@ class Pilot:
                 began = time.perf_counter_ns()
                 try:
                     record = view.get(recipe)
+                    if record is None:  # nothing to check against: no probe or proof work
+                        forced.append(f"no_trusted_evidence:{recipe}")
+                        own_ms[recipe] = (time.perf_counter_ns() - began) / 1e6
+                        continue
                     expected = self.facts(recipe, "candidate", self.base, ttl_ms, cache)
                     now = self.now_ms()
-                    if record is None:
-                        forced.append(f"no_trusted_evidence:{recipe}")
-                    elif self.components["evidence"](copy.deepcopy(expected), copy.deepcopy(record), now) is not True:
+                    if self.components["evidence"](copy.deepcopy(expected), copy.deepcopy(record), now) is not True:
                         forced.append(f"not_reusable:{recipe}")
                     elif not own_check(expected, record, now):
                         forced.append(f"evidence_disagreement:{recipe}")

@@ -158,6 +158,13 @@ Any one of these forces every recipe to run, whatever else is true:
   `True` or raises, or the driver's own comparison of the same facts disagrees;
 - any check the candidate runs doesn't pass.
 
+When reuse is already impossible before selection starts (a module is missing,
+or there are no two distinct identities), the candidate skips the clean check,
+diff, selector and evidence work, which could not change the outcome, and
+reports `selection_basis: skipped_upfront`. Every recipe still runs for real
+and is recorded like any other run. A recipe with no record likewise skips the
+toolchain probe and evidence check.
+
 Records are made only by the harness, only from a reference run that passed at
 the pinned commit on a clean tree that stayed clean, and are kept in memory for
 that run id and trial. Nothing in the tested repository can supply one.

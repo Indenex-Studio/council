@@ -216,6 +216,49 @@ class Forcing(PilotCase):
         self.assertTrue(all(r["candidate_status"] == "pass" for r in report["rows"]))
         self.assertIn(reason, report["details"][-1]["forced"])
 
+    def test_impossible_reuse_skips_selection_but_runs_every_check(self):
+        """Fallback regression: no identities means full execution, no reuse and no selector or proof work."""
+        calls = self.root / f"calls{self.count}.txt"
+        note = f"open({str(calls)!r}, 'a').write('called\\n')"
+        modules = {**GOOD,
+                   "inputs": f"def affected(paths):\n    {note}\n    return set()\n",
+                   "evidence": f"def reusable(expected, record, now_ms):\n    {note}\n    return True\n"}
+        pilot = self.pilot(modules=modules, producer=None, reviewer=None, repeats=2)
+        probes = []
+        real_facts, real_tree = pilot.facts, pilot.tree_of
+        pilot.facts = lambda recipe, lane, *a: probes.append(lane) or real_facts(recipe, lane, *a)
+        trees = []
+        pilot.tree_of = lambda lane: trees.append(lane) or real_tree(lane)
+        report = pilot.run()
+        self.assertFalse(calls.exists(), "a sibling module was asked although reuse was impossible")
+        self.assertNotIn("candidate", probes)
+        self.assertEqual(len(report["rows"]), 20)
+        for row, detail in zip(report["rows"], report["details"]):
+            self.assertFalse(row["reused"])
+            self.assertEqual(row["candidate_status"], row["baseline_status"])
+            self.assertIn("no_independent_identities", detail["forced"])
+            self.assertEqual(detail["selection_basis"], "skipped_upfront")
+            # Mandatory execution and telemetry: a real process ran and its result was recorded.
+            self.assertIn(detail["candidate"]["exit_code"], (0, 1))
+            self.assertEqual(len(detail["candidate"]["log_sha256"]), 64)
+            self.assertIsNotNone(detail["candidate"]["tests_ran"])
+            self.assertIs(detail["candidate"]["tree_changed"], False)
+            self.assertEqual("dirty_tree" in detail["forced"], detail["phase"] == "dirty")
+        # Per pair: two identity checks in prepare, one per baseline recipe, one after the candidate.
+        self.assertEqual(trees.count("candidate"), 2 * len(report["pairs"]))
+        self.assertEqual(report["summary"]["candidate"], {"pass": 18, "fail": 2, "unknown": 0})
+        self.assertEqual(report["summary"]["mismatched_rows"], [])
+        self.assertEqual(report["summary"]["deliberate_failures"][0]["candidate_detected"], True)
+
+    def test_missing_evidence_needs_no_proof_work(self):
+        pilot = self.pilot(cases=("cold",))
+        probes, real_facts = [], pilot.facts
+        pilot.facts = lambda recipe, lane, *a: probes.append(lane) or real_facts(recipe, lane, *a)
+        report = pilot.run()
+        self.assertNotIn("candidate", probes)
+        self.assertEqual(report["details"][0]["forced"], ["no_trusted_evidence:alpha", "no_trusted_evidence:beta"])
+        self.assertFalse(any(r["reused"] for r in report["rows"]))
+
     def test_missing_components_force_all_and_leave_the_run_incomplete(self):
         report = self.pilot(modules={}, **self.SHORT).run()
         self.assert_never_reused(report, "missing_component:evidence")
