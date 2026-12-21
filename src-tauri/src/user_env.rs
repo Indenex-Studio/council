@@ -90,13 +90,15 @@ fn login_env() -> &'static LoginEnv {
 }
 
 const MARK: &str = "__COUNCIL_LOGIN_ENV__";
+const END: &str = "__COUNCIL_LOGIN_ENV_END__";
 
-/// Run `shell -l -c` (a login shell, not interactive) and read PATH and DOTNET_ROOT after a
-/// marker, so whatever its startup files print is skipped. Gives up after 3 seconds.
+/// Run `shell -l -c` (a login shell, not interactive) and read its environment (`env -0`)
+/// between two markers, so whatever its startup files print is skipped. The script is the same
+/// in sh, bash, zsh and fish. Gives up after 3 seconds.
 fn read_login_shell(shell: &Path) -> Option<LoginEnv> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    let script = format!("printf '\\n{MARK}\\n%s\\0%s\\0' \"$PATH\" \"${{DOTNET_ROOT-}}\"");
+    let script = format!("printf '\\n{MARK}\\n'; env -0; printf '{END}\\0'");
     let mut child = Command::new(shell)
         .args(["-l", "-c", &script])
         .stdin(Stdio::null())
@@ -140,19 +142,33 @@ fn read_login_shell(shell: &Path) -> Option<LoginEnv> {
     parse(&rx.recv_timeout(Duration::from_secs(1)).ok()?)
 }
 
-/// Whether `out` already holds the marker and both values after it.
-fn complete(out: &[u8]) -> bool {
+/// The environment entries after the last marker, if the end marker follows them.
+fn entries(out: &[u8]) -> Option<Vec<&[u8]>> {
     let mark = format!("\n{MARK}\n");
-    out.windows(mark.len()).rposition(|w| w == mark.as_bytes()).is_some_and(|at| out[at + mark.len()..].iter().filter(|b| **b == 0).count() >= 2)
+    let at = out.windows(mark.len()).rposition(|w| w == mark.as_bytes())?;
+    let mut list = vec![];
+    for e in out[at + mark.len()..].split(|b| *b == 0) {
+        if e == END.as_bytes() {
+            return Some(list);
+        }
+        list.push(e);
+    }
+    None
+}
+
+/// Whether `out` already holds the whole environment.
+fn complete(out: &[u8]) -> bool {
+    entries(out).is_some()
 }
 
 fn parse(out: &[u8]) -> Option<LoginEnv> {
     use std::os::unix::ffi::OsStringExt;
-    let mark = format!("\n{MARK}\n");
-    let at = out.windows(mark.len()).rposition(|w| w == mark.as_bytes())?;
-    let mut fields = out[at + mark.len()..].split(|b| *b == 0);
-    let value = |f: Option<&[u8]>| f.filter(|v| !v.is_empty()).map(|v| OsString::from_vec(v.to_vec()));
-    Some(LoginEnv { path: value(fields.next()), dotnet_root: value(fields.next()) })
+    let list = entries(out)?;
+    let value = |key: &str| {
+        let prefix = format!("{key}=");
+        list.iter().rev().find_map(|e| e.strip_prefix(prefix.as_bytes())).filter(|v| !v.is_empty()).map(|v| OsString::from_vec(v.to_vec()))
+    };
+    Some(LoginEnv { path: value("PATH"), dotnet_root: value("DOTNET_ROOT") })
 }
 
 #[cfg(test)]
@@ -208,17 +224,22 @@ mod tests {
 
     #[test]
     fn startup_noise_before_the_marker_is_ignored() {
-        let out = format!("Welcome!\n{MARK} not this\n\n{MARK}\n/a:/b\0/d\0");
+        let out = format!("Welcome!\n{MARK} not this\n\n{MARK}\nHOME=/h\0PATH=/a:/b\0X=1\nY\0DOTNET_ROOT=/d\0{END}\0");
         assert_eq!(parse(out.as_bytes()), Some(LoginEnv { path: Some("/a:/b".into()), dotnet_root: Some("/d".into()) }));
         assert_eq!(parse(b"no marker"), None);
         assert!(complete(out.as_bytes()));
-        assert!(!complete(format!("\n{MARK}\n/a:/b\0").as_bytes()));
+        // Not yet at the end marker: keep reading.
+        assert!(!complete(format!("\n{MARK}\nPATH=/a:/b\0").as_bytes()));
+        let empty = format!("\n{MARK}\nHOME=/h\0{END}\0");
+        assert_eq!(parse(empty.as_bytes()), Some(LoginEnv::default()));
     }
 
     #[test]
     fn a_real_login_shell_is_read() {
-        let Some(sh) = ["/bin/sh", "/bin/bash"].iter().map(Path::new).find(|p| p.is_file()) else { return };
-        let env = read_login_shell(sh).expect("login shell output");
-        assert!(env.path.is_some());
+        // The same script in every shell this machine has (fish too, when installed).
+        for sh in ["/bin/sh", "/bin/bash", "/usr/bin/zsh", "/usr/bin/fish"].iter().map(Path::new).filter(|p| p.is_file()) {
+            let env = read_login_shell(sh).unwrap_or_else(|| panic!("no output from {}", sh.display()));
+            assert!(env.path.is_some(), "{}", sh.display());
+        }
     }
 }
