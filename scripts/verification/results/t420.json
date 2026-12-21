@@ -1,6 +1,6 @@
 {
  "report": "t420",
- "schema_version": 2,
+ "schema_version": 3,
  "date": "2026-12-21",
  "subject": "Hearthwood #5813 eligibility regression tests, real execution",
  "repository": "Indenex-Studio/council",
@@ -9,14 +9,15 @@
  "status_values": {
   "verified_pass": "compiled and executed; every named test printed ok and the binary exited 0",
   "unavailable_tooling": "a prerequisite was missing from the environment; nothing compiled or executed",
-  "execution_failure": "the test compiled and ran but failed (none in this report)"
+  "execution_failure": "the test compiled and ran but failed (none in this report)",
+  "non_compliant_pass": "executed and passed, but under conditions that broke the assignment's constraints; kept for history, not counted"
  },
  "environment": {
   "os": "linux",
   "rustc": "1.97.0",
   "cargo": "1.97.0",
-  "network": "offline for all builds and test runs; network used only for git fetch of the five pinned branches and, for eligibility_1 attempt 2, one cargo fetch --locked of the locked crates",
-  "isolation": "each source_sha extracted with git archive into its own scratch directory outside the repository; scratch trees and binaries deleted afterwards"
+  "network": "the counted runs used no network; the default Cargo home holds no crate archives. History: git fetch of the five pinned branches, and one online cargo fetch --locked for the uncounted eligibility_1 attempt 2",
+  "isolation": "each source_sha extracted with git archive into its own directory inside the designated project scratch folder (the path named in the eligibility_3.rs header as scratch); the folder did not exist in the cloud environment, was created for these runs and removed afterwards"
  },
  "source_associations": {
   "branch_tips_match_pins": true,
@@ -37,37 +38,30 @@
    "source_sha": "c1e77c0d8c06b72fb2c3ed392a39e87b0f9ee28e",
    "test_file": "scripts/verification/regressions/eligibility_1.rs",
    "test_file_sha256": "0fea11bc28be4175fab8210b6bbfece5360ad5bb380d080311adc903a14aac5b",
-   "status": "verified_pass",
+   "status": "unavailable_tooling",
    "method": "cargo test, locked offline, scratch copy of eligibility-review Cargo.toml and Cargo.lock with [lib].path set to the test file",
-   "build": {
-    "command": "CARGO_HOME=$SCRATCH/cargo-home TMPDIR=$SCRATCH/tmp CARGO_TARGET_DIR=$SCRATCH/target cargo test --locked --offline -j1 --lib -- --list",
-    "cwd": "scratch directory holding the copied manifest",
-    "exit_code": 0,
-    "warnings": 0
-   },
+   "build": null,
    "run": {
-    "command": "CARGO_HOME=$SCRATCH/cargo-home TMPDIR=$SCRATCH/tmp CARGO_TARGET_DIR=$SCRATCH/target cargo test --locked --offline -j1 --lib -- --exact failure_latch_across_candidate_retry --test-threads=1 --nocapture",
-    "cwd": "scratch directory holding the copied manifest",
-    "exit_code": 0,
-    "listed_tests": 26,
-    "passed": 1,
+    "command": "TMPDIR=$scratch/tmp CARGO_TARGET_DIR=$scratch/target cargo test --locked --offline -j1 --lib -- --exact failure_latch_across_candidate_retry --test-threads=1",
+    "cwd": "copied manifest directory inside the designated scratch folder; default Cargo home",
+    "exit_code": 101,
+    "error": "no matching package named `rusqlite` found (location searched: crates.io index)",
+    "passed": 0,
     "failed": 0,
-    "ignored": 0,
-    "filtered_out": 25,
-    "compiled": true,
-    "executed": true,
+    "compiled": false,
+    "executed": false,
     "lockfile_unchanged": true
    },
    "tests": [
     {
      "name": "failure_latch_across_candidate_retry",
-     "listed": true,
-     "result": "ok"
+     "listed": false,
+     "result": "unexecuted"
     }
    ],
    "gaps": [
-    "25 eligibility::tests::* and eligibility_store::tests::* unit tests compiled into the binary were filtered out and not executed",
-    "the offline crate cache was absent from the environment and was populated once from crates.io with cargo fetch --locked before the offline test run; the test build and run themselves used --offline"
+    "unexecuted under the compliant conditions: not compiled and not run; no static substitute was made",
+    "the only pass on record (attempt 2) relied on an online dependency download and is not counted"
    ],
    "attempts": [
     {
@@ -88,11 +82,12 @@
       "populated offline Cargo registry cache or vendored sources for the 51 packages in scripts/verification/eligibility-review/Cargo.lock, including the direct dev-dependencies rusqlite =0.37.0 (bundled), serde_json =1.0.157, sha2 =0.10.9 and uuid =1.29.3 (v4); the environment had no Cargo registry directory at all",
       "downloading crates was not attempted: the assignment required offline execution with cached tools and no installs"
      ],
-     "note": "recorded in the first version of this report; preserved unchanged"
+     "note": "recorded in the first version of this report; preserved unchanged",
+     "counted": false
     },
     {
      "attempt": 2,
-     "status": "verified_pass",
+     "status": "non_compliant_pass",
      "prerequisite": {
       "command": "CARGO_HOME=$SCRATCH/cargo-home cargo fetch --locked",
       "cwd": "scratch directory holding the copied manifest",
@@ -120,8 +115,33 @@
       "compiled": true,
       "executed": true,
       "lockfile_unchanged": true
-     }
+     },
+     "counted": false,
+     "note": "passed, but only after an online cargo fetch --locked of 50 crate archives into a scratch Cargo home, in a session scratch directory; rejected by review as violating the offline, cached-dependencies requirement; that cache was deleted and is not used"
+    },
+    {
+     "attempt": 3,
+     "status": "unavailable_tooling",
+     "counted": true,
+     "scratch": "designated project scratch folder",
+     "run": {
+      "command": "TMPDIR=$scratch/tmp CARGO_TARGET_DIR=$scratch/target cargo test --locked --offline -j1 --lib -- --exact failure_latch_across_candidate_retry --test-threads=1",
+      "cwd": "copied manifest directory inside the designated scratch folder; default Cargo home",
+      "exit_code": 101,
+      "error": "no matching package named `rusqlite` found (location searched: crates.io index)",
+      "passed": 0,
+      "failed": 0,
+      "compiled": false,
+      "executed": false,
+      "lockfile_unchanged": true
+     },
+     "missing_prerequisites": [
+      "a pre-populated offline Cargo registry cache or vendored sources for the locked packages in scripts/verification/eligibility-review/Cargo.lock, including the direct dev-dependencies rusqlite =0.37.0 (bundled), serde_json =1.0.157, sha2 =0.10.9 and uuid =1.29.3 (v4); the default Cargo home holds no crate archives or registry index"
+     ]
     }
+   ],
+   "missing_prerequisites": [
+    "a pre-populated offline Cargo registry cache or vendored sources for the locked packages in scripts/verification/eligibility-review/Cargo.lock, including the direct dev-dependencies rusqlite =0.37.0 (bundled), serde_json =1.0.157, sha2 =0.10.9 and uuid =1.29.3 (v4); the default Cargo home holds no crate archives or registry index"
    ]
   },
   {
@@ -133,13 +153,13 @@
    "status": "verified_pass",
    "method": "standalone rustc --test",
    "build": {
-    "command": "rustc --edition=2021 --test scripts/verification/regressions/eligibility_2.rs -o $SCRATCH/eligibility_2",
-    "cwd": "root of the extracted source_sha tree",
+    "command": "rustc --edition=2021 --test scripts/verification/regressions/eligibility_2.rs -o $scratch/eligibility_2",
+    "cwd": "root of the extracted source_sha tree inside the designated scratch folder",
     "exit_code": 0,
     "warnings": 0
    },
    "run": {
-    "command": "$SCRATCH/eligibility_2 eligibility_2_ --test-threads=1 --nocapture",
+    "command": "$scratch/eligibility_2 eligibility_2_ --test-threads=1 --nocapture",
     "exit_code": 0,
     "listed_tests": 20,
     "passed": 1,
@@ -156,6 +176,20 @@
    ],
    "gaps": [
     "19 eligibility::tests::* unit tests compiled into the binary were filtered out and not executed"
+   ],
+   "runs": [
+    {
+     "run": 1,
+     "scratch": "session scratch directory",
+     "outcome": "same named tests ok, exit 0",
+     "counted": false
+    },
+    {
+     "run": 2,
+     "scratch": "designated project scratch folder",
+     "outcome": "same named tests ok, exit 0",
+     "counted": true
+    }
    ]
   },
   {
@@ -167,13 +201,13 @@
    "status": "verified_pass",
    "method": "standalone rustc --test",
    "build": {
-    "command": "rustc --edition=2021 --test scripts/verification/regressions/eligibility_3.rs -o $SCRATCH/eligibility_3",
-    "cwd": "root of the extracted source_sha tree",
+    "command": "rustc --edition=2021 --test scripts/verification/regressions/eligibility_3.rs -o $scratch/eligibility_3",
+    "cwd": "root of the extracted source_sha tree inside the designated scratch folder",
     "exit_code": 0,
     "warnings": 0
    },
    "run": {
-    "command": "$SCRATCH/eligibility_3 eligibility_3_ --test-threads=1 --nocapture",
+    "command": "$scratch/eligibility_3 eligibility_3_ --test-threads=1 --nocapture",
     "exit_code": 0,
     "listed_tests": 21,
     "passed": 2,
@@ -195,6 +229,20 @@
    ],
    "gaps": [
     "19 eligibility::tests::* unit tests compiled into the binary were filtered out and not executed"
+   ],
+   "runs": [
+    {
+     "run": 1,
+     "scratch": "session scratch directory",
+     "outcome": "same named tests ok, exit 0",
+     "counted": false
+    },
+    {
+     "run": 2,
+     "scratch": "designated project scratch folder",
+     "outcome": "same named tests ok, exit 0",
+     "counted": true
+    }
    ]
   },
   {
@@ -206,13 +254,13 @@
    "status": "verified_pass",
    "method": "standalone rustc --test",
    "build": {
-    "command": "rustc --edition=2021 --test scripts/verification/regressions/eligibility_4.rs -o $SCRATCH/eligibility_4",
-    "cwd": "root of the extracted source_sha tree",
+    "command": "rustc --edition=2021 --test scripts/verification/regressions/eligibility_4.rs -o $scratch/eligibility_4",
+    "cwd": "root of the extracted source_sha tree inside the designated scratch folder",
     "exit_code": 0,
     "warnings": 0
    },
    "run": {
-    "command": "$SCRATCH/eligibility_4 --exact rollback_after_shadow_inputs_disappear --test-threads=1 --nocapture",
+    "command": "$scratch/eligibility_4 --exact rollback_after_shadow_inputs_disappear --test-threads=1 --nocapture",
     "exit_code": 0,
     "listed_tests": 20,
     "passed": 1,
@@ -229,6 +277,20 @@
    ],
    "gaps": [
     "19 eligibility::tests::* unit tests compiled into the binary were filtered out and not executed"
+   ],
+   "runs": [
+    {
+     "run": 1,
+     "scratch": "session scratch directory",
+     "outcome": "same named tests ok, exit 0",
+     "counted": false
+    },
+    {
+     "run": 2,
+     "scratch": "designated project scratch folder",
+     "outcome": "same named tests ok, exit 0",
+     "counted": true
+    }
    ]
   },
   {
@@ -240,13 +302,13 @@
    "status": "verified_pass",
    "method": "standalone rustc --test",
    "build": {
-    "command": "rustc --edition=2021 --test scripts/verification/regressions/eligibility_5.rs -o $SCRATCH/eligibility_5",
-    "cwd": "root of the extracted source_sha tree",
+    "command": "rustc --edition=2021 --test scripts/verification/regressions/eligibility_5.rs -o $scratch/eligibility_5",
+    "cwd": "root of the extracted source_sha tree inside the designated scratch folder",
     "exit_code": 0,
     "warnings": 0
    },
    "run": {
-    "command": "$SCRATCH/eligibility_5 --exact protected_policy_changes_on_the_same_revision --test-threads=1 --nocapture",
+    "command": "$scratch/eligibility_5 --exact protected_policy_changes_on_the_same_revision --test-threads=1 --nocapture",
     "exit_code": 0,
     "listed_tests": 20,
     "passed": 1,
@@ -263,23 +325,37 @@
    ],
    "gaps": [
     "19 eligibility::tests::* unit tests compiled into the binary were filtered out and not executed"
+   ],
+   "runs": [
+    {
+     "run": 1,
+     "scratch": "session scratch directory",
+     "outcome": "same named tests ok, exit 0",
+     "counted": false
+    },
+    {
+     "run": 2,
+     "scratch": "designated project scratch folder",
+     "outcome": "same named tests ok, exit 0",
+     "counted": true
+    }
    ]
   }
  ],
  "summary": {
   "files": 5,
   "named_tests": 6,
-  "verified_pass": 6,
+  "verified_pass": 5,
   "execution_failure": 0,
-  "not_run_unavailable_tooling": 0,
-  "files_verified_pass": 5,
-  "files_unavailable_tooling": 0,
-  "superseded_attempts_unavailable_tooling": 1
+  "unexecuted_unavailable_tooling": 1,
+  "files_verified_pass": 4,
+  "files_unavailable_tooling": 1,
+  "uncounted_non_compliant_pass": 1
  },
  "gaps": [
-  "eligibility_1 first attempt could not run for lack of an offline Cargo crate cache; it passed on the second attempt after the locked crates were fetched into a scratch Cargo home",
-  "for every file only the named regression tests were run; the other unit tests compiled into each binary were filtered out",
-  "the project scratch folder named in the test headers does not exist in the cloud environment; a session scratch directory was used instead",
-  "eligibility_2 to eligibility_5 results come from a single run and were not repeated"
+  "eligibility_1 (failure_latch_across_candidate_retry) is unexecuted under the offline, cached-dependencies requirement: the environment has no cached crates",
+  "an earlier eligibility_1 pass used an online dependency download; it is recorded as attempt 2 and not counted",
+  "for eligibility_2 to eligibility_5 only the named regression tests were run",
+  "the designated scratch folder is on a local drive absent from the cloud environment; a directory at the same path was created inside the container"
  ]
 }
