@@ -89,7 +89,7 @@ pub fn extract_patch(text: &str) -> Option<String> {
     // Only the optional fences around the patch go: a fence line inside it is patch content.
     let mut body: Vec<&str> = text[start..end].lines().collect();
     // A patch line starts with a space, `+`, `-` or a header word, never a bare fence or nothing.
-    let outer = |l: &&str| l.trim_end().is_empty() || l.trim_end().starts_with("```");
+    let outer = |l: &&str| l.trim_end_matches('\r').is_empty() || l.starts_with("```");
     while body.first().is_some_and(outer) {
         body.remove(0);
     }
