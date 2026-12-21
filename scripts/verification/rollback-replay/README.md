@@ -97,6 +97,12 @@ T377 `803eee7d`, T378 `7bfc1218`, T379 `68e1264a`, T380 `32d824e4`.
 `t426.json` in this folder lists the runs made while writing
 these tests, with the tested commit, commands, exit status and counts.
 
+None of those runs meets a cached-only condition. The environment they ran in
+had no Cargo cache, so the locked crates were downloaded once with
+`cargo fetch --locked` and every run after that used `--offline` against that
+download. They are recorded as `pass_with_fetched_cache`. Execution against a
+cache that existed beforehand is recorded as unverified.
+
 ## Source snapshots
 
 Written against these files at main `dc4386a65a5c7c6593cad8f66108d96a8818a622`,
