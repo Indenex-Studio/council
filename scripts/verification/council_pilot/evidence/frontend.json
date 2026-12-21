@@ -1,5 +1,5 @@
 {
-  "schema": "council-pilot/frontend-evidence/2",
+  "schema": "council-pilot/frontend-evidence/3",
   "observation_only": true,
   "authority": "none",
   "date": "2026-12-21",
@@ -97,12 +97,107 @@
         "classification": "unavailable",
         "counts": null
       }
+    ],
+    "rerun_after_second_review": [
+      {
+        "argv": [
+          "npm",
+          "test"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.23,
+        "last_output_line": "sh: 1: vitest: not found",
+        "classification": "unavailable",
+        "counts": null
+      },
+      {
+        "argv": [
+          "npm",
+          "run",
+          "check"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.12,
+        "last_output_line": "sh: 1: svelte-check: not found",
+        "classification": "unavailable",
+        "counts": null
+      }
     ]
   },
   "historical_failure_search": {
-    "method": "git log subject search (fix|regress|broken|fail) over commits touching src/, 135 commits reachable from the pinned commit",
-    "candidates_found": 0,
-    "decision": "No historical fixed front-end failure with test coverage was identified from history alone, and none could be executed without dependencies. The helper uses controlled injected defects instead and never runs historical npm scripts."
+    "correction": "The earlier version of this section reported 135 commits and 0 candidates. That search ran in a shallow clone (135 commits reachable, 17 touching src/) and was wrong for the full history. The figures below come from the full history of main.",
+    "method": "git log over the pinned commit's full history limited to commits touching src/, subject matched case-insensitively against fix|regress|broken|fail",
+    "commits_reachable_from_pinned_commit": 436,
+    "commits_touching_src": 166,
+    "subject_matches": 8,
+    "candidate_criteria": "A subject match whose commit also changes at least one front-end test file (*.test.ts under src/). This selects by subject and changed files only; whether a test actually failed before the commit and passed after it was not established.",
+    "candidates": 6,
+    "matches": [
+      {
+        "commit": "1342fa8d777915b2814c7ae34ebd12b6e57a4a8e",
+        "subject": "Integrate the recovery deadline with safe cloud failures (T323)",
+        "frontend_test_files_changed": [],
+        "candidate": false
+      },
+      {
+        "commit": "67c8cb6546f8c47b4c832d4aaa2aa53fd54fbf17",
+        "subject": "Offer Retry and New chat after failed Ask opens without exposing unrelated drafts",
+        "frontend_test_files_changed": [
+          "src/lib/chat.mounted.test.ts"
+        ],
+        "candidate": true
+      },
+      {
+        "commit": "5e34d8c4a9b8cdd91f64ee1ecb98ddfc953db26d",
+        "subject": "Reconcile failed turns and identify streamed replies by reserved timeline item ID",
+        "frontend_test_files_changed": [
+          "src/lib/projectUpdates.test.ts"
+        ],
+        "candidate": true
+      },
+      {
+        "commit": "57961561ea4b3e51ade73f49d62358a8bdf96043",
+        "subject": "Retry failed Git metadata reads without enabling Remove prematurely",
+        "frontend_test_files_changed": [
+          "src/lib/chat.mounted.test.ts"
+        ],
+        "candidate": true
+      },
+      {
+        "commit": "a59a1a957add484184923d32bf0ee4173fe4961f",
+        "subject": "Retire stale turn prefixes at approval and recheck ambiguous idle headers",
+        "frontend_test_files_changed": [
+          "src/lib/projectUpdates.test.ts"
+        ],
+        "candidate": true
+      },
+      {
+        "commit": "248e71b5af3fc52ed686a6f52f63181548ae9455",
+        "subject": "Gate timeline mutations on verified views and retry failed reads without losing drafts",
+        "frontend_test_files_changed": [
+          "src/lib/chat.mounted.test.ts"
+        ],
+        "candidate": true
+      },
+      {
+        "commit": "01059b1d21cbe48032d111c036cf6df8fc0666ed",
+        "subject": "Keep the visible history window and retry pagination after failed reads",
+        "frontend_test_files_changed": [
+          "src/lib/timeline.test.ts"
+        ],
+        "candidate": true
+      },
+      {
+        "commit": "591665e62897df062c8e854f56e8149656c6ddf2",
+        "subject": "fix: stale project copies no longer wipe the repo folder; Knowledge backend",
+        "frontend_test_files_changed": [],
+        "candidate": false
+      }
+    ],
+    "replayed": 0,
+    "decision": "None of the candidates was replayed: that needs installed dependencies for the historical lockfile and would execute historical test code, and no permitted dependencies are present. The helper uses controlled injected defects instead and never runs historical npm scripts."
   },
   "helper": {
     "path": "scripts/verification/council_pilot/frontend_cases.py",
@@ -132,44 +227,45 @@
           "case": "baseline",
           "detector": null,
           "commands": [],
-          "setup_seconds": 0.126,
+          "setup_seconds": 0.118,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.008,
+          "cleanup_seconds": 0.006,
           "cleaned_up": true,
-          "total_seconds": 0.134
+          "total_seconds": 0.124
         },
         {
           "case": "ts_error",
           "detector": "check",
           "commands": [],
-          "setup_seconds": 0.123,
+          "setup_seconds": 0.114,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.007,
+          "cleanup_seconds": 0.01,
           "cleaned_up": true,
-          "total_seconds": 0.13
+          "total_seconds": 0.124
         },
         {
           "case": "test_failure",
           "detector": "test",
           "commands": [],
-          "setup_seconds": 0.113,
+          "setup_seconds": 0.122,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
           "cleanup_seconds": 0.007,
           "cleaned_up": true,
-          "total_seconds": 0.121
+          "total_seconds": 0.129
         }
       ],
       "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
       "summary": {
         "unavailable": 3
       },
-      "total_seconds": 0.388,
+      "total_seconds": 0.382,
       "exit_status": 3
     },
-    "caught_rule": "An injected case is caught only if the detector command passed on the baseline, then exits 1, prints the exact expected lines (the FAIL line for the injected test with 'AssertionError: expected 2 to be 3', or the injected file's position with \"Type 'string' is not assignable to type 'number'\"), and its counts show exactly one new failure and nothing else changed. Missing-module output is unavailable; every other failure is inconclusive."
+    "caught_rule": "An injected case is caught only if the detector command passed on the baseline, then exits 1, prints the exact expected lines (the FAIL line for the injected test with 'AssertionError: expected 2 to be 3', or the injected file's position with \"Type 'string' is not assignable to type 'number'\"), and its counts show exactly one new failure and nothing else changed. Missing-module output is unavailable; every other failure is inconclusive. Every other command of the case must also still pass with its baseline counts, and no command of the case or its baseline may print a tool error (unhandled error, worker exit, fatal error).",
+    "isolation": "Injected files are created exclusively as new regular files; a link at the path or in any parent folder, or an archive the tar data filter refuses, makes the case unavailable."
   },
   "helper_tests": {
     "argv": [
@@ -184,17 +280,18 @@
       "test_*.py"
     ],
     "exit_code": 0,
-    "tests_run": 12,
+    "tests_run": 15,
     "failures": 0,
     "errors": 0,
-    "wall_seconds": 6.6,
+    "wall_seconds": 7.9,
     "fixtures": "A tiny temporary git repository and stand-in vitest/svelte-check tools written in Python; no Node.js package or network is used.",
-    "regression_cases": "After a passing baseline: missing-module errors that name the injected file (unavailable); a different error naming the injected file, the expected lines without a summary, and an extra unrelated failure (all inconclusive)."
+    "regression_cases": "After a passing baseline: missing-module errors that name the injected file (unavailable); a different error naming the injected file, the expected lines without a summary, and an extra unrelated failure (all inconclusive). Also: the other command crashing (exit 134) or failing only while a defect is injected, an unhandled worker error beside the expected failure (all inconclusive); a dangling relative link at the injection path, an absolute link, and a linked parent folder (unavailable, nothing written outside the snapshot)."
   },
   "limitations": [
     "No real vitest or svelte-check run is recorded: permitted dependencies are absent, so there are no pass/fail counts or tool wall times for Council's front end in this evidence.",
     "The helper's output parsing and its exact-failure patterns are verified only against stand-in tools that imitate vitest and svelte-check output.",
     "A failed command whose output reports a missing module is always unavailable, so a commit whose own code imports a module that does not exist would also read as unavailable rather than failing.",
+    "A case is unavailable unless both commands can run, so one missing tool hides what the other would have shown.",
     "The helper runs the tools directly (node plus the package's declared bin) for the two recognised script texts instead of invoking npm; any other script text is reported unavailable.",
     "The tools execute the pinned commit's own test code and Vite configuration, so only a trusted commit should be pinned.",
     "node_modules is linked into the snapshot, not copied; the real tools may write their own cache folders inside it.",
