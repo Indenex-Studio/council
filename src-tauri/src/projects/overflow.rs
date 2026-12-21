@@ -105,7 +105,7 @@ fn account_for(st: &AppState, t: &Thread) -> Result<Option<Account>> {
 }
 
 /// A Codex account with room for one more cloud task (`cloud_overflow_limit`), not at a usage
-/// limit, whose cloud route routing allows for work with these task facts without an effort
+/// limit or in a launch cooldown or at its running-task limit (`cloud_capacity`), whose cloud route routing allows for work with these task facts without an effort
 /// override. `prefer` is tried first, then the least busy; `only` tries `prefer` alone.
 pub(super) fn codex_account(st: &AppState, project_id: &str, facts: &serde_json::Value, prefer: Option<&str>, only: bool) -> Result<Option<Account>> {
     pick_codex(st, project_id, facts, prefer, only, true)
@@ -132,7 +132,10 @@ fn pick_codex(st: &AppState, project_id: &str, facts: &serde_json::Value, prefer
             let load = cloud_load(st, &a.id);
             let busy = load >= limit
                 || limits.iter().any(|l| l.account_id == a.id && l.limited)
-                || !matches!(crate::orchestration::has_exhausted_window(&st.store, &a.id), Ok(false));
+                || !matches!(crate::orchestration::has_exhausted_window(&st.store, &a.id), Ok(false))
+                // Codex refused a launch on it recently (cooldown), or its running-task limit is
+                // reached: a new task there would only be refused or wait.
+                || super::cloud_capacity::account_hold(st, &a.id).is_some();
             (busy, load, prefer != Some(a.id.as_str()), a)
         })
         .collect();
@@ -192,6 +195,11 @@ fn try_offload(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Option<Thr
     let env = project.worker_tools.codex_cloud_env.trim();
     let env = (!env.is_empty()).then_some(env);
     let moved = as_cloud(t, &account, env);
+    // Codex refused a launch on this account moments ago, or it filled up: moving the work now
+    // would only be refused again and requeued. It stays local and waits for a local slot.
+    if super::cloud_capacity::hold(st, &moved).is_some() {
+        return Ok(None);
+    }
     // Only the cloud capacity or a dependency should be able to hold it now; anything else (an
     // overlapping file reservation, a planner cap) means it would wait in the cloud queue too.
     if dispatch::hold(st, &moved)?.is_some() {

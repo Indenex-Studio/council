@@ -214,10 +214,21 @@ async fn finished_cloud_work_that_cant_push_reaches_github_from_its_patch() {
     assert!(asks[0].text.contains("git push origin codex/work") && asks[0].text.contains(cloud_rescue::PATCH_BEGIN));
     st.workers.lock().await.remove(&t.id);
 
-    // Its reply carries the patch: Council applies it here and pushes the branch.
+    // Its reply carries the patch. With "Ask before changing GitHub" on, Council doesn't push it
+    // and says so once.
     st.store.conn().execute("UPDATE thread_items SET status='cloud_sent' WHERE id=?1", [&asks[0].id]).unwrap();
     st.store.add_item(&t.id, "assistant", "Codex", &format!("I can't push from here.\n{}\n{patch}{}\n", cloud_rescue::PATCH_BEGIN, cloud_rescue::PATCH_END), None, None, None).unwrap();
+    st.settings.write().unwrap().github_confirm_writes = true;
     completed_turn(&st, &t);
+    autopilot::advance(&st, &sink, &t.id).await;
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert!(git::git(&origin, &["rev-parse", "--verify", "-q", "refs/heads/codex/work"]).is_err(), "nothing pushed while Council asks first");
+    let waiting = texts(&st, &t.id).iter().filter(|x| x.contains("Ask before changing GitHub")).count();
+    assert_eq!(waiting, 1, "{:?}", texts(&st, &t.id));
+    assert!(!texts(&st, &t.id).iter().any(|x| x.contains("couldn't apply the patch")));
+
+    // With the setting off, Council applies it here and pushes the branch.
+    st.settings.write().unwrap().github_confirm_writes = false;
     autopilot::advance(&st, &sink, &t.id).await;
     let pushed = git::git(&origin, &["rev-parse", "refs/heads/codex/work"]).unwrap().trim().to_string();
     assert_eq!(git::git(&origin, &["show", &format!("{pushed}:feature.txt")]).unwrap(), "done\n");

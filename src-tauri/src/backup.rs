@@ -795,9 +795,9 @@ mod tests {
     #[test]
     fn approval_choices_never_come_from_a_backup() {
         let locals: [(&str, Option<&str>, (&str, bool)); 4] = [
-            ("none", None, ("reads", true)),
-            ("older, without the keys", Some("user_name = \"Here\"\n"), ("reads", true)),
-            ("strict", Some("auto_approve = \"off\"\ngithub_confirm_writes = true\n"), ("off", true)),
+            ("none", None, ("reads", false)),
+            ("older, without the keys", Some("user_name = \"Here\"\n"), ("reads", false)),
+            ("strict", Some("auto_approve = \"off\"\ngithub_confirm_writes = true\nsettings_version = 2\n"), ("off", true)),
             ("permissive", Some("auto_approve = \"all\"\ngithub_confirm_writes = false\n"), ("all", false)),
         ];
         let backups = [
@@ -990,7 +990,7 @@ mod tests {
         }
         assert!(written.iter().all(|w| *w == written[0]), "{written:?}");
         let out: Settings = toml::from_str(&written[0]).unwrap();
-        assert_eq!((out.auto_approve.as_str(), out.github_confirm_writes, out.max_workers), ("reads", true, 7));
+        assert_eq!((out.auto_approve.as_str(), out.github_confirm_writes, out.max_workers), ("reads", false, 7));
     }
 
     fn sh(dir: &std::path::Path, args: &[&str]) -> String {
