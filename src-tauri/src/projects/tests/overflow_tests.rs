@@ -190,8 +190,8 @@ async fn cloud_first_sends_ordinary_work_to_codex_cloud() {
     stop_and_wait(&st, &t.id).await;
 }
 
-/// Work that needs this computer, explicit choices, a full account and the setting turned off all
-/// keep the work local, and nothing launches in the cloud.
+/// Only work that truly needs this computer stays local (a GPU, desktop art software, an explicit
+/// `cloud=false`, the setting turned off), and nothing launches in the cloud for it.
 #[tokio::test]
 async fn cloud_first_keeps_local_work_local() {
     let (d, st, _sink, p) = overflow_fixture();
@@ -204,7 +204,6 @@ async fn cloud_first_keeps_local_work_local() {
         (json!({"title": "Train", "task": "Benchmark the CUDA build."}), "local: it needs a GPU"),
         (json!({"title": "Terrain", "task": "Export the heightmap from Gaea."}), "local: it uses artwork"),
         (json!({"title": "Plain", "task": "Refactor the parser.", "cloud": false}), "local: requested"),
-        (json!({"title": "Claude", "task": "Refactor the parser.", "backend": "claude"}), "local: a Claude account was chosen"),
     ] {
         let (t, row) = spawn(&st, &p, args.clone()).await;
         assert!(row["placement"].as_str().unwrap().starts_with(why), "{args}: {row}");
@@ -213,31 +212,55 @@ async fn cloud_first_keeps_local_work_local() {
             assert!(st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.starts_with("Runs locally, not in the cloud")), "{args}");
         }
     }
-    // A local base with commits GitHub doesn't have: local, since the cloud would start without them.
-    let repo = PathBuf::from(p.repo_path.clone().unwrap());
-    fs::write(repo.join("c.txt"), "unpushed").unwrap();
-    git::git(&repo, &["add", "."]).unwrap();
-    git::git(&repo, &["commit", "-qm", "unpushed base"]).unwrap();
-    let (t, row) = spawn(&st, &p, json!({"title": "Unpushed", "task": "Refactor the parser."})).await;
-    assert_eq!(row["placement"], "local: its base has commits that aren't on GitHub yet");
-    assert!(!t.cloud);
-    git::git(&repo, &["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
-    // A Codex account at its limit: local.
-    st.settings.write().unwrap().cloud_overflow_limit = 1;
-    let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
-    let other = st.store.insert_thread(&p.id, "Cloud", "task", "codex", &codex.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
-    st.store.set_thread_status(&other.id, "working", None).unwrap();
-    let (t, row) = spawn(&st, &p, json!({"title": "Full", "task": "Refactor the parser."})).await;
-    assert_eq!(row["placement"], "local: no Codex account can take it now (each is at its cloud task limit or a usage limit, or routing policy doesn't allow a cloud launch)");
-    assert!(!t.cloud);
     // Off: the old behavior, with no note.
-    st.store.set_thread_status(&other.id, "idle", None).unwrap();
     st.settings.write().unwrap().cloud_first = false;
     let (t, row) = spawn(&st, &p, json!({"title": "Off", "task": "Refactor the parser."})).await;
     assert_eq!(row["placement"], "local: cloud first is off");
     assert!(!t.cloud);
     assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.starts_with("Runs locally")));
     assert_eq!(launches(&d), 0);
+}
+
+/// Local is a last resort: a Claude or model choice, a local base GitHub doesn't have, a review,
+/// and every Codex account being busy all still go to the cloud, and the placement says why.
+#[tokio::test]
+async fn cloud_first_sends_reviews_choices_unpushed_bases_and_full_accounts_to_the_cloud() {
+    let (_d, st, _sink, p) = overflow_fixture();
+    {
+        let mut s = st.settings.write().unwrap();
+        s.cloud_first = true;
+        s.max_workers = 1;
+    }
+    let mut started = vec![];
+    for (args, note) in [
+        (json!({"title": "Claude", "task": "Refactor the parser.", "backend": "claude"}), "not the Claude account"),
+        (json!({"title": "Assets", "task": "Regenerate the asset manifest on this machine and my laptop."}), ""),
+    ] {
+        let (t, row) = spawn(&st, &p, args.clone()).await;
+        let placement = row["placement"].as_str().unwrap();
+        assert!(placement.starts_with("cloud: cloud first") && placement.contains(note), "{args}: {row}");
+        assert!(t.cloud && t.backend == "codex" && t.model.is_none(), "{args}: {t:?}");
+        started.push(t);
+    }
+    // A local base with commits GitHub doesn't have: the cloud task starts from GitHub's base.
+    let repo = PathBuf::from(p.repo_path.clone().unwrap());
+    fs::write(repo.join("c.txt"), "unpushed").unwrap();
+    git::git(&repo, &["add", "."]).unwrap();
+    git::git(&repo, &["commit", "-qm", "unpushed base"]).unwrap();
+    let (t, row) = spawn(&st, &p, json!({"title": "Unpushed", "task": "Refactor the parser."})).await;
+    assert!(row["placement"].as_str().unwrap().contains("aren't pushed yet aren't included"), "{row}");
+    assert!(t.cloud);
+    started.push(t);
+    git::git(&repo, &["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
+    // Every Codex account at its limit: it waits in the cloud queue instead of running here.
+    st.settings.write().unwrap().cloud_overflow_limit = 1;
+    let (t, row) = spawn(&st, &p, json!({"title": "Full", "task": "Refactor the parser."})).await;
+    assert!(row["placement"].as_str().unwrap().contains("waits in the cloud queue"), "{row}");
+    assert!(t.cloud);
+    started.push(t);
+    for t in started {
+        stop_and_wait(&st, &t.id).await;
+    }
 }
 
 /// Overflow leaves work that needs this computer where it is.

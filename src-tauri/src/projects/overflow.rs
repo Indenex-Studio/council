@@ -108,23 +108,37 @@ fn account_for(st: &AppState, t: &Thread) -> Result<Option<Account>> {
 /// limit, whose cloud route routing allows for work with these task facts without an effort
 /// override. `prefer` is tried first, then the least busy; `only` tries `prefer` alone.
 pub(super) fn codex_account(st: &AppState, project_id: &str, facts: &serde_json::Value, prefer: Option<&str>, only: bool) -> Result<Option<Account>> {
+    pick_codex(st, project_id, facts, prefer, only, true)
+}
+
+/// Like `codex_account`, but past the cloud task limit and usage limits too: cloud first work
+/// waits in the cloud queue for an account instead of running on this computer. Accounts with room
+/// and no usage limit still come first, then the least busy. Only routing policy can refuse.
+pub(super) fn codex_account_waiting(st: &AppState, project_id: &str, facts: &serde_json::Value, prefer: Option<&str>, only: bool) -> Result<Option<Account>> {
+    pick_codex(st, project_id, facts, prefer, only, false)
+}
+
+fn pick_codex(st: &AppState, project_id: &str, facts: &serde_json::Value, prefer: Option<&str>, only: bool, room: bool) -> Result<Option<Account>> {
     let settings = st.settings();
     let limit = settings.cloud_overflow_limit.max(1) as usize;
     let limits = crate::chats::limits(st);
     let options = json!({"cloud": true, "task": facts});
-    let mut accounts: Vec<(usize, bool, Account)> = st
+    let mut accounts: Vec<(bool, usize, bool, Account)> = st
         .store
         .accounts()?
         .into_iter()
         .filter(|a| a.kind == BackendKind::Codex && (!only || prefer == Some(a.id.as_str())))
-        .map(|a| (cloud_load(st, &a.id), prefer != Some(a.id.as_str()), a))
+        .map(|a| {
+            let load = cloud_load(st, &a.id);
+            let busy = load >= limit
+                || limits.iter().any(|l| l.account_id == a.id && l.limited)
+                || !matches!(crate::orchestration::has_exhausted_window(&st.store, &a.id), Ok(false));
+            (busy, load, prefer != Some(a.id.as_str()), a)
+        })
         .collect();
-    accounts.sort_by_key(|(load, other, _)| (*other, *load));
-    for (load, _, a) in accounts {
-        if load >= limit
-            || limits.iter().any(|l| l.account_id == a.id && l.limited)
-            || !matches!(crate::orchestration::has_exhausted_window(&st.store, &a.id), Ok(false))
-        {
+    accounts.sort_by_key(|(busy, load, other, _)| (*busy, *other, *load));
+    for (busy, _, _, a) in accounts {
+        if busy && room {
             continue;
         }
         // Validate the cloud route without the worker's agent scope, which a mover never has.

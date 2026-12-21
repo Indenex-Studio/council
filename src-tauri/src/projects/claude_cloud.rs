@@ -2,7 +2,7 @@
 use super::{cloud, git, note, AppState, Project, Sink, Thread};
 use crate::{
     backends::{
-        claude::cloud::{valid_id, Client},
+        claude::cloud::{seed_folder, valid_id, Client},
         Account, BackendKind,
     },
     github,
@@ -196,6 +196,7 @@ pub async fn create(
     brief: &str,
 ) -> Result<String> {
     super::cloud::check_profile(&t.profile)?;
+    anyhow::ensure!(t.profile != "read_only", "Read-only Claude cloud work is unsupported: Council can't tell when its turn ends. Use Codex for cloud reviews.");
     let (repo, base, branch) = target(p, t)?;
     github::enabled(st)?;
     ensure!(
@@ -234,6 +235,9 @@ pub async fn create(
     );
     git::valid_branch(cwd, branch)?;
     clean(cwd, repo, base, &expected)?;
+    // The launcher path is fixed per account and repo, so accept its trust and
+    // onboarding here, as the owner would by opening Claude Code in it once.
+    seed_folder(account, &st.paths.home, cwd)?;
     // Pin the repository and commit before crossing the launch boundary.
     st.store
         .set_thread_cloud(&t.id, Some(&format!("{repo}@{expected}")), branch, base)?;
@@ -260,11 +264,12 @@ pub async fn create(
         |id| st.store.save_cloud_receipt(&t.id, id),
     )
     .await
-    .map_err(|e| anyhow::anyhow!("{e:#} Check claude.ai/code before retrying. For manual folder setup, open Claude Code as account {} in {} while idle. Council never answers trust prompts.", account.name, cwd.display()))
+    .map_err(|e| anyhow::anyhow!("{e:#} Check claude.ai/code before retrying. For manual folder setup, open Claude Code as account {} in {} while idle. Council pre-accepts folder trust but never answers a prompt.", account.name, cwd.display()))
 }
 
 pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Result<()> {
     super::cloud::check_profile(&t.profile)?;
+    anyhow::ensure!(t.profile != "read_only", "Read-only Claude cloud work is unsupported: Council can't tell when its turn ends. Use Codex for cloud reviews.");
     pinned(&st.store.project(&t.project_id)?, t)?;
     github::enabled(st)?;
     let account = st

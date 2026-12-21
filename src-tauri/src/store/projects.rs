@@ -306,8 +306,12 @@ impl Thread {
             .context("The verified repository transfer does not match this worker and destination")
     }
 
+    /// A read-only Codex cloud thread from a version that allowed them without a verdict path:
+    /// history only. Cloud reviewers started by this version (autopilot, or the coordinator's
+    /// `cloud-review`) are live workers whose verdict Council reads from their final message.
     pub(crate) fn codex_history_only(&self) -> bool {
         self.kind == "worker" && self.cloud && self.backend == "codex" && self.profile == "read_only"
+            && !matches!(self.created_by.as_str(), "autopilot" | "cloud-review")
     }
 }
 
@@ -341,7 +345,7 @@ pub(super) const UNSENT_LAUNCH: &str = "
     kind='worker' AND generation=0 AND session_id IS NULL AND error IS NULL
     AND visual=0 AND cloud_monitor IS NULL
     AND (backend='codex' OR (backend='claude' AND started_at IS NULL))
-    AND profile IN ('edit_in_worktree','edit_and_push')
+    AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review')))
     AND length(trim(branch))>0 AND length(trim(base))>0
     AND length(trim(account_id))>0 AND length(trim(reserved_repo))>0
     AND NOT EXISTS (SELECT 1 FROM events e WHERE e.owner_kind='thread' AND e.owner_id=threads.id)
@@ -373,7 +377,7 @@ impl Store {
                  AND status IN ('cloud_pending','cloud_rejected','cloud_uncertain'))
                  THEN 'cloud_pending' ELSE 'cloud_queued' END,?6,?11
              FROM threads WHERE id=?5 AND generation=?7 AND cloud=1 AND backend='codex'
-               AND profile IN ('edit_in_worktree','edit_and_push')
+               AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review')))
                AND cloud_phase='sent' AND length(trim(session_id))>0
                AND session_id=?8 AND account_id=?9 AND cloud_env IS ?10 AND status!='done'
              RETURNING {ITEM_COLS}"),
@@ -395,7 +399,7 @@ impl Store {
              AND id=(SELECT id FROM thread_items WHERE thread_id=?3 AND {CLOUD_OPEN} ORDER BY rowid LIMIT 1)
              AND EXISTS (SELECT 1 FROM threads WHERE id=?3 AND generation=?5 AND cloud=1 AND backend='codex'
                 AND cloud_phase='sent' AND length(trim(session_id))>0 AND status!='done'
-                AND (profile IN ('edit_in_worktree','edit_and_push') OR
+                AND ((profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review'))) OR
                      (profile='read_only' AND kind='worker' AND ?4='cloud_uncertain'
                       AND ?1='cloud_acknowledged' AND status IN ('stopped','idle','failed','usage_limit')
                       AND started_at IS NOT NULL AND length(trim(reserved_repo))>0
@@ -887,7 +891,7 @@ impl Store {
         let n = c.execute(
             "UPDATE threads SET cloud_phase='sent'
              WHERE id=?1 AND cloud=1 AND status='starting' AND cloud_phase='configured'
-               AND profile IN ('edit_in_worktree','edit_and_push')
+               AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review')))
                AND started_at IS NOT NULL AND session_id IS NULL AND length(trim(branch))>0
                AND length(trim(base))>0 AND length(trim(account_id))>0 AND length(reserved_repo)>0
                AND (backend='codex' OR (backend='claude' AND cloud_env IS NOT NULL))
@@ -973,7 +977,7 @@ impl Store {
             let valid: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM threads t
                  WHERE t.id=?1 AND t.generation=?6 AND t.cloud=1 AND t.cloud_phase='sent' AND t.backend=?2 AND t.session_id IS ?3
-                   AND t.profile IN ('edit_in_worktree','edit_and_push')
+                   AND (t.profile IN ('edit_in_worktree','edit_and_push') OR (t.profile='read_only' AND t.backend='codex' AND t.created_by IN ('autopilot','cloud-review')))
                    AND ((?5 AND t.session_id IS NULL) OR (NOT ?5 AND length(trim(t.session_id))>0))
                    AND length(trim(t.account_id))>0 AND t.started_at IS NOT NULL
                    AND length(trim(t.branch))>0 AND length(trim(t.base))>0 AND length(t.reserved_repo)>0
@@ -1076,7 +1080,7 @@ impl Store {
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let saved: Option<String> = tx.query_row(
             "SELECT session_id FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent'
-               AND generation=?2 AND account_id=?3 AND cloud_env IS ?4 AND profile IN ('edit_in_worktree','edit_and_push')",
+               AND generation=?2 AND account_id=?3 AND cloud_env IS ?4 AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review')))",
             params![id, generation, account, env], |r| r.get(0),
         )?;
         let valid = valid_codex_id(reported);
@@ -1223,7 +1227,7 @@ impl Store {
                     '$.passive',json('true'),'$.disconnected',json('true'),'$.stream_generation',NULL,'$.state','unknown')
              WHERE id=?1 AND generation=?2 AND account_id=?3 AND session_id=?4 AND cloud_env IS ?5
                AND kind='worker' AND cloud=1 AND backend='codex' AND cloud_phase='sent'
-               AND profile IN ('edit_in_worktree','edit_and_push') AND status='working'
+               AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review'))) AND status='working'
                AND json_extract(cloud_monitor,'$.recovery.generation')=?2
                AND json_extract(cloud_monitor,'$.recovery.account')=?3
                AND json_extract(cloud_monitor,'$.recovery.session')=?4
@@ -1254,7 +1258,7 @@ impl Store {
             let mut stmt = tx.prepare(
                 "UPDATE threads SET cloud_monitor=json_remove(cloud_monitor,'$.recovery.notice_pending')
                  WHERE status='stopped' AND cloud=1 AND backend='codex' AND kind='worker' AND cloud_phase='sent'
-                   AND profile IN ('edit_in_worktree','edit_and_push')
+                   AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review')))
                    AND CASE WHEN json_valid(cloud_monitor) THEN
                        json_extract(cloud_monitor,'$.recovery.notice_pending')=1
                        AND json_extract(cloud_monitor,'$.recovery.timed_out')=1
@@ -1480,7 +1484,7 @@ impl Store {
         if self.conn().execute(
             "UPDATE threads SET cloud_monitor=?3 WHERE id=?1 AND generation=?2 AND cloud=1
                 AND backend='codex' AND cloud_phase='sent' AND account_id=?4
-                AND session_id IS ?5 AND cloud_env IS ?6 AND profile IN ('edit_in_worktree','edit_and_push')
+                AND session_id IS ?5 AND cloud_env IS ?6 AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review')))
                 AND (CASE WHEN json_valid(cloud_monitor) THEN json_extract(cloud_monitor,'$.recovery.timed_out') END IS NOT 1
                      OR json_extract(?3,'$.recovery.timed_out')=1
                      OR (status='working' AND json_extract(?3,'$.stream_generation')=?2))",
@@ -1522,7 +1526,7 @@ impl Store {
             "UPDATE threads SET status=?7,error=?8,updated_at=?9,last_activity=NULL,cloud_monitor=?10
              WHERE id=?1 AND generation=?2 AND account_id=?3 AND session_id=?4 AND cloud_env IS ?5
                AND kind='worker' AND cloud=1 AND backend='codex' AND cloud_phase='sent'
-               AND profile IN ('edit_in_worktree','edit_and_push')
+               AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review')))
                AND json_extract(cloud_monitor,'$.receipt_turn')=?6
                AND json_extract(cloud_monitor,'$.receipt_item') IS ?12
                AND json_extract(cloud_monitor,'$.last_event')<=?11
@@ -1853,7 +1857,7 @@ impl Store {
         let c = self.conn();
         let mut stmt = c.prepare("SELECT id FROM threads WHERE status='stopped' AND kind='worker'
             AND cloud=1 AND backend='codex' AND cloud_phase='sent' AND error=?1
-            AND profile IN ('edit_in_worktree','edit_and_push')
+            AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review')))
             AND CASE WHEN json_valid(cloud_monitor) THEN json_extract(cloud_monitor,'$.recovery.timed_out') IS NOT 1 ELSE 1 END")?;
         let rows = stmt.query_map([CODEX_INTERRUPTED], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

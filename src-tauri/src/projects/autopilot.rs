@@ -29,10 +29,15 @@
 //! explicit single-use review handoff stay with the coordinator and the user.
 //!
 //! Codex cloud workers follow the same lifecycle once their remote turn has completed. Their
-//! head is the branch on GitHub (the same evidence `record_review` and publication check). Council
-//! fetches that exact commit into the project's local repository and starts a *local* read-only
-//! reviewer on it, because a read-only sandbox can't be verified remotely. Corrections go back to
-//! the same cloud session. Claude Code cloud sessions report no reliable end of turn, so Council
+//! head is the branch on GitHub (the same evidence `record_review` and publication check). With
+//! cloud first on, their reviewer is a read-only *Codex cloud* task too (`cloud_review`): it checks
+//! out the pushed commit and runs builds and tests in its own cloud environment, so a review puts
+//! no load on this computer. It ends its turn with a `COUNCIL_VERDICT: PASS|FAIL <sha>` line,
+//! which Council records through the same checks as `record_review` (the SHA must still be the
+//! branch head on GitHub). Council never publishes anything from a reviewer, so its sandbox doesn't
+//! have to be read-only. Only when no cloud reviewer can run (no Codex account, a policy that
+//! requires another provider) does the review run on this computer, on the commit fetched from
+//! GitHub, and Council says why. Corrections go back to the same cloud session. Claude Code cloud sessions report no reliable end of turn, so Council
 //! tells the user once that their review and completion stay manual.
 use super::{coordinator, git, Sink};
 use crate::state::AppState;
@@ -520,6 +525,18 @@ pub(crate) fn take_held(st: &AppState) -> Vec<String> {
 
 /// Run one pass for a thread: a worker, or a reviewer this module started.
 pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
+    // A cloud reviewer the coordinator started can't call record_review: record its verdict once
+    // its turn is over, whether or not handoffs are on.
+    if let Ok(t) = st.store.thread(thread_id) {
+        if t.created_by != ORIGIN {
+            if let Some(target) = cloud_reviewer_target(st, &t) {
+                if let Err(e) = cloud_verdict(st, &t, &target).await {
+                    eprintln!("council: cloud review by thread {} not recorded: {e:#}", t.number);
+                }
+                return;
+            }
+        }
+    }
     if !enabled(st) {
         return;
     }
@@ -587,9 +604,18 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 .filter_map(|c| c.detail)
                 .filter_map(|id| st.store.thread(&id).ok().and_then(|r| r.account_id))
                 .collect();
-            let accounts = match reviewer_accounts(st, &project, t, count, &used) {
-                Ok(a) => a,
-                Err(e) => return escalate(st, sink, t, &head, &format!("{e:#}")).await,
+            let (accounts, cloud) = match cloud_reviewer_accounts(st, &project, t, count, &used) {
+                Ok(a) => (a, true),
+                Err(why) => {
+                    if claim(st, &t.id, &head, "local-review", Some(&why)).unwrap_or(false) {
+                        eprintln!("council: review of thread {} runs on this computer: {why}", t.number);
+                        complete(st, &t.id, &head, "local-review");
+                    }
+                    match reviewer_accounts(st, &project, t, count, &used) {
+                        Ok(a) => (a, false),
+                        Err(e) => return escalate(st, sink, t, &head, &format!("{e:#}")).await,
+                    }
+                }
             };
             // Numbered slots: a slot whose launch was cut off is taken over under the same name.
             let taken: Vec<String> = history(st, &t.id)?
@@ -628,11 +654,12 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                     release(st, &t.id, &head, &action);
                     return Ok(());
                 }
-                match start_reviewer(st, sink, &project, t, &head, &account).await {
+                match start_reviewer(st, sink, &project, t, &head, &account, cloud).await {
                     Ok(reviewer) => {
                         set_detail(st, &t.id, &head, &action, &reviewer.id);
                         complete(st, &t.id, &head, &action);
-                        super::note(st, sink, &t.id, &format!("Council started an independent review of {} by thread {} ({}).", &head[..8], reviewer.number, account.name));
+                        let place = if reviewer.cloud { "in the cloud" } else { "on this computer" };
+                        super::note(st, sink, &t.id, &format!("Council started an independent review of {} by thread {} ({}, {place}).", &head[..8], reviewer.number, account.name));
                     }
                     Err(e) => {
                         release(st, &t.id, &head, &action);
@@ -760,6 +787,13 @@ async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str,
     Ok(())
 }
 
+/// Run one pass for a worker in the background. Type-erased, so a step that records a verdict
+/// (which hands it on through here) doesn't make `advance` a recursive future type.
+pub fn spawn_advance(st: Arc<AppState>, sink: Sink, id: String) {
+    let pass: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move { advance(&st, &sink, &id).await });
+    tokio::spawn(pass);
+}
+
 /// Run one pass for a worker after `ms`. At most one is pending per worker.
 fn schedule(st: &Arc<AppState>, sink: &Sink, thread_id: &str, ms: u64) {
     static PENDING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -809,6 +843,15 @@ fn orphan_reviewer(st: &AppState, t: &Thread, head: &str) -> Result<Option<Strin
 
 /// A reviewer's turn ended. With a verdict it is done; without one it gets one reminder.
 async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: &str) {
+    if r.cloud {
+        // Its stream can end while the remote turn goes on: only a completed turn has a verdict.
+        if r.status == "idle" && !cloud_turn_completed(r) {
+            return;
+        }
+        if let Err(e) = cloud_verdict(st, r, target).await {
+            eprintln!("council: cloud review by thread {} not recorded: {e:#}", r.number);
+        }
+    }
     let Ok(items) = st.store.items(target, None) else { return };
     // Retiring a silent reviewer stops it before marking it done, so a heartbeat pass can find it
     // "stopped" in between. That is not a restart cutting the review off: never resume it. Wait
@@ -832,7 +875,11 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
                 release(st, &r.id, "", "resume");
                 return;
             };
-            let message = "Council restarted while you were reviewing. Continue the review and record your verdict with record_review.";
+            let message = if r.cloud {
+                "Council restarted while you were reviewing. Continue the review and end with `COUNCIL_VERDICT: PASS <full commit SHA>` or `COUNCIL_VERDICT: FAIL <full commit SHA>`."
+            } else {
+                "Council restarted while you were reviewing. Continue the review and record your verdict with record_review."
+            };
             if super::resume(st.clone(), sink.clone(), &r.id, Some(message.into())).await.is_ok() {
                 complete(st, &r.id, "", "resume");
             } else {
@@ -863,7 +910,11 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
             release(st, &r.id, "", "remind");
             return;
         };
-        let text = "You haven't recorded a verdict yet. Call record_review now with the worker id, the exact expected_sha you inspected, passed true or false, and a summary of your checks and findings.";
+        let text = if r.cloud {
+            "You haven't given a verdict yet. Finish the review and end your final message with one line, exactly `COUNCIL_VERDICT: PASS <full commit SHA>` or `COUNCIL_VERDICT: FAIL <full commit SHA>`, naming the commit you inspected, with your summary above it."
+        } else {
+            "You haven't recorded a verdict yet. Call record_review now with the worker id, the exact expected_sha you inspected, passed true or false, and a summary of your checks and findings."
+        };
         if send_step(st, sink, &r.id, text, || release(st, &r.id, "", "remind")).await.is_ok() {
             complete(st, &r.id, "", "remind");
         }
@@ -913,7 +964,10 @@ pub(crate) fn pick_reviewers(accounts: &[Account], limited: &[String], preferred
     Ok(picked)
 }
 
-async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Project, t: &Thread, head: &str, account: &Account) -> Result<Thread> {
+async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Project, t: &Thread, head: &str, account: &Account, cloud: bool) -> Result<Thread> {
+    if cloud {
+        return start_cloud_reviewer(st, sink, t, head, account).await;
+    }
     let mut base = t.base.clone().unwrap_or_else(|| "main".into());
     let branch = t.branch.clone().unwrap_or_default();
     let repo = project.repo_path.clone().unwrap_or_default();
@@ -965,6 +1019,178 @@ async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store:
     }
 }
 
+/// Codex accounts for `count` cloud reviewers of `author`, or why the review can't run in the
+/// cloud. Cloud reviews need cloud first on, a Codex cloud author (its commit is already on
+/// GitHub), and Codex accounts that independence rules allow: never the author's account when
+/// another exists (always for critical work), and not at all when policy requires another provider.
+pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Project, author: &Thread, count: usize, used: &[String]) -> std::result::Result<Vec<Account>, String> {
+    if !st.settings().cloud_first {
+        return Err("cloud first is off".into());
+    }
+    if !(author.cloud && author.backend == "codex") {
+        return Err("the work ran on this computer and its branch isn't on GitHub".into());
+    }
+    if project.github_repo.as_deref().is_none_or(|r| r.trim().is_empty()) {
+        return Err("the project isn't on GitHub".into());
+    }
+    let require = crate::orchestration::dispatch::review_mode(&st.store, author).map_err(|e| format!("{e:#}"))? == "require";
+    if require {
+        return Err("review policy requires a provider other than Codex, and only Codex reviews in the cloud".into());
+    }
+    let limited: Vec<String> = crate::chats::limits(st).into_iter().filter(|l| l.limited).map(|l| l.account_id).collect();
+    let codex: Vec<Account> = st.store.accounts().map_err(|e| format!("{e:#}"))?.into_iter().filter(|a| a.kind == crate::backends::BackendKind::Codex).collect();
+    if codex.is_empty() {
+        return Err("no Codex account is set up".into());
+    }
+    let critical = crate::orchestration::dispatch::critical(&st.store, author).unwrap_or(false);
+    let author_account = author.account_id.clone().unwrap_or_default();
+    // A usage-limited account still reviews in the cloud: the task waits there for it.
+    let preferred = project.reviewer_account_id.as_deref();
+    pick_reviewers(&codex, &[], preferred, "", &author_account, false, critical, count, used)
+        .or_else(|_| pick_reviewers(&codex, &limited, preferred, "", &author_account, false, critical, count, &[]))
+        .map_err(|e| format!("{e:#}"))
+}
+
+async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, account: &Account) -> Result<Thread> {
+    let base = t.base.clone().context("Missing cloud base")?;
+    let branch = t.branch.clone().context("Missing cloud branch")?;
+    let task = format!(
+        "Independently review worker {number} \"{title}\" (id {id}) at commit {head} on branch {branch}, against base {base}.\n\n\
+         Fetch it with `git fetch origin {branch} {base}` and inspect exactly commit {head}, for example `git diff origin/{base}...{head}` and `git show {head}`. \
+         Build and run the relevant tests in your environment. Do not commit or push anything.\n\n\
+         The worker's task was:\n{task}\n\n\
+         Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question. \
+         For a failure, state exactly what must change. End with `COUNCIL_VERDICT: PASS {head}` or `COUNCIL_VERDICT: FAIL {head}`.",
+        number = t.number, title = t.title, id = t.id, task = t.task,
+    );
+    let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
+    let mut facts = json!({"task_kind":"review","review_of":t.id});
+    if let Some(risk) = risk {
+        facts["risk"] = risk;
+    }
+    let n = super::NewThread {
+        project_id: t.project_id.clone(),
+        title: format!("Review: {}", t.title),
+        task,
+        account_id: account.id.clone(),
+        profile: "read_only".into(),
+        model: None,
+        created_by: ORIGIN.into(),
+        issue: None,
+        visual: false,
+        cloud: true,
+        device: None,
+        start_from: None,
+    };
+    let critical = crate::orchestration::dispatch::critical(&st.store, t).unwrap_or(false);
+    match super::start_configured(st.clone(), sink.clone(), n.clone(), json!({"task": facts})).await {
+        Err(e) if !critical && e.to_string().contains("Routing blocked") => {
+            super::start_configured(st.clone(), sink.clone(), n, json!({})).await
+        }
+        other => other,
+    }
+}
+
+/// A read-only Codex cloud reviewer started by this version (never a legacy history-only thread).
+pub fn is_cloud_reviewer(t: &Thread) -> bool {
+    t.cloud && t.backend == "codex" && t.kind == "worker" && t.profile == "read_only"
+        && matches!(t.created_by.as_str(), ORIGIN | "cloud-review")
+}
+
+/// The head a coordinator's cloud reviewer was started on. Its verdict counts only for that one.
+pub fn pin_review_head(st: &AppState, reviewer: &str, head: &str) {
+    if claim(st, reviewer, head, "review-head", None).unwrap_or(false) {
+        complete(st, reviewer, head, "review-head");
+    }
+}
+
+/// The worker a cloud reviewer reviews, for a read-only Codex cloud worker with `review_of`.
+fn cloud_reviewer_target(st: &AppState, t: &Thread) -> Option<String> {
+    if !is_cloud_reviewer(t) {
+        return None;
+    }
+    crate::orchestration::dispatch::facts(&st.store, &t.id).ok()?["review_of"].as_str().map(String::from)
+}
+
+/// Record a cloud reviewer's verdict from the end of its last completed turn, once. The verdict
+/// names the commit it inspected; `record_verdict` checks that it is still the worker's head
+/// (on GitHub for a cloud worker), so a push after the review makes it count for nothing.
+async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<()> {
+    if !(r.cloud && r.status == "idle" && cloud_turn_completed(r)) {
+        return Ok(());
+    }
+    // The reviewer's newest message. An older verdict read again is harmless: each verdict for a
+    // commit is recorded once.
+    let Some(last) = st.store.items(&r.id, None)?.into_iter().rev().find(|i| i.kind == "assistant") else { return Ok(()) };
+    let Some((passed, sha)) = super::cloud::parse_verdict(&last.text) else { return Ok(()) };
+    let items = st.store.items(target, None)?;
+    if verdicts(&items).iter().any(|v| v.by_thread == r.id && v.sha == sha) {
+        return Ok(());
+    }
+    // Each answer is handled once, whatever its outcome.
+    if !claim(st, &r.id, &sha, "cloud-verdict", None)? {
+        return Ok(());
+    }
+    // A cloud reviewer was started for one exact commit, and can push: its verdict counts only for
+    // that commit (a commit it pushed itself never counts). No recorded start commit: no verdict.
+    let started = if r.created_by == ORIGIN {
+        history(st, target)?.into_iter().find(|c| c.detail.as_deref() == Some(r.id.as_str())).map(|c| c.sha)
+    } else {
+        history(st, &r.id)?.into_iter().find(|c| c.action == "review-head").map(|c| c.sha)
+    };
+    if started.as_deref() != Some(sha.as_str()) {
+        complete(st, &r.id, &sha, "cloud-verdict");
+        let why = "its verdict names another commit than the one it was started on";
+        refused(st, r, target, why).await;
+        anyhow::bail!("{why}");
+    }
+    let mut t = st.store.thread(target)?;
+    let summary: String = last.text.chars().take(4000).collect();
+    let by = format!("Thread {}: {}", r.number, r.title);
+    match crate::mcp::tools::record_verdict(st, r, &mut t, passed, &summary, &sha, &r.backend, &by).await {
+        Ok(_) => {
+            complete(st, &r.id, &sha, "cloud-verdict");
+            // Autopilot's reviewers are finished by `reviewer_finished`; the coordinator's here.
+            if r.created_by != ORIGIN {
+                let _ = super::mark_done(st, &st.sink(), &r.id).await;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            // A network failure may pass later: retried on the next passes, a few times. Anything
+            // else (a moved head, independence, GitHub off) is a refusal and final.
+            let text = format!("{e:#}").to_lowercase();
+            let transient = ["timed out", "timeout", "connection", "temporarily", "rate limit", "502", "503", "504"].iter().any(|w| text.contains(w));
+            let retries = history(st, &r.id)?.into_iter().filter(|c| c.sha == sha && c.action.starts_with("cloud-verdict-retry:")).count();
+            if transient && retries < VERDICT_RETRIES {
+                let n = format!("cloud-verdict-retry:{}", retries + 1);
+                if claim(st, &r.id, &sha, &n, None)? {
+                    complete(st, &r.id, &sha, &n);
+                }
+                release(st, &r.id, &sha, "cloud-verdict");
+            } else {
+                complete(st, &r.id, &sha, "cloud-verdict");
+                refused(st, r, target, &format!("{e:#}")).await;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Network failures a cloud verdict is retried through before it counts as refused.
+const VERDICT_RETRIES: usize = 3;
+
+/// Tell the coordinator once that a cloud reviewer's verdict wasn't recorded, so it doesn't read the
+/// verdict line and assume the review counts. Autopilot's own reviewers get the reminder path.
+async fn refused(st: &Arc<AppState>, r: &Thread, target: &str, why: &str) {
+    if r.created_by == ORIGIN {
+        return;
+    }
+    let Ok(t) = st.store.thread(target) else { return };
+    let sink = st.sink();
+    coordinator::note(st, &sink, &r.project_id, format!("[Council] The cloud review by thread {} of thread {} \"{}\" was not recorded: {why}. Start a new review for the current commit.", r.number, t.number, t.title)).await;
+}
+
 /// Bring a cloud worker's pushed commit (and its base) into the project's local repository, under
 /// Council's own refs, so a local read-only reviewer can inspect that exact commit. Returns the
 /// base commit to diff against. The commit is content-addressed, so the source remote doesn't
@@ -984,6 +1210,11 @@ fn fetch_cloud_commit(repo: &Path, t: &Thread, head: &str) -> Result<String> {
 pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
     if !enabled(st) {
         disabled(st);
+        // Coordinator cloud reviews are recorded with handoffs off too.
+        let Ok(threads) = st.store.threads(None) else { return };
+        for t in threads.into_iter().filter(|t| t.status == "idle" && is_cloud_reviewer(t) && t.created_by != ORIGIN) {
+            advance(st, sink, &t.id).await;
+        }
         return;
     }
     let Ok(projects) = st.store.projects() else { return };

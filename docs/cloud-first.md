@@ -2,23 +2,23 @@
 
 On by default. Settings → Workers → Cloud first (`cloud_first`). Code: [projects/placement.rs](../src-tauri/src/projects/placement.rs), called from `spawn_worker` in [mcp/tools.rs](../src-tauri/src/mcp/tools.rs).
 
-The coordinator's new work runs as a **Codex cloud task** unless it needs this computer. Local
-worker slots are kept for work that only a desktop or laptop can do.
+**Running on this computer is a last resort.** The coordinator's new work, its reviews and its
+builds and tests run in the cloud, as **Codex cloud tasks**, so they put no load on this computer.
+Local worker slots are kept for work only a desktop or laptop can do: a GPU, desktop art software,
+local hardware, and graphical work that needs visual sign-off.
 
 ## How Council decides
 
 `spawn_worker` places a worker in this order; the first rule that applies wins.
 
-1. **`cloud` in the request.** `cloud=true` or `cloud=false` is always followed.
+1. **`cloud` in the request.** `cloud=true` or `cloud=false` is always followed. The coordinator
+   is told to set `cloud=false` only for work the cloud can't do.
 2. **The project's setting.** If the project runs the chosen backend's workers in the cloud by
    default (Project → Settings), that still applies, unchanged.
-3. **Cloud first** (this setting). The work goes to a Codex cloud task, unless one of these keeps
-   it local:
-   - **Graphical work** (`visual=true`).
-   - **Reviews and read-only work** (`review_of`, a review `task_kind`, `permission_profile=read_only`):
-     a read-only sandbox can't be verified remotely.
-   - **A local `task_kind`:** `gpu`, `art`, `artwork`, `visual`, `asset`, `assets`, `hardware`,
-     `desktop` or `local`.
+3. **Cloud first** (this setting). The work goes to a Codex cloud task. Only these keep it here,
+   and each is logged with its reason:
+   - **Graphical work** (`visual=true`): its visual sign-off uses images shared from this computer.
+   - **A local `task_kind`:** `gpu`, `art`, `artwork`, `visual`, `hardware`, `desktop` or `local`.
    - **The title or task names something only this computer has**, matched on whole words,
      case-insensitively:
      - a GPU: *gpu, cuda, cudnn, rocm, opencl, tensorrt, nvidia, vram*;
@@ -26,36 +26,67 @@ worker slots are kept for work that only a desktop or laptop can do.
        Substance Painter/Designer, Photoshop, Krita, GIMP, Aseprite, ZBrush, Houdini, Maya,
        Unreal/Unity/Godot editor, texture painting*;
      - local software or hardware: *Xcode, iOS simulator, Android emulator, adb, USB, Bluetooth,
-       serial port, webcam, microphone, gamepad, game controller, Ollama, LM Studio,
-       this computer, this machine, local machine, my desktop, my laptop*.
-   - **Explicit choices the cloud can't honor:** a `device`, `start_from_branch`, `model`,
-     `effort` or `speed`; or a Claude backend or account named in the request.
-   - **The project isn't on GitHub** (no GitHub repo or no local repository), or **its base has
-     commits GitHub doesn't have** (the local base isn't contained in `origin/<base>`): the cloud
-     task would start without them.
-   - **No Codex account can take it:** each account takes up to `cloud_overflow_limit` (default 2)
-     cloud tasks starting, running or waiting, must not be at a usage limit or have an exhausted
-     window, and routing policy must allow the cloud route without an effort override. The
-     routed account is tried first if it's a Codex account, then the least busy one. If the
-     request named a Codex account, only that one is tried.
+       serial port, webcam, microphone, gamepad, game controller, Ollama, LM Studio*.
+   - **An explicit `device` or `start_from_branch`.**
+   - **The project isn't on GitHub** (no GitHub repo or no local repository).
+   - **No Codex account is set up**, or routing policy doesn't allow a cloud launch for the work.
 
-A false keyword match only keeps work on this computer, which is always safe. The coordinator is
-told to set `cloud=false` for local-only work the list misses.
+   Everything else goes to the cloud, including what used to stay here:
+   - **Reviews and read-only work** run as read-only Codex cloud tasks (see below).
+   - **A `model`, `effort` or `speed` choice, or a Claude backend or account**, is dropped: a
+     Codex cloud task can't honor it. The placement says so.
+   - **A local base with commits GitHub doesn't have:** the task starts from the base on GitHub,
+     and the placement says the unpushed commits aren't included. Council never pushes your base
+     branch for you.
+   - **Every Codex account busy** (at `cloud_overflow_limit` cloud tasks, or at a usage limit):
+     the work waits in the cloud queue for an account instead of running here. Accounts with room
+     come first, then the least busy.
 
 The reply's `placement` says where the work went and why (`cloud: cloud first`,
+`cloud: cloud first (Codex is busy, so it waits in the cloud queue)`,
 `local: it needs a GPU ("cuda")`, …), and the worker's thread gets a one-line note.
+
+## Reviews in the cloud
+
+With [autonomous handoffs](orchestration-contract.md#autonomous-handoffs) on, a finished Codex
+cloud worker is reviewed by a **read-only Codex cloud task** on another Codex account (never the
+author's when another exists). It fetches the pushed branch, inspects the exact commit, builds and
+runs the tests in its own cloud environment, and ends its last message with
+`COUNCIL_VERDICT: PASS <sha>` or `COUNCIL_VERDICT: FAIL <sha>`. Council records that verdict with
+the same checks as `record_review`: the SHA must still be the branch's head on GitHub, the
+reviewer must be independent under the review policy, and an autopilot reviewer's verdict must
+name the commit it was asked to review. A reviewer that ends without a verdict line is reminded
+once, then replaced or escalated as before. The coordinator's own reviews (`spawn_worker` with
+`review_of` and `permission_profile=read_only`, no `cloud`) run the same way.
+
+Neither cloud CLI can enforce a read-only sandbox remotely, so a cloud reviewer is read-only by
+what Council does with it: Council never reviews, publishes or merges anything from a read-only
+worker's branch, and a push to the reviewed branch makes the verdict stale. Claude Code on the web
+has no reliable end of turn, so read-only Claude cloud work stays unsupported.
+
+A review runs on this computer only when the cloud can't do it, and Council logs why
+(`local-review` in the worker's handoff history): cloud first is off, the work itself ran here
+(its branch isn't on GitHub), the review policy requires a provider other than Codex
+(`cross_provider_review = "require"`), or no Codex account is set up.
+
+## Builds and tests
+
+Cloud workers and cloud reviewers build and test in their own cloud environments. With cloud first
+on, the coordinator's `verify` calls for a project on GitHub are refused with a pointer to start a
+cloud worker or reviewer instead. Workers and reviewers that had to run on this computer still use
+`verify`, which builds in Council's clean local copy.
 
 ## Why Codex cloud
 
-Codex cloud tasks report when a turn ends, so [autonomous handoffs](orchestration-contract.md#autonomous-handoffs)
-review and complete them by themselves (the reviewer runs on this computer, on the commit fetched
-from GitHub). Claude Code on the web has no reliable end-of-turn signal yet, so Council never
-picks it by itself; it is still used when the project's Claude cloud setting is on or a request
-says `backend=claude, cloud=true`, and those workers are handed off by hand.
+Codex cloud tasks report when a turn ends, so autonomous handoffs review and complete them by
+themselves. Claude Code on the web has no reliable end-of-turn signal yet, so Council never picks
+it by itself; it is still used when the project's Claude cloud setting is on or a request says
+`backend=claude, cloud=true`, and those workers are handed off by hand.
 
 ## What doesn't change
 
 - Work already queued or running stays where it is.
 - Work the user starts from New thread follows the project's settings as before.
+- The owner's explicit single-use local review (`review_host`) stays local by design.
 - [Cloud overflow](cloud-overflow.md) stays opt-in. It moves waiting local work when every local
-  slot is busy, and now also leaves work that needs this computer (the same rules) where it is.
+  slot is busy, and leaves work that needs this computer (the same rules) where it is.
