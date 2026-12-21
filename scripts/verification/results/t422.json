@@ -1,5 +1,5 @@
 {
- "schema": "council-test-report/1",
+ "schema": "council-test-report/2",
  "task": "T422",
  "issue": "Hearthwood #5813",
  "scope": "Interaction test of the test files added by Council PRs 46-58, combined on one main snapshot; test-only, no production change",
@@ -212,7 +212,7 @@
    "name": "main_documented",
    "snapshot": "base",
    "order": "default",
-   "command": "unshare -rn timeout 20s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_*.py' -v",
+   "command": "unshare -rn python3 -EsB ../tools/measure.py ../out/main_cli.log . timeout 20s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_*.py' -v",
    "exit_code": 0,
    "status": "verified_pass",
    "tests_run": 64,
@@ -221,13 +221,14 @@
    "skipped": 0,
    "wall_s": 1.629,
    "cpu_user_s": 1.05,
-   "cpu_sys_s": 0.16
+   "cpu_sys_s": 0.16,
+   "working_directory": "iso/ (clone root)"
   },
   {
    "name": "main_runner_forward",
    "snapshot": "base",
    "order": "forward",
-   "command": "unshare -rn timeout 120s python3 -EsB <per-test runner> scripts/verification/environment forward <json-out>",
+   "command": "unshare -rn python3 -EsB ../tools/measure.py ../out/main_fwd.log . timeout 120s python3 -EsB ../tools/runner.py scripts/verification/environment forward ../out/main_fwd.json",
    "exit_code": 0,
    "status": "verified_pass",
    "tests_run": 64,
@@ -236,13 +237,14 @@
    "skipped": 0,
    "wall_s": 1.755,
    "cpu_user_s": 1.22,
-   "cpu_sys_s": 0.14
+   "cpu_sys_s": 0.14,
+   "working_directory": "iso/ (clone root)"
   },
   {
    "name": "combined_documented",
    "snapshot": "combined",
    "order": "default",
-   "command": "unshare -rn timeout 20s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_*.py' -v",
+   "command": "unshare -rn python3 -EsB ../tools/measure.py ../out/comb_cli.log . timeout 20s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_*.py' -v",
    "exit_code": 0,
    "status": "verified_pass",
    "tests_run": 101,
@@ -251,13 +253,14 @@
    "skipped": 0,
    "wall_s": 2.408,
    "cpu_user_s": 1.74,
-   "cpu_sys_s": 0.27
+   "cpu_sys_s": 0.27,
+   "working_directory": "iso/ (clone root)"
   },
   {
    "name": "combined_runner_forward",
    "snapshot": "combined",
    "order": "forward",
-   "command": "unshare -rn timeout 120s python3 -EsB <per-test runner> scripts/verification/environment forward <json-out>",
+   "command": "unshare -rn python3 -EsB ../tools/measure.py ../out/comb_fwd.log . timeout 120s python3 -EsB ../tools/runner.py scripts/verification/environment forward ../out/comb_fwd.json",
    "exit_code": 0,
    "status": "verified_pass",
    "tests_run": 101,
@@ -266,13 +269,14 @@
    "skipped": 0,
    "wall_s": 2.34,
    "cpu_user_s": 1.68,
-   "cpu_sys_s": 0.26
+   "cpu_sys_s": 0.26,
+   "working_directory": "iso/ (clone root)"
   },
   {
    "name": "combined_runner_reverse",
    "snapshot": "combined",
    "order": "reverse",
-   "command": "unshare -rn timeout 120s python3 -EsB <per-test runner> scripts/verification/environment reverse <json-out>",
+   "command": "unshare -rn python3 -EsB ../tools/measure.py ../out/comb_rev.log . timeout 120s python3 -EsB ../tools/runner.py scripts/verification/environment reverse ../out/comb_rev.json",
    "exit_code": 0,
    "status": "verified_pass",
    "tests_run": 101,
@@ -281,7 +285,8 @@
    "skipped": 0,
    "wall_s": 2.369,
    "cpu_user_s": 1.72,
-   "cpu_sys_s": 0.25
+   "cpu_sys_s": 0.25,
+   "working_directory": "iso/ (clone root)"
   }
  ],
  "reconciliation": {
@@ -326,12 +331,60 @@
   "missing_prerequisites": []
  },
  "gaps": [
-  "The per-test runner (same discovery as the documented command, per-test outcome/timing, optional reversed order) was a throwaway script and is not in the repository; the two documented-command runs are reproducible as written, the three runner runs only in substance.",
+  "Commands are recorded with paths relative to the clone root; the original invocations used the same three-directory layout under an absolute scratch path, which is omitted. measure.py originally received the clone root as an absolute path where '.' is shown.",
   "Timings are single runs on a 4-CPU cloud container; indicative only.",
   "Reverse order was run once, in one process; no random orders or per-file isolation.",
   "Only the Python environment suite was run; Rust tests, front-end checks and CI were not.",
   "PR branches are based on 0e74c4c, not the tested main; scripts/verification/environment is identical between the two, so files were copied rather than branches merged.",
   "Remote main advanced to ed37a2b1a5f4ce84c3cb621320bf6dc422c1bdde after the runs (2 commits, none touching scripts/verification); the combined snapshot was not re-run on it.",
   "Raw logs and per-test timings are not included; the combined snapshot was never committed, only its tree hash is recorded."
- ]
+ ],
+ "tooling": {
+  "note": "Recovered byte-for-byte from the original run; these are the exact scripts that produced the recorded results. Nothing was rerun for this revision.",
+  "layout": "Three sibling directories: iso/ (the isolated clone, working directory for every command), tools/ (the two scripts below), out/ (logs and per-test JSON). The original runs used this layout under an absolute scratch directory; commands are recorded here with the equivalent paths relative to iso/.",
+  "files": {
+   "runner.py": {
+    "path": "../tools/runner.py",
+    "sha256": "3861a6068bdbec6d4c44c7d4e5e91b4d1270e4cd5c069174e0aa813d387c7cec",
+    "bytes": 1905,
+    "content": "\"\"\"Discover like `unittest discover -s DIR -p 'test_*.py'`, optionally reversed; write per-test JSON.\"\"\"\nimport json, os, sys, time, unittest\nstart, order, out = sys.argv[1], sys.argv[2], sys.argv[3]\nsys.path[0] = os.getcwd()  # mimic `-m unittest` (cwd first), drop the runner's own dir\ndef flat(s):\n    for t in s:\n        if isinstance(t, unittest.TestSuite): yield from flat(t)\n        else: yield t\ntests = list(flat(unittest.defaultTestLoader.discover(start, pattern=\"test_*.py\")))\nif order == \"reverse\": tests.reverse()\nrows = []\nclass R(unittest.TextTestResult):\n    def startTest(self, t):\n        super().startTest(t); self._w = time.perf_counter(); self._c = os.times(); self._o = \"ok\"\n    def addFailure(self, t, e): super().addFailure(t, e); self._o = \"FAIL\"\n    def addError(self, t, e): super().addError(t, e); self._o = \"ERROR\"\n    def addSkip(self, t, r): super().addSkip(t, r); self._o = \"skip\"\n    def addExpectedFailure(self, t, e): super().addExpectedFailure(t, e); self._o = \"xfail\"\n    def addUnexpectedSuccess(self, t): super().addUnexpectedSuccess(t); self._o = \"xpass\"\n    def addSubTest(self, t, sub, e):\n        super().addSubTest(t, sub, e)\n        if e is not None: self._o = \"FAIL\" if issubclass(e[0], t.failureException) else \"ERROR\"\n    def stopTest(self, t):\n        c = os.times()\n        cpu = sum(getattr(c, k) - getattr(self._c, k) for k in (\"user\", \"system\", \"children_user\", \"children_system\"))\n        rows.append({\"id\": t.id(), \"outcome\": self._o, \"wall_s\": round(time.perf_counter() - self._w, 4), \"cpu_s\": round(cpu, 4)})\n        super().stopTest(t)\nres = unittest.TextTestRunner(resultclass=R, verbosity=2).run(unittest.TestSuite(tests))\njson.dump({\"order\": order, \"ran\": res.testsRun, \"failures\": len(res.failures), \"errors\": len(res.errors),\n           \"skipped\": len(res.skipped), \"tests\": rows}, open(out, \"w\"), indent=1)\nsys.exit(not res.wasSuccessful())\n"
+   },
+   "measure.py": {
+    "path": "../tools/measure.py",
+    "sha256": "9d1924b01c2624f0536fec4fdb7e1d99a50a9b9419a4644e0cffa06baf770d31",
+    "bytes": 593,
+    "content": "\"\"\"Run a command; report exit code, wall and child CPU time separately.\"\"\"\nimport json, os, subprocess, sys, time\nout_path, cwd, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]\nt0, w0 = os.times(), time.perf_counter()\nwith open(out_path, \"wb\") as f:\n    rc = subprocess.run(cmd, cwd=cwd, stdout=f, stderr=subprocess.STDOUT).returncode\nw1, t1 = time.perf_counter(), os.times()\nprint(json.dumps({\"rc\": rc, \"wall_s\": round(w1 - w0, 3),\n                  \"cpu_user_s\": round(t1.children_user - t0.children_user, 3),\n                  \"cpu_sys_s\": round(t1.children_system - t0.children_system, 3)}))\n"
+   }
+  },
+  "extract": "mkdir -p ../tools ../out && python3 -I -c \"import json;[open(v['path'],'w').write(v['content']) for v in json.load(open('scripts/verification/results/t422.json'))['tooling']['files'].values()]\"",
+  "reverse_order_procedure": "runner.py discovers with unittest.defaultTestLoader.discover(start, pattern='test_*.py'), flattens the nested suites into one list of test cases in discovery order, reverses that whole list when the order argument is 'reverse', and runs it in a single process as one TestSuite. The reverse run is therefore the exact reverse of the forward run, across modules and classes.",
+  "timing_method": "measure.py runs the command as a child process and reports its exit code, wall time (perf_counter) and child CPU user/system time (os.times) separately; runner.py also records per-test wall and CPU time."
+ },
+ "snapshot_procedure": {
+  "base": [
+   "git clone --no-hardlinks <source checkout> iso",
+   "cd iso",
+   "git checkout --detach dc4386a65a5c7c6593cad8f66108d96a8818a622",
+   "git remote remove origin"
+  ],
+  "combined": [
+   "for each entry in sources, run in a checkout that has fetched the PR head: git cat-file blob <blob_sha> > iso/<path>",
+   "cd iso && git add -A && git write-tree  # must print 97b88b71c157c33f427ca5ffa9841d477e75a418"
+  ],
+  "order": "The two base runs were made before any file was added; the three combined runs after all 13 were added."
+ },
+ "revisions": [
+  {
+   "commit": "d1ecf32031e117f0194eea18eaa4fbd919d013a0",
+   "note": "Initial report; runner commands had placeholders and the runner was wrongly described as not kept."
+  },
+  {
+   "note": "Added exact commands, runner and timing-wrapper contents, reverse-order and snapshot procedures. Recorded results unchanged; no rerun."
+  }
+ ],
+ "independent_review": {
+  "source": "Council reviewer, reported to the worker; not this worker's evidence",
+  "python": "3.13.5",
+  "result": "all five runs passed with the same counts; heads, tree hash and test-id hashes matched"
+ }
 }
