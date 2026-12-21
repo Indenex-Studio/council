@@ -1,0 +1,169 @@
+{
+  "task": "T425",
+  "issue": "Hearthwood #5813",
+  "schema": 1,
+  "branch": "claude/council-t425-5813-count-local-verification-overhead",
+  "base_sha": "dc4386a65a5c7c6593cad8f66108d96a8818a622",
+  "status_values": {
+    "verified_pass": "command ran and exited 0 with every test passing",
+    "execution_failure": "command ran and reported failing tests or a nonzero exit",
+    "unavailable_tooling": "command could not be run because a tool was missing"
+  },
+  "environment": {
+    "os": "linux",
+    "python": "3.13",
+    "network_used": false,
+    "installs": false,
+    "storage": "private RAM scratch directories, removed after use"
+  },
+  "runs": [
+    {
+      "tested_sha": "1f93bef40556efd95923079823a0400f5b2ddbd9",
+      "tree": "clean",
+      "results": [
+        {
+          "command": "timeout 60s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_measure_overhead.py'",
+          "status": "verified_pass",
+          "exit_status": 0,
+          "tests": 19,
+          "passed": 19,
+          "failed": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        {
+          "command": "timeout 60s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_*.py'",
+          "status": "verified_pass",
+          "exit_status": 0,
+          "tests": 83,
+          "passed": 83,
+          "failed": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        {
+          "command": "timeout 20s python3 -EsB scripts/verification/environment/measure_overhead.py --pairs 1 --size 4096",
+          "status": "verified_pass",
+          "exit_status": 0,
+          "workloads": [
+            "npm",
+            "rust",
+            "scratch_rust"
+          ],
+          "unavailable_counters": 0,
+          "children_cpu_ns": 0,
+          "orphaned_descendants_visible": true
+        }
+      ]
+    },
+    {
+      "tested_sha": "24c392fb6bf72165f816bf4c5e091b9ed544f60d",
+      "tree": "clean for the smoke run; the test runs used the same file contents just before the commit",
+      "results": [
+        {
+          "command": "timeout 60s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_measure_overhead.py'",
+          "status": "verified_pass",
+          "exit_status": 0,
+          "tests": 17,
+          "passed": 17,
+          "failed": 0,
+          "errors": 0,
+          "skipped": 0,
+          "repetitions": 5
+        },
+        {
+          "command": "timeout 60s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_*.py'",
+          "status": "verified_pass",
+          "exit_status": 0,
+          "tests": 81,
+          "passed": 81,
+          "failed": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        {
+          "command": "timeout 20s python3 -EsB scripts/verification/environment/measure_overhead.py --pairs 2 --size 4096",
+          "status": "verified_pass",
+          "exit_status": 0,
+          "workloads": [
+            "npm",
+            "rust",
+            "scratch_rust"
+          ],
+          "unavailable_counters": 0,
+          "children_cpu_ns": 0,
+          "orphaned_descendants_visible": true
+        }
+      ]
+    },
+    {
+      "tested_sha": null,
+      "tree": "uncommitted first draft on dc4386a, never pushed",
+      "results": [
+        {
+          "command": "timeout 60s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_measure_overhead.py'",
+          "status": "execution_failure",
+          "exit_status": null,
+          "exit_status_note": "not captured",
+          "tests": 17,
+          "passed": 15,
+          "failed": 1,
+          "errors": 1,
+          "skipped": 0,
+          "cause": "two defects in the tests themselves: a duplicate keyword argument, and an exact comparison where the kernel rounds user and system time to a microsecond separately; both fixed before the first commit"
+        }
+      ]
+    }
+  ],
+  "unavailable_tooling": [],
+  "checks": {
+    "joined_child_cpu": {
+      "status": "verified_pass",
+      "tests": [
+        "test_reaped_child_is_counted_once_and_only_as_children",
+        "test_joined_child_time_is_never_folded_into_own_cpu_or_from_elapsed"
+      ],
+      "finding": "children CPU for one joined child matched the kernel's own bill for that child within 2 microseconds and was above 1 ms; total equals own CPU plus children CPU"
+    },
+    "unavailable_child_meter": {
+      "status": "verified_pass",
+      "tests": [
+        "test_joined_child_with_unavailable_children_meter_is_not_zero_or_self_only",
+        "test_measured_zero_differs_from_unavailable",
+        "test_running_child_makes_the_total_unavailable",
+        "test_uninspectable_children_withhold_tree_counters"
+      ],
+      "finding": "children CPU and total are null with a reason; own CPU and elapsed stay measured; a measured zero carries no reason"
+    },
+    "no_double_count_of_elapsed_and_cpu": {
+      "status": "verified_pass",
+      "tests": [
+        "test_elapsed_and_cpu_are_separate_and_children_add_once",
+        "test_cpu_can_exceed_elapsed_without_being_clamped",
+        "test_joined_child_time_is_never_folded_into_own_cpu_or_from_elapsed"
+      ],
+      "finding": "elapsed is a separate field never added to any CPU field; total is the sum of two non-overlapping kernel counters"
+    },
+    "unavailable_never_zero_in_summaries": {
+      "status": "verified_pass",
+      "tests": [
+        "test_summary_withholds_a_median_with_any_missing_sample",
+        "test_backward_counter_is_unavailable_not_negative"
+      ],
+      "finding": "a median is null with a reason when any sample is missing"
+    }
+  },
+  "limitations": [
+    "Fixtures are synthetic stand-in archives in RAM; no saving or speedup is derived or implied.",
+    "Cold means the first request of a fresh in-process batch, not a cold disk or page cache.",
+    "Fixture and workspace setup is outside the cold and warm phases.",
+    "Preflight starts no processes, so children CPU in the smoke run is a measured 0; child accounting is exercised by tests only.",
+    "The joined-child comparison allows 2 microseconds for kernel rounding.",
+    "Tests with real children assert on thresholds (child CPU above 1 ms), not exact times.",
+    "A descendant that outlives its parent is visible only where the kernel allows adopting orphans; the output states whether it did.",
+    "The read-bytes counter is Linux-only and is reported unavailable elsewhere.",
+    "Run in one Linux container only; no other platform or the user's runner was tested.",
+    "Timing values from the smoke runs are not recorded here because they describe one run only.",
+    "This file records the commit that was tested; the commit that adds this file changes no code."
+  ]
+}
