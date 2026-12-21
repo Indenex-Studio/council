@@ -1,5 +1,6 @@
 """Exercise preflight invalidation with synthetic files and host pins only."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -17,6 +18,16 @@ def nested_request(host, run_id):
     member = workspace.rename(attempt / "src-tauri")
     repin(profile, workspace=str(member))
     return member, profile
+
+
+def replace_archive(path, data):
+    """Replace the file atomically while preserving its modification time."""
+    info = path.stat()
+    replacement = path.with_name("replacement")
+    replacement.write_bytes(data)
+    replacement.chmod(0o444)
+    os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+    replacement.replace(path)
 
 
 class InvalidationTests(unittest.TestCase):
@@ -112,6 +123,91 @@ class InvalidationTests(unittest.TestCase):
         self.assertEqual(after["reused_bytes"], before["verified_bytes"])
         for key, data in inputs.items():
             self.assertIs(batch.inputs[key], data)
+
+    def test_atomic_archive_replacement_rechecks_bytes_and_blocks_corruption(self):
+        for kind in preflight.FILES:
+            with self.subTest(kind=kind):
+                root = self.root / kind
+                root.mkdir()
+                request = fixture(root, kind)
+                batch = preflight.Batch()
+                cold = self.prepare(batch, kind, request)
+                _, refs = preflight.inventory(kind, request[0])
+                archive = next(iter(refs))
+                path = root / "archives" / archive.relative
+                original = batch.inputs[archive.key]
+
+                replace_archive(path, original)
+                checked = self.prepare(batch, kind, request)
+                self.assertEqual(checked["fingerprint"], cold["fingerprint"])
+                self.assertEqual(checked["counts"], {"verified": 1, "reused": 1})
+                self.assertEqual(checked["objects"][archive.key]["status"], "verified")
+                self.assertEqual(checked["verified_bytes"], len(original))
+                self.assertEqual(batch.inputs[archive.key], original)
+
+                replace_archive(path, b"!" * len(original))
+                failed = self.prepare(batch, kind, request, "corrupt_archive")
+                self.assertEqual(failed["counts"], {"corrupt_archive": 1, "reused": 1})
+                self.assertEqual(failed["objects"][archive.key]["status"], "corrupt_archive")
+                self.assertEqual(failed["reused_bytes"], cold["verified_bytes"] - len(original))
+
+                replace_archive(path, original)
+                self.assertEqual(self.prepare(batch, kind, request), cold)
+
+    def test_repinned_rust_checksum_rejects_old_bytes_at_the_same_path(self):
+        request = fixture(self.root, "rust")
+        workspace, profile = request
+        batch = preflight.Batch()
+        before = self.prepare(batch, "rust", request)
+        _, refs = preflight.inventory("rust", workspace)
+        archive = next(iter(refs))
+        replacement = b"!" * len(batch.inputs[archive.key])
+        digest = sha256(replacement)
+        lock = workspace / "Cargo.lock"
+        lock.write_text(lock.read_text().replace(archive.digest, digest))
+        repin(profile, lock_sha256=sha256(lock.read_bytes()))
+
+        failed = self.prepare(batch, "rust", request, "corrupt_archive")
+        self.assertNotEqual(failed["dependency_key"], before["dependency_key"])
+        self.assertEqual(failed["counts"], {"corrupt_archive": 1, "verified": 1})
+        self.assertEqual(failed["reused_bytes"], 0)
+
+        replace_archive(self.root / "archives" / archive.relative, replacement)
+        repaired = self.prepare(batch, "rust", request)
+        self.assertEqual(repaired["counts"], {"verified": 2})
+        self.assertNotIn(archive.key, batch.inputs)
+        self.assertEqual(batch.inputs["sha256:" + digest], replacement)
+
+    def test_moving_trusted_files_without_changing_inodes_invalidates_reuse(self):
+        request = fixture(self.root, "rust")
+        profile = request[1]
+        batch = preflight.Batch()
+        before = self.prepare(batch, "rust", request)
+        moved = (self.root / "archives").rename(self.root / "other-archives")
+        repin(profile, archives=str(moved))
+        relocated = self.prepare(batch, "rust", request)
+        self.assert_cold_change(before, relocated)
+
+        tools = json.loads(profile.read_bytes())["tools"]
+        cargo = Path(tools["cargo"]["path"])
+        tools["cargo"]["path"] = str(cargo.rename(cargo.with_name("other-cargo")))
+        repin(profile, tools=tools)
+        self.assert_cold_change(relocated, self.prepare(batch, "rust", request))
+
+    def test_fresh_directories_cannot_recycle_a_nested_workspace_path(self):
+        host = ScratchFixture(self.root)
+        batch = preflight.Batch(scratch_root=host.scratch_root, nested_rust=True)
+        first = nested_request(host, "first")
+        self.prepare(batch, "rust", first)
+        workspace = first[0]
+        # Keep both old inodes alive. Only the path repeats, with a new run ID.
+        workspace.parent.rename(self.root / "retired")
+        fresh, profile = nested_request(host, "second")
+        fresh.parent.rename(workspace.parent)
+        repin(profile, workspace=str(workspace))
+        self.prepare(batch, "rust", (workspace, profile), "repeated_workspace")
+        recovered = self.prepare(batch, "rust", nested_request(host, "third"))
+        self.assertEqual(recovered["counts"], {"verified": 36})
 
 
 if __name__ == "__main__":
