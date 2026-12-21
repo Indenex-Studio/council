@@ -1,0 +1,56 @@
+{
+  "schema": "council-pilot-evidence/1",
+  "task": "T433 comparison and timing parity",
+  "observation_only": true,
+  "authorizes_activation": false,
+  "base": {"repository": "Indenex-Studio/council", "branch": "main",
+           "commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd", "head_matched": true},
+  "sources_read": [
+    "docs/verification.md",
+    "src-tauri/src/verify/mod.rs",
+    "scripts/verification/environment/README.md",
+    "scripts/verification/environment/suitability.py",
+    "scripts/verification/environment/test_suitability.py",
+    ".github/workflows/main.yml"
+  ],
+  "files_added": [
+    "scripts/verification/council_pilot/comparison.py",
+    "scripts/verification/council_pilot/test_comparison.py",
+    "scripts/verification/council_pilot/evidence/comparison.json"
+  ],
+  "files_changed": [],
+  "environment": {"kind": "cloud worker", "python": "3.13.18", "network_used": false,
+                  "dependencies_downloaded": 0},
+  "commands": [
+    {"argv": ["git", "rev-parse", "HEAD"], "exit_code": 0,
+     "result": "1cee260885621c2fb770e4082576cfd2cd09b4cd"},
+    {"argv": ["timeout", "60s", "python3", "-EsB", "-m", "unittest", "discover", "-s",
+              "scripts/verification/council_pilot", "-p", "test_*.py", "-v"],
+     "cwd": "repository root", "exit_code": 0,
+     "result": {"tests": 17, "passed": 17, "failed": 0, "errors": 0, "skipped": 0}}
+  ],
+  "counts": {"tests": 17, "rejection_reasons": 10, "invalid_row_variants_tested": 16,
+             "real_council_runs_measured": 0},
+  "rules": {
+    "qualifies_only_if": "no reason below applies to any row or case",
+    "reasons": ["invalid_input", "no_rows", "unknown_status", "false_accept", "disagreement",
+                "reused_non_passing", "unstable_status", "no_exercised_reuse",
+                "inadequate_samples", "slowdown"],
+    "min_warm_pairs_per_case": 3,
+    "min_cold_pairs_per_case": 1,
+    "tail": "95th percentile, nearest rank (an observed value)",
+    "cold": "reused is false", "warm": "reused is true",
+    "slowdown": "candidate_ms > baseline_ms in any single pair, no tolerance",
+    "savings_target": null
+  },
+  "limitations": [
+    "Only synthetic in-memory rows were assessed; no real Council verification run was timed.",
+    "assess() trusts the rows it is given: it cannot check that baseline_ms and candidate_ms were measured on the same machine and load, or that candidate_ms really includes selection and restore.",
+    "Cold and warm are taken from the reused flag alone.",
+    "The sample minimums (3 warm, 1 cold per case) are this module's own choice, not an agreed standard; they are reported in every result under thresholds.",
+    "Rows with extra fields are rejected as invalid, so a producer must emit exactly the eight fields.",
+    "T329's metrics code is not on main and was not read; the reused/time-saved concepts come from docs/verification.md and the verify module.",
+    "Not wired into CI, the app or the verify tool; cargo and front-end suites were not run because no Rust or front-end file changed.",
+    "A qualifying result is an observation only and grants no approval, skip or activation."
+  ]
+}
