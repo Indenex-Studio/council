@@ -12,16 +12,22 @@
   let hover = $state<string | null>(null);
   let filter = $state<"active" | "all">("active");
 
-  // Read-only polling. The snapshot never writes, so a tight interval is safe;
-  // it pauses while the window is hidden.
-  const POLL_MS = 3000;
+  // Read-only polling, off Council's main thread; it pauses while the window is
+  // hidden. Five seconds keeps it live without competing with busy workers.
+  const POLL_MS = 5000;
+  let loading = false;
   async function load() {
     if (typeof document !== "undefined" && document.hidden) return;
+    // One snapshot at a time: a slow one never piles up behind the next poll.
+    if (loading) return;
+    loading = true;
     try {
       data = await api.orchestrationDashboard(project.id);
       err = null;
     } catch (e) {
       err = String(e);
+    } finally {
+      loading = false;
     }
   }
   onMount(() => {

@@ -1785,7 +1785,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         prepared.map_err(|_| anyhow::anyhow!("Could not prepare the cloud launcher. No prompt sent."))?;
     }
     let (env_set, env_remove) = crate::backends::account_env(&launch.account);
-    let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None };
+    let plan = crate::backends::CommandPlan { program: launch.program.clone(), args: launch.args(ctx.codex_thread.as_deref(), msg).into_iter().map(Into::into).collect(), env_set, env_remove, cwd: launch.cwd.clone(), preamble: None, background: true };
     if let Some(it) = item {
         delivery(ctx, it, it.status.as_deref().unwrap_or_default(), "cloud_sending")?;
     }

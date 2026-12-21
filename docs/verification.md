@@ -35,6 +35,12 @@ coordinator verify pinned commits only, never a session's folder.
   npm test/other scripts, pytest): three at a time (`COUNCIL_VERIFY_LIGHT`).
   When a slot frees, a waiting run on the same tree goes first, then one from
   the same project, then the oldest.
+- **Priority.** Runs start at lower CPU priority, nice +15 for heavy and +10
+  for light (`COUNCIL_VERIFY_NICE` sets the heavy value; 0 turns it off), in
+  the lowest best-effort I/O class, so the desktop and Council's window stay
+  responsive. Local workers likewise start at nice +10 (`COUNCIL_WORKER_NICE`)
+  with `CARGO_BUILD_JOBS` at half the cores unless set (`COUNCIL_BUILD_JOBS`),
+  and worker starts are spaced `COUNCIL_SPAWN_GAP_MS` apart (default 1500).
 - **Build folder.** Cargo runs of a project share
   `<data>/verification/target/<project>`, so dependencies compile once for every
   worktree and commit.
