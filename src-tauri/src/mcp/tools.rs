@@ -319,13 +319,22 @@ fn with_cloud_progress(t: &Thread, mut row: Value) -> Value {
     row
 }
 
-/// A failed `spawn_worker`, worded so the coordinator carries on: only this worker didn't start,
-/// the others (started or not yet requested) are unaffected, and it says how to retry it.
-pub(crate) fn spawn_failed(e: anyhow::Error) -> anyhow::Error {
+/// A `spawn_worker` launch that failed before anything went out (Council removed its thread),
+/// worded so the coordinator carries on: only this worker didn't start, the others are
+/// unaffected, and how to retry it. A launch that may have gone out (its thread is still there,
+/// failed or unconfirmed) keeps its own error: it isn't safe to retry blindly.
+pub(crate) fn spawn_failed(e: anyhow::Error, left_behind: bool) -> anyhow::Error {
+    if left_behind {
+        return anyhow::anyhow!(
+            "{e:#}\n\nThis launch may have gone out: check this worker (list_workers, read_worker) before retrying it, \
+             never relaunch on uncertainty. Other workers are unaffected: keep starting the other independent and required workers."
+        );
+    }
     anyhow::anyhow!(
-        "This worker didn't start: {e:#}\n\nOnly this worker is affected. Keep starting the other independent and required workers. \
-         Retry this one with another placement that fits it (cloud=true for coding and testing, or a device with this project's repo, \
-         see list_devices). Tell the user once, in one message, only if it can't run anywhere."
+        "This worker didn't start: {e:#}\n\nNothing was launched and only this worker is affected. Keep starting the other independent and required workers. \
+         Retry this one where it fits: in the cloud (cloud=true) for coding and testing, or on a device that has this project's repo (list_devices). \
+         Moving work the user wanted in the cloud to a computer is a change to tell the user about. \
+         Tell the user once, in one message, only about work that can't run anywhere."
     )
 }
 
@@ -336,9 +345,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
     let sink = st.sink();
     match name {
         "spawn_worker" => {
-            // A failed launch only concerns this one worker: say so, so the coordinator
-            // keeps starting the rest instead of stopping the whole rollout.
-            async {
+            {
                 // The line protocol doesn't apply JSON Schema. Never silently
                 // discard a misspelled override or choose between two providers.
                 for key in args.as_object().context("Expected worker arguments")?.keys() {
@@ -375,6 +382,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     },
                 };
                 let backend = account.kind.as_str();
+                let before: Vec<String> = st.store.threads(Some(&g.project_id))?.into_iter().map(|t| t.id).collect();
                 if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
                     bail!("Claude cloud starts only from the configured base");
                 }
@@ -384,16 +392,20 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: s(args, "task")?.into(), account_id: account.id.clone(), profile, model: args["model"].as_str().map(String::from), created_by: "coordinator".into(), issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
                     options,
                 )
-                .await?;
+                .await
+                // A failed launch only concerns this one worker: say so, so the coordinator
+                // keeps starting the rest instead of stopping the whole rollout.
+                .map_err(|e| {
+                    let after = st.store.threads(Some(&g.project_id)).map(|ts| ts.into_iter().map(|t| t.id).collect::<Vec<_>>()).unwrap_or_default();
+                    spawn_failed(e, after.iter().any(|id| !before.contains(id)))
+                })?;
                 if placement == "cloud: cloud first" {
                     projects::note(st, &sink, &t.id, &format!("Cloud first: runs as a Codex cloud task on {}.", account.name));
                 } else if let Some(why) = placement.strip_prefix("local: ").filter(|w| !["requested", "cloud first is off", "the project isn't on GitHub"].contains(w)) {
                     projects::note(st, &sink, &t.id, &format!("Runs locally, not in the cloud: {why}."));
                 }
-                Ok(with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend, "placement": placement})).to_string())
+                Ok(with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend, "placement": placement, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }})).to_string())
             }
-            .await
-            .map_err(spawn_failed)
         }
         "queue_throughput" => {
             let minutes = args["window_minutes"].as_u64().map(|m| m.min(u32::MAX as u64) as u32);
@@ -1034,11 +1046,20 @@ mod spawn_failure_tests {
 
     #[test]
     fn a_failed_spawn_tells_the_coordinator_to_carry_on() {
-        let e = spawn_failed(anyhow::anyhow!("Set this project's repo folder on laptop first (Settings → Devices)"));
+        let e = spawn_failed(anyhow::anyhow!("Set this project's repo folder on laptop first (Settings → Devices)"), false);
         let text = format!("{e:#}");
         assert!(text.starts_with("This worker didn't start: Set this project's repo folder on laptop first"));
-        assert!(text.contains("Only this worker is affected") && text.contains("Keep starting the other independent and required workers"));
-        assert!(text.contains("cloud=true") && text.contains("only if it can't run anywhere"));
+        assert!(text.contains("Nothing was launched") && text.contains("Keep starting the other independent and required workers"));
+        assert!(text.contains("cloud=true") && text.contains("only about work that can't run anywhere"));
+    }
+
+    #[test]
+    fn a_launch_that_may_have_gone_out_is_not_called_unstarted() {
+        let e = spawn_failed(anyhow::anyhow!("Claude Code on the web didn't confirm the session. Check claude.ai/code before retrying."), true);
+        let text = format!("{e:#}");
+        assert!(text.starts_with("Claude Code on the web didn't confirm the session."));
+        assert!(!text.contains("didn't start") && !text.contains("Retry this one"));
+        assert!(text.contains("never relaunch on uncertainty") && text.contains("keep starting the other"));
     }
 }
 

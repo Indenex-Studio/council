@@ -692,7 +692,7 @@ pub(crate) fn prepare_thread(st:&AppState,n:&NewThread,options:serde_json::Value
 }
 
 /// Which computer a new local worker runs on: the request's choice (`Some("")` is this computer),
-/// else the default in Settings → Devices (`default`, the graphical one for graphical work).
+/// else the default in Settings → Devices (`default`; graphical work keeps its own device).
 /// A default device without a repo folder for this project can't run it, so when the project's
 /// repo is on this computer the work runs here instead, with the reason for its thread, rather
 /// than failing. A device the request named is never changed.
@@ -740,8 +740,13 @@ pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     // Which computer: the request's, else Settings → Devices (graphical work has its own choice: it uses
     // that computer's apps; its images come back through share_media).
     let s = st.settings();
-    let default = if thread.visual { &s.visual_device } else { &s.default_device };
-    let (device, moved) = local_device(n.device.as_deref(), default, &s.devices, &project.id, project.repo_path.is_some());
+    // Graphical work keeps its device: that computer was chosen for its apps.
+    let (device, moved) = if thread.visual {
+        (n.device.clone().or_else(|| Some(s.visual_device.clone())).filter(|d| !d.is_empty()), None)
+    } else {
+        let repo_here = project.repo_path.is_some() && project.base_branch.is_some();
+        local_device(n.device.as_deref(), &s.default_device, &s.devices, &project.id, repo_here)
+    };
     let setup = (|| -> Result<()> {
         let base = project.base_branch.as_deref().unwrap_or("main");
         let pattern = match account.kind {
@@ -3632,6 +3637,24 @@ done
         assert!(st.store.items(&th.id, None).unwrap().iter().any(|i| i.text.contains("Runs on this computer instead of laptop")));
         wait_status(&st, &th.id, &["waiting_for_you"]).await;
         stop(&st, &th.id).await.ok();
+    }
+
+    #[tokio::test]
+    async fn graphical_work_keeps_its_device_even_without_the_repo() {
+        let (_t, st, sink, _ev, proj) = setup(true);
+        {
+            let mut s = st.settings.write().unwrap();
+            s.visual_device = "laptop".into();
+            s.devices = vec![crate::devices::DeviceConfig {
+                name: "laptop".into(), host: "laptop".into(), council: String::new(),
+                repos: [("another-project".to_string(), "~/elsewhere".to_string())].into(),
+            }];
+        }
+        crate::devices::set(&st.settings().devices, &st.paths.runtime);
+        let mut n = new(&proj, &st, BackendKind::Claude, "Hero sprite");
+        n.visual = true;
+        let e = start_thread(st.clone(), sink.clone(), n).await.unwrap_err();
+        assert!(format!("{e:#}").contains("Set this project's repo folder on laptop first"), "{e:#}");
     }
 
     #[tokio::test]
