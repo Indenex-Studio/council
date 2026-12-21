@@ -1,5 +1,5 @@
 {
-  "schema": "council-test-report/1",
+  "schema": "council-test-report/2",
   "task": "T430",
   "issue": "Hearthwood #5813",
   "kind": "test-only independent execution of delivered regressions",
@@ -16,7 +16,8 @@
     "execution_failures": 0,
     "unavailable_tooling": 4,
     "verdict": null,
-    "note": "No test binary was built, so there is no pass/fail result for any commit. Both attempts per delivery stopped before compiling any test because the pinned dependency was not cached. No defects were found or ruled out."
+    "note": "No test binary was built, so there is no pass/fail result for any commit. Three attempts per delivery (Cargo offline, rustc, rustc with an explicit serde_json extern) all stopped before compiling any test, and a machine-wide probe found no cached or compiled copy of the pinned dependency. No defects were found or ruled out.",
+    "attempts_per_delivery": 3
   },
   "outcome_vocabulary": {
     "verified_pass": "test binary ran and tests passed",
@@ -35,7 +36,7 @@
     "git": "each branch fetched by name (read-only); tip compared with the pinned commit; diff taken against the merge base with the required main commit",
     "isolation": "per commit, the test file, src-tauri/src/optimization/impact.rs and scripts/verification/eligibility-review/Cargo.lock were extracted with git archive into a disposable directory, with a generated manifest ([lib] path = the test file, serde_json = \"=1.0.157\") and that lockfile copied beside it; copies were deleted afterwards",
     "reuse": "one shared target directory was configured for the four identical dependency sets; nothing was compiled, so nothing was reused",
-    "reruns": "none; each command was run once"
+    "reruns": "no command was repeated; the revision 2 rustc attempt is a new command with an explicit extern, run once per delivery in a fresh disposable copy"
   },
   "shared_sources": {
     "base_commit": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
@@ -119,7 +120,11 @@
         "new_ignored": [],
         "new_ignored_count": 0,
         "imported_count": 13,
-        "total_declared": 22
+        "total_declared": 22,
+        "runtime_discovery": {
+          "status": "not_available",
+          "reason": "no test binary could be built, so no runtime test list exists"
+        }
       },
       "runs": [
         {
@@ -134,7 +139,17 @@
           "command": "rustc --edition 2021 --test <copy>/scripts/verification/regressions/impact_9.rs -o <scratch>/target/impact_9",
           "exit_code": 1,
           "outcome": "unavailable_tooling",
-          "error": "E0432 unresolved import `serde_json` (2), E0433 cannot find module or crate `serde_json` (1)"
+          "error": "E0432 unresolved import `serde_json` (2), E0433 cannot find module or crate `serde_json` (1)",
+          "note": "no --extern was passed in this attempt; see the next attempt"
+        },
+        {
+          "tool": "rustc",
+          "command": "rustc --edition 2021 --test scripts/verification/regressions/impact_9.rs --extern serde_json -L dependency=<sysroot>/lib/rustlib/x86_64-unknown-linux-gnu/lib -o <scratch>/out/impact_9",
+          "working_directory": "fresh disposable git archive of the commit",
+          "exit_code": 1,
+          "outcome": "unavailable_tooling",
+          "error": "E0463 can't find crate for `serde_json` (1)",
+          "test_binary_produced": false
         }
       ],
       "result": {
@@ -143,7 +158,8 @@
         "failed": null,
         "ignored": null,
         "execution_failures": 0,
-        "verified_passes": 0
+        "verified_passes": 0,
+        "blocked_by": "serde_json 1.0.157 absent as source, packaged crate and compiled library"
       }
     },
     {
@@ -177,7 +193,11 @@
         "new_ignored": [],
         "new_ignored_count": 0,
         "imported_count": 13,
-        "total_declared": 18
+        "total_declared": 18,
+        "runtime_discovery": {
+          "status": "not_available",
+          "reason": "no test binary could be built, so no runtime test list exists"
+        }
       },
       "runs": [
         {
@@ -192,7 +212,17 @@
           "command": "rustc --edition 2021 --test <copy>/scripts/verification/regressions/impact_12.rs -o <scratch>/target/impact_12",
           "exit_code": 1,
           "outcome": "unavailable_tooling",
-          "error": "E0432 unresolved import `serde_json` (2), E0433 cannot find module or crate `serde_json` (1)"
+          "error": "E0432 unresolved import `serde_json` (2), E0433 cannot find module or crate `serde_json` (1)",
+          "note": "no --extern was passed in this attempt; see the next attempt"
+        },
+        {
+          "tool": "rustc",
+          "command": "rustc --edition 2021 --test scripts/verification/regressions/impact_12.rs --extern serde_json -L dependency=<sysroot>/lib/rustlib/x86_64-unknown-linux-gnu/lib -o <scratch>/out/impact_12",
+          "working_directory": "fresh disposable git archive of the commit",
+          "exit_code": 1,
+          "outcome": "unavailable_tooling",
+          "error": "E0463 can't find crate for `serde_json` (1)",
+          "test_binary_produced": false
         }
       ],
       "result": {
@@ -201,7 +231,8 @@
         "failed": null,
         "ignored": null,
         "execution_failures": 0,
-        "verified_passes": 0
+        "verified_passes": 0,
+        "blocked_by": "serde_json 1.0.157 absent as source, packaged crate and compiled library"
       }
     },
     {
@@ -235,7 +266,11 @@
         "new_ignored": [],
         "new_ignored_count": 0,
         "imported_count": 13,
-        "total_declared": 18
+        "total_declared": 18,
+        "runtime_discovery": {
+          "status": "not_available",
+          "reason": "no test binary could be built, so no runtime test list exists"
+        }
       },
       "runs": [
         {
@@ -250,7 +285,17 @@
           "command": "rustc --edition 2021 --test <copy>/scripts/verification/regressions/impact_10.rs -o <scratch>/target/impact_10",
           "exit_code": 1,
           "outcome": "unavailable_tooling",
-          "error": "E0432 unresolved import `serde_json` (2), E0433 cannot find module or crate `serde_json` (1)"
+          "error": "E0432 unresolved import `serde_json` (2), E0433 cannot find module or crate `serde_json` (1)",
+          "note": "no --extern was passed in this attempt; see the next attempt"
+        },
+        {
+          "tool": "rustc",
+          "command": "rustc --edition 2021 --test scripts/verification/regressions/impact_10.rs --extern serde_json -L dependency=<sysroot>/lib/rustlib/x86_64-unknown-linux-gnu/lib -o <scratch>/out/impact_10",
+          "working_directory": "fresh disposable git archive of the commit",
+          "exit_code": 1,
+          "outcome": "unavailable_tooling",
+          "error": "E0463 can't find crate for `serde_json` (1)",
+          "test_binary_produced": false
         }
       ],
       "result": {
@@ -259,7 +304,8 @@
         "failed": null,
         "ignored": null,
         "execution_failures": 0,
-        "verified_passes": 0
+        "verified_passes": 0,
+        "blocked_by": "serde_json 1.0.157 absent as source, packaged crate and compiled library"
       }
     },
     {
@@ -300,7 +346,11 @@
         ],
         "new_ignored_count": 1,
         "imported_count": 13,
-        "total_declared": 23
+        "total_declared": 23,
+        "runtime_discovery": {
+          "status": "not_available",
+          "reason": "no test binary could be built, so no runtime test list exists"
+        }
       },
       "runs": [
         {
@@ -315,7 +365,17 @@
           "command": "rustc --edition 2021 --test <copy>/scripts/verification/regressions/impact_11.rs -o <scratch>/target/impact_11",
           "exit_code": 1,
           "outcome": "unavailable_tooling",
-          "error": "E0432 unresolved import `serde_json` (2), E0433 cannot find module or crate `serde_json` (1)"
+          "error": "E0432 unresolved import `serde_json` (2), E0433 cannot find module or crate `serde_json` (1)",
+          "note": "no --extern was passed in this attempt; see the next attempt"
+        },
+        {
+          "tool": "rustc",
+          "command": "rustc --edition 2021 --test scripts/verification/regressions/impact_11.rs --extern serde_json -L dependency=<sysroot>/lib/rustlib/x86_64-unknown-linux-gnu/lib -o <scratch>/out/impact_11",
+          "working_directory": "fresh disposable git archive of the commit",
+          "exit_code": 1,
+          "outcome": "unavailable_tooling",
+          "error": "E0463 can't find crate for `serde_json` (1)",
+          "test_binary_produced": false
         }
       ],
       "result": {
@@ -324,13 +384,14 @@
         "failed": null,
         "ignored": null,
         "execution_failures": 0,
-        "verified_passes": 0
+        "verified_passes": 0,
+        "blocked_by": "serde_json 1.0.157 absent as source, packaged crate and compiled library"
       }
     }
   ],
   "gaps": [
     "No runtime result for any of the four commits: zero tests executed, zero verified passes, zero execution failures.",
-    "Test names and counts come from reading the source at each commit, not from a test binary's listing, so discovery by name at run time is unconfirmed.",
+    "Test names and counts come from reading the source at each commit. Runtime discovery could not be confirmed because no test binary could be built.",
     "The author-ignored test impact_11_case_colliding_manifests_fall_back (reason: manifest directories differing only by case are accepted as distinct roots) was not run; whether it fails is unconfirmed.",
     "Whether the copied lockfile is accepted unchanged by Cargo for a serde_json-only manifest was not reached.",
     "The module under test is byte-identical at the required main commit, but the tests were not run against main either."
@@ -350,5 +411,58 @@
     "source_branches_changed": false,
     "pull_requests": 0,
     "production_or_ci_files_changed": false
+  },
+  "revision": {
+    "number": 2,
+    "supersedes_report_commit": "7264285b4ffd181ce68a89a71205657a7c5cecf0",
+    "changes": "Added a machine-wide probe for cached or compiled pinned dependencies and a third run attempt per delivery (rustc with an explicit serde_json extern). Earlier run records are kept unchanged."
+  },
+  "dependency_availability_probe": {
+    "question": "Is serde_json 1.0.157 or any of its lockfile dependencies (itoa, memchr, serde, serde_core, zmij) available offline as source, packaged crate or compiled library?",
+    "answer": "no",
+    "scope": "entire filesystem except kernel pseudo-filesystems (proc, sys, dev)",
+    "checks": [
+      {
+        "check": "files or directories named *serde_json* or *serde-json*",
+        "found": 0
+      },
+      {
+        "check": "packaged crates (*.crate)",
+        "found": 0
+      },
+      {
+        "check": "compiled Rust libraries (*.rlib, *.rmeta) outside the toolchain sysroot",
+        "found": 0
+      },
+      {
+        "check": "libserde*, libitoa*, libzmij*, libryu* anywhere",
+        "found": 0
+      },
+      {
+        "check": "libmemchr* anywhere",
+        "found": 2,
+        "note": "one rlib and its rmeta inside the toolchain sysroot; this is the standard library's private copy and is not serde_json or usable as its dependency"
+      },
+      {
+        "check": "Cargo registry under the Cargo home",
+        "found": 0,
+        "note": "directory holds only a cache tag file created by the earlier Cargo attempts; no index, no cached crates, no extracted sources"
+      },
+      {
+        "check": "vendored crate directories, alternate Cargo homes, sccache directories",
+        "found": 0
+      },
+      {
+        "check": "Cargo or rustc environment overrides pointing at another cache or source replacement",
+        "found": 0,
+        "note": "no CARGO_HOME, CARGO_TARGET_DIR, RUSTFLAGS or source-replacement variable is set"
+      },
+      {
+        "check": "toolchain sysroot libraries",
+        "found": 27,
+        "note": "standard library set only; installed rustup components are cargo, clippy, rust-std, rustc and rustfmt"
+      }
+    ],
+    "conclusion": "Both permitted offline approaches are unavailable: Cargo has no registry data to resolve serde_json from, and there is no compiled serde_json to hand to rustc with --extern. Obtaining either would need a download or install, which the assignment forbids."
   }
 }
