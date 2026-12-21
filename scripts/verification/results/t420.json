@@ -1,0 +1,226 @@
+{
+ "report": "t420",
+ "schema_version": 1,
+ "date": "2026-12-21",
+ "subject": "Hearthwood #5813 eligibility regression tests, real execution",
+ "repository": "Indenex-Studio/council",
+ "required_main_sha": "dc4386a65a5c7c6593cad8f66108d96a8818a622",
+ "main_sha_verified": true,
+ "status_values": {
+  "verified_pass": "compiled and executed; every named test printed ok and the binary exited 0",
+  "unavailable_tooling": "a prerequisite was missing from the environment; nothing compiled or executed",
+  "execution_failure": "the test compiled and ran but failed (none in this report)"
+ },
+ "environment": {
+  "os": "linux",
+  "rustc": "1.97.0",
+  "cargo": "1.97.0",
+  "network": "offline for builds and tests; git fetch of the five pinned branches only",
+  "isolation": "each source_sha extracted with git archive into its own scratch directory outside the repository; scratch trees and binaries deleted afterwards"
+ },
+ "source_associations": {
+  "branch_tips_match_pins": true,
+  "common_parent_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+  "each_tip_adds_only_its_test_file": true,
+  "shared_blobs_identical_across_tips_and_main": {
+   "src-tauri/src/optimization/eligibility.rs": "b9050610d609822c01a855e45ec354589fac88fe",
+   "src-tauri/src/optimization/eligibility_store.rs": "ded11617d12d3e651cfeabad3ac27190ef8ed658",
+   "scripts/verification/eligibility-review/Cargo.lock": "ac6f57f160c75eb2b5591691ead395da137cf5e8",
+   "scripts/verification/eligibility-review/Cargo.toml": "262deaa5b65781301194ee88a965299c069807f4"
+  },
+  "blob_id_note": "full git blob ids"
+ },
+ "results": [
+  {
+   "id": "eligibility_1",
+   "branch": "codex/council-t351-5813-eligibility-1-failure-latch-across",
+   "source_sha": "c1e77c0d8c06b72fb2c3ed392a39e87b0f9ee28e",
+   "test_file": "scripts/verification/regressions/eligibility_1.rs",
+   "test_file_sha256": "0fea11bc28be4175fab8210b6bbfece5360ad5bb380d080311adc903a14aac5b",
+   "status": "unavailable_tooling",
+   "method": "cargo test, locked offline, scratch copy of eligibility-review Cargo.toml and Cargo.lock with [lib].path set to the test file",
+   "build": null,
+   "run": {
+    "command": "TMPDIR=$SCRATCH/tmp CARGO_TARGET_DIR=$SCRATCH/target cargo test --locked --offline -j1 --lib -- --exact failure_latch_across_candidate_retry --test-threads=1",
+    "cwd": "scratch directory holding the copied manifest",
+    "exit_code": 101,
+    "error": "no matching package named `rusqlite` found (location searched: crates.io index)",
+    "passed": 0,
+    "failed": 0,
+    "compiled": false,
+    "executed": false,
+    "lockfile_unchanged": true
+   },
+   "tests": [
+    {
+     "name": "failure_latch_across_candidate_retry",
+     "listed": false,
+     "result": "not_run"
+    }
+   ],
+   "missing_prerequisites": [
+    "populated offline Cargo registry cache or vendored sources for the 51 packages in scripts/verification/eligibility-review/Cargo.lock, including the direct dev-dependencies rusqlite =0.37.0 (bundled), serde_json =1.0.157, sha2 =0.10.9 and uuid =1.29.3 (v4); the environment had no Cargo registry directory at all",
+    "downloading crates was not attempted: the assignment required offline execution with cached tools and no installs"
+   ],
+   "gaps": [
+    "test not compiled and not executed; no static substitute was made"
+   ]
+  },
+  {
+   "id": "eligibility_2",
+   "branch": "codex/council-t356-5813-eligibility-2-required-checks-missi",
+   "source_sha": "3b18aa07819545cacc065a781bb9335b143b5cee",
+   "test_file": "scripts/verification/regressions/eligibility_2.rs",
+   "test_file_sha256": "7682b2c893c62532aee53379ad2e375b1fdba5d60ed7d1f0162460841afefc52",
+   "status": "verified_pass",
+   "method": "standalone rustc --test",
+   "build": {
+    "command": "rustc --edition=2021 --test scripts/verification/regressions/eligibility_2.rs -o $SCRATCH/eligibility_2",
+    "cwd": "root of the extracted source_sha tree",
+    "exit_code": 0,
+    "warnings": 0
+   },
+   "run": {
+    "command": "$SCRATCH/eligibility_2 eligibility_2_ --test-threads=1 --nocapture",
+    "exit_code": 0,
+    "listed_tests": 20,
+    "passed": 1,
+    "failed": 0,
+    "ignored": 0,
+    "filtered_out": 19
+   },
+   "tests": [
+    {
+     "name": "eligibility_2_optional_successes_cannot_mask_missing_or_duplicate_required_checks",
+     "listed": true,
+     "result": "ok"
+    }
+   ],
+   "gaps": [
+    "19 eligibility::tests::* unit tests compiled into the binary were filtered out and not executed"
+   ]
+  },
+  {
+   "id": "eligibility_3",
+   "branch": "codex/council-t358-5813-eligibility-3-stale-evidence-at-exa",
+   "source_sha": "e176c739509855bd5629823ae8a2503cf4852a94",
+   "test_file": "scripts/verification/regressions/eligibility_3.rs",
+   "test_file_sha256": "c0f95856c0a0ce71e9e56d18b19f8cbc7901d2ac8dc30345614e17200af3e069",
+   "status": "verified_pass",
+   "method": "standalone rustc --test",
+   "build": {
+    "command": "rustc --edition=2021 --test scripts/verification/regressions/eligibility_3.rs -o $SCRATCH/eligibility_3",
+    "cwd": "root of the extracted source_sha tree",
+    "exit_code": 0,
+    "warnings": 0
+   },
+   "run": {
+    "command": "$SCRATCH/eligibility_3 eligibility_3_ --test-threads=1 --nocapture",
+    "exit_code": 0,
+    "listed_tests": 21,
+    "passed": 2,
+    "failed": 0,
+    "ignored": 0,
+    "filtered_out": 19
+   },
+   "tests": [
+    {
+     "name": "eligibility_3_uncertain_clock_cannot_reuse_a_prediction",
+     "listed": true,
+     "result": "ok"
+    },
+    {
+     "name": "eligibility_3_unchanged_evidence_expires_at_the_first_deadline",
+     "listed": true,
+     "result": "ok"
+    }
+   ],
+   "gaps": [
+    "19 eligibility::tests::* unit tests compiled into the binary were filtered out and not executed"
+   ]
+  },
+  {
+   "id": "eligibility_4",
+   "branch": "codex/council-t361-5813-eligibility-4-rollback-when-shadow",
+   "source_sha": "b1304046d2b782af53d25dca08fb3f065043041e",
+   "test_file": "scripts/verification/regressions/eligibility_4.rs",
+   "test_file_sha256": "140148cca64560effe0151951a6a6dd33fa940279a49d8b3d5f507f630e37f80",
+   "status": "verified_pass",
+   "method": "standalone rustc --test",
+   "build": {
+    "command": "rustc --edition=2021 --test scripts/verification/regressions/eligibility_4.rs -o $SCRATCH/eligibility_4",
+    "cwd": "root of the extracted source_sha tree",
+    "exit_code": 0,
+    "warnings": 0
+   },
+   "run": {
+    "command": "$SCRATCH/eligibility_4 --exact rollback_after_shadow_inputs_disappear --test-threads=1 --nocapture",
+    "exit_code": 0,
+    "listed_tests": 20,
+    "passed": 1,
+    "failed": 0,
+    "ignored": 0,
+    "filtered_out": 19
+   },
+   "tests": [
+    {
+     "name": "rollback_after_shadow_inputs_disappear",
+     "listed": true,
+     "result": "ok"
+    }
+   ],
+   "gaps": [
+    "19 eligibility::tests::* unit tests compiled into the binary were filtered out and not executed"
+   ]
+  },
+  {
+   "id": "eligibility_5",
+   "branch": "codex/council-t364-5813-eligibility-5-protected-policy-chan",
+   "source_sha": "24a271cb02e1b33ffafa7555b96c77eab5528cc8",
+   "test_file": "scripts/verification/regressions/eligibility_5.rs",
+   "test_file_sha256": "8054bf7e76351850c7e65dd7e452d7c88d98e32b13d1dabd0a06cd6b731a0730",
+   "status": "verified_pass",
+   "method": "standalone rustc --test",
+   "build": {
+    "command": "rustc --edition=2021 --test scripts/verification/regressions/eligibility_5.rs -o $SCRATCH/eligibility_5",
+    "cwd": "root of the extracted source_sha tree",
+    "exit_code": 0,
+    "warnings": 0
+   },
+   "run": {
+    "command": "$SCRATCH/eligibility_5 --exact protected_policy_changes_on_the_same_revision --test-threads=1 --nocapture",
+    "exit_code": 0,
+    "listed_tests": 20,
+    "passed": 1,
+    "failed": 0,
+    "ignored": 0,
+    "filtered_out": 19
+   },
+   "tests": [
+    {
+     "name": "protected_policy_changes_on_the_same_revision",
+     "listed": true,
+     "result": "ok"
+    }
+   ],
+   "gaps": [
+    "19 eligibility::tests::* unit tests compiled into the binary were filtered out and not executed"
+   ]
+  }
+ ],
+ "summary": {
+  "files": 5,
+  "named_tests": 6,
+  "verified_pass": 5,
+  "execution_failure": 0,
+  "not_run_unavailable_tooling": 1,
+  "files_verified_pass": 4,
+  "files_unavailable_tooling": 1
+ },
+ "gaps": [
+  "eligibility_1 (failure_latch_across_candidate_retry) remains unexecuted for lack of an offline Cargo crate cache",
+  "for eligibility_2 to eligibility_5 only the named regression tests were run",
+  "the project scratch folder named in the test headers does not exist in the cloud environment; a session scratch directory was used instead",
+  "results were recorded from a single run; experiments were not repeated for this report"
+ ]
+}
