@@ -27,7 +27,7 @@ and a populated Cargo cache:
 cargo test --manifest-path scripts/verification/rollback-replay/Cargo.toml --locked --offline
 ```
 
-Expect 30 passed and 1 ignored (the child-process entry point). Five tests are
+Expect 31 passed and 1 ignored (the child-process entry point). Six tests are
 new here (`replay::`). The other 25 are the modules' own unit tests, compiled
 in because the modules are included whole; `scripts/verification/eligibility-review`
 already runs them.
@@ -44,6 +44,7 @@ instead.
 | `failure_confirmed_while_rolled_back_survives_restart_and_blocks_reactivation` | predict, roll back, the failure for the original revision arrives while off and after the branch moved, restart, switch on | The failure is recorded against the original target and blocks the same and changed revisions. |
 | `failure_cut_short_by_a_crash_blocks_reactivation_until_redelivered` | predict, the process is aborted between queuing the failure and committing it, restart, roll back, switch on, redeliver | Until redelivery no revision in the scope can be predicted (`Blocked(Storage)`); the other project is unaffected; redelivery latches the scope. |
 | `failure_without_a_prior_accept_blocks_only_its_own_revision_until_a_false_accept` | a never-predicted revision fails while rolled back, switch on, a changed revision is predicted and then fails | Without a false accept only the failed revision is blocked. The first contradicted prediction latches the scope, including the earlier revision. |
+| `missing_journal_at_reopen_yields_no_prediction_and_keeps_a_new_failure` | predict, then reopen with the journal missing, then an empty file in its place, then a correctly laid out journal with no rows; roll back; CI fails the revision while the journal is missing; the intact journal returns; redeliver | Every observation of the same revision, changed revisions and the other project is `Blocked(Storage)`. No file is created in the journal's place and the registry is not written by observations. The failure is queued in the registry and latches the scope once redelivered. |
 | `dependencies_match_the_desktop_lockfile` | compare `Cargo.lock` here with `src-tauri/Cargo.lock` | Every locked dependency has the desktop app's version and checksum. |
 
 "Existing CI retained" means the evaluator never answers `ShadowReady` for the
@@ -52,17 +53,23 @@ scope after the failure is confirmed: each answer is `RequireExistingCi(..)` or
 
 ## Not covered
 
-- A crash between the transition's commit and its acknowledgement, and a
-  missing, rewound or truncated journal file. The store's own tests cover both
-  in one process (`lost_ack_…`, `late_failure_fences_…`,
-  `missing_rewound_or_truncated_…`); reaching those points from a separate
-  process needs the store's private steps.
+- A crash between the transition's commit and its acknowledgement. The store's
+  own tests cover it in one process (`lost_ack_…`, `late_failure_fences_…`);
+  reaching that point from a separate process needs the store's private steps.
+- A journal rewound to an older copy or with rows removed. The store's
+  `missing_rewound_or_truncated_…` test covers those in one process. Here the
+  journal is only missing, empty or without any rows.
 - Power loss. `/dev/shm` is memory-backed; the aborted child loses its process,
   not the page cache.
 - Restoring the registry and journal together to an older pair. The store
   documents that it cannot detect this.
 - Review rules, receipts, approvals and proposals, which
   `eligibility-review` exercises.
+
+## Recorded runs
+
+`scripts/verification/results/t426.json` lists the runs made while writing
+these tests, with the tested commit, commands, exit status and counts.
 
 ## Source snapshots
 

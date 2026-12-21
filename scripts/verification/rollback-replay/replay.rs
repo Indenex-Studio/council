@@ -706,6 +706,98 @@ fn failure_without_a_prior_accept_blocks_only_its_own_revision_until_a_false_acc
     assert_eq!(end.states().len(), 2);
 }
 
+impl Replay {
+    /// Queued failures, read from the registry alone (the journal may be gone).
+    fn queued(&self) -> usize {
+        let db = Connection::open_with_flags(paths(&self.dir).0, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        db.query_row(
+            "SELECT count(*) FROM pending WHERE scope=?1",
+            [scope_key(SCOPE)],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+}
+
+/// The journal is deliberately absent when the process reopens: first simply
+/// missing, then replaced by an empty file, then by a correctly laid out
+/// journal with no rows. Absent history must never read as "never seen".
+#[test]
+fn missing_journal_at_reopen_yields_no_prediction_and_keeps_a_new_failure() {
+    let mut replay = Replay::start("missing");
+    assert_eq!(replay.process(&[SAME]), ["ShadowReady"]);
+    let predicted = replay.disk(SCOPE);
+    let (registry, journal) = paths(&replay.dir);
+    let kept = replay.dir.join("kept.db");
+    let registry_before = fs::read(&registry).unwrap();
+    let blocked = "Blocked(Storage)";
+    let other = "observe on elsewhere ci-existing";
+
+    // 1. Missing. The already predicted revision, every changed revision and
+    // the other enrolled project are all refused, in separate processes, and
+    // the store does not create a replacement file.
+    let after = replay.transcript.len();
+    fs::rename(&journal, &kept).unwrap();
+    assert_eq!(replay.process(&[SAME]), [blocked]);
+    assert_eq!(replay.process(&CHANGED), [blocked; 5]);
+    assert_eq!(replay.process(&[other]), [blocked]);
+    assert!(!journal.exists(), "a missing journal was recreated");
+
+    // Rolling back still defers to existing CI and still writes nothing.
+    assert_eq!(replay.process(&ROLLED_BACK), [ROLLBACK, ROLLBACK]);
+    assert!(!journal.exists(), "a missing journal was recreated");
+    assert!(fs::read(&registry).unwrap() == registry_before);
+
+    // 2. An empty file where the journal was.
+    fs::File::create_new(&journal).unwrap();
+    assert_eq!(replay.process(&[SAME, CHANGED[0], other]), [blocked; 3]);
+    assert_eq!(fs::metadata(&journal).unwrap().len(), 0);
+    fs::remove_file(&journal).unwrap();
+
+    // 3. A journal with the right layout and no history at all.
+    let spare = replay.dir.join("spare.db");
+    let db = Connection::open(&spare).unwrap();
+    db.execute("ATTACH DATABASE ?1 AS book", [journal.to_str().unwrap()])
+        .unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    drop(db);
+    fs::remove_file(&spare).unwrap();
+    assert_eq!(replay.process(&[SAME, CHANGED[0], other]), [blocked; 3]);
+    assert_eq!(replay.process(&CHANGED), [blocked; 5]);
+    fs::remove_file(&journal).unwrap();
+    assert!(fs::read(&registry).unwrap() == registry_before);
+
+    // 4. CI fails the accepted revision while the journal is missing. The
+    // write cannot complete, but the failure is queued in the registry.
+    assert_eq!(
+        replay.process(&["observe on accepted ci-failed:accepted"]),
+        [blocked]
+    );
+    assert_eq!(replay.process(&["redeliver accepted"]), ["Unavailable"]);
+    assert_eq!(replay.queued(), 1);
+    assert!(!journal.exists(), "a missing journal was recreated");
+
+    // 5. The intact journal returns. The queued failure still fences every
+    // prediction until the host redelivers it; then the scope latches.
+    fs::rename(&kept, &journal).unwrap();
+    let returned = replay.disk(SCOPE);
+    assert_eq!(returned.pending, 1);
+    assert_eq!(returned.registry_revision, predicted.registry_revision);
+    assert_eq!(replay.process(&[SAME, CHANGED[0]]), [blocked, blocked]);
+    assert_eq!(replay.process(&["redeliver accepted"]), ["Disabled"]);
+    assert_eq!(replay.process(&[SAME]), [DISABLED]);
+    assert_eq!(replay.process(&CHANGED), [DISABLED; 5]);
+    assert_ci_retained(&replay.transcript[after..]);
+    assert!(!replay.transcript[after..]
+        .iter()
+        .any(|d| d == "ShadowReady"));
+    let end = replay.disk(SCOPE);
+    assert!(end.registry_disabled && end.journal_disabled);
+    assert_eq!((end.pending, end.uncertain), (0, false));
+    assert_eq!(end.states(), ["predicted"]);
+}
+
 /// Every locked dependency is one the desktop app already locks, at the same
 /// version and checksum.
 #[test]
