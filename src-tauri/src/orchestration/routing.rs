@@ -229,11 +229,20 @@ pub(super) fn select(
     }
     let explicit = retained.as_deref().or(explicit);
 
-    let facts = if let Some(t) = thread.as_ref() {
+    let mut facts = if let Some(t) = thread.as_ref() {
         dispatch::facts(store, &t.id)?
     } else {
         options.map(|o| o["task"].clone()).unwrap_or_default()
     };
+    // A blocked correction's fallback (dispatch::set_routing_fallback): route on the account's
+    // defaults, as a reviewer launch without task facts does. Policies and pins still apply.
+    if facts["routing_fallback"] == true && facts["review_of"].is_null() {
+        if let Some(f) = facts.as_object_mut() {
+            for k in ["task_kind", "risk", "complexity", "context_tokens"] {
+                f.remove(k);
+            }
+        }
+    }
     let review = facts["review_of"].is_string()
         || matches!(facts["task_kind"].as_str(), Some("review" | "code_review"));
     let role = if review {

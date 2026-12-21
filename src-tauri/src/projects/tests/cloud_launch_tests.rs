@@ -1,0 +1,194 @@
+//! Resilient Codex cloud launches: a per-account cap and cooldown, a refused launch retried and
+//! then moved to this computer as the same worker, a correction's routing fallback, and finished
+//! cloud work that can't push brought to GitHub from the patch in its reply.
+use super::*;
+use crate::store::{now_ms, CloudMonitor};
+use std::fs;
+
+async fn until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn enable_handoffs(st: &AppState, id: &str) {
+    st.settings.write().unwrap().autonomous_handoffs = true;
+    autopilot::sync_enabled(st);
+    std::thread::sleep(Duration::from_millis(2));
+    st.store.conn().execute("UPDATE threads SET started_at=?2 WHERE id=?1", rusqlite::params![id, now_ms()]).unwrap();
+}
+
+/// A new Codex cloud worker on `project`, ready for its create launch.
+fn new_cloud_worker(st: &AppState, project: &Project, branch: &str) -> (Thread, Account) {
+    let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+    let th = st.store.insert_thread(&project.id, "Cloud fix", "Fix it", "codex", &codex.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
+    st.store.reserve_branch(&th.id, project, branch, "main").unwrap();
+    st.store.set_thread_cloud(&th.id, None, branch, "main").unwrap();
+    st.store.set_thread_started(&th.id).unwrap();
+    (st.store.thread(&th.id).unwrap(), codex)
+}
+
+/// A new cloud worker waiting in the queue for its launch, as start_cloud_thread leaves it.
+fn queued_cloud_worker(st: &AppState, project: &Project, branch: &str) -> (Thread, Account) {
+    let (th, codex) = new_cloud_worker(st, project, branch);
+    st.store.conn().execute("UPDATE threads SET status='queued' WHERE id=?1", [&th.id]).unwrap();
+    (st.store.thread(&th.id).unwrap(), codex)
+}
+
+fn texts(st: &AppState, id: &str) -> Vec<String> {
+    st.store.items(id, None).unwrap().into_iter().map(|i| i.text).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker() {
+    let (d, st, sink, proj) = web_fixture();
+    let (th, codex) = new_cloud_worker(&st, &proj, "codex/dm-1-cloud-fix");
+    let launcher = d.path().join("launcher");
+    fake_launcher(&launcher);
+    let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: launcher.clone(), env: None, model: None };
+    worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), th.generation, launch, Some("refused-always: build the thing".into()), true).await.unwrap();
+    until("the launch to fail", || st.store.thread(&th.id).unwrap().status == "failed").await;
+    let failed = st.store.thread(&th.id).unwrap();
+    let error = failed.error.clone().unwrap();
+    assert!(error.starts_with(cloud_capacity::REFUSED), "{error}");
+    assert!(error.contains("too many concurrent cloud tasks for this account (limit 30)"), "the CLI's reason is kept: {error}");
+    assert!(!error.contains("fixture-secret"), "stderr is scrubbed: {error}");
+    assert_eq!(fs::read_to_string(launcher.join("calls")).unwrap().lines().count(), 1);
+    assert!(cloud_rescue::stranded(&failed));
+
+    // While the account cools down, other new cloud tasks on it wait in the queue.
+    let (other, _) = queued_cloud_worker(&st, &proj, "codex/dm-2-other");
+    assert!(cloud_capacity::hold(&st, &other).is_some_and(|r| r.contains("waiting")), "{:?}", cloud_capacity::hold(&st, &other));
+    assert!(!queue::eligible(&st, &other));
+
+    // The queue's next pass puts it back in the cloud queue as a fresh, unsent launch of the same
+    // worker. Nothing moves to this computer.
+    queue::recheck(&st, &sink).await;
+    let requeued = st.store.thread(&th.id).unwrap();
+    assert!(requeued.cloud && requeued.worktree_path.is_none(), "{requeued:?}");
+    assert_eq!((requeued.status.as_str(), requeued.generation, requeued.error.as_deref()), ("queued", 0, None));
+    assert_eq!(requeued.branch.as_deref(), Some("codex/dm-1-cloud-fix"));
+    assert!(texts(&st, &th.id).iter().any(|t| t.contains("back in the cloud queue as the same worker")));
+    assert!(!st.store.conn().query_row("SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?1)", [&th.id], |r| r.get::<_, bool>(0)).unwrap());
+    // Once the cooldown has passed, an ordinary queue pass launches it again in the cloud.
+    std::thread::sleep(Duration::from_millis(cloud_capacity::backoff(1) as u64 + 10));
+    assert_eq!(cloud_capacity::hold(&st, &requeued), None);
+    queue::recheck(&st, &sink).await;
+    until("a new cloud launch", || st.store.thread(&th.id).unwrap().status != "queued").await;
+    let relaunched = st.store.thread(&th.id).unwrap();
+    assert!(relaunched.cloud, "{relaunched:?}");
+    assert!(texts(&st, &th.id).iter().filter(|t| t.starts_with("Requesting a codex cloud task")).count() >= 1, "{:?}", texts(&st, &th.id));
+}
+
+#[tokio::test]
+async fn the_cap_holds_new_cloud_tasks_and_a_refusal_lowers_it_for_a_while() {
+    let (_d, st, _sink, _ev, proj) = setup(false);
+    let mut input = project_input(&proj);
+    input.github_repo = Some("org/demo".into());
+    let proj = update_project(&st, &proj.id, input).unwrap();
+    st.settings.write().unwrap().cloud_task_limit = 3;
+    let mut running = vec![];
+    for n in 0..3 {
+        let (t, _) = new_cloud_worker(&st, &proj, &format!("codex/run-{n}"));
+        st.store.conn().execute("UPDATE threads SET status='working', generation=1, session_id=?2 WHERE id=?1", rusqlite::params![t.id, format!("cloud-thread-{n}")]).unwrap();
+        running.push(t);
+    }
+    let (next, codex) = queued_cloud_worker(&st, &proj, "codex/next");
+    assert_eq!(cloud_capacity::running(&st, &codex.id), 3);
+    let reason = cloud_capacity::hold(&st, &next).unwrap();
+    assert!(reason.contains("limit 3"), "{reason}");
+    assert!(!queue::eligible(&st, &next));
+    // Follow-ups to tasks Codex already created are never held by the cap.
+    assert_eq!(cloud_capacity::hold(&st, &st.store.thread(&running[0].id).unwrap()), None);
+
+    // One finishes its turn: room for one more.
+    st.store.conn().execute("UPDATE threads SET status='idle' WHERE id=?1", [&running[0].id]).unwrap();
+    assert_eq!(cloud_capacity::hold(&st, &next), None);
+
+    // Codex refused one while two others ran: the account cools down, then stays under two.
+    let wait = cloud_capacity::refused(&st, &codex.id, 2);
+    assert_eq!(wait, cloud_capacity::backoff(1));
+    assert!(cloud_capacity::hold(&st, &next).unwrap().contains("waiting"));
+    assert_eq!(cloud_capacity::refused(&st, &codex.id, 2), cloud_capacity::backoff(2), "the wait doubles");
+    std::thread::sleep(Duration::from_millis(cloud_capacity::backoff(2) as u64 + 5));
+    assert_eq!(cloud_capacity::limit(&st, &codex.id), 2);
+    assert!(cloud_capacity::hold(&st, &next).unwrap().contains("limit 2"));
+    // An accepted launch ends the cooldown; the learned limit rises with what runs.
+    st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&running[0].id]).unwrap();
+    cloud_capacity::accepted(&st, &codex.id);
+    assert_eq!(cloud_capacity::limit(&st, &codex.id), 3);
+}
+
+#[tokio::test]
+async fn a_blocked_correction_falls_back_to_the_accounts_defaults_unless_critical() {
+    let (_d, st, _sink, _ev, proj) = setup(true);
+    let codex = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Codex).unwrap();
+    let t = st.store.insert_thread(&proj.id, "Work", "task", "codex", &codex.id, None, "edit_in_worktree", "user", "worker", false).unwrap();
+    let body = json!({"task_kind":"implementation","complexity":"high","risk":"low"});
+    st.store.conn().execute("INSERT INTO orchestration_tasks(id,body) VALUES(?1,?2)", rusqlite::params![t.id, body.to_string()]).unwrap();
+    let route = || crate::orchestration::launch(&st.store, &st.settings(), &codex, Some(&proj.id), Some(&t.id), None, None);
+    let blocked = route().unwrap_err().to_string();
+    assert!(blocked.contains("Routing blocked"), "{blocked}");
+    autopilot::correction_route(&st, &t).unwrap();
+    assert_eq!(crate::orchestration::dispatch::facts(&st.store, &t.id).unwrap()["routing_fallback"], true);
+    route().unwrap();
+
+    // Critical work keeps its routing: the correction escalates instead.
+    let c = st.store.insert_thread(&proj.id, "Critical", "task", "codex", &codex.id, None, "edit_in_worktree", "user", "worker", false).unwrap();
+    let body = json!({"task_kind":"implementation","complexity":"high","risk":"critical"});
+    st.store.conn().execute("INSERT INTO orchestration_tasks(id,body) VALUES(?1,?2)", rusqlite::params![c.id, body.to_string()]).unwrap();
+    assert!(crate::orchestration::dispatch::critical(&st.store, &c).unwrap());
+    assert!(autopilot::correction_route(&st, &c).is_err());
+    assert!(crate::orchestration::dispatch::facts(&st.store, &c.id).unwrap()["routing_fallback"].is_null());
+}
+
+fn completed_turn(st: &AppState, t: &Thread) {
+    let monitor = CloudMonitor { state: "completed".into(), since: now_ms(), last_event: Some(now_ms()), ..Default::default() };
+    st.store.conn().execute("UPDATE threads SET status='idle', cloud_monitor=?2 WHERE id=?1",
+        rusqlite::params![t.id, serde_json::to_string(&monitor).unwrap()]).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_cloud_work_that_cant_push_reaches_github_from_its_patch() {
+    let (d, st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let root = d.path();
+    let repo = root.join("repo");
+    let origin = root.join("origin.git");
+    git::git(root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["push", "-q", "origin", "main"]).unwrap();
+    // The cloud task's own checkout, which can't push.
+    let work = root.join("cloud");
+    git::git(root, &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]).unwrap();
+    fs::write(work.join("feature.txt"), "done\n").unwrap();
+    git::git(&work, &["add", "."]).unwrap();
+    git::git(&work, &["-c", "user.name=W", "-c", "user.email=w@example.invalid", "commit", "-qm", "Add feature"]).unwrap();
+    let patch = git::git(&work, &["format-patch", "--stdout", "origin/main..HEAD"]).unwrap();
+    enable_handoffs(&st, &t.id);
+
+    // The turn finished without a branch on GitHub and without a patch: ask once.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    st.workers.lock().await.insert(t.id.clone(), worker::Registration::fixture(t.generation, tx));
+    completed_turn(&st, &t);
+    autopilot::advance(&st, &sink, &t.id).await;
+    let asks: Vec<_> = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.text.contains("isn't on GitHub")).collect();
+    assert_eq!(asks.len(), 1, "{:?}", texts(&st, &t.id));
+    assert!(asks[0].text.contains("git push origin codex/work") && asks[0].text.contains(cloud_rescue::PATCH_BEGIN));
+    st.workers.lock().await.remove(&t.id);
+
+    // Its reply carries the patch: Council applies it here and pushes the branch.
+    st.store.conn().execute("UPDATE thread_items SET status='cloud_sent' WHERE id=?1", [&asks[0].id]).unwrap();
+    st.store.add_item(&t.id, "assistant", "Codex", &format!("I can't push from here.\n{}\n{patch}{}\n", cloud_rescue::PATCH_BEGIN, cloud_rescue::PATCH_END), None, None, None).unwrap();
+    completed_turn(&st, &t);
+    autopilot::advance(&st, &sink, &t.id).await;
+    let pushed = git::git(&origin, &["rev-parse", "refs/heads/codex/work"]).unwrap().trim().to_string();
+    assert_eq!(git::git(&origin, &["show", &format!("{pushed}:feature.txt")]).unwrap(), "done\n");
+    assert_eq!(git::git(&origin, &["log", "-1", "--format=%s", &pushed]).unwrap().trim(), "Add feature");
+    assert!(texts(&st, &t.id).iter().any(|x| x.contains("applied the patch") && x.contains(&pushed[..8])));
+    assert!(!root.join("data").join("cloud-patches").join(&t.id).exists());
+    // The same patch is never applied twice.
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert_eq!(git::git(&origin, &["rev-parse", "refs/heads/codex/work"]).unwrap().trim(), pushed);
+}

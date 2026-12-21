@@ -162,6 +162,7 @@ export interface Settings {
   cloud_first: boolean;
   cloud_overflow: boolean;
   cloud_overflow_limit: number;
+  cloud_task_limit: number;
   settings_version: number;
   adaptive_routing: boolean;
   parking_auto: boolean;

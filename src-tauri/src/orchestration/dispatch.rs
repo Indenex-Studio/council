@@ -317,6 +317,18 @@ pub fn require_ready(st: &AppState, t: &Thread) -> Result<()> {
 }
 
 /// Recompute from persisted facts, independent of queue state or availability.
+/// Route this worker as a reviewer launch does when policy routing blocks it: on its account's CLI
+/// defaults, without the task's routing hints (`task_kind`, `risk`, `complexity`,
+/// `context_tokens`). Set by autonomous handoffs for a non-critical correction (see `autopilot`).
+pub fn set_routing_fallback(store: &Store, id: &str) -> Result<()> {
+    store.conn().execute(
+        "INSERT INTO orchestration_tasks(id,body) VALUES(?1,'{\"routing_fallback\":true}')
+         ON CONFLICT(id) DO UPDATE SET body=json_set(body,'$.routing_fallback',json('true'))",
+        [id],
+    )?;
+    Ok(())
+}
+
 pub fn critical(store: &Store, t: &Thread) -> Result<bool> {
     let task = facts(store, &t.id)?;
     if task == json!({}) {

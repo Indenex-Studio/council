@@ -6,6 +6,8 @@ mod autopilot_tests;
 #[cfg(test)]
 mod autopilot_failure_tests;
 pub mod cloud;
+pub(crate) mod cloud_capacity;
+mod cloud_rescue;
 mod cloud_failure;
 pub mod claude_cloud;
 mod codex_progress;
@@ -894,7 +896,11 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     };
     emit_item(&sink, &item);
     let thread = st.store.thread(&thread.id)?;
-    if let Some(reason) = dispatch::hold(&st, &thread)? {
+    let hold = match dispatch::hold(&st, &thread)? {
+        Some(reason) => Some(reason),
+        None => cloud_capacity::hold(&st, &thread),
+    };
+    if let Some(reason) = hold {
         if !queue::stage(&st, &sink, &thread)? { return st.store.thread(&thread.id); }
         note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
         emit(&sink, &thread.id, "status", json!({"status":"queued","generation":thread.generation,"project_id":thread.project_id}));
@@ -1864,6 +1870,7 @@ impl Account {
 mod tests {
     mod publication_tests;
     mod cloud_autopilot_tests;
+    mod cloud_launch_tests;
     mod dispatch_tests;
     mod overflow_tests;
     use super::*;

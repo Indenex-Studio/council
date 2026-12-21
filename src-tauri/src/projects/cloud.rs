@@ -100,6 +100,9 @@ pub fn brief(project: &Project, thread: &Thread, rules: &str) -> Result<String> 
     s.push_str(&format!(
         "\nHow to work:\n- Start from `{base}`. Do all your work on a new branch named exactly `{branch}`.\n- Commit as you finish each step, run the project's builds and tests in your environment, and push the branch to GitHub (`git push origin {branch}`) when you're done (and whenever you have a useful checkpoint).\n- Don't open a pull request: Council opens it after a review. Never merge, never force-push, never push to other branches.\n- Follow the repository's own rules (AGENTS.md, CLAUDE.md or COORDINATION.md) if it has them.\n"
     ));
+    if thread.backend == "codex" {
+        s.push_str(&format!("- {}\n", super::cloud_rescue::patch_help(&format!("<the {base} commit you started from>..HEAD"))));
+    }
     if let Some(n) = thread.issue {
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
     }

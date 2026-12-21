@@ -136,6 +136,15 @@ case "$msg" in
     printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-2"}' '{"type":"turn.completed","usage":{}}'
     exit 0;;
 esac
+case "$msg" in
+  refused-always*|refused-once*)
+    # Codex refuses a new task at its concurrent-task limit: nothing on stdout at all.
+    if [ "${msg#refused-always}" != "$msg" ] || [ ! -f refused-seen ]; then
+      touch refused-seen
+      echo "Error: too many concurrent cloud tasks for this account (limit 30). token=fixture-secret" >&2
+      exit 1
+    fi;;
+esac
 first=$(printf '%s' "$msg" | head -n1 | cut -c1-80)
 case "$msg" in
   busy-once*) if [ ! -f accepted ]; then touch accepted; echo "Error: remote thread already has an active turn" >&2; exit 1; fi;;

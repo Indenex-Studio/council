@@ -23,6 +23,15 @@ pub(super) async fn recheck(st: &Arc<AppState>, sink: &Sink) {
     drain(st, sink, false).await;
 }
 
+/// Run the queue's own pass after `ms`, from a plain function, so a cloud launch that waits for
+/// its account (see cloud_capacity) can ask for one without its future containing the queue's.
+pub(super) fn recheck_after(st: Arc<AppState>, sink: Sink, ms: u64) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        drain(&st, &sink, false).await;
+    });
+}
+
 /// Returns what this pass learned about waiting workers, for diagnostics only.
 pub(super) async fn catch_up(st: &Arc<AppState>, sink: &Sink) -> Option<Pass> {
     // Also runs (or clears) Council turns left waiting when no release followed.
@@ -60,6 +69,10 @@ pub(crate) fn eligible(st: &AppState, t: &Thread) -> bool {
     let Some(account) = t.account_id.as_deref() else {
         return false;
     };
+    // A new Codex cloud task waits for room on its account (see cloud_capacity).
+    if super::cloud_capacity::hold(st, t).is_some() {
+        return false;
+    }
     if crate::chats::limits(st)
         .iter()
         .any(|l| l.account_id == account && l.limited)
@@ -115,6 +128,13 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Pass>
     };
     if ready.is_err() {
         return None;
+    }
+    // Refused cloud launches go back in the cloud queue (never to this computer) and start like
+    // any new cloud task once their account has room. Same checks as a direct cloud start.
+    for t in super::cloud_rescue::requeue_refused(st, sink).await {
+        if matches!(dispatch::hold(st, &t), Ok(None)) && eligible(st, &t) {
+            let _ = super::dispatch_cloud_queue(st, sink, &t).await;
+        }
     }
     let after = if heartbeat {
         *cursor

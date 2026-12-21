@@ -388,6 +388,9 @@ struct Ctx {
     turns_due: u32,
     retired: bool,
     starts_pending: std::collections::HashSet<u64>,
+    /// A safe excerpt of what the last Codex cloud invocation wrote to stderr (see
+    /// `cloud_capacity::excerpt`). Only surfaced when no task ID arrived.
+    cloud_stderr: Option<String>,
     spec: LaunchSpec,
 }
 
@@ -458,6 +461,7 @@ impl Ctx {
             starts_pending: Default::default(),
             retired: false,
             turns_due: 0,
+            cloud_stderr: None,
             spec: spec.clone(),
         }
     }
@@ -1162,6 +1166,9 @@ enum CloudTurn {
     Expired,
     Stopped,
     Failed(CloudFailure),
+    /// A new task's launcher exited without writing anything on stdout: Codex created nothing
+    /// (it refused the task, typically at its concurrent-task limit). Safe to try again.
+    Refused,
 }
 
 impl CloudLaunch {
@@ -1306,6 +1313,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         starts_pending: Default::default(),
         retired: false,
         turns_due: 0,
+        cloud_stderr: None,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     let mut initial = first;
@@ -1412,12 +1420,30 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         monitor.disconnected = true;
         monitor.state = "connecting".into();
         publish(&ctx, &monitor)?;
+        let creating = ctx.codex_thread.is_none();
         let Some(result) = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await? else {
             break;
         };
+        if matches!(result, CloudTurn::Refused) {
+            // Nothing was created in Codex. The account cools down, and the queue's next pass puts
+            // this worker back in the cloud queue (cloud_rescue) to launch again after it.
+            let why = ctx.cloud_stderr.clone().unwrap_or_else(|| "the Codex CLI gave no reason".into());
+            let account = &launch.account.id;
+            let others = super::cloud_capacity::running(&st, account).saturating_sub(1);
+            let wait = super::cloud_capacity::refused(&st, account, others);
+            eprintln!("council: Codex refused a cloud task for thread {} ({why})", thread.number);
+            super::queue::recheck_after(st.clone(), sink.clone(), wait as u64 + 50);
+            detached(&ctx, &mut monitor, true)?;
+            let mins = (wait + 59_999) / 60_000;
+            bail!("{}: {why}. Nothing was created in Codex. New cloud tasks on this account wait {mins} min.", super::cloud_capacity::REFUSED);
+        }
+        if creating && ctx.codex_thread.is_some() {
+            super::cloud_capacity::accepted(&st, &launch.account.id);
+        }
         if ctx.codex_thread.is_none() && !matches!(result, CloudTurn::Stopped) {
             detached(&ctx, &mut monitor, true)?;
-            bail!("No cloud task ID received. Verify the task in Codex before creating another worker.");
+            let why = ctx.cloud_stderr.as_deref().map(|e| format!(" (Codex said: {e})")).unwrap_or_default();
+            bail!("No cloud task ID received{why}. Verify the task in Codex before creating another worker.");
         }
         if let Some(it) = &item {
             let next = match &result {
@@ -1425,7 +1451,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 CloudTurn::Expired => Some("cloud_pending"),
                 CloudTurn::Busy if retries < 3 => Some("cloud_retry"),
                 CloudTurn::Busy => Some("cloud_rejected"),
-                CloudTurn::Dropped | CloudTurn::Stopped => Some("cloud_uncertain"),
+                CloudTurn::Dropped | CloudTurn::Stopped | CloudTurn::Refused => Some("cloud_uncertain"),
             };
             if let Some(next) = next { delivery(&ctx, it, "cloud_sending", next)?; }
         }
@@ -1464,7 +1490,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
                 tokio::task::yield_now().await;
             }
-            CloudTurn::Stopped => break,
+            CloudTurn::Stopped | CloudTurn::Refused => break,
             CloudTurn::Failed(cause) => {
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
                 // The outcome and its status signal are already committed.
@@ -1861,11 +1887,14 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let mut retry_unsafe = false;
     let mut outcome_unknown = false;
     let mut stream = CloudStream::default();
+    // Anything at all on stdout, even unreadable, may mean Codex accepted the task.
+    let mut any_output = false;
     loop {
         tokio::select! {
             _ = quiet_timer(monitor), if !monitor.warned && !done && failure.is_none() => warn_quiet(ctx, monitor).await?,
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
+                    any_output = true;
                     let Ok(v) = serde_json::from_str::<Value>(&l) else {
                         outcome_unknown = true;
                         continue;
@@ -1945,7 +1974,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 }
                 Ok(None) => { eof = true; break; }
                 // This cannot undo a completion that was already verified.
-                Err(_) => { outcome_unknown = true; break; }
+                Err(_) => { any_output = true; outcome_unknown = true; break; }
             },
             _ = tokio::time::sleep_until(commit_at), if completion.is_some() => break,
             c = rx.recv() => match c {
@@ -1980,7 +2009,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         }
     }
     // The launcher may outlive its result or its stdout. Bound local cleanup.
+    let mut exited = false;
     if matches!(tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await, Ok(Ok(_))) {
+        exited = true;
         // Without EOF a descendant may still hold stdout. Keep the group
         // armed, so it cannot outlive a recorded completion or Stop.
         if eof { group.0 = None; }
@@ -1999,11 +2030,18 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         }
     };
     ctx.flush_raw();
+    // Kept only as a scrubbed excerpt, shown when no task ID arrived (see run_cloud).
+    ctx.cloud_stderr = super::cloud_capacity::excerpt(&err);
     if done {
         return Ok((!stopping).then_some(CloudTurn::Done));
     }
     if stopping {
         return Ok(Some(CloudTurn::Stopped));
+    }
+    // A new task whose launcher exited after closing an empty stdout: no thread.started, no
+    // event, not even an unreadable line. Codex created nothing, so the brief can be sent again.
+    if !resume && ctx.codex_thread.is_none() && !any_output && eof && exited {
+        return Ok(Some(CloudTurn::Refused));
     }
     let explicit_rejection = if err.trim().is_empty() { busy } else {
         err.trim().lines().count() == 1 && rejected_busy(&err)

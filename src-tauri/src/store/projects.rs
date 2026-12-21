@@ -1409,6 +1409,37 @@ impl Store {
         ))? == 1)
     }
 
+    /// Put a Codex cloud worker whose task Codex never created back in the cloud queue as a new,
+    /// unsent launch: same thread, branch, task and dependencies. Only while nothing has changed it
+    /// since `t` was read, it has no session, and no run of it ever confirmed a model. Its old run
+    /// record goes, so the launch is claimed exactly once again (`claim_cloud_queue`). The caller
+    /// holds the worker registry lock and has checked that no monitor of it is registered.
+    pub(crate) fn requeue_refused_cloud(&self, t: &Thread) -> Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let confirmed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?1 AND json_extract(body,'$.confirmed_model') IS NOT NULL)",
+            [&t.id], |r| r.get(0))?;
+        if confirmed {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE threads SET status='queued', cloud_phase='pending', generation=0, error=NULL,
+                cloud_monitor=NULL, last_activity=NULL, updated_at=?3
+             WHERE id=?1 AND generation=?2 AND kind='worker' AND cloud=1 AND backend='codex'
+               AND status='failed' AND session_id IS NULL AND cloud_phase='sent'
+               AND NOT EXISTS (SELECT 1 FROM thread_items i WHERE i.thread_id=threads.id
+                   AND (i.kind IN ('assistant','tool') OR (i.kind='user' AND i.status GLOB 'cloud_*')))",
+            params![t.id, t.generation, now_ms()],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM orchestration_runs WHERE id=?1", [&t.id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     fn claim_run(c: &rusqlite::Connection, id: &str, account: &str, generation: i64) -> Result<Thread> {
         // Discovery can await external programs. Claim only the exact runner
         // and project seat for which the launch was prepared, including A-B-A.
