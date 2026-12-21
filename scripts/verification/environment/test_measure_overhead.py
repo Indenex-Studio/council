@@ -145,6 +145,32 @@ class ChildTests(unittest.TestCase):
         self.assertEqual(sample["cpu_total_ns"],
                          sample["cpu_self_ns"] + sample["cpu_children_ns"])
 
+    def test_joined_child_with_unavailable_children_meter_is_not_zero_or_self_only(self):
+        def absent():
+            raise Unavailable("no_children_rusage")
+        with Meter(cpu_children_ns=absent).phase() as sample:
+            self.assertEqual(subprocess.run([sys.executable, "-IBc", BURN]).returncode, 0)
+        # The child really ran, so neither 0 nor the parent's own CPU is the total.
+        self.assertIsNone(sample["cpu_children_ns"])
+        self.assertIsNone(sample["cpu_total_ns"])
+        self.assertGreater(sample["cpu_self_ns"], 0)
+        self.assertGreater(sample["elapsed_ns"], 0)
+        self.assertEqual(sample["unavailable"], {
+            "cpu_children_ns": "no_children_rusage",
+            "cpu_total_ns": "incomplete_cpu:cpu_children_ns"})
+
+    def test_joined_child_time_is_never_folded_into_own_cpu_or_from_elapsed(self):
+        with Meter().phase() as sample:
+            self.assertEqual(subprocess.run([sys.executable, "-IBc", BURN]).returncode, 0)
+        self.assertEqual(sample["unavailable"], {})
+        self.assertGreater(sample["cpu_children_ns"], 1_000_000)
+        # Waiting costs the parent almost nothing; the child's work is not in it.
+        self.assertLess(sample["cpu_self_ns"], sample["elapsed_ns"])
+        self.assertEqual(sample["cpu_total_ns"],
+                         sample["cpu_self_ns"] + sample["cpu_children_ns"])
+        self.assertNotEqual(sample["cpu_total_ns"],
+                            sample["elapsed_ns"] + sample["cpu_self_ns"] + sample["cpu_children_ns"])
+
     def test_running_child_makes_the_total_unavailable(self):
         reader, writer = os.pipe()
         child = subprocess.Popen([sys.executable, "-IBc", "import sys; sys.stdin.read()"],
