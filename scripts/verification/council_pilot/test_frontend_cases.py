@@ -21,19 +21,36 @@ hit = pathlib.Path(bad).exists() and mode != "blind"
 if mode == "sleep":
     time.sleep(30)
 if mode == "crash":
-    print("Error: Cannot find module 'missing-dependency'"); sys.exit(1)
+    print("Error: startup failed"); sys.exit(1)
 if mode == "abort":
     print("internal error near " + bad); sys.exit(134)
+if hit and mode == "missing":  # a dependency is gone, noticed only for the injected file
+    print("Error: Cannot find package 'jsdom' imported from " + str(pathlib.Path.cwd() / bad))
+    if tool == "vitest": print(" Test Files  1 failed | 2 passed (3)\\n      Tests  5 passed (5)")
+    sys.exit(1)
+if hit and mode == "ambiguous":  # fails and names the injected file, but not the expected failure
+    print(" FAIL  " + bad + " > council_pilot_injected failure\\nTypeError: x is not a function")
+    print(bad + ":1:14\\nError: Unexpected token")
+    print(" Test Files  1 failed | 2 passed (3)\\n      Tests  1 failed | 5 passed (6)")
+    print("svelte-check found 1 error and 0 warnings in 1 file")
+    sys.exit(1)
+if hit and mode == "nocounts":  # the expected lines, without a summary to confirm them
+    print(" FAIL  " + bad + " > council_pilot_injected failure\\nAssertionError: expected 2 to be 3")
+    print(bad + ":1:14\\nError: Type 'string' is not assignable to type 'number'.")
+    sys.exit(1)
 fail = hit or mode == "red"
+more = 2 if hit and mode == "extra" else int(fail)  # "extra": a second, unrelated failure
 if tool == "vitest":
     if hit: print(" FAIL  " + bad + " > council_pilot_injected failure")
+    if hit: print("AssertionError: expected 2 to be 3 // Object.is equality")
     if mode == "red": print(" FAIL  src/lib/a.test.ts > existing")
-    extra = "1 failed | " if fail else ""
-    print(" Test Files  " + extra + "2 passed (" + str(2 + fail) + ")")
-    print("      Tests  " + extra + "5 passed (" + str(5 + fail) + ")")
+    extra = (str(more) + " failed | ") if fail else ""
+    print(" Test Files  " + extra + "2 passed (" + str(2 + more) + ")")
+    print("      Tests  " + extra + "5 passed (" + str(5 + more) + ")")
 else:
-    if hit: print(str(pathlib.Path.cwd() / bad) + ":1:14 Error: Type 'string' is not assignable")
-    print("svelte-check found %d errors and 0 warnings%s" % (fail, " in 1 file" if fail else ""))
+    if hit: print(str(pathlib.Path.cwd() / bad) + ":1:14")
+    if hit: print("Error: Type 'string' is not assignable to type 'number'.")
+    print("svelte-check found %d errors and 0 warnings%s" % (more, " in 1 file" if fail else ""))
 sys.exit(1 if fail else 0)
 '''
 VERSIONS = {"vitest": "5.1.2", "svelte-check": "4.8.1", "typescript": "5.9.3"}
@@ -146,6 +163,36 @@ class FrontendCases(unittest.TestCase):
         self.assertEqual(self.run_cases()[1]["baseline"]["verdict"], "inconclusive")
         self.mode(vitest="abort")
         self.assertEqual(self.command(self.run_cases()[1]["baseline"], "test")["status"], "tool_error")
+
+    def test_failures_after_a_passing_baseline_need_the_exact_injected_failure(self):
+        both = lambda mode: {"vitest": mode, "svelte-check": mode}
+        self.mode(**both("missing"))
+        report, cases = self.run_cases()
+        self.assertEqual(report["summary"], {"clean": 1, "unavailable": 2})
+        self.assertEqual(report["exit_status"], 3)
+        for case in ("ts_error", "test_failure"):
+            run = self.command(cases[case], cases[case]["detector"])
+            self.assertEqual((run["exit_code"], run["status"], run["reason"]),
+                             (1, "unavailable", "dependency_missing"))
+            self.assertTrue(run["mentions_injection"])
+        for mode in ("ambiguous", "nocounts", "extra"):
+            self.mode(**both(mode))
+            report, cases = self.run_cases()
+            self.assertEqual(report["summary"], {"clean": 1, "inconclusive": 2}, mode)
+            self.assertEqual(report["exit_status"], 3, mode)
+            for case in ("ts_error", "test_failure"):
+                run = self.command(cases[case], cases[case]["detector"])
+                self.assertEqual((run["exit_code"], run["status"]), (1, "failed"), mode)
+                self.assertTrue(run["mentions_injection"], mode)
+                self.assertEqual(run["expected_failure_seen"], mode != "ambiguous", mode)
+
+    def test_missing_module_in_the_baseline_is_unavailable(self):
+        (self.modules / "vitest/cli.py").write_text(
+            "import sys; print(\"Error: Cannot find module 'vite'\"); sys.exit(1)\n")
+        report, cases = self.run_cases()
+        self.assertEqual(self.command(cases["baseline"], "test")["reason"], "dependency_missing")
+        self.assertEqual(report["summary"], {"unavailable": 2, "caught": 1})
+        self.assertEqual(cases["test_failure"]["verdict"], "unavailable")
 
     def test_undetected_injection_is_missed(self):
         self.mode(vitest="blind")

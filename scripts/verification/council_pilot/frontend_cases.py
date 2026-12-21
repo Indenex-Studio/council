@@ -7,8 +7,10 @@ lists. It reports real exit codes, parsed counts and wall times (setup included)
 
 It never installs or downloads anything, never runs a shell or an npm lifecycle script,
 never edits the repository, CI, settings or lockfiles, and its result approves or skips
-nothing. A missing dependency or a tool that could not run is ``unavailable`` or
-``inconclusive``, never a caught defect.
+nothing. An injection counts as caught only when the tool prints the exact expected
+assertion failure or TypeScript diagnostic for the injected file and its failure counts
+move by exactly that one failure against a passing baseline. A missing dependency is
+``unavailable`` and any other failure is ``inconclusive``, never a caught defect.
 
     python3 -IB scripts/verification/council_pilot/frontend_cases.py \
         --repo . --commit <full sha> [--node-modules DIR] [--timeout 300] [--output FILE]
@@ -45,14 +47,18 @@ KNOWN_SCRIPTS = {
 PINNED = ("vitest", "svelte-check", "typescript", "svelte", "vite", "jsdom")
 
 CASES = {
-    "baseline": {"inject": None, "detector": None},
+    "baseline": {"inject": None, "detector": None, "expect": ()},
     "ts_error": {
         "detector": "check",
+        "expect": (rf"src/lib/{MARKER}\.ts:1:\d+",
+                   r"Type 'string' is not assignable to type 'number'"),
         "inject": (f"src/lib/{MARKER}.ts",
                    f'export const councilPilotInjected: number = "{MARKER}";\n'),
     },
     "test_failure": {
         "detector": "test",
+        "expect": (rf"FAIL\s+src/lib/{MARKER}\.test\.ts\s+>\s+{MARKER} failure",
+                   r"AssertionError: expected 2 to be 3"),
         "inject": (f"src/lib/{MARKER}.test.ts",
                    'import { expect, test } from "vitest";\n\n'
                    f'test("{MARKER} failure", () => {{\n  expect(1 + 1).toBe(3);\n}});\n'),
@@ -62,6 +68,10 @@ CASES = {
 MAX_TIMEOUT = 900
 OUTPUT_CAP = 2 * 1024 * 1024
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# Output of a failed command that means something it needs is not installed. Such a run
+# says nothing about the code, whatever else it prints.
+MISSING = re.compile(r"Cannot find (?:module|package)|MODULE_NOT_FOUND|Failed to resolve import"
+                     r"|Failed to load url|command not found|: not found\b")
 
 
 class Unavailable(Exception):
@@ -185,7 +195,7 @@ def parse_counts(name, text):
     return counts
 
 
-def run_command(name, step, node, snapshot, home, timeout, redact):
+def run_command(name, step, node, snapshot, home, timeout, redact, expect=()):
     """Run one planned command and describe what really happened."""
     if "unavailable" in step:
         return {"name": name, "status": "unavailable", "reason": step["unavailable"]}
@@ -219,11 +229,15 @@ def run_command(name, step, node, snapshot, home, timeout, redact):
     result["exit_code"] = code
     result["counts"] = parse_counts(name, text)
     result["mentions_injection"] = MARKER in text
+    if expect:  # Every expected line of the injected failure must be printed.
+        result["expected_failure_seen"] = all(re.search(p, text) for p in expect)
     result["output_tail"] = [line[:300] for line in text.splitlines() if line.strip()][-15:]
     if timed_out:
         result["status"] = "timeout"
     elif code == 0:
         result["status"] = "passed"
+    elif MISSING.search(text):
+        result.update(status="unavailable", reason="dependency_missing")
     elif code == 1:
         result["status"] = "failed"
     elif code in (126, 127):
@@ -255,9 +269,24 @@ def verdict(case, commands, baseline):
         return "inconclusive"  # Without a passing baseline a failure proves nothing.
     if run["status"] == "passed":
         return "missed"
-    if run["status"] == "failed" and run["mentions_injection"]:
+    if (run["status"] == "failed" and run.get("expected_failure_seen")
+            and one_new_failure(detector, before["counts"], run["counts"])):
         return "caught"
-    return "inconclusive"  # Timeout, crash, or a failure that never names the injected file.
+    return "inconclusive"  # Timeout, crash, or any failure other than exactly the injected one.
+
+
+def one_new_failure(name, before, after):
+    """True when the counts show the baseline plus exactly the one injected failure."""
+    if before is None or after is None:
+        return False
+    if name == "check":
+        return (before["errors"] == 0 and after["errors"] == 1
+                and after["warnings"] == before["warnings"] and after["files_with_problems"] == 1)
+    return all(before[k]["failed"] == 0 and after[k]["failed"] == 1
+               and after[k]["passed"] == before[k]["passed"]
+               and after[k]["skipped"] == before[k]["skipped"]
+               and None not in (before[k]["total"], after[k]["total"])
+               and after[k]["total"] == before[k]["total"] + 1 for k in ("files", "tests"))
 
 
 def run_case(case, repo, commit, node, node_modules, scratch, timeout, baseline):
@@ -290,8 +319,9 @@ def run_case(case, repo, commit, node, node_modules, scratch, timeout, baseline)
                 report["injected_file"] = inject[0]
             report["setup_seconds"] = round(perf_counter() - start, 3)
             for name, step in plan.items():
+                expect = CASES[case]["expect"] if name == CASES[case]["detector"] else ()
                 report["commands"].append(
-                    run_command(name, step, node, snapshot, home, timeout, redact))
+                    run_command(name, step, node, snapshot, home, timeout, redact, expect))
             report["verdict"] = verdict(case, report["commands"], baseline)
         except Unavailable as error:
             report.setdefault("setup_seconds", round(perf_counter() - start, 3))
