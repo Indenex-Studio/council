@@ -101,7 +101,7 @@ fn feature_request(spec: &LaunchSpec) -> Result<serde_json::Value> {
         "checkout": checkout, "cwd": spec.cwd,
         "env_remove": ["CODEX_HOME", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]
     });
-    if let Some(folder) = devices::account_folder(&spec.account) {
+    if let Some(folder) = devices::account_folder(&spec.account).filter(|_| spec.account.kind == crate::backends::BackendKind::Codex) {
         req["env_remove"] = json!(["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]);
         req["env_set"] = json!([["CODEX_HOME", folder]]);
     }

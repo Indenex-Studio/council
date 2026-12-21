@@ -2444,8 +2444,15 @@ mod worker_tests {
         // Once the device was checked to be signed in as this account, its limit is the account's.
         if let Some(r) = spec.remote.as_mut() { r.verified = true; }
         let mut ctx = Ctx::local(&st, &st.sink(), &thread, &account, &spec);
+        st.store.conn().execute("DELETE FROM orchestration_runs WHERE id=?1", [&thread.id]).unwrap();
+        let g = events::begin_spec(&st.store, &thread.id, Some(&project.id), Some(thread.generation), &spec).unwrap();
         let v = json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","resetsAt":now+86400,"unifiedWindows":{"seven_day":{"utilization":1.0,"resetsAt":now+86400}}}});
+        events::observe(&st.store, &thread.id, g, &v).unwrap();
         for e in claude::parse_line(&v.to_string()) { ctx.apply(e); }
+        assert!(crate::chats::exhausted(&st, &account.id));
+        // Its stored balance is kept across a restart, so the limit isn't forgotten.
+        assert_eq!(events::forget_device_usage(&st.store.conn()).unwrap(), 0);
+        crate::chats::set_limit(&st, &st.sink(), &account.id, false, None);
         assert!(crate::chats::exhausted(&st, &account.id));
     }
 
