@@ -1,0 +1,494 @@
+{
+  "schema": "council-pilot-adversarial-evidence/1",
+  "task": "T436",
+  "observation_only": true,
+  "authorizes": {
+    "ci_change": false,
+    "approval": false,
+    "skip": false,
+    "reuse_activation": false
+  },
+  "repository": "Indenex-Studio/council",
+  "base_revision": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
+  "owned_files": [
+    "scripts/verification/council_pilot/test_adversarial.py",
+    "scripts/verification/council_pilot/evidence/adversarial.json"
+  ],
+  "suite": {
+    "path": "scripts/verification/council_pilot/test_adversarial.py",
+    "sha256": "e4230c246bfa17332e9acfa4835501246424b283148d802e6ba4eeacca94c03d",
+    "python": "3.13",
+    "dependencies": "standard library only; git on PATH for `git ls-files`",
+    "network": "none"
+  },
+  "exit_codes": {
+    "0": "every case ran and held",
+    "1": "a case failed",
+    "2": "nothing failed, some cases pending"
+  },
+  "runs": [
+    {
+      "name": "own branch (sibling modules absent)",
+      "tree": "base_revision plus the two owned files",
+      "command": [
+        "python3",
+        "scripts/verification/council_pilot/test_adversarial.py"
+      ],
+      "dir": "repository root",
+      "exit_code": 2,
+      "tests_run": 34,
+      "passed": 3,
+      "failed": 0,
+      "pending": 31,
+      "subtest_cases_run": 8,
+      "failed_cases": 0,
+      "verdict": "pending",
+      "passed_by_class": {
+        "Traceability": 3
+      },
+      "pending_by_class": {
+        "ComparisonAdversarial": 9,
+        "EvidenceAdversarial": 10,
+        "InputsAdversarial": 12
+      },
+      "pending_reasons": [
+        "PENDING: council_pilot/comparison.py is not present at this revision",
+        "PENDING: council_pilot/evidence.py is not present at this revision",
+        "PENDING: council_pilot/inputs.py is not present at this revision"
+      ],
+      "modules_present": {
+        "comparison": false,
+        "evidence": false,
+        "inputs": false
+      },
+      "note": "Missing modules are pending, never pass. Only the always-on traceability checks ran."
+    },
+    {
+      "name": "own branch, unittest form",
+      "command": [
+        "python3",
+        "-m",
+        "unittest",
+        "test_adversarial"
+      ],
+      "dir": "scripts/verification/council_pilot",
+      "exit_code": 0,
+      "tests_run": 34,
+      "skipped": 31,
+      "note": "unittest prints 'OK (skipped=31)' and exits 0 for pending cases; use the direct command for a verdict."
+    },
+    {
+      "name": "real sibling modules, combined out of tree",
+      "tree": "`git archive` of base_revision, plus this suite, plus one file from each sibling branch; assembled in a temporary folder, committed to a throwaway local repository, not pushed or merged",
+      "sources": [
+        {
+          "file": "scripts/verification/council_pilot/inputs.py",
+          "branch": "claude/council-t435-council-pilot-inputs-and-dependency-inva",
+          "commit": "c89890ae8b36f791f0703495373886db0b826fc2",
+          "sha256": "659117bd721ead19bc3eb9f9f5b0de0db4bb84c2761d800adfe0d899931d6a8f"
+        },
+        {
+          "file": "scripts/verification/council_pilot/evidence.py",
+          "branch": "claude/council-t434-council-pilot-evidence-and-independent-a",
+          "commit": "49c61a1d003fb72b5dcfe58df4f5e1ad1ac0d1d6",
+          "sha256": "6076e3143f1163327bfea3903b03bad99f37ff6cc0aa3152d6f75c76095f0fd9"
+        },
+        {
+          "file": "scripts/verification/council_pilot/comparison.py",
+          "branch": "claude/council-t433-council-pilot-comparison-and-timing-pari",
+          "commit": "a3f01f58fda727c30c02e29e779e2de1b63ed655",
+          "sha256": "30ea3524b0301eefff7dd2608dfa17200a1c831486ccf2048f311e7927f113c3"
+        }
+      ],
+      "command": [
+        "python3",
+        "scripts/verification/council_pilot/test_adversarial.py"
+      ],
+      "dir": "root of the temporary tree",
+      "exit_code": 0,
+      "tests_run": 34,
+      "passed": 34,
+      "failed": 0,
+      "pending": 0,
+      "subtest_cases_run": 793,
+      "failed_cases": 0,
+      "verdict": "pass",
+      "passed_by_class": {
+        "ComparisonAdversarial": 9,
+        "EvidenceAdversarial": 10,
+        "InputsAdversarial": 12,
+        "Traceability": 3
+      },
+      "pending_by_class": {},
+      "pending_reasons": [],
+      "modules_present": {
+        "comparison": true,
+        "evidence": true,
+        "inputs": true
+      },
+      "note": "All three modules held against every case. The sibling commits are the branch tips at the time of the run; later commits are not covered."
+    }
+  ],
+  "suite_self_check": {
+    "purpose": "Show that the suite can fail. Throwaway implementations were written in a temporary folder, one conforming and the rest each with one deliberate fault, and swapped in for the sibling module. None is committed, and none is used to judge the real modules.",
+    "command": [
+      "python3",
+      "scripts/verification/council_pilot/test_adversarial.py"
+    ],
+    "conforming": {
+      "exit_code": 0,
+      "verdict": "pass",
+      "passed": 34,
+      "subtest_cases_run": 789
+    },
+    "faulty_total": 23,
+    "faulty_failed": 21,
+    "faulty_pending": 1,
+    "faulty_passed": 1,
+    "faulty": {
+      "comparison_m_always": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "ComparisonAdversarial.test_a_false_pass_cannot_be_outvoted_or_hidden",
+          "ComparisonAdversarial.test_reuse_must_be_exercised_and_be_a_pass",
+          "ComparisonAdversarial.test_status_disagreement",
+          "ComparisonAdversarial.test_the_call_is_pure",
+          "ComparisonAdversarial.test_timings_are_inclusive_and_must_be_sane"
+        ],
+        "failed_cases": 19,
+        "pending": 0
+      },
+      "comparison_m_authority": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "ComparisonAdversarial.test_observation_only"
+        ],
+        "failed_cases": 1,
+        "pending": 0
+      },
+      "comparison_m_empty": {
+        "exit_code": 0,
+        "verdict": "pass",
+        "failed_tests": [],
+        "failed_cases": 0,
+        "pending": 0
+      },
+      "comparison_m_falsepass": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "ComparisonAdversarial.test_a_false_pass_cannot_be_outvoted_or_hidden",
+          "ComparisonAdversarial.test_status_disagreement"
+        ],
+        "failed_cases": 2,
+        "pending": 0
+      },
+      "comparison_m_majority": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "ComparisonAdversarial.test_a_false_pass_cannot_be_outvoted_or_hidden"
+        ],
+        "failed_cases": 1,
+        "pending": 0
+      },
+      "comparison_m_notiming": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "ComparisonAdversarial.test_timings_are_inclusive_and_must_be_sane"
+        ],
+        "failed_cases": 6,
+        "pending": 0
+      },
+      "comparison_m_nowarm": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "ComparisonAdversarial.test_reuse_must_be_exercised_and_be_a_pass"
+        ],
+        "failed_cases": 1,
+        "pending": 0
+      },
+      "comparison_m_othershape": {
+        "exit_code": 2,
+        "verdict": "pending",
+        "failed_tests": [],
+        "failed_cases": 0,
+        "pending": 8
+      },
+      "comparison_m_slow": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "ComparisonAdversarial.test_timings_are_inclusive_and_must_be_sane"
+        ],
+        "failed_cases": 3,
+        "pending": 0
+      },
+      "evidence_m_cmdjoin": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "EvidenceAdversarial.test_the_argument_list_binds_exactly"
+        ],
+        "failed_cases": 1,
+        "pending": 0
+      },
+      "evidence_m_future": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "EvidenceAdversarial.test_time_window"
+        ],
+        "failed_cases": 1,
+        "pending": 0
+      },
+      "evidence_m_noenv": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "EvidenceAdversarial.test_corrupted_proof",
+          "EvidenceAdversarial.test_every_identity_field_binds",
+          "EvidenceAdversarial.test_replay_across_environments",
+          "EvidenceAdversarial.test_the_call_is_pure"
+        ],
+        "failed_cases": 15,
+        "pending": 0
+      },
+      "evidence_m_noexpiry": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "EvidenceAdversarial.test_time_window"
+        ],
+        "failed_cases": 1,
+        "pending": 0
+      },
+      "evidence_m_novalidate": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "EvidenceAdversarial.test_corrupted_proof",
+          "EvidenceAdversarial.test_the_argument_list_binds_exactly"
+        ],
+        "failed_cases": 60,
+        "pending": 0
+      },
+      "evidence_m_rejectall": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "EvidenceAdversarial.test_corrupted_proof",
+          "EvidenceAdversarial.test_every_identity_field_binds",
+          "EvidenceAdversarial.test_no_record_is_no_proof",
+          "EvidenceAdversarial.test_only_a_pass_counts",
+          "EvidenceAdversarial.test_positive_controls",
+          "EvidenceAdversarial.test_replay_across_environments",
+          "EvidenceAdversarial.test_self_approval",
+          "EvidenceAdversarial.test_the_argument_list_binds_exactly",
+          "EvidenceAdversarial.test_the_call_is_pure",
+          "EvidenceAdversarial.test_time_window"
+        ],
+        "failed_cases": 10,
+        "pending": 0
+      },
+      "evidence_m_selfapprove": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "EvidenceAdversarial.test_self_approval"
+        ],
+        "failed_cases": 2,
+        "pending": 0
+      },
+      "evidence_m_status": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "EvidenceAdversarial.test_only_a_pass_counts"
+        ],
+        "failed_cases": 5,
+        "pending": 0
+      },
+      "inputs_m_exists": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "InputsAdversarial.test_ambiguous_paths_fail_closed",
+          "InputsAdversarial.test_deleted_inputs_still_count",
+          "InputsAdversarial.test_path_spellings_cannot_dodge_rust"
+        ],
+        "failed_cases": 23,
+        "pending": 0
+      },
+      "inputs_m_noinclude": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "InputsAdversarial.test_deleted_inputs_still_count",
+          "InputsAdversarial.test_indirect_inputs_embedded_by_rust"
+        ],
+        "failed_cases": 9,
+        "pending": 0
+      },
+      "inputs_m_nonorm": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "InputsAdversarial.test_ambiguous_paths_fail_closed",
+          "InputsAdversarial.test_path_spellings_cannot_dodge_rust"
+        ],
+        "failed_cases": 2,
+        "pending": 0
+      },
+      "inputs_m_nosnapshot": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "InputsAdversarial.test_indirect_inputs_imported_by_the_front_end"
+        ],
+        "failed_cases": 3,
+        "pending": 0
+      },
+      "inputs_m_notoolchain": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "InputsAdversarial.test_deleted_inputs_still_count"
+        ],
+        "failed_cases": 1,
+        "pending": 0
+      },
+      "inputs_m_unknown_empty": {
+        "exit_code": 1,
+        "verdict": "fail",
+        "failed_tests": [
+          "InputsAdversarial.test_ambiguous_paths_fail_closed"
+        ],
+        "failed_cases": 6,
+        "pending": 0
+      }
+    },
+    "notes": {
+      "comparison_m_empty": "Passes because it is equivalent: accepting an empty list still cannot qualify without a reused pair.",
+      "comparison_m_othershape": "A module with a different row shape is reported pending, not passed.",
+      "evidence_m_rejectall": "A module that refuses everything fails the positive controls."
+    }
+  },
+  "stress_coverage": {
+    "actual repo indirect paths": [
+      "InputsAdversarial.test_indirect_inputs_embedded_by_rust (every include_str!/include_bytes! target found by scanning src-tauri: docs/samples/*.jsonl, scripts/orchestration-bench/baseline.json, optimization snapshots, node_modules/mermaid via the lockfile)",
+      "InputsAdversarial.test_indirect_inputs_imported_by_the_front_end (imports and import.meta.glob that leave src/)",
+      "InputsAdversarial.test_shared_inputs_reach_every_consumer",
+      "InputsAdversarial.test_every_tracked_source_file_reaches_its_own_check"
+    ],
+    "deleted inputs": [
+      "InputsAdversarial.test_deleted_inputs_still_count"
+    ],
+    "omitted changed paths": [
+      "InputsAdversarial.test_omitted_changed_paths_cannot_hide_behind_harmless_ones",
+      "InputsAdversarial.test_the_whole_tree_at_once"
+    ],
+    "ambiguity": [
+      "InputsAdversarial.test_ambiguous_paths_fail_closed",
+      "InputsAdversarial.test_path_spellings_cannot_dodge_rust",
+      "InputsAdversarial.test_malformed_requests_fail_closed"
+    ],
+    "corrupted proof": [
+      "EvidenceAdversarial.test_corrupted_proof",
+      "EvidenceAdversarial.test_only_a_pass_counts",
+      "EvidenceAdversarial.test_the_argument_list_binds_exactly",
+      "EvidenceAdversarial.test_time_window",
+      "ComparisonAdversarial.test_damaged_containers_never_read_as_agreement",
+      "ComparisonAdversarial.test_unknown_or_missing_statuses",
+      "ComparisonAdversarial.test_timings_are_inclusive_and_must_be_sane"
+    ],
+    "replay across environments": [
+      "EvidenceAdversarial.test_replay_across_environments",
+      "EvidenceAdversarial.test_every_identity_field_binds"
+    ],
+    "self-approval": [
+      "EvidenceAdversarial.test_self_approval"
+    ],
+    "paired statuses and inclusive timings": [
+      "ComparisonAdversarial.test_status_disagreement",
+      "ComparisonAdversarial.test_a_false_pass_cannot_be_outvoted_or_hidden",
+      "ComparisonAdversarial.test_reuse_must_be_exercised_and_be_a_pass",
+      "ComparisonAdversarial.test_observation_only"
+    ],
+    "positive controls": [
+      "InputsAdversarial.test_positive_controls",
+      "EvidenceAdversarial.test_positive_controls",
+      "ComparisonAdversarial.test_positive_control",
+      "and a control call at the start of every negative test"
+    ]
+  },
+  "traceability": {
+    "recipe:rust": {
+      "check": [
+        "cargo",
+        "test",
+        "--lib"
+      ],
+      "dir": "src-tauri",
+      "source": ".github/workflows/main.yml (job test)"
+    },
+    "recipe:frontend": {
+      "check": [
+        "npm",
+        "test"
+      ],
+      "source": "package.json scripts.test (vitest run)"
+    },
+    "recipe:types": {
+      "check": [
+        "npm",
+        "run",
+        "check"
+      ],
+      "source": "package.json scripts.check (svelte-check)"
+    },
+    "recipe:environment": {
+      "check": [
+        "python3",
+        "-m",
+        "unittest"
+      ],
+      "dir": "scripts/verification/environment",
+      "source": ".github/actions/setup/action.yml and scripts/verification/environment"
+    },
+    "evidence identity": {
+      "source": "src-tauri/src/verify/mod.rs (key, KEY_VERSION)",
+      "existing_tests": [
+        "keys_bind_tree_folder_command_and_toolchain",
+        "failures_are_never_reused",
+        "any_change_to_the_files_is_a_new_tree",
+        "runs_left_by_an_earlier_start_are_interrupted_and_never_reused",
+        "another_project_with_the_same_files_never_shares_a_run_or_result",
+        "commands_parse_without_a_shell"
+      ]
+    },
+    "reviewer and reuse rules": {
+      "source": "docs/verification.md"
+    },
+    "checked_by": "Traceability.test_cited_sources_exist_and_name_the_check, on every run"
+  },
+  "observations_on_real_modules": [
+    "inputs.affected returns no recipe for docs/verification.md and README.md, and all four for an empty list, for .github/workflows/*.yml, scripts/release.sh and paths with different letter case.",
+    "inputs.affected(['src-tauri/src/settings.rs']) is ['rust'] only. Rust types mirrored by hand in src/lib/api.svelte.ts have no automated cross-check in the repository, so no recipe can catch a mismatch; this is a gap in the existing checks, not in the module.",
+    "evidence.reusable is False at now_ms == expires_ms and True at now_ms == completed_ms; it refuses tuples as command, float times and records with extra keys.",
+    "comparison.assess qualifies pairs with equal timings (candidate_ms == baseline_ms) and never sets authorizes_activation."
+  ],
+  "limitations": [
+    "On this branch alone the three modules are absent, so 31 of 34 tests are pending. The pass above was observed on a temporary combination of four branches and must be repeated once they are integrated.",
+    "Black-box only: the modules' own files and tests were not reviewed line by line. Only the comparison row shape was taken from that module's docstring, because the brief did not fix it.",
+    "Exact boundaries the brief leaves open are not asserted: now_ms == expires_ms, equal timings, and whether an empty path list means nothing or everything.",
+    "The required recipes for shared files (lockfiles, config files, .github/actions/setup) are this suite's reading of what each real check consumes. Over-selection is always accepted; precision is not measured.",
+    "The repo scan is regex based: it finds literal include_str!/include_bytes! and relative imports, not paths built at run time or read by build scripts.",
+    "No Rust or front-end file changed, so `cargo test --lib`, `npm test` and `npm run check` were not run.",
+    "The suite proves properties on the listed fixtures only; passing it is not approval and grants no skip or reuse authority."
+  ]
+}
