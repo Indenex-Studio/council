@@ -33,6 +33,9 @@ failures:
 test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
 error: test failed, to rerun pass `--lib`
 """
+FAILED_AFTER_TWO = FAILED.replace("1 passed; 1 failed", "2 passed; 1 failed")
+HISTORICAL_FAILED = ("test tests::negative_is_zero ... FAILED\n"
+                     "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out\n")
 OFFLINE = ("error: no matching package named `anyhow` found\nlocation searched: crates.io index\n"
            "note: offline mode (via `--frozen`) can sometimes cause surprising resolution failures\n")
 SYSTEM_LIBRARY = ("error: failed to run custom build command for `glib-sys v0.19.0`\n"
@@ -177,6 +180,57 @@ class Probe(unittest.TestCase):
             self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
 
 
+class MissingDependencyProbe(unittest.TestCase):
+    GOOD = {"outcome": rc.ENVIRONMENT, "reason": "offline_dependency_unavailable",
+            "exit_code": 101,
+            "diagnostics": [f"error: no matching package named `{rc.ABSENT_CRATE}` found"]}
+
+    def test_only_the_offline_refusal_of_the_absent_crate_counts(self):
+        self.assertTrue(rc.missing_dependency_detected(self.GOOD))
+        for change in ({"reason": "tool_not_runnable", "exit_code": None,
+                        "diagnostics": [rc.MISSING_CARGO]},
+                       {"reason": "tool_not_runnable", "exit_code": 127, "diagnostics": []},
+                       {"reason": "system_library_missing"},
+                       {"reason": "toolchain_unavailable"},
+                       {"reason": "lockfile_out_of_date"},
+                       {"diagnostics": ["error: no matching package named `anyhow` found"]},
+                       {"outcome": rc.BLOCKED, "reason": "setup_failed"},
+                       {"outcome": rc.TEST_FAILURE}, {"outcome": rc.INDETERMINATE},
+                       {"exit_code": 0}):
+            self.assertFalse(rc.missing_dependency_detected(dict(self.GOOD, **change)), change)
+        self.assertFalse(rc.missing_dependency_detected({}))
+
+    @unittest.skipUnless(shutil.which("git"), "git is needed")
+    def test_a_launch_failure_in_the_probe_makes_the_fixture_unexpected(self):
+        # Every earlier case behaves; only the final cargo run cannot start.
+        scratch = Path(tempfile.mkdtemp(prefix="council-pilot-test-")).resolve()
+        self.addCleanup(shutil.rmtree, scratch, True)
+        real = rc.Session.case
+
+        def case(session, name, commit, prepare=None, test_filter=None):
+            canned = {"reference": (0, OK), "injected": (101, FAILED_AFTER_TWO),
+                      "historical": (101, HISTORICAL_FAILED)}
+            code, output = canned.get(name, (None, ""))
+            result = rc.classify(code, output, launch_error=None if name in canned else "OSError")
+            record = dict(result, case=name, commit=commit, diagnostics=rc.diagnostics(output))
+            record["_passed_tests"] = record.pop("passed_tests") + ["tests::negative_is_zero"]
+            session.cases.append(record)
+            checkout = session.scratch / name
+            if name == "reference":
+                rc.isolated_checkout(session.plan.repo, commit, checkout)
+            return record, checkout
+        rc.Session.case = case
+        self.addCleanup(setattr, rc.Session, "case", real)
+        report = rc.observe_fixture(scratch, {"PATH": os.environ["PATH"]})
+        cases = {item["case"]: item for item in report["cases"]}
+        self.assertTrue(cases["injected"]["detected"])
+        self.assertTrue(cases["historical"]["detected"])
+        self.assertEqual(cases["missing_dependency"]["reason"], "tool_not_runnable")
+        self.assertFalse(cases["missing_dependency"]["detected"])
+        self.assertEqual(report["status"], "unexpected")
+        self.assertEqual(rc.EXIT[report["status"]], 1)
+
+
 class Text(unittest.TestCase):
     def test_sanitize_removes_machine_paths_everywhere(self):
         value = {"a": ["/tmp/x/s/ref/src", "/home/u/.cargo"], "b": {"c": "at /tmp/x/s"}, "n": 3}
@@ -230,6 +284,48 @@ class Checkout(unittest.TestCase):
         self.assertEqual(
             rc.git(["status", "--porcelain", "--untracked-files=all"], self.root / "repo"), before)
         self.assertEqual(rc.git(["worktree", "list"], self.root / "repo").count("\n"), 0)
+
+    def test_caller_git_variables_cannot_redirect_git_at_the_source(self):
+        env = rc.git_env({"PATH": "/bin", "GIT_DIR": "/x/.git", "GIT_WORK_TREE": "/x",
+                          "GIT_INDEX_FILE": "/x/i", "GIT_OBJECT_DIRECTORY": "/x/o",
+                          "GIT_CONFIG_GLOBAL": "/x/c", "GIT_CEILING_DIRECTORIES": "/"})
+        self.assertEqual(env, {"PATH": "/bin", "GIT_TERMINAL_PROMPT": "0",
+                               "GIT_OPTIONAL_LOCKS": "0"})
+        # The caller's shell points git at the source repository, as inside a hook.
+        repo = self.root / "repo"
+        parent = rc.git(["rev-parse", "HEAD^"], repo)
+        snapshot = lambda: (rc.git(["rev-parse", "HEAD"], repo),
+                            rc.git(["symbolic-ref", "HEAD"], repo),
+                            rc.git(["status", "--porcelain", "--untracked-files=all"], repo),
+                            (repo / "src/lib.rs").read_text(),
+                            sorted(p.name for p in repo.iterdir()))
+        before = snapshot()
+        hostile = {"GIT_DIR": str(repo / ".git"), "GIT_WORK_TREE": str(repo),
+                   "GIT_INDEX_FILE": str(repo / ".git" / "index")}
+        saved = {name: os.environ.get(name) for name in hostile}
+        os.environ.update(hostile)
+        try:
+            # An older commit, so a misdirected checkout would visibly move the source.
+            checkout = self.root / "isolated"
+            head = rc.isolated_checkout(repo, parent, checkout)
+            rc.inject_failure(checkout, "src/lib.rs")
+            state = rc.clean_state(checkout, parent)
+            plan = rc.Plan("fixture", repo, self.commit, ".", "src/lib.rs", self.historical)
+            (self.root / "scratch").mkdir()
+            (self.root / "none").mkdir()
+            report = rc.observe(plan, self.root / "scratch", {"PATH": str(self.root / "none")})
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        self.assertEqual(head, parent)
+        self.assertTrue((checkout / ".git").is_dir())
+        self.assertEqual(state["worktree_clean"], False)   # the injection, seen in the clone
+        self.assertEqual(report["reference_clean_after"]["head_matches"], True)
+        self.assertEqual(report["reference_clean_after"]["worktree_clean"], True)
+        self.assertEqual(snapshot(), before)
 
     def test_historical_replay_edits_only_the_disposable_copy(self):
         plan = rc.Plan("fixture", self.root / "repo", self.commit, ".", "src/lib.rs",

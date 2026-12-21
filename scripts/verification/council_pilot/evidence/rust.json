@@ -83,7 +83,7 @@
       "exit_codes": [
         0
       ],
-      "result": "24 tests, 0 failures, 0 skipped (without the variable: 24 tests, 1 skipped)"
+      "result": "27 tests, 0 failures, 0 skipped (without the variable: 27 tests, 1 skipped)"
     },
     {
       "argv": [
@@ -118,6 +118,24 @@
         2
       ],
       "result": "status blocked; reference dependency_or_tool_failure / tool_not_runnable; diagnostics name the missing cargo; toolchain reported unavailable"
+    },
+    {
+      "argv": [
+        "python3",
+        "-IB",
+        "scripts/verification/council_pilot/rust_cases.py",
+        "council",
+        "--repo",
+        "<disposable source clone>"
+      ],
+      "env": {
+        "GIT_DIR": "<disposable source clone>/.git",
+        "GIT_WORK_TREE": "<disposable source clone>"
+      },
+      "exit_codes": [
+        2
+      ],
+      "result": "source clone HEAD and worktree status identical before and after; the regression test fails when the Git environment is not cleared"
     }
   ],
   "environment_observations": {
@@ -463,7 +481,8 @@
     "The historical replay supports a fix confined to one file whose tests sit in a trailing `#[cfg(test)] mod tests`; it runs only the named regression test, at the fix commit rather than the pinned commit.",
     "The fixture proves the helper's mechanics with real cargo, not anything about Council's tests.",
     "Ignored (real-CLI) tests are never requested. The helper is opt-in and observation-only: not in CI, no approval or skip authority, no production Rust or workflow changes.",
-    "The cargo and rustc version probes run with the same restricted environment as the builds (allowlist, CARGO_NET_OFFLINE=true, RUSTUP_AUTO_INSTALL=0)."
+    "The cargo and rustc version probes run with the same restricted environment as the builds (allowlist, CARGO_NET_OFFLINE=true, RUSTUP_AUTO_INSTALL=0).",
+    "Every git command runs without the caller's GIT_* variables. The fixture's missing-dependency probe counts only cargo's own offline refusal of the absent crate; a tool or launch failure there makes the fixture run unexpected (exit 1)."
   ],
   "real_run_prerequisites": {
     "recorded": "2026-12-21",

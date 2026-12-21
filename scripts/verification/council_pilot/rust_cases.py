@@ -227,8 +227,20 @@ def run(argv, cwd, env=None, timeout=None):
         return process.returncode, output, True, None
 
 
+def git_env(environ=None):
+    """The caller's environment without any GIT_* variable.
+
+    GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and the like would point git at the caller's
+    repository instead of the folder each command is run in.
+    """
+    environ = os.environ if environ is None else environ
+    env = {name: value for name, value in environ.items() if not name.startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    return env
+
+
 def git(args, cwd):
-    code, output, _, error = run(["git", *args], cwd)
+    code, output, _, error = run(["git", *args], cwd, git_env())
     if error or code != 0:
         raise RuntimeError(f"git {args[0]} failed: {error or output.strip()[:300]}")
     return output.strip()
@@ -502,6 +514,14 @@ def require_absent_dependency(checkout):
         f'checksum = "{"0" * 64}"\n')
 
 
+def missing_dependency_detected(record):
+    """Only cargo itself refusing the absent crate offline counts, not any other failure."""
+    return (record.get("outcome") == ENVIRONMENT
+            and record.get("reason") == "offline_dependency_unavailable"
+            and isinstance(record.get("exit_code"), int) and record["exit_code"] != 0
+            and any(ABSENT_CRATE in line for line in record.get("diagnostics", [])))
+
+
 def observe_fixture(scratch, environ=None):
     scratch = Path(scratch)
     environ = dict(os.environ if environ is None else environ)
@@ -515,7 +535,7 @@ def observe_fixture(scratch, environ=None):
 
     def missing_dependency(session):
         record, _ = session.case("missing_dependency", commit, require_absent_dependency)
-        record["detected"] = record["outcome"] == ENVIRONMENT
+        record["detected"] = missing_dependency_detected(record)
 
     report = observe(plan, scratch, environ, missing_dependency)
     probe = report["cases"][-1]
