@@ -34,7 +34,9 @@ ROW_KEYS = ("case", "revision", "recipe", "baseline_status", "candidate_status",
 FACT_KEYS = ("recipe", "revision", "tree", "toolchain", "environment", "command",
              "policy", "producer", "reviewer", "run_id")
 COMPONENTS = (("inputs", "affected"), ("evidence", "reusable"), ("comparison", "assess"))
-CASES = ("cold", "repeat", "unrelated_change", "dirty", "expired", "fail")
+CASES = ("cold", "repeat", "unrelated_change", "relevant", "dirty", "expired", "fail")
+SIMULATED = ("SIMULATED producer placeholder (not an identity)",
+             "SIMULATED reviewer placeholder (not an identity)")
 LANES = ("baseline", "candidate")
 
 # The checks. `needs` names things that must already be present; nothing is ever installed.
@@ -80,6 +82,16 @@ FAILURES = {
 }
 UNRELATED = ("docs/council-pilot-probe.md", "create", "Disposable council pilot probe.\n")
 
+# Harmless changes to a recipe's own inputs: the candidate must run that recipe again.
+RELEVANT = {
+    "rust": ("src-tauri/src/lib.rs", "append", "\n// council pilot harmless probe\n"),
+    "frontend": ("src/lib/councilPilotHarmless.test.ts", "create",
+                 "import { expect, test } from \"vitest\";\n\n"
+                 "test(\"council pilot harmless probe\", () => {\n  expect(1).toBe(1);\n});\n"),
+    "types": ("src/lib/councilPilotHarmless.ts", "create", "export const councilPilotHarmless: number = 1;\n"),
+    "environment": ("scripts/verification/environment/README.md", "append", "\nCouncil pilot harmless probe.\n"),
+}
+
 FIXED_ENV = {"CARGO_NET_OFFLINE": "true", "npm_config_offline": "true",
              "npm_config_update_notifier": "false", "npm_config_fund": "false",
              "NO_COLOR": "1", "LANG": "C.UTF-8"}
@@ -97,9 +109,18 @@ LIMITATIONS = [
     "Evidence lives in memory for one run id and one trial; it is never read from or written to the "
     "tested repository.",
     "Each row's candidate_ms carries the whole shared selection cost (clean check, diff, affected), "
-    "so sums over rows overstate candidate time. Workspace checkout is excluded from both sides.",
+    "so sums over rows overstate candidate time. Workspace checkout is excluded from row times; "
+    "the pairs list has whole-lane and whole-pair wall times with checkout and every overhead.",
+    "A lane's wall time includes the harness's own tree checks, and for the baseline the making of "
+    "records, which a plain full run would not pay.",
     "Baseline and candidate run in separate clones with separate Cargo target folders, one after "
-    "the other, alternating who goes first; the operating system's file cache is shared.",
+    "the other, alternating who goes first (the reference always goes first in the expired case); "
+    "the operating system's file cache is shared.",
+    "When nothing changed since the pinned commit the driver treats no recipe as affected without "
+    "asking inputs.affected, which answers every recipe for an empty list. Reuse then rests on "
+    "the identical revision and tree plus the evidence check.",
+    "comparison.assess requires warm pairs in every case, so cases that must run everything "
+    "(cold, dirty, expired, deliberate failures) keep a run from qualifying by its rules.",
     "Toolchain identity is version output only, plus the installed package lock for npm recipes; "
     "binaries, system libraries and global Cargo caches are not hashed.",
     "Timings are single wall-clock samples on a shared machine.",
@@ -186,7 +207,7 @@ class Pilot:
     def __init__(self, repo, revision, work, *, recipes=None, table=None, failures=None,
                  unrelated=UNRELATED, modules_dir=HERE, producer=None, reviewer=None,
                  node_modules=None, ttl_ms=3_600_000, trials=1, repeats=2, cases=CASES,
-                 clock=None, source_label="unspecified"):
+                 clock=None, source_label="unspecified", relevant=None, simulate_identities=False):
         self.repo, self.work = Path(repo).resolve(), Path(work).resolve()
         self.revision_arg = revision
         self.table = copy.deepcopy(table if table is not None else RECIPES)
@@ -194,7 +215,15 @@ class Pilot:
         self.unrelated = unrelated
         self.recipes = list(recipes) if recipes else list(self.table)
         self.modules_dir = Path(modules_dir)
-        self.producer, self.reviewer = producer, reviewer
+        self.relevant = RELEVANT if relevant is None else relevant
+        self.simulated = bool(simulate_identities)
+        if self.simulated and (producer is not None or reviewer is not None):
+            raise SetupError("a simulation takes no producer or reviewer")
+        self.producer, self.reviewer = SIMULATED if self.simulated else (producer, reviewer)
+        self.identity_basis = ("simulated" if self.simulated else
+                               "operator_supplied_unauthenticated" if identities_ok(producer, reviewer)
+                               else "none")
+        self.pairs, self.started = [], time.perf_counter_ns()
         self.node_modules = Path(node_modules).resolve() if node_modules else None
         self.ttl_ms, self.trials, self.repeats = ttl_ms, trials, repeats
         self.cases = tuple(cases)
@@ -440,13 +469,19 @@ class Pilot:
             paths = [p for p in listed.split("\0") if p]
         except Uncertain as problem:
             forced.append(f"uncertain:{problem}")
-        if not forced:
+        basis = None
+        if not forced and not paths:
+            if head == self.base:  # the pinned commit itself, clean: there is no change to select on
+                affected, basis = set(), "identical_tree"
+            else:
+                forced.append("uncertain:empty_diff")
+        elif not forced:
             try:
                 answer = self.components["inputs"](list(paths))
                 if type(answer) not in (set, frozenset) or not all(
                         isinstance(x, str) and x in self.table for x in answer):
                     raise ValueError
-                affected = set(answer)
+                affected, basis = set(answer), "inputs"
             except Exception:
                 forced.append("uncertain:affected")
         shared_ms = (time.perf_counter_ns() - start) / 1e6
@@ -499,7 +534,7 @@ class Pilot:
             result["selection_ms"] = round(shared_ms + own_ms[recipe])
             result["ms"] += result["selection_ms"]
         return {"results": results, "forced": sorted(set(forced)),
-                "affected": sorted(affected) if affected is not None else None,
+                "affected": sorted(affected) if affected is not None else None, "selection_basis": basis,
                 "changed_paths": len(paths) if paths is not None else None}
 
     # ---- cases ----------------------------------------------------------
@@ -510,7 +545,11 @@ class Pilot:
             out.append(("cold", None))
         if "repeat" in self.cases:
             out += [("repeat", None)] * self.repeats
-        for name in ("unrelated_change", "dirty", "expired"):
+        if "unrelated_change" in self.cases:
+            out.append(("unrelated_change", None))
+        if "relevant" in self.cases:
+            out += [(f"relevant_{r}", None) for r in self.recipes if r in self.relevant]
+        for name in ("dirty", "expired"):
             if name in self.cases:
                 out.append((name, None))
         if "fail" in self.cases:
@@ -523,12 +562,28 @@ class Pilot:
         view = made if case == "expired" else store
         if case == "expired":
             ttl_ms = 0
-        order = LANES if (case == "expired" or number % 2 == 0) else LANES[::-1]
-        info = {"trial": trial, "case": case, "first_lane": order[0], "dirty": dirty,
-                "deliberate_failure": target}
+        order = LANES if (case == "expired" or (number + trial) % 2 == 1) else LANES[::-1]
+        # comparison.assess groups trials by case: the cold and repeated runs of the unchanged
+        # pinned commit are one case, told apart by "phase".
+        label = "unchanged" if case in ("cold", "repeat") else case
+        info = {"pair": len(self.pairs), "trial": trial, "case": label, "phase": case,
+                "first_lane": order[0], "dirty": dirty, "deliberate_failure": target}
+        timing = {"pair": len(self.pairs), "trial": trial, "case": label, "phase": case, "first_lane": order[0],
+                  "prepare_ms": None, "baseline_lane_ms": None, "candidate_lane_ms": None}
+        self.pairs.append(timing)
+        began = mark = time.perf_counter_ns()
+
+        def lap(key):
+            nonlocal mark
+            now = time.perf_counter_ns()
+            timing[key], mark = round((now - mark) / 1e6), now
+            timing["pair_wall_ms"] = round((now - began) / 1e6)
+
         try:
             if case == "unrelated_change":
                 head = self.fixture(case, self.unrelated)
+            elif case.startswith("relevant_"):
+                head = self.fixture(case, self.relevant[case[len("relevant_"):]])
             elif target:
                 head = self.fixture(case, self.failures[target])
             trees = set()
@@ -544,14 +599,17 @@ class Pilot:
             if len(trees) != 1 or (not dirty and trees != {self.git("baseline", "rev-parse", "HEAD^{tree}")}):
                 raise Uncertain("source_mismatch")
             tree = trees.pop()
+            lap("prepare_ms")
             for lane in order:
                 if lane == "baseline":
                     base = self.baseline(tree, head == self.base and not dirty, ttl_ms, made)
                 else:
                     cand = self.candidate(tree, dirty, ttl_ms, view)
+                lap(f"{lane}_lane_ms")
         except Uncertain as problem:
+            lap("failed_after_ms")
             for recipe in self.recipes:
-                self.emit(case, head, recipe, None, None, {**info, "reason": f"uncertain:{problem}"})
+                self.emit(label, head, recipe, None, None, {**info, "reason": f"uncertain:{problem}"})
             return
         if case in ("cold", "repeat"):
             for recipe in self.recipes:
@@ -559,8 +617,9 @@ class Pilot:
                 if record is not None:
                     store.put(record)
         for recipe in self.recipes:
-            self.emit(case, head, recipe, base[recipe], cand["results"][recipe],
+            self.emit(label, head, recipe, base[recipe], cand["results"][recipe],
                       {**info, "tree": tree, "forced": cand["forced"], "affected": cand["affected"],
+                       "selection_basis": cand["selection_basis"],
                        "changed_paths": cand["changed_paths"]})
 
     def emit(self, case, head, recipe, base, cand, info):
@@ -580,14 +639,13 @@ class Pilot:
 
     def run(self) -> dict:
         self.setup()
-        number = 0
+        self.setup_ms = round((time.perf_counter_ns() - self.started) / 1e6)
         for trial in range(1, self.trials + 1):
             store = TrustedStore()  # every trial starts with no evidence
             shutil.rmtree(self.work / "target", ignore_errors=True)
             (self.work / "target").mkdir()
-            for case, target in self.plan():
+            for number, (case, target) in enumerate(self.plan()):
                 self.pair(trial, case, target, store, number)
-                number += 1
         return self.report()
 
     def report(self) -> dict:
@@ -633,8 +691,39 @@ class Pilot:
         if any(not f["baseline_detected"] for f in failures):
             incomplete.add("deliberate_failure_not_detected_by_reference")
         notes = []
-        if not identities_ok(self.producer, self.reviewer):
+        if self.simulated:
+            notes.append("SIMULATION: placeholder identities stood in for a real producer and reviewer; "
+                         "these results are excluded from qualification")
+        elif self.identity_basis == "none":
             notes.append("no two distinct producer and reviewer identities were supplied, so reuse was never allowed")
+        full = set(self.recipes) == set(RECIPES) and set(self.cases) == set(CASES)
+        blocked = []
+        if self.simulated:
+            blocked.append("simulated_identities")
+        if self.identity_basis == "none":
+            blocked.append("no_independent_identities")
+        if not full:
+            blocked.append("limited_scope")
+        if incomplete:
+            blocked.append("incomplete")
+        qualification = {"authorizes_activation": False, "eligible": not blocked, "blocked_by": blocked,
+                         "qualifies": not blocked and assessment.get("qualifies") is True}
+        pairs = self.pairs
+
+        def total(key):
+            return sum(p.get(key) or 0 for p in pairs)
+
+        timing = {
+            "process_wall_ms": round((time.perf_counter_ns() - self.started) / 1e6),
+            "setup_ms": self.setup_ms, "pairs": len(pairs), "pair_wall_ms": total("pair_wall_ms"),
+            "prepare_ms": total("prepare_ms"), "baseline_lane_ms": total("baseline_lane_ms"),
+            "candidate_lane_ms": total("candidate_lane_ms"),
+            "first_lane": {lane: sum(p["first_lane"] == lane for p in pairs) for lane in LANES},
+            "unfavorable": {
+                "rows_candidate_slower": [i for i, r in enumerate(rows) if r["candidate_ms"] > r["baseline_ms"]],
+                "pairs_candidate_lane_slower": [p["pair"] for p in pairs if p["baseline_lane_ms"] is not None
+                                                and p["candidate_lane_ms"] is not None
+                                                and p["candidate_lane_ms"] > p["baseline_lane_ms"]]}}
         if not any(r["reused"] for r in rows):
             notes.append("no result was reused in this run")
         summary = {
@@ -643,17 +732,20 @@ class Pilot:
             "unknown_rows": unknown, "mismatched_rows": mismatches,
             "reused_rows": sum(r["reused"] for r in rows), "deliberate_failures": failures,
             "baseline_ms": sum(r["baseline_ms"] for r in rows),
-            "candidate_ms": sum(r["candidate_ms"] for r in rows), "notes": notes}
+            "candidate_ms": sum(r["candidate_ms"] for r in rows), "notes": notes, "timing": timing}
         report = {
-            "schema": SCHEMA, "observation_only": True, "run_id": self.run_id,
+            "schema": SCHEMA, "observation_only": True, "simulation": self.simulated,
+            "identity_basis": self.identity_basis, "qualification": qualification,
+            "scope": {"full": full, "recipes": self.recipes, "all_recipes": sorted(RECIPES)},
+            "pairs": pairs, "run_id": self.run_id,
             "source": {"label": self.source_label, "revision": self.base, "tree": self.base_tree},
             "harness": {"run_py_sha256": sha256_file(Path(__file__).resolve()),
                         "components_sha256": self.component_hashes, "policy": self.policy(self.ttl_ms),
                         "environment": self.environment},
             "parameters": {"recipes": self.recipes, "cases": list(self.cases), "trials": self.trials,
                            "repeats": self.repeats, "ttl_ms": self.ttl_ms,
-                           "producer_supplied": isinstance(self.producer, str),
-                           "reviewer_supplied": isinstance(self.reviewer, str),
+                           "producer_supplied": not self.simulated and isinstance(self.producer, str),
+                           "reviewer_supplied": not self.simulated and isinstance(self.reviewer, str),
                            "node_modules_supplied": self.node_modules is not None},
             "recipes": recipes, "rows": rows, "details": self.details, "summary": summary,
             "assessment": assessment, "limitations": LIMITATIONS}
@@ -685,7 +777,7 @@ def scrub(report: dict, paths) -> dict:
 
 def exit_code(report: dict) -> int:
     summary = report["summary"]
-    return 0 if summary["complete"] and not summary["mismatched_rows"] else 1
+    return 0 if summary["complete"] and not summary["mismatched_rows"] and not report["simulation"] else 1
 
 
 def main(argv=None) -> int:
@@ -700,6 +792,8 @@ def main(argv=None) -> int:
     parser.add_argument("--ttl-ms", type=int, default=3_600_000)
     parser.add_argument("--producer", help="who runs this harness (a real, trusted identity)")
     parser.add_argument("--reviewer", help="who independently reviews its evidence (a different real identity)")
+    parser.add_argument("--simulate-identities", action="store_true",
+                        help="SIMULATION: use placeholder identities to exercise reuse; never qualifies")
     parser.add_argument("--node-modules", help="an existing installed node_modules folder to link")
     parser.add_argument("--source-label", default="unspecified", help="public name of the source, for the report")
     parser.add_argument("--out", help="write the report here instead of standard output")
@@ -707,12 +801,14 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.trials < 1 or args.repeats < 0 or args.ttl_ms < 0:
         parser.error("trials must be at least 1; repeats and ttl-ms can't be negative")
+    if args.simulate_identities and (args.producer or args.reviewer):
+        parser.error("--simulate-identities takes no --producer or --reviewer")
     work = Path(tempfile.mkdtemp(prefix="council-pilot-", dir=args.work_parent))
     try:
         pilot = Pilot(args.repo, args.revision, work, recipes=args.recipes, cases=args.cases,
                       trials=args.trials, repeats=args.repeats, ttl_ms=args.ttl_ms,
                       producer=args.producer, reviewer=args.reviewer, node_modules=args.node_modules,
-                      source_label=args.source_label)
+                      source_label=args.source_label, simulate_identities=args.simulate_identities)
         report = pilot.run()
     except SetupError as problem:
         print(f"council pilot: {problem}", file=sys.stderr)
@@ -726,6 +822,8 @@ def main(argv=None) -> int:
     else:
         sys.stdout.write(text)
     summary = report["summary"]
+    if report["simulation"]:
+        print("council pilot: SIMULATION, excluded from qualification", file=sys.stderr)
     print(f"council pilot: {summary['rows']} rows, {summary['reused_rows']} reused, "
           f"{summary['unknown_rows']} unknown, {len(summary['mismatched_rows'])} mismatched, "
           f"{'complete' if summary['complete'] else 'incomplete'} (observation only)", file=sys.stderr)

@@ -29,6 +29,7 @@ TABLE = {"alpha": recipe("a"), "beta": recipe("b")}
 FAILURES = {"alpha": ("a/test_probe.py", "create", FAILING),
             "beta": ("b/test_b.py", "append", "\n\nclass P(unittest.TestCase):\n    def test_no(self):\n        self.fail('deliberate')\n")}
 UNRELATED = ("docs/probe.md", "create", "probe\n")
+RELEVANT = {"alpha": ("a/test_a.py", "append", "\n# harmless\n"), "beta": ("b/extra.py", "create", "X = 1\n")}
 
 INPUTS = """
 def affected(paths):
@@ -91,10 +92,11 @@ class PilotCase(unittest.TestCase):
         kw.setdefault("reviewer", "second-reviewer")
         kw.setdefault("table", TABLE)
         return run.Pilot(self.repo, kw.pop("revision", self.sha), folder / "work", failures=FAILURES,
-                         unrelated=UNRELATED, modules_dir=mods, **kw)
+                         unrelated=UNRELATED, relevant=RELEVANT, modules_dir=mods, **kw)
 
     def rows(self, report, case, recipe=None):
-        return [r for r in report["rows"] if r["case"] == case and recipe in (None, r["recipe"])]
+        return [r for r, d in zip(report["rows"], report["details"])
+                if d["phase"] == case and recipe in (None, r["recipe"])]
 
 
 class FullRun(PilotCase):
@@ -104,8 +106,8 @@ class FullRun(PilotCase):
         cls.report = cls.pilot(cls("test_rows_have_exactly_the_agreed_fields")).run()
 
     def test_rows_have_exactly_the_agreed_fields(self):
-        self.assertEqual(len(self.report["rows"]), 16)
-        self.assertEqual(len(self.report["details"]), 16)
+        self.assertEqual(len(self.report["rows"]), 20)
+        self.assertEqual(len(self.report["details"]), 20)
         for row in self.report["rows"]:
             self.assertEqual(tuple(row), run.ROW_KEYS)
             self.assertIn(row["baseline_status"], ("pass", "fail", "unknown"))
@@ -113,6 +115,8 @@ class FullRun(PilotCase):
             self.assertIs(type(row["candidate_ms"]), int)
             self.assertIs(type(row["reused"]), bool)
         self.assertEqual(self.report["assessment"]["keys"], sorted(run.ROW_KEYS))
+        self.assertEqual({r["case"] for r in self.rows(self.report, "cold") + self.rows(self.report, "repeat")},
+                         {"unchanged"})
 
     def test_cold_runs_everything(self):
         cold = self.rows(self.report, "cold")
@@ -130,13 +134,37 @@ class FullRun(PilotCase):
                 self.assertEqual((row["baseline_status"], row["candidate_status"], row["reused"]),
                                  ("pass", "pass", True), case)
         self.assertNotEqual(self.rows(self.report, "unrelated_change")[0]["revision"], self.sha)
+        basis = {d["phase"]: d["selection_basis"] for d in self.report["details"]}
+        self.assertEqual((basis["repeat"], basis["unrelated_change"], basis["dirty"]), ("identical_tree", "inputs", None))
+
+    def test_a_relevant_change_runs_its_recipe_and_reuses_the_other(self):
+        for target, other in (("alpha", "beta"), ("beta", "alpha")):
+            ran = self.rows(self.report, f"relevant_{target}", target)[0]
+            kept = self.rows(self.report, f"relevant_{target}", other)[0]
+            self.assertEqual((ran["baseline_status"], ran["candidate_status"], ran["reused"]), ("pass", "pass", False))
+            self.assertEqual((kept["baseline_status"], kept["candidate_status"], kept["reused"]), ("pass", "pass", True))
+            detail = next(d for d in self.report["details"] if d["case"] == f"relevant_{target}")
+            self.assertEqual((detail["affected"], detail["forced"]), ([target], []))
+
+    def test_pair_timings_cover_every_pair_and_both_orders(self):
+        pairs, timing = self.report["pairs"], self.report["summary"]["timing"]
+        self.assertEqual(len(pairs), 10)
+        for pair in pairs:
+            parts = pair["prepare_ms"] + pair["baseline_lane_ms"] + pair["candidate_lane_ms"]
+            self.assertLessEqual(abs(pair["pair_wall_ms"] - parts), 2, pair)
+        self.assertEqual(timing["first_lane"]["baseline"] + timing["first_lane"]["candidate"], 10)
+        self.assertGreaterEqual(min(timing["first_lane"].values()), 4)
+        self.assertGreaterEqual(timing["process_wall_ms"], timing["setup_ms"] + timing["pair_wall_ms"])
+        slower = [i for i, r in enumerate(self.report["rows"]) if r["candidate_ms"] > r["baseline_ms"]]
+        self.assertEqual(timing["unfavorable"]["rows_candidate_slower"], slower)
+        self.assertEqual({d["pair"] for d in self.report["details"]}, set(range(10)))
 
     def test_dirty_and_expired_force_everything(self):
         for case, why in (("dirty", "dirty_tree"), ("expired", "not_reusable:alpha")):
             for row in self.rows(self.report, case):
                 self.assertEqual((row["baseline_status"], row["candidate_status"], row["reused"]),
                                  ("pass", "pass", False), case)
-            detail = next(d for d in self.report["details"] if d["case"] == case)
+            detail = next(d for d in self.report["details"] if d["phase"] == case)
             self.assertIn(why, detail["forced"])
         self.assertTrue(next(d for d in self.report["details"] if d["case"] == "dirty")["dirty"])
 
@@ -159,10 +187,16 @@ class FullRun(PilotCase):
         summary = self.report["summary"]
         self.assertTrue(summary["complete"], summary)
         self.assertEqual(summary["mismatched_rows"], [])
-        self.assertEqual(summary["reused_rows"], 6)
-        self.assertEqual(summary["baseline"], {"pass": 14, "fail": 2, "unknown": 0})
+        self.assertEqual(summary["reused_rows"], 8)
+        self.assertEqual(summary["baseline"], {"pass": 18, "fail": 2, "unknown": 0})
         self.assertEqual(run.exit_code(self.report), 0)
         self.assertTrue(self.report["observation_only"])
+        self.assertFalse(self.report["simulation"])
+        self.assertEqual(self.report["identity_basis"], "operator_supplied_unauthenticated")
+        # The test table is not the real recipe set, so this can never qualify.
+        self.assertEqual(self.report["qualification"]["blocked_by"], ["limited_scope"])
+        self.assertFalse(self.report["qualification"]["qualifies"])
+        self.assertFalse(self.report["qualification"]["authorizes_activation"])
 
     def test_report_has_no_machine_paths_and_never_touches_the_source(self):
         text = json.dumps(self.report)
@@ -206,12 +240,41 @@ class Forcing(PilotCase):
                 report = self.pilot(producer=producer, reviewer=reviewer, **self.SHORT).run()
                 self.assert_never_reused(report, "no_independent_identities")
                 self.assertIn("reuse was never allowed", " ".join(report["summary"]["notes"]))
+                self.assertEqual(report["identity_basis"], "none")
+                self.assertIn("no_independent_identities", report["qualification"]["blocked_by"])
 
     def test_uncertain_selection_forces_all(self):
         for body in ("return ['alpha']", "return {'gamma'}", "raise RuntimeError('x')", "return None"):
             with self.subTest(body=body):
                 modules = {**GOOD, "inputs": f"def affected(paths):\n    {body}\n"}
-                self.assert_never_reused(self.pilot(modules=modules, **self.SHORT).run(), "uncertain:affected")
+                report = self.pilot(modules=modules, cases=("cold", "unrelated_change")).run()
+                self.assert_never_reused(report, "uncertain:affected")
+
+    def test_an_empty_diff_away_from_the_pinned_commit_is_uncertain(self):
+        pilot = self.pilot(cases=("cold", "unrelated_change"))
+        pilot.unrelated = ("docs/readme.md", "append", "")
+        pilot.fixture = lambda name, spec: self.empty_commit(pilot)
+        self.assert_never_reused(pilot.run(), "uncertain:empty_diff")
+
+    def empty_commit(self, pilot):
+        pilot.checkout("baseline", pilot.base)
+        pilot.git("baseline", "commit", "--quiet", "--allow-empty", "-m", "empty")
+        pilot.git("baseline", "branch", "-f", "pilot-empty", "HEAD")
+        pilot.git("candidate", "fetch", "--quiet", str(pilot.ws("baseline")), "pilot-empty")
+        return pilot.git("baseline", "rev-parse", "HEAD")
+
+    def test_a_simulation_is_labeled_and_never_qualifies(self):
+        report = self.pilot(producer=None, reviewer=None, simulate_identities=True, **self.SHORT).run()
+        self.assertTrue(report["simulation"])
+        self.assertEqual(report["identity_basis"], "simulated")
+        self.assertTrue(any(r["reused"] for r in report["rows"]))
+        self.assertIn("simulated_identities", report["qualification"]["blocked_by"])
+        self.assertFalse(report["qualification"]["qualifies"])
+        self.assertEqual(run.exit_code(report), 1)
+        self.assertIn("SIMULATION", report["summary"]["notes"][0])
+        self.assertEqual(report["parameters"]["producer_supplied"], False)
+        with self.assertRaises(run.SetupError):
+            self.pilot(producer="someone", reviewer=None, simulate_identities=True)
 
     def test_only_an_exact_true_allows_reuse(self):
         for body, reason in (("return 1", "not_reusable:alpha"), ("return None", "not_reusable:alpha"),

@@ -48,19 +48,37 @@ python3 -EsB scripts/verification/council_pilot/run.py \
 ```
 
 Useful options: `--recipes environment types`, `--cases cold repeat fail`,
-`--trials 3`, `--repeats 2`, `--ttl-ms`, `--node-modules`, `--producer`,
-`--reviewer`, `--keep-work`. The `rust` recipe compiles the app twice per trial
+`--trials 3`, `--repeats 3`, `--ttl-ms`, `--node-modules`, `--producer`,
+`--reviewer`, `--simulate-identities`, `--keep-work`. The `rust` recipe compiles the app twice per trial
 (once per side, separate target folders), so pick recipes deliberately.
 
-Exit code 0: complete and both sides agreed on every row. 1: incomplete or a
-row disagreed. 2: it couldn't start (bad revision, work folder inside the
+Exit code 0: complete and both sides agreed on every row. 1: incomplete, a
+row disagreed, or a simulation. 2: it couldn't start (bad revision, work folder inside the
 repository). None of these is an approval.
 
-The tests are offline and use a tiny throwaway repository:
+The tests are offline. `test_run.py` uses a tiny throwaway repository and
+test-double modules; the sibling suites and `test_adversarial.py` test the real
+modules:
 
 ```sh
 python3 -EsB -m unittest discover -s scripts/verification/council_pilot -p 'test_*.py'
+python3 -EsB scripts/verification/council_pilot/test_adversarial.py
 ```
+
+### Limited and simulated runs
+
+- `--recipes environment` is a **limited** run. It can be complete within its
+  scope, but the report says `scope.full: false` and it can never qualify.
+- A run is **full** only with all four recipes and all cases, and stays
+  incomplete while any recipe is unavailable.
+- `--simulate-identities` is a **simulation**. Placeholder strings that say
+  they are not identities stand in for the producer and reviewer so the reuse
+  path can be timed. The report has `simulation: true`, the run exits 1 and it
+  is excluded from qualification. It can't be combined with `--producer` or
+  `--reviewer`.
+- `qualification` in the report is `eligible` only for a full, complete run
+  with operator-supplied identities, and `qualifies` only if
+  `comparison.assess` also says so. `authorizes_activation` is always false.
 
 ## What one run does
 
@@ -76,6 +94,7 @@ python3 -EsB -m unittest discover -s scripts/verification/council_pilot -p 'test
 | `cold` | pinned commit | no evidence yet: runs everything |
 | `repeat` (× `--repeats`) | pinned commit | may reuse |
 | `unrelated_change` | pinned commit + a disposable commit adding `docs/council-pilot-probe.md` | runs what `inputs.affected` names, may reuse the rest |
+| `relevant_<recipe>` | pinned commit + a disposable commit with a harmless change to that recipe's inputs | runs that recipe, may reuse the rest |
 | `dirty` | pinned commit + the same file uncommitted on both sides | runs everything |
 | `expired` | pinned commit, evidence with a zero lifetime | runs everything |
 | `fail_<recipe>` | pinned commit + a disposable commit with one deliberate failure for that recipe | runs that recipe, sees it fail, then runs everything |
@@ -84,10 +103,17 @@ The deliberate failures (a panicking Rust test appended to `src-tauri/src/lib.rs
 a failing Vitest file, a mistyped constant, a failing unittest) exist only as
 commits inside the work folder, which is deleted at the end.
 
+`cold` and `repeat` rows share the case name `unchanged` (`comparison.assess`
+groups trials by case); `details[].phase` tells them apart. When nothing
+changed since the pinned commit the driver doesn't ask `inputs.affected`
+(which answers "everything" for an empty list): no recipe is affected, and
+reuse rests on the identical revision and tree plus the evidence check.
+`details[].selection_basis` is `identical_tree` or `inputs`.
+
 3. Emits one row per case, trial and recipe:
 
 ```json
-{"case": "repeat", "revision": "<commit tested>", "recipe": "environment",
+{"case": "unchanged", "revision": "<commit tested>", "recipe": "environment",
  "baseline_status": "pass", "candidate_status": "pass",
  "baseline_ms": 1702, "candidate_ms": 41, "reused": true}
 ```
@@ -97,6 +123,12 @@ Statuses are `pass`, `fail` or `unknown`. `candidate_ms` includes selection
 restore of a reused result. The report's `details` list has, per row, the
 trial, exit codes, log digests, test counts where recognised, and why the
 candidate was forced to run.
+
+`pairs` has the whole wall time of every pair with all overhead: checkout of
+both sides (`prepare_ms`), each whole lane, and the total, with who went first.
+`summary.timing` adds the totals, the whole process time including the clones,
+and the unfavorable samples: every row and every pair where the candidate was
+slower. Order alternates by case and trial.
 
 ## Sibling modules
 
@@ -141,11 +173,16 @@ that run id and trial. Nothing in the tested repository can supply one.
   binaries, system libraries and Cargo's global caches aren't hashed.
 - Every row carries the whole shared selection cost, so summed `candidate_ms`
   overstates the candidate. Checkout time is excluded from both sides.
+- `comparison.assess` wants warm and cold pairs in every case and no pair where
+  the candidate is slower. Cases that must run everything (dirty, expired,
+  deliberate failures, relevant changes) therefore never qualify by its rules,
+  and a cold pair that is a few milliseconds slower rejects the run.
 - The sides run one after the other, alternating who goes first (reference
   first in `expired`), in separate clones with separate Cargo target folders.
   The operating system's file cache is shared, and timings are single samples.
 - Reused results are never re-checked inside the run except by the reference
   side of the same row, which is the point of the comparison.
 
-`evidence/integration.json` holds the sanitized result of the runs made when
-this driver was written.
+`evidence/combined.json` holds the sanitized results of the integrated runs with
+the real sibling modules, with exact commands. `evidence/integration.json` is
+the earlier record from before those modules existed.
