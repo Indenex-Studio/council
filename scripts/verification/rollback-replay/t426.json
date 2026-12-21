@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "task": "T426",
   "subject": "Rollback and reactivation replay of the shadow eligibility journal",
   "repository": "Indenex-Studio/council",
@@ -23,6 +23,32 @@
   },
   "runs": [
     {
+      "id": "missing-journal-review-fixes",
+      "round": 3,
+      "tested_sha": "13948159b432189c67bd8b8a7e8ab62752ccd80e",
+      "tree_state": "Working tree with the same replay.rs that was then committed as tested_sha.",
+      "command": "cargo test --manifest-path scripts/verification/rollback-replay/Cargo.toml --locked --offline -j1 replay:: -- --test-threads=1",
+      "status": "verified_pass",
+      "exit_status": 0,
+      "tests": {
+        "passed": 6,
+        "failed": 0,
+        "ignored": 1,
+        "filtered_out": 25
+      },
+      "scope": "Focused run of the six replay tests. The 25 filtered-out tests are the evaluator modules' own unit tests, last run in round 2 and unchanged since.",
+      "changed_tests": [
+        "replay::missing_journal_at_reopen_yields_no_prediction_and_keeps_a_new_failure"
+      ],
+      "observed": [
+        "With the journal missing, with an empty file in its place, and with a correctly laid out journal holding no rows, the predicted revision, all five changed revisions and the second project were each Blocked(Storage).",
+        "No failure was queued before CI failed the revision. Exactly one was queued immediately after the first observation of that failure, before any redelivery.",
+        "A redelivery while the journal was still missing returned Unavailable and left exactly one queued failure.",
+        "No ShadowReady decision occurred after the journal was removed."
+      ],
+      "not_done": "No deliberate-fault check was run for this test. The reviewer reports reproducing the lost-enqueue concealment with the store's SQL statements; that was not repeated here."
+    },
+    {
       "id": "missing-journal",
       "round": 2,
       "tested_sha": "97307fd0765d8442a533fced6918238dcb5e3a07",
@@ -30,14 +56,24 @@
       "command": "cargo test --manifest-path scripts/verification/rollback-replay/Cargo.toml --locked --offline",
       "status": "verified_pass",
       "exit_status": 0,
-      "tests": { "passed": 31, "failed": 0, "ignored": 1 },
-      "new_tests": ["replay::missing_journal_at_reopen_yields_no_prediction_and_keeps_a_new_failure"],
+      "tests": {
+        "passed": 31,
+        "failed": 0,
+        "ignored": 1
+      },
+      "new_tests": [
+        "replay::missing_journal_at_reopen_yields_no_prediction_and_keeps_a_new_failure"
+      ],
       "observed": [
         "With the journal missing at reopen, the already predicted revision, five changed revisions and a second enrolled project were each Blocked(Storage).",
-        "The same held with an empty file, and with a correctly laid out journal holding no rows, in the journal's place.",
+        "With an empty file in the journal's place, the predicted revision, one changed revision and the second project were each Blocked(Storage). With a correctly laid out journal holding no rows, the predicted revision, all five changed revisions and the second project were.",
         "No ShadowReady decision occurred after the journal was removed.",
         "The store did not create a file in the journal's place, and observations did not change the registry file.",
         "A failure confirmed while the journal was missing was queued in the registry, blocked predictions after the intact journal returned, and disabled the scope once redelivered."
+      ],
+      "corrections": [
+        "Round 3 review: this entry previously implied all five changed revisions were run against the empty file. At this commit only one was. The wording above is narrowed to what ran; round 3 runs all five.",
+        "Round 3 review: at this commit the queued failure was asserted only after a redelivery, which could hide a lost first enqueue. Fixed in round 3."
       ]
     },
     {
@@ -47,7 +83,11 @@
       "command": "cargo test --manifest-path scripts/verification/rollback-replay/Cargo.toml --locked --offline -- --test-threads=1",
       "status": "verified_pass",
       "exit_status": 0,
-      "tests": { "passed": 30, "failed": 0, "ignored": 1 },
+      "tests": {
+        "passed": 30,
+        "failed": 0,
+        "ignored": 1
+      },
       "also_run": "Same result without --test-threads=1 and with ROLLBACK_REPLAY_SCRATCH set to a folder on disk.",
       "new_tests": [
         "replay::false_accept_stays_latched_through_rollback_restart_and_reactivation",
@@ -64,7 +104,11 @@
       "command": "cargo test --manifest-path scripts/verification/eligibility-review/Cargo.toml --locked --offline",
       "status": "verified_pass",
       "exit_status": 0,
-      "tests": { "passed": 52, "failed": 0, "ignored": 0 },
+      "tests": {
+        "passed": 52,
+        "failed": 0,
+        "ignored": 0
+      },
       "note": "Unchanged existing harness, run as a baseline and again at e2de4451 with the same result."
     },
     {
@@ -75,7 +119,11 @@
       "command": "cargo test --manifest-path scripts/verification/rollback-replay/Cargo.toml --locked --offline -j4 -- --test-threads=1",
       "status": "execution_failure",
       "exit_status": "nonzero (code not recorded)",
-      "tests": { "passed": 28, "failed": 2, "ignored": 1 },
+      "tests": {
+        "passed": 28,
+        "failed": 2,
+        "ignored": 1
+      },
       "cause": "Fault in the draft tests, not in the evaluators: redelivery results and the other project's decisions were counted in the retained-CI check. Corrected before the first commit."
     },
     {
@@ -94,21 +142,69 @@
     "tested_sha": null,
     "tree_state": "Scratch copies of the two evaluator files with one deliberate fault each, run against the replay tests of e2de4451. The repository files were not modified.",
     "results": [
-      { "fault": "A failure after a prediction no longer disables the scope", "replay_tests_failed": 4 },
-      { "fault": "A queued failure no longer blocks predictions", "replay_tests_failed": 1 },
-      { "fault": "Rollback writes the journal", "replay_tests_failed": 3 }
+      {
+        "fault": "A failure after a prediction no longer disables the scope",
+        "replay_tests_failed": 4
+      },
+      {
+        "fault": "A queued failure no longer blocks predictions",
+        "replay_tests_failed": 1
+      },
+      {
+        "fault": "Rollback writes the journal",
+        "replay_tests_failed": 3
+      }
     ],
     "not_done": "No sensitivity check was run for the missing-journal test."
   },
   "limitations": [
     "The host view is synthetic. Nothing here shows that a live coordinator supplies authenticated inputs.",
     "Scratch files default to a memory-backed folder and the crash is a process abort, so power loss is not exercised.",
-    "A crash between a transition's commit and its acknowledgement is not replayed across processes. The store's own single-process tests cover it.",
-    "A journal rewound to an older copy or with some rows removed is not replayed across processes. The store's own single-process tests cover it.",
+    "A crash between a transition's commit and its acknowledgement is not replayed across processes. The store's own single-process tests cover it, as do T373, T375 and T379 where delivered.",
+    "A journal rewound to an older copy or with some rows removed is not replayed across processes. The store's own single-process tests cover it, as do T373, T375 and T379 where delivered.",
     "A missing registry, and restoring registry and journal together to an older pair, are not tested.",
-    "T365 to T380 were not found in this repository, so overlap with them could not be checked.",
     "The repository's CI workflows were neither run nor changed. Retained CI means the evaluator never answered ShadowReady for the scope after a confirmed failure.",
-    "The first commit on this branch (e2de4451) carries a session link in its message. It was already pushed and is left as is because history is not rewritten."
+    "The first commit on this branch (e2de4451) carries a session link in its message. It was already pushed and is left as is because history is not rewritten.",
+    "An independent review of 7cf9e027 reported that it could not run the Cargo commands because Cargo was unavailable to it. The passes recorded here are from this worker's environment only."
   ],
-  "changes_outside_scripts_verification": "none"
+  "changes_outside_scripts_verification": "none",
+  "overlap": {
+    "method": "Read the head of each branch found on the remote. None was run, merged or included here.",
+    "no_overlap": [
+      "T366",
+      "T368",
+      "T369",
+      "T371",
+      "T376 (cloud review and bridge)",
+      "T370",
+      "T372",
+      "T377",
+      "T378 (impact estimation)"
+    ],
+    "related_not_duplicated": {
+      "T367": "Evaluator with drifted plans over an in-memory journal. No store, restart or rollback.",
+      "T373, T375, T379, T380": "SQLite store in one process with synthetic predictions: interrupted and lost acknowledgements, rewound registry or journal, repeated failures, concurrent writers. None calls the evaluator, uses the rollback switch, starts a second process or removes the journal file.",
+      "T374": "Isolation between repositories at store level. Touched here only by the control project."
+    },
+    "heads_read": {
+      "T366": "949e994c",
+      "T367": "05356005",
+      "T368": "56eff031",
+      "T369": "a7229b13",
+      "T370": "eb73d386",
+      "T371": "0bd534b7",
+      "T372": "c26c89f1",
+      "T373": "b02c5969",
+      "T374": "519dbfa3",
+      "T375": "4b98c9f8",
+      "T376": "3365db71",
+      "T377": "803eee7d",
+      "T378": "7bfc1218",
+      "T379": "68e1264a",
+      "T380": "32d824e4"
+    },
+    "not_checked": "T365 was not found on the remote."
+  },
+  "file_history": "Moved in round 3 from scripts/verification/results/t426.json so that all changes stay inside scripts/verification/rollback-replay/.",
+  "changes_outside_rollback_replay": "none at the branch head"
 }
