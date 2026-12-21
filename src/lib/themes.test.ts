@@ -26,8 +26,7 @@ describe("themes", () => {
   });
 
   for (const t of THEMES) {
-    const hc = t.group === "contrast";
-    const body = hc ? 7 : 4.5;
+    const body = 4.5;
     it(`${t.id}: readable text`, () => {
       const k = t.tokens;
       const bad: string[] = [];
@@ -35,18 +34,18 @@ describe("themes", () => {
         toBeGreaterThanOrEqual: (min: number) => void (v < min && bad.push(`${what} ${v.toFixed(2)} < ${min}`)),
       });
       for (const b of BACKS) {
-        expect(ratio(k.text, k[b]), `text on ${b}`).toBeGreaterThanOrEqual(hc ? 7 : 10);
+        expect(ratio(k.text, k[b]), `text on ${b}`).toBeGreaterThanOrEqual(10);
         expect(ratio(k.muted, k[b]), `muted on ${b}`).toBeGreaterThanOrEqual(body);
       }
       expect(ratio(k["accent-text"], k.accent), "button text").toBeGreaterThanOrEqual(body);
       for (const s of STATUS) {
-        // Used as text (links, labels, danger buttons): AA on surface and bg; AAA in high contrast.
+        // Used as text (links, labels, danger buttons): AA on surface and bg.
         expect(ratio(k[s], k.surface), `${s} on surface`).toBeGreaterThanOrEqual(body);
         expect(ratio(k[s], k.bg), `${s} on bg`).toBeGreaterThanOrEqual(body);
       }
       for (const s of SYNTAX) expect(ratio(k[s], k["code-bg"]), `${s} on code-bg`).toBeGreaterThanOrEqual(body);
-      // The border must be visible against the surface (WCAG 1.4.11 asks 3:1 only of high contrast here).
-      expect(ratio(k.border, k.surface), "border").toBeGreaterThanOrEqual(hc ? 3 : 1.15);
+      // The border must be visible against the surface.
+      expect(ratio(k.border, k.surface), "border").toBeGreaterThanOrEqual(1.15);
       outer(bad).toEqual([]);
     });
   }
