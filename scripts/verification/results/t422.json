@@ -1,0 +1,337 @@
+{
+ "schema": "council-test-report/1",
+ "task": "T422",
+ "issue": "Hearthwood #5813",
+ "scope": "Interaction test of the test files added by Council PRs 46-58, combined on one main snapshot; test-only, no production change",
+ "run_date": "2026-12-21",
+ "base": {
+  "repository": "Indenex-Studio/council",
+  "branch": "main",
+  "sha": "dc4386a65a5c7c6593cad8f66108d96a8818a622",
+  "tree_sha": "782b28655086c75c767d948b3e834532a22822d0"
+ },
+ "combined_snapshot": {
+  "description": "base tree plus the 13 added test files, nothing else",
+  "tree_sha": "97b88b71c157c33f427ca5ffa9841d477e75a418",
+  "files_added": 13,
+  "lines_added": 905,
+  "committed": false
+ },
+ "environment": {
+  "python": "3.13.18",
+  "os": "Linux",
+  "cpus": 4,
+  "network": "disabled (unshare -rn; outbound connect returned ENETUNREACH)",
+  "installs": "none",
+  "host": "ephemeral cloud container, not the project's usual distrobox"
+ },
+ "sources": [
+  {
+   "pr": 46,
+   "head_sha": "0c0334762582a86e222f937cd159168d3b0c490f",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_10.py",
+   "blob_sha": "a6e19466137d41eeede7e5157bad1400ce64909e",
+   "test_count": 3,
+   "tests": [
+    "SuitabilityBoundaryTests.test_expiry_equal_to_observation_is_an_invalid_inventory",
+    "SuitabilityBoundaryTests.test_expiry_wins_at_exact_maximum_age",
+    "SuitabilityBoundaryTests.test_observation_and_one_second_ttl_are_inclusive"
+   ],
+   "result": "verified_pass"
+  },
+  {
+   "pr": 47,
+   "head_sha": "7cde241712f2a8a2e2f7625735a6e7909940521d",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_1.py",
+   "blob_sha": "f2c96398a2a9fa677f5a97e8854601abb0641f6b",
+   "test_count": 4,
+   "tests": [
+    "CargoLockIdentityTests.test_conflicting_checksum_first",
+    "CargoLockIdentityTests.test_conflicting_checksum_last",
+    "CargoLockIdentityTests.test_identical_duplicate_clears_warm_batch",
+    "CargoLockIdentityTests.test_same_name_with_distinct_versions_is_allowed"
+   ],
+   "result": "verified_pass"
+  },
+  {
+   "pr": 48,
+   "head_sha": "07ae767dcc34d1d374c0506ca1e5f506e6274836",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_2.py",
+   "blob_sha": "ef888dc55db1837fea1e4d69cefd1d1ab513c46e",
+   "test_count": 4,
+   "tests": [
+    "NpmTarballTests.test_escaped_location_cannot_override_a_pin",
+    "NpmTarballTests.test_every_reference_needs_one_canonical_sha512",
+    "NpmTarballTests.test_nonzero_pad_bits_cannot_alias_a_verified_digest",
+    "NpmTarballTests.test_scoped_alias_cannot_borrow_an_unscoped_tarball"
+   ],
+   "result": "verified_pass"
+  },
+  {
+   "pr": 49,
+   "head_sha": "03a81ea6739125111869736b6f6cc5162cb16d39",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_12.py",
+   "blob_sha": "9c5620f1a73d390f572c96d5280af5dfc2e83d44",
+   "test_count": 1,
+   "tests": [
+    "ClaimFailureTests.test_unsafe_archive_fails_both_waiting_followers"
+   ],
+   "result": "verified_pass"
+  },
+  {
+   "pr": 50,
+   "head_sha": "fc557e3f9dc2ec575b0e2ae172c5247239811f09",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_3.py",
+   "blob_sha": "5043c3fb864d0ee397a2abb849876ea4ce9fa575",
+   "test_count": 5,
+   "tests": [
+    "ProfileJsonTests.test_64_digit_number_is_not_a_digest_string",
+    "ProfileJsonTests.test_duplicate_keys_cannot_shadow_valid_profile_fields",
+    "ProfileJsonTests.test_exponent_overflow_cannot_supply_a_runner",
+    "ProfileJsonTests.test_nonfinite_constants_are_invalid_json",
+    "ProfileJsonTests.test_scope_labels_require_strings"
+   ],
+   "result": "verified_pass"
+  },
+  {
+   "pr": 51,
+   "head_sha": "6a64b4f20593eb909ed2cc04fc2ab9fd6f247f80",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_4.py",
+   "blob_sha": "306eebbbdeda120f9913bdeda6af79028b059bc6",
+   "test_count": 3,
+   "tests": [
+    "NormalizedFlagsTests.test_ambiguous_flags_clear_the_batch",
+    "NormalizedFlagsTests.test_npm_optional_flag_order_matters",
+    "NormalizedFlagsTests.test_rust_jobs_normalize_in_place"
+   ],
+   "result": "verified_pass"
+  },
+  {
+   "pr": 52,
+   "head_sha": "310c8b19e850de56e557976c751ec3a0d584252b",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_11.py",
+   "blob_sha": "bb726b821c5cf529a41abd69bc89d45b27d31f35",
+   "test_count": 4,
+   "tests": [
+    "PlatformSuitabilityTests.test_matching_target_still_requires_each_tool_version_and_digest",
+    "PlatformSuitabilityTests.test_receipt_harness_cannot_repin_to_a_foreign_target",
+    "PlatformSuitabilityTests.test_target_binds_architecture_os_and_abi",
+    "PlatformSuitabilityTests.test_uncertain_evidence_overrides_platform_and_tool_mismatches"
+   ],
+   "result": "verified_pass"
+  },
+  {
+   "pr": 53,
+   "head_sha": "b3417650a707837cb821bd74f18a965f5b0d4edd",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_7.py",
+   "blob_sha": "49e6e1ab47a9aa6b2df20d06be83a0b01754561d",
+   "test_count": 2,
+   "tests": [
+    "CollectorDeadlineTests.test_aggregate_timeout_discards_all_observations",
+    "CollectorDeadlineTests.test_all_three_tools_rechecked_just_inside_deadline"
+   ],
+   "result": "verified_pass"
+  },
+  {
+   "pr": 54,
+   "head_sha": "8cb51593d4d51e2dba4b330f59b820468e2a05c4",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_9.py",
+   "blob_sha": "90e306fb512be4ac5a4f926cd2582b731cf796dc",
+   "test_count": 2,
+   "tests": [
+    "SuitabilityAuthenticationTests.test_unverified_cargo_absence_cannot_exclude_runner",
+    "SuitabilityAuthenticationTests.test_unverified_match_cannot_establish_suitability"
+   ],
+   "result": "verified_pass"
+  },
+  {
+   "pr": 55,
+   "head_sha": "862c8bce74d9a34d649163af41083dbc989a870f",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_8.py",
+   "blob_sha": "081b8107b5c6a18d8e0995146928ee3c53183597",
+   "test_count": 3,
+   "tests": [
+    "CollectorPinTests.test_conflicting_digest_after_approval_validation",
+    "CollectorPinTests.test_duplicate_tool_under_both_required_names",
+    "CollectorPinTests.test_node_case_variant_cannot_replace_npm"
+   ],
+   "result": "verified_pass"
+  },
+  {
+   "pr": 56,
+   "head_sha": "68fbda5b89d0962c98b75e16726ec10640d949ca",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_15.py",
+   "blob_sha": "e6acae7b60e65fefe0b2decfe6874a05ffb24689",
+   "test_count": 2,
+   "tests": [
+    "ScratchBenchmarkTests.test_missing_tool_aborts_without_report_and_cleans_up",
+    "ScratchBenchmarkTests.test_reuse_and_blocked_probes_repeat_after_teardown"
+   ],
+   "result": "verified_pass"
+  },
+  {
+   "pr": 57,
+   "head_sha": "f15ecfdf92d4e4b0733781beeeca0a92a4cb28c0",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_14.py",
+   "blob_sha": "9c1ec35ad14c2a695651039622a81dca64d5c959",
+   "test_count": 1,
+   "tests": [
+    "BenchmarkAccountingTests.test_archive_work_across_cold_warm_and_blocked_requests"
+   ],
+   "result": "verified_pass"
+  },
+  {
+   "pr": 58,
+   "head_sha": "0d80959dddf885544a00b3c4b5cba510c659b348",
+   "branch_base_sha": "0e74c4c0c7287741630ca1b7b5e24acfdaf5ff79",
+   "path": "scripts/verification/environment/test_5813_6.py",
+   "blob_sha": "a18a7946dcde7188ded7bc40631a929fd4a6ac41",
+   "test_count": 3,
+   "tests": [
+    "PreflightBudgetTests.test_failed_digest_still_consumes_archive_budget",
+    "PreflightBudgetTests.test_oversized_manifest_and_lock_block_before_read",
+    "PreflightBudgetTests.test_unique_archive_budget_includes_reused_bytes"
+   ],
+   "result": "verified_pass"
+  }
+ ],
+ "runs": [
+  {
+   "name": "main_documented",
+   "snapshot": "base",
+   "order": "default",
+   "command": "unshare -rn timeout 20s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_*.py' -v",
+   "exit_code": 0,
+   "status": "verified_pass",
+   "tests_run": 64,
+   "failures": 0,
+   "errors": 0,
+   "skipped": 0,
+   "wall_s": 1.629,
+   "cpu_user_s": 1.05,
+   "cpu_sys_s": 0.16
+  },
+  {
+   "name": "main_runner_forward",
+   "snapshot": "base",
+   "order": "forward",
+   "command": "unshare -rn timeout 120s python3 -EsB <per-test runner> scripts/verification/environment forward <json-out>",
+   "exit_code": 0,
+   "status": "verified_pass",
+   "tests_run": 64,
+   "failures": 0,
+   "errors": 0,
+   "skipped": 0,
+   "wall_s": 1.755,
+   "cpu_user_s": 1.22,
+   "cpu_sys_s": 0.14
+  },
+  {
+   "name": "combined_documented",
+   "snapshot": "combined",
+   "order": "default",
+   "command": "unshare -rn timeout 20s python3 -EsB -m unittest discover -s scripts/verification/environment -p 'test_*.py' -v",
+   "exit_code": 0,
+   "status": "verified_pass",
+   "tests_run": 101,
+   "failures": 0,
+   "errors": 0,
+   "skipped": 0,
+   "wall_s": 2.408,
+   "cpu_user_s": 1.74,
+   "cpu_sys_s": 0.27
+  },
+  {
+   "name": "combined_runner_forward",
+   "snapshot": "combined",
+   "order": "forward",
+   "command": "unshare -rn timeout 120s python3 -EsB <per-test runner> scripts/verification/environment forward <json-out>",
+   "exit_code": 0,
+   "status": "verified_pass",
+   "tests_run": 101,
+   "failures": 0,
+   "errors": 0,
+   "skipped": 0,
+   "wall_s": 2.34,
+   "cpu_user_s": 1.68,
+   "cpu_sys_s": 0.26
+  },
+  {
+   "name": "combined_runner_reverse",
+   "snapshot": "combined",
+   "order": "reverse",
+   "command": "unshare -rn timeout 120s python3 -EsB <per-test runner> scripts/verification/environment reverse <json-out>",
+   "exit_code": 0,
+   "status": "verified_pass",
+   "tests_run": 101,
+   "failures": 0,
+   "errors": 0,
+   "skipped": 0,
+   "wall_s": 2.369,
+   "cpu_user_s": 1.72,
+   "cpu_sys_s": 0.25
+  }
+ ],
+ "reconciliation": {
+  "base_tests": 64,
+  "base_tests_by_module": {
+   "test_claims": 11,
+   "test_collector": 6,
+   "test_collector_files": 8,
+   "test_nested": 11,
+   "test_preflight": 11,
+   "test_scratch": 8,
+   "test_suitability": 9
+  },
+  "base_test_ids_sha256": "69226a33a7a0235803ee4d6f6f54d32763abe447b6f46cbd0b4b74ea9d1aaeb6",
+  "combined_tests": 101,
+  "combined_test_ids_sha256": "33e26a189c02fe71513a6ec5e924099114928ab5dfd113bc186980f58dcbe445",
+  "added_tests": 37,
+  "base_tests_missing_from_combined": [],
+  "duplicate_ids": 0,
+  "added_tests_all_from_assigned_files": true,
+  "documented_run_ids_match_runner": true,
+  "reverse_is_exact_reverse_of_forward": true,
+  "outcome_changes_base_to_combined": 0,
+  "outcome_changes_forward_to_reverse": 0,
+  "ids_sha256_method": "sha256 of the sorted unittest ids joined by newline"
+ },
+ "head_guards": {
+  "checks": [
+   "before incorporation",
+   "after runs",
+   "before writing this report"
+  ],
+  "pr_heads_changed": false,
+  "all_prs_open_unmerged": true,
+  "per_pr_validation": "one commit, one added file, API head == fetched head, copied blob == source blob"
+ },
+ "summary": {
+  "verified_pass": 5,
+  "execution_failure": 0,
+  "unavailable_tooling": 0,
+  "blocked": false,
+  "missing_prerequisites": []
+ },
+ "gaps": [
+  "The per-test runner (same discovery as the documented command, per-test outcome/timing, optional reversed order) was a throwaway script and is not in the repository; the two documented-command runs are reproducible as written, the three runner runs only in substance.",
+  "Timings are single runs on a 4-CPU cloud container; indicative only.",
+  "Reverse order was run once, in one process; no random orders or per-file isolation.",
+  "Only the Python environment suite was run; Rust tests, front-end checks and CI were not.",
+  "PR branches are based on 0e74c4c, not the tested main; scripts/verification/environment is identical between the two, so files were copied rather than branches merged.",
+  "Remote main advanced to ed37a2b1a5f4ce84c3cb621320bf6dc422c1bdde after the runs (2 commits, none touching scripts/verification); the combined snapshot was not re-run on it.",
+  "Raw logs and per-test timings are not included; the combined snapshot was never committed, only its tree hash is recorded."
+ ]
+}
