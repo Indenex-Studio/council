@@ -3,6 +3,7 @@
 # claude, codex, git and gh (Council runs there, using the box's WebKit):
 #   scripts/install.sh            # latest release
 #   scripts/install.sh v0.1.3     # a specific one
+#   scripts/install.sh edge       # the newest build of main (unreleased; see .github/workflows/main.yml)
 # It installs ~/.local/share/council/app/council and an app-menu entry that starts it in this box.
 # After this, Council updates itself; you don't need to run this again.
 set -euo pipefail
