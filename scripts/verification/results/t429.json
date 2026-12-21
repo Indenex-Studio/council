@@ -1,0 +1,423 @@
+{
+ "schema": "council.verification.report/1",
+ "task": "T429",
+ "issue": "Hearthwood #5813",
+ "scope": "test-only independent execution of delivered regression branches; no review verdict",
+ "repository": "Indenex-Studio/council",
+ "base_main_commit": "dc4386a65a5c7c6593cad8f66108d96a8818a622",
+ "date": "2026-12-21",
+ "toolchain": {
+  "cargo": "1.97.0",
+  "rustc": "1.97.0",
+  "rustfmt": "1.9.0-stable",
+  "host": "x86_64-unknown-linux-gnu"
+ },
+ "classifications": {
+  "verified_pass": "compiled and ran; all tests ok",
+  "unavailable_tooling": "could not run because a prerequisite was absent from the environment",
+  "execution_failure": "command as documented failed before any test ran, with prerequisites present"
+ },
+ "dependency_fetch": {
+  "note": "initial environment had no Cargo registry cache; user approved one fetch after the first offline attempts",
+  "command": "cargo fetch --locked --manifest-path <scratch>/Cargo.toml",
+  "exit_code": 0,
+  "crates_downloaded": 50,
+  "lockfile_unchanged": true,
+  "subsequent_runs_offline": true
+ },
+ "compilation_reuse": "the two pinned-manifest runs shared one target directory (identical manifest dependencies and lockfile); header-command runs used separate fresh target directories",
+ "results": [
+  {
+   "task": "T366",
+   "source": {
+    "branch": "claude/council-t366-cloud-review-gir5z5",
+    "commit": "949e994c7d909ee58bacbc7c451bc8476cfdfaa0",
+    "parent": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+    "branch_tip_matched_commit": true,
+    "commits_ahead_of_parent": 1,
+    "diff_vs_parent": [
+     {
+      "status": "A",
+      "path": "scripts/verification/regressions/cloud_review_1.rs"
+     }
+    ],
+    "adds_only_assigned_test": true,
+    "test_file": {
+     "path": "scripts/verification/regressions/cloud_review_1.rs",
+     "git_blob": "17f0a6b05bcaeb838e50e71d39b67bb978924141",
+     "sha256": "cdabe376f97d9994503b714fd98553f6ad24fa2b97664b5498b4269afabab511",
+     "lines": 267
+    },
+    "modules_under_test": [
+     {
+      "path": "src-tauri/src/optimization/cloud_review.rs",
+      "git_blob": "660ea708587606a12a821e2961adc3ad690ed3a1",
+      "identical_at_base_main": true
+     }
+    ],
+    "pinned_dependencies": {
+     "manifest_blob": "262deaa5b65781301194ee88a965299c069807f4",
+     "lockfile_blob": "ac6f57f160c75eb2b5591691ead395da137cf5e8"
+    }
+   },
+   "static_discovery": {
+    "new_test_attributes": 6,
+    "ignore_attributes": 0,
+    "should_panic_attributes": 0
+   },
+   "runs": [
+    {
+     "phase": "1-offline-no-cache",
+     "classification": "unavailable_tooling",
+     "setup": "scratch crate = scripts/verification/eligibility-review/Cargo.toml and Cargo.lock from the same SHA, unchanged except [lib] path set to the regression file inside a git-archive export of the SHA; scratch CARGO_HOME; CARGO_NET_OFFLINE=true",
+     "command": "cargo test --manifest-path <scratch>/Cargo.toml --locked --offline -j1 -- --test-threads=1",
+     "exit_code": 101,
+     "error": "no matching package named `rusqlite` found",
+     "tests_executed": 0,
+     "missing_prerequisites": [
+      "populated Cargo registry cache for the 50 packages in scripts/verification/eligibility-review/Cargo.lock"
+     ]
+    },
+    {
+     "phase": "1-offline-no-cache",
+     "classification": "unavailable_tooling",
+     "setup": "no extern crates supplied",
+     "command": "rustc --edition 2021 --test scripts/verification/regressions/cloud_review_1.rs",
+     "exit_code": 1,
+     "error": "7 errors: unresolved crates rusqlite, sha2, uuid",
+     "tests_executed": 0,
+     "missing_prerequisites": [
+      "populated Cargo registry cache for the 50 packages in scripts/verification/eligibility-review/Cargo.lock"
+     ]
+    },
+    {
+     "phase": "2-offline-after-fetch",
+     "classification": "verified_pass",
+     "setup": "scratch crate = scripts/verification/eligibility-review/Cargo.toml and Cargo.lock from the same SHA, unchanged except [lib] path set to the regression file inside a git-archive export of the SHA; scratch CARGO_HOME; CARGO_NET_OFFLINE=true",
+     "command": "cargo test --manifest-path <scratch>/Cargo.toml --locked --offline -j1 -- --test-threads=1",
+     "exit_code": 0,
+     "summary": {
+      "passed": 26,
+      "failed": 0,
+      "ignored": 0,
+      "filtered_out": 0
+     },
+     "new_tests": {
+      "count": 6,
+      "names": [
+       "advisory_completion_never_produces_a_proposal_without_identity",
+       "completion_with_missing_or_changed_live_identity_retires_the_handoff",
+       "issue_without_the_exact_reserved_identity_yields_no_handoff",
+       "missing_or_ambiguous_identity_never_reserves_a_review",
+       "stop_with_unidentifiable_run_does_not_retire_or_fence_anything",
+       "unrecognised_nonce_neither_consumes_nor_retires_the_real_handoff"
+      ]
+     },
+     "imported_tests": {
+      "count": 20,
+      "by_module": {
+       "cloud_review::tests": {
+        "count": 20,
+        "names": [
+         "advisory_cannot_supply_a_verdict_even_with_a_live_handoff",
+         "concurrent_replay_has_only_one_winner",
+         "conflicting_or_malformed_replacement_never_exposes_an_older_pass",
+         "delayed_evidence_cannot_restart_or_replace_a_run",
+         "exact_evidence_at_receipt_and_again_at_proposal",
+         "head_change_racing_delivery_cannot_survive_a_rewind",
+         "journal_commit_failure_quarantines_and_never_calls_the_observer",
+         "journal_duplicate_and_failed_delivery_consume_only_once",
+         "journal_failed_stop_requires_redelivery_before_new_work",
+         "journal_missing_storage_or_changed_fence_never_yields_a_proposal",
+         "journal_restart_retires_preparation_issued_and_received",
+         "journal_rewind_needs_a_new_head_generation_and_the_exact_plan",
+         "journal_stop_is_scoped_to_run_session_and_generation_after_restart",
+         "lost_observation_expiry_or_invalid_reassignment_retires_results",
+         "pass_and_failure_map_once_to_the_target_worker_and_inspected_head",
+         "rejects_ambiguous_targets_and_unverified_artifacts",
+         "rejects_self_review_aliases_and_ineligible_assignments",
+         "sender_is_independent_of_an_exact_echo",
+         "stop_before_or_after_receipt_fences_both_runs_but_ignores_old_stop",
+         "superseded_nonce_cannot_deliver_or_consume_the_next_result"
+        ]
+       }
+      }
+     }
+    },
+    {
+     "phase": "3-header-command-as-written",
+     "classification": "execution_failure",
+     "setup": "file-header recipe: scratch crate with this file as lib path and rusqlite 0.37 (bundled), sha2 0.10, uuid 1 (v4); no lockfile",
+     "command": "cargo test --locked --offline -j1 -- --test-threads=1",
+     "exit_code": 101,
+     "error": "cannot create the lock file because --locked was passed",
+     "tests_executed": 0,
+     "missing_prerequisites": [
+      "a Cargo.lock matching the header-described manifest; the header supplies none"
+     ]
+    },
+    {
+     "phase": "3-header-command-as-written",
+     "classification": "execution_failure",
+     "setup": "same crate plus a copy of scripts/verification/eligibility-review/Cargo.lock",
+     "command": "cargo test --locked --offline -j1 -- --test-threads=1",
+     "exit_code": 101,
+     "error": "cannot update the lock file because --locked was passed",
+     "tests_executed": 0,
+     "missing_prerequisites": [
+      "a Cargo.lock matching the header-described manifest; the pinned lockfile also contains serde_json, which that manifest does not declare"
+     ]
+    }
+   ]
+  },
+  {
+   "task": "T367",
+   "source": {
+    "branch": "claude/council-t367-eligibility-regression-nx3mjh",
+    "commit": "05356005d669e6a8ce6201c4f5373785651cece0",
+    "parent": "5bb9ab40cbcb9404e628390e8169eb3acb025762",
+    "branch_tip_matched_commit": true,
+    "commits_ahead_of_parent": 1,
+    "diff_vs_parent": [
+     {
+      "status": "A",
+      "path": "scripts/verification/regressions/eligibility_6.rs"
+     }
+    ],
+    "adds_only_assigned_test": true,
+    "test_file": {
+     "path": "scripts/verification/regressions/eligibility_6.rs",
+     "git_blob": "87ac0a95eddf53bfcee2e0cdf5797e1ec9e4eeb3",
+     "sha256": "cf44fb482417d67c7119cb4deeb59ee0007c647afd0ef2fce6762d30cf461f84",
+     "lines": 434
+    },
+    "modules_under_test": [
+     {
+      "path": "src-tauri/src/optimization/eligibility.rs",
+      "git_blob": "b9050610d609822c01a855e45ec354589fac88fe",
+      "identical_at_base_main": true
+     },
+     {
+      "path": "src-tauri/src/optimization/evidence.rs",
+      "git_blob": "15d8a846b9d1e18b49fb9725537a6db79bf52f46",
+      "identical_at_base_main": true
+     }
+    ],
+    "pinned_dependencies": {
+     "manifest_blob": "262deaa5b65781301194ee88a965299c069807f4",
+     "lockfile_blob": "ac6f57f160c75eb2b5591691ead395da137cf5e8"
+    }
+   },
+   "static_discovery": {
+    "new_test_attributes": 5,
+    "ignore_attributes": 0,
+    "should_panic_attributes": 0
+   },
+   "runs": [
+    {
+     "phase": "1-offline-no-cache",
+     "classification": "unavailable_tooling",
+     "setup": "scratch crate = scripts/verification/eligibility-review/Cargo.toml and Cargo.lock from the same SHA, unchanged except [lib] path set to the regression file inside a git-archive export of the SHA; scratch CARGO_HOME; CARGO_NET_OFFLINE=true",
+     "command": "cargo test --manifest-path <scratch>/Cargo.toml --locked --offline -j1 -- --test-threads=1",
+     "exit_code": 101,
+     "error": "no matching package named `rusqlite` found",
+     "tests_executed": 0,
+     "missing_prerequisites": [
+      "populated Cargo registry cache for the 50 packages in scripts/verification/eligibility-review/Cargo.lock"
+     ]
+    },
+    {
+     "phase": "1-offline-no-cache",
+     "classification": "unavailable_tooling",
+     "setup": "no extern crates supplied",
+     "command": "rustc --edition 2021 --test scripts/verification/regressions/eligibility_6.rs",
+     "exit_code": 1,
+     "error": "6 errors: unresolved crates serde_json, sha2",
+     "tests_executed": 0,
+     "missing_prerequisites": [
+      "populated Cargo registry cache for the 50 packages in scripts/verification/eligibility-review/Cargo.lock"
+     ]
+    },
+    {
+     "phase": "2-offline-after-fetch",
+     "classification": "verified_pass",
+     "setup": "scratch crate = scripts/verification/eligibility-review/Cargo.toml and Cargo.lock from the same SHA, unchanged except [lib] path set to the regression file inside a git-archive export of the SHA; scratch CARGO_HOME; CARGO_NET_OFFLINE=true",
+     "command": "cargo test --manifest-path <scratch>/Cargo.toml --locked --offline -j1 -- --test-threads=1",
+     "exit_code": 0,
+     "summary": {
+      "passed": 51,
+      "failed": 0,
+      "ignored": 0,
+      "filtered_out": 0
+     },
+     "new_tests": {
+      "count": 5,
+      "names": [
+       "a_plan_with_drifted_dependencies_or_exclusions_is_never_ready",
+       "a_wrong_scope_trusted_plan_cannot_ready_the_candidate",
+       "eligibility_blocks_a_target_bound_to_a_drifted_plan_in_either_direction",
+       "incomplete_closure_or_exclusion_shape_is_rejected_not_defaulted",
+       "plan_binding_changes_with_every_edge_and_exclusion_and_stays_scoped"
+      ]
+     },
+     "imported_tests": {
+      "count": 46,
+      "by_module": {
+       "eligibility::tests": {
+        "count": 19,
+        "names": [
+         "a_new_run_or_worker_invalidates_prior_approval",
+         "a_proposal_grants_neither_formal_review_nor_aggregate_approval",
+         "confirmed_failure_survives_loss_of_live_tracking",
+         "cross_scope_checkpoint_replay_cannot_initialize_or_predict",
+         "every_receipt_must_match_the_exact_authenticated_run_once",
+         "first_use_requires_explicit_scope_initialization",
+         "late_failure_survives_reopen_ref_and_policy_changes_without_crossing_scope",
+         "missing_or_untrusted_provenance_and_ambiguous_evidence_never_pass",
+         "no_false_green_for_an_unpredicted_target_or_an_advisory_conflict",
+         "prediction_recovery_requires_matching_durable_acknowledgement",
+         "repeated_observations_keep_one_prediction_and_never_reopen_after_failure",
+         "restart_rejects_missing_reset_and_rolled_back_history",
+         "revocation_and_lease_boundaries_cannot_reuse_an_old_prediction",
+         "rollback_preserves_ci_and_cannot_clear_a_contradiction",
+         "self_review_aliases_and_self_approval_are_rejected",
+         "stale_head_changed_base_candidate_policy_or_rewind_invalidates_every_record",
+         "unavailable_storage_blocks_predictions_and_requires_failure_redelivery",
+         "uncertain_failure_write_quarantines_only_the_original_scope",
+         "weakening_the_selected_plan_or_review_policy_has_no_authority"
+        ]
+       },
+       "evidence::tests": {
+        "count": 27,
+        "names": [
+         "approval_expires_and_is_bound_to_the_exact_run",
+         "artifact_cost_cannot_mask_an_applicable_failure",
+         "authenticated_results_still_need_all_independent_recipe_inputs",
+         "changed_prerequisites_invalidate_the_transitive_closure",
+         "duplicate_pass_never_authorizes_reuse_or_hides_a_dependent_failure",
+         "eviction_is_bounded_scoped_and_atomic",
+         "expiry_is_exclusive_and_calendar_validation_is_strict",
+         "failed_unknown_interrupted_and_policy_conflicts_never_reuse_or_leak",
+         "forged_pass_and_superseded_pass_are_rejected",
+         "graph_must_be_closed_acyclic_and_unambiguous",
+         "head_rollback_does_not_restore_an_old_approval",
+         "incomplete_plan_or_unmeasured_result_cannot_retain_approval",
+         "malformed_or_ambiguous_wire_is_rejected",
+         "malformed_sibling_invalidates_the_whole_batch_before_reuse",
+         "measure_blob_reads",
+         "measure_exact_decisions",
+         "mixed_batch_preserves_only_applicable_failure_in_either_order",
+         "moved_heads_keep_only_local_equivalence_and_reset_approval",
+         "no_replay_into_another_project_or_trust_domain",
+         "no_wire_document_can_supply_trust",
+         "omitted_results_and_unmatched_measurements_have_distinct_buckets",
+         "required_outputs_must_be_available_intact_and_worth_reusing",
+         "reuse_must_be_strictly_cheaper",
+         "scope_size_and_digest_are_all_required",
+         "stale_prerequisite_disqualifies_current_consumer_and_cannot_block",
+         "utc_fraction_is_optional_and_exact_to_six_digits",
+         "v1_independent_git_widths_and_token_and_list_constraints"
+        ]
+       }
+      }
+     }
+    },
+    {
+     "phase": "3-header-command-as-written",
+     "classification": "verified_pass",
+     "setup": "fenced sh block from the file header run verbatim with a git-archive export of the SHA as working directory; environment overrides: scratch CARGO_HOME, CARGO_NET_OFFLINE=true, TMPDIR, and CARGO_TARGET_DIR (header keeps build outputs in the scratch directory)",
+     "command": "cargo test --manifest-path \"$scratch/Cargo.toml\" --offline -j1 --test eligibility_6 -- --test-threads=1",
+     "exit_code": 0,
+     "summary": {
+      "passed": 51,
+      "failed": 0,
+      "ignored": 0,
+      "filtered_out": 0
+     },
+     "new_tests": {
+      "count": 5,
+      "names": [
+       "a_plan_with_drifted_dependencies_or_exclusions_is_never_ready",
+       "a_wrong_scope_trusted_plan_cannot_ready_the_candidate",
+       "eligibility_blocks_a_target_bound_to_a_drifted_plan_in_either_direction",
+       "incomplete_closure_or_exclusion_shape_is_rejected_not_defaulted",
+       "plan_binding_changes_with_every_edge_and_exclusion_and_stays_scoped"
+      ]
+     },
+     "imported_tests": {
+      "count": 46,
+      "by_module": {
+       "eligibility::tests": {
+        "count": 19,
+        "names": [
+         "a_new_run_or_worker_invalidates_prior_approval",
+         "a_proposal_grants_neither_formal_review_nor_aggregate_approval",
+         "confirmed_failure_survives_loss_of_live_tracking",
+         "cross_scope_checkpoint_replay_cannot_initialize_or_predict",
+         "every_receipt_must_match_the_exact_authenticated_run_once",
+         "first_use_requires_explicit_scope_initialization",
+         "late_failure_survives_reopen_ref_and_policy_changes_without_crossing_scope",
+         "missing_or_untrusted_provenance_and_ambiguous_evidence_never_pass",
+         "no_false_green_for_an_unpredicted_target_or_an_advisory_conflict",
+         "prediction_recovery_requires_matching_durable_acknowledgement",
+         "repeated_observations_keep_one_prediction_and_never_reopen_after_failure",
+         "restart_rejects_missing_reset_and_rolled_back_history",
+         "revocation_and_lease_boundaries_cannot_reuse_an_old_prediction",
+         "rollback_preserves_ci_and_cannot_clear_a_contradiction",
+         "self_review_aliases_and_self_approval_are_rejected",
+         "stale_head_changed_base_candidate_policy_or_rewind_invalidates_every_record",
+         "unavailable_storage_blocks_predictions_and_requires_failure_redelivery",
+         "uncertain_failure_write_quarantines_only_the_original_scope",
+         "weakening_the_selected_plan_or_review_policy_has_no_authority"
+        ]
+       },
+       "evidence::tests": {
+        "count": 27,
+        "names": [
+         "approval_expires_and_is_bound_to_the_exact_run",
+         "artifact_cost_cannot_mask_an_applicable_failure",
+         "authenticated_results_still_need_all_independent_recipe_inputs",
+         "changed_prerequisites_invalidate_the_transitive_closure",
+         "duplicate_pass_never_authorizes_reuse_or_hides_a_dependent_failure",
+         "eviction_is_bounded_scoped_and_atomic",
+         "expiry_is_exclusive_and_calendar_validation_is_strict",
+         "failed_unknown_interrupted_and_policy_conflicts_never_reuse_or_leak",
+         "forged_pass_and_superseded_pass_are_rejected",
+         "graph_must_be_closed_acyclic_and_unambiguous",
+         "head_rollback_does_not_restore_an_old_approval",
+         "incomplete_plan_or_unmeasured_result_cannot_retain_approval",
+         "malformed_or_ambiguous_wire_is_rejected",
+         "malformed_sibling_invalidates_the_whole_batch_before_reuse",
+         "measure_blob_reads",
+         "measure_exact_decisions",
+         "mixed_batch_preserves_only_applicable_failure_in_either_order",
+         "moved_heads_keep_only_local_equivalence_and_reset_approval",
+         "no_replay_into_another_project_or_trust_domain",
+         "no_wire_document_can_supply_trust",
+         "omitted_results_and_unmatched_measurements_have_distinct_buckets",
+         "required_outputs_must_be_available_intact_and_worth_reusing",
+         "reuse_must_be_strictly_cheaper",
+         "scope_size_and_digest_are_all_required",
+         "stale_prerequisite_disqualifies_current_consumer_and_cannot_block",
+         "utc_fraction_is_optional_and_exact_to_six_digits",
+         "v1_independent_git_widths_and_token_and_list_constraints"
+        ]
+       }
+      }
+     }
+    }
+   ]
+  }
+ ],
+ "gaps": [
+  "T366 header run recipe is not reproducible as written: --locked fails without a matching lockfile; tests pass only with the pinned eligibility-review manifest",
+  "T367 header script omits --locked; Cargo rewrote the scratch lockfile copy from 51 to 22 packages (serde_json and sha2 versions unchanged)",
+  "T367 header run deviated from the header by redirecting CARGO_TARGET_DIR",
+  "dependency crates were fetched from crates.io once in this session rather than taken from a pre-existing cache",
+  "commit signatures not verified: no allowed-signers file configured",
+  "rustfmt --check exits 1 for each regression file together with its included modules (parses; formatting differences not localised)",
+  "imported module tests ran against module snapshots that are byte-identical to base main; they are not new coverage",
+  "results are from single runs on one host; no repeat runs",
+  "raw logs are session-local and not included"
+ ]
+}
