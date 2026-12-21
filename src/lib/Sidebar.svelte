@@ -28,6 +28,7 @@
   }
 
   const project = $derived(projects.list.find(p => p.id === openProject));
+  const projectId = $derived(project?.id);
   const groups = $derived(groupThreads(projects.threads[openProject ?? ""] ?? []));
   const globalLinks = [["artifacts", "Artifacts"], ["setup", "Check setup"], ["settings", "Settings"]] as const;
   const shortcuts = [
@@ -52,7 +53,8 @@
     panel = null;
   });
   $effect(() => {
-    if (project) switcher.querySelector(".active")?.scrollIntoView?.({ block: "nearest" });
+    // Only on a project change, not each time a refresh replaces the list.
+    if (projectId) switcher.querySelector(".active")?.scrollIntoView?.({ block: "nearest" });
   });
   // Opening a thread through the quick switcher can land below the visible rows.
   $effect(() => {

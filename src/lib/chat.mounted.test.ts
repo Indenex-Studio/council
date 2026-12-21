@@ -433,6 +433,8 @@ it.each([false, true])("removes a deleted project group from the mounted sidebar
     action("Delete").click();
     if (switched) app.view = { kind: "artifacts" };
     await vi.waitFor(() => expect(projects.groupChats[projectId]).toEqual([]));
+    // Navigation closes the dropdown; reopen it so the check sees the live list.
+    if (!switched) openSidebarMenu("Group chats");
     expect(target.querySelector('button[title="Hearthwood: Plan the bridge level"]')).toBeNull();
     expect(app.view).toEqual(switched ? { kind: "artifacts" } : { kind: "project", id: projectId, section: "chat" });
     expect(chat.view).toBeNull();
