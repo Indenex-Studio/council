@@ -55,6 +55,8 @@ pub struct AppState {
     pub(crate) slot_waiters: Mutex<crate::projects::autopilot::SlotBook>,
     /// Transient scan positions and ready clocks for the heartbeat's diagnostics.
     pub(crate) dispatch_health: Mutex<crate::projects::queue_health::State>,
+    /// Where the next instruction reconcile pass resumes its walk over waiting workers.
+    pub(crate) instruction_cursor: Mutex<String>,
     /// `COUNCIL_SELFTEST` mode, if the app was started for a self-test.
     pub selftest: Option<String>,
 }
@@ -91,6 +93,7 @@ impl AppState {
             recovery_after: Default::default(),
             slot_waiters: Default::default(),
             dispatch_health: Default::default(),
+            instruction_cursor: Default::default(),
             selftest: crate::selftest::mode(),
         }
     }

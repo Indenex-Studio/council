@@ -253,8 +253,6 @@ pub fn echoed(st: &AppState, thread_id: &str, text: &str) {
                        WHERE id=?1 AND thread_id=?2 AND phase='handed'", params![id, thread_id, now_ms()]);
 }
 
-static CURSOR: LazyLock<StdMutex<String>> = LazyLock::new(Default::default);
-
 // One handoff at a time per worker keeps FIFO order across concurrent callers.
 static PUMPS: LazyLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
@@ -371,7 +369,7 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
     }
     // Workers that stay stopped keep their rows pending. Walk the due workers from a rotating
     // cursor, so a full page of waiting ones can't hide the rest.
-    let after = CURSOR.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let after = st.instruction_cursor.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let due = due_page(st, now, &after);
     let next = if (due.len() as i64) < PAGE { String::new() } else { due.last().cloned().unwrap_or_default() };
     let mut due = due;
@@ -380,7 +378,7 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
         let room = PAGE as usize - due.len();
         due.extend(due_page(st, now, "").into_iter().filter(|id| id.as_str() <= after.as_str()).take(room));
     }
-    *CURSOR.lock().unwrap_or_else(|p| p.into_inner()) = next;
+    *st.instruction_cursor.lock().unwrap_or_else(|p| p.into_inner()) = next;
     for thread_id in due {
         if st.store.thread(&thread_id).is_err() {
             // The worker was deleted: nothing can deliver these.
