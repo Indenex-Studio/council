@@ -4,8 +4,8 @@ On by default. Settings → Workers → Cloud first (`cloud_first`). Code: [proj
 
 **Running on this computer is a last resort.** The coordinator's new work, its reviews and its
 builds and tests run in the cloud, as **Codex cloud tasks**, so they put no load on this computer.
-Local worker slots are kept for work only a desktop or laptop can do: a GPU, desktop art software,
-local hardware, and graphical work that needs visual sign-off.
+Local worker slots are kept for work only a desktop or laptop can do: a GPU, desktop art software
+and local hardware.
 
 ## How Council decides
 
@@ -17,8 +17,7 @@ local hardware, and graphical work that needs visual sign-off.
    default (Project → Settings), that still applies, unchanged.
 3. **Cloud first** (this setting). The work goes to a Codex cloud task. Only these keep it here,
    and each is logged with its reason:
-   - **Graphical work** (`visual=true`): its visual sign-off uses images shared from this computer.
-   - **A local `task_kind`:** `gpu`, `art`, `artwork`, `visual`, `hardware`, `desktop` or `local`.
+   - **A local `task_kind`:** `gpu`, `art`, `artwork`, `hardware`, `desktop` or `local`.
    - **The title or task names something only this computer has**, matched on whole words,
      case-insensitively:
      - a GPU: *gpu, cuda, cudnn, rocm, opencl, tensorrt, nvidia, vram*;
@@ -28,11 +27,17 @@ local hardware, and graphical work that needs visual sign-off.
      - local software or hardware: *Xcode, iOS simulator, Android emulator, adb, USB, Bluetooth,
        serial port, webcam, microphone, gamepad, game controller, Ollama, LM Studio*.
    - **An explicit `device` or `start_from_branch`.**
+   - **A review of work on another computer**, which Council can't push to GitHub from here.
    - **The project isn't on GitHub** (no GitHub repo or no local repository).
    - **No Codex account is set up**, or routing policy doesn't allow a cloud launch for the work.
 
    Everything else goes to the cloud, including what used to stay here:
    - **Reviews and read-only work** run as read-only Codex cloud tasks (see below).
+   - **Graphical work** (`visual=true`) that doesn't name a GPU or desktop app: the cloud worker
+     captures screenshots or CPU renders headlessly and commits them under `.council/visuals/` on
+     its branch. The coordinator shares them with `share_media` (the worker's id and the file's
+     repository path; Council reads it from the pushed branch at its head), and the usual concept
+     and final sign-offs follow with `request_visual_signoff`.
    - **A `model`, `effort` or `speed` choice, or a Claude backend or account**, is dropped: a
      Codex cloud task can't honor it. The placement says so.
    - **A local base with commits GitHub doesn't have:** the task starts from the base on GitHub,
@@ -64,10 +69,14 @@ what Council does with it: Council never reviews, publishes or merges anything f
 worker's branch, and a push to the reviewed branch makes the verdict stale. Claude Code on the web
 has no reliable end of turn, so read-only Claude cloud work stays unsupported.
 
+Work that ran on this computer is reviewed in the cloud too: Council first pushes the exact
+reviewed commit to the worker's own branch on GitHub (a plain push, never forced, never another
+branch), and pins the reviewer to that commit.
+
 A review runs on this computer only when the cloud can't do it, and Council logs why
-(`local-review` in the worker's handoff history): cloud first is off, the work itself ran here
-(its branch isn't on GitHub), the review policy requires a provider other than Codex
-(`cross_provider_review = "require"`), or no Codex account is set up.
+(`local-review` in the worker's handoff history): cloud first is off, the work is on another
+computer, the push was refused (the branch on GitHub moved elsewhere), the review policy requires
+a provider other than Codex (`cross_provider_review = "require"`), or no Codex account is set up.
 
 ## Builds and tests
 

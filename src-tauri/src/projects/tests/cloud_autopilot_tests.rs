@@ -338,3 +338,55 @@ async fn coordinator_cloud_review_counts_only_for_its_start_commit() {
     assert_eq!(reviews[0].data.as_ref().unwrap()["expected_sha"], head.as_str());
     assert_eq!(reviews[0].data.as_ref().unwrap()["passed"], false);
 }
+
+/// Work from this computer is pushed (that exact commit, its own branch, never forced) so a cloud
+/// reviewer can fetch it; a cloud worker's committed screenshot is read from its pushed head.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_work_is_pushed_for_review_and_cloud_images_are_read_from_the_branch() {
+    let (d, st, _sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let root = d.path();
+    let repo = root.join("repo");
+    let origin = root.join("origin.git");
+    git::git(root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["push", "-q", "origin", "main"]).unwrap();
+
+    // A cloud worker's screenshot, committed and pushed to its branch.
+    let work = root.join("cloud");
+    git::git(root, &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]).unwrap();
+    fs::create_dir_all(work.join(".council/visuals")).unwrap();
+    fs::write(work.join(".council/visuals/concept.png"), b"\x89PNG fake").unwrap();
+    let head = push(root, &work, "feature");
+    let bytes = autopilot::file_at_cloud_head(&st, &t, ".council/visuals/concept.png").await.unwrap();
+    assert_eq!(bytes, b"\x89PNG fake");
+    for bad in ["../etc/passwd", "/etc/passwd", "-x", "a//b", "HEAD:x"] {
+        assert!(autopilot::file_at_cloud_head(&st, &t, bad).await.is_err(), "{bad}");
+    }
+    assert!(autopilot::file_at_cloud_head(&st, &t, ".council/visuals/missing.png").await.is_err());
+    let _ = head;
+
+    // Local work: its exact commit goes to its own branch on GitHub.
+    let wt = root.join("local-wt");
+    git::git(&repo, &["worktree", "add", "-q", "-b", "local/work", wt.to_str().unwrap(), "main"]).unwrap();
+    fs::write(wt.join("local.txt"), "x").unwrap();
+    git::git(&wt, &["add", "."]).unwrap();
+    git::git(&wt, &["-c", "user.name=W", "-c", "user.email=w@example.invalid", "commit", "-qm", "local"]).unwrap();
+    let local_head = git::git(&wt, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+    let mut local = t.clone();
+    local.cloud = false;
+    local.worktree_path = Some(wt.display().to_string());
+    local.branch = Some("local/work".into());
+    autopilot::push_for_review(&st, &local, &local_head).await.unwrap();
+    assert_eq!(git::git(&origin, &["rev-parse", "refs/heads/local/work"]).unwrap().trim(), local_head);
+    // A branch on GitHub that moved elsewhere is never overwritten.
+    let other = git::git(&repo, &["rev-parse", "main"]).unwrap().trim().to_string();
+    git::git(&repo, &["push", "-q", "-f", "origin", &format!("{other}:refs/heads/local/work")]).unwrap();
+    fs::write(wt.join("local2.txt"), "y").unwrap();
+    git::git(&wt, &["add", "."]).unwrap();
+    git::git(&wt, &["-c", "user.name=W", "-c", "user.email=w@example.invalid", "commit", "-qm", "local2"]).unwrap();
+    let rewritten = git::git(&wt, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+    git::git(&origin, &["update-ref", "refs/heads/local/work", &git::git(&origin, &["commit-tree", "-m", "elsewhere", &format!("{other}^{{tree}}")]).unwrap().trim().to_string()]).unwrap();
+    assert!(autopilot::push_for_review(&st, &local, &rewritten).await.is_err());
+    // Cloud work and work on another computer are never pushed from here.
+    assert!(autopilot::push_for_review(&st, &t, &local_head).await.is_err());
+}

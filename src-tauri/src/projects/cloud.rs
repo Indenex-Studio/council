@@ -33,7 +33,7 @@ pub(super) fn check_launcher(dir: &std::path::Path, repo: &str) -> Result<()> {
     Ok(())
 }
 
-fn gh_helper(st: &AppState) -> Result<String> {
+pub(super) fn gh_helper(st: &AppState) -> Result<String> {
     let gh = crate::github::gh_program(st)?;
     Ok(format!("credential.helper=!{} auth git-credential", gh.display()))
 }
@@ -144,6 +144,9 @@ pub fn brief(project: &Project, thread: &Thread, rules: &str) -> Result<String> 
     ));
     if let Some(n) = thread.issue {
         s.push_str(&format!("- This work is for GitHub issue #{n}.\n"));
+    }
+    if thread.visual {
+        s.push_str("- This is graphical work that the user signs off. Capture what it looks like headlessly in your environment (for example Playwright screenshots, or CPU rendering), and commit the images (PNG or JPEG, under 20 MB each) under `.council/visuals/` on your branch, then push. Start with concept images only, push them, and stop so the user can approve the concept before you build. List each image's path in your summary.\n");
     }
     s.push_str("- If you need a decision from the user, ask one short question and stop.\n- Finish with a short summary: what changed, how you checked it, the branch you pushed and its last commit.\n\nTask:\n");
     s.push_str(&thread.task);

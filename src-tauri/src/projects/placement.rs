@@ -1,7 +1,8 @@
 //! Cloud first (Settings → Workers, `cloud_first`, on by default): where the coordinator's new
 //! work runs when it doesn't say. Running on this computer is a last resort: work goes to a Codex
-//! cloud task unless it truly can't run there (a GPU, desktop art software, local hardware,
-//! graphical sign-off work, or a project that isn't on GitHub). Reviews run in the cloud too
+//! cloud task unless it truly can't run there (a GPU, desktop art software, local hardware, or a
+//! project that isn't on GitHub). Graphical work runs in the cloud too: it captures screenshots
+//! headlessly and commits them, and Council shares them from the branch for sign-off. Reviews run in the cloud too
 //! (projects::autopilot). When every Codex account is busy, the work waits for the cloud instead
 //! of running here. See docs/cloud-first.md.
 //!
@@ -29,7 +30,7 @@ pub enum Placement {
 }
 
 /// `task_kind` values that name work only this computer can do.
-const LOCAL_KINDS: &[&str] = &["gpu", "art", "artwork", "visual", "hardware", "desktop", "local"];
+const LOCAL_KINDS: &[&str] = &["gpu", "art", "artwork", "hardware", "desktop", "local"];
 
 /// Words and phrases in a task that mean it needs this computer, with the reason. Matched on
 /// whole words, case-insensitively. Running here is a last resort, so the list is only what the
@@ -67,9 +68,6 @@ fn words(text: &str) -> String {
 /// Why this `spawn_worker` request needs this computer, from what it says about itself, or None.
 /// Reviews and read-only work are not on this list: they run in the cloud.
 pub fn local_only(args: &Value) -> Option<String> {
-    if args["visual"] == true {
-        return Some("graphical work needs visual sign-off on this computer".into());
-    }
     if let Some(kind) = args["task_kind"].as_str() {
         if LOCAL_KINDS.contains(&kind.to_ascii_lowercase().as_str()) {
             return Some(format!("its task kind is {kind}"));
@@ -105,11 +103,12 @@ fn decide(st: &AppState, project: &Project, args: &Value, task: &Value, delegate
     if args.get("device").is_some() {
         return local("a computer was chosen for it");
     }
-    // A cloud reviewer fetches the reviewed branch from GitHub: only Codex cloud work is there.
+    // A cloud reviewer fetches the reviewed branch from GitHub. Council pushes work from this
+    // computer there first (spawn_worker); work on another computer can't be pushed from here.
     if let Some(id) = args["review_of"].as_str() {
         let target = st.store.thread(id)?;
-        if !(target.cloud && target.backend == "codex") {
-            return local("it reviews work that ran on a computer, whose branch isn't on GitHub");
+        if !target.cloud && target.worktree_path.as_deref().is_none_or(|w| crate::devices::split(w).is_some()) {
+            return local("it reviews work on another computer, which Council can't push for a cloud review");
         }
     }
     if args.get("start_from_branch").is_some() {
@@ -161,7 +160,6 @@ mod tests {
         let plain = json!({"title": "Fix login bug", "task": "The login form rejects valid emails. Add a test."});
         assert_eq!(local_only(&plain), None);
         for (args, why) in [
-            (json!({"title": "Hero sprite", "task": "x", "visual": true}), "graphical"),
             (json!({"title": "Train", "task": "x", "task_kind": "GPU"}), "task kind"),
             (json!({"title": "Speed up inference", "task": "Profile the CUDA kernels."}), "GPU"),
             (json!({"title": "Terrain", "task": "Export a heightmap from Gaea."}), "art software"),
@@ -179,9 +177,14 @@ mod tests {
             json!({"title": "Review", "task": "x", "task_kind": "review"}),
             json!({"title": "Assets", "task": "Regenerate the asset manifest", "task_kind": "assets"}),
             json!({"title": "Speed", "task": "Builds are slow on this machine and my laptop."}),
+            // Graphical work is screenshotted headlessly in the cloud...
+            json!({"title": "Settings page", "task": "Restyle the settings page.", "visual": true}),
+            json!({"title": "Menu", "task": "x", "task_kind": "visual"}),
         ] {
             assert_eq!(local_only(&args), None, "{args}");
         }
+        // ...unless it drives a GPU or a desktop app.
+        assert!(local_only(&json!({"title": "Hero", "task": "Sculpt it in Blender.", "visual": true})).is_some());
         // Whole words only: "debugging" isn't "gpu", "adbc" isn't "adb", "mayan" isn't "maya".
         assert_eq!(local_only(&json!({"title": "Debugging", "task": "adbc driver for the Mayan calendar"})), None);
     }

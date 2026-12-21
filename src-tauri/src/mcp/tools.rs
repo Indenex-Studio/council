@@ -214,7 +214,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     }
     t.push(tool(
         "share_media",
-        "Show the user media in Council: concept art, a progress screenshot or render, a turntable or gameplay video, an animation, or a 3D model. Give the file's absolute path under the home folder (e.g. in your worktree or ~/TripoAssets): images PNG/JPEG/WebP/GIF (≤50 MB), videos WebM (best) or MP4/MOV (≤500 MB), 3D models GLB or binary FBX (≤300 MB; animations in the file can be played). It appears in the worker's timeline and the project's Visuals.",
+        "Show the user media in Council: concept art, a progress screenshot or render, a turntable or gameplay video, an animation, or a 3D model. Give the file's absolute path under the home folder (e.g. in your worktree or ~/TripoAssets): images PNG/JPEG/WebP/GIF (≤50 MB), videos WebM (best) or MP4/MOV (≤500 MB), 3D models GLB or binary FBX (≤300 MB; animations in the file can be played). For a cloud worker (coordinator, with its id), give the file's path in its repository instead, e.g. .council/visuals/concept.png: Council reads it from the worker's pushed branch at its current head (≤64 MB). It appears in the worker's timeline and the project's Visuals.",
         json!({"path": {"type": "string"}, "kind": {"type": "string", "enum": ["concept", "progress", "final"]}, "caption": {"type": "string", "description": "What it shows and what changed"}, "id": {"type": "string", "description": "Coordinator only: the worker this image belongs to"}}),
         &["path", "kind", "caption"],
     ));
@@ -448,13 +448,21 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if cloud && profile_is_read_only {
                     if let Some(id) = args["review_of"].as_str() {
                         let target = st.store.thread(id)?;
-                        if !(target.cloud && target.backend == "codex") {
-                            if args.get("cloud").is_some() { bail!("Only Codex cloud work can be reviewed in the cloud; review this worker with cloud=false"); }
-                            cloud = false;
-                            placement = "local: it reviews work that ran on a computer, whose branch isn't on GitHub".into();
-                        } else {
-                            let head = projects::current_head(st, &target).await.context("Council couldn't read the reviewed branch's head on GitHub, so it can't start a cloud review now")?;
-                            review_head = Some(head);
+                        // Work on this computer is pushed to its branch on GitHub first: the
+                        // same commit that is pushed is the one the reviewer is pinned to.
+                        let pushed = match projects::current_head(st, &target).await {
+                            Ok(head) if target.cloud => Ok(head),
+                            Ok(head) => projects::autopilot::push_for_review(st, &target, &head).await.map(|()| head),
+                            Err(e) => Err(e),
+                        };
+                        match pushed {
+                            Ok(head) => review_head = Some(head),
+                            Err(e) if target.cloud => return Err(e.context("Council couldn't read the reviewed branch's head on GitHub, so it can't start a cloud review now")),
+                            Err(e) => {
+                                if args.get("cloud").is_some() { bail!("Council couldn't put this work on GitHub for a cloud review ({e:#}); review it with cloud=false"); }
+                                cloud = false;
+                                placement = format!("local: Council couldn't push the reviewed work to GitHub ({e:#})");
+                            }
                         }
                     }
                 }
@@ -718,8 +726,19 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let path = s(args, "path")?.to_string();
             // A worker on another computer: fetch the file from there first.
             let device = st.store.thread(&thread).ok().and_then(|t| t.worktree_path).and_then(|w| crate::devices::split(&w).map(|(d, _)| d.to_string()));
-            let v = match device {
-                Some(dev) => {
+            // A cloud worker's image: read it from its pushed branch on GitHub, at its head.
+            let cloud_worker = worker.as_ref().filter(|w| w.cloud && w.kind == "worker").cloned();
+            let v = match (device, cloud_worker) {
+                (_, Some(w)) => {
+                    let bytes = projects::autopilot::file_at_cloud_head(st, &w, &path).await?;
+                    let ext = std::path::Path::new(&path).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                    let tmp = st.paths.data.join(format!("incoming-{}.{ext}", uuid::Uuid::new_v4()));
+                    std::fs::write(&tmp, &bytes)?;
+                    let r = crate::visuals::share(st, &g.project_id, Some(&thread), &tmp, kind, args["caption"].as_str().unwrap_or(""), &by, &backend);
+                    let _ = std::fs::remove_file(&tmp);
+                    r?
+                }
+                (Some(dev), None) => {
                     let p2 = path.clone();
                     let bytes = tokio::task::spawn_blocking(move || crate::devices::read_file(&dev, &p2)).await??;
                     let ext = std::path::Path::new(&path).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
@@ -729,7 +748,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     let _ = std::fs::remove_file(&tmp);
                     r?
                 }
-                None => crate::visuals::share(st, &g.project_id, Some(&thread), std::path::Path::new(&path), kind, args["caption"].as_str().unwrap_or(""), &by, &backend)?,
+                (None, None) => crate::visuals::share(st, &g.project_id, Some(&thread), std::path::Path::new(&path), kind, args["caption"].as_str().unwrap_or(""), &by, &backend)?,
             };
             let it = st.store.add_item(&thread, "image", &by, &v.caption, Some(&json!({"visual": v.id, "kind": v.kind, "mime": v.mime})), None, None)?;
             emit(&sink, &thread, "item", json!({"item": it}));
