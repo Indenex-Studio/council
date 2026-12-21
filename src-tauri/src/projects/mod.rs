@@ -559,6 +559,9 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         // CLI discovery can yield. Recheck the selected host and mapped directory.
         let d = crate::devices::get(&dev.name)?;
         if d != dev { bail!("Device changed during discovery"); }
+        // The device must be signed in as this worker's account, or its work and usage would
+        // land on another one.
+        let verified = crate::devices::check_account(&d, &spec.account, &st.paths.home).await?;
         launch::check_mapping(st, thread, &d, false)?;
         if crate::devices::repo_on(&d, &project.id)? != dir {
             bail!("Device repository changed before launch");
@@ -571,7 +574,7 @@ pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
         spec.device_tools = Some(spec.mcp_servers.iter().map(|m| m.name.clone()).collect());
         spec.mcp_servers.clear();
         spec.disable_mcp.clear();
-        spec.remote = Some(crate::backends::RemoteTarget { device: d, forwards: vec![(fwd, crate::mcp::socket_path(st))] });
+        spec.remote = Some(crate::backends::RemoteTarget { device: d, forwards: vec![(fwd, crate::mcp::socket_path(st))], verified });
     }
     Ok(spec)
 }
@@ -671,7 +674,7 @@ pub(crate) fn prepare_thread(st:&AppState,n:&NewThread,options:serde_json::Value
             bail!("Claude cloud requires edit_in_worktree, the project base and the web session's model. Omit device, visual work and model overrides.");
         }
         crate::github::enabled(&st)?;
-        if crate::chats::limits(&st).iter().any(|l| l.account_id == account.id && l.limited) {
+        if crate::chats::exhausted(&st, &account.id) {
             bail!("This Claude account is at its usage limit");
         }
     }
@@ -942,7 +945,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
     let claude = account.kind == BackendKind::Claude;
     if account.kind.as_str() != thread.backend { bail!("Cloud account changed"); }
     if claude && (thread.profile != "edit_in_worktree" || thread.model.is_some()
-        || crate::chats::limits(&st).iter().any(|l| l.account_id == account.id && l.limited)) {
+        || crate::chats::exhausted(&st, &account.id)) {
         bail!("Claude cloud profile, model or usage limit prevents launch");
     }
     st.store.check_worker_target(thread,None)?;

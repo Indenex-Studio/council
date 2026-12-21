@@ -131,7 +131,7 @@ For Codex cloud, local_status describes Council. Registration, restart and a sav
 pub fn pick_account(st: &AppState, project: &Project, backend: &str, named: Option<&str>) -> Result<Account> {
     let accounts = st.store.accounts()?;
     let kind = BackendKind::parse(backend)?;
-    let limited = |a: &Account| crate::chats::limits(st).iter().any(|l| l.account_id == a.id && l.limited);
+    let limited = |a: &Account| crate::chats::exhausted(st, &a.id);
     if let Some(n) = named.filter(|n| !n.trim().is_empty()) {
         return accounts.into_iter().find(|a| (a.id == n || a.name.eq_ignore_ascii_case(n)) && a.kind == kind).with_context(|| format!("No {backend} account named {n:?}"));
     }
