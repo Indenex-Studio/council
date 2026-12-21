@@ -1,0 +1,174 @@
+{
+  "schema": 1,
+  "task": "T423",
+  "issue": "Hearthwood #5813",
+  "kind": "offline_synthetic_verification",
+  "live": false,
+  "branch": "claude/council-t423-5813-observe-shadow-cost-and-retry-data",
+  "base_commit": "dc4386a65a5c7c6593cad8f66108d96a8818a622",
+  "tested_commit": "d268e00dd1f3ef2400dd888250344e4fbcc7476e",
+  "tested_files": {
+    "scripts/verification/shadow-metrics/actions_import.py": "c2aab7389c53c91afe2903c8a392a2fc454a565b",
+    "scripts/verification/shadow-metrics/test_actions_import.py": "b5583a3bdc8267d0ea8251806be5a3440d07bc65"
+  },
+  "pinned_dependency": {
+    "task": "T329",
+    "commit": "79b1574be119292608ed221f09c303633b4cd598",
+    "file": "scripts/verification/shadow-metrics/shadow_metrics.py",
+    "blob": "5ade6903c2eba4be433305d77dc5ea9a79cbf9d3",
+    "copied_into_branch": false
+  },
+  "python": "3.13.18",
+  "status_values": [
+    "verified_pass",
+    "test_failure",
+    "invocation_error",
+    "unavailable_tooling"
+  ],
+  "runs": [
+    {
+      "commit": "9a0e9a8fa616681767a2c96e31d9d1319ef59299",
+      "where": "branch checkout",
+      "command": "python3 -IB -m unittest discover -s scripts/verification/shadow-metrics",
+      "exit_status": 0,
+      "tests": 34,
+      "passed": 33,
+      "skipped": 1,
+      "failed": 0,
+      "status": "verified_pass",
+      "note": "Skipped test needs T329 shadow_metrics.py, which is not on this branch."
+    },
+    {
+      "commit": "9a0e9a8fa616681767a2c96e31d9d1319ef59299",
+      "where": "scratch beside pinned T329",
+      "setup": "Fresh scratch folder holding the T329 shadow-metrics files extracted from the pinned commit plus actions_import.py and test_actions_import.py taken from the tested commit.",
+      "command": "python3 -IB -m unittest discover -s pinned/sm",
+      "exit_status": 0,
+      "tests": 46,
+      "passed": 46,
+      "skipped": 0,
+      "failed": 0,
+      "status": "verified_pass",
+      "note": "34 importer tests plus T329's own 12."
+    },
+    {
+      "commit": "9a0e9a8fa616681767a2c96e31d9d1319ef59299",
+      "where": "scratch beside pinned T329",
+      "command": "python3 -IB -m unittest pinned/sm/test_shadow_metrics.py",
+      "exit_status": 1,
+      "tests": 1,
+      "passed": 0,
+      "skipped": 0,
+      "failed": 1,
+      "status": "invocation_error",
+      "note": "Redundant command of mine: in isolated mode the test file could not import its sibling module. The same 12 T329 tests passed in the discover run above. Not a product failure."
+    },
+    {
+      "commit": "d964318430902198e2af94cb12badad2e53c0386",
+      "where": "branch checkout",
+      "command": "python3 -IB -m unittest discover -s scripts/verification/shadow-metrics",
+      "exit_status": 0,
+      "tests": 35,
+      "passed": 33,
+      "skipped": 2,
+      "failed": 0,
+      "status": "verified_pass",
+      "note": "Both T329-dependent tests skipped, so this run did not exercise the new test."
+    },
+    {
+      "commit": "d964318430902198e2af94cb12badad2e53c0386",
+      "where": "scratch beside pinned T329",
+      "setup": "Fresh scratch folder holding the T329 shadow-metrics files extracted from the pinned commit plus actions_import.py and test_actions_import.py taken from the tested commit.",
+      "command": "python3 -IB -m unittest discover -s pinned/sm -v",
+      "exit_status": 1,
+      "tests": 47,
+      "passed": 46,
+      "skipped": 0,
+      "failed": 1,
+      "status": "test_failure",
+      "failed_test": "test_partial_rerun_and_missing_attempt_through_t329",
+      "note": "Fixture error in the new test: it supplied a merge for a PR absent from that scenario, so the importer correctly reported one unmatched merge that the test did not expect. Importer unchanged; fixed in d268e00."
+    },
+    {
+      "commit": "d268e00dd1f3ef2400dd888250344e4fbcc7476e",
+      "where": "branch checkout",
+      "command": "python3 -IB -m unittest discover -s scripts/verification/shadow-metrics",
+      "exit_status": 0,
+      "tests": 35,
+      "passed": 33,
+      "skipped": 2,
+      "failed": 0,
+      "status": "verified_pass",
+      "note": "Both T329-dependent tests skipped because shadow_metrics.py is not on this branch."
+    },
+    {
+      "commit": "d268e00dd1f3ef2400dd888250344e4fbcc7476e",
+      "where": "scratch beside pinned T329",
+      "setup": "Fresh scratch folder holding the T329 shadow-metrics files extracted from the pinned commit plus actions_import.py and test_actions_import.py taken from the tested commit.",
+      "command": "python3 -IB -m unittest discover -s shadow-metrics -v",
+      "exit_status": 0,
+      "tests": 47,
+      "passed": 47,
+      "skipped": 0,
+      "failed": 0,
+      "status": "verified_pass",
+      "note": "35 importer tests, none skipped, plus T329's own 12."
+    },
+    {
+      "commit": null,
+      "where": "not run",
+      "command": null,
+      "exit_status": null,
+      "tests": 0,
+      "status": "unavailable_tooling",
+      "note": "T329 states Python 3.10+. Only Python 3.13 was available offline; 3.10 to 3.12 are untested."
+    }
+  ],
+  "end_to_end_findings": {
+    "test": "test_actions_import.ComparisonTests.test_partial_rerun_and_missing_attempt_through_t329",
+    "verified_at": "d268e00dd1f3ef2400dd888250344e4fbcc7476e",
+    "fixtures": "synthetic",
+    "partial_rerun_with_carried_forward_job": {
+      "attempt_1_runner_ms": 150000,
+      "attempt_2_runner_ms": 40000,
+      "carried_forward_job_ms_excluded": 120000,
+      "t329_runner_total_ms": 190000,
+      "total_if_double_counted_ms": 310000,
+      "t329_attempts": 2,
+      "t329_retries": 1,
+      "t329_false_accepts": 1,
+      "t329_confirmed": 0
+    },
+    "missing_attempt": {
+      "exported_attempt_outcome": "pass",
+      "absent_attempt_outcome": "missing",
+      "t329_ci_outcome": "unknown",
+      "t329_classification": "fallback",
+      "t329_confirmed": 0,
+      "t329_runner_total_ms": null,
+      "t329_runner_minutes_per_merged_pr": null,
+      "importer_gaps": [
+        "attempts_missing",
+        "runner_time_unknown"
+      ],
+      "activation_blockers": [
+        "synthetic_only",
+        "false_accept",
+        "unknown_pair"
+      ]
+    }
+  },
+  "limitations": [
+    "Synthetic fixtures only. No real GitHub Actions export has been imported.",
+    "No activation, saving or live claim. T329's synthetic_only blocker always remains.",
+    "The carried-forward rule (a job in a later attempt that finished before that attempt began adds no time) is an assumption about how GitHub lists partial re-runs and is unverified against real exports.",
+    "A job that keeps its id across attempts is counted once; a carried job given a new id is recognized only by its timestamps.",
+    "Runner time is job wall time, not billed minutes.",
+    "Runs that do not list exactly one PR at their own revision are excluded and counted, unless a caller supplies the revision.",
+    "A target is a PR plus head commit, not the full T225 target.",
+    "One selected workflow stands for the whole required-CI outcome.",
+    "Merges and shadow decisions come only from a caller-supplied observations file and are otherwise unknown.",
+    "Local overhead and CI latency are not imported.",
+    "Mandatory CI did not run these scripts; all results are from manual offline runs."
+  ]
+}
