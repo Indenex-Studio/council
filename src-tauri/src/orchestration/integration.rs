@@ -916,6 +916,8 @@ async fn t197_refresh_releases_only_expired_account_hold() {
             &json!({}),
         )
     };
+    // The other provider is held too, so a held `a` can't be rerouted there.
+    chats::set_limit(&st, &st.sink(), &b.id, true, Some(now + 7 * 86400));
     for reset in [None, Some(now + 3600)] {
         chats::set_limit(&st, &st.sink(), &a.id, true, reset);
         chats::refresh_codex_usage(&st).await;
@@ -1564,4 +1566,38 @@ async fn check_mcp_launches(upgrade_queued: bool) {
         assert!(projects::is_running(&st, worker).await);
         projects::stop(&st, worker).await.unwrap();
     }
+}
+
+/// Work for an account (or the default Claude) that's at a usage limit goes to an account with
+/// usage left, including when only the stored balance remembers the limit (after a restart).
+#[tokio::test]
+async fn exhausted_accounts_reroute_to_one_with_usage() {
+    use crate::chats;
+    let (st, _, p, a, b) = fixture();
+    let project = st.store.project(&p).unwrap();
+    let now = crate::store::now_ms();
+    let pick = |args: Value| delegate(&st, &project, &args, &json!({}));
+    assert_eq!(pick(json!({"backend":"claude"})).unwrap().id, b.id);
+    // Only the stored balance knows: Claude's weekly window is used up until tomorrow.
+    let row = json!({"account_id":b.id,"provider":"claude","observed_at_ms":now,"weekly_remaining_pct":0.0,"weekly_reset_at_ms":now+86_400_000});
+    st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", params![b.id, row.to_string()]).unwrap();
+    assert!(chats::exhausted(&st, &b.id));
+    for args in [json!({"backend":"claude"}), json!({"account":b.name}), json!({})] {
+        let got = pick(args.clone()).unwrap();
+        assert_eq!(got.id, a.id, "{args}");
+    }
+    assert_eq!(crate::orchestration::rerouted_from(&json!({"account":b.name}), &a).as_deref(), Some(b.name.as_str()));
+    assert_eq!(crate::orchestration::rerouted_from(&json!({"backend":"claude"}), &a).as_deref(), Some("claude"));
+    assert_eq!(crate::orchestration::rerouted_from(&json!({}), &a), None);
+    // With nowhere to go, the original refusal stands.
+    chats::set_limit(&st, &st.sink(), &a.id, true, Some(now / 1000 + 3600));
+    assert!(pick(json!({"backend":"claude"})).is_err());
+    // An undated 0% reading holds an account for an hour, not until some later reading.
+    chats::set_limit(&st, &st.sink(), &a.id, false, None);
+    let old = json!({"account_id":a.id,"provider":"codex","observed_at_ms":now-2*3_600_000,"remaining_pct":0.0});
+    st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", params![a.id, old.to_string()]).unwrap();
+    assert!(!chats::exhausted(&st, &a.id));
+    let fresh = json!({"account_id":a.id,"provider":"codex","observed_at_ms":now,"remaining_pct":0.0});
+    st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", params![a.id, fresh.to_string()]).unwrap();
+    assert!(chats::exhausted(&st, &a.id));
 }

@@ -96,11 +96,16 @@ pub(super) async fn prepare(
 fn feature_request(spec: &LaunchSpec) -> Result<serde_json::Value> {
     let checkout = spec.checkout.as_deref().context("Device probe requires a checkout")?;
     ensure!(checkout.local_project.is_none() && checkout.cwd == spec.cwd, "Device checkout changed");
-    Ok(json!({
+    let mut req = json!({
         "op": "run_worker", "program": "codex", "args": ["features", "list"],
         "checkout": checkout, "cwd": spec.cwd,
         "env_remove": ["CODEX_HOME", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]
-    }))
+    });
+    if let Some(folder) = devices::account_folder(&spec.account).filter(|_| spec.account.kind == crate::backends::BackendKind::Codex) {
+        req["env_remove"] = json!(["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]);
+        req["env_set"] = json!([["CODEX_HOME", folder]]);
+    }
+    Ok(req)
 }
 
 pub(super) async fn device_codex_features(spec: &LaunchSpec, device: &DeviceConfig) -> Result<String> {
@@ -195,7 +200,7 @@ mod tests {
                     let mut spec = worker(kind, profile, &raw);
                     spec.branch = Some(branch.into());
                     apply(&mut spec, serde_json::from_value(json!(checkout))?)?;
-                    spec.remote = Some(RemoteTarget { device: device.clone(), forwards: vec![] });
+                    spec.remote = Some(RemoteTarget { device: device.clone(), forwards: vec![], verified: false });
                     assert_eq!(spec.profile, profile);
                     for resume in [false, true] {
                         spec.resume = resume.then(|| "saved".into());

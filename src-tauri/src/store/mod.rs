@@ -79,6 +79,10 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         schema::migrate(&conn)?;
         crate::orchestration::init(&conn)?;
+        // Best effort: a stale device reading only delays launches, it must not stop Council opening.
+        if let Err(e) = crate::orchestration::events::forget_device_usage(&conn) {
+            eprintln!("council: could not clear usage recorded by device workers: {e:#}");
+        }
         crate::projects::throughput::init(&conn)?;
         coordinator_notes::init(&conn)?;
         Ok(Self { conn: Mutex::new(conn), handoffs: Default::default() })

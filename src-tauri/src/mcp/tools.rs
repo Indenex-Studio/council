@@ -415,6 +415,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     if let Some(v) = args.get(key) { options[key] = v.clone(); }
                 }
                 let mut account = crate::orchestration::delegate(st,&project,args,&options)?;
+                let rerouted = crate::orchestration::rerouted_from(args, &account);
                 if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"]=json!(account.kind.as_str()); }
                 if args.get("account").is_some() { options["account_id"]=json!(account.id); }
                 // Unless the request or the project's setting says, cloud first decides
@@ -507,6 +508,9 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if let (true, Some(head)) = (t.cloud, &review_head) {
                     projects::autopilot::pin_review_head(st, &t.id, head);
                 }
+                if let Some(from) = &rerouted {
+                    projects::note(st, &sink, &t.id, &format!("{from} is at its usage limit, so Council started this on {} instead.", account.name));
+                }
                 if let Some(rest) = placement.strip_prefix("cloud: cloud first") {
                     let why = rest.trim().trim_start_matches('(').trim_end_matches(')');
                     let why = if why.is_empty() { String::new() } else { format!(" Note: {why}.") };
@@ -514,7 +518,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 } else if let Some(why) = placement.strip_prefix("local: ").filter(|w| !["requested", "cloud first is off", "the project isn't on GitHub"].contains(w)) {
                     projects::note(st, &sink, &t.id, &format!("Runs locally, not in the cloud: {why}."));
                 }
-                Ok(with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend, "placement": placement, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }})).to_string())
+                Ok(with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "rerouted_from": rerouted, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend, "placement": placement, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }})).to_string())
             }
         }
         "queue_throughput" => {

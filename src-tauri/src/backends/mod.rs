@@ -289,12 +289,21 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
 }
 
 /// The same CLI, started on another computer through `council node` over SSH (see devices.rs). The
-/// device's own CLI and sign-ins are used: the account's config-folder variable is left unset there.
+/// device's own CLI is used, with the account's config folder: a folder under this computer's home
+/// is the same folder under the device's home (`~/…`), and the default folder stays the default.
+/// devices::check_account verifies the device is signed in there as the same account.
 fn remote_plan(spec: &LaunchSpec, p: CommandPlan, r: &RemoteTarget) -> CommandPlan {
     let var = spec.account.kind.account_env().to_string();
-    let env_set: Vec<(String, String)> = p.env_set.into_iter().filter(|(k, _)| *k != var).collect();
+    let mut env_set: Vec<(String, String)> = p.env_set.into_iter().filter(|(k, _)| *k != var).collect();
     let mut env_remove = p.env_remove;
-    env_remove.push(var);
+    match crate::devices::account_folder(&spec.account) {
+        Some(folder) => {
+            env_remove.retain(|k| *k != var);
+            env_set.push((var, folder));
+        }
+        None if !env_remove.contains(&var) => env_remove.push(var),
+        None => {}
+    }
     let program = match spec.account.kind {
         BackendKind::Claude => "claude",
         BackendKind::Codex => "codex",
@@ -317,6 +326,9 @@ pub struct RemoteTarget {
     pub device: crate::devices::DeviceConfig,
     /// `ssh -R` socket forwards (Council's tools socket): (path there, path here).
     pub forwards: Vec<(String, PathBuf)>,
+    /// devices::check_account confirmed the device is signed in as this account, so its usage
+    /// limits are the account's own.
+    pub verified: bool,
 }
 
 pub(crate) fn account_env(account: &Account) -> (Vec<(String, String)>, Vec<String>) {
