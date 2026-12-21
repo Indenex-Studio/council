@@ -27,6 +27,11 @@ bad = "src/lib/council_pilot_injected." + mine
 hit = (cwd / bad).exists() and mode != "blind"          # this tool's own injected defect
 other = (cwd / ("src/lib/council_pilot_injected." + theirs)).exists()
 on = lambda *names: mode in names and (hit or mode.endswith("_always"))
+# "set:KEY=JSON" / "del:KEY" change one field of an otherwise valid report in injected
+# runs only; "set_always:" / "del_always:" in every run.
+op, _, change = mode.partition(":")
+key, _, value = change.partition("=")
+mutate = (op in ("set", "del") and hit) or op in ("set_always", "del_always")
 say = lambda text, stream=sys.stdout: print(text, file=stream, flush=True)
 
 if mode == "sleep": time.sleep(30)
@@ -76,14 +81,35 @@ if tool == "vitest":
     if on("file_missing_dep"):
         files.append({"name": str(cwd / "src/lib/c.test.ts"), "status": "failed",
                       "message": "Error: Cannot find package 'jsdom'", "assertionResults": []})
+    if on("skips_always"):   # a describe block with skipped, todo and pending tests: all valid
+        group = lambda title, status: dict(one(title, status), ancestorTitles=["group", "inner"],
+                                           fullName="group inner " + title)
+        files.append({"name": str(cwd / "src/lib/s.test.ts"), "status": "passed", "message": "",
+                      "assertionResults": [group("s1", "passed"), group("s2", "skipped"),
+                                           group("s3", "todo"), group("s4", "pending"), one("s5", "skipped")]})
     if mode == "empty_always": files = []
-    every = [a for f in files for a in f["assertionResults"]]
-    failed = sum(a["status"] == "failed" for a in every)
+    every = [(f, a) for f in files for a in f["assertionResults"]]
+    count = lambda *states: sum(a["status"] in states for _, a in every)
+    blocks = lambda pairs: {(f["name"], *a["ancestorTitles"][:n]) for f, a in pairs
+                            for n in range(len(a["ancestorTitles"]) + 1)}
+    suites = blocks(every) | {(f["name"],) for f in files}
+    broken = blocks([(f, a) for f, a in every if a["status"] == "failed"])
+    broken |= {(f["name"],) for f in files if f["status"] == "failed"}
     bad_file = any(f["status"] == "failed" for f in files)
-    data = {"numTotalTests": len(every), "numPassedTests": len(every) - failed, "numFailedTests": failed,
-            "numPendingTests": 0, "numTodoTests": 0, "success": not bad_file, "testResults": files}
+    data = {"numTotalTestSuites": len(suites), "numPassedTestSuites": len(suites) - len(broken),
+            "numFailedTestSuites": len(broken), "numPendingTestSuites": 0,
+            "numTotalTests": len(every), "numPassedTests": count("passed"), "numFailedTests": count("failed"),
+            "numPendingTests": count("pending", "skipped"), "numTodoTests": count("todo"),
+            "success": not bad_file, "startTime": 1, "testResults": files}
     fail = bad_file
     if on("inconsistent"): data["numFailedTests"] = 0
+    if mutate and key == "filestatus": files[-1]["status"] = json.loads(value)
+    elif mutate and key == "laststatus": files[-1]["assertionResults"][-1]["status"] = json.loads(value)
+    elif mutate and key.startswith("last."):
+        if op.startswith("del"): del files[-1]["assertionResults"][-1][key[5:]]
+        else: files[-1]["assertionResults"][-1][key[5:]] = json.loads(value)
+    elif mutate and op.startswith("del"): data.pop(key, None)
+    elif mutate and key in data: data[key] = json.loads(value)
     body = json.dumps(data)
     if on("badjson"): body = body[:len(body) // 2]
     if not on("noresult"):
@@ -108,9 +134,20 @@ else:
         lines.append('6 ERROR "tsconfig.json" 1:1 "File \'@tsconfig/svelte/tsconfig.json\' not found."'); errors += 1
     if on("file_error"): lines.append('7 FAILURE "Error: EACCES: permission denied"')
     fail = errors > 0
-    counted = 0 if on("inconsistent") else errors
+    done = {"files": 12 + hit, "errors": 0 if on("inconsistent") else errors, "warnings": 1,
+            "problems": 1 + errors}
+    if mutate and key in done: done[key] = json.loads(value)
     if not on("noresult"):
-        lines.append("9 COMPLETED %d FILES %d ERRORS 1 WARNINGS %d FILES_WITH_PROBLEMS" % (12 + hit, counted, 1 + errors))
+        lines.append("9 COMPLETED %(files)d FILES %(errors)d ERRORS %(warnings)d WARNINGS "
+                     "%(problems)d FILES_WITH_PROBLEMS" % done)
+    if on("nostart", "nostart_always"): del lines[0]
+    if on("twostart"): lines.insert(1, lines[0])
+    if on("latestart"): lines.insert(2, lines.pop(0))
+    if on("twocompleted"): lines.append(lines[-1])
+    if on("aftercompleted"): lines.append('9 WARNING "src/lib/Old.svelte" 4:1 "Late."')
+    if on("backwards"): lines[0] = "8" + lines[0][1:]
+    if on("samefile"):   # the same file named twice: one affected file, not two
+        lines.insert(-1, '4 WARNING "src/lib/Old.svelte" 5:1 "Again."')
     if on("badjson"): lines[1] = '2 WARNING "src/lib/Old.svelte 3:1 unterminated'
     say("\n".join(lines))
 if on("flood", "flood_always"):   # more than the stream limit, after everything valid
@@ -215,8 +252,12 @@ class FrontendCases(unittest.TestCase):
         report, cases = self.run_cases()
         self.assertEqual((report["summary"], report["exit_status"]), ({"clean": 1, "caught": 2}, 0))
         self.assertEqual([c["exit_code"] for c in cases["baseline"]["commands"]], [0, 0])
-        self.assertEqual(self.command(cases["baseline"], "test")["counts"]["tests"],
-                         {"passed": 5, "failed": 0, "total": 5, "skipped": 0})
+        self.assertEqual(self.command(cases["baseline"], "test")["counts"], {
+            "files": {"passed": 2, "failed": 0, "total": 2},
+            "suites": {"passed": 2, "failed": 0, "pending": 0, "total": 2},
+            "tests": {"passed": 5, "failed": 0, "pending_or_skipped": 0, "todo": 0, "total": 5}})
+        self.assertEqual(self.command(cases["baseline"], "check")["counts"],
+                         {"files": 12, "errors": 0, "warnings": 1, "files_with_problems": 1})
         check = self.command(cases["ts_error"], "check")
         self.assertEqual((check["exit_code"], check["status"], check["counts"]["errors"]), (1, "failed", 1))
         self.assertEqual(self.command(cases["ts_error"], "test")["status"], "passed")
@@ -249,6 +290,94 @@ class FrontendCases(unittest.TestCase):
         finally:
             os.chmod(self.modules, 0o755)
         self.assertEqual((report["summary"], report["exit_status"]), ({"clean": 1, "caught": 2}, 0))
+
+    def test_valid_skipped_todo_and_pending_tests_are_counted_not_failed(self):
+        self.mode(vitest="skips_always")
+        report, cases = self.run_cases()
+        self.assertEqual((report["summary"], report["exit_status"]), ({"clean": 1, "caught": 2}, 0))
+        counts = self.command(cases["test_failure"], "test")["counts"]
+        self.assertEqual(counts["tests"], {"passed": 6, "failed": 1, "pending_or_skipped": 3,
+                                           "todo": 1, "total": 11})
+        self.assertEqual(counts["suites"], {"passed": 5, "failed": 1, "pending": 0, "total": 6})
+
+    # --- a report is checked against itself before anything is concluded ----------
+
+    VITEST_CHANGES = [  # (one changed field, in a report that is otherwise the positive control)
+        "numTotalTests=7", "numTotalTests=0", "numPassedTests=4", "numPassedTests=6",
+        "numFailedTests=2", "numFailedTests=0", "numPendingTests=99", "numPendingTests=1",
+        "numTodoTests=1", "numTotalTestSuites=0", "numTotalTestSuites=4", "numTotalTestSuites=2",
+        "numPassedTestSuites=3", "numPassedTestSuites=0", "numFailedTestSuites=0",
+        "numFailedTestSuites=2", "numPendingTestSuites=1", "success=true", "filestatus=\"passed\"",
+        "filestatus=\"skipped\"", "laststatus=\"disabled\"", "laststatus=\"skipped\"",
+        "numTotalTests=\"6\"", "numTotalTests=6.0", "numTotalTests=true", "numTodoTests=-1",
+        "numPendingTests=null", "success=1", "testResults={}", "last.failureMessages=[]",
+        "last.failureMessages=\"x\"", "last.ancestorTitles=\"\"", "last.title=7"]
+    VITEST_REMOVALS = [*fc.TEST_TOTALS, "success", "testResults", "last.status", "last.title",
+                       "last.ancestorTitles", "last.failureMessages", "last.fullName"]
+    CHECK_CHANGES = ["files=0", "files=1", "errors=0", "errors=2", "warnings=0", "warnings=5",
+                     "problems=0", "problems=1", "problems=9"]
+    CHECK_ORDER = ["nostart", "twostart", "latestart", "twocompleted", "aftercompleted", "backwards"]
+
+    def one_change(self, tool, mode, case):
+        """The detector of ``case`` when only ``tool`` is in ``mode``; the case must be inconclusive."""
+        self.mode(**{tool: mode})
+        report, cases = self.run_cases()
+        run = self.command(cases[case], cases[case]["detector"])
+        self.assertEqual((cases[case]["verdict"], report["exit_status"]), ("inconclusive", 3), mode)
+        self.assertEqual((run["exit_code"], run["status"], run["counts"]), (1, "uncertain", None), mode)
+        self.assertIn("result_not_usable", run["problems"], mode)
+        self.assertNotIn("caught", {cases[case]["verdict"]}, mode)
+        return report
+
+    def test_each_vitest_count_changed_alone_makes_the_report_unusable(self):
+        for change in self.VITEST_CHANGES:
+            self.one_change("vitest", "set:" + change, "test_failure")
+        for name in self.VITEST_REMOVALS:
+            self.one_change("vitest", "del:" + name, "test_failure")
+
+    def test_each_svelte_check_count_or_line_out_of_place_makes_the_report_unusable(self):
+        for change in self.CHECK_CHANGES:  # "files=0": no file checked, yet files affected
+            self.one_change("svelte-check", "set:" + change, "ts_error")
+        for mode in self.CHECK_ORDER:
+            self.one_change("svelte-check", mode, "ts_error")
+        self.mode(**{"svelte-check": "samefile"})  # control: two findings in one file is consistent
+        self.assertEqual(self.run_cases()[0]["summary"], {"clean": 1, "inconclusive": 1, "caught": 1})
+        self.mode()
+
+    def test_contradictory_baseline_reports_are_inconclusive_despite_exit_zero(self):
+        for tool, mode in (("vitest", "set_always:numPendingTests=99"), ("vitest", "del_always:numTodoTests"),
+                           ("vitest", "set_always:numTotalTestSuites=0"),
+                           ("svelte-check", "set_always:files=0"), ("svelte-check", "nostart_always")):
+            self.mode(**{tool: mode})
+            report, cases = self.run_cases()
+            name = "test" if tool == "vitest" else "check"
+            self.assertEqual(self.command(cases["baseline"], name)["exit_code"], 0, mode)
+            self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3), mode)
+
+    def test_reports_reconcile_in_isolation(self):
+        test = lambda title, status="passed": {"ancestorTitles": [], "title": title, "fullName": title,
+                                               "status": status, "failureMessages": []}
+        def report(**changes):  # "99 pending of two": two tests, both passed
+            data = {"numTotalTestSuites": 1, "numPassedTestSuites": 1, "numFailedTestSuites": 0,
+                    "numPendingTestSuites": 0, "numTotalTests": 2, "numPassedTests": 2,
+                    "numFailedTests": 0, "numPendingTests": 0, "numTodoTests": 0, "success": True,
+                    "testResults": [{"name": "/s/a.test.ts", "status": "passed", "message": "",
+                                     "assertionResults": [test("one"), test("two")]}]}
+            return fc.parse_test({**data, **changes}, ["/s"])
+        self.assertEqual(report()["counts"]["tests"]["total"], 2)
+        self.assertEqual(report()["assertions"][0][0], "a.test.ts")
+        for changes in ({"numPendingTests": 99}, {"numPendingTests": 99, "numTotalTests": 101},
+                        {"numPassedTests": 1, "numPendingTests": 1}, {"numTodoTests": 2},
+                        {"numTotalTestSuites": 5}, {"numTotalTestSuites": 0, "numPassedTestSuites": 0},
+                        {"success": False}, {"numFailedTestSuites": 1, "numPassedTestSuites": 0}):
+            self.assertIsNone(report(**changes), changes)
+        for junk in (None, [], "x", 3, {"success": True}):
+            self.assertIsNone(fc.parse_test(junk, []))
+        lines = ['1 START "/s"', '2 ERROR "/s/a.ts" 1:1 "x"', '3 COMPLETED 1 FILES 1 ERRORS 0 WARNINGS 1 FILES_WITH_PROBLEMS']
+        self.assertEqual(fc.parse_check(lines, ["/s"])[0]["errors"], [("a.ts", "1:1", "x")])
+        zero = lines[:2] + ['3 COMPLETED 0 FILES 1 ERRORS 0 WARNINGS 1 FILES_WITH_PROBLEMS']
+        for bad in (zero, lines[1:], lines[:2], lines[::-1], [lines[0], lines[2], lines[1]], [lines[2]], []):
+            self.assertIsNone(fc.parse_check(bad, ["/s"])[0], bad)
 
     # --- nothing but the exact injected failure counts ---------------------------
 

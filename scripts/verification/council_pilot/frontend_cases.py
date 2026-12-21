@@ -12,6 +12,9 @@ its result approves or skips nothing.
 How a result is judged
 - The tools are asked for structured results: vitest writes its JSON report to a file the
   helper owns, svelte-check prints its ``machine`` output. Only those are evidence.
+- A structured result is used only after it is checked against itself: svelte-check's
+  START and COMPLETED lines in place and its counts equal to the diagnostics printed;
+  every vitest total equal to the statuses actually listed. See parse_check, parse_test.
 - Both output streams are read separately, with size and line-length limits, by plain
   linear line handling. Every non-blank line must be one the structured format defines.
   Anything else, a cut-off stream, an over-long line, a missing, malformed or
@@ -242,12 +245,18 @@ def relative(name, roots):
 
 
 def parse_check(lines, roots):
-    """svelte-check ``machine`` output: every line must fit the format, in order."""
-    errors, warnings, completed, unexplained = [], [], None, []
+    """svelte-check ``machine`` output, accepted only if complete, ordered and consistent.
+
+    Exactly one START first and one COMPLETED last, time stamps never going back, only
+    ERROR and WARNING lines between, and COMPLETED's numbers equal to what was printed:
+    as many errors and warnings, as many files with problems as distinct files named,
+    and no more of those than files checked. Returns (proof or None, unexplained lines).
+    """
+    errors, warnings, completed, unexplained, clock = [], [], None, [], -1
     for index, line in enumerate(lines):
         stamp, _, rest = line.partition(" ")
         kind, _, rest = rest.partition(" ")
-        ok = stamp.isascii() and stamp.isdigit() and len(stamp) <= 20
+        ok = stamp.isascii() and stamp.isdigit() and len(stamp) <= 20 and int(stamp) >= clock
         try:
             if not ok:
                 pass
@@ -260,13 +269,13 @@ def parse_check(lines, roots):
                 message = json.loads(message)
                 ok = (isinstance(name, str) and isinstance(message, str) and rest[end:end + 1] == " "
                       and row.isascii() and row.isdigit() and column.isascii() and column.isdigit()
-                      and completed is None and index > 0)
+                      and len(place) <= 20 and 0 < index < len(lines) - 1)
                 if ok:
                     (errors if kind == "ERROR" else warnings).append(
                         (relative(name, roots), place, message))
             elif kind == "COMPLETED":
                 parts = rest.split(" ")
-                ok = (completed is None and index == len(lines) - 1 and len(parts) == 8
+                ok = (index == len(lines) - 1 and index > 0 and len(parts) == 8
                       and parts[1::2] == ["FILES", "ERRORS", "WARNINGS", "FILES_WITH_PROBLEMS"]
                       and all(n.isascii() and n.isdigit() and len(n) <= 9 for n in parts[0::2]))
                 if ok:
@@ -276,63 +285,98 @@ def parse_check(lines, roots):
                 ok = False
         except ValueError:
             ok = False
-        if not ok:
+        if ok:
+            clock = int(stamp)
+        else:
             unexplained.append(line)
-    proof = None
-    if (completed and not unexplained and len(errors) == completed["errors"]
-            and len(warnings) == completed["warnings"]):
-        proof = {"counts": completed, "errors": sorted(errors), "warnings": sorted(warnings),
-                 "failed": bool(errors), "notes": [e[2] for e in errors]}
-    return proof, unexplained
+    affected = len({item[0] for item in errors + warnings})
+    if (unexplained or completed is None or completed["errors"] != len(errors)
+            or completed["warnings"] != len(warnings)
+            or completed["files_with_problems"] != affected or completed["files"] < affected):
+        return None, unexplained
+    return {"counts": completed, "errors": sorted(errors), "warnings": sorted(warnings),
+            "failed": bool(errors), "notes": [e[2] for e in errors],
+            "examined": completed["files"]}, unexplained
+
+
+# vitest's JSON report as this helper supports it: the fields that must be present, and
+# how each test status is counted. Anything else is rejected, not guessed at.
+TEST_TOTALS = ("numTotalTestSuites", "numPassedTestSuites", "numFailedTestSuites",
+               "numPendingTestSuites", "numTotalTests", "numPassedTests", "numFailedTests",
+               "numPendingTests", "numTodoTests")
+TEST_STATUS = {"passed": "numPassedTests", "failed": "numFailedTests", "todo": "numTodoTests",
+               "pending": "numPendingTests", "skipped": "numPendingTests"}
 
 
 def parse_test(data, roots):
-    """vitest's JSON report: accepted only if it is well formed and agrees with itself."""
-    assertions, failures, notes = [], [], []
+    """vitest's JSON report, accepted only if every count agrees with the listed results.
+
+    Each test total equals the number of assertions with that status (skipped tests count
+    as pending, todo on their own) and they add up to the total. A suite is a file or a
+    describe block; the failed ones are exactly those holding a failed assertion, the
+    three suite totals add up, and none is smaller than what the results show. A file is
+    failed exactly when one of its assertions is, and ``success`` says the same.
+    Returns the proof, or None for malformed, incomplete, contradictory or unsupported data.
+    """
+    assertions, failures, notes, seen = [], [], [], set()
+    tally = dict.fromkeys(TEST_TOTALS, 0)
+    suites, failed_suites, failed_files = set(), set(), 0
     try:
-        if type(data["success"]) is not bool:
+        if type(data["success"]) is not bool or not all(is_count(data[key]) for key in TEST_TOTALS):
             return None
-        totals = [data["numTotalTests"], data["numPassedTests"], data["numFailedTests"],
-                  data["numPendingTests"], data.get("numTodoTests", 0)]
-        if not all(is_count(n) for n in totals):
+        if type(data["testResults"]) is not list:
             return None
-        failed_files = 0
         for entry in data["testResults"]:
-            name = relative(entry["name"], roots)
-            if not isinstance(entry["name"], str) or entry["status"] not in ("passed", "failed"):
+            raw, state, note = entry["name"], entry["status"], entry.get("message", "")
+            if (type(raw) is not str or state not in ("passed", "failed") or type(note) is not str
+                    or type(entry["assertionResults"]) is not list or raw in seen):
                 return None
-            note = entry.get("message") or ""
-            if not isinstance(note, str):
-                return None
-            states = []
+            seen.add(raw)
+            name = relative(raw, roots)
+            suites.add((name,))
+            states = set()
             for item in entry["assertionResults"]:
-                state, title = item["status"], item["title"]
-                path, texts = tuple(item["ancestorTitles"]), list(item.get("failureMessages") or [])
-                if (not isinstance(state, str) or not isinstance(title, str)
-                        or not all(isinstance(t, str) for t in (*path, *texts))):
+                status, title, path, texts = (item["status"], item["title"], item["ancestorTitles"],
+                                              item["failureMessages"])
+                if (status not in TEST_STATUS or type(title) is not str or type(path) is not list
+                        or type(texts) is not list or type(item["fullName"]) is not str
+                        or not all(type(t) is str for t in (*path, *texts))
+                        or bool(texts) != (status == "failed")):  # messages exactly on failures
                     return None
-                states.append(state)
-                assertions.append((name, path, title, state))
-                if state == "failed":
+                path = tuple(path)
+                inside = [(name, *path[:depth]) for depth in range(len(path) + 1)]
+                suites.update(inside)
+                states.add(status)
+                tally[TEST_STATUS[status]] += 1
+                assertions.append((name, path, title, status))
+                if status == "failed":
                     failures.append((name, path, title, texts))
-                elif texts or state not in ("passed", "pending", "skipped", "todo", "disabled"):
-                    return None
-            # A file may fail only through its failed assertions, never for another reason.
-            if (entry["status"] == "failed") != ("failed" in states) or note:
-                notes.append(note or "file failed without a failed assertion")
-            failed_files += entry["status"] == "failed"
+                    failed_suites.update(inside)
+            if note:  # The file reports a problem of its own, outside any assertion.
+                notes.append(note)
+            elif (state == "failed") != ("failed" in states):
+                return None  # A file is failed exactly when one of its assertions is.
+            if state == "failed":
+                failed_files += 1
+                failed_suites.add((name,))
     except (KeyError, TypeError, AttributeError):
         return None
-    passed = sum(a[3] == "passed" for a in assertions)
-    if (totals[0] != len(assertions) or totals[1] != passed or totals[2] != len(failures)
+    tally["numTotalTests"] = len(assertions)
+    suite_sum = sum(data[key] for key in TEST_TOTALS[1:4])
+    if (any(data[key] != tally[key] for key in TEST_TOTALS[4:])
+            or data["numTotalTestSuites"] != suite_sum or data["numTotalTestSuites"] < len(suites)
+            or data["numFailedTestSuites"] != len(failed_suites)
             or data["success"] != (not failures and not failed_files and not notes)):
         return None
     files = len(data["testResults"])
     return {"assertions": sorted(assertions), "failures": failures, "notes": notes,
-            "failed": bool(failures) or bool(notes),
+            "failed": bool(failures) or bool(notes), "examined": len(assertions),
             "counts": {"files": {"passed": files - failed_files, "failed": failed_files, "total": files},
-                       "tests": {"passed": passed, "failed": len(failures), "total": len(assertions),
-                                 "skipped": len(assertions) - passed - len(failures)}}}
+                       "suites": {"passed": data["numPassedTestSuites"], "failed": len(failed_suites),
+                                  "pending": data["numPendingTestSuites"], "total": suite_sum},
+                       "tests": {"passed": tally["numPassedTests"], "failed": len(failures),
+                                 "pending_or_skipped": tally["numPendingTests"],
+                                 "todo": tally["numTodoTests"], "total": len(assertions)}}}
 
 
 def run_command(name, step, node, snapshot, work, timeout, redact):
@@ -395,6 +439,8 @@ def run_command(name, step, node, snapshot, work, timeout, redact):
         problems.append("result_not_usable")
     elif proof["notes"] and name == "test":
         problems.append("file_level_failure")
+    elif not proof["examined"]:  # No file checked, no test run: that proves nothing.
+        problems.append("nothing_examined")
     if code is not None and proof is not None and (code, proof["failed"]) not in ((0, False), (1, True)):
         problems.append("exit_status_disagrees")
     result["wall_seconds"] = round(perf_counter() - start, 3)  # the run and all reading of it
@@ -449,11 +495,7 @@ def verdict(case, commands, baseline, baseline_clean=True):
     if any(c["status"] not in ("passed", "failed") for c in everything):
         return "inconclusive"
     if detector is None:
-        if all(c["status"] == "passed" for c in commands):
-            # A test run that ran no test proves nothing.
-            ran = by_name.get("test", {}).get("counts", {"tests": {"total": 1}})["tests"]["total"]
-            return "clean" if ran else "inconclusive"
-        return "failing"
+        return "clean" if all(c["status"] == "passed" for c in commands) else "failing"
     if (not baseline_clean or set(baseline) != set(by_name)
             or any(c["status"] != "passed" for c in baseline.values())):
         return "inconclusive"  # Without a clean, cleaned-up baseline a failure proves nothing.
