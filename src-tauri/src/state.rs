@@ -43,7 +43,11 @@ pub struct AppState {
     /// the next slot release, ahead of the queue.
     pub(crate) autopilot_held: Mutex<crate::projects::autopilot::Held>,
     /// Notes for each project's coordinator, held until it can take them.
+    /// Notes for each project's coordinator, held until it can take them. Each is also stored, so a
+    /// restart doesn't lose it; this is the working copy, restored from the store at start-up.
     pub pending_notes: Mutex<HashMap<String, Vec<crate::projects::coordinator::PendingNote>>>,
+    /// Per project, why notes aren't reaching its coordinator: retry backoff and the one escalation.
+    pub(crate) note_delivery: Mutex<HashMap<String, crate::projects::coordinator::Delivery>>,
     pub(crate) notice_timers: Mutex<std::collections::HashSet<String>>,
     /// Threads that were running when Council last closed (resumed at start-up when the user asks).
     pub interrupted: Mutex<Vec<String>>,
@@ -68,6 +72,7 @@ impl AppState {
         if crate::optimization::notices::configure(&store, settings.heartbeat_minutes > 0).is_err() {
             eprintln!("council: durable worker notices unavailable");
         }
+        let pending_notes = Mutex::new(crate::projects::coordinator::restore(&store));
         Self {
             paths,
             store,
@@ -87,7 +92,8 @@ impl AppState {
             sink_cell: Default::default(),
             status_tx: Default::default(),
             autopilot_held: Default::default(),
-            pending_notes: Default::default(),
+            pending_notes,
+            note_delivery: Default::default(),
             notice_timers: Default::default(),
             interrupted: Default::default(),
             queue_lock: Default::default(),
