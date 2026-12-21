@@ -1184,8 +1184,8 @@ async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Op
     let sha = onto.unwrap_or("");
     // Pushing the patch is a write Council makes to GitHub on its own: only without "Ask before
     // changing GitHub". With it on, the patch waits (told once) and is pushed on a later pass
-    // after the setting is turned off.
-    if st.settings().github_confirm_writes {
+    // after the setting is turned off. A patch already handled stays handled.
+    if st.settings().github_confirm_writes && completed_at(st, &t.id, sha, &key).is_none() {
         let asks = format!("{key}:asks");
         if claim(st, &t.id, sha, &asks, None)? {
             let text = format!(
@@ -1208,6 +1208,11 @@ async fn apply_cloud_patch(st: &Arc<AppState>, sink: &Sink, t: &Thread, onto: Op
     let project = st.store.project(&t.project_id)?;
     let branch = t.branch.as_deref().unwrap_or_default();
     let pushed = tokio::task::block_in_place(|| super::cloud_rescue::push_patch(st, &project, t, &patch, onto));
+    // The setting was turned on while this pass ran: push_patch refused, and the patch waits.
+    if pushed.is_err() && st.settings().github_confirm_writes {
+        release(st, &t.id, sha, &key);
+        return Ok(Patch::Waiting);
+    }
     // GitHub unreachable or a sign-in problem: a later pass tries the same patch again.
     if let Err(e) = &pushed {
         if let Some(transient) = e.downcast_ref::<super::cloud_rescue::Transient>().filter(|_| tries < PATCH_TRIES) {
