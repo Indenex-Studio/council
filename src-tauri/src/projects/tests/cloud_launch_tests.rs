@@ -84,10 +84,14 @@ async fn a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker() {
     std::thread::sleep(Duration::from_millis(cloud_capacity::backoff(1) as u64 + 10));
     assert_eq!(cloud_capacity::hold(&st, &requeued), None);
     queue::recheck(&st, &sink).await;
-    until("a new cloud launch", || st.store.thread(&th.id).unwrap().status != "queued").await;
+    until("the queue to start it again", || st.store.thread(&th.id).unwrap().status == "failed").await;
     let relaunched = st.store.thread(&th.id).unwrap();
     assert!(relaunched.cloud, "{relaunched:?}");
-    assert!(texts(&st, &th.id).iter().filter(|t| t.starts_with("Requesting a codex cloud task")).count() >= 1, "{:?}", texts(&st, &th.id));
+    // The ordinary queue start ran again: it posts the launch request (the first launch, started
+    // directly, did not) and then stops at preparing the launcher, since this fixture has no GitHub.
+    let requests = texts(&st, &th.id).into_iter().filter(|t| t.starts_with("Requesting a codex cloud task")).count();
+    assert_eq!(requests, 1, "{:?}", texts(&st, &th.id));
+    assert!(relaunched.error.as_deref().is_some_and(|e| e.starts_with("Cloud launch failed")), "{:?}", relaunched.error);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -6,10 +6,11 @@
 //!
 //! * A new cloud task starts only while its account runs fewer than `cloud_task_limit` Codex
 //!   cloud tasks (Settings → Workers). The rest wait in the queue, as local work does for a slot.
-//! * A launch that Codex refused outright (no output on stdout at all, so nothing was created)
-//!   puts its account in a cooldown that doubles with each further refusal (1, 2, 4 … 30 min).
-//!   New launches on that account wait until it ends. The limit it hit is remembered for half an
-//!   hour, so the queue stops one task short of it, then climbs back as tasks are accepted again.
+//! * A launch that Codex refused outright (no output on stdout and an explicit concurrency or
+//!   rate-limit error, so nothing was created) puts its account in a cooldown that doubles with
+//!   each further refusal (1, 2, 4 … 30 min). New launches on that account wait until it ends.
+//!   The limit it hit is remembered for half an hour after the last refusal, then the setting
+//!   applies again.
 //! * The refused worker goes back into the cloud queue as the same worker (`cloud_rescue`) and
 //!   launches again after the cooldown, as often as it takes. It never falls back to this
 //!   computer: local is a last resort, for work that has no cloud path at all.
@@ -198,6 +199,11 @@ fn scrub(line: &str) -> String {
     let mut redact_next = false;
     for word in line.split_whitespace() {
         if redact_next {
+            // `token = value`: the separator belongs to the name; redact the word after it.
+            if matches!(word, "=" | ":" | "=>" | "\":") {
+                out.push(word.to_string());
+                continue;
+            }
             out.push("[redacted]".to_string());
             redact_next = false;
             continue;
@@ -220,6 +226,9 @@ fn scrub(line: &str) -> String {
         if let Some(i) = split {
             if secret_name(&core[..i]) {
                 out.push(format!("{}=[redacted]", core[..i].trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')));
+                // `"key": "value"` and `key= value`: the value is the next word.
+                let value = core[i..].trim_start_matches(|c: char| "=:\"'".contains(c));
+                redact_next = value.is_empty();
                 continue;
             }
         }
@@ -258,6 +267,11 @@ mod tests {
             "OPENAI_API_KEY=abc",
             "token: plain",
             "password hunter2",
+            r#"{"api_key": "hunter2"}"#,
+            r#"{"password": "hunter2", "x": 1}"#,
+            "token = hunter2",
+            "password= hunter2",
+            "api_key : hunter2",
             "invalid token abcd1234efgh",
             "refresh_token expired: rt_abcdefg",
             "x-api-key abc123",

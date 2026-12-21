@@ -13,10 +13,10 @@ Cloud work stays in the cloud. Local is a last resort for work that has no cloud
   capacity or rate limit ("too many", "concurrent", "rate limit", "429", "try again later"…).
   Any other empty exit (a crash, a sign-in, environment, model or usage error) stays an uncertain
   "No cloud task ID received" failure that may exist in Codex, and is never retried by itself. A
-  refusal
-  puts the account in a cooldown (1, 2, 4 … 30 min, doubling per refusal in a row) and remembers
+  refusal puts the account in a cooldown (1, 2, 4 … 30 min, doubling per refusal in a row) and remembers
   the number of tasks that were running for 30 minutes, so the queue stops just under it. An
-  accepted launch ends the cooldown and lets the limit rise again.
+  accepted launch ends the cooldown. The remembered limit lapses 30 minutes after the last
+  refusal, and the `cloud_task_limit` setting applies again.
 - The CLI's stderr is kept as a scrubbed excerpt in the worker's error, so the real cause is
   visible: only diagnostic lines (errors, limits, refusals), the last three, credentials removed
   (URL userinfo, bearer tokens, `key=value`, `key: value`, secret flags, known token prefixes,
