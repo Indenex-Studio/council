@@ -1,5 +1,5 @@
 {
-  "schema": "council-pilot/frontend-evidence/1",
+  "schema": "council-pilot/frontend-evidence/2",
   "observation_only": true,
   "authority": "none",
   "date": "2026-12-21",
@@ -20,12 +20,13 @@
     "npm": "10.9.9",
     "python": "3.13.18",
     "node_modules_in_checkout": false,
-    "npm_cache_entries": 0,
-    "dependency_downloads_performed": 0
+    "dependency_downloads_performed": 0,
+    "npm_cache_note": "Empty at the first run. A later follow-up run on this branch (commit d390d4b, since withdrawn) ran npm ci against the registry and filled the cache; review found that outside the no-download rule. Those cached packages are not permitted dependencies and were not used for anything below.",
+    "dependency_downloads_scope": "the runs recorded in this file"
   },
   "baseline_on_pinned_main": {
     "status": "unavailable",
-    "reason": "Dependencies are not installed and the npm cache is empty; downloads were not allowed. The exit codes below are missing-tool failures, not test or type-check results.",
+    "reason": "No permitted dependencies are present: the checkout has no node_modules and nothing was downloaded. The exit codes are missing-tool failures, not test or type-check results.",
     "commands": [
       {
         "argv": [
@@ -67,7 +68,34 @@
         "npm_error_code": "ENOTCACHED",
         "classification": "unavailable",
         "packages_installed": 0,
-        "note": "Cache-only probe; nothing was fetched and no lockfile was changed."
+        "note": "Cache-only probe from the first run, when the cache was empty; nothing was fetched and no lockfile was changed. Not repeated, because the cache no longer reflects permitted dependencies."
+      }
+    ],
+    "rerun_after_review": [
+      {
+        "argv": [
+          "npm",
+          "test"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.28,
+        "last_output_line": "sh: 1: vitest: not found",
+        "classification": "unavailable",
+        "counts": null
+      },
+      {
+        "argv": [
+          "npm",
+          "run",
+          "check"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.14,
+        "last_output_line": "sh: 1: svelte-check: not found",
+        "classification": "unavailable",
+        "counts": null
       }
     ]
   },
@@ -104,43 +132,44 @@
           "case": "baseline",
           "detector": null,
           "commands": [],
-          "setup_seconds": 0.097,
+          "setup_seconds": 0.126,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.007,
+          "cleanup_seconds": 0.008,
           "cleaned_up": true,
-          "total_seconds": 0.104
+          "total_seconds": 0.134
         },
         {
           "case": "ts_error",
           "detector": "check",
           "commands": [],
-          "setup_seconds": 0.104,
+          "setup_seconds": 0.123,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.013,
+          "cleanup_seconds": 0.007,
           "cleaned_up": true,
-          "total_seconds": 0.116
+          "total_seconds": 0.13
         },
         {
           "case": "test_failure",
           "detector": "test",
           "commands": [],
-          "setup_seconds": 0.104,
+          "setup_seconds": 0.113,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.012,
+          "cleanup_seconds": 0.007,
           "cleaned_up": true,
-          "total_seconds": 0.116
+          "total_seconds": 0.121
         }
       ],
       "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
       "summary": {
         "unavailable": 3
       },
-      "total_seconds": 0.343,
+      "total_seconds": 0.388,
       "exit_status": 3
-    }
+    },
+    "caught_rule": "An injected case is caught only if the detector command passed on the baseline, then exits 1, prints the exact expected lines (the FAIL line for the injected test with 'AssertionError: expected 2 to be 3', or the injected file's position with \"Type 'string' is not assignable to type 'number'\"), and its counts show exactly one new failure and nothing else changed. Missing-module output is unavailable; every other failure is inconclusive."
   },
   "helper_tests": {
     "argv": [
@@ -155,20 +184,27 @@
       "test_*.py"
     ],
     "exit_code": 0,
-    "tests_run": 10,
+    "tests_run": 12,
     "failures": 0,
     "errors": 0,
-    "wall_seconds": 4.9,
-    "fixtures": "A tiny temporary git repository and stand-in vitest/svelte-check tools written in Python; no Node.js package or network is used."
+    "wall_seconds": 6.6,
+    "fixtures": "A tiny temporary git repository and stand-in vitest/svelte-check tools written in Python; no Node.js package or network is used.",
+    "regression_cases": "After a passing baseline: missing-module errors that name the injected file (unavailable); a different error naming the injected file, the expected lines without a summary, and an extra unrelated failure (all inconclusive)."
   },
   "limitations": [
-    "No real vitest or svelte-check run happened in this environment, so there are no real pass/fail counts or tool wall times for Council's front end yet. Rerun the helper where node_modules is already installed to obtain them.",
-    "The helper's output parsing and injected-defect detection are verified only against stand-in tools that imitate vitest and svelte-check output, not against the real tools.",
+    "No real vitest or svelte-check run is recorded: permitted dependencies are absent, so there are no pass/fail counts or tool wall times for Council's front end in this evidence.",
+    "The helper's output parsing and its exact-failure patterns are verified only against stand-in tools that imitate vitest and svelte-check output.",
+    "A failed command whose output reports a missing module is always unavailable, so a commit whose own code imports a module that does not exist would also read as unavailable rather than failing.",
     "The helper runs the tools directly (node plus the package's declared bin) for the two recognised script texts instead of invoking npm; any other script text is reported unavailable.",
     "The tools execute the pinned commit's own test code and Vite configuration, so only a trusted commit should be pinned.",
     "node_modules is linked into the snapshot, not copied; the real tools may write their own cache folders inside it.",
     "The dependency check compares six key package versions with the commit's lockfile, not the whole tree.",
     "Injected cases add new files only; they show that each command notices a defect of that kind, not that existing tests cover existing code.",
     "Results are observations. They change no CI job, approve nothing and justify skipping nothing."
-  ]
+  ],
+  "withdrawn": {
+    "file": "scripts/verification/council_pilot/evidence/frontend_real.json",
+    "added_in": "d390d4b3bd749eb331bfa506f34765e608399782",
+    "reason": "It recorded a baseline obtained after downloading dependencies with npm ci. Independent review ruled that outside the authorized experiment, so the file was removed and none of its results are relied on here."
+  }
 }
