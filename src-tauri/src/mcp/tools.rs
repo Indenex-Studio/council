@@ -469,7 +469,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                             Ok(head) => review_head = Some(head),
                             Err(e) if target.cloud => return Err(e.context("Council couldn't read the reviewed branch's head on GitHub, so it can't start a cloud review now")),
                             Err(e) => {
-                                if args.get("cloud").is_some() { bail!("Council couldn't put this work on GitHub for a cloud review ({e:#}); review it with cloud=false"); }
+                                if requested == Some(true) { bail!("Council couldn't put this work on GitHub for a cloud review ({e:#}); review it with cloud=false"); }
                                 cloud = false;
                                 placement = format!("local: Council couldn't push the reviewed work to GitHub ({e:#})");
                             }
@@ -487,7 +487,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let t = projects::start_configured(
                     st.clone(),
                     sink.clone(),
-                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().filter(|_| !cloud).map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().filter(|_| !cloud || requested == Some(true)).map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
                     options,
                 )
                 .await

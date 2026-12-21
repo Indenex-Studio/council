@@ -108,8 +108,19 @@ fn read_login_shell(shell: &Path) -> Option<LoginEnv> {
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        // Stop at the marker's two values: something the profile started in the background
+        // may keep the pipe open after the shell exits.
         let mut buf = vec![];
-        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = std::io::Read::read(&mut stdout, &mut chunk) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if complete(&buf) {
+                break;
+            }
+        }
         let _ = tx.send(buf);
     });
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -127,6 +138,12 @@ fn read_login_shell(shell: &Path) -> Option<LoginEnv> {
     }
     // Something the shell started in the background may hold its output open: don't wait for it.
     parse(&rx.recv_timeout(Duration::from_secs(1)).ok()?)
+}
+
+/// Whether `out` already holds the marker and both values after it.
+fn complete(out: &[u8]) -> bool {
+    let mark = format!("\n{MARK}\n");
+    out.windows(mark.len()).rposition(|w| w == mark.as_bytes()).is_some_and(|at| out[at + mark.len()..].iter().filter(|b| **b == 0).count() >= 2)
 }
 
 fn parse(out: &[u8]) -> Option<LoginEnv> {
@@ -194,6 +211,8 @@ mod tests {
         let out = format!("Welcome!\n{MARK} not this\n\n{MARK}\n/a:/b\0/d\0");
         assert_eq!(parse(out.as_bytes()), Some(LoginEnv { path: Some("/a:/b".into()), dotnet_root: Some("/d".into()) }));
         assert_eq!(parse(b"no marker"), None);
+        assert!(complete(out.as_bytes()));
+        assert!(!complete(format!("\n{MARK}\n/a:/b\0").as_bytes()));
     }
 
     #[test]

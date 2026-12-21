@@ -124,4 +124,8 @@ Each local launch also gets a random `COUNCIL_WORKER_RUN` id that everything it 
 inherits. When the worker stops, is retired after idling, or Council quits, Council ends its
 process group and every process of this user whose starting environment holds exactly that id,
 including ones that left the group (`timeout`, `setsid`, tool shells). Nothing else is matched.
-Code: [projects/lifecycle.rs](../src-tauri/src/projects/lifecycle.rs) (Linux).
+A long-lived program the worker starts (a build server, an ssh ControlMaster, or a browser
+that wasn't already open) ends with it too, so local workers' .NET builds don't start shared
+MSBuild or compiler servers (`MSBUILDDISABLENODEREUSE=1`, `DOTNET_CLI_USE_MSBUILD_SERVER=0`,
+`UseSharedCompilation=false`). Code: [projects/lifecycle.rs](../src-tauri/src/projects/lifecycle.rs)
+(Linux 5.3 or later, for pidfd).
