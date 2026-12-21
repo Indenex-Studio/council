@@ -36,6 +36,11 @@ impl Store {
         Ok(())
     }
 
+    /// The project's follow-ups delivered since `since` (ms).
+    pub fn followups_fired_since(&self, project_id: &str, since: i64) -> Result<i64> {
+        Ok(self.conn().query_row("SELECT COUNT(*) FROM followups WHERE project_id = ?1 AND fired_at >= ?2", params![project_id, since], |r| r.get(0))?)
+    }
+
     /// Cancel one of the project's pending follow-ups. False if there was none.
     pub fn cancel_followup(&self, project_id: &str, id: &str) -> Result<bool> {
         Ok(self.conn().execute("DELETE FROM followups WHERE id = ?1 AND project_id = ?2 AND fired_at IS NULL", params![id, project_id])? > 0)
