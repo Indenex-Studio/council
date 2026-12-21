@@ -10,6 +10,10 @@ inputs:
   cache-key:
     description: Rust cache name. Use the same one for jobs that compile with the same profile.
     required: true
+outputs:
+  cache-hit:
+    description: "'true' when the Rust cache had an exact match (same Cargo.lock, rustc and cache-key)"
+    value: ${{ steps.rust-cache.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -31,6 +35,7 @@ runs:
     - uses: dtolnay/rust-toolchain@stable
 
     - uses: Swatinem/rust-cache@v2
+      id: rust-cache
       with:
         workspaces: src-tauri
         shared-key: ${{ inputs.cache-key }}
