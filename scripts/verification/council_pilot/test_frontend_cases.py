@@ -21,7 +21,8 @@ FAKE_TOOL = r'''
 import json, os, pathlib, sys, time
 here = pathlib.Path(__file__).resolve()
 tool, borrowed, cwd = here.parent.name, here.parents[1], pathlib.Path.cwd()
-mode = json.loads((borrowed / "mode.json").read_text()).get(tool, "ok")
+settings = json.loads((borrowed / "mode.json").read_text())
+mode = settings.get(tool, "ok")
 mine, theirs = ("test.ts", "ts") if tool == "vitest" else ("ts", "test.ts")
 bad = "src/lib/council_pilot_injected." + mine
 hit = (cwd / bad).exists() and mode != "blind"          # this tool's own injected defect
@@ -43,7 +44,19 @@ if mode == "companion_abort" and other: say("FATAL ERROR: heap out of memory", s
 if on("cache", "cache_always"):          # a tool cache left read-only inside the snapshot
     cache = cwd / "node_modules" / (".vite-" + tool) / "deps"; cache.mkdir(parents=True)
     (cache / "x.js").write_text(""); os.chmod(cache, 0o500); os.chmod(cache.parent, 0o500)
-if on("borrowed_always"): (borrowed / ".vite").mkdir(exist_ok=True)   # writes where it must not
+if on("sourcewrite_always"):   # told where the real dependencies are, it writes there
+    pathlib.Path(settings["_source"], ".vite").mkdir(exist_ok=True)
+if on("scribble_always", "scribble_fail_always"):   # writes all over the dependencies it was given
+    for base in (borrowed, cwd / "node_modules"):
+        (base / tool / "package.json").write_text("{}")
+        (base / tool / "nested" / "deep").mkdir(parents=True, exist_ok=True)
+        (base / tool / "nested" / "deep" / "new.js").write_text("changed")
+        (base / "typescript" / "lib" / "keep.d.ts").write_text("changed")
+        (base / "typescript" / "lib" / "gone.d.ts").unlink(missing_ok=True)
+        os.chmod(base / "typescript" / "lib", 0o700)
+        (base / ".bin" / "vitest").unlink(missing_ok=True)
+        (base / ".bin" / "vitest").write_text("replaced")
+    if mode == "scribble_fail_always": sys.exit(134)
 if on("blank100k", "blank100k_always"):
     for stream in (sys.stdout, sys.stderr): say(" " * 100_000 + "\n" + "\t" * 100_000, stream)
 if on("enospc", "enospc_always"): say("Error: ENOSPC: no space left on device, write", sys.stderr)
@@ -70,7 +83,17 @@ if tool == "vitest":
         text = {"be30": "AssertionError: expected 2 to be 30 // Object.is equality",
                 "longer": "note: AssertionError: expected 2 to be 3 // Object.is equality",
                 }.get(mode, "AssertionError: expected 2 to be 3 // Object.is equality")
-        texts = [text + "\n    at " + bad + ":4:17"] + (["second message"] if mode == "two_messages" else [])
+        frames = ["    at " + str(cwd / bad) + ":4:17",
+                  "    at file://" + str(cwd / "node_modules/vitest/dist/runner.js") + ":10:3",
+                  "    at new Promise (<anonymous>)",
+                  "    at runTest (file://" + str(cwd / "node_modules/vitest/dist/runner.js") + ":20:5)",
+                  "    at processTicksAndRejections (node:internal/process/task_queues:95:5)"]
+        frames = {"noframes": [], "trail_error": frames + ["Error: ENOSPC: no space left on device, write"],
+                  "trail_cause": frames + ["Caused by: Error: boom", "    at " + str(cwd / bad) + ":9:9"],
+                  "trail_blank": frames + ["", "Error: late"], "outside_frame": frames + ["    at /etc/evil.js:1:1"],
+                  "dotdot_frame": frames + ["    at " + str(cwd) + "/../evil.js:1:1"],
+                  "relative_frame": ["    at " + bad + ":4:17"]}.get(mode, frames)
+        texts = ["\n".join([text] + frames)] + (["second message"] if mode == "two_messages" else [])
         results = [one("council_pilot_injected failure", "failed", texts)]
         if mode == "extra_diag": results.append(one("surprise", "failed", ["Error: surprise"]))
         if mode == "renamed": results[0]["title"] += " (retry)"
@@ -87,6 +110,10 @@ if tool == "vitest":
         files.append({"name": str(cwd / "src/lib/s.test.ts"), "status": "passed", "message": "",
                       "assertionResults": [group("s1", "passed"), group("s2", "skipped"),
                                            group("s3", "todo"), group("s4", "pending"), one("s5", "skipped")]})
+    if (mode == "dropfile" and hit) or (mode == "companion_dropfile" and other): del files[1]
+    if mode == "morefiles" and hit:
+        files.insert(0, {"name": str(cwd / "src/lib/extra.test.ts"), "status": "passed", "message": "",
+                         "assertionResults": [one("x1")]})
     if mode == "empty_always": files = []
     every = [(f, a) for f in files for a in f["assertionResults"]]
     count = lambda *states: sum(a["status"] in states for _, a in every)
@@ -103,6 +130,7 @@ if tool == "vitest":
             "success": not bad_file, "startTime": 1, "testResults": files}
     fail = bad_file
     if on("inconsistent"): data["numFailedTests"] = 0
+    if on("suite_pending"): data["numPendingTestSuites"] += 1; data["numTotalTestSuites"] += 1
     if mutate and key == "filestatus": files[-1]["status"] = json.loads(value)
     elif mutate and key == "laststatus": files[-1]["assertionResults"][-1]["status"] = json.loads(value)
     elif mutate and key.startswith("last."):
@@ -134,7 +162,10 @@ else:
         lines.append('6 ERROR "tsconfig.json" 1:1 "File \'@tsconfig/svelte/tsconfig.json\' not found."'); errors += 1
     if on("file_error"): lines.append('7 FAILURE "Error: EACCES: permission denied"')
     fail = errors > 0
-    done = {"files": 12 + hit, "errors": 0 if on("inconsistent") else errors, "warnings": 1,
+    checked = 12 + (cwd / bad).exists() + other   # every injected file is one more to check
+    if (mode == "dropfile" and hit) or (mode == "companion_dropfile" and other): checked = 3
+    if mode == "morefiles" and hit: checked += 5
+    done = {"files": checked, "errors": 0 if on("inconsistent") else errors, "warnings": 1,
             "problems": 1 + errors}
     if mutate and key in done: done[key] = json.loads(value)
     if not on("noresult"):
@@ -165,7 +196,14 @@ def git(repo, *args):
 
 
 def listing(folder):
-    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*"))
+    """Every entry below a folder with its content, mode, change time and link target."""
+    state = []
+    for path in sorted(folder.rglob("*")):
+        info = path.lstat()
+        content = (os.readlink(path) if path.is_symlink() else
+                   path.read_bytes() if path.is_file() else None)
+        state.append((str(path.relative_to(folder)), info.st_mode, info.st_mtime_ns, info.st_ino, content))
+    return state
 
 
 class FrontendCases(unittest.TestCase):
@@ -186,6 +224,13 @@ class FrontendCases(unittest.TestCase):
             (self.modules / name / "package.json").write_text(
                 json.dumps({"version": version, "bin": {name: "./cli.py"}}))
             (self.modules / name / "cli.py").write_text(FAKE_TOOL)
+        (self.modules / "typescript/lib").mkdir()
+        for name in ("keep.d.ts", "gone.d.ts"):
+            (self.modules / "typescript/lib" / name).write_text("original")
+        os.chmod(self.modules / "typescript/lib", 0o555)
+        self.addCleanup(os.chmod, self.modules / "typescript/lib", 0o755)
+        (self.modules / ".bin").mkdir()
+        (self.modules / ".bin/vitest").symlink_to("../vitest/cli.py")  # a link that stays inside
         self.mode()
 
     def write_manifest(self, **scripts):
@@ -201,6 +246,7 @@ class FrontendCases(unittest.TestCase):
     def mode(self, both=None, **modes):
         if both:
             modes = {"vitest": both, "svelte-check": both}
+        modes["_source"] = str(self.modules)
         (self.modules / "mode.json").write_text(json.dumps(modes))
 
     def run_cases(self, leftovers=False, cleaned=True, borrowed_kept=True, **kw):
@@ -540,6 +586,165 @@ class FrontendCases(unittest.TestCase):
                          {"name": "test", "status": "unavailable", "reason": "script_not_recognized"})
         self.assertEqual(report["summary"], {"unavailable": 3})
 
+    # --- isolation: tools only ever see a private copy of the dependencies --------
+
+    def test_package_and_nested_writes_never_reach_the_borrowed_dependencies(self):
+        before = listing(self.modules)
+        self.mode("scribble_always")  # both tools rewrite, add, delete and replace files and links
+        report, cases = self.run_cases()
+        self.assertEqual((report["summary"], report["exit_status"]), ({"clean": 1, "caught": 2}, 0))
+        self.mode("scribble_fail_always")  # the same, then they crash
+        report, cases = self.run_cases()
+        self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3))
+        self.mode(vitest="scribble_fail_always", **{"svelte-check": "sleep"})  # ... or are killed
+        report, cases = self.run_cases(timeout=1, cases=["ts_error"])
+        self.assertEqual(self.command(cases["baseline"], "check")["status"], "timeout")
+        for case in cases.values():
+            self.assertTrue(case["borrowed_dependencies_unchanged"] and case["cleaned_up"])
+            self.assertEqual(case["dependencies"]["isolation"], "private_copy")
+        # Bytes, modes, times and links are all as they were (the test's own mode file aside;
+        # every run above was also compared around itself by run_cases).
+        rest = lambda state: [entry for entry in state if entry[0] != "mode.json"]
+        self.assertEqual(rest(listing(self.modules)), rest(before))
+        self.assertEqual((self.modules / "typescript/lib/keep.d.ts").read_text(), "original")
+
+    def test_private_copy_shares_nothing_with_its_source(self):
+        twin = self.modules / "vitest/twin.py"
+        os.link(self.modules / "vitest/cli.py", twin)  # a hard link inside the borrowed folder
+        target = self.root / "copy"
+        made = fc.private_copy(self.modules, target)
+        self.assertEqual((made["isolation"], made["links"]), ("private_copy", 1))
+        source = {os.lstat(p).st_ino for p in self.modules.rglob("*")}
+        for path in target.rglob("*"):
+            info = path.lstat()
+            self.assertNotIn(info.st_ino, source, path)
+            if path.is_file() and not path.is_symlink():
+                self.assertEqual(info.st_nlink, 1, path)  # not even linked to its own twin
+            self.assertEqual(info.st_uid, os.geteuid())
+        self.assertEqual(os.readlink(target / ".bin/vitest"), "../vitest/cli.py")
+        self.assertEqual((target / ".bin/vitest").resolve(), (target / "vitest/cli.py").resolve())
+        self.assertEqual((target / "vitest/cli.py").read_text(), FAKE_TOOL)
+        (target / "vitest/twin.py").write_text("changed")
+        self.assertEqual(twin.read_text(), FAKE_TOOL)
+        self.assertEqual((target / "vitest/cli.py").read_text(), FAKE_TOOL)
+
+    def test_isolation_that_cannot_be_established_is_unavailable_before_anything_runs(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "marker").write_text("")
+        ran = self.root / "ran"
+        (self.modules / "vitest/cli.py").write_text(
+            "import pathlib; pathlib.Path(%r).write_text('x')\n" % str(ran) + FAKE_TOOL)
+        def expect(reason):
+            report, cases = self.run_cases()
+            self.assertEqual((report["summary"], report["exit_status"]), ({"unavailable": 3}, 3))
+            for case in cases.values():
+                self.assertEqual((case["reason"], case["commands"]), (reason, []))
+            self.assertFalse(ran.exists())  # no tool was started
+        for aim in (str(outside), "../../outside", "../../../outside/marker", "/etc/passwd"):
+            link = self.modules / "vitest/escape"
+            link.symlink_to(aim)
+            expect("dependency_isolation_failed:escaping_link")
+            link.unlink()
+        (self.modules / "inner").mkdir()
+        (self.modules / "inner/hop").symlink_to("../vitest/../../../outside")  # leaves, lexically inside at first
+        expect("dependency_isolation_failed:escaping_link")
+        (self.modules / "inner/hop").unlink()
+        os.mkfifo(self.modules / "inner/pipe")
+        expect("dependency_isolation_failed:special_file")
+        os.unlink(self.modules / "inner/pipe")
+        with mock.patch.object(fc, "COPY_ENTRIES", 3):
+            expect("dependency_isolation_failed:too_large")
+        with mock.patch.object(fc, "COPY_BYTES", 10):
+            expect("dependency_isolation_failed:too_large")
+        with mock.patch.object(fc.shutil, "copyfileobj", side_effect=OSError(28, "No space left on device")):
+            expect("dependency_isolation_failed:OSError")
+        self.assertEqual(self.run_cases()[0]["summary"], {"clean": 1, "caught": 2})  # control
+        self.assertTrue(ran.exists())
+
+    def test_every_locked_package_must_be_installed(self):
+        lock = json.loads((self.repo / "package-lock.json").read_text())
+        lock["packages"].update({
+            "": {"name": "fixture"}, "node_modules/left-pad": {"version": "1.3.0"},
+            "node_modules/fsevents": {"version": "2.3.3", "optional": True},
+            "node_modules/vitest/node_modules/tinypool": {"version": "1.0.0"}})
+        (self.repo / "package-lock.json").write_text(json.dumps(lock))
+        self.commit = self.save()
+        report, cases = self.run_cases()
+        self.assertEqual((cases["baseline"]["reason"], cases["baseline"]["commands"]),
+                         ("dependency_missing:left-pad", []))
+        self.assertEqual((report["summary"], report["exit_status"]), ({"unavailable": 3}, 3))
+        for name, version in (("left-pad", "1.3.0"), ("vitest/node_modules/tinypool", "0.9.0")):
+            (self.modules / name).mkdir(parents=True)
+            (self.modules / name / "package.json").write_text(json.dumps({"version": version}))
+        self.assertEqual(self.run_cases()[1]["baseline"]["reason"], "dependency_version_mismatch:tinypool")
+        (self.modules / "vitest/node_modules/tinypool/package.json").write_text('{"version": "1.0.0"}')
+        report, cases = self.run_cases()  # the optional package may stay absent
+        self.assertEqual((report["summary"], report["exit_status"]), ({"clean": 1, "caught": 2}, 0))
+        self.assertEqual(cases["baseline"]["lockfile_packages_matched"], 5)
+
+    # --- parity with the baseline: no unexplained change of coverage ---------------
+
+    def test_coverage_lost_or_gained_against_the_baseline_is_inconclusive(self):
+        for mode in ("dropfile", "morefiles"):  # in the detector itself, the expected failure still there
+            for run in self.detectors(mode, "inconclusive").values():
+                self.assertEqual((run["exit_code"], run["status"], run["problems"]), (1, "failed", []), mode)
+        for tool, case, name in (("vitest", "ts_error", "test"), ("svelte-check", "test_failure", "check")):
+            self.mode(**{tool: "companion_dropfile"})  # in the other command, which still passes
+            report, cases = self.run_cases()
+            self.assertEqual(self.command(cases[case], name)["status"], "passed")
+            self.assertEqual(self.command(cases[case], cases[case]["detector"])["status"], "failed")
+            self.assertEqual(cases[case]["verdict"], "inconclusive")
+            self.assertEqual((report["summary"], report["exit_status"]),
+                             ({"clean": 1, "caught": 1, "inconclusive": 1}, 3))
+        self.mode(vitest="suite_pending")  # same tests, one more suite reported pending
+        self.assertEqual(self.run_cases()[1]["test_failure"]["verdict"], "inconclusive")
+        # The expected deltas themselves, from a real pair of runs.
+        self.mode()
+        report, cases = self.run_cases()
+        base, hit = (self.command(cases[c], "check")["counts"] for c in ("baseline", "ts_error"))
+        self.assertEqual(hit, dict(base, files=base["files"] + 1, errors=1,
+                                   files_with_problems=base["files_with_problems"] + 1))
+        other = self.command(cases["test_failure"], "check")["counts"]
+        self.assertEqual(other, dict(base, files=base["files"] + 1))
+        self.assertEqual(self.command(cases["ts_error"], "test")["counts"],
+                         self.command(cases["baseline"], "test")["counts"])
+
+    # --- the whole failure message is checked, not its first line ------------------
+
+    def test_failure_message_must_be_the_expected_text_and_its_stack_only(self):
+        for mode in ("trail_error", "trail_cause", "trail_blank", "outside_frame", "dotdot_frame",
+                     "relative_frame"):
+            self.mode(vitest=mode)
+            report, cases = self.run_cases()
+            run = self.command(cases["test_failure"], "test")
+            self.assertEqual((run["exit_code"], run["status"], run["problems"]), (1, "failed", []), mode)
+            self.assertEqual(cases["test_failure"]["verdict"], "inconclusive", mode)
+            self.assertEqual((report["summary"], report["exit_status"]),
+                             ({"clean": 1, "caught": 1, "inconclusive": 1}, 3), mode)
+        self.mode(vitest="noframes")  # control: the bare message is the expected text too
+        self.assertEqual(self.run_cases()[0]["summary"], {"clean": 1, "caught": 2})
+        first, roots = fc.CASES["test_failure"]["expect"][2], ["/s"]
+        ok = lambda *rest: fc.exact_failure_text("\n".join([first, *rest]), first, roots)
+        self.assertTrue(ok() and ok("") and ok("    at /s/src/a.ts:1:2", "    at f (file:///s/node_modules/v/i.js:3:4)",
+                                               "    at new Promise (<anonymous>)", "    at g (node:internal/x:1:1)"))
+        for bad in (("Error: ENOSPC",), ("    at /t/a.ts:1:1",), ("    at /s/../t/a.ts:1:1",), ("", ""),
+                    ("    at /s/a.ts:1:1 ",), ("    at f (/etc/x.js:1:1)",), ("    at /s2/a.ts:1:1",),
+                    ("at\t/s/a.ts",), ("    at /s/a.ts:1:1", "AssertionError: again"), ("    at eval",)):
+            self.assertFalse(ok(*bad), bad)
+        self.assertFalse(fc.exact_failure_text(first + "0", first, roots))
+        self.assertFalse(fc.exact_failure_text(" " + first, first, roots))
+        self.assertFalse(fc.exact_failure_text("\n".join([first] + ["    at /s/a.ts:1:1"] * fc.FRAME_LINES), first, roots))
+
+    def test_missing_package_named_in_a_failure_message_is_unavailable(self):
+        (self.modules / "vitest/cli.py").write_text(FAKE_TOOL.replace(
+            '"AssertionError: expected 2 to be 3 // Object.is equality")',
+            '"Error: Cannot find package \'jsdom\' imported from x")'))
+        report, cases = self.run_cases()
+        run = self.command(cases["test_failure"], "test")
+        self.assertEqual((run["exit_code"], run["status"], run["reason"]), (1, "unavailable", "dependency_missing"))
+        self.assertEqual((cases["test_failure"]["verdict"], report["exit_status"]), ("unavailable", 3))
+
     # --- cleanup and isolation ----------------------------------------------------
 
     def test_forced_cleanup_failure_suppresses_success(self):
@@ -603,11 +808,13 @@ class FrontendCases(unittest.TestCase):
         os.chmod(outside / "keep", 0o700)
 
     def test_change_to_borrowed_dependencies_suppresses_success(self):
-        self.mode(vitest="borrowed_always")
+        # A tool that is told where the borrowed folder is and writes there anyway.
+        self.mode(vitest="sourcewrite_always")
         try:
             report, cases = self.run_cases(cleaned=False, borrowed_kept=False)
         finally:
             (self.modules / ".vite").rmdir()
+        self.assertFalse(cases["baseline"]["borrowed_dependencies_unchanged"])
         self.assertEqual(cases["baseline"]["reason"], "borrowed_dependencies_changed")
         self.assertEqual(cases["baseline"]["verdict_before_cleanup"], "clean")
         self.assertEqual(report["exit_status"], 3)

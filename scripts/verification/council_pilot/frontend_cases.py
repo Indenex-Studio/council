@@ -1,7 +1,8 @@
 """Opt-in, observation-only front-end verification cases for one pinned Council commit.
 
 For each case the helper lays out a disposable snapshot of the commit (``git archive``),
-links already installed dependencies into it, optionally injects one controlled defect,
+gives it a private copy of the already installed dependencies, optionally injects one
+controlled defect,
 and runs the tools behind ``npm test`` and ``npm run check`` as plain argument lists. It
 reports real exit codes, counts and wall times (setup, parsing and cleanup included).
 
@@ -21,12 +22,20 @@ How a result is judged
   self-contradicting result, an exit status that disagrees with the result, a timeout
   or a crash makes the command ``uncertain`` and the case ``inconclusive``.
 - An injection is ``caught`` only on positive proof: the detector passed on the baseline
-  and now reports exactly the baseline plus the one exact injected failure, while every
-  other command passes with results identical to its baseline.
-- A missing dependency (checked before running, or reported by a tool) is ``unavailable``.
+  and now reports exactly the baseline plus the one exact injected failure, whose whole
+  message is the expected text plus stack lines inside the snapshot, while every other
+  command passes with results identical to its baseline. Identical includes coverage:
+  the same tests and suites and the same number of checked files, apart from the one
+  injected file. Fewer or more is ``inconclusive``.
+- A missing dependency is ``unavailable``: any package of the commit's lockfile that is
+  not installed at the locked version (checked before running), or one a tool reports.
+- No tool runs against the borrowed dependencies. Each case gets its own copy inside
+  the snapshot: regular files copied byte for byte (never hard-linked), links kept only
+  when they stay inside. If that cannot be done the case is ``unavailable`` and nothing
+  runs. The borrowed folder is compared entry by entry before and after.
 - Cleanup is part of success: the helper removes only the folder it created, without
-  following links, and checks the borrowed dependencies' folder is as it was. If either
-  fails the case is ``inconclusive`` and the exit status is not 0.
+  following links. If cleanup fails or the borrowed folder changed, the case is
+  ``inconclusive`` and the exit status is not 0.
 
     python3 -IB scripts/verification/council_pilot/frontend_cases.py \
         --repo . --commit <full sha> [--node-modules DIR] [--timeout 300] [--output FILE]
@@ -37,6 +46,7 @@ caught, all cleaned up), 1 a baseline failure or a missed injection, 3 something
 unavailable or inconclusive, 2 bad usage.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -50,7 +60,7 @@ import tarfile
 import tempfile
 from time import perf_counter
 
-SCHEMA = "council-pilot/frontend-cases/2"
+SCHEMA = "council-pilot/frontend-cases/3"
 MARKER = "council_pilot_injected"
 RESULT = "<results>/test.json"  # stands for the report file inside the helper's own folder
 
@@ -88,6 +98,10 @@ MAX_TIMEOUT = 900
 STREAM_CAP = 1024 * 1024      # bytes read from each of stdout and stderr
 RESULT_CAP = 16 * 1024 * 1024  # bytes read from vitest's JSON report
 LINE_CAP = 8192               # characters in one non-blank output line
+COPY_ENTRIES = 400_000        # entries a dependency folder may have to be copied
+COPY_BYTES = 4 * 1024 ** 3    # bytes of regular files it may hold
+LOCK_ENTRIES = 50_000         # packages a lockfile may list
+FRAME_LINES = 200             # stack lines a failure message may carry
 # Words by which a tool says something it needs is not installed. They only decide
 # between "unavailable" and "inconclusive"; neither can ever count as success.
 MISSING = ("Cannot find module", "Cannot find package", "MODULE_NOT_FOUND",
@@ -178,25 +192,37 @@ def plan_commands(snapshot, node_modules):
 
 
 def check_dependencies(snapshot, node_modules):
-    """Refuse a node_modules whose key packages differ from the commit's lockfile."""
+    """Refuse dependencies that are not what the commit's lockfile says, before anything runs.
+
+    Every package the lockfile places under node_modules must be installed there at the
+    locked version, except those it marks optional or as links.
+    """
     if not node_modules.is_dir():
         raise Unavailable("node_modules_missing")
     if os.path.lexists(snapshot / "node_modules"):
         raise Unavailable("commit_tracks_node_modules")
     lock = (read_json(snapshot / "package-lock.json") or {}).get("packages")
-    if not isinstance(lock, dict):
+    if not isinstance(lock, dict) or len(lock) > LOCK_ENTRIES:
         raise Unavailable("lockfile_unreadable")
-    versions = {}
-    for package in PINNED:
-        wanted = (lock.get(f"node_modules/{package}") or {}).get("version")
-        if wanted is None:
+    versions, compared = {}, 0
+    for place, entry in lock.items():
+        if not isinstance(place, str) or not place.startswith("node_modules/"):
+            continue  # the project itself and workspace folders
+        if not isinstance(entry, dict) or ".." in place.split("/") or "\\" in place:
+            raise Unavailable("lockfile_unreadable")
+        wanted = entry.get("version")
+        if entry.get("optional") or entry.get("link") or not isinstance(wanted, str):
             continue
-        have = (read_json(node_modules / package / "package.json") or {}).get("version")
+        package = place.rpartition("node_modules/")[2]
+        have = (read_json(node_modules / place[len("node_modules/"):] / "package.json") or {})
+        have = have.get("version") if isinstance(have, dict) else None
         if have is None:
             raise Unavailable(f"dependency_missing:{package}")
         if have != wanted:
             raise Unavailable(f"dependency_version_mismatch:{package}")
-        versions[package] = have
+        compared += 1
+        if place[len("node_modules/"):] in PINNED:
+            versions[package] = have
     # Configuration the commit's tsconfig.json extends from a package must be installed too.
     extends = (read_json(snapshot / "tsconfig.json") or {}).get("extends")
     for base in [extends] if isinstance(extends, str) else extends or []:
@@ -205,7 +231,79 @@ def check_dependencies(snapshot, node_modules):
             if ".." in Path(base).parts or not (
                     found.is_file() or found.with_name(found.name + ".json").is_file()):
                 raise Unavailable(f"config_dependency_missing:{base}")
-    return versions
+    return versions, compared
+
+
+def walk_tree(root):
+    """Every entry below ``root`` in a fixed order, links not followed: (path, kind, stat)."""
+    pending, seen = [""], 0
+    while pending:
+        inside = pending.pop()
+        with os.scandir(os.path.join(root, inside)) as found:
+            entries = sorted(found, key=lambda entry: entry.name)
+        for entry in entries:
+            seen += 1
+            if seen > COPY_ENTRIES:
+                raise Unavailable("dependency_isolation_failed:too_large")
+            info = entry.stat(follow_symlinks=False)
+            path = os.path.join(inside, entry.name)
+            if stat.S_ISLNK(info.st_mode):
+                kind = "link"
+            elif stat.S_ISDIR(info.st_mode):
+                kind = "folder"
+                pending.append(path)
+            elif stat.S_ISREG(info.st_mode):
+                kind = "file"
+            else:
+                raise Unavailable("dependency_isolation_failed:special_file")
+            yield path, kind, info
+
+
+def tree_state(root):
+    """A digest of every entry's path, kind, size, mode, change time and link target."""
+    digest = hashlib.sha256()
+    for path, kind, info in walk_tree(root):
+        target = os.readlink(os.path.join(root, path)) if kind == "link" else ""
+        digest.update(repr((path, kind, info.st_size, info.st_mode, info.st_mtime_ns,
+                            target)).encode("utf-8", "surrogateescape"))
+    return digest.hexdigest()
+
+
+def private_copy(source, target):
+    """Copy the dependencies into the snapshot so that nothing in it leads back out.
+
+    Regular files are copied byte for byte into new files (never hard-linked), folders
+    are made anew, and a link is kept only if it is relative and stays inside the folder.
+    Anything else makes the case unavailable before any tool runs. Returns what was copied.
+    """
+    real = os.path.realpath(source)
+    files = links = size = 0
+    try:
+        os.mkdir(target, 0o700)
+        for path, kind, info in walk_tree(source):
+            origin, copy = os.path.join(source, path), os.path.join(target, path)
+            if kind == "folder":
+                os.mkdir(copy, 0o700)
+            elif kind == "link":
+                aim = os.readlink(origin)
+                lexical = os.path.normpath(os.path.join(os.path.dirname(path), aim))
+                if (os.path.isabs(aim) or lexical == ".." or lexical.startswith("../")
+                        or not os.path.realpath(origin).startswith(real + os.sep)):
+                    raise Unavailable("dependency_isolation_failed:escaping_link")
+                os.symlink(aim, copy)
+                links += 1
+            else:
+                size += info.st_size
+                if size > COPY_BYTES:
+                    raise Unavailable("dependency_isolation_failed:too_large")
+                with open(os.open(origin, os.O_RDONLY | os.O_NOFOLLOW), "rb") as data, \
+                        open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                     0o600 | (info.st_mode & 0o177)), "wb") as out:
+                    shutil.copyfileobj(data, out, 1024 * 1024)
+                files += 1
+    except OSError as error:
+        raise Unavailable(f"dependency_isolation_failed:{type(error).__name__}") from None
+    return {"isolation": "private_copy", "files": files, "links": links, "bytes": size}
 
 
 def read_capped(path, cap):
@@ -445,6 +543,7 @@ def run_command(name, step, node, snapshot, work, timeout, redact):
         problems.append("exit_status_disagrees")
     result["wall_seconds"] = round(perf_counter() - start, 3)  # the run and all reading of it
     said = unexplained + (proof["notes"] if proof else [])
+    said += [text[:LINE_CAP] for failure in (proof or {}).get("failures", ()) for text in failure[3]]
     if code is None or perf_counter() - start > timeout:
         result["status"] = "timeout"
     elif any(word in line for line in said for word in MISSING) and code != 0:
@@ -461,29 +560,66 @@ def run_command(name, step, node, snapshot, work, timeout, redact):
     return result
 
 
-def same(name, before, after):
-    """True when a passing command's structured result is what its baseline was."""
+def exact_failure_text(text, first_line, roots):
+    """True when a failure message is the expected line and nothing but its stack.
+
+    After the exact first line only stack lines are allowed: "at ...", each pointing into
+    the snapshot (its sources or its private dependencies), into Node itself ("node:") or
+    at "<anonymous>". Any other line, a blank one or a second error included, fails.
+    """
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()  # one final line break
+    if not lines or lines[0] != first_line or len(lines) > FRAME_LINES:
+        return False
+    for line in lines[1:]:
+        frame = line.strip()
+        if len(line) > LINE_CAP or not frame.startswith("at ") or line.rstrip() != line:
+            return False
+        place = frame[3:]
+        if place.endswith(")") and " (" in place:
+            place = place[place.rindex(" (") + 2:-1]
+        if place.startswith("file://"):
+            place = place[len("file://"):]
+        if not (place.startswith("node:") or place == "<anonymous>"
+                or any(place.startswith(root + "/") for root in roots)) or ".." in place.split("/"):
+            return False
+    return True
+
+
+def same(name, before, after, grown=0):
+    """True when a passing command covers and reports exactly what its baseline did.
+
+    ``grown`` is the number of files the injection added to what the type check reads.
+    Fewer or more tests, suites or checked files than that is a difference.
+    """
     if name == "check":
         return (after["warnings"] == before["warnings"] and not after["errors"]
-                and after["counts"]["files_with_problems"] == before["counts"]["files_with_problems"])
-    return after["assertions"] == before["assertions"]
+                and after["counts"]["files_with_problems"] == before["counts"]["files_with_problems"]
+                and after["counts"]["files"] == before["counts"]["files"] + grown)
+    return after["assertions"] == before["assertions"] and after["counts"] == before["counts"]
 
 
-def exactly_injected(case, before, after):
+def exactly_injected(case, before, after, roots):
     """True when the result is the baseline plus the one exact injected failure, nothing else."""
     expect = CASES[case]["expect"]
+    old, new = before["counts"], after["counts"]
     if CASES[case]["detector"] == "check":
         return (after["errors"] == [expect] and after["warnings"] == before["warnings"]
-                and after["counts"]["files_with_problems"]
-                == before["counts"]["files_with_problems"] + 1)
+                and new == dict(old, errors=1, files=old["files"] + 1,
+                                files_with_problems=old["files_with_problems"] + 1))
     name, title, first_line = expect
+    grown = {"files": dict(old["files"], failed=1, total=old["files"]["total"] + 1),
+             "suites": dict(old["suites"], failed=1, total=old["suites"]["total"] + 1),
+             "tests": dict(old["tests"], failed=1, total=old["tests"]["total"] + 1)}
     return (after["assertions"] == sorted([*before["assertions"], (name, (), title, "failed")])
+            and new == grown
             and len(after["failures"]) == 1 and after["failures"][0][:3] == (name, (), title)
             and len(after["failures"][0][3]) == 1
-            and after["failures"][0][3][0].split("\n", 1)[0] == first_line)
+            and exact_failure_text(after["failures"][0][3][0], first_line, roots))
 
 
-def verdict(case, commands, baseline, baseline_clean=True):
+def verdict(case, commands, baseline, baseline_clean=True, roots=()):
     """Classify a case. Precedence over every command of the case and of its baseline:
     unavailable, then inconclusive for anything not proven, and only then the comparison."""
     by_name = {c["name"]: c for c in commands}
@@ -499,14 +635,14 @@ def verdict(case, commands, baseline, baseline_clean=True):
     if (not baseline_clean or set(baseline) != set(by_name)
             or any(c["status"] != "passed" for c in baseline.values())):
         return "inconclusive"  # Without a clean, cleaned-up baseline a failure proves nothing.
-    for name, run in by_name.items():
+    for name, run in by_name.items():  # Every injected file is one more file for the type check.
         if name != detector and not (
-                run["status"] == "passed" and same(name, baseline[name]["_proof"], run["_proof"])):
-            return "inconclusive"  # The other commands must pass exactly as on the baseline.
+                run["status"] == "passed" and same(name, baseline[name]["_proof"], run["_proof"], 1)):
+            return "inconclusive"  # The other commands must pass and cover what the baseline did.
     run, before = by_name[detector], baseline[detector]["_proof"]
     if run["status"] == "passed":
-        return "missed" if same(detector, before, run["_proof"]) else "inconclusive"
-    return "caught" if exactly_injected(case, before, run["_proof"]) else "inconclusive"
+        return "missed" if same(detector, before, run["_proof"], 1) else "inconclusive"
+    return "caught" if exactly_injected(case, before, run["_proof"], roots) else "inconclusive"
 
 
 def write_injection(snapshot, relative, content):
@@ -526,27 +662,6 @@ def write_injection(snapshot, relative, content):
         raise Unavailable("injection_target_unusable") from None
     with os.fdopen(handle, "w") as out:
         out.write(content)
-
-
-def link_dependencies(snapshot, node_modules):
-    """Give the snapshot its own node_modules folder holding one link per installed package.
-
-    The tools' cache folders (node_modules/.vite and the like) then land in the snapshot,
-    which the helper owns, and never in the borrowed folder.
-    """
-    own = snapshot / "node_modules"
-    own.mkdir()
-    for entry in os.scandir(node_modules):
-        if not entry.name.startswith("."):
-            os.symlink(entry.path, own / entry.name)
-
-
-def fingerprint(folder):
-    """The borrowed folder's own entries and change time; None when it cannot be read."""
-    try:
-        return sorted(os.listdir(folder)), os.lstat(folder).st_mtime_ns
-    except OSError:
-        return None
 
 
 def remove_owned(work, identity):
@@ -598,12 +713,14 @@ def run_case(case, repo, commit, node, node_modules, scratch, timeout, baseline,
             for name in ("home", "results"):
                 (work / name).mkdir()
             lay_out(repo, commit, snapshot)
-            report["dependency_versions"] = check_dependencies(snapshot, node_modules)
+            versions, compared = check_dependencies(snapshot, node_modules)
+            report["dependency_versions"] = versions
+            report["lockfile_packages_matched"] = compared
             if node is None:
                 raise Unavailable("node_missing")
-            plan = plan_commands(snapshot, node_modules)
-            before = fingerprint(node_modules)
-            link_dependencies(snapshot, node_modules)
+            before = tree_state(node_modules)
+            report["dependencies"] = private_copy(node_modules, snapshot / "node_modules")
+            plan = plan_commands(snapshot, snapshot / "node_modules")  # tools from the copy only
             inject = CASES[case]["inject"]
             if inject:
                 write_injection(snapshot, *inject)
@@ -612,7 +729,8 @@ def run_case(case, repo, commit, node, node_modules, scratch, timeout, baseline,
             for name, step in plan.items():
                 report["commands"].append(
                     run_command(name, step, node, snapshot, work, timeout, redact))
-            report["verdict"] = verdict(case, report["commands"], baseline, baseline_clean)
+            roots = sorted({str(snapshot), os.path.realpath(snapshot)})
+            report["verdict"] = verdict(case, report["commands"], baseline, baseline_clean, roots)
         except Unavailable as error:
             report.setdefault("setup_seconds", round(perf_counter() - start, 3))
             report.update(verdict="unavailable", reason=str(error))
@@ -622,8 +740,13 @@ def run_case(case, repo, commit, node, node_modules, scratch, timeout, baseline,
     finally:
         cleanup = perf_counter()
         problem = remove_owned(work, (info.st_dev, info.st_ino))
-        if problem is None and before is not None and fingerprint(node_modules) != before:
-            problem = "borrowed_dependencies_changed"
+        if problem is None and before is not None:
+            try:  # The borrowed folder must be, entry for entry, what it was before the case.
+                if tree_state(node_modules) != before:
+                    problem = "borrowed_dependencies_changed"
+            except (OSError, Unavailable):
+                problem = "borrowed_dependencies_unreadable"
+        report["borrowed_dependencies_unchanged"] = before is not None and problem is None
         report["cleanup_seconds"] = round(perf_counter() - cleanup, 3)
         report["cleaned_up"] = problem is None
         if problem and "verdict" in report:  # No success without a clean exit from the case.
