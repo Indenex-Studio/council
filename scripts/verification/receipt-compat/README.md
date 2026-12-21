@@ -31,7 +31,7 @@ python3 -I -B scripts/verification/receipt-compat/run.py
 ```
 
 Exit 0 means every test passed. Exit 1 means a build or test failed. Exit 2
-means a pin or tool was unavailable and nothing was verified. The script never
+means a pin, executable or cached crate was unavailable and nothing was verified. The script never
 fetches or installs. It copies the pinned blobs into a private RAM directory
 and removes it on exit.
 
@@ -52,7 +52,7 @@ separate test authority built from the fixture recipe's constants. No
 | `genuine_pass_and_failure_receipts_reach_exact_t202_decisions` | Delivered pass and failure, withheld artifact bytes, edited result |
 | `refused_or_undelivered_receipts_stay_missing` | Each T217 refusal, replay through a fresh matching grant, generation mismatch on a moved head, and result bytes whose handoff was refused |
 | `superseded_retry_receipts_cannot_stand_in_for_the_latest_run` | Old receipt after a retry, duplicates, distinct aggregate for the retry |
-| `receipts_bind_one_scope_candidate_plan_encoding_and_generation` | Other scope, other candidate, re-encoded plan, moved head |
+| `receipts_bind_one_scope_candidate_plan_encoding_and_generation` | Other scope, a plan differing only in integration candidate, another source and candidate, re-encoded plan, moved head |
 | `prerequisite_keys_round_trip_between_t202_components_and_t217_grants` | A T202 component key used as a T217 grant dependency, with both handoffs open |
 
 ## Findings from reading the pinned sources

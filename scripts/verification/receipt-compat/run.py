@@ -46,8 +46,18 @@ class Blocked(Exception):
     pass
 
 
+def launch(argv, timeout, **options):
+    """Run one program from an argument list. A missing or hung tool is unavailable tooling."""
+    try:
+        return subprocess.run(argv, timeout=timeout, **options)
+    except OSError:
+        raise Blocked("%s is not available, nothing was verified" % argv[0]) from None
+    except subprocess.TimeoutExpired:
+        raise Blocked("%s did not finish within %d seconds" % (argv[0], timeout)) from None
+
+
 def git(root, *args):
-    done = subprocess.run(["git", "-C", root, *args], capture_output=True, timeout=60)
+    done = launch(["git", "-C", root, *args], 60, capture_output=True)
     if done.returncode:
         raise Blocked("git %s failed: %s" % (args[0], done.stderr.decode("utf-8", "replace").strip()))
     return done.stdout
@@ -88,10 +98,10 @@ def stage(base, name, execution, evidence):
 
 def cargo(crate, target):
     env = dict(os.environ, CARGO_TARGET_DIR=target, CARGO_NET_OFFLINE="true")
-    done = subprocess.run(
+    done = launch(
         ["cargo", "test", "--manifest-path", os.path.join(crate, "Cargo.toml"), "--locked",
          "--offline", "-j1", "--", "--test-threads=1"],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
+        900, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     text = done.stdout.decode("utf-8", "replace")
     sys.stdout.write(text)
     if done.returncode and "no matching package named" in text:

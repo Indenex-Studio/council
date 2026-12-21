@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "task": "T427",
   "subject": "T217 receipt output consumed by the T202 evidence evaluator",
   "status": "unavailable_tooling",
@@ -17,6 +17,11 @@
       "commit": "9860ec139f35c56f5e17843d5cb32c72f8b026c5",
       "path": "src-tauri/src/optimization/evidence.rs",
       "blob": "15d8a846b9d1e18b49fb9725537a6db79bf52f46"
+    },
+    "main_rechecked": {
+      "commit": "3f45670053fcbe3cab6192358dfcfd24eb946e90",
+      "evidence_blob": "15d8a846b9d1e18b49fb9725537a6db79bf52f46",
+      "execution_rs_present": false
     }
   },
   "commands": [
@@ -31,6 +36,12 @@
         "passed": 0,
         "failed": 0
       }
+    },
+    {
+      "command": "python3 -I -B scripts/verification/receipt-compat/run.py (cargo removed from PATH)",
+      "exit_status": 2,
+      "outcome": "verified_pass",
+      "detail": "Checks the runner only: a missing executable is reported as unavailable tooling with exit 2."
     },
     {
       "command": "rustfmt --check --edition 2021 scripts/verification/receipt-compat/compat.rs",
@@ -49,7 +60,8 @@
     "The checkout was at the main commit above before any edit.",
     "Both source branches resolve to the commits above.",
     "evidence.rs has the same blob at the T202 commit, at main and in this checkout.",
-    "execution.rs is absent from main."
+    "execution.rs is absent from main.",
+    "At main 3f456700 evidence.rs is still the T202 blob and execution.rs is still absent."
   ],
   "unverified_findings_from_source_reading": [
     "No schema mismatch found: the T217 result document and Evidence fields match what T202 result parsing and Attestation require. No mismatch fixture is included for that reason.",
@@ -97,6 +109,43 @@
         }
       ],
       "note": "Superseded. That revision copied Evidence out of the handoff, constructed approvals and asserted Replay after a moved head where T217 returns Mismatch."
+    },
+    {
+      "commit": "36202b592fc42fb2dbc2bcf7ae89180a4a96acf3",
+      "status": "unavailable_tooling",
+      "commands": [
+        {
+          "command": "python3 -I -B scripts/verification/receipt-compat/run.py",
+          "exit_status": 2,
+          "outcome": "unavailable_tooling",
+          "detail": "Pins resolved and blobs staged. The runner invokes cargo test --locked --offline -j1. Cargo could not resolve the locked crates because none are cached. Nothing was compiled.",
+          "tests": {
+            "defined": 5,
+            "run": 0,
+            "passed": 0,
+            "failed": 0
+          }
+        },
+        {
+          "command": "python3 -I -B scripts/verification/receipt-compat/run.py (cargo removed from PATH)",
+          "exit_status": 2,
+          "outcome": "verified_pass",
+          "detail": "Checks the runner only: a missing executable is reported as unavailable tooling with exit 2."
+        },
+        {
+          "command": "rustfmt --check --edition 2021 scripts/verification/receipt-compat/compat.rs",
+          "exit_status": 0,
+          "outcome": "verified_pass",
+          "detail": "Syntax and formatting only. No type checking."
+        },
+        {
+          "command": "git diff --check",
+          "exit_status": 0,
+          "outcome": "verified_pass",
+          "detail": "Whitespace only."
+        }
+      ],
+      "note": "Superseded. A missing cargo executable exited 1 instead of 2, and no case changed only the integration candidate."
     }
   ]
 }

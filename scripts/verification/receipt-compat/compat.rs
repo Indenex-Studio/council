@@ -356,7 +356,16 @@ fn superseded_retry_receipts_cannot_stand_in_for_the_latest_run() {
 fn receipts_bind_one_scope_candidate_plan_encoding_and_generation() {
     let (plan, fixture) = Fixture::new(GOOD);
     let host = Authority::new(&plan, GOOD);
+    // The same source, base, policy and checks, proposed as another candidate.
+    let mut retargeted: Value = serde_json::from_slice(&plan).unwrap();
+    retargeted["integration_candidate"] = json!("f".repeat(40));
+    let retargeted = serde_json::to_vec(&retargeted).unwrap();
     let mut pilot = fixture.pilot();
+    // T217 will not run the grant for that plan, and refusing spends nothing.
+    assert_eq!(
+        pilot.execute(request(&retargeted)).err(),
+        Some(Error::Mismatch)
+    );
     let pending = pilot.execute(request(&plan)).unwrap();
     let raw = pending.result().to_vec();
     pending
@@ -396,7 +405,19 @@ fn receipts_bind_one_scope_candidate_plan_encoding_and_generation() {
             expect(&reencoded, OUTSTANDING, &[NO_APPROVAL], &[CHECK], &[], &[]);
             assert_ne!(reencoded.aggregate, exact.aggregate);
 
-            // An old pass does not speak for a different candidate.
+            // Only the integration candidate differs. The host's expected
+            // inputs, source and base are unchanged, yet the receipt neither
+            // carries over nor survives being submitted under its own plan.
+            let mut target = host.clone();
+            target.plan = retargeted.clone();
+            assert_ne!(e.plan_binding, target.scope().binding(&retargeted));
+            let carried = target.evaluate(NOW, &retargeted, &[bytes], attest(e));
+            expect(&carried, OUTSTANDING, &[OTHER_REVISION], &[], &[CHECK], &[]);
+            let submitted = target.evaluate(NOW, &plan, &[bytes], attest(e));
+            let reason = "Revision moved, recompute the plan";
+            expect(&submitted, OUTSTANDING, &[reason], &[], &[CHECK], &[]);
+
+            // An old pass does not speak for a different source and candidate.
             let (other_plan, _) = Fixture::new(BAD);
             let next = Authority::new(&other_plan, BAD);
             assert_ne!(e.plan_binding, next.scope().binding(&other_plan));
