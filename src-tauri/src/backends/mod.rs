@@ -270,7 +270,12 @@ pub fn plan(spec: &LaunchSpec) -> CommandPlan {
         if spec.remote.is_none() {
             // Workers' own builds and tests run here: let the desktop and Council's window go first.
             p.background = true;
-            for (k, v) in crate::priority::worker_env() {
+            // The PATH and DOTNET_ROOT a terminal here has (Council may be started from the desktop).
+            // Shared build servers would outlive the worker and be ended with it
+            // (projects::lifecycle), so a local worker's .NET builds don't start them.
+            let no_shared_servers = [("MSBUILDDISABLENODEREUSE", "1"), ("DOTNET_CLI_USE_MSBUILD_SERVER", "0"), ("UseSharedCompilation", "false")]
+                .map(|(k, v)| (k.to_string(), v.to_string()));
+            for (k, v) in crate::priority::worker_env().into_iter().chain(crate::user_env::worker_env()).chain(no_shared_servers) {
                 if !p.env_set.iter().any(|(e, _)| *e == k) {
                     p.env_set.push((k, v));
                 }

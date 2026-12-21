@@ -1460,6 +1460,8 @@ async fn claude_cloud_destination_pin_cannot_override_restrictions() {
 #[tokio::test]
 async fn a_failed_spawn_says_only_that_worker_is_affected() {
     let (_d, st, _, p) = web_fixture();
+    // Under cloud first a device request isn't kept local (projects::placement).
+    st.settings.write().unwrap().cloud_first = false;
     let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: p.id.clone(), thread_id: "fixture".into() };
     let args = json!({"title":"Somewhere","task":"probe","cloud":false,"device":"nowhere"});
     let e = crate::mcp::tools::call(&st, &grant, "spawn_worker", &args).await.unwrap_err();

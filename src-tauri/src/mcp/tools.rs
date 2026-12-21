@@ -48,8 +48,8 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers (a Codex cloud reviewer for Codex cloud work, ending with a COUNCIL_VERDICT line); edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
-                "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there"},
-                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Running on this computer is a last resort. Default follows the selected backend’s project setting; when that is off, cloud first (Settings → Workers) runs the work as a Codex cloud task unless it truly needs this computer (a GPU, desktop art software or local hardware). Reviews, read-only checks and graphical work (screenshots committed under .council/visuals/) run in the cloud too. When every Codex account is busy the work waits in the cloud queue. The reply's placement says where and why. Set false only for work that truly needs this computer. For Claude omit device and start_from_branch, use edit_in_worktree. Read-only cloud work is Codex only. Cloud workers can't use Council's tools or local apps (Blender, Gaea, Cascadeur, Tripo in the browser); they push their branch, the coordinator shares their committed images with share_media, and Council handles review and the PR"}
+                "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there. Only for work that needs a computer (a GPU, desktop art software or local hardware): under cloud first, naming a device doesn't keep other work off the cloud"},
+                "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Running on this computer is a last resort. Default follows the selected backend’s project setting; when that is off, cloud first (Settings → Workers) runs the work as a Codex cloud task unless it truly needs this computer (a GPU, desktop art software or local hardware). Reviews, read-only checks and graphical work (screenshots committed under .council/visuals/) run in the cloud too. When every Codex account is busy the work waits in the cloud queue. The reply's placement says where and why. Under cloud first, false doesn't keep work on this computer: only work that needs a GPU, desktop art software or local hardware runs here (say which in the task, or set task_kind gpu, art or hardware). Never run tests or builds on the user's computers: if the user must check something there, ask them to run it. For Claude omit device and start_from_branch, use edit_in_worktree. Read-only cloud work is Codex only. Cloud workers can't use Council's tools or local apps (Blender, Gaea, Cascadeur, Tripo in the browser); they push their branch, the coordinator shares their committed images with share_media, and Council handles review and the PR"}
             }),
             &["title", "task"],
         ));
@@ -419,12 +419,22 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if args.get("account").is_some() { options["account_id"]=json!(account.id); }
                 // Unless the request or the project's setting says, cloud first decides
                 // (projects::placement): a Codex cloud task unless the work needs this computer.
-                let (mut cloud, mut placement) = match args.get("cloud") {
-                    Some(value) => { let c = value.as_bool().context("cloud must be a boolean")?; (c, if c { "cloud: requested".to_string() } else { "local: requested".to_string() }) }
+                let requested = args.get("cloud").map(|v| v.as_bool().context("cloud must be a boolean")).transpose()?;
+                // A coordinator can't keep work on this computer by asking for it (cloud=false or
+                // a device): under cloud first, only work that needs this computer runs here. Tests
+                // and builds go to the cloud; one the user should run here is asked of the user.
+                let overruled = requested == Some(false) && g.owner == Owner::Coordinator && st.settings().cloud_first;
+                let (mut cloud, mut placement) = match requested {
+                    Some(true) => (true, "cloud: requested".to_string()),
+                    Some(false) if !overruled => (false, "local: requested".to_string()),
                     None if account.kind.as_str() == "claude" && project.worker_tools.claude_cloud_default => (true, "cloud: project setting".into()),
                     None if account.kind.as_str() == "codex" && project.worker_tools.cloud_default => (true, "cloud: project setting".into()),
-                    None => match projects::placement::choose(st, &project, args, &task, &account)? {
+                    _ => match projects::placement::choose(st, &project, args, &task, &account)? {
                         projects::placement::Placement::Cloud(a, note) => {
+                            let note = match (overruled || args.get("device").is_some(), note) {
+                                (true, n) => Some(format!("{}{}", projects::placement::OVERRULED, n.map(|n| format!("; {n}")).unwrap_or_default())),
+                                (false, n) => n,
+                            };
                             // A Codex cloud task can't honor a model, effort, speed or Claude choice.
                             for key in ["effort", "speed", "model", "provider", "account_id"] {
                                 if let Some(o) = options.as_object_mut() { o.remove(key); }
@@ -459,7 +469,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                             Ok(head) => review_head = Some(head),
                             Err(e) if target.cloud => return Err(e.context("Council couldn't read the reviewed branch's head on GitHub, so it can't start a cloud review now")),
                             Err(e) => {
-                                if args.get("cloud").is_some() { bail!("Council couldn't put this work on GitHub for a cloud review ({e:#}); review it with cloud=false"); }
+                                if requested == Some(true) { bail!("Council couldn't put this work on GitHub for a cloud review ({e:#}); review it with cloud=false"); }
                                 cloud = false;
                                 placement = format!("local: Council couldn't push the reviewed work to GitHub ({e:#})");
                             }
@@ -477,7 +487,7 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let t = projects::start_configured(
                     st.clone(),
                     sink.clone(),
-                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().filter(|_| !cloud || requested == Some(true)).map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
                     options,
                 )
                 .await

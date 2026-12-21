@@ -29,6 +29,7 @@ pub mod voice;
 pub mod updater;
 pub mod verify;
 pub mod priority;
+pub mod user_env;
 pub mod visuals;
 
 use state::{AppState, Shared};
@@ -77,6 +78,7 @@ pub fn run() {
         })
         .manage(state.clone())
         .setup(move |app| {
+            user_env::warm();
             let _ = state.sink_cell.set(chats::tauri_sink(app.handle().clone()));
             updater::start(app.handle().clone(), state.clone());
             remote::apply(app.handle(), &state);

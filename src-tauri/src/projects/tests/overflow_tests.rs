@@ -199,8 +199,8 @@ async fn cloud_first_sends_ordinary_work_to_codex_cloud() {
     stop_and_wait(&st, &t.id).await;
 }
 
-/// Only work that truly needs this computer stays local (a GPU, desktop art software, an explicit
-/// `cloud=false`, the setting turned off), and nothing launches in the cloud for it.
+/// Only work that truly needs this computer stays local (a GPU, desktop art software, the setting
+/// turned off), and nothing launches in the cloud for it.
 #[tokio::test]
 async fn cloud_first_keeps_local_work_local() {
     let (d, st, _sink, p) = overflow_fixture();
@@ -212,7 +212,8 @@ async fn cloud_first_keeps_local_work_local() {
     for (args, why) in [
         (json!({"title": "Train", "task": "Benchmark the CUDA build."}), "local: it needs a GPU"),
         (json!({"title": "Terrain", "task": "Export the heightmap from Gaea."}), "local: it uses artwork"),
-        (json!({"title": "Plain", "task": "Refactor the parser.", "cloud": false}), "local: requested"),
+        // A GPU test the coordinator also asked to keep here.
+        (json!({"title": "Shaders", "task": "Run the CUDA kernel tests.", "cloud": false, "device": "this"}), "local: it needs a GPU"),
     ] {
         let (t, row) = spawn(&st, &p, args.clone()).await;
         assert!(row["placement"].as_str().unwrap().starts_with(why), "{args}: {row}");
@@ -227,7 +228,39 @@ async fn cloud_first_keeps_local_work_local() {
     assert_eq!(row["placement"], "local: cloud first is off");
     assert!(!t.cloud);
     assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.starts_with("Runs locally")));
+    // With cloud first off, an explicit cloud=false is still honored.
+    let (t, row) = spawn(&st, &p, json!({"title": "Plain", "task": "Refactor the parser.", "cloud": false})).await;
+    assert_eq!(row["placement"], "local: requested");
+    assert!(!t.cloud);
     assert_eq!(launches(&d), 0);
+}
+
+/// A coordinator can't keep a test or build on the user's computer by asking for it (T296: a
+/// headless Godot test spawned with cloud=false, device "this", "on the affected computer"). It
+/// runs in the cloud, and the reply tells the coordinator to ask the user instead.
+#[tokio::test]
+async fn cloud_first_overrules_a_coordinators_local_request_for_tests() {
+    let (d, st, _sink, p) = overflow_fixture();
+    {
+        let mut s = st.settings.write().unwrap();
+        s.cloud_first = true;
+        s.max_workers = 8;
+    }
+    for args in [
+        json!({"title": "launcher-build-18020-local-authentication", "task": "Do the thing. On the affected computer, run tools/release/test-launcher-auth-rejected.sh headless in Godot mono.", "cloud": false, "device": "this"}),
+        json!({"title": "Tests here", "task": "Do the thing. Run the unit tests.", "device": "this"}),
+        json!({"title": "Tests asked here", "task": "Do the thing. Run the unit tests on this computer.", "cloud": false}),
+    ] {
+        let (t, row) = spawn(&st, &p, args.clone()).await;
+        let placement = row["placement"].as_str().unwrap();
+        assert!(placement.starts_with("cloud: cloud first") && placement.contains("ask them to run it"), "{args}: {row}");
+        assert!(t.cloud && t.worktree_path.is_none(), "{args}: {t:?}");
+        assert_eq!(row["device"], "cloud");
+        wait_status(&st, &t.id, &["idle", "failed"]).await;
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "idle");
+        stop_and_wait(&st, &t.id).await;
+    }
+    assert_eq!(launches(&d), 3);
 }
 
 /// Local is a last resort: a Claude or model choice, a local base GitHub doesn't have, a review,
