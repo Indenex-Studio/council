@@ -360,7 +360,7 @@ pub(crate) fn untracked(t: &Thread, since: Option<i64>) -> Option<&'static str> 
         return None;
     }
     if !matches!(t.profile.as_str(), "edit_in_worktree" | "edit_and_push") {
-        return Some("read-only tasks are not reviewed");
+        return Some(if t.profile == "read_only" { "read-only tasks are not reviewed" } else { "this kind of task is not reviewed" });
     }
     if t.visual {
         return Some("visual work waits for your sign-off");
@@ -384,7 +384,11 @@ pub(crate) fn handoffs_since(st: &AppState) -> Option<i64> {
         return None;
     }
     let c = st.store.conn();
-    c.query_row("SELECT created_at FROM autopilot_actions WHERE thread_id='' AND action='enabled_since'", [], |r| r.get(0)).ok()
+    // Not recorded yet: the first handoff records now, so everything started earlier is left alone.
+    Some(
+        c.query_row("SELECT created_at FROM autopilot_actions WHERE thread_id='' AND action='enabled_since'", [], |r| r.get(0))
+            .unwrap_or_else(|_| now_ms()),
+    )
 }
 
 /// A Claude Code web session with a verified launch receipt.
@@ -697,15 +701,15 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     }
     let Ok(since) = enabled_since(st) else { return };
     let Ok(t) = st.store.thread(thread_id) else { return };
+    // Hidden from the board by the user: Council leaves it exactly as it is.
+    if crate::orchestration::archive::is_archived(&st.store.conn(), &t.id) {
+        return;
+    }
     if let Some(target) = review_target(st, &t) {
         reviewer_finished(st, sink, &t, &target).await;
         return;
     }
     if !eligible(&t, since) || t.status == "done" {
-        return;
-    }
-    // Hidden from the board by the user: Council leaves it exactly as it is.
-    if crate::orchestration::archive::is_archived(&st.store.conn(), &t.id) {
         return;
     }
     if let Err(e) = advance_worker(st, sink, &t).await {

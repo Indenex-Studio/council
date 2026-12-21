@@ -132,8 +132,13 @@ fn stage(status: &str, blocked: bool, review_of: bool, reviewers_active: bool, l
         "stopped" => "stopped",
         "usage_limit" => "limited",
         "waiting_for_you" => "needs_you",
-        // A Claude Code web session that was sent its turn: it works in the cloud.
-        "starting" | "working" | "cloud_pending" => if review_of { "reviewing" } else { "running" },
+        "starting" | "working" => if review_of { "reviewing" } else { "running" },
+        // A Claude Code web session keeps this status while it works and while autopilot
+        // reviews and corrects its pushed head.
+        "cloud_pending" if review_of => "reviewing",
+        "cloud_pending" if latest.is_some_and(|v| !v.passed) => "correcting",
+        "cloud_pending" if reviewers_active => "in_review",
+        "cloud_pending" => "running",
         "queued" if blocked => "blocked",
         "queued" => "ready",
         // A finished turn: where the result stands.
@@ -319,19 +324,19 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
         summary.total += usize::from(!is_archived);
         if !is_archived {
             *summary.stages.entry(st).or_default() += 1;
-        }
-        if RUNNING.contains(&r.status.as_str()) {
-            summary.running += 1;
+            if RUNNING.contains(&r.status.as_str()) {
+                summary.running += 1;
+            }
+            if st == "correcting" {
+                summary.awaiting_correction += 1;
+            }
+            summary.reviews_passed += passed;
+            summary.reviews_failed += failed;
+            summary.retries += r.attempts;
         }
         if let Some(s) = ready_since {
             summary.oldest_ready_ms = summary.oldest_ready_ms.max(Some(now.saturating_sub(s)));
         }
-        if st == "correcting" {
-            summary.awaiting_correction += 1;
-        }
-        summary.reviews_passed += passed;
-        summary.reviews_failed += failed;
-        summary.retries += r.attempts;
 
         tasks.push(Task {
             id: r.id.clone(),

@@ -29,7 +29,7 @@
 
   const project = $derived(projects.list.find(p => p.id === openProject));
   const projectId = $derived(project?.id);
-  const groups = $derived(groupThreads(projects.threads[openProject ?? ""] ?? []));
+  const groups = $derived(groupThreads(projects.listed(openProject ?? "")));
   const globalLinks = [["artifacts", "Artifacts"], ["setup", "Check setup"], ["settings", "Settings"]] as const;
   const shortcuts = [
     ["board", "▦", "Board"], ["orchestration", "⎇", "Orchestration"], ["parking", "P", "Parking lot"], ["knowledge", "✦", "Knowledge"],
@@ -102,7 +102,7 @@
         title={p.name} onclick={() => (app.view = { kind: "project", id: p.id, section: "chat" })}>
         <span class="initial" aria-hidden="true">{Array.from(p.name)[0]}</span>
         <span class="t grow">{p.name}</span>
-        <span class="count" title="Threads">{projects.threads[p.id]?.length ?? 0}</span>
+        <span class="count" title="Threads">{projects.listed(p.id).length}</span>
         <span class="icon" aria-hidden="true">{openProject === p.id ? "✓" : ""}</span>
       </button>
     {:else}<span class="small muted">No projects yet.</span>{/each}

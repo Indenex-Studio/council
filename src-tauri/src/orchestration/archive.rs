@@ -29,7 +29,11 @@ pub fn init(c: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS archived_threads(
             thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
             archived_at INTEGER NOT NULL, reason TEXT
-        );",
+        );
+        -- A task that runs again (a message, a resume, a relaunch) comes back on the board.
+        CREATE TRIGGER IF NOT EXISTS archived_thread_runs_again AFTER UPDATE OF status ON threads
+        WHEN NEW.status NOT IN ('idle','failed','stopped','usage_limit','done')
+        BEGIN DELETE FROM archived_threads WHERE thread_id=NEW.id; END;",
     )?;
     Ok(())
 }
@@ -151,7 +155,8 @@ pub fn stale(snap: &Snapshot, now: i64) -> Vec<Candidate> {
         }
     }
     let mut out = vec![];
-    for t in snap.tasks.iter().filter(|t| !t.archived) {
+    // Only what `archive` would accept: never anything running, queued or in a cloud turn.
+    for t in snap.tasks.iter().filter(|t| !t.archived && ARCHIVABLE.contains(&t.status.as_str())) {
         let idle = age(t, now);
         let error = t.error.as_deref().map(|e| e.lines().next().unwrap_or(e).to_owned());
         let reason = match t.stage {
@@ -245,6 +250,8 @@ mod tests {
         assert_eq!(stage_of(&s, &tracked), "awaiting_review");
         assert_eq!(stage_of(&s, &rejected), "review_failed", "nobody sends corrections to untracked work");
         assert_eq!(stage_of(&s, &cloud), "running", "a Claude web session is working in the cloud");
+        store.add_item(&cloud, "review", "Reviewer", "Broken", Some(&json!({"passed":false,"commit":"c1"})), Some("failed"), None).unwrap();
+        assert_eq!(stage_of(&snap(&store), &cloud), "correcting", "autopilot corrects it in the same session");
         assert!(s.summary.stages.get("awaiting_review") == Some(&1));
 
         let c = stale(&s, now);
@@ -278,6 +285,17 @@ mod tests {
         assert_eq!(restore(&store.conn(), &other.id, &[failed.clone()]).unwrap(), 0, "only within its project");
         assert_eq!(restore(&store.conn(), &p.id, &[failed.clone()]).unwrap(), 1);
         assert!(!snap(&store).tasks.iter().find(|t| t.id == failed).unwrap().archived);
+
+        // A task that runs again comes back by itself.
+        store.conn().execute("UPDATE threads SET status='working' WHERE id=?", [&old_edit]).unwrap();
+        assert!(!is_archived(&store.conn(), &old_edit));
+        archive(&store.conn(), &p.id, &[failed.clone()], "user", now).unwrap();
+        store.conn().execute("UPDATE threads SET status='queued' WHERE id=?", [&failed]).unwrap();
+        assert!(!is_archived(&store.conn(), &failed), "a relaunched launch is visible again");
+        assert!(archive(&store.conn(), &p.id, &[old_edit.clone()], "user", now).unwrap().archived.is_empty(), "not while it runs");
+        store.conn().execute("UPDATE threads SET status='idle' WHERE id=?", [&old_edit]).unwrap();
+        archive(&store.conn(), &p.id, &[old_edit.clone()], "user", now).unwrap();
+        assert!(is_archived(&store.conn(), &old_edit));
 
         // Removing a thread removes its archive row.
         store.delete_thread(&research).unwrap();

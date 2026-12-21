@@ -71,7 +71,8 @@
     busy = true;
     try {
       stale = await api.orchestrationStale(project.id);
-      picked = new Set(stale.map((c) => c.id));
+      // Pre-pick only work nothing will pick up again; tracked reviews stay the user's call.
+      picked = new Set(stale.filter((c) => c.stage !== "awaiting_review" && c.stage !== "correcting").map((c) => c.id));
       if (!stale.length) note = "Nothing looks stale right now.";
     } catch (e) {
       note = String(e);
