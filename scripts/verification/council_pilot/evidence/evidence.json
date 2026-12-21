@@ -5,8 +5,16 @@
   "base_commit": "1cee260885621c2fb770e4082576cfd2cd09b4cd",
   "branch": "claude/council-t434-council-pilot-evidence-and-independent-a",
   "files": [
-    {"path": "scripts/verification/council_pilot/evidence.py", "git_blob": "52c2f855c72b7a5b45e9b15dd41b7728b44e95d6"},
-    {"path": "scripts/verification/council_pilot/test_evidence.py", "git_blob": "2ebbcdc6cd75b8c1446437ac9d33c1ce30ec2c83"}
+    {
+      "path": "scripts/verification/council_pilot/evidence.py",
+      "git_blob": "57cd226c869e9abe09cf2f5097af934527282bea",
+      "sha256": "515b1eb5e1adc4393c6fc4251ed5ec75366827bd9cc65f5a31383b82dbc00c7f"
+    },
+    {
+      "path": "scripts/verification/council_pilot/test_evidence.py",
+      "git_blob": "f3b54d2e86d0ad3b4707d0940fee0c334fa1352c",
+      "sha256": "cafc2d0d36df4534f843ec80d6c20ad15e0f992519836cbbbd0304b779b3bbac"
+    }
   ],
   "sources_inspected": [
     "docs/verification.md",
@@ -14,7 +22,10 @@
     "src-tauri/src/verify/tests.rs (test names and reuse assertions)",
     "scripts/verification/environment/README.md",
     "scripts/verification/environment/test_claims.py (conventions)",
-    ".github/workflows/main.yml"
+    ".github/workflows/main.yml",
+    "src-tauri/src/verify/command.rs (parse)",
+    "src-tauri/src/optimization/evidence.rs (git blob 15d8a846b9d1e18b49fb9725537a6db79bf52f46)",
+    "src-tauri/src/optimization/eligibility.rs (git blob b9050610d609822c01a855e45ec354589fac88fe)"
   ],
   "council_contract_observed": {
     "key": "sha256 over key version, OS, architecture, project, git tree id, folder, toolchain version output, then each argument (src-tauri/src/verify/mod.rs, fn key)",
@@ -24,34 +35,89 @@
   },
   "commands": [
     {
-      "argv": ["timeout", "60s", "python3", "-EsB", "-m", "unittest", "discover", "-s", "scripts/verification/council_pilot", "-p", "test_*.py"],
+      "argv": [
+        "timeout",
+        "120s",
+        "python3",
+        "-EsB",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/verification/council_pilot",
+        "-p",
+        "test_*.py"
+      ],
       "cwd": "repository root",
       "exit_code": 0,
-      "tests_run": 29,
+      "tests_run": 39,
       "failures": 0,
       "errors": 0,
       "skipped": 0
     },
     {
-      "argv": ["timeout", "120s", "python3", "-EsB", "-m", "unittest", "discover", "-s", "scripts/verification/environment", "-p", "test_*.py"],
+      "argv": [
+        "timeout",
+        "120s",
+        "python3",
+        "-EsB",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/verification/council_pilot",
+        "-p",
+        "test_*.py",
+        "-k",
+        "Mutation"
+      ],
+      "cwd": "repository root",
+      "purpose": "mutation check, now part of the suite: each entry of MUTANTS in test_evidence.py is one edit to evidence.py (a guard removed or loosened); the edited source is loaded in memory and the 35 tests of the other behaviour classes are run against it",
+      "exit_code": 0,
+      "tests_run": 2,
+      "mutants": 57,
+      "caught": 57,
+      "survived": 0,
+      "note": "while writing it one edit survived because blank toolchain text was refused by two overlapping guards; the guards were made independent"
+    },
+    {
+      "argv": [
+        "timeout",
+        "120s",
+        "python3",
+        "-EsB",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/verification/environment",
+        "-p",
+        "test_*.py"
+      ],
       "cwd": "repository root",
       "purpose": "existing suite still passes; no file of it was changed",
       "exit_code": 0,
       "tests_run": 64,
       "failures": 0,
       "errors": 0
-    },
-    {
-      "description": "ad hoc mutation check, script not committed: each of 32 single edits to evidence.py (a guard removed or loosened, one binding dropped at a time) was copied beside the tests in a scratch folder and the suite run against it",
-      "exit_code": 0,
-      "mutants": 32,
-      "caught": 32,
-      "survived": 0,
-      "note": "a first pass caught 31; the survivor (field names that are str subclasses) led to test_a_field_name_of_another_type_is_refused"
     }
   ],
-  "test_counts_by_class": {"Accepts": 4, "Corruption": 10, "Substitution": 5, "Stale": 4, "SelfApproval": 4, "Isolation": 2},
-  "environment": {"python": "3.13.18", "platform": "linux cloud container", "network_used": false, "dependencies_downloaded": 0},
+  "test_counts_by_class": {
+    "Accepts": 4,
+    "Corruption": 10,
+    "Malformed": 8,
+    "Substitution": 5,
+    "Stale": 4,
+    "SelfApproval": 4,
+    "Isolation": 2,
+    "Mutation": 2
+  },
+  "environment": {
+    "python": "3.13.18",
+    "platform": "linux cloud container",
+    "network_used": false,
+    "dependencies_downloaded": 0
+  },
   "not_run": [
     "cargo test --lib and svelte-check: no Rust or front-end file changed",
     "no GitHub Actions run: the workflow does not reference the new files and was not changed"
@@ -59,11 +125,26 @@
   "changes_outside_owned_files": 0,
   "limitations": [
     "The function cannot authenticate anything. It is only as good as the caller's own, outside-the-checkout establishment of both arguments, the clock included.",
-    "Producer and reviewer independence is not provable from strings. The check only refuses equal names (ignoring case and surrounding whitespace); look-alike names that are different strings, or one party behind two names, pass.",
-    "Bindings are opaque nonempty strings: no hash format, revision ancestry or tree-to-revision consistency is checked.",
+    "Producer and reviewer independence is not provable from strings. The check only refuses names that are equal ignoring case; one party behind two names passes. eligibility.rs's Actor-level independence must be established by the caller.",
+    "Identifiers are opaque: no digest or hash format, revision ancestry or tree-to-revision consistency is checked. Non-ASCII identifiers are refused.",
+    "The placeholder list is a fixed set of common words; an unlisted filler value is not recognised.",
+    "Toolchain text allows newlines only: carriage returns and tabs are refused, so CRLF tool output must be established in LF form by the caller.",
+    "Arguments with control characters, blank arguments and empty arguments are refused, which is stricter than a process launch needs.",
     "No upper bound on a record's lifetime is enforced; the caller's policy sets expires_ms.",
-    "Empty argv elements are refused, which is stricter than Council's own parser needs.",
+    "The mutation check covers the 57 listed edits, not every possible one.",
     "The mapping of Council's platform, project and folder onto 'environment' and 'recipe' is a proposal, not something Council produces today.",
     "Nothing calls the module. No persistent trust, schema, CI step, approval or skip authority was added."
-  ]
+  ],
+  "code_commit": "d7def9446d481e15d84e2cbac006d96cf89477af",
+  "review_addressed": {
+    "reviewed_commit": "49c61a1d003fb72b5dcfe58df4f5e1ad1ac0d1d6",
+    "finding": "malformed values were accepted when both inputs held the same one",
+    "fix": "each input is validated on its own before any comparison: identifiers are 1-256 printable ASCII characters without whitespace and not a placeholder or all zeros; toolchain text is printable apart from newlines, not blank, not a placeholder; arguments are printable and not blank",
+    "regression_tests": "class Malformed in test_evidence.py (8 tests), including test_the_reviewed_cases_are_refused"
+  },
+  "optimization_contracts_observed": {
+    "evidence.rs": "caller-only Trust never filled from submitted JSON; caller supplies Attestation (executor, run_id) and a separate Approval; identifiers have no surrounding whitespace or control characters (nonempty) and no whitespace at all (text); the six Inputs are sha256: digests; outcome is passed, failed, interrupted or unknown and only passed can be reused; completed_at < valid_until",
+    "eligibility.rs": "token is 1-256 graphic ASCII bytes; hex refuses all zeros; Actor independence needs different principal, account, thread and session, the reviewer must not be an executor, optionally another provider, and the approving principal differs from worker, reviewers and executors; Record::current is completed <= issued <= now < valid_until",
+    "relationship": "the pilot copies the token rule, the all-zero refusal, the unknown-is-never-reusable rule and the time window. It does not import, read or convert either module's data. Its one-string producer and reviewer are a necessary check only; independence at the Actor level stays with the caller. Documented in the evidence.py module docstring."
+  }
 }
