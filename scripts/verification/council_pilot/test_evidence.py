@@ -402,7 +402,7 @@ class Mutation(unittest.TestCase):
         kept = (mine.evidence, mine.reusable)
         mine.evidence, mine.reusable = module, module.reusable
         try:
-            suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in CASES)
+            suite = unittest.TestSuite(unittest.TestLoader().loadTestsFromTestCase(c) for c in CASES)
             return unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
         finally:
             mine.evidence, mine.reusable = kept
@@ -415,7 +415,8 @@ class Mutation(unittest.TestCase):
     def test_the_unedited_source_passes_this_way(self):
         source = Path(evidence.__file__).read_text(encoding="utf-8")
         result = self.run_cases(self.load(source))
-        self.assertTrue(result.wasSuccessful() and result.testsRun > 0)
+        self.assertTrue(result.wasSuccessful())
+        self.assertEqual(result.testsRun, 35)
 
     def test_every_edit_is_caught(self):
         source = Path(evidence.__file__).read_text(encoding="utf-8")
