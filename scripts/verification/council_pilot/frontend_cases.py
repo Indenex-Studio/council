@@ -10,9 +10,11 @@ never edits the repository, CI, settings or lockfiles, and its result approves o
 nothing. An injection counts as caught only when the tool prints the exact expected
 assertion failure or TypeScript diagnostic for the injected file and its failure counts
 move by exactly that one failure against a passing baseline, while every other command
-of the case still passes with its baseline counts and no command reports a tool error.
-A missing dependency is ``unavailable`` and any other failure is ``inconclusive``,
-never a caught defect.
+of the case still passes with its baseline counts. Precedence over every command's
+output, baseline included: a missing dependency makes the case ``unavailable``; then an
+output capture cut off at the size limit, a timeout, a crash or any infrastructure or
+tool error (disk full, worker error, ...) makes it ``inconclusive``, whatever valid
+lines were also printed. Neither is ever a caught defect or exit status 0.
 
     python3 -IB scripts/verification/council_pilot/frontend_cases.py \
         --repo . --commit <full sha> [--node-modules DIR] [--timeout 300] [--output FILE]
@@ -46,21 +48,24 @@ KNOWN_SCRIPTS = {
               ("svelte-check", ["--tsconfig", "./tsconfig.json"])},
 }
 # Installed versions compared with the commit's lockfile before anything runs.
-PINNED = ("vitest", "svelte-check", "typescript", "svelte", "vite", "jsdom")
+PINNED = ("vitest", "svelte-check", "typescript", "svelte", "vite", "jsdom",
+          "@tsconfig/svelte", "@sveltejs/vite-plugin-svelte")
 
 CASES = {
-    "baseline": {"inject": None, "detector": None, "expect": ()},
+    "baseline": {"inject": None, "detector": None, "expect": None},
     "ts_error": {
         "detector": "check",
-        "expect": (rf"src/lib/{MARKER}\.ts:1:\d+",
-                   r"Type 'string' is not assignable to type 'number'"),
+        # Whole lines, in this order: the injected file's exact position, then the diagnostic.
+        "expect": rf"^(?:<snapshot>/)?src/lib/{MARKER}\.ts:1:14[ \t]*\n"
+                  r"Error: Type 'string' is not assignable to type 'number'\.[ \t]*$",
         "inject": (f"src/lib/{MARKER}.ts",
                    f'export const councilPilotInjected: number = "{MARKER}";\n'),
     },
     "test_failure": {
         "detector": "test",
-        "expect": (rf"FAIL\s+src/lib/{MARKER}\.test\.ts\s+>\s+{MARKER} failure",
-                   r"AssertionError: expected 2 to be 3"),
+        # Whole lines: the FAIL heading of the injected test, later its exact assertion.
+        "expect": rf"^[ \t]*FAIL[ \t]+src/lib/{MARKER}\.test\.ts > {MARKER} failure[ \t]*\n"
+                  r"(?:.*\n)*?[ \t]*AssertionError: expected 2 to be 3 // Object\.is equality[ \t]*$",
         "inject": (f"src/lib/{MARKER}.test.ts",
                    'import { expect, test } from "vitest";\n\n'
                    f'test("{MARKER} failure", () => {{\n  expect(1 + 1).toBe(3);\n}});\n'),
@@ -70,15 +75,24 @@ CASES = {
 MAX_TIMEOUT = 900
 OUTPUT_CAP = 2 * 1024 * 1024
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-# Output of a failed command that means something it needs is not installed. Such a run
-# says nothing about the code, whatever else it prints.
-MISSING = re.compile(r"Cannot find (?:module|package)|MODULE_NOT_FOUND|Failed to resolve import"
-                     r"|Failed to load url|command not found|: not found\b")
-# Output that means the tool itself went wrong, besides or instead of judging the code.
-TOOL_ERROR = re.compile(r"Unhandled (?:Error|Rejection)|unhandled errors?\b|^\s*Errors\s+\d+ errors?"
-                        r"|FATAL ERROR|Worker (?:exited|terminated)|out of memory|Segmentation fault"
-                        r"|internal error|Internal server error", re.I | re.M)
-
+# Output of a failed command that means something it needs is not installed, including
+# configuration it extends (tsconfig.json extends @tsconfig/svelte/tsconfig.json). Such a
+# run says nothing about the code, whatever else it prints.
+MISSING = re.compile(
+    r"Cannot find (?:module|package|type definition file|base config)|MODULE_NOT_FOUND"
+    r"|Failed to resolve (?:import|entry)|failed to resolve \"extends\"|Could not resolve"
+    r"|Failed to load url|File '[^'\n]*' not found|\bTS(?:5083|6053)\b|Cannot read file"
+    r"|@tsconfig/svelte/tsconfig\.json|command not found|: not found\b")
+# Output that means the tool or the machine went wrong, besides or instead of judging the code.
+TOOL_ERROR = re.compile(
+    r"Unhandled (?:Error|Rejection)|unhandled errors?\b|^\s*Errors\s+\d+ errors?"
+    r"|FATAL ERROR|Worker\b[^\n]*\b(?:exited|terminated|error|crash\w*)|\bERR_(?:WORKER|IPC)\w*"
+    r"|out of memory|Cannot allocate memory|Segmentation fault|Bus error|\bSIG(?:KILL|ABRT|SEGV|BUS)\b"
+    r"|\bE(?:NOSPC|NOMEM|MFILE|NFILE|IO|DQUOT|ROFS)\b|No space left on device|Disk quota exceeded"
+    r"|Read-only file system|Too many open files|internal error|Internal server error",
+    re.I | re.M)
+# A line that reports an error of any kind; compared with the baseline's count.
+ERROR_LINE = re.compile(r"^[ \t]*(?:[A-Za-z]*Error|error)\b", re.M)
 
 class Unavailable(Exception):
     """Something this helper needs is missing; nothing was (further) run."""
@@ -114,7 +128,7 @@ def lay_out(repo, commit, snapshot):
     try:  # The "data" filter refuses links and paths that leave the snapshot.
         with tarfile.open(archive) as tar:
             tar.extractall(snapshot, filter="data")
-    except (tarfile.TarError, OSError):
+    except tarfile.TarError:
         raise Unavailable("snapshot_unsafe") from None
     archive.unlink()
 
@@ -177,9 +191,19 @@ def check_dependencies(snapshot, node_modules):
         if wanted is None:
             continue
         have = (read_json(node_modules / package / "package.json") or {}).get("version")
+        if have is None:
+            raise Unavailable(f"dependency_missing:{package}")
         if have != wanted:
             raise Unavailable(f"dependency_version_mismatch:{package}")
         versions[package] = have
+    # Configuration the commit's tsconfig.json extends from a package must be installed too.
+    extends = (read_json(snapshot / "tsconfig.json") or {}).get("extends")
+    for base in [extends] if isinstance(extends, str) else extends or []:
+        if isinstance(base, str) and not base.startswith((".", "/")):
+            found = node_modules / base
+            if ".." in Path(base).parts or not (
+                    found.is_file() or found.with_name(found.name + ".json").is_file()):
+                raise Unavailable(f"config_dependency_missing:{base}")
     return versions
 
 
@@ -204,7 +228,7 @@ def parse_counts(name, text):
     return counts
 
 
-def run_command(name, step, node, snapshot, home, timeout, redact, expect=()):
+def run_command(name, step, node, snapshot, home, timeout, redact, expect=None):
     """Run one planned command and describe what really happened."""
     if "unavailable" in step:
         return {"name": name, "status": "unavailable", "reason": step["unavailable"]}
@@ -233,14 +257,18 @@ def run_command(name, step, node, snapshot, home, timeout, redact, expect=()):
         return dict(result, status="unavailable", reason=f"spawn_failed:{type(error).__name__}")
     result["wall_seconds"] = round(perf_counter() - start, 3)
     with open(log, "rb") as data:
-        text = ANSI.sub("", data.read(OUTPUT_CAP).decode("utf-8", "replace"))
+        raw = data.read(OUTPUT_CAP + 1)
+    # More output than the limit: what was read is incomplete and may hide anything.
+    result["output_truncated"] = len(raw) > OUTPUT_CAP
+    text = ANSI.sub("", raw[:OUTPUT_CAP].decode("utf-8", "replace")).replace("\r\n", "\n")
     text = redact(text)
     result["exit_code"] = code
     result["counts"] = parse_counts(name, text)
     result["mentions_injection"] = MARKER in text
     result["tool_error_seen"] = bool(TOOL_ERROR.search(text))
-    if expect:  # Every expected line of the injected failure must be printed.
-        result["expected_failure_seen"] = all(re.search(p, text) for p in expect)
+    result["error_lines"] = len(ERROR_LINE.findall(text))
+    if expect:  # The exact expected lines of the injected failure, once.
+        result["expected_failure_seen"] = len(re.findall(expect, text, re.M)) == 1
     result["output_tail"] = [line[:300] for line in text.splitlines() if line.strip()][-15:]
     if timed_out:
         result["status"] = "timeout"
@@ -258,42 +286,44 @@ def run_command(name, step, node, snapshot, home, timeout, redact, expect=()):
 
 
 def verdict(case, commands, baseline):
-    """Classify a case. Only a clean differential against the baseline counts as caught."""
+    """Classify a case. Only a clean differential against the baseline counts as caught.
+
+    Precedence over every command of the case and of its baseline: unavailable first,
+    then anything that makes an output untrustworthy, and only then the comparison.
+    """
     by_name = {c["name"]: c for c in commands}
     detector = CASES[case]["detector"]
-    states = {c["status"] for c in commands}
-    noisy = any(c.get("tool_error_seen") for c in commands)
+    baseline = (baseline or {}) if detector else {}
+    everything = [*commands, *baseline.values()]
+    if not commands or any(c["status"] == "unavailable" for c in everything):
+        return "unavailable"
+    if any(c["status"] not in ("passed", "failed") or c.get("output_truncated")
+           or c.get("tool_error_seen") for c in everything):
+        return "inconclusive"  # Timeout, crash, cut-off capture, infrastructure or tool error.
     if detector is None:
-        if "unavailable" in states:
-            return "unavailable"
-        if noisy:
-            return "inconclusive"
-        if states == {"passed"}:
+        if all(c["status"] == "passed" for c in commands):
             return "clean"
-        if states <= {"passed", "failed"} and all(
-                c["counts"] is not None for c in commands if c["status"] == "failed"):
+        if all(c["counts"] is not None for c in commands if c["status"] == "failed"):
             return "failing"
         return "inconclusive"
-    baseline = baseline or {}
-    if "unavailable" in states or any(c["status"] == "unavailable" for c in baseline.values()):
-        return "unavailable"
-    # Every command of the case must have a passing, quiet baseline to compare with.
-    if noisy or set(baseline) != set(by_name) or any(
-            c["status"] != "passed" or c.get("tool_error_seen") or c["counts"] is None
-            for c in baseline.values()):
+    # Every command of the case must have a passing baseline with counts to compare with.
+    if set(baseline) != set(by_name) or any(
+            c["status"] != "passed" or c["counts"] is None for c in baseline.values()):
         return "inconclusive"
     # The other commands must still pass exactly as they did on the baseline.
     for name, run in by_name.items():
         if name != detector and (run["status"] != "passed"
-                                 or run["counts"] != baseline[name]["counts"]):
+                                 or run["counts"] != baseline[name]["counts"]
+                                 or run["error_lines"] != baseline[name]["error_lines"]):
             return "inconclusive"
     run, before = by_name[detector], baseline[detector]
     if run["status"] == "passed":
         return "missed" if run["counts"] == before["counts"] else "inconclusive"
-    if (run["status"] == "failed" and run.get("expected_failure_seen")
+    if (run.get("expected_failure_seen")
+            and run["error_lines"] == before["error_lines"] + 1  # the expected one, no other
             and one_new_failure(detector, before["counts"], run["counts"])):
         return "caught"
-    return "inconclusive"  # Timeout, crash, or any failure other than exactly the injected one.
+    return "inconclusive"  # Any failure other than exactly the injected one.
 
 
 def one_new_failure(name, before, after):
@@ -332,7 +362,12 @@ def write_injection(snapshot, relative, content):
 def run_case(case, repo, commit, node, node_modules, scratch, timeout, baseline):
     report = {"case": case, "detector": CASES[case]["detector"], "commands": []}
     start = perf_counter()
-    work = Path(tempfile.mkdtemp(prefix="council-pilot-", dir=scratch))
+    try:
+        work = Path(tempfile.mkdtemp(prefix="council-pilot-", dir=scratch))
+    except OSError as error:
+        return dict(report, verdict="inconclusive", cleaned_up=True,
+                    reason=f"helper_io_error:{type(error).__name__}",
+                    total_seconds=round(perf_counter() - start, 3))
     snapshot, home = work / "snapshot", work / "home"
 
     def redact(text):
@@ -356,13 +391,16 @@ def run_case(case, repo, commit, node, node_modules, scratch, timeout, baseline)
                 report["injected_file"] = inject[0]
             report["setup_seconds"] = round(perf_counter() - start, 3)
             for name, step in plan.items():
-                expect = CASES[case]["expect"] if name == CASES[case]["detector"] else ()
+                expect = CASES[case]["expect"] if name == CASES[case]["detector"] else None
                 report["commands"].append(
                     run_command(name, step, node, snapshot, home, timeout, redact, expect))
             report["verdict"] = verdict(case, report["commands"], baseline)
         except Unavailable as error:
             report.setdefault("setup_seconds", round(perf_counter() - start, 3))
             report.update(verdict="unavailable", reason=str(error))
+        except OSError as error:  # Disk full and the like in the helper's own file work.
+            report.setdefault("setup_seconds", round(perf_counter() - start, 3))
+            report.update(verdict="inconclusive", reason=f"helper_io_error:{type(error).__name__}")
     finally:
         cleanup = perf_counter()
         shutil.rmtree(work, ignore_errors=True)  # Unlinks the node_modules link, not its target.

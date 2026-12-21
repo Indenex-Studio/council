@@ -1,5 +1,5 @@
 {
-  "schema": "council-pilot/frontend-evidence/3",
+  "schema": "council-pilot/frontend-evidence/4",
   "observation_only": true,
   "authority": "none",
   "date": "2026-12-21",
@@ -124,6 +124,33 @@
         "classification": "unavailable",
         "counts": null
       }
+    ],
+    "rerun_after_precedence_correction": [
+      {
+        "argv": [
+          "npm",
+          "test"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.29,
+        "last_output_line": "sh: 1: vitest: not found",
+        "classification": "unavailable",
+        "counts": null
+      },
+      {
+        "argv": [
+          "npm",
+          "run",
+          "check"
+        ],
+        "cwd": "repository root",
+        "exit_code": 127,
+        "wall_seconds": 0.12,
+        "last_output_line": "sh: 1: svelte-check: not found",
+        "classification": "unavailable",
+        "counts": null
+      }
     ]
   },
   "historical_failure_search": {
@@ -227,45 +254,46 @@
           "case": "baseline",
           "detector": null,
           "commands": [],
-          "setup_seconds": 0.118,
+          "setup_seconds": 0.108,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.006,
+          "cleanup_seconds": 0.007,
           "cleaned_up": true,
-          "total_seconds": 0.124
+          "total_seconds": 0.115
         },
         {
           "case": "ts_error",
           "detector": "check",
           "commands": [],
-          "setup_seconds": 0.114,
+          "setup_seconds": 0.119,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.01,
+          "cleanup_seconds": 0.007,
           "cleaned_up": true,
-          "total_seconds": 0.124
+          "total_seconds": 0.126
         },
         {
           "case": "test_failure",
           "detector": "test",
           "commands": [],
-          "setup_seconds": 0.122,
+          "setup_seconds": 0.124,
           "verdict": "unavailable",
           "reason": "node_modules_missing",
-          "cleanup_seconds": 0.007,
+          "cleanup_seconds": 0.01,
           "cleaned_up": true,
-          "total_seconds": 0.129
+          "total_seconds": 0.135
         }
       ],
       "tree": "666cbf4343131b9a80150fefc30014352a3d25d4",
       "summary": {
         "unavailable": 3
       },
-      "total_seconds": 0.382,
+      "total_seconds": 0.381,
       "exit_status": 3
     },
-    "caught_rule": "An injected case is caught only if the detector command passed on the baseline, then exits 1, prints the exact expected lines (the FAIL line for the injected test with 'AssertionError: expected 2 to be 3', or the injected file's position with \"Type 'string' is not assignable to type 'number'\"), and its counts show exactly one new failure and nothing else changed. Missing-module output is unavailable; every other failure is inconclusive. Every other command of the case must also still pass with its baseline counts, and no command of the case or its baseline may print a tool error (unhandled error, worker exit, fatal error).",
-    "isolation": "Injected files are created exclusively as new regular files; a link at the path or in any parent folder, or an archive the tar data filter refuses, makes the case unavailable."
+    "caught_rule": "Precedence over every command of a case and of its baseline: (1) unavailable if any command could not run or a failed command's output reports a missing dependency, including configuration such as @tsconfig/svelte/tsconfig.json; (2) inconclusive if any command timed out, crashed, had its output capture cut off at the 2 MiB limit, or printed an infrastructure or tool error (disk full/ENOSPC, worker error, unhandled error, out of memory), whatever valid lines were also printed; (3) only then caught, which needs the detector to exit 1, to print the exact expected whole lines once (the FAIL heading of the injected test followed by 'AssertionError: expected 2 to be 3 // Object.is equality', or the injected file at 1:14 followed by \"Error: Type 'string' is not assignable to type 'number'.\"), exactly one more error line than its baseline, counts showing exactly one new failure, and every other command passing with baseline counts.",
+    "isolation": "Injected files are created exclusively as new regular files; a link at the path or in any parent folder, or an archive the tar data filter refuses, makes the case unavailable.",
+    "exit_status_rule": "0 only when the baseline is clean and every injection is caught; 3 for anything unavailable or inconclusive; 1 for a failing baseline or a missed injection."
   },
   "helper_tests": {
     "argv": [
@@ -280,17 +308,36 @@
       "test_*.py"
     ],
     "exit_code": 0,
-    "tests_run": 15,
+    "tests_run": 21,
     "failures": 0,
     "errors": 0,
-    "wall_seconds": 7.9,
+    "wall_seconds": 15.9,
     "fixtures": "A tiny temporary git repository and stand-in vitest/svelte-check tools written in Python; no Node.js package or network is used.",
-    "regression_cases": "After a passing baseline: missing-module errors that name the injected file (unavailable); a different error naming the injected file, the expected lines without a summary, and an extra unrelated failure (all inconclusive). Also: the other command crashing (exit 134) or failing only while a defect is injected, an unhandled worker error beside the expected failure (all inconclusive); a dangling relative link at the injection path, an absolute link, and a linked parent folder (unavailable, nothing written outside the snapshot)."
+    "outcomes_by_fixture": {
+      "positive controls (plain output; one megabyte of output under the limit)": "caught, exit status 0",
+      "assertion reads 'expected 2 to be 30'; position 1:140": "inconclusive, exit status 3",
+      "expected text inside a longer line": "inconclusive, exit status 3",
+      "valid lines and counts, then over 2 MiB of output hiding a worker error": "inconclusive (output_truncated), exit status 3",
+      "valid lines and counts, then over 2 MiB of harmless output": "inconclusive (output_truncated), exit status 3",
+      "passing baseline with over 2 MiB of output": "all three cases inconclusive, exit status 3",
+      "valid lines and counts plus 'ENOSPC: no space left on device'": "inconclusive, exit status 3",
+      "valid lines and counts plus an unrelated TypeError line": "inconclusive, exit status 3",
+      "valid lines and counts plus an unhandled worker error": "inconclusive, exit status 3",
+      "other command exits 134 or fails only while a defect is injected": "inconclusive, exit status 3",
+      "TS6053 for @tsconfig/svelte/tsconfig.json, in the baseline or only in the injected run": "unavailable, exit status 3",
+      "tsconfig.json extends @tsconfig/svelte/tsconfig.json and the package is not installed": "unavailable before anything runs; caught once the file is present",
+      "missing-module errors naming the injected file; missing tool; version mismatch; no node_modules": "unavailable, exit status 3",
+      "different error naming the injected file; expected lines without counts; an extra failure": "inconclusive, exit status 3",
+      "tool exits 0 despite the injection": "missed, exit status 1",
+      "timeout; crash; scratch folder that cannot be written": "inconclusive, exit status 3",
+      "links at or above the injection path; absolute link in the archive": "unavailable, nothing written outside the snapshot"
+    }
   },
   "limitations": [
     "No real vitest or svelte-check run is recorded: permitted dependencies are absent, so there are no pass/fail counts or tool wall times for Council's front end in this evidence.",
     "The helper's output parsing and its exact-failure patterns are verified only against stand-in tools that imitate vitest and svelte-check output.",
-    "A failed command whose output reports a missing module is always unavailable, so a commit whose own code imports a module that does not exist would also read as unavailable rather than failing.",
+    "The rules are deliberately strict and unproven against the real tools: a real run could come out inconclusive if vitest or svelte-check word the failure differently, print other error lines, or print over 2 MiB. That errs towards not claiming a catch.",
+    "A failed command whose output reports a missing module or configuration file is always unavailable, so a commit whose own code imports something that does not exist would also read as unavailable rather than failing.",
     "A case is unavailable unless both commands can run, so one missing tool hides what the other would have shown.",
     "The helper runs the tools directly (node plus the package's declared bin) for the two recognised script texts instead of invoking npm; any other script text is reported unavailable.",
     "The tools execute the pinned commit's own test code and Vite configuration, so only a trusted commit should be pinned.",

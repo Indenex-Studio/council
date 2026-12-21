@@ -35,9 +35,15 @@ if hit and mode == "ambiguous":  # fails and names the injected file, but not th
     print("svelte-check found 1 error and 0 warnings in 1 file")
     sys.exit(1)
 if hit and mode == "nocounts":  # the expected lines, without a summary to confirm them
-    print(" FAIL  " + bad + " > council_pilot_injected failure\\nAssertionError: expected 2 to be 3")
+    print(" FAIL  " + bad + " > council_pilot_injected failure")
+    print("AssertionError: expected 2 to be 3 // Object.is equality")
     print(bad + ":1:14\\nError: Type 'string' is not assignable to type 'number'.")
     sys.exit(1)
+if mode == "tsconfig" or (hit and mode == "tsconfig_hit"):  # configuration package missing
+    print("error TS6053: File '@tsconfig/svelte/tsconfig.json' not found.")
+    print("svelte-check found 1 error and 0 warnings in 1 file"); sys.exit(1)
+def pad(mib):  # that much filler output
+    for _ in range(int(mib * 1024)): print("x" * 1023)
 other = "src/lib/council_pilot_injected" + (".ts" if tool == "vitest" else ".test.ts")
 if mode == "companion_abort" and pathlib.Path(other).exists():  # dies in the other tool's case
     print("FATAL ERROR: heap out of memory"); sys.exit(134)
@@ -47,7 +53,10 @@ fail = hit or mode == "red" or globals().get("fail", False)
 more = 2 if hit and mode == "extra" else int(fail)  # "extra": a second, unrelated failure
 if tool == "vitest":
     if hit: print(" FAIL  " + bad + " > council_pilot_injected failure")
-    if hit: print("AssertionError: expected 2 to be 3 // Object.is equality")
+    if hit: print({"be30": "AssertionError: expected 2 to be 30 // Object.is equality",
+                   "substring": "note: AssertionError: expected 2 to be 3 // Object.is equality (again)",
+                   }.get(mode, "AssertionError: expected 2 to be 3 // Object.is equality"))
+    if hit and mode == "big_ok": pad(1)
     if mode == "red": print(" FAIL  src/lib/a.test.ts > existing")
     extra = (str(more) + " failed | ") if fail else ""
     print(" Test Files  " + extra + "2 passed (" + str(2 + more) + ")")
@@ -56,9 +65,17 @@ if tool == "vitest":
         print("     Errors  1 error")
         print("Unhandled Rejection: Error: Worker exited unexpectedly")
 else:
-    if hit: print(str(pathlib.Path.cwd() / bad) + ":1:14")
-    if hit: print("Error: Type 'string' is not assignable to type 'number'.")
+    if hit: print(str(pathlib.Path.cwd() / bad) + (":1:140" if mode == "be30" else ":1:14"))
+    if hit: print("Error: Type 'string' is not assignable to type 'number'."
+                  + (" Did you mean number[]?" if mode == "substring" else " "))
+    if hit and mode == "big_ok": pad(1)
     print("svelte-check found %d errors and 0 warnings%s" % (more, " in 1 file" if fail else ""))
+if hit and mode == "flood":  # valid lines and counts first, the real problem past the limit
+    pad(2.1); print("Unhandled Rejection: Error: Worker exited unexpectedly")
+if hit and mode == "flood_quiet": pad(2.1)
+if hit and mode == "enospc": print("Error: ENOSPC: no space left on device, write")
+if hit and mode == "typeerror": print("TypeError: boom")
+if mode == "flood_pass": pad(2.1)
 sys.exit(1 if fail else 0)
 '''
 VERSIONS = {"vitest": "5.1.2", "svelte-check": "4.8.1", "typescript": "5.9.3"}
@@ -192,6 +209,101 @@ class FrontendCases(unittest.TestCase):
                 self.assertEqual((run["exit_code"], run["status"]), (1, "failed"), mode)
                 self.assertTrue(run["mentions_injection"], mode)
                 self.assertEqual(run["expected_failure_seen"], mode != "ambiguous", mode)
+
+    def detector_runs(self, mode, verdict, summary=None):
+        """Both tools in ``mode``; returns each injected case's detector command."""
+        self.mode(**{"vitest": mode, "svelte-check": mode})
+        report, cases = self.run_cases()
+        runs = {}
+        for case in ("ts_error", "test_failure"):
+            self.assertEqual(cases[case]["verdict"], verdict, (mode, case))
+            runs[case] = self.command(cases[case], cases[case]["detector"])
+        self.assertEqual(report["summary"], summary or {"clean": 1, verdict: 2}, mode)
+        self.assertEqual(report["exit_status"], 0 if verdict == "caught" else 3, mode)
+        return runs
+
+    def test_expected_diagnostic_must_match_exactly(self):
+        # "expected 2 to be 30", column 140, and the right text inside a longer line.
+        for mode in ("be30", "substring"):
+            for run in self.detector_runs(mode, "inconclusive").values():
+                self.assertEqual((run["exit_code"], run["status"]), (1, "failed"), mode)
+                self.assertFalse(run["expected_failure_seen"], mode)
+                self.assertFalse(run["tool_error_seen"] or run["output_truncated"], mode)
+        for case, good in (("ts_error", "src/lib/council_pilot_injected.ts:1:14 \n"
+                            "Error: Type 'string' is not assignable to type 'number'. "),
+                           ("test_failure", " FAIL  src/lib/council_pilot_injected.test.ts > "
+                            "council_pilot_injected failure\nother line\n"
+                            "AssertionError: expected 2 to be 3 // Object.is equality")):
+            count = lambda text: len(fc.re.findall(fc.CASES[case]["expect"], text, fc.re.M))
+            self.assertEqual(count("before\n" + good + "\nafter\n"), 1)
+            self.assertEqual(count(good + "0"), 0)
+            self.assertEqual(count("x" + good), 0)
+            self.assertEqual(count(good + "\n" + good + "\n"), 2)  # twice is not "once"
+
+    def test_cut_off_capture_is_inconclusive_even_with_valid_lines_before_the_limit(self):
+        for mode in ("flood", "flood_quiet"):  # with and without an error hidden past the limit
+            for run in self.detector_runs(mode, "inconclusive").values():
+                self.assertTrue(run["output_truncated"], mode)
+                self.assertTrue(run["expected_failure_seen"], mode)  # valid lines came first
+                self.assertFalse(run["tool_error_seen"], mode)       # the error was never read
+                self.assertEqual(run["exit_code"], 1)
+        self.mode(vitest="flood_pass")  # a passing baseline that could not be read in full
+        report, cases = self.run_cases()
+        self.assertTrue(self.command(cases["baseline"], "test")["output_truncated"])
+        self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3))
+
+    def test_infrastructure_errors_mixed_with_valid_output_are_inconclusive(self):
+        runs = self.detector_runs("enospc", "inconclusive")
+        for run in runs.values():
+            self.assertTrue(run["expected_failure_seen"] and run["tool_error_seen"])
+        self.assertEqual(runs["test_failure"]["counts"]["tests"]["failed"], 1)
+        for run in self.detector_runs("typeerror", "inconclusive").values():  # some other error line
+            self.assertTrue(run["expected_failure_seen"])
+            self.assertFalse(run["tool_error_seen"])
+            self.assertEqual(run["error_lines"], 2)
+        for text in ("Error: ENOSPC: no space left on device, write", "Worker exited unexpectedly",
+                     "[vitest] Worker error: channel closed", "FATAL ERROR: heap out of memory",
+                     "Vitest caught 1 unhandled error during the test run.", "     Errors  1 error"):
+            self.assertTrue(fc.TOOL_ERROR.search(text), text)
+
+    def test_positive_controls_still_catch(self):
+        for mode in ("ok", "big_ok"):  # "big_ok": a megabyte of output, still under the limit
+            for run in self.detector_runs(mode, "caught").values():
+                self.assertTrue(run["expected_failure_seen"])
+                self.assertFalse(run["output_truncated"] or run["tool_error_seen"])
+                self.assertEqual((run["exit_code"], run["error_lines"]), (1, 1))
+
+    def test_missing_configuration_dependency_is_unavailable(self):
+        for text in ("error TS6053: File '@tsconfig/svelte/tsconfig.json' not found.",
+                     'failed to resolve "extends":"@tsconfig/svelte/tsconfig.json" in tsconfig.json',
+                     "Cannot find type definition file for 'svelte'."):
+            self.assertTrue(fc.MISSING.search(text), text)
+        self.mode(**{"svelte-check": "tsconfig_hit"})  # noticed only after a passing baseline
+        report, cases = self.run_cases()
+        run = self.command(cases["ts_error"], "check")
+        self.assertEqual((run["exit_code"], run["status"], run["reason"]),
+                         (1, "unavailable", "dependency_missing"))
+        self.assertEqual(report["summary"], {"clean": 1, "unavailable": 1, "caught": 1})
+        self.mode(**{"svelte-check": "tsconfig"})
+        report, cases = self.run_cases()
+        self.assertEqual((report["summary"], report["exit_status"]), ({"unavailable": 3}, 3))
+        # Checked before anything runs when the commit's tsconfig.json names the package.
+        self.mode()
+        (self.repo / "tsconfig.json").write_text('{"extends": "@tsconfig/svelte/tsconfig.json"}')
+        self.commit = self.save()
+        report, cases = self.run_cases()
+        self.assertEqual(report["summary"], {"unavailable": 3})
+        self.assertEqual((cases["baseline"]["reason"], cases["baseline"]["commands"]),
+                         ("config_dependency_missing:@tsconfig/svelte/tsconfig.json", []))
+        (self.modules / "@tsconfig/svelte").mkdir(parents=True)
+        (self.modules / "@tsconfig/svelte/tsconfig.json").write_text("{}")
+        self.assertEqual(self.run_cases()[0]["summary"], {"clean": 1, "caught": 2})
+
+    def test_helper_file_errors_are_inconclusive(self):
+        report = fc.run(self.repo, self.commit, node=sys.executable, node_modules=self.modules,
+                        scratch=self.root / "no-such-folder", timeout=20)
+        self.assertEqual((report["summary"], report["exit_status"]), ({"inconclusive": 3}, 3))
+        self.assertEqual(report["cases"][0]["reason"], "helper_io_error:FileNotFoundError")
 
     def test_companion_command_must_still_pass(self):
         # vitest breaks only while the TypeScript error is injected (and the other way round).
