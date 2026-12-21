@@ -357,7 +357,7 @@ fn eligible(t: &Thread, since: i64) -> bool {
 pub(crate) fn untracked(t: &Thread, since: Option<i64>) -> Option<&'static str> {
     let Some(since) = since else { return Some("automatic handoffs are off") };
     if t.created_by == ORIGIN || t.created_by == crate::orchestration::review_host::OWNER_REVIEW {
-        return None;
+        return Some("it is a review");
     }
     if !matches!(t.profile.as_str(), "edit_in_worktree" | "edit_and_push") {
         return Some(if t.profile == "read_only" { "read-only tasks are not reviewed" } else { "this kind of task is not reviewed" });

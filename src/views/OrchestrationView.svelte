@@ -90,7 +90,7 @@
     try {
       const out = await api.orchestrationArchive(project.id, [...picked]);
       note = `Archived ${out.archived.length} task${out.archived.length === 1 ? "" : "s"}.` +
-        (out.skipped.length ? ` ${out.skipped.length} left as they were (started again or still running).` : "") +
+        (out.skipped.length ? ` ${out.skipped.length} left as they were (${[...new Set(out.skipped.map(([, why]) => why))].join(", ")}).` : "") +
         " Nothing was deleted; restore them under Archived.";
       stale = null;
       await load();
