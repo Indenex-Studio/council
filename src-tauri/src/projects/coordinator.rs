@@ -385,7 +385,11 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
         return;
     }
     let Ok(t) = st.store.thread(&c.id) else { return };
-    if t.session_id.is_none() || st.settings().heartbeat_minutes == 0 || !matches!(t.status.as_str(), "idle" | "stopped") {
+    // Only the previous startup failure is recoverable. Never replay a prompt.
+    let legacy_start = t.kind == "coordinator" && t.backend == "codex" && t.status == "failed"
+        && t.error.as_deref() == Some("Codex refused to start with Council's settings (see the thread's raw events)");
+    if t.session_id.as_deref().unwrap_or("").is_empty() || st.settings().heartbeat_minutes == 0
+        || !(legacy_start || matches!(t.status.as_str(), "idle" | "stopped")) {
         return;
     }
     let mut notes = take_notes(st, &t.project_id);
