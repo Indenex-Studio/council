@@ -1,7 +1,10 @@
 """Corruption, substitution, stale reuse and self-approval against tiny in-memory fixtures."""
 import ast
 import copy
+import io
 from pathlib import Path
+import sys
+import types
 import unittest
 
 import evidence
@@ -56,8 +59,19 @@ class Argv(list):
 
 # Values no binding may hold.
 BAD_TEXT = [None, "", b"x", 1, 0, True, 1.5, ["x"], ("x",), {"x": "y"}, Text("x")]
+# Strings no identifier may be, even when both sides agree on them.
+BAD_TOKEN = [" ", "  ", "\n", "\t", "\r\n", "\x00", "a b", "a\tb", "a\nb", " a", "a ", "a\n", "\na", "a\x00", "\x00a",
+             "a\x7f", "a\x1b[0m", "a\u00a0b", "a\u2028b", "a\u200bb", "caf\u00e9", "\ud800", "x" * 257,
+             "unknown", "Unknown", "UNKNOWN", "none", "None", "null", "nil", "undefined", "unset", "unspecified",
+             "missing", "default", "any", "n/a", "N/A", "na", "tbd", "TODO", "placeholder", "-", "?", "*",
+             "0", "00", "0" * 40, "0" * 64]
+BAD_TOOLCHAIN = [" ", "\n", "\n\n", " \n\t", "\x00", "rustc 1.90.0\x00", "rustc 1.90.0\r\n", "rustc\t1.90.0",
+                 "rustc 1.90.0\x1b[0m\n", "rustc\u20281.90.0", "unknown", "unknown\n", " Unknown \n", "none", "n/a\n",
+                 "0", "0\n", "x" * 4097]
 BAD_ARGV = [None, "cargo test --lib", [], [""], ["cargo", ""], ["cargo", None], ["cargo", 1], ["cargo", b"test"],
             [["cargo"]], ("cargo", "test", "--lib"), Argv(["cargo"]), ["cargo", Text("test")], {"cargo": "test"}]
+BAD_ARG = ["\x00", "cargo\x00", "te\x00st", "--lib\x00--ignored", "a\nb", "a\rb", "a\tb", "test\n", " ", "\t", "\n",
+           "a\x7fb", "a\x1b[0m", "a\u2028b", "a\u200bb", "\ud800", "x" * 4097]
 BAD_TIME = [None, 0, -1, True, False, 1.0, float(NOW), float("nan"), float("inf"), str(NOW), [NOW], Number(NOW),
             evidence.MAX_MS + 1]
 
@@ -164,6 +178,63 @@ class Corruption(unittest.TestCase):
         self.assertFalse(reusable(expected(), record(), h))
 
 
+class Malformed(unittest.TestCase):
+    """Values that are refused on their own, so two inputs agreeing on them changes nothing."""
+
+    def both(self, **changes):
+        return reusable(expected(**changes), record(**changes), NOW)
+
+    def test_the_reviewed_cases_are_refused(self):
+        self.assertFalse(self.both(producer=" ", reviewer="  "))
+        self.assertFalse(self.both(producer=" "))
+        self.assertFalse(self.both(reviewer="\t"))
+        self.assertFalse(self.both(run_id="\n"))
+        self.assertFalse(self.both(environment="unknown"))
+        self.assertFalse(self.both(command=["cargo", "test\x00", "--lib"]))
+        self.assertFalse(self.both(command=["cargo\x00"]))
+
+    def test_identifiers_are_printable_ascii_without_whitespace_or_placeholders(self):
+        for key in evidence.TOKENS:
+            for bad in BAD_TOKEN:
+                self.assertFalse(self.both(**{key: bad}), (key, bad))
+                self.assertFalse(reusable(expected(), record(**{key: bad}), NOW), (key, bad))
+                self.assertFalse(reusable(expected(**{key: bad}), record(), NOW), (key, bad))
+
+    def test_ordinary_identifiers_are_accepted(self):
+        for key in evidence.TOKENS:
+            for good in ["x", "x" * 256, "sha256:" + "0" * 63 + "1", "0" * 39 + "1", "linux-x86_64/image-a",
+                         "unknown-linux-gnu", "not-none", "a.b_c~d!e", "10", "v0"]:
+                self.assertTrue(self.both(**{key: good}), (key, good))
+
+    def test_multiline_toolchain_output_is_accepted(self):
+        for good in ["rustc 1.90.0 (1159e78c4 2025-09-14)\nbinary: rustc\ncommit-date: 2025-09-14\n"
+                     "host: x86_64-unknown-linux-gnu\nrelease: 1.90.0\nLLVM version: 20.1.8\n",
+                     "v22.1.0\n", "v22.1.0", "\nPython 3.13.18\n", "go version go1.23 linux/amd64", "cargo unavailable",
+                     "rustc 1.90.0 \u2014 caf\u00e9\n", "x" * 4096]:
+            self.assertTrue(self.both(toolchain=good), repr(good))
+
+    def test_blank_placeholder_and_unprintable_toolchains_are_refused(self):
+        for bad in BAD_TOOLCHAIN:
+            self.assertFalse(self.both(toolchain=bad), repr(bad))
+            self.assertFalse(reusable(expected(), record(toolchain=bad), NOW), repr(bad))
+            self.assertFalse(reusable(expected(toolchain=bad), record(), NOW), repr(bad))
+
+    def test_unprintable_and_blank_arguments_are_refused_in_any_position(self):
+        for bad in BAD_ARG:
+            for command in [[bad], [bad, "test"], ["cargo", bad], ["cargo", bad, "--lib"], ["cargo", "test", bad]]:
+                self.assertFalse(self.both(command=command), repr(command))
+
+    def test_ordinary_arguments_are_accepted(self):
+        for command in [["true"], ["cargo", "test", "--lib", "--", "--ignored"], ["npm", "run", "check"],
+                        ["cargo", "test", "--features", "a b"], ["python3", "-m", "pytest", "tests/\u0442\u0435\u0441\u0442.py"],
+                        ["cargo", "test", "unknown"], ["x" * 4096], ["a"] * 256]:
+            self.assertTrue(self.both(command=command), repr(command)[:60])
+
+    def test_oversized_commands_are_refused(self):
+        self.assertFalse(self.both(command=["a"] * 257))
+        self.assertFalse(self.both(command=["cargo", "x" * 4097]))
+
+
 class Substitution(unittest.TestCase):
     def test_any_other_value_in_a_binding_is_refused(self):
         for key in evidence.BINDINGS:
@@ -266,6 +337,95 @@ class Isolation(unittest.TestCase):
         self.assertFalse(reusable(expected(), record(), NOW + 60_000))
         self.assertFalse(reusable(expected(), None, NOW))
         self.assertTrue(reusable(expected(), record(), NOW))
+
+
+# One edit each to evidence.py: a guard removed or loosened. Every one must fail some test above.
+MUTANTS = [
+    ("and 0 < len(value) <= MAX_TOKEN", "and 0 < len(value)"),
+    ('and all("!" <= c <= "~" for c in value)', 'and all(" " <= c <= "~" for c in value)'),
+    ('and all("!" <= c <= "~" for c in value)', 'and all("!" <= c for c in value)'),
+    ('and all("!" <= c <= "~" for c in value)', "and value.isprintable()"),
+    ('        and all("!" <= c <= "~" for c in value)\n        and not _placeholder(value)', '        and all("!" <= c <= "~" for c in value)'),
+    ("type(value) is str\n        and 0 < len", "isinstance(value, str)\n        and 0 < len"),
+    ("type(value) is str\n        and len(value) <= MAX_TOOLCHAIN", "isinstance(value, str)\n        and len(value) <= MAX_TOOLCHAIN"),
+    ("        and len(value) <= MAX_TOOLCHAIN\n", ""),
+    ('        and value.strip() != ""\n        and value.replace', "        and value.replace"),
+    ('and value.replace("\\n", "").isprintable()', 'and "\\x00" not in value'),
+    ('and value.replace("\\n", "").isprintable()', 'and value.replace("\\n", "").replace("\\t", "").isprintable()'),
+    ('and value.replace("\\n", "").isprintable()', "and value.isprintable()"),
+    ('        and value.replace("\\n", "").isprintable()\n        and not _placeholder(value)', '        and value.replace("\\n", "").isprintable()'),
+    ("word = value.strip().casefold()", "word = value.casefold()"),
+    ("word = value.strip().casefold()", "word = value.strip()"),
+    (' or (word != "" and word.strip("0") == "")', ""),
+    ("return word in PLACEHOLDERS or (word", "return (word"),
+    ('    "unknown", "none",', '    "none",'),
+    ("return type(value) is str and len(value) <= MAX_ARG and", "return isinstance(value, str) and len(value) <= MAX_ARG and"),
+    ("len(value) <= MAX_ARG and ", ""),
+    ('value.strip() != "" and value.isprintable()', "value.isprintable()"),
+    ('value.strip() != "" and value.isprintable()', 'value.strip() != ""'),
+    ('value.strip() != "" and value.isprintable()', 'value.strip() != "" and "\\x00" not in value and "\\n" not in value'),
+    ("type(value) is int and 0 < value <= MAX_MS", "isinstance(value, int) and 0 < value <= MAX_MS"),
+    ("type(value) is int and 0 < value <= MAX_MS", "type(value) is int and 0 < value"),
+    ("type(value) is int and 0 < value <= MAX_MS", "type(value) is int and value <= MAX_MS"),
+    ("type(value) is list and 0 < len(value) <= MAX_ARGS and", "isinstance(value, list) and 0 < len(value) <= MAX_ARGS and"),
+    ("type(value) is list and 0 < len(value) <= MAX_ARGS and", "type(value) is list and len(value) <= MAX_ARGS and"),
+    ("type(value) is list and 0 < len(value) <= MAX_ARGS and", "type(value) is list and 0 < len(value) and"),
+    ("type(fields) is not dict or len(fields) != len(wanted)", "not isinstance(fields, dict) or len(fields) != len(wanted)"),
+    ("type(fields) is not dict or len(fields) != len(wanted)", "type(fields) is not dict"),
+    ("type(k) is str and k in wanted", "k in wanted"),
+    ("all(_token(fields[k]) for k in TOKENS) and ", ""),
+    ('_toolchain(fields["toolchain"]) and ', ""),
+    (' and _argv(fields["command"])', ""),
+    ("    if not _time(now_ms):\n        return False\n", ""),
+    ("not _well_formed(expected, EXPECTED_FIELDS) or not _well_formed(record, RECORD_FIELDS)", "not _well_formed(record, RECORD_FIELDS)"),
+    ('    if _same_party(expected["producer"], expected["reviewer"]):\n        return False\n', ""),
+    ("return a.casefold() == b.casefold()", "return a == b"),
+    ("for k in BINDINGS):\n        return False\n    if record", "for k in ()):\n        return False\n    if record"),
+    ('    if record["command"] != expected["command"]:\n        return False\n', ""),
+    ('record["status"] != "pass"', 'not record["status"].startswith("pass")'),
+    ('type(record["status"]) is not str or ', ""),
+    ("completed <= now_ms < expires and completed < expires", "completed <= now_ms <= expires and completed < expires"),
+    ("completed <= now_ms < expires and completed < expires", "now_ms < expires and completed < expires"),
+    ("completed <= now_ms < expires and completed < expires", "completed <= now_ms and completed < expires"),
+    ("if not _time(completed) or not _time(expires)", "if not _time(completed)"),
+    ("if not _time(completed) or not _time(expires)", "if not _time(expires)"),
+] + [(f'"{name}", ', "") for name in evidence.BINDINGS[:-1]] + [('"reviewer", "run_id")', '"reviewer")')]
+
+CASES = (Accepts, Corruption, Malformed, Substitution, Stale, SelfApproval)
+
+
+class Mutation(unittest.TestCase):
+    """Run the cases above against each edited copy of evidence.py, in memory."""
+
+    def run_cases(self, module):
+        mine = sys.modules[__name__]
+        kept = (mine.evidence, mine.reusable)
+        mine.evidence, mine.reusable = module, module.reusable
+        try:
+            suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in CASES)
+            return unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
+        finally:
+            mine.evidence, mine.reusable = kept
+
+    def load(self, source):
+        module = types.ModuleType("evidence_mutant")
+        exec(compile(source, "evidence_mutant.py", "exec"), module.__dict__)
+        return module
+
+    def test_the_unedited_source_passes_this_way(self):
+        source = Path(evidence.__file__).read_text(encoding="utf-8")
+        result = self.run_cases(self.load(source))
+        self.assertTrue(result.wasSuccessful() and result.testsRun > 0)
+
+    def test_every_edit_is_caught(self):
+        source = Path(evidence.__file__).read_text(encoding="utf-8")
+        self.assertEqual(len(MUTANTS), len(set(MUTANTS)))
+        survived = []
+        for old, new in MUTANTS:
+            self.assertEqual(source.count(old), 1, old)
+            if self.run_cases(self.load(source.replace(old, new))).wasSuccessful():
+                survived.append((old, new))
+        self.assertEqual(survived, [])
 
 
 if __name__ == "__main__":
