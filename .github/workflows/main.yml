@@ -1,7 +1,8 @@
+# Builds only. Tests don't run here: cloud workers prove each commit before it merges (docs/proof.md).
 # Runs on every push to main:
 #  - keeps the Rust compile caches warm, so a tagged release (release.yml) only recompiles what changed;
 #  - builds the Linux app with lighter optimization (thin LTO, 16 codegen units instead of fat LTO and
-#    1) and publishes it as the rolling "edge" prerelease once the tests pass. That roughly halves the
+#    1) and publishes it as the rolling "edge" prerelease. That roughly halves the
 #    build; the binary is a little larger and slower than a release. Tagged releases keep the full
 #    profile from Cargo.toml. Install edge with `scripts/install.sh edge`. The app's update check reads releases/latest, which
 #    never points at a prerelease, so installed copies are never offered an edge build.
@@ -23,16 +24,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
-        with:
-          cache-key: test
-      - name: Unit tests
-        run: cd src-tauri && cargo test --lib
-
   # Keeps the release-profile cache (fat LTO, shared with release.yml) warm. rust-cache never overwrites
   # a key, so this only compiles when Cargo.lock or rustc changed since the last saved cache.
   warm-release:
@@ -73,7 +64,7 @@ jobs:
 
   edge:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [test, build]
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -540,6 +540,11 @@ impl Ctx {
     fn apply(&mut self, e: BackendEvent) {
         if matches!(e, BackendEvent::TurnDone { .. }) {
             self.turns_due = self.turns_due.saturating_sub(1);
+            // Before the status changes, so an idle worker has no card of the ended turn still open.
+            // Always, so "open" means this turn even if an earlier update of a card failed.
+            self.approvals.clear();
+            self.deny_notes.clear();
+            let _ = self.st.store.close_open_approvals(&self.thread_id);
         }
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
             // An approval answer, not a later event, moves us out of "waiting for you".
@@ -709,10 +714,6 @@ impl Ctx {
                 self.add("error", &self.label.clone(), &message, None, None, None);
             }
             BackendEvent::TurnDone { ok, message, error, .. } => {
-                // Always, so "open" means this turn even if an earlier update of a card failed.
-                self.approvals.clear();
-                self.deny_notes.clear();
-                let _ = self.st.store.close_open_approvals(&self.thread_id);
                 if !ok && !self.interrupting {
                     let m = message.unwrap_or_else(|| "The turn failed".into());
                     self.add("error", &self.label.clone(), &m, Some(json!({"error": error})), None, None);

@@ -5,8 +5,8 @@
 # by scripts/install.sh. Not an AppImage: its bundled Ubuntu text libraries hang under Bazzite's
 # newer fontconfig and the window stays blank.
 #
-# The tests and the build run side by side, each starting from the compile cache that main.yml keeps
-# warm on every push to main. Only the publish step waits for the tests.
+# Builds only, starting from the compile cache that main.yml keeps warm on every push to main. Nothing
+# here tests the tag: only tag a commit of main that a cloud worker has proven (docs/proof.md).
 name: Release
 
 on:
@@ -17,16 +17,6 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
-        with:
-          cache-key: test
-      - name: Unit tests
-        run: cd src-tauri && cargo test --lib
-
   build:
     runs-on: ubuntu-24.04
     steps:
@@ -70,7 +60,7 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: [test, build]
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -162,6 +162,7 @@ fn serve() -> Result<()> {
             let mut c = std::process::Command::new(exe);
             // Council's git paths may start with ~/ (this computer's home, which the other one doesn't know).
             if program == "git" {
+                c.env("GIT_OPTIONAL_LOCKS", "0"); // as in projects::git: checks never block a worker's commit
                 c.args(args.iter().map(|a| if a.starts_with("~/") { expand(a).into_os_string() } else { a.into() }));
             } else {
                 c.args(&args);

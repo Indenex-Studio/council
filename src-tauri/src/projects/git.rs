@@ -16,6 +16,9 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Council's background status checks must not take index.lock: a worker's own
+        // `git add` or commit at that moment would fail.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null())
         .output()
         .context("could not run git")?;
@@ -222,6 +225,18 @@ pub(crate) mod tests {
         git(r, &["add", "."]).unwrap();
         git(r, &["commit", "-qm", "init"]).unwrap();
         t
+    }
+
+    #[test]
+    fn status_checks_never_write_the_index() {
+        let t = temp_repo();
+        // Same content, new time: a plain `git status` locks and rewrites the index to note it.
+        let file = std::fs::File::options().append(true).open(t.path().join("a.txt")).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        let index = t.path().join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        assert!(!is_dirty(t.path()).unwrap());
+        assert_eq!(std::fs::read(&index).unwrap(), before);
     }
 
     #[test]

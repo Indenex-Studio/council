@@ -1128,6 +1128,11 @@ async fn wait_answer(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, q
     let seat = st.store.thread(&g.thread_id).ok()?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     st.decision_waiters.lock().await.insert(d.id.clone(), tx);
+    // Answered between saving the card and waiting for it: nobody will send on `tx` any more.
+    if let Some(answer) = st.store.decision(&d.id).ok().and_then(|d| d.answer) {
+        st.decision_waiters.lock().await.remove(&d.id);
+        return Some(answer);
+    }
     let sink = st.sink();
     if st.store.set_run_status(&g.thread_id, seat.generation, "waiting_for_you", None).unwrap_or(false) {
         emit(&sink, &g.thread_id, "status", json!({"status": "waiting_for_you", "generation": seat.generation, "project_id": seat.project_id}));
@@ -1148,6 +1153,21 @@ async fn wait_answer(st: &Arc<AppState>, g: &Grant, d: crate::store::Decision, q
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_answer_given_before_the_wait_starts_is_returned() {
+        let t = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::in_memory().unwrap();
+        let p = store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let c = store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
+        let st = Arc::new(AppState::new(crate::paths::Paths::under(t.path()), store, Default::default()));
+        let d = st.store.add_decision(&p.id, &c.id, "Coordinator", "Allow it?", &["Allow".into(), "Deny".into()], None).unwrap();
+        st.store.answer_decision(&d.id, "Allow").unwrap();
+        let g = Grant { owner: Owner::Coordinator, project_id: p.id.clone(), thread_id: c.id.clone() };
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), wait_answer(&st, &g, d, "Allow it?")).await;
+        assert_eq!(answer.expect("still waiting").as_deref(), Some("Allow"));
+        assert!(st.decision_waiters.lock().await.is_empty());
+    }
 
     #[test]
     fn tool_sets_per_owner() {

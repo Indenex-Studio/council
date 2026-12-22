@@ -54,6 +54,8 @@ async fn a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker() {
     let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: launcher.clone(), env: None, model: None };
     worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), th.generation, launch, Some("refused-always: build the thing".into()), true).await.unwrap();
     until("the launch to fail", || st.store.thread(&th.id).unwrap().status == "failed").await;
+    // It leaves the registry just after that, and until then a queue pass skips it.
+    until("the failed launch to be cleaned up", || st.workers.try_lock().is_ok_and(|w| !w.contains_key(&th.id))).await;
     // A real launch leaves its queue entry running.
     st.store.conn().execute("UPDATE optimization_work_queue SET phase='running', generation=1, starts=1 WHERE id=?1", [&th.id]).unwrap();
     let failed = st.store.thread(&th.id).unwrap();
