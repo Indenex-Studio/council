@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Release a new Council version: bump the version everywhere, commit, tag and push.
 # GitHub Actions then builds the signed AppImage and installed copies offer the update.
+# GitHub doesn't test the tag. Release only from a main that a cloud worker has proven (docs/proof.md).
 #   scripts/release.sh 0.2.0
 set -euo pipefail
 v="${1:?usage: scripts/release.sh <version, e.g. 0.2.0>}"

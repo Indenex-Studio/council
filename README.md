@@ -54,7 +54,10 @@ npm ci
 npx tauri build --debug --no-bundle     # → src-tauri/target/debug/council
 ```
 
-Run tests:
+Before a change merges, a cloud worker proves the whole commit with `python3 scripts/proof.py`: every
+test below that needs no real account, plus the real app window. See [docs/proof.md](docs/proof.md).
+
+Run tests one at a time:
 
 ```bash
 (cd src-tauri && cargo test)                                   # unit tests, no network

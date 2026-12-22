@@ -27,7 +27,7 @@ fn git(dir: &Path, args: &[&str]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_runs_on_another_computer() {
     let t = tempfile::tempdir().unwrap();
-    // GitHub stand-in, and the laptop with its own clone and a `claude` on its PATH.
+    // GitHub stand-in, and the laptop with its own clone and `claude` and `codex` on its PATH.
     let origin = t.path().join("origin.git");
     std::fs::create_dir_all(&origin).unwrap();
     git(&origin, &["init", "-q", "--bare", "-b", "main"]);
@@ -47,6 +47,7 @@ async fn worker_runs_on_another_computer() {
     let bin = t.path().join("laptop-bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(fake("fake_claude_worker.sh"), bin.join("claude")).unwrap();
+    std::os::unix::fs::symlink(fake("fake_codex_appserver.py"), bin.join("codex")).unwrap();
     std::env::set_var("COUNCIL_SSH", fake("fake_ssh.sh"));
     std::env::set_var("FAKE_DEVICE_HOME", &lap_home);
     std::env::set_var("FAKE_DEVICE_BIN", &bin);
