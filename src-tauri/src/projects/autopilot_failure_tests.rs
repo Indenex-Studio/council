@@ -418,7 +418,8 @@ async fn a_correction_waits_for_a_slot_and_goes_ahead_of_new_work() {
     })
     .await;
     assert_eq!(r.status(&a), "idle", "the correction did not start a third process");
-    assert!(!r.actions(&a).contains(&"correct".to_string()), "{:?}", r.actions(&a));
+    // The step is claimed before it asks for a slot and given back just after the note; a sent one stays.
+    until("the unsent correction to be given back", LIMIT, || (!r.actions(&a).contains(&"correct".to_string())).then_some(())).await;
 
     // New work spawned meanwhile waits behind the correction, even once a slot frees.
     let d = r.spawn("Docs", "Write the docs.", &[]).await;

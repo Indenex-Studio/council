@@ -52,6 +52,16 @@ async fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// The fake launcher fails a reviewer's launch in the background. Landing after the test's own
+/// verdict, that failure would count as a dead reviewer and start another.
+async fn launch_settled(st: &AppState, r: &Thread) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while crate::projects::is_running(st, &r.id).await {
+        assert!(std::time::Instant::now() < deadline, "the reviewer's launch never ended");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 async fn verdict(st: &Arc<AppState>, reviewer: &Thread, t: &Thread, sha: &str, passed: bool, summary: &str) {
     let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: reviewer.id.clone(), project_id: t.project_id.clone() };
     let args = json!({"id":t.id, "passed":passed, "summary":summary, "expected_sha":sha});
@@ -103,6 +113,7 @@ async fn codex_cloud_worker_is_reviewed_in_the_cloud() {
     let brief = crate::projects::cloud::brief(&st.store.project(&t.project_id).unwrap(), &r, "").unwrap();
     assert!(brief.contains("read-only review") && brief.contains("Never commit, push"), "{brief}");
 
+    launch_settled(&st, &r).await;
     // The fake launcher leaves no receipt: pin the reviewer's cloud task as a real launch would.
     if r.session_id.is_none() {
         let _ = st.store.begin_cloud_dispatch(&r.id);
@@ -251,6 +262,7 @@ async fn claude_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread) {
 
 /// Pin a cloud reviewer's task as a real launch would and give it a verdict line for `sha`.
 async fn cloud_verdict(st: &Arc<AppState>, sink: &Sink, r: &Thread, sha: &str, passed: bool) {
+    launch_settled(st, r).await;
     if r.session_id.is_none() {
         let _ = st.store.begin_cloud_dispatch(&r.id);
         st.store.pin_codex_session(&r.id, r.generation, &format!("cloud-review-{}", &sha[..6])).unwrap();
@@ -425,6 +437,7 @@ async fn coordinator_cloud_review_counts_only_for_its_start_commit() {
     let reply = &r.id;
     assert!(r.cloud && r.backend == "codex" && r.created_by == "cloud-review", "{reply}");
     assert!(autopilot::is_cloud_reviewer(&r) && !r.codex_history_only());
+    launch_settled(&st, &r).await;
     if r.session_id.is_none() {
         let _ = st.store.begin_cloud_dispatch(&r.id);
         st.store.pin_codex_session(&r.id, r.generation, "cloud-review-2").unwrap();
