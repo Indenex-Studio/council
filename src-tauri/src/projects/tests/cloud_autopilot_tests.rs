@@ -52,7 +52,7 @@ async fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-/// The fake launcher fails a reviewer's launch in the background. Landing after the test's own
+/// The fake launcher fails a reviewer's launch (or reminder) in the background. Landing after the test's own
 /// verdict, that failure would count as a dead reviewer and start another.
 async fn launch_settled(st: &AppState, r: &Thread) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -126,6 +126,8 @@ async fn codex_cloud_worker_is_reviewed_in_the_cloud() {
     completed_turn(&st, &r);
     autopilot::advance(&st, &sink, &r.id).await;
     assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "review"));
+    // The reviewer was reminded, which starts another background launch.
+    launch_settled(&st, &r).await;
 
     // The verdict for the reviewed commit is recorded and completes the worker.
     st.store.add_item(&r.id, "assistant", "Codex", &format!("Built and ran the tests.\nCOUNCIL_VERDICT: PASS {head}"), None, None, None).unwrap();
