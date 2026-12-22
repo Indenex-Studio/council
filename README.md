@@ -25,7 +25,8 @@ It puts the latest release at `~/.local/share/council/app/council` and adds Coun
 starts inside that distrobox, using its WebKit). From
 then on Council updates itself.
 
-To publish a new version (maintainers): `scripts/release.sh 0.2.0`. GitHub Actions builds, signs and
+To publish a new version (maintainers): merge the version bump, then `scripts/release.sh 0.2.0`
+(see [docs/proof.md](docs/proof.md#releases)). GitHub Actions builds, signs and
 releases the executable. The signing key lives outside the repo in `~/.config/council-release/` and as the
 `TAURI_SIGNING_PRIVATE_KEY` repo secret.
 

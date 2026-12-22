@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prove that the checked-out commit works. This replaces the test jobs on GitHub.
 
-    python3 scripts/proof.py --setup     # once per container: system libraries and npm packages
+    python3 scripts/proof.py --setup     # once per container: system libraries
     python3 scripts/proof.py             # run every check, write the report
     python3 scripts/proof.py --landed    # after the merge: is main exactly what was proven?
 
@@ -29,11 +29,11 @@ PACKAGES = """build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libs
  imagemagick""".split()
 TIMEOUT = 45 * 60
 
-# Every line a test runner prints about how many tests it ran. A step with a pattern fails unless the
-# total is above zero, so a filter or a broken runner that runs nothing can't count as a pass.
-CARGO = r"^test result: ok\. (\d+) passed"
-VITEST = r"^\s*Tests\s+.*?(\d+) passed"
-UNITTEST = r"^Ran (\d+) tests? in"
+# How each test runner reports (tests passed, tests skipped). A step fails unless some test really ran,
+# so a filter or a broken runner that runs nothing can't count as a pass.
+CARGO = r"^test result: ok\. (?P<passed>\d+) passed; 0 failed; (?P<skipped>\d+) ignored"
+VITEST = r"^\s*Tests\s+(?P<passed>\d+) passed(?: \| (?P<skipped>\d+) skipped)?"
+UNITTEST = r"^Ran (?P<ran>\d+) tests? in .*\n\nOK(?: \((?:.*?skipped=(?P<skipped>\d+))?.*\))?$"
 
 
 class Failed(Exception):
@@ -45,8 +45,15 @@ def git(*args):
 
 
 def tests_run(text, pattern):
-    """How many tests the output reports, ignoring terminal colours."""
-    return sum(int(n) for n in re.findall(pattern, re.sub(r"\x1b\[[0-9;]*m", "", text), re.M))
+    """(passed, skipped) over everything the output reports, ignoring terminal colours."""
+    passed = skipped = 0
+    for m in re.finditer(pattern, re.sub(r"\x1b\[[0-9;]*m", "", text), re.M):
+        found = m.groupdict()
+        skips = int(found["skipped"] or 0)
+        # unittest counts skipped tests as run.
+        passed += int(found["passed"]) if "passed" in found else int(found["ran"]) - skips
+        skipped += skips
+    return passed, skipped
 
 
 def run(name, command, cwd=ROOT, env=None, timeout=TIMEOUT):
@@ -71,18 +78,19 @@ def run(name, command, cwd=ROOT, env=None, timeout=TIMEOUT):
     return output
 
 
-def counted(name, pattern, *commands):
-    total = 0
+def counted(name, pattern, *commands, env=None):
+    passed = skipped = 0
     for command, cwd in commands:
-        ran = tests_run(run(name, command, cwd), pattern)
+        ran, left_out = tests_run(run(name, command, cwd, env), pattern)
         if not ran:
             raise Failed(f"`{' '.join(command)}` ran no tests")
-        total += ran
-    return f"{total} tests passed"
+        passed, skipped = passed + ran, skipped + left_out
+    return f"{passed} tests passed, {skipped} skipped"
 
 
 def frontend(name):
-    return counted(name, VITEST, (["npx", "vitest", "run"], ROOT))
+    # With CI set, vitest refuses a leftover `.only`, which would quietly skip the rest of its file.
+    return counted(name, VITEST, (["npx", "vitest", "run"], ROOT), env={**os.environ, "CI": "1"})
 
 
 def types(name):
@@ -106,9 +114,9 @@ def build(name):
 def rust(name):
     # The integration tests start the real `council mcp` helper with stand-in Claude and Codex programs.
     return counted(name, CARGO,
-                   (["cargo", "test", "--lib"], ROOT / "src-tauri"),
-                   (["cargo", "test", "--test", "integration"], ROOT / "src-tauri"),
-                   (["cargo", "test", "--test", "devices"], ROOT / "src-tauri"))
+                   (["cargo", "test", "--locked", "--lib"], ROOT / "src-tauri"),
+                   (["cargo", "test", "--locked", "--test", "integration"], ROOT / "src-tauri"),
+                   (["cargo", "test", "--locked", "--test", "devices"], ROOT / "src-tauri"))
 
 
 def offline(name):
@@ -200,7 +208,6 @@ def setup():
     sudo = [] if os.geteuid() == 0 else ["sudo"]
     subprocess.run([*sudo, "apt-get", "update", "-qq"], check=True)
     subprocess.run([*sudo, "apt-get", "install", "-y", "-qq", *PACKAGES], check=True)
-    subprocess.run(["npm", "ci"], cwd=ROOT, check=True)
 
 
 def landed(base):
@@ -235,14 +242,19 @@ def main():
         raise SystemExit(reason)
     if args.setup:
         return setup()
-    missing = [t for t in ("cargo", "npx", "xvfb-run", "dbus-run-session", "import", "identify") if not shutil.which(t)]
-    if missing or not (ROOT / "node_modules").exists():
-        raise SystemExit(f"Can't prove anything here yet (missing: {', '.join(missing) or 'node_modules'}). Run scripts/proof.py --setup.")
+    missing = [t for t in ("cargo", "npm", "npx", "xvfb-run", "dbus-run-session", "import", "identify") if not shutil.which(t)]
+    if missing:
+        raise SystemExit(f"Can't prove anything here yet (missing: {', '.join(missing)}). Run scripts/proof.py --setup.")
 
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
     commit, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
     base_commit = git("rev-parse", args.base)
+    # The packages this commit locks, not whatever an earlier commit left installed.
+    try:
+        run("packages", ["npm", "ci"])
+    except Failed as e:
+        raise SystemExit(f"Can't prove anything here: npm ci failed, {e} (log: {OUT / 'packages.log'})")
     done = {}
 
     def column(names):

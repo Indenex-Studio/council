@@ -6,7 +6,7 @@ nothing more. A change is proven by cloud workers, in three parts:
 1. **Verification.** The author's worker commits, merges the latest `main` into its branch and runs
    `python3 scripts/proof.py` in its cloud container.
 2. **Proof of work.** The script writes `src-tauri/target/proof/proof.md`: the commit, its git tree, and
-   for each check whether it passed, how many tests ran and how long it took. The author puts that report
+   for each check whether it passed, how many tests ran or were skipped, and how long it took. The author puts that report
    in the pull request.
 3. **Independent review.** Another cloud worker reads the diff and runs the proof again on the same commit
    in its own container. Its report must name the same tree and pass. The author's report alone is a claim.
@@ -40,6 +40,8 @@ pass `--base <commit>`, the `origin/main` commit named in the author's report. W
 | Artifact sandbox in the real app | The app window blocks every escape attempt, and the probe does catch a sandbox weakened on purpose |
 | Real app opens, closes and reopens | The window draws on both starts, and Everything (`auto_approve = "all"`) is still set after. Pictures: `src-tauri/target/proof/window-1.png` and `window-2.png` |
 
+Each run first installs exactly the npm packages the commit locks. A leftover `.only` in a front-end test fails.
+
 A failed check, a check that ran no tests, a missing tool or a timeout all mean **not proven**. There are
 no automatic retries: if a test fails and then passes on a second run, say so in the pull request and
 name the test.
@@ -54,5 +56,11 @@ name the test.
 
 ## Releases
 
-The version bump is a pull request like any other and is proven the same way. Tag only that proven
-commit of `main`: nothing on GitHub will stop a tag whose tests fail.
+The version bump is a pull request like any other and is proven the same way:
+
+1. On a branch, `scripts/release.sh --bump 0.2.0` commits the new version. Open a pull request, prove it,
+   have it reviewed and merge it.
+2. On that merged `main`, `scripts/release.sh 0.2.0` tags it. It refuses when the checkout isn't exactly
+   `origin/main` at that version.
+
+It can't see the proof itself, and nothing on GitHub stops a tag whose tests fail.
