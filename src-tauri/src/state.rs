@@ -44,6 +44,8 @@ pub struct AppState {
     pub(crate) autopilot_held: Mutex<crate::projects::autopilot::Held>,
     /// When each Claude cloud worker's branch was last read from GitHub (autopilot polling).
     pub(crate) claude_polls: Mutex<std::collections::HashMap<String, i64>>,
+    /// Least time between two of those reads. Fixed, except in tests.
+    pub(crate) claude_poll_ms: std::sync::atomic::AtomicI64,
     /// Held while the heartbeat wakes coordinators, so its two paths never start one twice.
     pub(crate) heartbeat_wake: tokio::sync::Mutex<()>,
     /// Notes for each project's coordinator, held until it can take them. Each is also stored, so a
@@ -98,6 +100,7 @@ impl AppState {
             status_tx: Default::default(),
             autopilot_held: Default::default(),
             claude_polls: Default::default(),
+            claude_poll_ms: crate::projects::autopilot::CLAUDE_POLL_MS.into(),
             heartbeat_wake: Default::default(),
             pending_notes,
             note_delivery: Default::default(),

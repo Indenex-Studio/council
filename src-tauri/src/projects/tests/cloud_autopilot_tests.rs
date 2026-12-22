@@ -451,6 +451,41 @@ async fn a_claude_correction_waits_for_its_files() {
     assert_eq!(count("another worker is using files"), 1);
 }
 
+/// With real time between branch reads, a waiting correction still goes ahead of queued work when
+/// its files are released, by a status change or before a heartbeat's queue pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_claude_correction_goes_ahead_of_queued_work() {
+    use crate::orchestration::dispatch;
+    for heartbeat in [false, true] {
+        let (d, st, sink, t) = claude_fixture().await;
+        let (other, next) = (queued_behind(&st, &t), queued_behind(&st, &t));
+        let head = "c".repeat(40);
+        fs::write(d.path().join("head"), &head).unwrap();
+        fs::write(d.path().join("message"), claude_cloud::done_line(&t)).unwrap();
+        autopilot::advance(&st, &sink, &t.id).await;
+        st.store.set_thread_status(&other.id, "working", None).unwrap();
+        let r = reviewers(&st, &t).remove(0);
+        launch_settled(&st, &r).await;
+        st.claude_poll_ms.store(120_000, std::sync::atomic::Ordering::Relaxed);
+        st.claude_polls.lock().unwrap().clear();
+        cloud_verdict(&st, &sink, &r, &head, false).await;
+        autopilot::advance(&st, &sink, &t.id).await;
+        eventually("the correction to wait for a release", || autopilot::is_held(&st, &t.id)).await;
+
+        st.store.set_thread_status(&other.id, "done", None).unwrap();
+        if heartbeat {
+            autopilot::run_held(&st, &sink).await;
+        } else {
+            for id in autopilot::take_held(&st) {
+                autopilot::advance(&st, &sink, &id).await;
+            }
+        }
+        let sent = st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains("independent review of your commit")).count();
+        assert_eq!(sent, 1, "heartbeat {heartbeat}");
+        assert_eq!(dispatch::hold(&st, &next).unwrap().as_deref(), Some("file_conflict"));
+    }
+}
+
 /// Sessions launched before the trailer existed finish by going quiet: a head unchanged for 45
 /// minutes is reviewed, and the thread says why. A session that was asked for the trailer waits
 /// longer.

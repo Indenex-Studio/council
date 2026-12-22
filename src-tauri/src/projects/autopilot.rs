@@ -75,9 +75,9 @@ pub const CRASH_RESUMES_TOTAL: u32 = 6;
 const PATCH_TRIES: usize = 5;
 /// A Claude cloud worker's branch is read from GitHub at most this often.
 #[cfg(not(test))]
-const CLAUDE_POLL_MS: i64 = 2 * 60_000;
+pub(crate) const CLAUDE_POLL_MS: i64 = 2 * 60_000;
 #[cfg(test)]
-const CLAUDE_POLL_MS: i64 = 0;
+pub(crate) const CLAUDE_POLL_MS: i64 = 0;
 /// A pushed Claude cloud head unchanged this long counts as finished, for sessions launched before
 /// Council asked for the finish trailer.
 const CLAUDE_QUIET_MS: i64 = 45 * 60_000;
@@ -428,7 +428,7 @@ pub(crate) fn claude_push_note(st: &AppState) -> &'static str {
 fn claude_poll_due(st: &AppState, thread: &str) -> bool {
     let now = now_ms();
     let mut polls = st.claude_polls.lock().unwrap_or_else(|p| p.into_inner());
-    if polls.get(thread).is_some_and(|at| now - at < CLAUDE_POLL_MS) {
+    if polls.get(thread).is_some_and(|at| now - at < st.claude_poll_ms.load(std::sync::atomic::Ordering::Relaxed)) {
         return false;
     }
     polls.insert(thread.to_string(), now);
@@ -734,6 +734,9 @@ fn slot_hold(e: &anyhow::Error, id: &str) -> bool {
 /// this very thread). One immediate retry per release keeps a planner that disagrees with the
 /// slot count from spinning.
 fn hold(st: &Arc<AppState>, sink: &Sink, id: &str) {
+    // The retry, and the pass on the next release, must not wait for a web session's next poll:
+    // new work would take the slot or the files first.
+    st.claude_polls.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
     let retry = {
         let mut held = st.autopilot_held.lock().unwrap_or_else(|p| p.into_inner());
         let free = coordinator::running_workers(st, None) < st.settings().max_workers as usize;
@@ -761,6 +764,21 @@ pub(crate) fn take_held(st: &AppState) -> Vec<String> {
     let mut held = st.autopilot_held.lock().unwrap_or_else(|p| p.into_inner());
     held.retried.clear();
     std::mem::take(&mut held.waiting).into_iter().collect()
+}
+
+#[cfg(test)]
+pub(crate) fn is_held(st: &AppState, id: &str) -> bool {
+    st.autopilot_held.lock().unwrap().waiting.contains(id)
+}
+
+/// Send handoff messages that waited, before a heartbeat's queue pass starts new work. A web
+/// session that went silent frees its files without a release, so nothing else sends them first.
+pub(crate) async fn run_held(st: &Arc<AppState>, sink: &Sink) {
+    if enabled(st) {
+        for id in take_held(st) {
+            advance(st, sink, &id).await;
+        }
+    }
 }
 
 /// Run one pass for a thread: a worker, or a reviewer this module started.
