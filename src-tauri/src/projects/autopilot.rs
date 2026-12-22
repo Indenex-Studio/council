@@ -51,7 +51,7 @@
 use super::{coordinator, git, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
-use crate::store::{now_ms, Item, Thread};
+use crate::store::{now_ms, Item, Store, Thread};
 use anyhow::{Context, Result};
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -85,6 +85,9 @@ const CLAUDE_QUIET_MS: i64 = 45 * 60_000;
 const CLAUDE_QUIET_MARKED_MS: i64 = 3 * 60 * 60_000;
 /// A Claude cloud worker that pushes nothing new this long after a correction request is escalated.
 const CLAUDE_CORRECTION_WAIT_MS: i64 = 3 * 60 * 60_000;
+/// A Claude cloud worker counts as working at most this long after its launch, its last new push or
+/// the last message it was sent.
+const CLAUDE_SILENT_MS: i64 = 3 * 60 * 60_000;
 /// Wait before the first resume after a crash; it doubles for each further one at the same commit.
 #[cfg(not(test))]
 const RESUME_BACKOFF_MS: i64 = 15_000;
@@ -430,6 +433,31 @@ fn claude_poll_due(st: &AppState, thread: &str) -> bool {
     }
     polls.insert(thread.to_string(), now);
     true
+}
+
+/// Whether a Claude web session may still be working, so that it keeps its planner slot and files.
+/// It is `cloud_pending` from launch until it is marked done, which says nothing by itself. It
+/// stops counting once its latest push was judged finished or handed to the user, or after
+/// `CLAUDE_SILENT_MS` without a push. A new push or a message to it counts as work again.
+pub(crate) fn web_session_active(store: &Store, t: &Thread, now: i64) -> Result<bool> {
+    let c = store.conn();
+    init(&c)?;
+    let (pushed, over): (Option<i64>, Option<i64>) = c.query_row(
+        "SELECT max(CASE WHEN action='seen' THEN created_at END),
+                max(CASE WHEN action IN ('marked','quiet','escalate') THEN created_at END)
+         FROM autopilot_actions WHERE thread_id=? AND completed=1",
+        [&t.id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let messaged: Option<i64> = c.query_row(
+        "SELECT max(created_at) FROM thread_items WHERE thread_id=? AND kind='user' AND coalesce(status,'')<>'failed'",
+        [&t.id],
+        |r| r.get(0),
+    )?;
+    let Some(last) = [t.started_at, pushed, messaged].into_iter().flatten().max() else {
+        return Ok(true);
+    };
+    Ok(over.is_none_or(|at| at < last) && now - last < CLAUDE_SILENT_MS)
 }
 
 /// A Claude cloud worker's facts, read from its branch on GitHub. Its session never reports an end

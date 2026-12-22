@@ -325,6 +325,63 @@ async fn claude_cloud_worker_is_reviewed_once_it_marks_its_finish() {
     assert!(autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.sha == second && c.action == "done"));
 }
 
+/// A Claude web session is `cloud_pending` until it is marked done. It holds its planner slot and
+/// files only while it may still be working: not once its push is finished or handed to the user,
+/// and not after hours without a push. A message to it counts as work again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_or_silent_claude_session_releases_its_slot_and_files() {
+    use crate::orchestration::{dispatch, ipc};
+    let (d, st, sink, t) = claude_fixture().await;
+    let waiting = st.store.create_thread(&t.project_id, "Next", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+    dispatch::attach(&st.store, &waiting, &serde_json::json!({"files": ["docs/next.md"]})).unwrap();
+    st.store.set_thread_status(&waiting.id, "queued", None).unwrap();
+    let waiting = st.store.thread(&waiting.id).unwrap();
+    let hold = || dispatch::hold(&st, &waiting).unwrap();
+    let limit = |n: u64| ipc::set_state(&st, serde_json::json!({"scope":"project","project_id":t.project_id,"policy":{"max_parallel":n}})).unwrap();
+    let age = |sql: &str, hours: i64| {
+        st.store.conn().execute(sql, rusqlite::params![t.id, now_ms() - hours * 3_600_000]).unwrap();
+    };
+
+    // Working: it takes a slot, and its undeclared files cover the whole tree.
+    limit(1);
+    assert_eq!(hold().as_deref(), Some("parallel_limit"));
+    limit(2);
+    assert_eq!(hold().as_deref(), Some("file_conflict"));
+    // A checkpoint is still work.
+    limit(1);
+    let first = "c".repeat(40);
+    fs::write(d.path().join("head"), &first).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert_eq!(hold().as_deref(), Some("parallel_limit"));
+
+    // Finished: Council reviews it, and the web session holds nothing meanwhile.
+    fs::write(d.path().join("message"), claude_cloud::done_line(&t)).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    let r = reviewers(&st, &t).remove(0);
+    launch_settled(&st, &r).await;
+    cloud_verdict(&st, &sink, &st.store.thread(&r.id).unwrap(), &first, true).await;
+    st.store.conn().execute("UPDATE threads SET status='cloud_pending' WHERE id=?1", [&t.id]).unwrap();
+    assert_eq!(hold(), None);
+
+    // A message, such as a correction, puts it back to work until it goes silent.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let sent = st.store.add_item(&t.id, "user", "Council", "Fix this", None, Some("sent"), None).unwrap();
+    assert_eq!(hold().as_deref(), Some("parallel_limit"));
+    st.store.conn().execute("UPDATE thread_items SET status='failed' WHERE id=?1", [&sent.id]).unwrap();
+    assert_eq!(hold(), None, "a message that never arrived starts no work");
+    st.store.conn().execute("UPDATE thread_items SET status='sent' WHERE id=?1", [&sent.id]).unwrap();
+    age("UPDATE thread_items SET created_at=?2 WHERE thread_id=?1", 4);
+    age("UPDATE autopilot_actions SET created_at=?2 WHERE thread_id=?1", 5);
+    age("UPDATE threads SET started_at=?2 WHERE id=?1", 6);
+    assert_eq!(hold(), None, "silent for hours");
+
+    // A session that never pushed anything is released the same way.
+    st.store.conn().execute("DELETE FROM autopilot_actions WHERE thread_id=?1", [&t.id]).unwrap();
+    assert_eq!(hold(), None);
+    age("UPDATE threads SET started_at=?2 WHERE id=?1", 2);
+    assert_eq!(hold().as_deref(), Some("parallel_limit"));
+}
+
 /// Sessions launched before the trailer existed finish by going quiet: a head unchanged for 45
 /// minutes is reviewed, and the thread says why. A session that was asked for the trailer waits
 /// longer.
