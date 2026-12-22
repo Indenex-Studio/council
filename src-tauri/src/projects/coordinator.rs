@@ -424,7 +424,7 @@ pub(crate) fn idle_chain(st: &AppState, project_id: &str, now: i64) -> Option<St
     let working = threads.iter().any(|t| {
         t.kind == "worker" && (status::RUNNING.contains(&t.status.as_str()) || t.status == "queued" || t.started_at.is_some_and(|at| at >= since)
             // A finished or silent Claude web session keeps this status without working.
-            || t.status == "cloud_pending" && super::autopilot::web_session_active(&st.store, t, now).unwrap_or(true))
+            || t.status == "cloud_pending" && super::autopilot::web_session_active(&st.store, t).unwrap_or(true))
     });
     (!working).then(|| format!(
         "[Council] {fired} of your follow-ups came due in the last {} hours while no worker in this project ran or started. \
@@ -1340,6 +1340,7 @@ mod tests {
             assert!(idle_chain(&f.st, &f.project, now).is_none(), "a {busy} worker");
         }
         f.st.store.conn().execute("UPDATE threads SET started_at = ?1 WHERE id = ?2", rusqlite::params![old, f.worker.id]).unwrap();
+        crate::projects::autopilot::web_session_read(&f.st.store, &f.worker.id, None).unwrap();
         assert!(idle_chain(&f.st, &f.project, now).is_some(), "a web session silent for hours isn't work going on");
         f.st.store.conn().execute("UPDATE threads SET status = 'idle' WHERE id = ?1", rusqlite::params![f.worker.id]).unwrap();
         let word = idle_chain(&f.st, &f.project, now).expect("six due with nothing running");

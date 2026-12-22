@@ -117,7 +117,7 @@ fn turn_active(store: &Store, t: &Thread) -> Result<bool> {
         return Ok(false);
     }
     if t.status == "cloud_pending" {
-        return crate::projects::autopilot::web_session_active(store, t, crate::store::now_ms());
+        return crate::projects::autopilot::web_session_active(store, t);
     }
     Ok(RUNNING.contains(&t.status.as_str()))
 }

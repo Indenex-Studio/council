@@ -325,68 +325,130 @@ async fn claude_cloud_worker_is_reviewed_once_it_marks_its_finish() {
     assert!(autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.sha == second && c.action == "done"));
 }
 
+/// A queued worker with its own files, in a project where three workers may run at once.
+fn queued_behind(st: &Arc<AppState>, t: &Thread) -> Thread {
+    use crate::orchestration::dispatch;
+    let w = st.store.create_thread(&t.project_id, "Next", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+    dispatch::attach(&st.store, &w, &serde_json::json!({"files": ["docs/next.md"]})).unwrap();
+    st.store.set_thread_status(&w.id, "queued", None).unwrap();
+    parallel(st, t, 3);
+    st.store.thread(&w.id).unwrap()
+}
+
+fn parallel(st: &AppState, t: &Thread, limit: u64) {
+    crate::orchestration::ipc::set_state(st, serde_json::json!({"scope":"project","project_id":t.project_id,"policy":{"max_parallel":limit}})).unwrap();
+}
+
+/// Move everything recorded about this session into the past, and keep handoffs on since before it.
+fn hours_pass(st: &AppState, t: &Thread, hours: i64) {
+    let c = st.store.conn();
+    let by = hours * 3_600_000;
+    c.execute("UPDATE autopilot_actions SET created_at=created_at-?2 WHERE thread_id IN (?1,'')", rusqlite::params![t.id, by]).unwrap();
+    c.execute("UPDATE thread_items SET created_at=created_at-?2 WHERE thread_id=?1", rusqlite::params![t.id, by]).unwrap();
+    c.execute("UPDATE threads SET started_at=started_at-?2 WHERE id=?1", rusqlite::params![t.id, by]).unwrap();
+}
+
 /// A Claude web session is `cloud_pending` until it is marked done. It holds its planner slot and
-/// files only while it may still be working: not once its push is finished or handed to the user,
-/// and not after hours without a push. A message to it counts as work again.
+/// files only while it may still be working: not once its push is judged finished, and not when its
+/// branch shows nothing new for hours. A message to it counts as work again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finished_or_silent_claude_session_releases_its_slot_and_files() {
-    use crate::orchestration::{dispatch, ipc};
+    use crate::orchestration::dispatch;
     let (d, st, sink, t) = claude_fixture().await;
-    let waiting = st.store.create_thread(&t.project_id, "Next", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
-    dispatch::attach(&st.store, &waiting, &serde_json::json!({"files": ["docs/next.md"]})).unwrap();
-    st.store.set_thread_status(&waiting.id, "queued", None).unwrap();
-    let waiting = st.store.thread(&waiting.id).unwrap();
+    let waiting = queued_behind(&st, &t);
     let hold = || dispatch::hold(&st, &waiting).unwrap();
-    let limit = |n: u64| ipc::set_state(&st, serde_json::json!({"scope":"project","project_id":t.project_id,"policy":{"max_parallel":n}})).unwrap();
-    let age = |sql: &str, hours: i64| {
-        st.store.conn().execute(sql, rusqlite::params![t.id, now_ms() - hours * 3_600_000]).unwrap();
-    };
 
-    // Working: it takes a slot, and its undeclared files cover the whole tree.
-    limit(1);
+    // Working: it takes a slot, and its undeclared files cover the whole tree. A checkpoint is
+    // still work.
+    parallel(&st, &t, 1);
     assert_eq!(hold().as_deref(), Some("parallel_limit"));
-    limit(2);
-    assert_eq!(hold().as_deref(), Some("file_conflict"));
-    // A checkpoint is still work.
-    limit(1);
-    let first = "c".repeat(40);
-    fs::write(d.path().join("head"), &first).unwrap();
+    parallel(&st, &t, 3);
+    fs::write(d.path().join("head"), "c".repeat(40)).unwrap();
     autopilot::advance(&st, &sink, &t.id).await;
-    assert_eq!(hold().as_deref(), Some("parallel_limit"));
+    assert_eq!(hold().as_deref(), Some("file_conflict"));
 
-    // Finished: Council reviews it, and the web session holds nothing meanwhile.
+    // Finished: it holds nothing while Council has it reviewed.
     fs::write(d.path().join("message"), claude_cloud::done_line(&t)).unwrap();
     autopilot::advance(&st, &sink, &t.id).await;
-    let r = reviewers(&st, &t).remove(0);
-    launch_settled(&st, &r).await;
-    cloud_verdict(&st, &sink, &st.store.thread(&r.id).unwrap(), &first, true).await;
-    st.store.conn().execute("UPDATE threads SET status='cloud_pending' WHERE id=?1", [&t.id]).unwrap();
+    launch_settled(&st, &reviewers(&st, &t)[0]).await;
     assert_eq!(hold(), None);
 
-    // A message, such as a correction, puts it back to work until it goes silent.
-    std::thread::sleep(std::time::Duration::from_millis(2));
-    let sent = st.store.add_item(&t.id, "user", "Council", "Fix this", None, Some("sent"), None).unwrap();
-    assert_eq!(hold().as_deref(), Some("parallel_limit"));
-    st.store.conn().execute("UPDATE thread_items SET status='failed' WHERE id=?1", [&sent.id]).unwrap();
-    assert_eq!(hold(), None, "a message that never arrived starts no work");
-    st.store.conn().execute("UPDATE thread_items SET status='sent' WHERE id=?1", [&sent.id]).unwrap();
-    age("UPDATE thread_items SET created_at=?2 WHERE thread_id=?1", 4);
-    age("UPDATE autopilot_actions SET created_at=?2 WHERE thread_id=?1", 5);
-    age("UPDATE threads SET started_at=?2 WHERE id=?1", 6);
-    assert_eq!(hold(), None, "silent for hours");
-
-    // Retrying a message that failed hours ago keeps its receipt, but it starts work now.
+    // A message puts it back to work, unless it never arrived. Retrying that one keeps its old
+    // receipt, but the work starts at the retry.
+    hours_pass(&st, &t, 5);
     let token = uuid::Uuid::new_v4().to_string();
-    st.store.add_item(&t.id, "user", "Council", "Try again", None, Some("failed"), Some(&format!("send-{token}"))).unwrap();
-    age("UPDATE thread_items SET created_at=?2 WHERE thread_id=?1", 4);
-    send_with(st.clone(), sink.clone(), &t.id, "Try again", "Council", &[], t.account_id.as_deref(), Some(&token)).await.unwrap();
-    assert_eq!(hold().as_deref(), Some("parallel_limit"));
-
-    // A session that never pushed anything is released the same way.
-    st.store.conn().execute("DELETE FROM autopilot_actions WHERE thread_id=?1", [&t.id]).unwrap();
+    st.store.add_item(&t.id, "user", "Council", "Fix this", None, Some("failed"), Some(&format!("send-{token}"))).unwrap();
+    hours_pass(&st, &t, 1);
     assert_eq!(hold(), None);
-    age("UPDATE threads SET started_at=?2 WHERE id=?1", 2);
-    assert_eq!(hold().as_deref(), Some("parallel_limit"));
+    send_with(st.clone(), sink.clone(), &t.id, "Fix this", "Council", &[], t.account_id.as_deref(), Some(&token)).await.unwrap();
+    assert_eq!(hold().as_deref(), Some("file_conflict"));
+}
+
+/// Hours without a push are silence only once the branch was read again. Council may have been
+/// closed, or GitHub unreachable, while the session kept pushing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_session_is_silent_only_after_its_branch_was_read() {
+    use crate::orchestration::dispatch;
+    let (d, st, sink, t) = claude_fixture().await;
+    let waiting = queued_behind(&st, &t);
+    let hold = || dispatch::hold(&st, &waiting).unwrap();
+    let head = |c: &str| fs::write(d.path().join("head"), c.repeat(40)).unwrap();
+
+    head("c");
+    autopilot::advance(&st, &sink, &t.id).await;
+    hours_pass(&st, &t, 5);
+    assert_eq!(hold().as_deref(), Some("file_conflict"), "nothing read since");
+    head("d");
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert_eq!(hold().as_deref(), Some("file_conflict"), "it pushed meanwhile");
+
+    // With nothing on GitHub at all, the first read hours after the launch releases it.
+    st.store.conn().execute("DELETE FROM autopilot_actions WHERE thread_id=?1", [&t.id]).unwrap();
+    hours_pass(&st, &t, 5);
+    assert_eq!(hold().as_deref(), Some("file_conflict"));
+    autopilot::web_session_read(&st.store, &t.id, None).unwrap();
+    assert_eq!(hold(), None);
+}
+
+/// A message just before the quiet period ends restarts it: the session is working on that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_restarts_a_claude_sessions_quiet_period() {
+    let (d, st, sink, t) = claude_fixture().await;
+    fs::write(d.path().join("head"), "e".repeat(40)).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    hours_pass(&st, &t, 4);
+    st.store.add_item(&t.id, "user", "Justin", "Also do X", None, Some("sent"), None).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert!(reviewers(&st, &t).is_empty() && autopilot::web_session_active(&st.store, &t).unwrap());
+    hours_pass(&st, &t, 4);
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert_eq!(reviewers(&st, &t).len(), 1, "{:?}", autopilot::history(&st, &t.id));
+}
+
+/// Another worker may take the files while a finished session is in review. A correction then
+/// waits, says so once, and is sent when they are free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_correction_waits_for_its_files() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let other = queued_behind(&st, &t);
+    let head = "c".repeat(40);
+    fs::write(d.path().join("head"), &head).unwrap();
+    fs::write(d.path().join("message"), claude_cloud::done_line(&t)).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    st.store.set_thread_status(&other.id, "working", None).unwrap();
+    let r = reviewers(&st, &t).remove(0);
+    cloud_verdict(&st, &sink, &r, &head, false).await;
+    for _ in 0..3 {
+        autopilot::advance(&st, &sink, &t.id).await;
+    }
+    let count = |text: &str| st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains(text)).count();
+    eventually("the note", || count("another worker is using files") == 1).await;
+    assert_eq!(count("independent review of your commit"), 0, "no failed copies");
+
+    st.store.set_thread_status(&other.id, "idle", None).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    eventually("the correction", || count("independent review of your commit") == 1).await;
+    assert_eq!(count("another worker is using files"), 1);
 }
 
 /// Sessions launched before the trailer existed finish by going quiet: a head unchanged for 45
@@ -404,6 +466,7 @@ async fn claude_cloud_worker_without_a_trailer_is_reviewed_after_a_quiet_period(
             "UPDATE autopilot_actions SET created_at=?2 WHERE thread_id=?1 AND action='seen'",
             rusqlite::params![t.id, now_ms() - minutes * 60_000],
         ).unwrap();
+        st.store.conn().execute("UPDATE thread_items SET created_at=?2 WHERE thread_id=?1", rusqlite::params![t.id, now_ms() - minutes * 60_000]).unwrap();
     };
     // Its launch asked for the trailer, so 46 quiet minutes are not enough.
     age(46);

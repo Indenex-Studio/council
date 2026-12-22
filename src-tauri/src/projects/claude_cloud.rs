@@ -347,7 +347,9 @@ pub async fn delivery(st: &AppState, p: &Project, t: &Thread) -> Result<Option<S
     let base = pinned(p, t)?;
     let (repo, _, branch) = target(p, t)?;
     cloud::check_branch(st, p, t)?;
-    let Some(head) = github::branch_head(st, repo, branch).await? else {
+    let head = github::branch_head(st, repo, branch).await?;
+    super::autopilot::web_session_read(&st.store, &t.id, head.as_deref().filter(|h| sha(h) && *h != base))?;
+    let Some(head) = head else {
         return Ok(None);
     };
     ensure!(
