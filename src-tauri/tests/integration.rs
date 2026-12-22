@@ -56,12 +56,27 @@ impl Helper {
 async fn wait_for(st: &AppState, id: &str, want: &[&str]) -> String {
     for _ in 0..300 {
         let s = st.store.thread(id).unwrap().status;
-        if want.contains(&s.as_str()) {
+        // A worker's status changes just before its request is saved, so wait for the request too.
+        let asked = || st.store.items(id, None).unwrap().iter().any(|i| i.kind == "approval" && i.status.as_deref() == Some("open"));
+        if want.contains(&s.as_str()) && (s != "waiting_for_you" || asked()) {
             return s;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("{id} never reached {want:?} (now {})", st.store.thread(id).unwrap().status);
+}
+
+/// Ends the worker's own process. When it exits (or retires while idle) Council revokes every token of
+/// that worker, which would otherwise hit the one a test issues for itself at a random moment.
+async fn end_process(st: &Arc<AppState>, id: &str) {
+    projects::stop(st, id).await.ok(); // fails when it already retired
+    for _ in 0..200 {
+        if !projects::is_running(st, id).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{id} never stopped");
 }
 
 async fn approve_all(st: &AppState, id: &str) {
@@ -276,6 +291,7 @@ async fn coordinator_runs_workers_through_mcp() {
     // A worker may only open its own PR; it can't review itself.
     let w2spec = projects::worker_spec(&st, &st.store.thread(&w2id).unwrap()).await.unwrap();
     assert!(w2spec.mcp.is_none());
+    end_process(&st, &w2id).await;
     let tools = council_lib::mcp::launch_for(&st, council_lib::mcp::Owner::Worker, &project.id, &w2id).unwrap();
     let mut wk = Helper::start(&tools.env);
     wk.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
@@ -371,6 +387,7 @@ async fn coordinator_runs_workers_through_mcp() {
     assert_eq!(r["error"]["code"], -32001);
     let wspec = projects::worker_spec(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
     assert!(wspec.mcp.is_none());
+    end_process(&st, &w1id).await;
     let tools = council_lib::mcp::launch_for(&st, council_lib::mcp::Owner::Worker, &project.id, &w1id).unwrap();
     let mut wh = Helper::start(&tools.env);
     let (err, out) = wh.tool("spawn_worker", json!({"title": "x", "task": "y"}));
