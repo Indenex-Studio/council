@@ -435,6 +435,22 @@ fn claude_poll_due(st: &AppState, thread: &str) -> bool {
     true
 }
 
+/// A message that waited for a slot or files must not wait for the next poll too: new work would
+/// take them first. Once the planner lets it through, its branch is read right away. Until then it
+/// keeps waiting without asking GitHub.
+fn held_read_due(st: &AppState, t: &Thread) -> Result<bool> {
+    let held = || st.autopilot_held.lock().unwrap_or_else(|p| p.into_inner());
+    if !held().early_read.contains(&t.id) {
+        return Ok(false);
+    }
+    if crate::orchestration::dispatch::hold(st, t)?.is_some() {
+        held().waiting.insert(t.id.clone());
+        return Ok(false);
+    }
+    held().early_read.remove(&t.id);
+    Ok(true)
+}
+
 /// Record something that happened to a Claude web session now, replacing the last time it did.
 fn web_session_event(store: &Store, thread: &str, action: &str) -> Result<()> {
     let c = store.conn();
@@ -509,7 +525,7 @@ pub(crate) fn web_session_active(store: &Store, t: &Thread) -> Result<bool> {
 /// the next push.
 async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Facts> {
     let wait = || facts_at(st, t, false, String::new(), false, false);
-    if t.status != "cloud_pending" || !claude_poll_due(st, &t.id) {
+    if t.status != "cloud_pending" || !(claude_poll_due(st, &t.id) || held_read_due(st, t)?) {
         return wait();
     }
     let project = st.store.project(&t.project_id)?;
@@ -734,11 +750,9 @@ fn slot_hold(e: &anyhow::Error, id: &str) -> bool {
 /// this very thread). One immediate retry per release keeps a planner that disagrees with the
 /// slot count from spinning.
 fn hold(st: &Arc<AppState>, sink: &Sink, id: &str) {
-    // The retry, and the pass on the next release, must not wait for a web session's next poll:
-    // new work would take the slot or the files first.
-    st.claude_polls.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
     let retry = {
         let mut held = st.autopilot_held.lock().unwrap_or_else(|p| p.into_inner());
+        held.early_read.insert(id.to_string());
         let free = coordinator::running_workers(st, None) < st.settings().max_workers as usize;
         let retry = free && held.retried.insert(id.to_string());
         if !retry {
@@ -757,6 +771,8 @@ fn hold(st: &Arc<AppState>, sink: &Sink, id: &str) {
 pub(crate) struct Held {
     waiting: std::collections::HashSet<String>,
     retried: std::collections::HashSet<String>,
+    /// May read its web session's branch once before the next poll is due (see `held_read_due`).
+    early_read: std::collections::HashSet<String>,
 }
 
 /// Threads whose handoff message waited for a slot, to advance now that one is free.

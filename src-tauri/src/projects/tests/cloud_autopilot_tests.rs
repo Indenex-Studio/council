@@ -471,6 +471,14 @@ async fn a_waiting_claude_correction_goes_ahead_of_queued_work() {
         cloud_verdict(&st, &sink, &r, &head, false).await;
         autopilot::advance(&st, &sink, &t.id).await;
         eventually("the correction to wait for a release", || autopilot::is_held(&st, &t.id)).await;
+        // It keeps waiting without reading the branch on every pass.
+        let read = || autopilot::history(&st, &t.id).unwrap().into_iter().find(|c| c.action == "read").unwrap().created_at;
+        let before = read();
+        for _ in 0..3 {
+            autopilot::run_held(&st, &sink).await;
+            autopilot::advance(&st, &sink, &t.id).await;
+        }
+        assert!(read() == before && autopilot::is_held(&st, &t.id));
 
         st.store.set_thread_status(&other.id, "done", None).unwrap();
         if heartbeat {
