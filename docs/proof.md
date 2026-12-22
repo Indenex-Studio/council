@@ -26,7 +26,9 @@ It never runs on the user's computers and refuses to start outside a cloud conta
 containers are recognised; in a Codex cloud container set `COUNCIL_PROOF_CLOUD=1`.
 
 It also refuses uncommitted changes, and a branch that doesn't contain the latest `main`, because then
-the tree it tests isn't the tree that would land.
+the tree it tests isn't the tree that would land. A Codex cloud checkout has no `origin` to compare with, so
+pass `--base <commit>`, the `origin/main` commit named in the author's report. Whoever merges still runs
+`--landed` in a container with `origin`.
 
 | Check | What it shows |
 |---|---|

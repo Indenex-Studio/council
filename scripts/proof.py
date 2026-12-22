@@ -219,11 +219,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--setup", action="store_true")
     parser.add_argument("--landed", action="store_true")
-    parser.add_argument("--base", default="origin/main")
+    parser.add_argument("--base", default="origin/main", help="what the commit must contain (default: the latest origin/main)")
     args = parser.parse_args()
     if args.landed:
         return landed(args.base)
-    git("fetch", "-q", "origin", "main")
+    remote = "origin" in git("remote").split()
+    if remote:
+        git("fetch", "-q", "origin", "main")
+    elif args.base == "origin/main" and not args.setup:
+        # Codex cloud checkouts have no remote. The merger's --landed check still compares with the real main.
+        raise SystemExit("This checkout has no origin remote. Pass --base with the origin/main commit named in the author's report.")
     has_base = subprocess.run(["git", "merge-base", "--is-ancestor", args.base, "HEAD"], cwd=ROOT).returncode == 0
     reason = refuse_reason(os.environ, "" if args.setup else git("status", "--porcelain"), has_base or args.setup, args.base)
     if reason:
