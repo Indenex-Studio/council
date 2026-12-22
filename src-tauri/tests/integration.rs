@@ -49,7 +49,13 @@ impl Helper {
     fn tool(&mut self, name: &str, args: Value) -> (bool, String) {
         let r = self.call("tools/call", json!({"name": name, "arguments": args}));
         let res = &r["result"];
-        (res["isError"].as_bool().unwrap_or(true), res["content"][0]["text"].as_str().unwrap_or("").to_string())
+        let text = res["content"][0]["text"].as_str().unwrap_or("");
+        // Council puts notes that arrived meanwhile ahead of a coordinator's tool result.
+        let text = match text.split_once("\n\n[Tool result]\n") {
+            Some((notes, result)) if notes.starts_with("[Council] Updates that arrived") => result,
+            _ => text,
+        };
+        (res["isError"].as_bool().unwrap_or(true), text.to_string())
     }
 }
 
@@ -368,6 +374,13 @@ async fn coordinator_runs_workers_through_mcp() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(d.options, ["Tabs", "Spaces"]);
+    // The question is saved just before the status changes.
+    for _ in 0..200 {
+        if st.store.thread(&coord.id).unwrap().status == "waiting_for_you" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(st.store.thread(&coord.id).unwrap().status, "waiting_for_you");
     projects::coordinator::answer_decision(st.clone(), sink.clone(), &d.id, "Spaces").await.unwrap();
     let (err, out) = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)).unwrap()).await.unwrap();

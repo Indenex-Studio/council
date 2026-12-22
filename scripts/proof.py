@@ -226,11 +226,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--setup", action="store_true")
     parser.add_argument("--landed", action="store_true")
-    parser.add_argument("--base", default="origin/main", help="what the commit must contain (default: the latest origin/main)")
+    parser.add_argument("--base", default="origin/main", help="without an origin remote: the main commit this one must contain")
     args = parser.parse_args()
     if args.landed:
         return landed(args.base)
     remote = "origin" in git("remote").split()
+    if remote and args.base != "origin/main":
+        raise SystemExit("--base is only for a checkout without an origin remote. Here the proof must be on the latest origin/main.")
     if remote:
         git("fetch", "-q", "origin", "main")
     elif args.base == "origin/main" and not args.setup:
