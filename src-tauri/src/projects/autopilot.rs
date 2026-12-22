@@ -435,6 +435,18 @@ fn claude_poll_due(st: &AppState, thread: &str) -> bool {
     true
 }
 
+/// A message reached this Claude web session, or may have, now.
+pub(crate) fn web_session_messaged(store: &Store, thread: &str) -> Result<()> {
+    let c = store.conn();
+    init(&c)?;
+    c.execute(
+        "INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,'','messaged',?2,1)
+         ON CONFLICT(thread_id,sha,action) DO UPDATE SET created_at=excluded.created_at",
+        params![thread, now_ms()],
+    )?;
+    Ok(())
+}
+
 /// Whether a Claude web session may still be working, so that it keeps its planner slot and files.
 /// It is `cloud_pending` from launch until it is marked done, which says nothing by itself. It
 /// stops counting once its latest push was judged finished or handed to the user, or after
@@ -442,8 +454,8 @@ fn claude_poll_due(st: &AppState, thread: &str) -> bool {
 pub(crate) fn web_session_active(store: &Store, t: &Thread, now: i64) -> Result<bool> {
     let c = store.conn();
     init(&c)?;
-    let (pushed, over): (Option<i64>, Option<i64>) = c.query_row(
-        "SELECT max(CASE WHEN action='seen' THEN created_at END),
+    let (busy, over): (Option<i64>, Option<i64>) = c.query_row(
+        "SELECT max(CASE WHEN action IN ('seen','messaged') THEN created_at END),
                 max(CASE WHEN action IN ('marked','quiet','escalate') THEN created_at END)
          FROM autopilot_actions WHERE thread_id=? AND completed=1",
         [&t.id],
@@ -454,7 +466,7 @@ pub(crate) fn web_session_active(store: &Store, t: &Thread, now: i64) -> Result<
         [&t.id],
         |r| r.get(0),
     )?;
-    let Some(last) = [t.started_at, pushed, messaged].into_iter().flatten().max() else {
+    let Some(last) = [t.started_at, busy, messaged].into_iter().flatten().max() else {
         return Ok(true);
     };
     Ok(over.is_none_or(|at| at < last) && now - last < CLAUDE_SILENT_MS)

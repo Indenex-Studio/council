@@ -375,6 +375,13 @@ async fn a_finished_or_silent_claude_session_releases_its_slot_and_files() {
     age("UPDATE threads SET started_at=?2 WHERE id=?1", 6);
     assert_eq!(hold(), None, "silent for hours");
 
+    // Retrying a message that failed hours ago keeps its receipt, but it starts work now.
+    let token = uuid::Uuid::new_v4().to_string();
+    st.store.add_item(&t.id, "user", "Council", "Try again", None, Some("failed"), Some(&format!("send-{token}"))).unwrap();
+    age("UPDATE thread_items SET created_at=?2 WHERE thread_id=?1", 4);
+    send_with(st.clone(), sink.clone(), &t.id, "Try again", "Council", &[], t.account_id.as_deref(), Some(&token)).await.unwrap();
+    assert_eq!(hold().as_deref(), Some("parallel_limit"));
+
     // A session that never pushed anything is released the same way.
     st.store.conn().execute("DELETE FROM autopilot_actions WHERE thread_id=?1", [&t.id]).unwrap();
     assert_eq!(hold(), None);
