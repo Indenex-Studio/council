@@ -107,21 +107,26 @@ pub fn review_mode(store: &Store, t: &Thread) -> Result<String> {
 
 // A detached observer still uses "working" for silence warnings. Keep
 // counting actual launches, including live turns with a dropped stream.
-fn turn_active(t: &Thread) -> bool {
-    if t.codex_history_only() { return false; }
+// A Claude web session stays "cloud_pending" from launch until it is marked
+// done, so its status alone can't say whether it still works.
+fn turn_active(store: &Store, t: &Thread) -> Result<bool> {
+    if t.codex_history_only() { return Ok(false); }
     if t.cloud && t.backend == "codex" && t.status == "working"
         && t.cloud_monitor.as_ref().is_some_and(|m| m.passive)
     {
-        return false;
+        return Ok(false);
     }
-    RUNNING.contains(&t.status.as_str()) || t.status == "cloud_pending"
+    if t.status == "cloud_pending" {
+        return crate::projects::autopilot::web_session_active(store, t);
+    }
+    Ok(RUNNING.contains(&t.status.as_str()))
 }
 
 // An unconfirmed remote turn may still be writing, so it blocks new work.
 // An existing session already holds its branch. If recovery alone blocked
 // its follow-up too, interrupted peers would wait on each other forever.
-fn holds_slot(peer: &Thread, candidate: &Thread) -> bool {
-    turn_active(peer) || (candidate.session_id.is_none() && peer.codex_recovery_held())
+fn holds_slot(store: &Store, peer: &Thread, candidate: &Thread) -> Result<bool> {
+    Ok((candidate.session_id.is_none() && peer.codex_recovery_held()) || turn_active(store, peer)?)
 }
 
 /// Use Council's persisted thread state as the authority. Only the candidate
@@ -150,8 +155,10 @@ pub(crate) fn planner_input(st: &AppState, t: &Thread) -> Result<Option<Value>> 
                 r.id != t.id
                     && r.project_id == t.project_id
                     && r.kind == "worker"
-                    && holds_slot(r, t)
             }) {
+                if !holds_slot(store, peer, t)? {
+                    continue;
+                }
                 // A stopped monitor cannot certify that a remote writer
                 // released its files, even on a pre-planner project.
                 let held = t.session_id.is_none() && peer.codex_recovery_held();
@@ -194,7 +201,7 @@ pub(crate) fn planner_input(st: &AppState, t: &Thread) -> Result<Option<Value>> 
         }
     }
     for peer in all.iter().filter(|r| r.kind == "worker" && r.id != t.id) {
-        let active = holds_slot(peer, t);
+        let active = holds_slot(store, peer, t)?;
         if active && !peer.cloud {
             other_local += 1
         }

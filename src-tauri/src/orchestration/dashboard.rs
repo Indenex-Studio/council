@@ -378,7 +378,7 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
         let known: HashSet<&str> = by_id.keys().copied().collect();
         db.prepare(
             "SELECT a.thread_id,a.action,a.sha,a.detail,a.created_at FROM autopilot_actions a
-             JOIN threads t ON t.id=a.thread_id WHERE t.project_id=? ORDER BY a.created_at DESC LIMIT 50",
+             JOIN threads t ON t.id=a.thread_id WHERE t.project_id=? AND a.action NOT IN ('read','messaged','held-files') ORDER BY a.created_at DESC LIMIT 50",
         )?
         .query_map(params![project], |r| {
             Ok(Action { thread_id: r.get(0)?, action: r.get(1)?, sha: r.get(2)?, detail: r.get(3)?, at: r.get(4)? })

@@ -51,7 +51,7 @@
 use super::{coordinator, git, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
-use crate::store::{now_ms, Item, Thread};
+use crate::store::{now_ms, Item, Store, Thread};
 use anyhow::{Context, Result};
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -75,9 +75,9 @@ pub const CRASH_RESUMES_TOTAL: u32 = 6;
 const PATCH_TRIES: usize = 5;
 /// A Claude cloud worker's branch is read from GitHub at most this often.
 #[cfg(not(test))]
-const CLAUDE_POLL_MS: i64 = 2 * 60_000;
+pub(crate) const CLAUDE_POLL_MS: i64 = 2 * 60_000;
 #[cfg(test)]
-const CLAUDE_POLL_MS: i64 = 0;
+pub(crate) const CLAUDE_POLL_MS: i64 = 0;
 /// A pushed Claude cloud head unchanged this long counts as finished, for sessions launched before
 /// Council asked for the finish trailer.
 const CLAUDE_QUIET_MS: i64 = 45 * 60_000;
@@ -85,6 +85,9 @@ const CLAUDE_QUIET_MS: i64 = 45 * 60_000;
 const CLAUDE_QUIET_MARKED_MS: i64 = 3 * 60 * 60_000;
 /// A Claude cloud worker that pushes nothing new this long after a correction request is escalated.
 const CLAUDE_CORRECTION_WAIT_MS: i64 = 3 * 60 * 60_000;
+/// A Claude cloud worker whose branch shows nothing new this long after its launch, last push or last
+/// message no longer counts as working.
+const CLAUDE_SILENT_MS: i64 = 3 * 60 * 60_000;
 /// Wait before the first resume after a crash; it doubles for each further one at the same commit.
 #[cfg(not(test))]
 const RESUME_BACKOFF_MS: i64 = 15_000;
@@ -425,11 +428,95 @@ pub(crate) fn claude_push_note(st: &AppState) -> &'static str {
 fn claude_poll_due(st: &AppState, thread: &str) -> bool {
     let now = now_ms();
     let mut polls = st.claude_polls.lock().unwrap_or_else(|p| p.into_inner());
-    if polls.get(thread).is_some_and(|at| now - at < CLAUDE_POLL_MS) {
+    if polls.get(thread).is_some_and(|at| now - at < st.claude_poll_ms.load(std::sync::atomic::Ordering::Relaxed)) {
         return false;
     }
     polls.insert(thread.to_string(), now);
     true
+}
+
+/// A message that waited for a slot or files must not wait for the next poll too: new work would
+/// take them first. Once the planner lets it through, its branch is read right away. Until then it
+/// keeps waiting without asking GitHub.
+fn held_read_due(st: &AppState, t: &Thread) -> Result<bool> {
+    let held = || st.autopilot_held.lock().unwrap_or_else(|p| p.into_inner());
+    if !held().early_read.contains(&t.id) {
+        return Ok(false);
+    }
+    if crate::orchestration::dispatch::hold(st, t)?.is_some() {
+        held().waiting.insert(t.id.clone());
+        return Ok(false);
+    }
+    held().early_read.remove(&t.id);
+    Ok(true)
+}
+
+/// Record something that happened to a Claude web session now, replacing the last time it did.
+fn web_session_event(store: &Store, thread: &str, action: &str) -> Result<()> {
+    let c = store.conn();
+    init(&c)?;
+    c.execute(
+        "INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,'',?2,?3,1)
+         ON CONFLICT(thread_id,sha,action) DO UPDATE SET created_at=excluded.created_at",
+        params![thread, action, now_ms()],
+    )?;
+    Ok(())
+}
+
+/// A message reached this Claude web session, or may have, now.
+pub(crate) fn web_session_messaged(store: &Store, thread: &str) -> Result<()> {
+    web_session_event(store, thread, "messaged")
+}
+
+/// Its branch was just read on GitHub, with this pushed head if any. A head is `seen` from the
+/// first read that finds it.
+pub(crate) fn web_session_read(store: &Store, thread: &str, head: Option<&str>) -> Result<()> {
+    if let Some(head) = head {
+        let c = store.conn();
+        init(&c)?;
+        c.execute(
+            "INSERT OR IGNORE INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,'seen',?3,1)",
+            params![thread, head, now_ms()],
+        )?;
+    }
+    web_session_event(store, thread, "read")
+}
+
+/// When this Claude web session was last sent a message. A failed one never arrived; a retry of it
+/// keeps its first receipt, so `messaged` has the time it did.
+fn last_message(store: &Store, thread: &str) -> Result<Option<i64>> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row(
+        "SELECT max(at) FROM (
+             SELECT created_at AS at FROM thread_items WHERE thread_id=?1 AND kind='user' AND coalesce(status,'')<>'failed'
+             UNION ALL SELECT created_at FROM autopilot_actions WHERE thread_id=?1 AND action='messaged')",
+        [thread],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether a Claude web session may still be working, so that it keeps its planner slot and files.
+/// It is `cloud_pending` from launch until it is marked done, which says nothing by itself. It
+/// stops counting once its latest push was judged finished or handed to the user, or when a read
+/// of its branch finds nothing new `CLAUDE_SILENT_MS` after its launch, last push or last message.
+/// Time while Council was closed or GitHub couldn't be read is not silence. A new push or a message
+/// to it counts as work again.
+pub(crate) fn web_session_active(store: &Store, t: &Thread) -> Result<bool> {
+    let messaged = last_message(store, &t.id)?;
+    let (pushed, over, read): (Option<i64>, Option<i64>, Option<i64>) = store.conn().query_row(
+        "SELECT max(CASE WHEN action='seen' THEN created_at END),
+                max(CASE WHEN action IN ('marked','quiet','escalate') THEN created_at END),
+                max(CASE WHEN action='read' THEN created_at END)
+         FROM autopilot_actions WHERE thread_id=? AND completed=1",
+        [&t.id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let Some(last) = [t.started_at, pushed, messaged].into_iter().flatten().max() else {
+        return Ok(true);
+    };
+    let silent = read.is_some_and(|at| at - last >= CLAUDE_SILENT_MS);
+    Ok(!silent && over.is_none_or(|at| at < last))
 }
 
 /// A Claude cloud worker's facts, read from its branch on GitHub. Its session never reports an end
@@ -438,7 +525,7 @@ fn claude_poll_due(st: &AppState, thread: &str) -> bool {
 /// the next push.
 async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Facts> {
     let wait = || facts_at(st, t, false, String::new(), false, false);
-    if t.status != "cloud_pending" || !claude_poll_due(st, &t.id) {
+    if t.status != "cloud_pending" || !(claude_poll_due(st, &t.id) || held_read_due(st, t)?) {
         return wait();
     }
     let project = st.store.project(&t.project_id)?;
@@ -446,11 +533,10 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
         return wait();
     };
     let now = now_ms();
-    if claim(st, &t.id, &head, "seen", None)? {
-        complete(st, &t.id, &head, "seen");
-    }
+    // Someone may have written to the session since: it gets the full time to answer that too.
+    let messaged = last_message(&st.store, &t.id)?.unwrap_or(0);
     if let Some(asked) = completed_at(st, &t.id, &head, "correct") {
-        if now - asked >= CLAUDE_CORRECTION_WAIT_MS {
+        if now - asked.max(messaged) >= CLAUDE_CORRECTION_WAIT_MS {
             let hours = CLAUDE_CORRECTION_WAIT_MS / 3_600_000;
             escalate(st, sink, t, &head, &format!("it pushed nothing new in {hours} hours after the correction request")).await?;
         }
@@ -470,7 +556,7 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
         }
         marked
     };
-    let seen = completed_at(st, &t.id, &head, "seen").unwrap_or(now);
+    let seen = completed_at(st, &t.id, &head, "seen").unwrap_or(now).max(messaged);
     let quiet = if promised_finish_marker(st, &t.id) { CLAUDE_QUIET_MARKED_MS } else { CLAUDE_QUIET_MS };
     if !marked && !handled && now - seen < quiet {
         return wait();
@@ -614,7 +700,8 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
 }
 
 /// Send a handoff message (commit request, correction, reminder). Sending starts the thread's
-/// next turn, so the planner refuses it while every worker slot is taken. That is not a failure:
+/// next turn, so the planner refuses it while every worker slot is taken or another worker uses its
+/// files. That is not a failure:
 /// once the caller's claim is released (`undo`, so a retry can claim again), the thread is
 /// remembered and advanced again on the next slot release (`take_held`), instead of waiting for
 /// a heartbeat reconcile. Other refusals keep the old path (the heartbeat).
@@ -622,10 +709,18 @@ async fn send_step(st: &Arc<AppState>, sink: &Sink, id: &str, text: &str, undo: 
     // Ask the planner first: a refused send still leaves a failed copy of the message in the
     // thread, and a parked step may be retried on several releases before a slot is free.
     let thread = st.store.thread(id)?;
-    if crate::orchestration::dispatch::hold(st, &thread)?.as_deref() == Some("parallel_limit") {
+    let reason = crate::orchestration::dispatch::hold(st, &thread)?;
+    if let Some(reason @ ("parallel_limit" | "file_conflict")) = reason.as_deref() {
         undo();
+        // Its files were free while its work was in review, so another worker may have them now.
+        if reason == "file_conflict" && claim(st, id, "", "held-files", None)? {
+            complete(st, id, "", "held-files");
+            let text = format!("Council's next message to thread {} \"{}\" waits: another worker is using files it needs. It is sent once they are free.", thread.number, thread.title);
+            super::note(st, sink, id, &text);
+            coordinator::note(st, sink, &thread.project_id, format!("[Council] {text}")).await;
+        }
         hold(st, sink, id);
-        let blocked = json!([{"id": id, "reason": "parallel_limit"}]).to_string();
+        let blocked = json!([{"id": id, "reason": reason}]).to_string();
         return Err(crate::orchestration::dispatch::Held(blocked).into());
     }
     let sent = super::send(st.clone(), sink.clone(), id, text, "Council").await;
@@ -634,6 +729,8 @@ async fn send_step(st: &Arc<AppState>, sink: &Sink, id: &str, text: &str, undo: 
         if slot_hold(e, id) {
             hold(st, sink, id);
         }
+    } else {
+        release(st, id, "", "held-files");
     }
     sent
 }
@@ -655,6 +752,7 @@ fn slot_hold(e: &anyhow::Error, id: &str) -> bool {
 fn hold(st: &Arc<AppState>, sink: &Sink, id: &str) {
     let retry = {
         let mut held = st.autopilot_held.lock().unwrap_or_else(|p| p.into_inner());
+        held.early_read.insert(id.to_string());
         let free = coordinator::running_workers(st, None) < st.settings().max_workers as usize;
         let retry = free && held.retried.insert(id.to_string());
         if !retry {
@@ -673,6 +771,8 @@ fn hold(st: &Arc<AppState>, sink: &Sink, id: &str) {
 pub(crate) struct Held {
     waiting: std::collections::HashSet<String>,
     retried: std::collections::HashSet<String>,
+    /// May read its web session's branch once before the next poll is due (see `held_read_due`).
+    early_read: std::collections::HashSet<String>,
 }
 
 /// Threads whose handoff message waited for a slot, to advance now that one is free.
@@ -680,6 +780,21 @@ pub(crate) fn take_held(st: &AppState) -> Vec<String> {
     let mut held = st.autopilot_held.lock().unwrap_or_else(|p| p.into_inner());
     held.retried.clear();
     std::mem::take(&mut held.waiting).into_iter().collect()
+}
+
+#[cfg(test)]
+pub(crate) fn is_held(st: &AppState, id: &str) -> bool {
+    st.autopilot_held.lock().unwrap().waiting.contains(id)
+}
+
+/// Send handoff messages that waited, before a heartbeat's queue pass starts new work. A web
+/// session that went silent frees its files without a release, so nothing else sends them first.
+pub(crate) async fn run_held(st: &Arc<AppState>, sink: &Sink) {
+    if enabled(st) {
+        for id in take_held(st) {
+            advance(st, sink, &id).await;
+        }
+    }
 }
 
 /// Run one pass for a thread: a worker, or a reviewer this module started.

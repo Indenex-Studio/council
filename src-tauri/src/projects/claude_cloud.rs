@@ -314,7 +314,7 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
         .account(t.account_id.as_deref().context("Missing Claude account")?)?;
     let program = crate::setup::find_cli(BackendKind::Claude, &st.settings(), &st.paths.home)?;
     let dir = tempfile::tempdir_in(&st.paths.runtime)?;
-    Client {
+    let sent = Client {
         program: &program,
         account: &account,
         cwd: dir.path(),
@@ -325,7 +325,15 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
         },
     }
     .send(session(t)?, message)
-    .await?;
+    .await;
+    // A retried message keeps its first receipt's time, so note when it really reached the session.
+    if sent.as_ref().map_or_else(|e| e.is::<crate::outgoing::UnconfirmedCloudSend>(), |_| true) {
+        // Never fail an accepted message over this: it would be sent twice.
+        if let Err(e) = super::autopilot::web_session_messaged(&st.store, &t.id) {
+            eprintln!("council: couldn't note the message to thread {}: {e:#}", t.number);
+        }
+    }
+    sent?;
     note(
         st,
         sink,
@@ -339,7 +347,9 @@ pub async fn delivery(st: &AppState, p: &Project, t: &Thread) -> Result<Option<S
     let base = pinned(p, t)?;
     let (repo, _, branch) = target(p, t)?;
     cloud::check_branch(st, p, t)?;
-    let Some(head) = github::branch_head(st, repo, branch).await? else {
+    let head = github::branch_head(st, repo, branch).await?;
+    super::autopilot::web_session_read(&st.store, &t.id, head.as_deref().filter(|h| sha(h) && *h != base))?;
+    let Some(head) = head else {
         return Ok(None);
     };
     ensure!(

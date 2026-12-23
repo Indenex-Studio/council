@@ -34,6 +34,7 @@ pub(super) fn recheck_after(st: Arc<AppState>, sink: Sink, ms: u64) {
 
 /// Returns what this pass learned about waiting workers, for diagnostics only.
 pub(super) async fn catch_up(st: &Arc<AppState>, sink: &Sink) -> Option<Pass> {
+    super::autopilot::run_held(st, sink).await;
     // Also runs (or clears) Council turns left waiting when no release followed.
     super::autopilot::run_waiting(st, sink).await;
     drain(st, sink, true).await
