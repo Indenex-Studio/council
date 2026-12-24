@@ -46,7 +46,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "account": {"type": "string", "description": "Account name (optional; defaults to the project's default worker account for that backend)"},
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
                 "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers (a Codex cloud reviewer for Codex cloud work, ending with a COUNCIL_VERDICT line); edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
-                "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR"},
+                "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR. Leave cloud, model and effort out: it runs on Codex cloud, also when the project's Claude workers run on the web"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there. Only for work that needs a computer (a GPU, desktop art software or local hardware): under cloud first, naming a device doesn't keep other work off the cloud"},
                 "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Running on this computer is a last resort. Default follows the selected backend’s project setting; when that is off, cloud first (Settings → Workers) runs the work as a Codex cloud task unless it truly needs this computer (a GPU, desktop art software or local hardware). Reviews, read-only checks and graphical work (screenshots committed under .council/visuals/) run in the cloud too. When every Codex account is busy the work waits in the cloud queue. The reply's placement says where and why. Under cloud first, false doesn't keep work on this computer: only work that needs a GPU, desktop art software or local hardware runs here (say which in the task, or set task_kind gpu, art or hardware). Never run tests or builds on the user's computers: if the user must check something there, ask them to run it. For Claude omit device and start_from_branch, use edit_in_worktree. Read-only cloud work is Codex only. Cloud workers can't use Council's tools or local apps (Blender, Gaea, Cascadeur, Tripo in the browser); they push their branch, the coordinator shares their committed images with share_media, and Council handles review and the PR"}
@@ -427,10 +427,12 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 // a device): under cloud first, only work that needs this computer runs here. Tests
                 // and builds go to the cloud; one the user should run here is asked of the user.
                 let overruled = requested == Some(false) && g.owner == Owner::Coordinator && st.settings().cloud_first;
+                // The project's Claude web setting can't apply to graphical work, so cloud first places it.
+                let web_graphics = account.kind.as_str() == "claude" && projects::placement::web_graphics(st, &project, args);
                 let (mut cloud, mut placement) = match requested {
                     Some(true) => (true, "cloud: requested".to_string()),
                     Some(false) if !overruled => (false, "local: requested".to_string()),
-                    None if account.kind.as_str() == "claude" && project.worker_tools.claude_cloud_default => (true, "cloud: project setting".into()),
+                    None if account.kind.as_str() == "claude" && project.worker_tools.claude_cloud_default && !web_graphics => (true, "cloud: project setting".into()),
                     None if account.kind.as_str() == "codex" && project.worker_tools.cloud_default => (true, "cloud: project setting".into()),
                     _ => match projects::placement::choose(st, &project, args, &task, &account)? {
                         projects::placement::Placement::Cloud(a, note) => {
@@ -446,6 +448,10 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                             if args.get("account").is_some() { options["account_id"] = json!(a.id); }
                             account = a;
                             (true, note.map_or_else(|| "cloud: cloud first".to_string(), |n| format!("cloud: cloud first ({n})")))
+                        }
+                        // The project asked for the web, so only work that needs this computer runs here.
+                        projects::placement::Placement::Local(why) if web_graphics && projects::placement::local_only(args).is_none() => {
+                            bail!("{} It can't run on Codex cloud either: {why}. Ask the user how to go on", projects::placement::NO_WEB_GRAPHICS);
                         }
                         projects::placement::Placement::Local(why) => (false, format!("local: {why}")),
                     },
