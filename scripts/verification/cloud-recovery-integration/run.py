@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 OVERLAY = HERE / "overlay"
 EVIDENCE = HERE / "evidence"
-DEFAULT_PINS = "refresh-9"
+DEFAULT_PINS = "refresh-9b"
 TEST_FILE = "cloud_recovery_combined_tests.rs"
 FAKE_FILE = "fake_codex_cloud_recovery.sh"
 HOST_FILE = "src-tauri/src/projects/autopilot_failure_tests.rs"
@@ -44,10 +44,16 @@ IDENTITY = {"GIT_AUTHOR_NAME": "harness", "GIT_AUTHOR_EMAIL": "harness@example.i
             "GIT_COMMITTER_NAME": "harness", "GIT_COMMITTER_EMAIL": "harness@example.invalid",
             "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z"}
 TOOLS = {"git": ["git", "--version"], "cargo": ["cargo", "--version"], "rustc": ["rustc", "--version"],
-         "python3": ["python3", "--version"], "sh": None, "node": ["node", "--version"], "npm": ["npm", "--version"]}
+         "python3": ["python3", "--version"], "sh": None, "node": ["node", "--version"], "npm": ["npm", "--version"],
+         "npx": ["npx", "--version"]}
 CARGO = re.compile(r"^test result: (?P<verdict>ok|FAILED)\. (?P<passed>\d+) passed; (?P<failed>\d+) failed; (?P<ignored>\d+) ignored", re.M)
 FAILED_TEST = re.compile(r"^test (\S+) \.\.\. FAILED$", re.M)
 PASSED_TEST = re.compile(r"^test (\S+) \.\.\. ok$", re.M)
+# One line of a test executable's own output about one test.
+OUTCOME = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)\b", re.M)
+OUTCOMES = {"ok": "passed", "FAILED": "failed", "ignored": "ignored"}
+NOT_EXECUTED = "not executed"
+LEFT_OUT = "left out by the pin set"
 TIMEOUT = 60 * 60
 
 
@@ -66,7 +72,10 @@ CREATED = set()
 
 
 def git(*args, cwd=None, env=None):
-    out = subprocess.run(["git", *NO_HOUSEKEEPING, *args], cwd=cwd or ROOT, env={**os.environ, **(env or {})}, capture_output=True, text=True)
+    try:
+        out = subprocess.run(["git", *NO_HOUSEKEEPING, *args], cwd=cwd or ROOT, env={**os.environ, **(env or {})}, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise Failed("git is not installed")
     if out.returncode:
         # What git printed can hold paths, remote addresses and names. It goes to the private log
         # only: the evidence gets the subcommand and the exit code.
@@ -227,7 +236,11 @@ def main():
     parser.add_argument("--evidence", type=Path, default=EVIDENCE, help="where the results are written (default: evidence/ next to this script)")
     parser.add_argument("--full", action="store_true", help="also run the whole `cargo test --lib` suite of the combined tree")
     parser.add_argument("--keep", action="store_true", help="keep the run's private folder and its git worktree afterwards")
+    parser.add_argument("--summary", action="store_true", help="only rewrite evidence/EVIDENCE.md from the results on record; runs nothing")
     args = parser.parse_args()
+    if args.summary:
+        (args.evidence / "EVIDENCE.md").write_text(summary(args.evidence))
+        return 0
     if os.environ.get("CLAUDE_CODE_REMOTE") != "true" and os.environ.get("COUNCIL_PROOF_CLOUD") != "1":
         raise SystemExit("This doesn't look like a cloud container. Builds and tests must never run on the user's computers.\n"
                          "In a cloud worker that isn't recognised (Codex), set COUNCIL_PROOF_CLOUD=1.")
@@ -258,8 +271,8 @@ def execute(args, pins, pins_file, work):
     facts["harness"] = {name: sha256(path) for name, path in
                         (("run.py", HERE / "run.py"), (f"pins/{args.pins}.json", pins_file),
                          (f"overlay/{TEST_FILE}", OVERLAY / TEST_FILE), (f"overlay/{FAKE_FILE}", OVERLAY / FAKE_FILE))}
-    facts["harness_commit"] = git("rev-parse", "HEAD")
-    facts["harness_dirty"] = bool(git("status", "--porcelain", "--", str(HERE.relative_to(ROOT)), ":!" + str(EVIDENCE.relative_to(ROOT))))
+    # Filled in by the tool check, once git is known to be there. Nothing runs git before it.
+    facts["harness_commit"], facts["harness_dirty"] = None, None
 
     def tools():
         found, missing = {}, []
@@ -267,8 +280,14 @@ def execute(args, pins, pins_file, work):
             if not shutil.which(name):
                 missing.append(name)
                 continue
-            found[name] = subprocess.run(version, capture_output=True, text=True).stdout.strip() if version else "present"
+            try:
+                found[name] = subprocess.run(version, capture_output=True, text=True).stdout.strip() if version else "present"
+            except OSError:
+                missing.append(name)
         facts["tools"], facts["missing_tools"] = found, missing
+        if "git" not in missing:
+            facts["harness_commit"] = git("rev-parse", "HEAD")
+            facts["harness_dirty"] = bool(git("status", "--porcelain", "--", str(HERE.relative_to(ROOT)), ":!" + str(EVIDENCE.relative_to(ROOT))))
         if missing:
             raise Failed(f"missing: {', '.join(missing)}")
         return ", ".join(f"{k} {v}" if v == "present" else v for k, v in found.items())
@@ -387,23 +406,10 @@ def execute(args, pins, pins_file, work):
         return lambda: run.cargo_tests(shown, ["test", "--locked", "--lib", "--", *tail], crate, target)
 
     def exact(names):
-        def body():
-            # First ask the test executable which tests it has, so a name that is not in this tree
-            # is reported by name and never passes for another test.
-            listing = "cargo test --locked --lib -- --list"
-            code, output = run.command(listing, ["cargo", "test", "--locked", "--lib", "--", "--list"], crate, {"CARGO_TARGET_DIR": str(target)})
-            if code:
-                raise Failed(f"`{listing}` ended with exit code {code}")
-            have = {line[:-len(": test")] for line in output.splitlines() if line.endswith(": test")}
-            missing = [n for n in names if n not in have]
-            if missing:
-                raise Failed("not a test of this tree: " + ", ".join(missing))
-            shown = "cargo test --locked --lib -- --exact " + " ".join(names)
-            detail = run.cargo_tests(shown, ["test", "--locked", "--lib", "--", "--exact", *names], crate, target)
-            if run.current["passed"] != len(names) or run.current["ran_ok"] != sorted(names):
-                raise Failed(f"{run.current['passed']} of {len(names)} named tests ran")
-            return f"all {len(names)} named tests ran and passed: " + ", ".join(n.rsplit("::", 1)[-1] for n in names)
-        return body
+        return lambda: named_step(run, names, crate, target)
+
+    def combined(left_out):
+        return lambda: combined_step(run, (OVERLAY / TEST_FILE).read_text(), left_out, crate, target)
 
     ok = run.step("tools", "Tools", tools)
     ok = ok and run.step("pins", "Pins and paths", verify_pins)
@@ -415,7 +421,7 @@ def execute(args, pins, pins_file, work):
         # Later steps still run after a failure here: each result is evidence of its own.
         left_out = pins.get("skip_combined", [])
         facts["combined_left_out"] = {"filters": left_out, "reason": pins.get("skip_reason", "")} if left_out else None
-        run.step("combined", "Combined regression tests (this harness)", tests(["t503_", "--test-threads=1"], skip=left_out))
+        run.step("combined", "Combined regression tests (this harness)", combined(left_out))
         for pin in pins["pins"]:
             run.step(f"t{pin['task']}", f"T{pin['task']}'s own tests in the combined tree", tests(pin["tests"], skip=["t503_"]))
             if pin.get("exact_tests"):
@@ -437,6 +443,78 @@ def execute(args, pins, pins_file, work):
     return 0 if result["pass"] else 1
 
 
+def outcomes(names, output):
+    """What the test output itself says about each named test. A test with no line of its own was
+    not executed, whatever the totals say."""
+    said = {name: OUTCOMES[word] for name, word in OUTCOME.findall(output)}
+    return {name: said.get(name, NOT_EXECUTED) for name in names}, sorted(set(said) - set(names))
+
+
+def tally(named):
+    """'2 passed; failed: a; not executed: b' from {name: outcome}."""
+    short = lambda n: n.rsplit("::", 1)[-1]
+    parts = [f"{sum(1 for o in named.values() if o == 'passed')} passed"]
+    for outcome in ("failed", "ignored", NOT_EXECUTED):
+        names = [short(n) for n, o in named.items() if o == outcome]
+        if names:
+            parts.append(f"{outcome}: {', '.join(names)}")
+    return "; ".join(parts)
+
+
+def named_step(run, names, crate, target):
+    """Run tests by their exact names. A name counts as run only if the test output has that
+    test's own line. Until then every name is recorded as not executed."""
+    env = {"CARGO_TARGET_DIR": str(target)}
+    run.current["named"] = {name: NOT_EXECUTED for name in names}
+    # First ask the test executable which tests it has, so a name that is not in this tree is
+    # reported by name and never passes for another test.
+    listing = "cargo test --locked --lib -- --list"
+    code, output = run.command(listing, ["cargo", "test", "--locked", "--lib", "--", "--list"], crate, env)
+    if code:
+        why = "the tests did not compile" if "could not compile" in output else "the test list could not be made"
+        raise Failed(f"{why} (exit code {code}); none of the {len(names)} named tests was executed")
+    have = {line[:-len(": test")] for line in output.splitlines() if line.endswith(": test")}
+    missing = [n for n in names if n not in have]
+    if missing:
+        raise Failed(f"not a test of this tree: {', '.join(missing)}; none of the {len(names)} named tests was executed")
+    shown = "cargo test --locked --lib -- --exact " + " ".join(names)
+    code, output = run.command(shown, ["cargo", "test", "--locked", "--lib", "--", "--exact", *names], crate, env)
+    named, others = outcomes(names, output)
+    run.current["named"] = named
+    run.current["failing"] = sorted(n for n, o in named.items() if o == "failed")
+    if others:
+        raise Failed(f"tests that were not named ran too: {', '.join(others)}")
+    if code or any(o != "passed" for o in named.values()):
+        raise Failed(f"exit code {code}; of {len(names)} named tests: {tally(named)}")
+    return f"each of the {len(names)} named tests has its own passing line in the test output: " + ", ".join(n.rsplit("::", 1)[-1] for n in names)
+
+
+def combined_step(run, source, left_out, crate, target):
+    """Run this harness's tests. Every test in the overlay file is accounted for by name: passed,
+    failed, ignored, left out by the pin set, or not executed."""
+    expected = re.findall(r"^async fn (t503_\w+)\(", source, re.M)
+    prefix = "projects::autopilot_failure_tests::cloud_recovery_combined_tests::"
+    wanted = [n for n in expected if not any(n.startswith(f) for f in left_out)]
+    run.current["named"] = {n: (NOT_EXECUTED if n in wanted else LEFT_OUT) for n in expected}
+    tail = ["t503_", "--test-threads=1", *(x for f in left_out for x in ("--skip", f))]
+    shown = "cargo test --locked --lib -- " + " ".join(tail)
+    code, output = run.command(shown, ["cargo", "test", "--locked", "--lib", "--", *tail], crate, {"CARGO_TARGET_DIR": str(target)})
+    named, others = outcomes([prefix + n for n in wanted], output)
+    run.current["named"].update({n[len(prefix):]: o for n, o in named.items()})
+    run.current["failing"] = sorted(n for n, o in named.items() if o == "failed")
+    counted = {o: sum(1 for x in named.values() if x == o) for o in ("passed", "failed", "ignored")}
+    run.current.update(passed=counted["passed"], failed=counted["failed"], ignored=counted["ignored"])
+    if not wanted:
+        raise Failed("the pin set leaves out every combined test")
+    if others:
+        raise Failed(f"tests this harness does not know ran too: {', '.join(others)}")
+    if code or any(o != "passed" for o in named.values()):
+        if not OUTCOME.search(output):
+            raise Failed(f"exit code {code}; no test was executed (the tests did not compile or did not start)")
+        raise Failed(f"exit code {code}; of {len(wanted)} combined tests: {tally(named)}")
+    return f"{len(wanted)} tests passed, each with its own passing line in the test output; 0 failed, 0 ignored"
+
+
 def report(r):
     lines = [f"# Combined cloud recovery run, pin set `{r['pin_set']}`: {verdict(r)}", "",
              "Written by `run.py`. Do not edit by hand. It holds commit IDs, commands, counts and test names only.",
@@ -450,7 +528,8 @@ def report(r):
         lines.append(f"- T{p['task']}: `{p['commit']}` ({seen})")
     lines += [f"- Combined tree: `{r.get('combined_tree', 'not built')}` (merge commit `{r.get('combined_commit', 'none')}`, fixed identity and date)",
               f"- Overlay on that tree: {', '.join(f'`{o}`' for o in r.get('overlay', [])) or 'not applied'}",
-              f"- Harness commit `{r['harness_commit']}`{', with uncommitted harness changes' if r['harness_dirty'] else ''}; file hashes (sha256):"]
+              (f"- Harness commit `{r['harness_commit']}`{', with uncommitted harness changes' if r['harness_dirty'] else ''}" if r.get("harness_commit")
+               else "- Harness commit: not read, because git is missing") + "; file hashes (sha256):"]
     lines += [f"  - `{name}` `{digest}`" for name, digest in r["harness"].items()]
     lines += [f"- Tools: {', '.join(f'{k}: {v}' for k, v in r.get('tools', {}).items()) or 'not checked'}",
               f"- Missing tools: {', '.join(r.get('missing_tools', [])) or 'none'}",
@@ -464,17 +543,39 @@ def report(r):
     lines += left_out_lines(r)
     if not r["full"]:
         lines += ["", "The whole lib suite was not run in this run (`--full`)."]
-    named = [s for s in r["steps"] if (s["key"] == "combined" or s["key"].endswith("-named")) and s.get("ran_ok")]
-    for s in named:
-        lines += ["", f"{s['title']}: the test output names these as run and passed:",
-                  *[f"- `{name.rsplit('::', 1)[-1]}`" for name in s["ran_ok"]]]
-    for case in r.get("source_cases", []):
-        lines += ["", f"Variants found by name in the source of `{case['test']}` (T{case['task']}), which ran in the named step:",
-                  ", ".join(f"`{v}`" for v in case["variants"])]
+    lines += named_lines(r)
     failing = [(s["title"], name) for s in r["steps"] for name in s.get("failing", [])]
     if failing:
         lines += ["", "Failing tests:", *[f"- {title}: `{name}`" for title, name in failing]]
     return "\n".join(lines) + "\n"
+
+
+def named_lines(r):
+    """Per test, what the test output said. Older records hold only what they recorded."""
+    lines, passed = [], set()
+    for s in r["steps"]:
+        if s.get("named"):
+            lines += ["", f"{s['title']}, by name, from the lines of the test output:"]
+            lines += [f"- `{name.rsplit('::', 1)[-1]}`: {'**' + outcome + '**' if outcome != 'passed' else outcome}" for name, outcome in s["named"].items()]
+            passed |= {name.rsplit("::", 1)[-1] for name, outcome in s["named"].items() if outcome == "passed"}
+        elif s.get("ran_ok"):
+            lines += ["", f"{s['title']}: the test output names these as run and passed:",
+                      *[f"- `{name.rsplit('::', 1)[-1]}`" for name in s["ran_ok"]]]
+            passed |= {name.rsplit("::", 1)[-1] for name in s["ran_ok"]}
+    for case in r.get("source_cases", []):
+        ran = "That test has its own passing line in this run's output." if case["test"] in passed else "**That test has no passing line in this run's output, so these variants are not shown to have run.**"
+        lines += ["", f"Variants found by name in the source of `{case['test']}` (T{case['task']}). {ran}",
+                  ", ".join(f"`{v}`" for v in case["variants"])]
+    return lines
+
+
+def unrecorded_lines(r):
+    """For the summary: say where a record rests on counts, not on named output lines."""
+    steps = [s for s in r["steps"] if s["key"] == "combined" or s["key"].endswith("-named")]
+    if not steps or all(s.get("named") or s.get("ran_ok") for s in steps):
+        return []
+    return ["", "This record was made before the runner kept the test output's own line for each test. Which tests ran is "
+            "known here only from the command, its filters and the counts, and the output can no longer be checked."]
 
 
 def left_out_lines(r):
@@ -511,6 +612,11 @@ def summary(evidence=EVIDENCE):
         if r["steps_not_run"]:
             lines.append(f"\n**{r['steps_not_run']} planned steps did not run.** They are not passes.")
         lines += left_out_lines(r)
+        lines += unrecorded_lines(r)
+        for s in r["steps"]:
+            bad = {n.rsplit("::", 1)[-1]: o for n, o in (s.get("named") or {}).items() if o not in ("passed", "failed", LEFT_OUT)}
+            if bad:
+                lines += ["", f"{s['title']}: " + ", ".join(f"`{n}` {o}" for n, o in bad.items())]
         failing = [name for s in r["steps"] for name in s.get("failing", [])]
         lines += [*(["", "Failing tests: " + ", ".join(f"`{n}`" for n in failing)] if failing else []),
                   "", f"Details, commands and times: [{name}/EVIDENCE.md]({name}/EVIDENCE.md).", ""]

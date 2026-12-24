@@ -225,6 +225,152 @@ class OtherWorktrees(unittest.TestCase):
         self.assertIn("gc.auto=0", " ".join(run.NO_HOUSEKEEPING))
 
 
+FAKE_CARGO = """#!/bin/sh
+# A stand-in for cargo. It prints what the file `say-list` or `say-run` next to it holds and
+# exits with the code in `code-list` or `code-run`.
+here=$(dirname "$0")
+case "$*" in *--list*) kind=list ;; *) kind=run ;; esac
+cat "$here/say-$kind"
+exit "$(cat "$here/code-$kind")"
+"""
+A, B, C = "m::tests::alpha", "m::tests::beta", "m::tests::gamma"
+T = "projects::autopilot_failure_tests::cloud_recovery_combined_tests::"
+OVERLAY = "async fn t503_one() {\n}\n\nasync fn t503_two() {\n}\n\nasync fn t503_three_later() {\n}\n"
+
+
+class NamedTests(unittest.TestCase):
+    """What the runner may say about tests it was asked to run, with a stand-in cargo whose output
+    is fixed. A test counts as run only if the output has that test's own line."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t503-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        (self.bin / "cargo").write_text(FAKE_CARGO)
+        (self.bin / "cargo").chmod(0o755)
+        path = os.environ["PATH"]
+        os.environ["PATH"] = f"{self.bin}{os.pathsep}{path}"
+        self.addCleanup(os.environ.__setitem__, "PATH", path)
+        self.run_ = run.Run(self.tmp / "work")
+        self.say(list_=(0, "".join(f"{n}: test\n" for n in (A, B, C))))
+
+    def say(self, list_=None, run_=None):
+        for kind, value in (("list", list_), ("run", run_)):
+            if value is not None:
+                (self.bin / f"code-{kind}").write_text(str(value[0]))
+                (self.bin / f"say-{kind}").write_text(value[1])
+
+    def named(self, names=(A, B, C)):
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok = self.run_.step("t1-named", "Named", lambda: run.named_step(self.run_, list(names), self.tmp, self.tmp / "target"))
+        return ok, self.run_.steps[-1]
+
+    def combined(self, left_out=()):
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok = self.run_.step("combined", "Combined", lambda: run.combined_step(self.run_, OVERLAY, list(left_out), self.tmp, self.tmp / "target"))
+        return ok, self.run_.steps[-1]
+
+    @staticmethod
+    def lines(*pairs, verdict="ok"):
+        body = "".join(f"test {name} ... {word}\n" for name, word in pairs)
+        count = lambda w: sum(1 for _, x in pairs if x == w)
+        return body + f"\ntest result: {verdict}. {count('ok')} passed; {count('FAILED')} failed; {count('ignored')} ignored; 0 measured; 0 filtered out\n"
+
+    def test_every_named_test_needs_its_own_passing_line(self):
+        self.say(run_=(0, self.lines((A, "ok"), (B, "ok"), (C, "ok"))))
+        ok, step = self.named()
+        self.assertTrue(ok, step["detail"])
+        self.assertEqual(step["named"], {A: "passed", B: "passed", C: "passed"})
+
+    def test_a_compilation_failure_reports_no_named_test_as_run(self):
+        self.say(list_=(101, "error[E0425]: cannot find value\nerror: could not compile `council` (lib test) due to 1 previous error\n"),
+                 run_=(0, self.lines((A, "ok"), (B, "ok"), (C, "ok"))))
+        ok, step = self.named()
+        self.assertFalse(ok)
+        self.assertEqual(step["named"], {A: "not executed", B: "not executed", C: "not executed"})
+        self.assertIn("did not compile", step["detail"])
+        self.assertIn("none of the 3 named tests was executed", step["detail"])
+        self.assertEqual(len(step["commands"]), 1, "nothing was run after the failed listing")
+
+    def test_a_listing_failure_reports_no_named_test_as_run(self):
+        self.say(list_=(1, "something else went wrong\n"), run_=(0, self.lines((A, "ok"), (B, "ok"), (C, "ok"))))
+        ok, step = self.named()
+        self.assertFalse(ok)
+        self.assertEqual(set(step["named"].values()), {"not executed"})
+        self.assertIn("the test list could not be made", step["detail"])
+
+    def test_a_name_that_is_not_listed_stops_the_step_before_anything_runs(self):
+        self.say(list_=(0, f"{A}: test\n{B}: test\n"), run_=(0, self.lines((A, "ok"), (B, "ok"))))
+        ok, step = self.named()
+        self.assertFalse(ok)
+        self.assertIn(f"not a test of this tree: {C}", step["detail"])
+        self.assertEqual(set(step["named"].values()), {"not executed"})
+
+    def test_failed_ignored_and_unexecuted_are_told_apart(self):
+        self.say(run_=(101, self.lines((A, "FAILED"), (B, "ignored"), verdict="FAILED")))
+        ok, step = self.named()
+        self.assertFalse(ok)
+        self.assertEqual(step["named"], {A: "failed", B: "ignored", C: "not executed"})
+        self.assertEqual(step["failing"], [A])
+        for part in ("0 passed", "failed: alpha", "ignored: beta", "not executed: gamma"):
+            self.assertIn(part, step["detail"])
+
+    def test_the_right_count_with_another_tests_name_is_not_a_pass(self):
+        self.say(run_=(0, self.lines((A, "ok"), (B, "ok"), ("m::tests::delta", "ok"))))
+        ok, step = self.named()
+        self.assertFalse(ok)
+        self.assertEqual(step["named"][C], "not executed")
+        self.assertIn("m::tests::delta", step["detail"])
+
+    def test_totals_without_test_lines_prove_nothing(self):
+        self.say(run_=(0, "\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"))
+        ok, step = self.named()
+        self.assertFalse(ok)
+        self.assertEqual(set(step["named"].values()), {"not executed"})
+
+    def test_a_crash_after_one_test_leaves_the_rest_unexecuted(self):
+        self.say(run_=(101, f"test {A} ... ok\nerror: test failed, to rerun pass `--lib`\n"))
+        ok, step = self.named()
+        self.assertFalse(ok)
+        self.assertEqual(step["named"], {A: "passed", B: "not executed", C: "not executed"})
+
+    def test_combined_tests_are_accounted_for_by_name(self):
+        self.say(run_=(0, self.lines((T + "t503_one", "ok"), (T + "t503_two", "ok"))))
+        ok, step = self.combined(left_out=["t503_three"])
+        self.assertTrue(ok, step["detail"])
+        self.assertEqual(step["named"], {"t503_one": "passed", "t503_two": "passed", "t503_three_later": run.LEFT_OUT})
+        self.assertEqual(step["passed"], 2)
+
+    def test_a_combined_test_that_did_not_run_fails_the_step(self):
+        self.say(run_=(0, self.lines((T + "t503_one", "ok"), (T + "t503_two", "ok"))))
+        ok, step = self.combined()
+        self.assertFalse(ok)
+        self.assertEqual(step["named"]["t503_three_later"], "not executed")
+        self.assertIn("not executed: t503_three_later", step["detail"])
+
+    def test_combined_tests_that_do_not_compile_are_all_unexecuted(self):
+        self.say(run_=(101, "error: could not compile `council` (lib test) due to 2 previous errors\n"))
+        ok, step = self.combined(left_out=["t503_three"])
+        self.assertFalse(ok)
+        self.assertEqual(step["named"], {"t503_one": "not executed", "t503_two": "not executed", "t503_three_later": run.LEFT_OUT})
+        self.assertIn("no test was executed", step["detail"])
+
+    def test_the_report_tells_the_outcomes_apart_and_claims_no_unrun_variant(self):
+        self.say(run_=(101, self.lines((A, "FAILED"), (B, "ignored"), verdict="FAILED")))
+        _, step = self.named()
+        record = {"pin_set": "x", "base": "b", "pins": [], "harness": {}, "harness_commit": None, "harness_dirty": None, "pass": False,
+                  "steps_not_run": 0, "full": True, "steps": [step],
+                  "source_cases": [{"task": 1, "path": "p", "test": "gamma", "variants": ["v1"]}]}
+        text = run.report(record)
+        for line in ("- `alpha`: **failed**", "- `beta`: **ignored**", "- `gamma`: **not executed**",
+                     "no passing line in this run's output", "not read, because git is missing"):
+            self.assertIn(line, text)
+        self.assertNotIn("which ran", text)
+
+
 class Evidence(unittest.TestCase):
     def test_a_tests_source_is_found_by_its_exact_name_only(self):
         text = 'fn one() {\n    ("a", 1);\n}\n\nasync fn one_more() {\n    ("b", 2);\n}\n'
@@ -284,6 +430,39 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn(str(self.tmp), written)
         self.assertNotIn(str(run.ROOT), written)
         self.assertIn("NOT PASSED", written)
+
+    def test_without_git_the_missing_tools_are_still_recorded(self):
+        (self.bin / "git").unlink()
+        work = self.tmp / "work"
+        work.mkdir()
+        sentinels(work)
+        before = snapshot(work)
+        out = self.script("--work", str(work))
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertNotIn("Traceback", out.stderr)
+        self.assertEqual(snapshot(work), before)
+        result = json.loads((self.tmp / "evidence" / run.DEFAULT_PINS / "result.json").read_text())
+        self.assertFalse(result["pass"])
+        for tool in ("git", "cargo", "npx"):
+            self.assertIn(tool, result["missing_tools"])
+        self.assertIsNone(result["harness_commit"])
+        self.assertEqual([s["key"] for s in result["steps"]], ["tools"], "nothing ran after the tool check")
+        self.assertEqual(result["steps"][0]["commands"], [])
+        written = "".join(p.read_text() for p in (self.tmp / "evidence").rglob("*") if p.is_file())
+        self.assertIn("not read, because git is missing", written)
+        self.assertIn("NOT PASSED", written)
+        self.assertNotIn(str(self.tmp), written)
+        self.assertNotIn(str(run.ROOT), written)
+
+    def test_npx_is_required_like_the_other_tools(self):
+        for tool in ("cargo", "rustc", "node", "npm", "python3"):
+            (self.bin / tool).symlink_to(shutil.which("true"))
+        out = self.script("--work", str(self.tmp / "work"))
+        self.assertEqual(out.returncode, 1, out.stderr)
+        result = json.loads((self.tmp / "evidence" / run.DEFAULT_PINS / "result.json").read_text())
+        self.assertEqual(result["missing_tools"], ["npx"])
+        self.assertEqual([s["key"] for s in result["steps"]], ["tools"])
+        self.assertIsNotNone(result["harness_commit"], "with git there, the harness commit is read")
 
     def test_keep_leaves_only_the_runs_own_folder(self):
         work = self.tmp / "work"

@@ -45,7 +45,8 @@ All sets are on base `c45a010d`.
 | `refresh-6` | `87195ff9` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `90fed09c` |
 | `refresh-7` | `e6ff751a` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `019798e0` |
 | `refresh-8` | `ca90ddbb` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `72e9d3d5` |
-| `refresh-9` (default) | `392e7534` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `2e9aab43` |
+| `refresh-9` | `392e7534` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `2e9aab43` |
+| `refresh-9b` (default) | `392e7534` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `2e9aab43` |
 
 T499 has the same tree in every set, and T498 up to `refresh-3b`; their later commits there are
 empty. In `refresh-4` T498 changes the disconnect record and its notices (`3b7077bf` has the same
@@ -150,6 +151,17 @@ variant, which was checked by reading it, not by the runner.
 From `refresh-6` on, each set's evidence lists by name the combined tests and the named cases that
 the test output reports as run and passed, and a named step fails unless exactly its names passed.
 
+From `refresh-9b` on the runner says that a test ran only if the test output has that test's own
+line. Every named case, and every test in the overlay file, is recorded as one of: passed, failed,
+ignored, left out by the pin set, or not executed. Until its line is seen a test is "not executed",
+so a compilation failure, a failed listing, a crash part-way or totals without test lines leave it
+that way. A test that ran without being named fails the step too. The list of a table-driven test's
+variants says that the test ran only when that test has its own passing line.
+
+The tool check comes before anything else, also before the first git command, and includes `npx`.
+If git itself is missing, the record still names the missing tools and says that the harness commit
+was not read.
+
 Before a named step runs, the runner asks the test executable for its list of tests. A name that is
 not in it fails the step and is reported, and the step still requires every named test to run.
 
@@ -171,6 +183,30 @@ shows up; that is not a statement that they are wanted. Each is a question for t
 3. **Restoring a monitor over a lost turn keeps T498's cause**, under automatic recovery and under a
    manual restore, until a recorded result or a new turn (up to `refresh-3b` its receipt, in
    `refresh-4` only once the task has started it). This matches T498's intent.
+
+## What the older records can and cannot show
+
+The runner's logs are not kept, so no record made before `refresh-9b` can be checked against the
+test output again. This is what each kind of record rests on:
+
+- `superseded/original`, `refresh`, `refresh-2`, `refresh-3`, `refresh-3b`, `refresh-4`, `refresh-5`,
+  `refresh-5b` and `original`: counts only. Which combined tests ran follows from the command, its
+  `--skip` filters and the number that passed, not from recorded names. For the named cases the
+  runner required the count of an `--exact` run to equal the number of names (from `refresh-3b` on
+  also that each name is in the executable's list), and then printed the names it had asked for,
+  not names read from the output. That wording, "all N named tests ran and passed", claimed more
+  than was recorded.
+- `refresh-6` to `refresh-9`: the names of passed tests were read from the output and compared with
+  the names asked for. Failed, ignored and unexecuted tests were not told apart in the record, and
+  the line about a test's variants said "which ran in the named step" without looking at that step.
+  In those four records the step did pass, so the sentence happened to be true there.
+- `original-late-verdict`: the failing test's name is from the output; the five that passed are a
+  count. It was not run with `--full`.
+- Statements in this file about runs made by hand (the control against T501 `a951dd3`, the repeated
+  runs under load, the four runs before `refresh-5b`, and the names of the five tests in the
+  `original` rerun, which were read from a kept log) are not backed by any evidence file.
+
+The summary marks the count-only records.
 
 ## Checking this independently
 
@@ -201,7 +237,8 @@ and that is a gap, not a pass.
 
 [evidence/EVIDENCE.md](evidence/EVIDENCE.md) is the summary of the runs on record, written by the
 runner: the exact trees, each step's result and counts, and the limitations. Each set's own file adds
-the commands, times, tool versions and harness file hashes. Every set was run with `--full`.
+the commands, times, tool versions and harness file hashes. Every set was run with `--full` except
+`original-late-verdict`, whose record says that the whole lib suite was not run.
 
 **A set in which every step passed is not an overall success of the combined change.** It says that
 those commands passed on that tree, within the limits above.
