@@ -1,0 +1,325 @@
+{
+  "pass": true,
+  "steps_not_run": 0,
+  "full": true,
+  "pin_set": "refresh-9b",
+  "notes": [
+    "The refresh-9 pins again, run with the runner that reports a test as run only from that test's own line in the test output. The code under test is the same as in refresh-9; what differs is how the result is recorded.",
+    "T498's later commits on origin change no file against 392e7534."
+  ],
+  "base": "c45a010dda2375b9f3190a3978b3146677b08b1e",
+  "pins": [
+    {
+      "task": 498,
+      "branch": "claude/council-t498-cloud-disconnect-diagnostics-and-transpo",
+      "commit": "392e753440c5abc95528c7bab6915c20c088289e",
+      "remote_tip": "7535fb815348f4f3bc52d8fbb1a7fe3708fc1d92",
+      "found_paths": [
+        "src-tauri/src/projects/tests/cloud_launch_tests.rs",
+        "src-tauri/src/projects/worker.rs",
+        "src-tauri/src/projects/worker/disconnect.rs",
+        "src-tauri/src/projects/worker/disconnect/tests.rs",
+        "src-tauri/src/store/mod.rs",
+        "src-tauri/src/store/projects.rs",
+        "src-tauri/tests/fakes/fake_codex_cloud_disconnect.sh"
+      ]
+    },
+    {
+      "task": 499,
+      "branch": "claude/council-t499-codex-cloud-recovery-after-interrupted-r",
+      "commit": "6bd5e8c236109b66b561357369670c618b7ec2b2",
+      "remote_tip": "6bd5e8c236109b66b561357369670c618b7ec2b2",
+      "found_paths": [
+        "src-tauri/src/projects/cloud.rs",
+        "src-tauri/src/projects/recovery.rs",
+        "src-tauri/src/projects/recovery/receipt.rs",
+        "src-tauri/src/projects/recovery/receipt/tests.rs"
+      ]
+    },
+    {
+      "task": 500,
+      "branch": "claude/council-t500-prevent-stale-cloud-records-starving-unr",
+      "commit": "dc45f9fa7de61dacd3a2fce4ae165ab4d200c8e6",
+      "remote_tip": "dc45f9fa7de61dacd3a2fce4ae165ab4d200c8e6",
+      "found_paths": [
+        "src-tauri/src/orchestration/dispatch.rs",
+        "src-tauri/src/orchestration/dispatch/capacity_tests.rs",
+        "src-tauri/src/projects/tests/cloud_autopilot_tests.rs"
+      ]
+    },
+    {
+      "task": 501,
+      "branch": "claude/council-t501-escalate-disconnected-reviewers-without",
+      "commit": "747ca186bfe77c8894a3fed560c9104d7148d52d",
+      "remote_tip": "747ca186bfe77c8894a3fed560c9104d7148d52d",
+      "found_paths": [
+        "src-tauri/src/projects/autopilot.rs",
+        "src-tauri/src/projects/autopilot_failure_tests.rs"
+      ]
+    }
+  ],
+  "harness": {
+    "run.py": "79c48b460c23d6b6d2dcf7a01ccea8b064ca0f5d3ec9577cdef06c395e551df8",
+    "pins/refresh-9b.json": "7ab077c5cbafd8baf6b067a40bf2bab01794fd7437aa3bbcab992c7e0482b8db",
+    "overlay/cloud_recovery_combined_tests.rs": "ffdbb3844e730399f5fc5abf2eed6612c178e04fbfbbd6a88228fb7c5e8597b7",
+    "overlay/fake_codex_cloud_recovery.sh": "4879a96128b4e778abd27d7206dc63136540e851607baba9c734400a2648a596"
+  },
+  "harness_commit": "651d1baf551af962c5d1ef2d1bf6a44573a574dd",
+  "harness_dirty": false,
+  "reused_target": true,
+  "tools": {
+    "git": "git version 2.43.0",
+    "cargo": "cargo 1.97.0 (c980f4866 2026-06-30)",
+    "rustc": "rustc 1.97.0 (2d8144b78 2026-07-07)",
+    "python3": "Python 3.13.18",
+    "sh": "present",
+    "node": "v22.24.0",
+    "npm": "10.9.9",
+    "npx": "10.9.9"
+  },
+  "missing_tools": [],
+  "remote_checked": true,
+  "combined_commit": "8bfe9edc9e1a9a0ada77f1e4a836906017673882",
+  "combined_tree": "2e9aab4394dca4f63eaf63370c011b3477e576c6",
+  "source_cases": [
+    {
+      "task": 498,
+      "path": "src-tauri/src/projects/worker/disconnect/tests.rs",
+      "test": "private_text_in_a_multiline_value_never_changes_cause_or_limit",
+      "variants": [
+        "lf",
+        "crlf",
+        "escaped",
+        "unclosed",
+        "single",
+        "backtick",
+        "unquoted",
+        "em-space",
+        "no-break-space",
+        "em-space-stream",
+        "curly",
+        "curly-path",
+        "curly-lines",
+        "guillemets",
+        "corner",
+        "bare-suffix",
+        "bare-colon",
+        "pipe",
+        "curly-plain",
+        "plain-stream",
+        "plain-stream-crlf",
+        "plain-stream-suffix",
+        "unknown-first",
+        "plain-sign-in",
+        "plain",
+        "plain-crlf"
+      ]
+    }
+  ],
+  "overlay": [
+    "?? src-tauri/src/projects/cloud_recovery_combined_tests.rs",
+    "?? src-tauri/tests/fakes/fake_codex_cloud_recovery.sh",
+    "M src-tauri/src/projects/autopilot_failure_tests.rs"
+  ],
+  "combined_left_out": null,
+  "steps": [
+    {
+      "key": "tools",
+      "title": "Tools",
+      "pass": true,
+      "detail": "git version 2.43.0, cargo 1.97.0 (c980f4866 2026-06-30), rustc 1.97.0 (2d8144b78 2026-07-07), Python 3.13.18, sh present, v22.24.0, 10.9.9, 10.9.9",
+      "commands": [],
+      "seconds": 0
+    },
+    {
+      "key": "pins",
+      "title": "Pins and paths",
+      "pass": true,
+      "detail": "4 pins on base c45a010dda23, 16 changed paths, none shared; moved past its pin on origin, with the pin still in its history: T498",
+      "commands": [],
+      "seconds": 2
+    },
+    {
+      "key": "tree",
+      "title": "Combined tree",
+      "pass": true,
+      "detail": "tree 2e9aab4394dca4f63eaf63370c011b3477e576c6; each changed path equals its branch; 26 named variants found in the source of their tests",
+      "commands": [],
+      "seconds": 1
+    },
+    {
+      "key": "overlay",
+      "title": "Test overlay",
+      "pass": true,
+      "detail": "2 files added, 3 lines appended to a test-only module; no production source changed",
+      "commands": [],
+      "seconds": 0
+    },
+    {
+      "key": "frontend",
+      "title": "Front end for embedding",
+      "pass": true,
+      "detail": "front end built for embedding",
+      "commands": [
+        "npm ci",
+        "npx vite build"
+      ],
+      "seconds": 6
+    },
+    {
+      "key": "compile",
+      "title": "Compilation of every target",
+      "pass": true,
+      "detail": "library, app binary and 4 test executables compiled (17 warning lines)",
+      "commands": [
+        "cargo test --locked --no-run"
+      ],
+      "warnings": 17,
+      "errors": 0,
+      "seconds": 72
+    },
+    {
+      "key": "combined",
+      "title": "Combined regression tests (this harness)",
+      "pass": true,
+      "detail": "9 tests passed, each with its own passing line in the test output; 0 failed, 0 ignored",
+      "commands": [
+        "cargo test --locked --lib -- t503_ --test-threads=1"
+      ],
+      "named": {
+        "t503_interrupted_turn_keeps_cause_receipt_and_reservation_across_restarts": "passed",
+        "t503_loss_notice_is_written_once_across_recovery_restarts": "passed",
+        "t503_same_turn_completion_after_a_lost_stream_releases_the_slot": "passed",
+        "t503_lost_reviewer_is_reported_once_then_its_same_turn_pass_counts": "passed",
+        "t503_restart_does_not_repeat_the_report_and_a_new_head_is_reviewed_on_its_own": "passed",
+        "t503_each_lost_reviewer_is_reported_exactly_once": "passed",
+        "t503_report_cut_off_at_the_claim_or_note_is_made_once_by_the_next_start": "passed",
+        "t503_failed_local_monitor_with_unknown_outcome_is_not_replaced": "passed",
+        "t503_stale_verdict_after_a_head_change_gets_no_reminder": "passed"
+      },
+      "failing": [],
+      "passed": 9,
+      "failed": 0,
+      "ignored": 0,
+      "seconds": 18
+    },
+    {
+      "key": "t498",
+      "title": "T498's own tests in the combined tree",
+      "pass": true,
+      "detail": "24 tests passed, 0 failed, 0 ignored",
+      "commands": [
+        "cargo test --locked --lib -- projects::worker::disconnect:: store::projects::tests::cloud_ projects::tests::cloud_launch_tests:: --skip t503_"
+      ],
+      "passed": 24,
+      "failed": 0,
+      "ignored": 0,
+      "failing": [],
+      "ran_ok": [],
+      "seconds": 43
+    },
+    {
+      "key": "t498-named",
+      "title": "T498's named cases, each by its exact name",
+      "pass": true,
+      "detail": "each of the 12 named tests has its own passing line in the test output: a_launch_without_a_task_id_stores_no_path_or_prompt_text, an_echoed_prompt_never_decides_the_cause, a_cause_is_timed_when_it_is_first_seen_not_when_the_stream_ends, failed_notice_writes_leave_exactly_one_notice_after_restart, cause_survives_restart_and_busy_and_resets_only_on_a_new_turn, one_notice_per_disconnect_episode_also_across_turns_and_restarts, a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker, a_file_name_or_token_in_the_diagnostic_decides_neither_cause_nor_limit, a_loss_before_the_receipt_learns_the_task_the_same_turn_then_pins, quoted_values_decide_neither_cause_nor_limit, private_text_in_a_multiline_value_never_changes_cause_or_limit, only_recognized_statements_at_the_start_of_a_line_are_read",
+      "commands": [
+        "cargo test --locked --lib -- --list",
+        "cargo test --locked --lib -- --exact projects::worker::disconnect::tests::a_launch_without_a_task_id_stores_no_path_or_prompt_text projects::worker::disconnect::tests::an_echoed_prompt_never_decides_the_cause projects::worker::disconnect::tests::a_cause_is_timed_when_it_is_first_seen_not_when_the_stream_ends projects::worker::disconnect::tests::failed_notice_writes_leave_exactly_one_notice_after_restart projects::worker::disconnect::tests::cause_survives_restart_and_busy_and_resets_only_on_a_new_turn projects::worker::disconnect::tests::one_notice_per_disconnect_episode_also_across_turns_and_restarts projects::tests::cloud_launch_tests::a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker projects::worker::disconnect::tests::a_file_name_or_token_in_the_diagnostic_decides_neither_cause_nor_limit projects::worker::disconnect::tests::a_loss_before_the_receipt_learns_the_task_the_same_turn_then_pins projects::worker::disconnect::tests::quoted_values_decide_neither_cause_nor_limit projects::worker::disconnect::tests::private_text_in_a_multiline_value_never_changes_cause_or_limit projects::worker::disconnect::tests::only_recognized_statements_at_the_start_of_a_line_are_read"
+      ],
+      "named": {
+        "projects::worker::disconnect::tests::a_launch_without_a_task_id_stores_no_path_or_prompt_text": "passed",
+        "projects::worker::disconnect::tests::an_echoed_prompt_never_decides_the_cause": "passed",
+        "projects::worker::disconnect::tests::a_cause_is_timed_when_it_is_first_seen_not_when_the_stream_ends": "passed",
+        "projects::worker::disconnect::tests::failed_notice_writes_leave_exactly_one_notice_after_restart": "passed",
+        "projects::worker::disconnect::tests::cause_survives_restart_and_busy_and_resets_only_on_a_new_turn": "passed",
+        "projects::worker::disconnect::tests::one_notice_per_disconnect_episode_also_across_turns_and_restarts": "passed",
+        "projects::tests::cloud_launch_tests::a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker": "passed",
+        "projects::worker::disconnect::tests::a_file_name_or_token_in_the_diagnostic_decides_neither_cause_nor_limit": "passed",
+        "projects::worker::disconnect::tests::a_loss_before_the_receipt_learns_the_task_the_same_turn_then_pins": "passed",
+        "projects::worker::disconnect::tests::quoted_values_decide_neither_cause_nor_limit": "passed",
+        "projects::worker::disconnect::tests::private_text_in_a_multiline_value_never_changes_cause_or_limit": "passed",
+        "projects::worker::disconnect::tests::only_recognized_statements_at_the_start_of_a_line_are_read": "passed"
+      },
+      "failing": [],
+      "seconds": 42
+    },
+    {
+      "key": "t499",
+      "title": "T499's own tests in the combined tree",
+      "pass": true,
+      "detail": "19 tests passed, 0 failed, 0 ignored",
+      "commands": [
+        "cargo test --locked --lib -- projects::recovery:: --skip t503_"
+      ],
+      "passed": 19,
+      "failed": 0,
+      "ignored": 0,
+      "failing": [],
+      "ran_ok": [],
+      "seconds": 3
+    },
+    {
+      "key": "t500",
+      "title": "T500's own tests in the combined tree",
+      "pass": true,
+      "detail": "27 tests passed, 0 failed, 0 ignored",
+      "commands": [
+        "cargo test --locked --lib -- orchestration::dispatch:: projects::tests::cloud_autopilot_tests:: --skip t503_"
+      ],
+      "passed": 27,
+      "failed": 0,
+      "ignored": 0,
+      "failing": [],
+      "ran_ok": [],
+      "seconds": 5
+    },
+    {
+      "key": "t500-named",
+      "title": "T500's named cases, each by its exact name",
+      "pass": true,
+      "detail": "each of the 3 named tests has its own passing line in the test output: a_finished_claude_session_releases_its_slot_and_files, a_claude_session_is_silent_only_after_its_branch_was_read, an_unresolved_send_keeps_its_reservations_until_resolved",
+      "commands": [
+        "cargo test --locked --lib -- --list",
+        "cargo test --locked --lib -- --exact projects::tests::cloud_autopilot_tests::a_finished_claude_session_releases_its_slot_and_files projects::tests::cloud_autopilot_tests::a_claude_session_is_silent_only_after_its_branch_was_read orchestration::dispatch::capacity_tests::an_unresolved_send_keeps_its_reservations_until_resolved"
+      ],
+      "named": {
+        "projects::tests::cloud_autopilot_tests::a_finished_claude_session_releases_its_slot_and_files": "passed",
+        "projects::tests::cloud_autopilot_tests::a_claude_session_is_silent_only_after_its_branch_was_read": "passed",
+        "orchestration::dispatch::capacity_tests::an_unresolved_send_keeps_its_reservations_until_resolved": "passed"
+      },
+      "failing": [],
+      "seconds": 1
+    },
+    {
+      "key": "t501",
+      "title": "T501's own tests in the combined tree",
+      "pass": true,
+      "detail": "42 tests passed, 0 failed, 0 ignored",
+      "commands": [
+        "cargo test --locked --lib -- projects::autopilot::tests:: projects::autopilot_failure_tests:: --skip t503_"
+      ],
+      "passed": 42,
+      "failed": 0,
+      "ignored": 0,
+      "failing": [],
+      "ran_ok": [],
+      "seconds": 17
+    },
+    {
+      "key": "full",
+      "title": "Whole lib suite of the combined tree",
+      "pass": true,
+      "detail": "944 tests passed, 0 failed, 13 ignored",
+      "commands": [
+        "cargo test --locked --lib -- --skip t503_"
+      ],
+      "passed": 944,
+      "failed": 0,
+      "ignored": 13,
+      "failing": [],
+      "ran_ok": [],
+      "seconds": 109
+    }
+  ]
+}
