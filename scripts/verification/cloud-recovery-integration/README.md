@@ -30,9 +30,14 @@ All sets are on base `c45a010d`.
 | `original` | `d012d33f` | `77d268a5` | `f72bae3f` | `e77f0b27` | `eec25cf4` |
 | `refresh` | `f2c8ab24` | `6bd5e8c2` | `436712fb` | `a951dd37` | `efa178db` |
 | `refresh-2` | `f2c8ab24` | `6bd5e8c2` | `0ca5f413` | `747ca186` | `409358f9` |
-| `refresh-3` (default) | `f2c8ab24` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `e70a6e99` |
+| `refresh-3` | `f2c8ab24` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `e70a6e99` |
+| `refresh-3b` | `f2c8ab24` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `e70a6e99` |
+| `refresh-4` (default) | `3b7077bf` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `cdde184f` |
 
-T498 and T499 have the same trees in every set; their later commits are empty. T500 changes
+T499 has the same tree in every set, and T498 up to `refresh-3b`; their later commits there are
+empty. In `refresh-4` T498 changes the disconnect record and its notices (`3b7077bf` has the same
+tree as `41e120c1`, the commit with that change). `refresh-3b` is `refresh-3` again with one of
+T500's named cases under the name it has at that pin; see Results. T500 changes
 `dispatch.rs` and its tests in each step, and from `refresh` on also the existing
 `projects/tests/cloud_autopilot_tests.rs`. T501's fixes for duplicate reports, replacements and
 obsolete prompts arrive in `refresh-2`.
@@ -64,7 +69,7 @@ recorded detail and command.
 
 ## The combined tests
 
-All eight drive the real stream reader, store, restart recovery, planner and autopilot. The only
+All nine drive the real stream reader, store, restart recovery, planner and autopilot. The only
 stand-ins are the CLIs: T498's `fake_codex_cloud_disconnect.sh`, this harness's
 `fake_codex_cloud_recovery.sh` (it prints fixed events for whichever task it is asked to resume and
 logs each invocation), and the rig's fake Claude. No provider, account or network is used.
@@ -72,6 +77,7 @@ logs each invocation), and the rig's fake Claude. No provider, account or networ
 | Test | Branches | What it shows |
 |---|---|---|
 | `t503_interrupted_turn_keeps_cause_receipt_and_reservation_across_restarts` | 498, 499, 500 | A worker's stream closes after the receipt. The cause, the receipt kept at restart and the planner's uncertain reservation all name the same turn. Across two restarts and an expired recovery window nothing is sent, the receipt is written once and the slot stays held. A completed follow-up the user sends releases it. |
+| `t503_loss_notice_is_written_once_across_recovery_restarts` | 498, 499 | One notice for the lost stream, carrying the record and neither the message nor the task ID. T499's restart summary and recovery monitor and two restored monitors add none. Control: with the record's notice mark removed, as if Council had closed before writing the notice, a restore writes it, once. Needs T498 from `41e120c1`, so only `refresh-4` runs it. |
 | `t503_same_turn_completion_after_a_lost_stream_releases_the_slot` | 498, 500 | The CLI reports a lost stream, then the same turn completes on it. The slot is held while the outcome is unknown and freed by the verified result, and the cause is cleared. |
 | `t503_lost_reviewer_is_reported_once_then_its_same_turn_pass_counts` | 498, 500, 501 | A reviewer's stream is lost. After 46 minutes it is reported once (also under concurrent passes), keeps its reservation and is never contacted. The same turn then delivers a pass for the same head: the worker and reviewer finish with no second report. |
 | `t503_restart_does_not_repeat_the_report_and_a_new_head_is_reviewed_on_its_own` | 498, 499, 500, 501 | The report is not repeated after a restart or under a restored monitor generation. A new commit gets its own reviewer and passes; the old review is not reported again, counted or contacted. |
@@ -82,6 +88,7 @@ logs each invocation), and the rig's fake Claude. No provider, account or networ
 | `t503_stale_verdict_after_a_head_change_gets_no_reminder` | 498, 501 | The worker commits while the lost review is out; the review's pass or fail for the old head then arrives on the same stream. It counts for nothing, the reviewer is finished without a reminder or any message, and only the new head is reviewed. |
 
 The last three need T501's fixes, so the `original` and `refresh` sets leave them out and say so.
+The notice test needs T498's notice mark, so every set before `refresh-4` leaves it out.
 The restart test carries its own control: after the restart it checks that every sign of the task is
 still more than 45 minutes old, then removes the record of the report and sees the very next pass
 report again. So the review was still due, and only that record held a second report back.
@@ -90,8 +97,19 @@ T500's named cases run by exact name in their own step: the two reservation case
 `cloud_autopilot_tests` (`a_finished_or_silent_claude_session_releases_its_slot_and_files`, whose name
 and comment are from `main` and no longer describe what T500 makes it check, and
 `a_claude_session_is_silent_only_after_its_branch_was_read`), and from `refresh-3`
-`an_unresolved_send_keeps_its_reservations_until_resolved`. They are T500's tests, run on the
-combined tree; this harness adds no web-session test of its own.
+`an_unresolved_send_keeps_its_reservations_until_resolved`. At `dc45f9fa` the first is called
+`a_finished_claude_session_releases_its_slot_and_files` again, which `refresh-3b` and `refresh-4`
+use. They are T500's tests, run on the combined tree; this harness adds no web-session test of its
+own.
+
+`refresh-4` also names four of T498's cases: `a_launch_without_a_task_id_stores_no_path_or_prompt_text`
+and `launcher_text_is_reduced_to_fixed_words_or_masked` (nothing private in the error of a launch
+without a task ID), `cause_survives_restart_and_busy_and_resets_only_on_a_new_turn` (a busy
+rejection after the task's receipt keeps the lost turn's record) and
+`one_notice_per_disconnect_episode_also_across_turns_and_restarts`.
+
+Before a named step runs, the runner asks the test executable for its list of tests. A name that is
+not in it fails the step and is reported, and the step still requires every named test to run.
 
 ## Observations
 
@@ -109,7 +127,8 @@ shows up; that is not a statement that they are wanted. Each is a question for t
    T501 still treats it as outstanding. Before the restart it is counted as uncertain. A worker that
    edits keeps both, as the first test shows.
 3. **Restoring a monitor over a lost turn keeps T498's cause**, under automatic recovery and under a
-   manual restore, until a new turn's own receipt or a recorded result. This matches T498's intent.
+   manual restore, until a recorded result or a new turn (up to `refresh-3b` its receipt, in
+   `refresh-4` only once the task has started it). This matches T498's intent.
 
 ## Limits
 
