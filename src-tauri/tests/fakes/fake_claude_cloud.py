@@ -131,7 +131,10 @@ elif a[0]=='api':
     if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))
     elif '/compare/' in a[1]: print((root/'comparison').read_text())
     elif '/commits/' in a[1]: print((root/'message').read_text() if (root/'message').exists() else 'checkpoint')
-    elif (root/'head').exists(): print((root/'head').read_text())
+    elif (root/'head').exists():
+        print((root/'head').read_text())
+        # A push that lands right after this read.
+        if (root/'next-head').exists(): (root/'next-head').replace(root/'head')
     else: sys.exit('Branch not found')
 elif a==['--help']: print('--cloud [description|session_id|url] --print --strict-mcp-config --setting-sources --output-format')
 elif a[0]=='auth': print('{"loggedIn":true,"authMethod":"claude.ai"}')

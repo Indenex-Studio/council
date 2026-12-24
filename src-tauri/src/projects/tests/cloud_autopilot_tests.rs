@@ -276,6 +276,42 @@ async fn cloud_verdict(st: &Arc<AppState>, sink: &Sink, r: &Thread, sha: &str, p
     autopilot::advance(st, sink, &r.id).await;
 }
 
+/// A web session's push moves nothing Council stores, so only GitHub can say that the reviewed
+/// commit was replaced while its lost review was being looked at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_review_of_a_replaced_web_session_commit_is_not_reported() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let root = d.path();
+    fs::write(root.join("head"), "c".repeat(40)).unwrap();
+    fs::write(root.join("message"), format!("Finish the task\n\n{}\n", claude_cloud::done_line(&t, 0))).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    let r = reviewers(&st, &t).remove(0);
+    launch_settled(&st, &r).await;
+    if r.session_id.is_none() {
+        let _ = st.store.begin_cloud_dispatch(&r.id);
+        let _ = st.store.pin_codex_session(&r.id, r.generation, "cloud-review-lost");
+    }
+    let old = now_ms() - 100 * 60_000;
+    let monitor = CloudMonitor { state: "unknown".into(), disconnected: true, since: old, last_event: Some(old), ..Default::default() };
+    st.store.conn().execute(
+        "UPDATE threads SET status='working', started_at=?3, updated_at=?3, cloud_monitor=?2 WHERE id=?1",
+        rusqlite::params![r.id, serde_json::to_string(&monitor).unwrap(), old],
+    ).unwrap();
+    st.store.conn().execute("UPDATE autopilot_actions SET created_at=?2 WHERE thread_id=?1 AND action LIKE 'review:%'", rusqlite::params![t.id, old]).unwrap();
+    let reported = || autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action.starts_with("lost-review:"));
+
+    fs::write(root.join("next-head"), "d".repeat(40)).unwrap();
+    fs::write(root.join("message"), "checkpoint").unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert!(!root.join("next-head").exists(), "the push landed after the first read");
+    assert!(!reported(), "{:?}", autopilot::history(&st, &t.id));
+
+    // The same lost review is reported while its commit is still the head.
+    fs::write(root.join("head"), "c".repeat(40)).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert!(reported(), "{:?}", autopilot::history(&st, &t.id));
+}
+
 /// A Claude web session has no end of turn: a pushed checkpoint waits, the commit carrying the
 /// session's `Council-Done` trailer is reviewed in the cloud, a failure goes back to the same web
 /// session (and holds that head), and the marked fix passes and completes the worker.

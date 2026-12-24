@@ -1259,8 +1259,7 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
             continue;
         }
         // The head may have moved on since it was read.
-        let settled = if t.cloud { cloud_settled(st, t)? } else { super::current_head(st, t).await? == f.head };
-        if !settled || !super::same_turn(st, t)? {
+        if super::current_head(st, t).await? != f.head || (t.cloud && !cloud_settled(st, t)?) || !super::same_turn(st, t)? {
             return Ok(());
         }
         let action = format!("{reviewer}{}", r.generation);
