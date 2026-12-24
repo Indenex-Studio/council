@@ -314,10 +314,13 @@ those commands passed on that tree, within the limits above.
 - `refresh-9b` is the `refresh-9` tree recorded with the runner that reads each test's own output
   line: every step passed, and each of the nine combined tests, T498's twelve named cases and
   T500's three is listed as passed from its line.
-- `refresh-10` is the newest set: every step passed on tree `061f9e6a`, with nine combined tests,
+- `refresh-10`: every step passed on tree `061f9e6a`, with nine combined tests,
   T498's thirteen named cases and T500's three, each listed as passed from its own output line, and
   the `reconnecting.json` row present in the statement parser test, which passed. T498 had moved on
   when it ran, to `157c7862`, which has the same tree as the tested commit but was not run itself.
+- `refresh-11` is the newest set: every step passed on tree `fb99b643`, with nine combined tests,
+  T498's fourteen named cases and T500's three, each listed as passed from its own output line, and
+  each branch at its pin on `origin` when it ran.
 - A generated Python bytecode file was committed by mistake in one checkpoint (`952ee742`) and
   removed in the next. The folder's `.gitignore` now keeps bytecode out.
 
