@@ -817,3 +817,93 @@ fn a_reported_variant_is_held_to_the_account_policy_before_it_is_accepted() {
     assert!(report(&st, &p, &b, "opus[1m]", &wide).0.unwrap_err().contains("Model denied"));
     assert!(report(&st, &p, &b, "opus", "claude-opus-5-5").0.is_ok());
 }
+
+/// Review of 55f3b4e: an allow-list that applies to the agent holds the reported ID too, in both
+/// directions of the `[1m]` substitution, exactly as it holds a direct selection.
+#[test]
+fn a_reported_variant_must_be_on_every_applicable_allow_list() {
+    let wide = format!("{OPUS}[1m]");
+    let confirmed = || {
+        let (st, _, p, _, b) = fixture();
+        for id in [OPUS, wide.as_str(), "claude-opus-5-5"] {
+            catalog_row(&st, &b, id, json!({}));
+            fake_proof(&st, &b, id);
+        }
+        (st, p, b)
+    };
+    let allow = |st: &Arc<AppState>, scope: Value, ids: &[&str]| {
+        let mut input = scope;
+        input["policy"] = json!({"allowed": ids});
+        save(&st.store, &input).unwrap();
+    };
+    // A thread routed and begun the way a launch does it, then the provider's report.
+    let report = |st: &Arc<AppState>, p: &str, b: &Account, requested: &str, reported: &str| -> Result<String> {
+        let t = projects::prepare_thread(st, &request(p, b, Some(requested)), json!({}))?;
+        let choice = launch(&st.store, &st.settings(), b, Some(p), Some(&t.id), t.model.as_deref(), None)?;
+        let g = events::begin(&st.store, &t.id, Some(p), b, Some(t.generation), choice.model.as_deref(), None)?;
+        events::observe(&st.store, &t.id, g, &json!({"type":"system","subtype":"init","model":reported}))?;
+        let body: String = st.store.conn().query_row("SELECT body FROM orchestration_runs WHERE id=?", [&t.id], |r| r.get(0))?;
+        Ok(serde_json::from_str::<Value>(&body)?["reason"].as_str().unwrap_or_default().to_string())
+    };
+    let scopes = |p: &str| [
+        json!({"scope":"global"}),
+        json!({"scope":"provider","provider":"claude"}),
+        json!({"scope":"project","project_id":p,"provider":"claude"}),
+    ];
+
+    // Both directions: only the base allowed, then only the variant allowed.
+    for (allowed, requested, reported) in [(OPUS, OPUS, wide.as_str()), ("opus", "opus", wide.as_str()),
+        (wide.as_str(), wide.as_str(), OPUS), ("opus[1m]", "opus[1m]", OPUS)] {
+        let (_, p, _) = confirmed();
+        for scope in scopes(&p) {
+            let (st, p, b) = confirmed();
+            let mut scope = scope;
+            if scope["project_id"].is_string() {
+                scope["project_id"] = json!(p);
+            }
+            allow(&st, scope.clone(), &[allowed]);
+            // Direct selection of the other ID is refused...
+            assert!(projects::prepare_thread(&st, &request(&p, &b, Some(reported)), json!({})).is_err(), "{scope} {allowed}");
+            // ...and so is receiving it in answer to the allowed request.
+            let e = report(&st, &p, &b, requested, reported).unwrap_err().to_string();
+            assert!(e.contains(reported) && e.contains("Model not allowed"), "{scope} {allowed}: {e}");
+            // The allowed ID reported as requested is accepted and not called a different ID.
+            let exact = standard_model(requested).unwrap_or_else(|| requested.to_string());
+            assert_ne!(report(&st, &p, &b, requested, &exact).unwrap(), "Provider returned a different ID", "{scope} {allowed}");
+            // With both IDs allowed the substitution is accepted again.
+            allow(&st, scope.clone(), &[OPUS, &wide]);
+            assert_ne!(report(&st, &p, &b, requested, reported).unwrap(), "Provider returned a different ID", "{scope} {allowed}");
+            // Two lists apply together: a narrower one at another scope still refuses it.
+            allow(&st, json!({"scope":"agent","thread_id":"unrelated","provider":"claude"}), &[allowed]);
+            assert!(report(&st, &p, &b, requested, reported).is_ok(), "another agent's list does not apply");
+            if scope["scope"] != "global" {
+                allow(&st, json!({"scope":"global"}), &[allowed, "fixture-codex"]);
+                let e = report(&st, &p, &b, requested, reported).unwrap_err().to_string();
+                assert!(e.contains("Model not allowed"), "{scope} {allowed}: {e}");
+            }
+        }
+    }
+    // An agent's own allow-list, set after it was routed.
+    let (st, p, b) = confirmed();
+    let t = projects::prepare_thread(&st, &request(&p, &b, Some(OPUS)), json!({})).unwrap();
+    allow(&st, json!({"scope":"agent","thread_id":t.id,"provider":"claude"}), &[OPUS]);
+    let g = events::begin(&st.store, &t.id, Some(&p), &b, Some(t.generation), Some(OPUS), None).unwrap();
+    let e = events::observe(&st.store, &t.id, g, &json!({"type":"system","subtype":"init","model":wide})).unwrap_err().to_string();
+    assert!(e.contains("Model not allowed"), "{e}");
+    // Another project's or Codex's list is not this agent's, and no list allows as before.
+    let (st, p, b) = confirmed();
+    allow(&st, json!({"scope":"project","project_id":"elsewhere","provider":"claude"}), &[OPUS]);
+    allow(&st, json!({"scope":"provider","provider":"codex"}), &["fixture-codex"]);
+    assert!(report(&st, &p, &b, OPUS, &wide).is_ok());
+    // A list of an older pin: 5.6 reported for it is a mismatch, and a stored alias resolving
+    // outside the list is refused.
+    let (st, p, b) = confirmed();
+    allow(&st, json!({"scope":"provider","provider":"claude"}), &["claude-opus-5-5"]);
+    assert!(report(&st, &p, &b, "claude-opus-5-5", "claude-opus-5-5").is_ok());
+    assert!(report(&st, &p, &b, "claude-opus-5-5", OPUS).unwrap_err().to_string().contains("different model"));
+    let old = st.store.create_thread(&p, "old", "task", "claude", &b.id, Some("opus"), "read_only", "user").unwrap();
+    let g = events::begin(&st.store, &old.id, Some(&p), &b, Some(old.generation), Some("opus"), None).unwrap();
+    let init = |m: &str| json!({"type":"system","subtype":"init","model":m});
+    assert!(events::observe(&st.store, &old.id, g, &init(OPUS)).unwrap_err().to_string().contains("Model not allowed"));
+    events::observe(&st.store, &old.id, g, &init("claude-opus-5-5")).unwrap();
+}

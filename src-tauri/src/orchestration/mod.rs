@@ -170,7 +170,7 @@ fn open_rows(c: &rusqlite::Connection, account: Option<&str>, kind: BackendKind,
 
 /// The account's policy for a model the provider reports in place of the one requested (the same
 /// ID with or without `[1m]`, or the ID behind a stored alias). The reported ID must pass what a
-/// direct selection of it would: the denials that apply to this agent, and the restrictions on
+/// direct selection of it would: the allow-lists and denials that apply to this agent, and the restrictions on
 /// its own catalog row and on its base ID. The launch only checked the requested ID.
 pub(crate) fn guard_reported(
     c: &rusqlite::Connection,
@@ -182,6 +182,14 @@ pub(crate) fn guard_reported(
 ) -> Result<()> {
     let base = context_base(kind, model);
     for layer in routing::layers_on(c, kind.as_str(), project, Some(agent), None)? {
+        // Every allow-list that applies must name the reported ID itself, as routing requires.
+        if let Some(allowed) = layer.get("allowed") {
+            let allowed = allowed.as_array().context("Expected model list")?;
+            ensure!(
+                allowed.iter().filter_map(Value::as_str).any(|id| id.eq_ignore_ascii_case(model)),
+                "Model not allowed"
+            );
+        }
         for id in layer["denied"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             ensure!(
                 !id.eq_ignore_ascii_case(model) && !base.is_some_and(|b| id.eq_ignore_ascii_case(b)),
