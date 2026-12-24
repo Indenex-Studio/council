@@ -69,5 +69,5 @@
     "t503_stale_verdict",
     "t503_loss_notice_is_written_once"
   ],
-  "skip_reason": "they describe T501's later fixes, which this pin set does not have The notice test needs T498's notice mark, which is in T498 from 41e120c on."
+  "skip_reason": "they describe T501's later fixes, which this pin set does not have. The notice test needs T498's notice mark, which is in T498 from 41e120c on."
 }
