@@ -4,19 +4,31 @@ T498 to T501 each fix one part of the same incident: a Codex cloud turn whose st
 Codex acknowledged it. They were written and tested apart. This harness rebuilds the tree that has
 all four and runs tests in which they meet. It is integration testing, not a review of any branch.
 
-    python3 scripts/verification/cloud-recovery-integration/run.py           # about 10 minutes
-    python3 scripts/verification/cloud-recovery-integration/run.py --full    # and the whole lib suite
+    python3 scripts/verification/cloud-recovery-integration/run.py                   # about 10 minutes
+    python3 scripts/verification/cloud-recovery-integration/run.py --full            # and the whole lib suite
+    python3 scripts/verification/cloud-recovery-integration/run.py --pins original   # another pin set
 
 Cloud containers only, like `scripts/proof.py` (run `python3 scripts/proof.py --setup` once first;
 in a Codex cloud container set `COUNCIL_PROOF_CLOUD=1`). It needs git, cargo, python3, sh, node and
 npm, and the four pinned commits reachable from `origin` or already in the local repository.
 
+## Pin sets
+
+Each file in `pins/` names a base, four commits, the paths each may change, its own tests and the
+tree the merge must produce. Results are kept per set, so a newer set never replaces an older result.
+
+| Set | What it is |
+|---|---|
+| `original` | The pins first assigned: T498 `d012d33f`, T499 `77d268a5`, T500 `f72bae3f`, T501 `e77f0b27`. |
+| `refresh` (default) | After T500's corrections: T498 `f2c8ab24`, T499 `6bd5e8c2`, T500 `436712fb`, T501 `a951dd37`. T498, T499 and T501 have the same trees as before. T500 changes `dispatch.rs` and its tests, and now also the existing `projects/tests/cloud_autopilot_tests.rs`, whose tests run in T500's step. |
+
 ## What a run does
 
-1. Checks the pins in `pins.json`: each branch on `origin` is still at its pinned commit, each sits
-   directly on the pinned base, changes exactly the listed paths, and no path is changed twice.
+1. Checks the pin set: each pinned commit is in its branch's history on `origin`, sits directly on
+   the pinned base, changes exactly the listed paths, and no path is changed twice. A branch that
+   has moved past its pin is not a failure, but the evidence names the newer commit as untested.
 2. Rebuilds the combined tree in a disposable git worktree: the base, then the four commits merged
-   in task order. It must have the tree hash in `pins.json`, and every changed path must equal its
+   in task order. It must have the tree hash in the pin set, and every changed path must equal its
    branch's copy.
 3. Copies the overlay in: `overlay/cloud_recovery_combined_tests.rs`, `overlay/fake_codex_cloud_recovery.sh`,
    and three lines appended to the test-only module `autopilot_failure_tests.rs` to declare the new
@@ -25,7 +37,8 @@ npm, and the four pinned commits reachable from `origin` or already in the local
    the library, the app binary, the lib tests and the integration test programs. This is the
    compile check for `CloudMonitor.disconnect` and the new modules meeting the other branches' code.
 5. Runs the combined tests, then each branch's own tests in the combined tree.
-6. Writes `evidence/EVIDENCE.md` and `evidence/result.json`, then removes the work folder.
+6. Writes `evidence/<set>/EVIDENCE.md` and `result.json`, rewrites the summary
+   `evidence/EVIDENCE.md` from every set on record, then removes the work folder.
 
 Nothing is retried. A failed step, a step that ran no tests, a missing tool or a timeout is reported
 as not passed. Logs stay in the work folder (`--work DIR --keep` to read them) and are not committed:
@@ -83,8 +96,33 @@ shows up; that is not a statement that they are wanted. Each is a question for t
 
 ## Results
 
-See `evidence/EVIDENCE.md` for the run on record: the exact tree, commands, counts, and anything that
-failed or was missing. While the tests were being written, two of them failed intermittently under
-parallel load. Both were races in the tests, which read and back-dated the monitor's saved record
-before the live monitor had finished writing its notice and quiet warning. The tests now wait for
-that. After the fix, 48 runs of the five tests under sixfold parallel load had no failure.
+[evidence/EVIDENCE.md](evidence/EVIDENCE.md) is the summary of the runs on record, written by the
+runner: the exact trees, each step's result and counts, and the limitations. Each set's own file adds
+the commands, times, tool versions and harness file hashes.
+
+On both pin sets every step passed, with `--full`. **That is not an overall success of the combined
+change.** It says that these commands passed on these trees. In particular:
+
+- The coordinator reports review failures in T501's pinned revision: duplicate notes on restart,
+  replacement on an ambiguous local failure, and obsolete reminders. None of the five tests here
+  reproduces or covers them. The restart test passes in its own scenario (one reviewer, one restart,
+  one restored monitor); it does not show that the reported duplicate cannot happen.
+- T500 and T501 had already moved past their `refresh` pins when the runs were made. The evidence
+  names the newer commits. They are untested here.
+- The observations above hold on both sets.
+
+What went wrong along the way, none of it retried silently:
+
+- The first run on record stopped at the pin check: all four branches had moved since the pins were
+  assigned. Nothing was built or tested in it. That led to the pin sets.
+- The next run failed in the runner's own overlay check, which compared `git status` lines with
+  their leading space stripped. Fixed; no test had run.
+- While the tests were being written, two of them failed intermittently under parallel load. Both
+  were races in the tests, which read and back-dated the monitor's saved record before the live
+  monitor had finished writing its notice and quiet warning. The tests now wait for that. After the
+  fix, 48 runs of the five tests under sixfold parallel load had no failure (original pins).
+- The cargo target folder of the runs on record was reused from earlier builds in the same
+  container, so their compile times are not from scratch. A from-scratch compile of the original
+  tree's lib tests took 5 min 45 s.
+- No tool was missing. `scripts/proof.py --setup` had been run once. `scripts/proof.py` itself was
+  not run: this branch adds no product change to prove, and the trees tested here are not this branch.

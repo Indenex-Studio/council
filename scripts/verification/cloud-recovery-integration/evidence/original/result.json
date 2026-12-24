@@ -1,0 +1,226 @@
+{
+  "pass": true,
+  "steps_not_run": 0,
+  "full": true,
+  "pin_set": "original",
+  "notes": [
+    "The pins this task was assigned first. All four branches have since moved; see the refresh set."
+  ],
+  "base": "c45a010dda2375b9f3190a3978b3146677b08b1e",
+  "pins": [
+    {
+      "task": 498,
+      "branch": "claude/council-t498-cloud-disconnect-diagnostics-and-transpo",
+      "commit": "d012d33f712cb0df0b92984cb7ac743c065e7938",
+      "remote_tip": "f2c8ab2438c20d1824decb6c3193310529831cba",
+      "found_paths": [
+        "src-tauri/src/projects/worker.rs",
+        "src-tauri/src/projects/worker/disconnect.rs",
+        "src-tauri/src/projects/worker/disconnect/tests.rs",
+        "src-tauri/src/store/mod.rs",
+        "src-tauri/src/store/projects.rs",
+        "src-tauri/tests/fakes/fake_codex_cloud_disconnect.sh"
+      ]
+    },
+    {
+      "task": 499,
+      "branch": "claude/council-t499-codex-cloud-recovery-after-interrupted-r",
+      "commit": "77d268a55a93016e822158dd422b598a63a84069",
+      "remote_tip": "6bd5e8c236109b66b561357369670c618b7ec2b2",
+      "found_paths": [
+        "src-tauri/src/projects/cloud.rs",
+        "src-tauri/src/projects/recovery.rs",
+        "src-tauri/src/projects/recovery/receipt.rs",
+        "src-tauri/src/projects/recovery/receipt/tests.rs"
+      ]
+    },
+    {
+      "task": 500,
+      "branch": "claude/council-t500-prevent-stale-cloud-records-starving-unr",
+      "commit": "f72bae3ff8843afa5b8e6c332872df98ba86b22c",
+      "remote_tip": "68c16d12ddbf529ec0bc8318bd26db17f443eb28",
+      "found_paths": [
+        "src-tauri/src/orchestration/dispatch.rs",
+        "src-tauri/src/orchestration/dispatch/capacity_tests.rs"
+      ]
+    },
+    {
+      "task": 501,
+      "branch": "claude/council-t501-escalate-disconnected-reviewers-without",
+      "commit": "e77f0b279dcf63c98d0c57780ff6d77e698c1180",
+      "remote_tip": "aa45e529b0287f0227041b8c61df351b367747d9",
+      "found_paths": [
+        "src-tauri/src/projects/autopilot.rs",
+        "src-tauri/src/projects/autopilot_failure_tests.rs"
+      ]
+    }
+  ],
+  "harness": {
+    "run.py": "23b91ff7aa01404a757542239722d56fbb882d8bbd33e3945c9c44315dcad145",
+    "pins/original.json": "7eb98d5739e7c4ed86712b213078a06953a5945ac91c78d983d34d6267dbbbb1",
+    "overlay/cloud_recovery_combined_tests.rs": "4a27b51143ee2a8f5afc52fc611065b0a3b466f0feb8fb6bdf56f2850f635f7b",
+    "overlay/fake_codex_cloud_recovery.sh": "4879a96128b4e778abd27d7206dc63136540e851607baba9c734400a2648a596"
+  },
+  "harness_commit": "41bb995f066fcc09ea3419f71efa0e54faaed74c",
+  "harness_dirty": false,
+  "reused_target": true,
+  "tools": {
+    "git": "git version 2.43.0",
+    "cargo": "cargo 1.97.0 (c980f4866 2026-06-30)",
+    "rustc": "rustc 1.97.0 (2d8144b78 2026-07-07)",
+    "python3": "Python 3.13.18",
+    "sh": "present",
+    "node": "v22.24.0",
+    "npm": "10.9.9"
+  },
+  "missing_tools": [],
+  "remote_checked": true,
+  "combined_commit": "7d418cb821b56f7592000e8da319a7a10c61b583",
+  "combined_tree": "eec25cf4e7cfcb2f795c3f8d3655e61e6b485f06",
+  "overlay": [
+    "?? src-tauri/src/projects/cloud_recovery_combined_tests.rs",
+    "?? src-tauri/tests/fakes/fake_codex_cloud_recovery.sh",
+    "M src-tauri/src/projects/autopilot_failure_tests.rs"
+  ],
+  "steps": [
+    {
+      "key": "tools",
+      "title": "Tools",
+      "pass": true,
+      "detail": "git version 2.43.0, cargo 1.97.0 (c980f4866 2026-06-30), rustc 1.97.0 (2d8144b78 2026-07-07), Python 3.13.18, sh present, v22.24.0, 10.9.9",
+      "commands": [],
+      "seconds": 0
+    },
+    {
+      "key": "pins",
+      "title": "Pins and paths",
+      "pass": true,
+      "detail": "4 pins on base c45a010dda23, 14 changed paths, none shared; moved past its pin on origin, with the pin still in its history: T498, T499, T500, T501",
+      "commands": [],
+      "seconds": 1
+    },
+    {
+      "key": "tree",
+      "title": "Combined tree",
+      "pass": true,
+      "detail": "tree eec25cf4e7cfcb2f795c3f8d3655e61e6b485f06; each changed path equals its branch",
+      "commands": [],
+      "seconds": 1
+    },
+    {
+      "key": "overlay",
+      "title": "Test overlay",
+      "pass": true,
+      "detail": "2 files added, 3 lines appended to a test-only module; no production source changed",
+      "commands": [],
+      "seconds": 0
+    },
+    {
+      "key": "frontend",
+      "title": "Front end for embedding",
+      "pass": true,
+      "detail": "front end built for embedding",
+      "commands": [
+        "npm ci",
+        "npx vite build"
+      ],
+      "seconds": 7
+    },
+    {
+      "key": "compile",
+      "title": "Compilation of every target",
+      "pass": true,
+      "detail": "library, app binary and 4 test executables compiled (15 warning lines)",
+      "commands": [
+        "cargo test --locked --no-run"
+      ],
+      "warnings": 15,
+      "errors": 0,
+      "seconds": 87
+    },
+    {
+      "key": "combined",
+      "title": "Combined regression tests (this harness)",
+      "pass": true,
+      "detail": "5 tests passed, 0 failed, 0 ignored",
+      "commands": [
+        "cargo test --locked --lib -- t503_ --test-threads=1"
+      ],
+      "passed": 5,
+      "failed": 0,
+      "ignored": 0,
+      "failing": [],
+      "seconds": 8
+    },
+    {
+      "key": "t498",
+      "title": "T498's own tests in the combined tree",
+      "pass": true,
+      "detail": "8 tests passed, 0 failed, 0 ignored",
+      "commands": [
+        "cargo test --locked --lib -- projects::worker::disconnect:: store::projects::tests::cloud_ --skip t503_"
+      ],
+      "passed": 8,
+      "failed": 0,
+      "ignored": 0,
+      "failing": [],
+      "seconds": 2
+    },
+    {
+      "key": "t499",
+      "title": "T499's own tests in the combined tree",
+      "pass": true,
+      "detail": "19 tests passed, 0 failed, 0 ignored",
+      "commands": [
+        "cargo test --locked --lib -- projects::recovery:: --skip t503_"
+      ],
+      "passed": 19,
+      "failed": 0,
+      "ignored": 0,
+      "failing": [],
+      "seconds": 3
+    },
+    {
+      "key": "t500",
+      "title": "T500's own tests in the combined tree",
+      "pass": true,
+      "detail": "9 tests passed, 0 failed, 0 ignored",
+      "commands": [
+        "cargo test --locked --lib -- orchestration::dispatch:: --skip t503_"
+      ],
+      "passed": 9,
+      "failed": 0,
+      "ignored": 0,
+      "failing": [],
+      "seconds": 1
+    },
+    {
+      "key": "t501",
+      "title": "T501's own tests in the combined tree",
+      "pass": true,
+      "detail": "37 tests passed, 0 failed, 0 ignored",
+      "commands": [
+        "cargo test --locked --lib -- projects::autopilot::tests:: projects::autopilot_failure_tests:: --skip t503_"
+      ],
+      "passed": 37,
+      "failed": 0,
+      "ignored": 0,
+      "failing": [],
+      "seconds": 16
+    },
+    {
+      "key": "full",
+      "title": "Whole lib suite of the combined tree",
+      "pass": true,
+      "detail": "925 tests passed, 0 failed, 13 ignored",
+      "commands": [
+        "cargo test --locked --lib -- --skip t503_"
+      ],
+      "passed": 925,
+      "failed": 0,
+      "ignored": 13,
+      "failing": [],
+      "seconds": 68
+    }
+  ]
+}

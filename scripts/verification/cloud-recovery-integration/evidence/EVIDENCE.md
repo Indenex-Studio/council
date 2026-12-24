@@ -1,0 +1,68 @@
+# Combined cloud recovery runs on record
+
+Written by `run.py` from the results in this folder. Do not edit by hand.
+A run in which every step passed means the listed commands passed on the listed tree. It is not a
+review verdict, and it covers only what the README's test table describes, within its limits.
+
+## Pin set `original`: every step passed
+
+> The pins this task was assigned first. All four branches have since moved; see the refresh set.
+
+- Base `c45a010dda2375b9f3190a3978b3146677b08b1e`, combined tree `eec25cf4e7cfcb2f795c3f8d3655e61e6b485f06`
+- Pins: T498 `d012d33f712cb0df0b92984cb7ac743c065e7938`, T499 `77d268a55a93016e822158dd422b598a63a84069`, T500 `f72bae3ff8843afa5b8e6c332872df98ba86b22c`, T501 `e77f0b279dcf63c98d0c57780ff6d77e698c1180`
+- Branches that had moved past their pin when this ran, untested here: T498 (now `f2c8ab2438c20d1824decb6c3193310529831cba`), T499 (now `6bd5e8c236109b66b561357369670c618b7ec2b2`), T500 (now `68c16d12ddbf529ec0bc8318bd26db17f443eb28`), T501 (now `aa45e529b0287f0227041b8c61df351b367747d9`)
+- Missing tools: none
+
+| Step | Result |
+|---|---|
+| Tools | pass: git version 2.43.0, cargo 1.97.0 (c980f4866 2026-06-30), rustc 1.97.0 (2d8144b78 2026-07-07), Python 3.13.18, sh present, v22.24.0, 10.9.9 |
+| Pins and paths | pass: 4 pins on base c45a010dda23, 14 changed paths, none shared; moved past its pin on origin, with the pin still in its history: T498, T499, T500, T501 |
+| Combined tree | pass: tree eec25cf4e7cfcb2f795c3f8d3655e61e6b485f06; each changed path equals its branch |
+| Test overlay | pass: 2 files added, 3 lines appended to a test-only module; no production source changed |
+| Front end for embedding | pass: front end built for embedding |
+| Compilation of every target | pass: library, app binary and 4 test executables compiled (15 warning lines) |
+| Combined regression tests (this harness) | pass: 5 tests passed, 0 failed, 0 ignored |
+| T498's own tests in the combined tree | pass: 8 tests passed, 0 failed, 0 ignored |
+| T499's own tests in the combined tree | pass: 19 tests passed, 0 failed, 0 ignored |
+| T500's own tests in the combined tree | pass: 9 tests passed, 0 failed, 0 ignored |
+| T501's own tests in the combined tree | pass: 37 tests passed, 0 failed, 0 ignored |
+| Whole lib suite of the combined tree | pass: 925 tests passed, 0 failed, 13 ignored |
+
+Details, commands and times: [original/EVIDENCE.md](original/EVIDENCE.md).
+
+## Pin set `refresh`: every step passed
+
+> Pins given by the coordinator after T500 was corrected. T498, T499 and T501 have the same trees as their original pins; only T500's sources differ.
+
+> The coordinator reports known review failures in this T501 revision: duplicate notes on restart, replacement on an ambiguous local failure, and obsolete reminders. This harness does not reproduce or cover them, so a run in which every step passes is not an overall success of the combined change.
+
+- Base `c45a010dda2375b9f3190a3978b3146677b08b1e`, combined tree `efa178db7da70fd1173eb9b73ce86e30a58e5ad8`
+- Pins: T498 `f2c8ab2438c20d1824decb6c3193310529831cba`, T499 `6bd5e8c236109b66b561357369670c618b7ec2b2`, T500 `436712fb4086adf0e30f32ae64396f2ac544053a`, T501 `a951dd377ba214528467d6df20f4ba26ea3527a4`
+- Branches that had moved past their pin when this ran, untested here: T500 (now `68c16d12ddbf529ec0bc8318bd26db17f443eb28`), T501 (now `aa45e529b0287f0227041b8c61df351b367747d9`)
+- Missing tools: none
+
+| Step | Result |
+|---|---|
+| Tools | pass: git version 2.43.0, cargo 1.97.0 (c980f4866 2026-06-30), rustc 1.97.0 (2d8144b78 2026-07-07), Python 3.13.18, sh present, v22.24.0, 10.9.9 |
+| Pins and paths | pass: 4 pins on base c45a010dda23, 15 changed paths, none shared; moved past its pin on origin, with the pin still in its history: T500, T501 |
+| Combined tree | pass: tree efa178db7da70fd1173eb9b73ce86e30a58e5ad8; each changed path equals its branch |
+| Test overlay | pass: 2 files added, 3 lines appended to a test-only module; no production source changed |
+| Front end for embedding | pass: front end built for embedding |
+| Compilation of every target | pass: library, app binary and 4 test executables compiled (15 warning lines) |
+| Combined regression tests (this harness) | pass: 5 tests passed, 0 failed, 0 ignored |
+| T498's own tests in the combined tree | pass: 8 tests passed, 0 failed, 0 ignored |
+| T499's own tests in the combined tree | pass: 19 tests passed, 0 failed, 0 ignored |
+| T500's own tests in the combined tree | pass: 25 tests passed, 0 failed, 0 ignored |
+| T501's own tests in the combined tree | pass: 37 tests passed, 0 failed, 0 ignored |
+| Whole lib suite of the combined tree | pass: 926 tests passed, 0 failed, 13 ignored |
+
+Details, commands and times: [refresh/EVIDENCE.md](refresh/EVIDENCE.md).
+
+## Limitations
+
+- The CLIs are stand-ins. No provider, account or network was used, and no real `codex` or `claude` ran.
+- A restart is a second application state on the same or a copied database, not a process exit.
+- The 45 minute reporting bound is crossed by back-dating the saved times of a record the real code wrote.
+- Model routing is set aside for the reviewer's lost turn, which is a follow-up turn, not a first turn.
+- Claude web sessions beside these workers, the app window, and the release build are not covered.
+- Results are for the pinned commits only. See the README for the observations the tests record and for the full limits.
