@@ -34,6 +34,7 @@ All sets are on base `c45a010d`.
 | Set | T498 | T499 | T500 | T501 | Combined tree |
 |---|---|---|---|---|---|
 | `original` | `d012d33f` | `77d268a5` | `f72bae3f` | `e77f0b27` | `eec25cf4` |
+| `original-late-verdict` | `d012d33f` | `77d268a5` | `f72bae3f` | `e77f0b27` | `eec25cf4` |
 | `refresh` | `f2c8ab24` | `6bd5e8c2` | `436712fb` | `a951dd37` | `efa178db` |
 | `refresh-2` | `f2c8ab24` | `6bd5e8c2` | `0ca5f413` | `747ca186` | `409358f9` |
 | `refresh-3` | `f2c8ab24` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `e70a6e99` |
@@ -101,6 +102,8 @@ logs each invocation), and the rig's fake Claude. No provider, account or networ
 
 The last three need T501's fixes, so the `original` and `refresh` sets leave them out and say so.
 The notice test needs T498's notice mark, so every set before `refresh-4` leaves it out.
+The set `original-late-verdict` runs the late-verdict test on the original pins all the same, to have
+its real result there on record.
 The restart test carries its own control: after the restart it checks that every sign of the task is
 still more than 45 minutes old, then removes the record of the report and sees the very next pass
 report again. So the review was still due, and only that record held a second report back.
@@ -196,6 +199,13 @@ those commands passed on that tree, within the limits above.
   are left out for that set, as its evidence says. The first record for these pins, made with the
   first runner and a restart test that could pass for the wrong reason, is kept unchanged in
   [evidence/superseded/original/](evidence/superseded/original/EVIDENCE.md) and is superseded.
+- `original-late-verdict` did not pass, and that is its result. It is the originally assigned tree
+  `eec25cf4` again with `t503_stale_verdict_after_a_head_change_gets_no_reminder` left in. That test
+  ran and failed: after the worker committed and the lost review's verdict for the old head arrived,
+  the obsolete reviewer was never finished, and the test timed out waiting for it. The other five
+  combined tests and each branch's own tests passed. T501 fixed this after these pins; the same test
+  passes from `refresh-2` on. Nothing in the test was changed for this run. The whole lib suite was
+  not run again for this set.
 - The `refresh` result was made with that first runner and restart test too. It is kept as recorded
   and was not regenerated; `refresh-2` and later hold the same or newer commits of every branch.
 - `refresh` holds T501's revision in which the coordinator reported review failures: duplicate
@@ -225,10 +235,13 @@ those commands passed on that tree, within the limits above.
   tests, T498's seven named cases and T500's three. Before it was recorded, the nine tests passed
   four times in a row on that tree, with one to four test threads. T498 had moved on again when
   this set ran; the evidence names the newer commit, which no run here tested.
-- `refresh-6` is the newest set: every step passed on tree `90fed09c`, with all nine combined tests
+- `refresh-6`: every step passed on tree `90fed09c`, with all nine combined tests
   (the restart test and its control among them), T498's nine named cases and T500's three, each
   listed by name in its evidence. T498 had moved on again when it ran; the evidence names the newer
   commit, which no run here tested.
+- `refresh-7` is the newest set and the first run with the runner that never prunes worktrees: every
+  step passed on tree `019798e0`, with nine combined tests, T498's ten named cases and T500's three,
+  and each branch at its pin on `origin` when it ran.
 
 What went wrong along the way, none of it retried silently:
 
