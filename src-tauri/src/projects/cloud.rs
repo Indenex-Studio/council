@@ -9,6 +9,10 @@
 //! `codex exec resume --cloud <id> <message>` sends a follow-up once the task is idle ("remote thread
 //! already has an active turn" while it isn't); the stream can end while the cloud workspace boots
 //! ("Cloud stream ended") with the task still running.
+//!
+//! Neither command reads a turn back without sending a message (a promptless resume reads stdin),
+//! so Council cannot passively reconcile a turn it stopped watching. After a restart it restores a
+//! local observer only and keeps its own saved receipt of the interrupted turn (`recovery`).
 
 use super::{Project, Thread};
 use crate::state::AppState;

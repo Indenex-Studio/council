@@ -1,13 +1,27 @@
 //! Restart-only Codex monitor retirement. No CLI operations or queue wakes.
+//!
+//! Passive reconciliation is unsupported: no signed-in CLI command reads an
+//! acknowledged cloud turn back without sending a message. A restored monitor
+//! is therefore a local observer only. It proves nothing about the provider
+//! until a fresh, matching event arrives, and it is retired at its deadline.
 use super::worker::emit;
 use crate::chats::Sink;
 use crate::state::AppState;
 use crate::store::{now_ms, CloudMonitor, Thread};
 use anyhow::Result;
 use serde_json::json;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+mod receipt;
+
+/// How long the restart summary waits for every restore to be decided. All
+/// deadlines fall within the recovery interval, so anything later is stuck.
+const SUMMARY_WINDOW: Duration = Duration::from_millis(CloudMonitor::RECOVERY_MS as u64 + 5_000);
+const NOTICE_RETRY: Duration = Duration::from_millis(250);
+const NOTICE_ATTEMPTS: usize = 8;
 
 pub(super) async fn watch(st: &AppState, sink: &Sink, pin: &Thread) -> Option<Thread> {
     let deadline = pin.cloud_monitor.as_ref()?.deadline()?;
@@ -47,15 +61,58 @@ async fn expire(st: &AppState, sink: &Sink, pin: &Thread, now: i64) -> Result<Op
 // Every attempted restore drops its sender on Stop, terminal result or
 // deadline decision. A healthy ongoing turn cannot hold the summary open.
 // Write directly to the timeline. coordinator::note can start a model turn.
-pub(super) async fn notify(st: Arc<AppState>, sink: Sink, mut rx: mpsc::UnboundedReceiver<Thread>) {
-    let mut unavailable = Vec::new();
-    while let Some(t) = rx.recv().await {
-        // Timeouts already have a durable pending marker. The channel
-        // also carries pre-registration failures with no monitor to update.
-        if t.codex_interrupted() { unavailable.push(t); }
+//
+// Not an `async fn`: the receipts are kept in the caller, before the first
+// restart claim erases them. Only the summary runs in the returned future.
+pub(super) fn notify(st: Arc<AppState>, sink: Sink, rx: mpsc::UnboundedReceiver<Thread>)
+    -> impl Future<Output = ()> + Send + 'static {
+    let kept = receipt::preserve(&st.store);
+    async move {
+        for item in kept { super::emit_item(&sink, &item); }
+        summarize(&st, &sink, rx, SUMMARY_WINDOW, NOTICE_RETRY).await;
     }
-    if let Ok(items) = st.store.record_codex_notices(&unavailable) {
-        for item in items { super::emit_item(&sink, &item); }
+}
+
+// One note per project when every restore is decided within the window. A
+// restore that is still undecided after it (a launcher that hangs, a store
+// that keeps failing) must not hide what is already known about the others,
+// so the summary is written then and again for whatever arrives later.
+async fn summarize(st: &AppState, sink: &Sink, mut rx: mpsc::UnboundedReceiver<Thread>, window: Duration, retry: Duration) {
+    let mut unavailable = Vec::new();
+    let due = tokio::time::sleep(window);
+    tokio::pin!(due);
+    let mut waiting = true;
+    loop {
+        let closed = tokio::select! {
+            t = rx.recv() => match t {
+                // Timeouts already have a durable pending marker. The channel
+                // also carries pre-registration failures with no monitor to update.
+                Some(t) => {
+                    if t.codex_interrupted() { unavailable.push(t); }
+                    // After the window, write each late arrival once the
+                    // channel is momentarily empty.
+                    if waiting || !rx.is_empty() { continue; }
+                    false
+                }
+                None => true,
+            },
+            _ = &mut due, if waiting => {
+                waiting = false;
+                false
+            }
+        };
+        // A failed write keeps the batch. The timeout markers stay durable
+        // either way, and the next startup picks them up.
+        let attempts = if closed { NOTICE_ATTEMPTS } else { 1 };
+        for attempt in 0..attempts {
+            if attempt > 0 { tokio::time::sleep(retry).await; }
+            if let Ok(items) = st.store.record_codex_notices(&unavailable) {
+                unavailable.clear();
+                for item in items { super::emit_item(sink, &item); }
+                break;
+            }
+        }
+        if closed { return; }
     }
 }
 
@@ -71,7 +128,7 @@ mod tests {
     const ROOT: &str = "/run/media/system/NVME2TB/WAR/council-test";
 
     // No launcher, credentials, file system, CLI, network or real-time wait.
-    fn fixture(count: usize, at: i64) -> (Arc<AppState>, Vec<String>) {
+    pub(super) fn fixture(count: usize, at: i64) -> (Arc<AppState>, Vec<String>) {
         let store = Store::in_memory().unwrap();
         let p = store.create_project(&ProjectInput { name: "Recovery".into(), short: "rc".into(),
             github_repo: Some("fixture/project".into()), ..Default::default() }).unwrap();
@@ -92,7 +149,7 @@ mod tests {
         (Arc::new(st), ids)
     }
 
-    fn claim(st: &AppState, id: &str, at: i64) -> Thread {
+    pub(super) fn claim(st: &AppState, id: &str, at: i64) -> Thread {
         let t = st.store.thread(id).unwrap();
         st.store.begin_codex_recovery(&t, at).unwrap()
     }
@@ -457,6 +514,78 @@ mod tests {
         assert!(st.workers.lock().await.is_empty());
         assert!(st.store.items(&target.id, None).unwrap().is_empty());
         assert!(st.store.mark_threads_interrupted().unwrap().is_empty());
+    }
+
+    fn summaries(st: &AppState, ids: &[String]) -> Vec<Item> {
+        ids.iter().flat_map(|id| st.store.items(id, None).unwrap()).filter(|i| i.kind == "note").collect()
+    }
+
+    fn cut_off(st: &AppState, id: &str, at: i64) -> Thread {
+        let pin = claim(st, id, at);
+        st.store.expire_codex_recovery(&pin, at + 30_000).unwrap().unwrap().0
+    }
+
+    #[tokio::test]
+    async fn a_stuck_restore_cannot_hold_the_summary_open_or_repeat_it() {
+        let at = now_ms() - 60_000;
+        let (st, ids) = fixture(3, at);
+        st.store.mark_threads_interrupted().unwrap();
+        let sink = st.sink();
+        let (report, results) = mpsc::unbounded_channel();
+        let summary = summarize(&st, &sink, results, Duration::from_millis(50), Duration::from_millis(10));
+        tokio::pin!(summary);
+        // One restore is decided. Another never is and keeps its sender.
+        report.send(cut_off(&st, &ids[0], at)).unwrap();
+        let wait = Duration::from_millis(400);
+        assert!(tokio::time::timeout(wait, &mut summary).await.is_err(), "still listening");
+        let first = summaries(&st, &ids);
+        assert_eq!(first.len(), 1, "written at the window, not when the channel closes");
+        assert!(first[0].text.contains("workers 1 after 30 seconds"));
+        // A later decision is reported by itself, once.
+        report.send(cut_off(&st, &ids[1], at)).unwrap();
+        assert!(tokio::time::timeout(wait, &mut summary).await.is_err());
+        let second = summaries(&st, &ids);
+        assert_eq!(second.len(), 2);
+        assert!(second.iter().any(|n| n.text.contains("workers 2 after 30 seconds")));
+        // A restore that failed before it had a monitor, reported twice.
+        let failed = st.store.thread(&ids[2]).unwrap();
+        report.send(failed.clone()).unwrap();
+        report.send(failed).unwrap();
+        drop(report);
+        tokio::time::timeout(Duration::from_secs(5), &mut summary).await.unwrap();
+        let all = summaries(&st, &ids);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all.iter().filter(|n| n.text.contains("could not restore local monitoring for Codex workers 3.")).count(), 1);
+        assert!(all.iter().all(|n| n.text.contains("No cancellation or check-in was sent")));
+        assert!(st.store.record_codex_notices(&[]).unwrap().is_empty());
+        assert!(st.pending_notes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_notice_write_is_retried_and_written_once() {
+        let at = now_ms() - 60_000;
+        let (st, ids) = fixture(1, at);
+        st.store.mark_threads_interrupted().unwrap();
+        let stopped = cut_off(&st, &ids[0], at);
+        st.store.conn().execute_batch("CREATE TEMP TRIGGER refuse_note BEFORE INSERT ON thread_items
+            WHEN NEW.kind='note' BEGIN SELECT RAISE(ABORT,'database is locked'); END").unwrap();
+        let sink = st.sink();
+        let (report, results) = mpsc::unbounded_channel();
+        report.send(stopped).unwrap();
+        drop(report);
+        let summary = summarize(&st, &sink, results, Duration::from_secs(3600), Duration::from_millis(150));
+        tokio::pin!(summary);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut summary).await.is_err(), "retrying");
+        assert!(summaries(&st, &ids).is_empty());
+        // The failed write rolled back, so the timeout is still unreported.
+        let pending: bool = st.store.conn().query_row("SELECT json_extract(cloud_monitor,'$.recovery.notice_pending')=1
+            FROM threads WHERE id=?", [&ids[0]], |r| r.get(0)).unwrap();
+        assert!(pending);
+        st.store.conn().execute_batch("DROP TRIGGER refuse_note").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), &mut summary).await.unwrap();
+        assert_eq!(summaries(&st, &ids).len(), 1);
+        assert!(st.store.record_codex_notices(&[]).unwrap().is_empty());
+        assert_eq!(st.store.thread(&ids[0]).unwrap().status, "stopped");
     }
 
     // ---- with the durable dispatch and notice journal enabled ----
