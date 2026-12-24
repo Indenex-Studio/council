@@ -47,7 +47,8 @@ All sets are on base `c45a010d`.
 | `refresh-8` | `ca90ddbb` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `72e9d3d5` |
 | `refresh-9` | `392e7534` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `2e9aab43` |
 | `refresh-9b` | `392e7534` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `2e9aab43` |
-| `refresh-10` (default) | `7535fb81` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `061f9e6a` |
+| `refresh-10` | `7535fb81` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `061f9e6a` |
+| `refresh-11` (default) | `47902e92` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `fb99b643` |
 
 T499 has the same tree in every set, and T498 up to `refresh-3b`; their later commits there are
 empty. In `refresh-4` T498 changes the disconnect record and its notices (`3b7077bf` has the same
@@ -152,6 +153,12 @@ variant, which was checked by reading it, not by the runner.
 `refresh-10` adds `a_prompt_that_mentions_streams_keeps_a_real_stream_loss_and_an_echo_stays_generic`
 by exact name, thirteen in all, and requires the row `reconnecting.json` in the source of the
 statement parser test `only_recognized_statements_at_the_start_of_a_line_are_read`.
+
+`refresh-11` adds `a_limit_is_claimed_only_for_a_verified_capacity_diagnostic`, fourteen in all. The
+queue side of a refused launch is T498's updated launch test
+`a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker`, among the fourteen, with the
+rest of `cloud_launch_tests` in T498's own step. The recovery side is T499's step and the combined
+tests. All of it runs on the fake CLIs.
 
 From `refresh-6` on, each set's evidence lists by name the combined tests and the named cases that
 the test output reports as run and passed, and a named step fails unless exactly its names passed.
