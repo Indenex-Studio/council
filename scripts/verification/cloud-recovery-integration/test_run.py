@@ -111,6 +111,98 @@ class PrivateFolder(unittest.TestCase):
         self.assertTrue(outside.is_dir())
 
 
+class OtherWorktrees(unittest.TestCase):
+    """A synthetic repository with somebody else's worktree whose folder is away, as on an unmounted
+    drive. Its registration must survive this script, however a run ends."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="t503-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "base")
+        self.base = self.git("rev-parse", "HEAD")
+        self.other = self.tmp / "offline" / "theirs"
+        self.git("worktree", "add", "-q", "--detach", str(self.other), self.base)
+        shutil.move(self.tmp / "offline", self.tmp / "unplugged")
+        self.assertIn("prunable", self.registered()[str(self.other)], "the fixture is a registration git would prune")
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        sentinels(self.work)
+        self.before = snapshot(self.work)
+        saved = (run.ROOT, run.execute, set(run.CREATED), sys.argv, dict(os.environ))
+        def restore():
+            run.ROOT, run.execute = saved[0], saved[1]
+            run.CREATED.clear(); run.CREATED.update(saved[2])
+            sys.argv = saved[3]
+            os.environ.clear(); os.environ.update(saved[4])
+        self.addCleanup(restore)
+        run.ROOT = self.repo
+        os.environ["CLAUDE_CODE_REMOTE"] = "true"
+        sys.argv = ["run.py", "--work", str(self.work), "--evidence", str(self.tmp / "evidence")]
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    def registered(self):
+        """path -> its entry in git's own list of worktrees."""
+        entries = self.git("worktree", "list", "--porcelain").split("\n\n")
+        return {e.splitlines()[0].removeprefix("worktree "): e for e in entries if e.strip()}
+
+    def check_after(self):
+        now = self.registered()
+        self.assertIn(str(self.other), now, "the unrelated registration is gone")
+        self.assertEqual(sorted(now), sorted([str(self.repo), str(self.other)]), "only the repository and the unrelated worktree are registered")
+        self.assertEqual(snapshot(self.work), self.before)
+        shutil.move(self.tmp / "unplugged", self.tmp / "offline")
+        self.assertEqual(subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.other, capture_output=True, text=True).stdout.strip(),
+                         self.base, "the unrelated worktree works again once its folder is back")
+
+    def test_an_early_exit_leaves_the_unrelated_registration(self):
+        def execute(args, pins, pins_file, work):
+            raise RuntimeError("stopped before any worktree was made")
+        run.execute = execute
+        with self.assertRaises(RuntimeError):
+            run.main()
+        self.check_after()
+
+    def test_a_failure_after_the_worktree_was_made_leaves_it_too(self):
+        def execute(args, pins, pins_file, work):
+            run.add_worktree(work / "combined", self.base)
+            self.assertIn(str(work / "combined"), self.registered())
+            raise RuntimeError("stopped with a worktree")
+        run.execute = execute
+        with self.assertRaises(RuntimeError):
+            run.main()
+        self.check_after()
+
+    def test_a_finished_run_removes_its_own_worktree_only(self):
+        seen = {}
+        def execute(args, pins, pins_file, work):
+            run.add_worktree(work / "combined", self.base)
+            run.git("commit", "-q", "--allow-empty", "-m", "work", cwd=work / "combined", env=run.IDENTITY)
+            seen["ours"] = str(work / "combined") in self.registered()
+            return 0
+        run.execute = execute
+        self.assertEqual(run.main(), 0)
+        self.assertTrue(seen["ours"])
+        self.check_after()
+
+    def test_a_worktree_it_did_not_create_is_never_unregistered(self):
+        child, parent = run.private_child(self.work)
+        # Registered by someone else at the very path the script would use.
+        self.git("worktree", "add", "-q", "--detach", str(child / "combined"), self.base)
+        run.remove_private(child, parent)
+        self.assertIn(str(child / "combined"), self.registered(), "its registration was not this run's to remove")
+        self.assertIn(str(self.other), self.registered())
+
+    def test_the_script_never_asks_git_to_prune(self):
+        source = (HERE / "run.py").read_text()
+        self.assertNotIn('"prune"', source)
+        self.assertIn("gc.auto=0", " ".join(run.NO_HOUSEKEEPING))
+
+
 class Evidence(unittest.TestCase):
     def test_local_paths_are_scrubbed(self):
         private = Path("/somewhere/council-t503-run-abc")

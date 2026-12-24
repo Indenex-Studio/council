@@ -15,7 +15,13 @@ npm, and the four pinned commits reachable from `origin` or already in the local
 **The runner deletes only what it created.** Each run makes its own new private folder, inside
 `--work` if given and otherwise in the system temporary folder, and removes that folder alone when it
 ends, whether it passed or failed. `--work`, `--target` and everything else in them are never emptied
-or removed, and a `--work` that is a symbolic link is refused. `test_run.py` checks this:
+or removed, and a `--work` that is a symbolic link is refused.
+
+**It never runs `git worktree prune`,** and it switches git's automatic housekeeping off for its own
+commands. It unregisters only the worktree it created in this run, by its path. Another checkout's
+registration stays, also when that checkout's folder is away, as on a drive that is not mounted. If
+git cannot unregister the run's own worktree, the script says so and cleans up nothing else.
+`test_run.py` checks all of this, the worktree part in a synthetic repository:
 
     python3 -B -m unittest discover -s scripts/verification/cloud-recovery-integration -p "test_*.py"
 
@@ -35,7 +41,8 @@ All sets are on base `c45a010d`.
 | `refresh-4` | `3b7077bf` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `cdde184f` |
 | `refresh-5` | `c8274652` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `8541ed91` |
 | `refresh-5b` | `c8274652` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `8541ed91` |
-| `refresh-6` (default) | `87195ff9` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `90fed09c` |
+| `refresh-6` | `87195ff9` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `90fed09c` |
+| `refresh-7` (default) | `e6ff751a` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `019798e0` |
 
 T499 has the same tree in every set, and T498 up to `refresh-3b`; their later commits there are
 empty. In `refresh-4` T498 changes the disconnect record and its notices (`3b7077bf` has the same
@@ -120,7 +127,8 @@ rejection after the task's receipt keeps the lost turn's record) and
 the updated launch test `a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker`.
 
 `refresh-6` adds two more of T498's: `a_file_name_or_token_in_the_diagnostic_decides_neither_cause_nor_limit`
-and `a_loss_before_the_receipt_learns_the_task_the_same_turn_then_pins`, nine in all.
+and `a_loss_before_the_receipt_learns_the_task_the_same_turn_then_pins`, nine in all. `refresh-7`
+adds `quoted_values_decide_neither_cause_nor_limit`, ten in all.
 
 From `refresh-6` on, each set's evidence lists by name the combined tests and the named cases that
 the test output reports as run and passed, and a named step fails unless exactly its names passed.
@@ -224,6 +232,11 @@ those commands passed on that tree, within the limits above.
 
 What went wrong along the way, none of it retried silently:
 
+- **Every run up to `refresh-6` ended with `git worktree prune`,** which drops the registration of
+  any worktree whose folder is away, not only the run's own. A review reproduced that on an
+  unrelated offline worktree. In the container of the runs on record the repository had no other
+  worktree, but the runner was unsafe anywhere else. It is fixed as described at the top, and no
+  set was rerun with the old runner after the finding.
 - **An independent review of this harness failed, rightly, on three points.** The first runner
   removed the whole `--work` folder at the end, with anything else in it. In the restart test,
   ending the old monitor reset the reviewer's last-changed time, which gave it a fresh 45 minutes and

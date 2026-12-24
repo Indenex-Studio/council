@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 OVERLAY = HERE / "overlay"
 EVIDENCE = HERE / "evidence"
-DEFAULT_PINS = "refresh-6"
+DEFAULT_PINS = "refresh-7"
 TEST_FILE = "cloud_recovery_combined_tests.rs"
 FAKE_FILE = "fake_codex_cloud_recovery.sh"
 HOST_FILE = "src-tauri/src/projects/autopilot_failure_tests.rs"
@@ -58,8 +58,15 @@ class Failed(Exception):
 GIT_LOG = None  # set to the run's private log once there is one
 
 
-def git(*args, cwd=ROOT, env=None):
-    out = subprocess.run(["git", *args], cwd=cwd, env={**os.environ, **(env or {})}, capture_output=True, text=True)
+# Git's automatic housekeeping can drop the registrations of worktrees whose folders are away,
+# anybody's. No git command of this script may start it.
+NO_HOUSEKEEPING = ["-c", "gc.auto=0", "-c", "maintenance.auto=false"]
+# The worktrees this invocation created, and nothing else. Only these are ever unregistered.
+CREATED = set()
+
+
+def git(*args, cwd=None, env=None):
+    out = subprocess.run(["git", *NO_HOUSEKEEPING, *args], cwd=cwd or ROOT, env={**os.environ, **(env or {})}, capture_output=True, text=True)
     if out.returncode:
         # What git printed can hold paths, remote addresses and names. It goes to the private log
         # only: the evidence gets the subcommand and the exit code.
@@ -107,12 +114,27 @@ def remove_private(child, parent):
     if (child.parent != Path(parent) or not child.name.startswith("council-t503-run-")
             or os.path.islink(child) or not os.path.isdir(child)):
         raise Failed("refusing to remove a folder this run did not create")
-    tree = child / "combined"
-    if tree.is_dir() and not os.path.islink(tree):
-        subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT, capture_output=True)
+    # Unregister the worktrees this invocation created, each by its own path. Never `git worktree
+    # prune`: that drops every registration whose folder is away, such as another checkout on a
+    # drive that is not mounted.
+    left = []
+    for tree in sorted(t for t in CREATED if t.parent == child):
+        done = subprocess.run(["git", *NO_HOUSEKEEPING, "worktree", "remove", "--force", str(tree)], cwd=ROOT, capture_output=True)
+        if done.returncode:
+            left.append(tree.name)
+        CREATED.discard(tree)
     # rmtree removes links themselves and never follows them.
     shutil.rmtree(child)
-    subprocess.run(["git", "worktree", "prune"], cwd=ROOT, capture_output=True)
+    if left:
+        print(f"Note: git could not unregister this run's own worktree ({', '.join(left)}). Its folder is removed; "
+              "the stale registration is left for the repository's owner. Nothing else was cleaned up.", flush=True)
+
+
+def add_worktree(tree, commit):
+    """Create a worktree for this invocation and remember it as ours."""
+    tree = Path(tree)
+    git("worktree", "add", "-q", "--detach", str(tree), commit)
+    CREATED.add(tree)
 
 
 def sha256(path):
@@ -276,7 +298,7 @@ def execute(args, pins, pins_file, work):
         return f"4 pins on base {base[:12]}, {len(seen)} changed paths, none shared; {where}"
 
     def reconstruct():
-        git("worktree", "add", "-q", "--detach", str(tree), base)
+        add_worktree(tree, base)
         if git("rev-parse", "HEAD", cwd=tree) != base:
             raise Failed("the worktree is not at the pinned base")
         for pin in pins["pins"]:
