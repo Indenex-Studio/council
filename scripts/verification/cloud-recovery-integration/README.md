@@ -256,8 +256,14 @@ those commands passed on that tree, within the limits above.
 - `refresh-7` is the first run with the runner that never prunes worktrees: every
   step passed on tree `019798e0`, with nine combined tests, T498's ten named cases and T500's three,
   and each branch at its pin on `origin` when it ran.
-- `refresh-8` is the newest set: every step passed on tree `72e9d3d5`, with nine combined tests,
+- `refresh-8` every step passed on tree `72e9d3d5`, with nine combined tests,
   T498's twelve named cases and T500's three, and each branch at its pin on `origin` when it ran.
+- `refresh-9` is the newest set: every step passed on tree `2e9aab43`, with nine combined tests,
+  T498's twelve named cases and T500's three, the 26 named variants of T498's multiline test present
+  in its source, and each branch at its pin on `origin` when it ran. T498's later commit `7cf763c9`
+  changes no file, so it was not run separately.
+- A generated Python bytecode file was committed by mistake in one checkpoint (`952ee742`) and
+  removed in the next. The folder's `.gitignore` now keeps bytecode out.
 
 What went wrong along the way, none of it retried silently:
 
