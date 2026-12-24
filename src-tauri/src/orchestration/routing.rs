@@ -335,16 +335,16 @@ pub(super) fn select(
     if cloud {
         ensure!(
             input["effort"].is_null() && pin["effort"].is_null() && facts["effort"].is_null(),
-            "Cloud cannot enforce requested or inherited effort"
+            "Cloud cannot enforce requested or inherited effort: Codex cloud and Claude on the web choose their own. Start it again without effort only if the user accepts that"
         );
     }
     if cloud && provider == "claude" {
+        ensure!(facts["visual"] != true, crate::projects::placement::NO_WEB_GRAPHICS);
         // Layers and constraints already checked the destination. Only model,
         // effort and speed pins need enforcement by the web session itself.
         ensure!(
             !enabled
                 && !review
-                && facts["visual"] != true
                 && explicit.is_none()
                 && s.claude_model.is_empty()
                 && input["speed"] == "standard"
@@ -667,6 +667,16 @@ fn delegate_once(
             if fixed.is_some() && exhausted_window(&st.store, &account.id) {
                 last_error = Some(anyhow::anyhow!("{}: allowance exhausted or reserved", account.name));
                 continue;
+            }
+            // Claude on the web can't do graphical work, so the project's setting doesn't apply to
+            // it: cloud first places it (spawn_worker), on Codex cloud unless it needs this computer,
+            // and checks that route.
+            if provider == "claude" && fixed.is_some() && crate::projects::placement::web_graphics(st, project, args) {
+                let here = crate::projects::placement::local_only(args).is_some();
+                for k in ["model", "effort", "speed"] {
+                    ensure!(here || args.get(k).is_none(), "{} It would run on Codex cloud, which can't honor the {k} chosen here. Start it again without {k} only if the user accepts that", crate::projects::placement::NO_WEB_GRAPHICS);
+                }
+                return Ok(account.clone());
             }
             let mut opt = options.clone();
             let mut task = opt

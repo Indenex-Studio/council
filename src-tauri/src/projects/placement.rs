@@ -30,6 +30,15 @@ use serde_json::Value;
 /// Placement note when a coordinator asked for this computer and cloud first ran it in the cloud.
 pub const OVERRULED: &str = "a run on this computer was asked for, but nothing in it needs this computer (a GPU, desktop art software or local hardware), so it runs in the cloud. If the user must check something on their own computer, ask them to run it; Council never runs local tests or builds by itself";
 
+/// Why a graphical worker can't be a Claude web session.
+pub const NO_WEB_GRAPHICS: &str = "Claude on the web can't do graphical work: Council can't bring its pictures back for the user's sign-off.";
+
+/// Graphical work the project's "Claude workers run on the web" setting would send where it can't
+/// be done. Cloud first places it on Codex cloud instead. An explicit `cloud` is left as asked.
+pub fn web_graphics(st: &AppState, project: &Project, args: &Value) -> bool {
+    args["visual"] == true && args.get("cloud").is_none() && project.worker_tools.claude_cloud_default && st.settings().cloud_first
+}
+
 pub enum Placement {
     /// Run it as a Codex cloud task on this account. The note says what was dropped or changed
     /// to get it there (a model or Claude choice, local commits GitHub doesn't have), if anything.
@@ -129,7 +138,9 @@ fn decide(st: &AppState, project: &Project, args: &Value, task: &Value, delegate
         notes.push("its model, effort or speed choice was dropped, because cloud tasks can't honor it".to_string());
     }
     let claude_named = delegated.kind != BackendKind::Codex && (args.get("backend").is_some() || args.get("provider").is_some() || args.get("account").is_some());
-    if claude_named {
+    if claude_named && args["visual"] == true {
+        notes.push(format!("it runs on Codex, not the Claude account chosen for it. {NO_WEB_GRAPHICS}").trim_end_matches('.').to_string());
+    } else if claude_named {
         notes.push("it runs on Codex, not the Claude account chosen for it, because Claude cloud work can't be handed off by itself yet".to_string());
     }
     // The cloud task starts from the base on GitHub. Local commits GitHub doesn't have are not

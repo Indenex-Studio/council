@@ -19,7 +19,10 @@ and local hardware.
    user to run it themselves if something really has to be checked on their computer. Council
    never runs local tests or builds by itself.
 2. **The project's setting.** If the project runs the chosen backend's workers in the cloud by
-   default (Project → Settings), that still applies, unchanged.
+   default (Project → Settings), that still applies, unchanged. One exception: Claude Code on the
+   web can't do graphical work (`visual=true`), so with cloud first on that work goes to rule 3
+   and runs on Codex cloud. It is refused, not run here, when Codex cloud can't take it or the
+   request names a `model`, `effort` or `speed`, which no cloud task can honor.
 3. **Cloud first** (this setting). The work goes to a Codex cloud task. Only these keep it here,
    and each is logged with its reason:
    - **A local `task_kind`:** `gpu`, `art`, `artwork`, `hardware` or `desktop` (not `local`).
