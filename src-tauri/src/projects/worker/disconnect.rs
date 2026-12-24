@@ -27,10 +27,18 @@ impl Lost {
     }
 }
 
-/// The words of one prompt. A CLI can echo its argument, whole, cut short
-/// or reshaped, so a statement made of words the prompt also uses is never
-/// read as the launcher's own.
-pub(super) struct Echo(std::collections::BTreeSet<String>);
+/// The words of one prompt, in order. A CLI can echo its argument, so a
+/// line that repeats the prompt is never read as the launcher's own
+/// statement. Sharing a word with the prompt is not repeating it.
+pub(super) struct Echo {
+    words: Vec<String>,
+    /// For each word, whether it is the last of its prompt line.
+    ends_line: Vec<bool>,
+}
+
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase)
+}
 
 /// What a recognized launcher statement is about.
 #[derive(Clone, Copy, PartialEq)]
@@ -80,21 +88,29 @@ struct Statement {
     limit: Option<u32>,
     /// The line is the statement and nothing else.
     whole: bool,
+    /// The words of whatever follows it, only to tell an echo from a statement.
+    then: Vec<String>,
 }
 
 impl Statement {
     /// A line is a statement only in this exact form, from its first character:
     ///
-    /// `[error: ]<statement>[ (limit N)][<end> | <space or . , ; :> anything]`
+    /// `[error: ]<statement>[ (limit N)][. , ; :]*[<end> | <space> anything]`
     ///
     /// with single ASCII spaces, in any letter case, N from 1 to 9999 as
-    /// written. The statement and the limit are read from that fixed
-    /// beginning only. What follows it is never read, whatever it is: it
-    /// cannot add a cause or a number, and no quoting, delimiter or script
-    /// in it matters. A line that does not begin like this is unknown.
+    /// written. The statement must end as a statement does: at the end of
+    /// the line or before a space, with at most sentence punctuation in
+    /// between. `reconnecting... 2/5` and `unauthorized: x` end that way,
+    /// `reconnecting.json` and `unauthorized:x` do not. The statement and
+    /// the limit are read from that fixed beginning only. What follows it
+    /// is never read for a cause or a number, whatever it is, so no quoting,
+    /// delimiter or script in it matters. A line that does not begin like
+    /// this is unknown.
     fn read(line: &str) -> Option<Self> {
-        const AFTER: [char; 6] = [' ', '\t', '.', ',', ';', ':'];
-        let ended = |rest: &str| rest.is_empty() || rest.starts_with(AFTER);
+        let ended = |rest: &str| {
+            let after = rest.trim_start_matches(['.', ',', ';', ':']);
+            after.is_empty() || after.starts_with([' ', '\t'])
+        };
         let line = line.to_ascii_lowercase();
         let said = line.strip_prefix("error: ").unwrap_or(&line);
         let (words, kind) = *STATEMENTS.iter().find(|(words, _)| said.strip_prefix(words).is_some_and(ended))?;
@@ -109,18 +125,40 @@ impl Statement {
                 rest = after;
             }
         }
-        Some(Self { kind, words, limit, whole: rest.is_empty() || rest == "." })
+        Some(Self { kind, words, limit, whole: rest.is_empty() || rest == ".", then: self::words(&said[words.len()..]).collect() })
     }
 }
 
 impl Echo {
     pub(super) fn new(prompt: &str) -> Self {
-        Self(prompt.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect())
+        let (mut all, mut ends_line) = (vec![], vec![]);
+        for line in prompt.split(['\n', '\r']) {
+            all.extend(words(line));
+            ends_line.resize(all.len(), false);
+            if let Some(last) = ends_line.last_mut() { *last = true; }
+        }
+        Self { words: all, ends_line }
     }
 
-    // A word of the prompt, or the start of one where an echo was cut off.
-    fn holds(&self, word: &str) -> bool {
-        self.0.range::<str, _>((std::ops::Bound::Included(word), std::ops::Bound::Unbounded)).next().is_some_and(|w| w.starts_with(word))
+    /// Whether a line that reads as a statement is the prompt coming back.
+    /// It is when the prompt holds the statement word for word and the line
+    /// then goes on as the prompt does, word for word, until the line ends
+    /// (an echo may be cut short) or that line of the prompt ends (the
+    /// launcher may resume after its echo). A prompt that merely uses some
+    /// of the same words, or the statement in a sentence that this line
+    /// does not follow, does not make it an echo.
+    fn repeats(&self, statement: &Statement) -> bool {
+        let said: Vec<String> = words(statement.words).collect();
+        (0..self.words.len().saturating_sub(said.len() - 1)).filter(|&at| self.words[at..at + said.len()] == said[..]).any(|at| {
+            // Follow the prompt from the statement on, for as long as the line has words.
+            let mut at = at + said.len();
+            for next in &statement.then {
+                if self.ends_line[at - 1] { return true; }
+                if self.words.get(at) != Some(next) { return false; }
+                at += 1;
+            }
+            true
+        })
     }
 
     /// Read what the launcher printed. Lines are taken in order while each
@@ -134,15 +172,14 @@ impl Echo {
         let mut read = Diagnostic::default();
         for line in text.split(['\n', '\r']).map(|l| l.trim_matches([' ', '\t'])).filter(|l| !l.is_empty()) {
             let Some(statement) = Statement::read(line) else { break };
-            // Words the prompt also uses prove nothing, here or further on.
-            if statement.words.split([' ', '-']).any(|word| self.holds(word)) { break; }
+            // An echo proves nothing, and nothing after it is the launcher's for certain.
+            if self.repeats(&statement) { break; }
             match statement.kind {
                 Kind::Stream => read.stream = true,
                 Kind::SignIn => read.sign_in = true,
                 Kind::Capacity => {
                     read.capacity = true;
-                    let echoed = |n: u32| self.holds("limit") || self.holds(&n.to_string());
-                    read.limit = read.limit.or(statement.limit.filter(|&n| !echoed(n)));
+                    read.limit = read.limit.or(statement.limit);
                 }
             }
             if !statement.whole { break; }

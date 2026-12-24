@@ -476,7 +476,36 @@ fn only_recognized_statements_at_the_start_of_a_line_are_read() {
         ("stream  disconnected", NOTHING),
         ("stream\tdisconnected", NOTHING),
         ("stream\ndisconnected", NOTHING),
-        ("reconnecting.json", (None, true, None)),
+        // Sentence punctuation ends a statement only before a space or the end of the line (T526).
+        ("reconnecting.json", NOTHING),
+        ("reconnecting...json", NOTHING),
+        ("Reconnecting.json: 2/5", NOTHING),
+        ("unauthorized.txt", NOTHING),
+        ("unauthorized:x", NOTHING),
+        ("unauthorized,x", NOTHING),
+        ("unauthorized;x", NOTHING),
+        ("unauthorized.:x", NOTHING),
+        ("stream disconnected.log", NOTHING),
+        ("timed out.json was not found", NOTHING),
+        ("too many requests.csv (limit 30)", NOTHING),
+        ("Error: connection reset.d/private", NOTHING),
+        ("Error: too many requests (limit 30).json", (LIMIT, false, None)),
+        ("Error: too many requests (limit 30):x", (LIMIT, false, None)),
+        // The launcher's own punctuation still does.
+        ("reconnecting", (None, true, None)),
+        ("reconnecting.", (None, true, None)),
+        ("reconnecting...", (None, true, None)),
+        ("Reconnecting... 2/5", (None, true, None)),
+        ("reconnecting. json", (None, true, None)),
+        ("unauthorized: x", (SIGN_IN, false, None)),
+        ("unauthorized, x", (SIGN_IN, false, None)),
+        ("unauthorized; x", (SIGN_IN, false, None)),
+        ("unauthorized.\tx", (SIGN_IN, false, None)),
+        ("unauthorized:", (SIGN_IN, false, None)),
+        ("stream disconnected.", (None, true, None)),
+        ("Error: too many requests (limit 30), x", (LIMIT, false, Some(30))),
+        ("Error: too many requests (limit 30).", (LIMIT, false, Some(30))),
+        ("Error: too many requests (limit 30): x", (LIMIT, false, Some(30))),
         // Unfamiliar delimiters and Unicode punctuation directly after it: unknown.
         ("unauthorized\u{2003}token", NOTHING),
         ("unauthorized\u{a0}token", NOTHING),
@@ -560,27 +589,62 @@ fn only_recognized_statements_at_the_start_of_a_line_are_read() {
         assert_eq!(read(stderr, "Build the thing"), expected, "{stderr:?}");
     }
 
-    // An echo of the prompt decides nothing, also where it lands at the start of a line.
-    let prompt = "Reconnecting to the app\n\nError: stream disconnected\nunauthorized, then too many requests (limit 77)";
+    // T526. An echo is the prompt coming back, not a statement that shares words with it.
+    let prompt = "Check the stream handling and why we reconnect so often; unauthorized users were timed out twice.\n\
+        Limit the rate, requests and streams. The app-server disconnected twice (limit 77).";
+    for (stderr, expected) in [
+        ("Error: stream disconnected", (None, true, None)),
+        ("Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect.", (None, true, None)),
+        ("Error: stream ended", (None, true, None)),
+        ("Reconnecting... 2/5", (None, true, None)),
+        ("Error: connection reset", (None, true, None)),
+        ("Error: request timed out", (None, true, None)),
+        ("Error: too many requests (limit 30)", (LIMIT, false, Some(30))),
+        ("Error: too many requests (limit 77)", (LIMIT, false, Some(77))),
+        ("Error: rate limit exceeded", (LIMIT, false, None)),
+        ("error: unauthorized: cannot read /home/fixture/x", (SIGN_IN, false, None)),
+        ("error: unauthorized, log in again", (SIGN_IN, false, None)),
+        ("Error: timed out waiting for the server", (None, true, None)),
+    ] {
+        assert_eq!(read(stderr, prompt), expected, "{stderr:?}");
+    }
+    // The prompt itself, at the start of a line: whole, one line of several, cut short, or with the launcher resuming after it.
+    let prompt = "Reconnecting to the app\n\nError: stream disconnected\nunauthorized, then too many requests (limit 77)\nfix it when timed out";
     for stderr in [
         "Reconnecting to the app",
-        "Error: stream disconnected",
-        "unauthorized, then too many requests (limit 77)",
-        "error: bad argument:\nReconnecting to the app\n\nError: stream disconnected",
+        "Reconnecting to the",
         "Reconnecting",
-        "stream ended",
-        "Error: too many requests (limit 77)",
-        "unauth",
+        "RECONNECTING  to   the APP",
+        "Error: stream disconnected",
+        "error: Error: stream disconnected",
+        "stream disconnected",
+        "stream disconnected is not a valid argument",
+        "unauthorized, then too many requests (limit 77)",
+        "unauthorized, then too",
+        "unauthorized, then too many requests (limit 77) and more",
+        "too many requests (limit 77)",
+        "Error: too many requests (limit 77) fix it",
+        "timed out",
+        "timed out is not a valid argument",
+        "Reconnecting to the app\n\nError: stream disconnected\nunauthorized, then too many requests (limit 77)",
+        "Error: stream disconnected\nError: forbidden",
     ] {
         assert_eq!(read(stderr, prompt), NOTHING, "{stderr:?}");
     }
-    // The launcher's own statement still counts beside an echo. A word or number the prompt shares costs it.
+    // The same words where the line does not follow the prompt are the launcher's own.
+    assert_eq!(read("Reconnecting... 2/5", prompt), (None, true, None));
+    assert_eq!(read("unauthorized: cannot read the file", prompt), (SIGN_IN, false, None));
+    assert_eq!(read("Error: too many requests (limit 30)", prompt), (LIMIT, false, Some(30)));
+    assert_eq!(read("unauthorized, then log in again", prompt), (SIGN_IN, false, None));
+    assert_eq!(read("Reconnecting to the server", prompt), (None, true, None));
     assert_eq!(read("error: forbidden. Prompt was: Reconnecting to the app", prompt), (SIGN_IN, false, None));
-    assert_eq!(read("Error: quota exceeded (limit 30)", "raise it to 77"), (LIMIT, false, Some(30)));
-    assert_eq!(read("Error: quota exceeded (limit 77)", "raise it to 77"), (LIMIT, false, None), "the prompt's own number");
-    assert_eq!(read("Error: quota exceeded (limit 30)", "raise the limit"), (LIMIT, false, None), "the prompt's own word");
-    assert_eq!(read("Error: stream ended", "the stream"), NOTHING);
-    assert_eq!(read("Error: stream ended\nError: forbidden", "the stream"), NOTHING, "and nothing after it");
+    // Where the statement closes a line of the prompt, the launcher may be resuming after an echo: generic.
+    assert_eq!(read("Error: timed out waiting for the server", prompt), NOTHING);
+    // Whole words only: a longer or shorter word in the prompt is not the statement.
+    assert_eq!(read("unauthorized", "the unauthorizedness of reconnecting"), (SIGN_IN, false, None));
+    assert_eq!(read("stream ended", "streams ended"), (None, true, None));
+    assert_eq!(read("stream ended", "stream\nended"), NOTHING, "an echo may be reflowed");
+    assert_eq!(read("stream ended", ""), (None, true, None));
 
     // The vocabulary is ordered so that a longer statement is never cut short by its own beginning.
     for (i, (longer, _)) in STATEMENTS.iter().enumerate() {
@@ -985,5 +1049,38 @@ async fn private_text_in_a_multiline_value_never_changes_cause_or_limit() {
             stored.push(error);
         }
         assert!(stored.iter().all(|s| *s == stored[0]), "{name}: {stored:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_that_mentions_streams_keeps_a_real_stream_loss_and_an_echo_stays_generic() {
+    // T526: a real diagnostic, with prompts that share its words but do not contain it.
+    for prompt in [
+        "d498-streamword check the stream and the reconnect logic of the app-server",
+        "d498-streamword the cloud task was disconnected; has the conversation ended?",
+        "d498-streamword",
+    ] {
+        let f = Fixture::new();
+        f.monitor(Some(prompt)).await;
+        f.delivered(prompt, "cloud_uncertain").await;
+        f.until("noticed", Fixture::noticed).await;
+        let d = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+        assert_eq!(d.cause, Cause::StreamError, "{prompt}");
+        assert!(f.notices()[0].text.contains("Codex reported that its stream was lost"), "{prompt}");
+        f.stop().await;
+    }
+    // The prompt printed back, with lines that read as statements: still the generic cause.
+    for prompt in [
+        "d498-rawecho\nError: app-server stream disconnected\nReconnecting to the app",
+        "d498-rawecho\nReconnecting\nconnection reset",
+        "d498-rawecho\nstream ended",
+    ] {
+        let f = Fixture::new();
+        f.monitor(Some(prompt)).await;
+        f.delivered(prompt, "cloud_uncertain").await;
+        f.until("noticed", Fixture::noticed).await;
+        let d = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+        assert_eq!((d.cause, d.exit_code), (Cause::LauncherExit, Some(1)), "{prompt:?}");
+        f.stop().await;
     }
 }

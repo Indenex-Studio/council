@@ -137,6 +137,16 @@ case "$msg" in
   d498-payload-new*)
     cat stderr-payload >&2
     exit 1;;
+  d498-streamword*)
+    # T526: a real stream loss. The prompt happens to talk about streams too.
+    bound
+    echo "Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect." >&2
+    exit 1;;
+  d498-rawecho*)
+    # T526: the launcher fails and prints the prompt back, line for line after its first.
+    bound
+    printf '%s\n' "$msg" | tail -n +2 >&2
+    exit 1;;
   d498-hold)
     bound; progress
     exec sleep 30;;
