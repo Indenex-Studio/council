@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 OVERLAY = HERE / "overlay"
 EVIDENCE = HERE / "evidence"
-DEFAULT_PINS = "refresh-9b"
+DEFAULT_PINS = "refresh-10"
 TEST_FILE = "cloud_recovery_combined_tests.rs"
 FAKE_FILE = "fake_codex_cloud_recovery.sh"
 HOST_FILE = "src-tauri/src/projects/autopilot_failure_tests.rs"
@@ -555,7 +555,7 @@ def named_lines(r):
     lines, passed = [], set()
     for s in r["steps"]:
         if s.get("named"):
-            lines += ["", f"{s['title']}, by name, from the lines of the test output:"]
+            lines += ["", f"{s['title']}. What the test output says about each test:"]
             lines += [f"- `{name.rsplit('::', 1)[-1]}`: {'**' + outcome + '**' if outcome != 'passed' else outcome}" for name, outcome in s["named"].items()]
             passed |= {name.rsplit("::", 1)[-1] for name, outcome in s["named"].items() if outcome == "passed"}
         elif s.get("ran_ok"):

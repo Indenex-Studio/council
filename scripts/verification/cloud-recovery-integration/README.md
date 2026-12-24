@@ -46,7 +46,8 @@ All sets are on base `c45a010d`.
 | `refresh-7` | `e6ff751a` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `019798e0` |
 | `refresh-8` | `ca90ddbb` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `72e9d3d5` |
 | `refresh-9` | `392e7534` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `2e9aab43` |
-| `refresh-9b` (default) | `392e7534` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `2e9aab43` |
+| `refresh-9b` | `392e7534` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `2e9aab43` |
+| `refresh-10` (default) | `7535fb81` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `061f9e6a` |
 
 T499 has the same tree in every set, and T498 up to `refresh-3b`; their later commits there are
 empty. In `refresh-4` T498 changes the disconnect record and its notices (`3b7077bf` has the same
@@ -147,6 +148,10 @@ brackets, a pipe, bare suffixes, the multiline forms, and the positive controls 
 launcher's own plain statement decides. The tree step fails unless each stands in that test's source
 in the combined tree; the named step then runs the test. The test has no branch that skips a
 variant, which was checked by reading it, not by the runner.
+
+`refresh-10` adds `a_prompt_that_mentions_streams_keeps_a_real_stream_loss_and_an_echo_stays_generic`
+by exact name, thirteen in all, and requires the row `reconnecting.json` in the source of the
+statement parser test `only_recognized_statements_at_the_start_of_a_line_are_read`.
 
 From `refresh-6` on, each set's evidence lists by name the combined tests and the named cases that
 the test output reports as run and passed, and a named step fails unless exactly its names passed.
@@ -299,6 +304,9 @@ those commands passed on that tree, within the limits above.
   T498's twelve named cases and T500's three, the 26 named variants of T498's multiline test present
   in its source, and each branch at its pin on `origin` when it ran. T498's later commit `7cf763c9`
   changes no file, so it was not run separately.
+- `refresh-9b` is the `refresh-9` tree recorded with the runner that reads each test's own output
+  line: every step passed, and each of the nine combined tests, T498's twelve named cases and
+  T500's three is listed as passed from its line.
 - A generated Python bytecode file was committed by mistake in one checkpoint (`952ee742`) and
   removed in the next. The folder's `.gitignore` now keeps bytecode out.
 
