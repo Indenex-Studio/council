@@ -69,5 +69,9 @@
         "projects::autopilot_failure_tests::"
       ]
     }
-  ]
+  ],
+  "skip_combined": [
+    "t503_loss_notice_is_written_once"
+  ],
+  "skip_reason": "T498 at this pin keeps no mark of its notice in the disconnect record, which this test reads. It applies from T498 41e120c on."
 }

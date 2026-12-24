@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 OVERLAY = HERE / "overlay"
 EVIDENCE = HERE / "evidence"
-DEFAULT_PINS = "refresh-3"
+DEFAULT_PINS = "refresh-4"
 TEST_FILE = "cloud_recovery_combined_tests.rs"
 FAKE_FILE = "fake_codex_cloud_recovery.sh"
 HOST_FILE = "src-tauri/src/projects/autopilot_failure_tests.rs"
@@ -337,6 +337,16 @@ def execute(args, pins, pins_file, work):
 
     def exact(names):
         def body():
+            # First ask the test executable which tests it has, so a name that is not in this tree
+            # is reported by name and never passes for another test.
+            listing = "cargo test --locked --lib -- --list"
+            code, output = run.command(listing, ["cargo", "test", "--locked", "--lib", "--", "--list"], crate, {"CARGO_TARGET_DIR": str(target)})
+            if code:
+                raise Failed(f"`{listing}` ended with exit code {code}")
+            have = {line[:-len(": test")] for line in output.splitlines() if line.endswith(": test")}
+            missing = [n for n in names if n not in have]
+            if missing:
+                raise Failed("not a test of this tree: " + ", ".join(missing))
             shown = "cargo test --locked --lib -- --exact " + " ".join(names)
             detail = run.cargo_tests(shown, ["test", "--locked", "--lib", "--", "--exact", *names], crate, target)
             if run.current["passed"] != len(names):

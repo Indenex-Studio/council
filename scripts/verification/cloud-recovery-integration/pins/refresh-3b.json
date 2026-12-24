@@ -1,0 +1,78 @@
+{
+  "name": "refresh-3b",
+  "notes": [
+    "The refresh-3 pins again, with one of T500's named cases under the name it has at this pin: dc45f9fa restored a_finished_claude_session_releases_its_slot_and_files. The refresh-3 run looked for the older name, found 2 of 3, and is kept as it was recorded.",
+    "T498 had moved on when this set was run; refresh-4 holds its newer commit."
+  ],
+  "base": "c45a010dda2375b9f3190a3978b3146677b08b1e",
+  "combined_tree": "e70a6e99738afb7da1977ad4c73e2c0224447323",
+  "pins": [
+    {
+      "task": 498,
+      "branch": "claude/council-t498-cloud-disconnect-diagnostics-and-transpo",
+      "commit": "f2c8ab2438c20d1824decb6c3193310529831cba",
+      "paths": [
+        "src-tauri/src/projects/worker.rs",
+        "src-tauri/src/projects/worker/disconnect.rs",
+        "src-tauri/src/projects/worker/disconnect/tests.rs",
+        "src-tauri/src/store/mod.rs",
+        "src-tauri/src/store/projects.rs",
+        "src-tauri/tests/fakes/fake_codex_cloud_disconnect.sh"
+      ],
+      "tests": [
+        "projects::worker::disconnect::",
+        "store::projects::tests::cloud_"
+      ]
+    },
+    {
+      "task": 499,
+      "branch": "claude/council-t499-codex-cloud-recovery-after-interrupted-r",
+      "commit": "6bd5e8c236109b66b561357369670c618b7ec2b2",
+      "paths": [
+        "src-tauri/src/projects/cloud.rs",
+        "src-tauri/src/projects/recovery.rs",
+        "src-tauri/src/projects/recovery/receipt.rs",
+        "src-tauri/src/projects/recovery/receipt/tests.rs"
+      ],
+      "tests": [
+        "projects::recovery::"
+      ]
+    },
+    {
+      "task": 500,
+      "branch": "claude/council-t500-prevent-stale-cloud-records-starving-unr",
+      "commit": "dc45f9fa7de61dacd3a2fce4ae165ab4d200c8e6",
+      "paths": [
+        "src-tauri/src/orchestration/dispatch.rs",
+        "src-tauri/src/orchestration/dispatch/capacity_tests.rs",
+        "src-tauri/src/projects/tests/cloud_autopilot_tests.rs"
+      ],
+      "tests": [
+        "orchestration::dispatch::",
+        "projects::tests::cloud_autopilot_tests::"
+      ],
+      "exact_tests": [
+        "projects::tests::cloud_autopilot_tests::a_finished_claude_session_releases_its_slot_and_files",
+        "projects::tests::cloud_autopilot_tests::a_claude_session_is_silent_only_after_its_branch_was_read",
+        "orchestration::dispatch::capacity_tests::an_unresolved_send_keeps_its_reservations_until_resolved"
+      ]
+    },
+    {
+      "task": 501,
+      "branch": "claude/council-t501-escalate-disconnected-reviewers-without",
+      "commit": "747ca186bfe77c8894a3fed560c9104d7148d52d",
+      "paths": [
+        "src-tauri/src/projects/autopilot.rs",
+        "src-tauri/src/projects/autopilot_failure_tests.rs"
+      ],
+      "tests": [
+        "projects::autopilot::tests::",
+        "projects::autopilot_failure_tests::"
+      ]
+    }
+  ],
+  "skip_combined": [
+    "t503_loss_notice_is_written_once"
+  ],
+  "skip_reason": "T498 at this pin keeps no mark of its notice in the disconnect record, which this test reads. It applies from T498 41e120c on."
+}

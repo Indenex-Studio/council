@@ -206,6 +206,8 @@ async fn t503_interrupted_turn_keeps_cause_receipt_and_reservation_across_restar
     f.monitor(DISCONNECT_FAKE, Some("d498-eof")).await;
     f.wait("the message to be uncertain", |f| f.find("d498-eof").is_some_and(|i| i.status.as_deref() == Some("cloud_uncertain"))).await;
     f.wait("the cause", |f| f.thread().cloud_monitor.is_some_and(|m| m.disconnect.is_some())).await;
+    // The record is compared across restarts below, so read it only once its notice is written.
+    settled(&f.st, &f.id).await;
     let row = f.row("d498-eof");
     let lost = f.thread();
     let m = lost.cloud_monitor.clone().unwrap();
@@ -301,6 +303,82 @@ async fn t503_interrupted_turn_keeps_cause_receipt_and_reservation_across_restar
     assert_eq!(receipts(&st2, &f.id), kept, "the receipt stays in the timeline");
     stop_monitor(&st2, &f.id).await;
     assert!(!is_running(&st2, &f.id).await);
+}
+
+/// The loss is announced once, however Council comes back: T499's restart summary and recovery
+/// monitor, then a monitor the user restores. The record itself remembers its notice (T498 from
+/// 41e120c on), which the control at the end shows by clearing that mark in the saved record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t503_loss_notice_is_written_once_across_recovery_restarts() {
+    let f = Cloud::new();
+    let notices = |st: &AppState| st.store.items(&f.id, None).unwrap().into_iter()
+        .filter(|i| i.text.starts_with("No live cloud stream")).collect::<Vec<_>>();
+    f.monitor(DISCONNECT_FAKE, Some("d498-eof")).await;
+    f.wait("the message to be uncertain", |f| f.find("d498-eof").is_some_and(|i| i.status.as_deref() == Some("cloud_uncertain"))).await;
+    settled(&f.st, &f.id).await;
+    let cause = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+    let first = notices(&f.st);
+    assert_eq!(first.len(), 1, "one notice for the loss");
+    assert_eq!(first[0].data, Some(json!({"disconnect": cause})), "it carries the record");
+    assert_eq!(serde_json::to_value(&cause).unwrap()["noticed"], json!(true), "the record remembers its notice");
+    assert!(!first[0].text.contains("d498-eof") && !first[0].text.contains("cloud-thread-1"), "{}", first[0].text);
+
+    // Restart one: T499 keeps the receipt and claims the worker, then that process dies too.
+    let st1 = f.restart(1);
+    stop_monitor(&f.st, &f.id).await;
+    st1.store.mark_threads_interrupted().unwrap();
+    let (report, results) = mpsc::unbounded_channel::<Thread>();
+    let summary = recovery::notify(st1.clone(), st1.sink(), results);
+    let t1 = st1.store.thread(&f.id).unwrap();
+    st1.store.begin_codex_recovery(&t1, crate::store::now_ms() - 60_000).unwrap();
+    drop((report, summary));
+    assert_eq!(notices(&st1), first);
+
+    // Restart two: the recovery monitor runs on the saved record and retires the expired hold.
+    let path = f.dir.path().join("restart-2.sqlite");
+    st1.store.snapshot_to(&path).unwrap();
+    let st2 = f.reopen(&path);
+    st2.store.mark_threads_interrupted().unwrap();
+    let (report, results) = mpsc::unbounded_channel();
+    let summary = recovery::notify(st2.clone(), st2.sink(), results);
+    let target = st2.store.thread(&f.id).unwrap();
+    spawn_bound_cloud(st2.clone(), st2.sink(), &target, f.launch(&st2, RECOVERY_FAKE), None, CloudStart::Recovery(report)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), summary).await.expect("the restart summary");
+    assert_eq!(st2.store.thread(&f.id).unwrap().status, "stopped");
+    assert_eq!(notices(&st2), first, "the recovery monitor repeats nothing");
+
+    // The user restores the monitor, twice. The loss is the same one.
+    let restore = || async {
+        let t = st2.store.thread(&f.id).unwrap();
+        spawn_cloud(st2.clone(), st2.sink(), f.id.clone(), t.generation, f.launch(&st2, RECOVERY_FAKE), None, false).await.unwrap();
+        until("the restored monitor", LIMIT, || (st2.store.thread(&f.id).unwrap().status == "working").then_some(())).await;
+        settled(&st2, &f.id).await;
+        stop_monitor(&st2, &f.id).await;
+    };
+    for _ in 0..2 {
+        restore().await;
+        assert_eq!(notices(&st2), first, "a restored monitor repeats nothing");
+    }
+    assert_eq!(st2.store.thread(&f.id).unwrap().cloud_monitor.unwrap().disconnect, Some(cause.clone()));
+    assert!(calls(&f.cwd()).is_empty(), "something was sent: {:?}", calls(&f.cwd()));
+
+    // Control: it is the mark in the record that holds the notice back. Without it, as when
+    // Council closed between storing the record and writing the notice, a restore writes it, once.
+    let raw: String = st2.store.conn().query_row("SELECT cloud_monitor FROM threads WHERE id=?1", [&f.id], |r| r.get(0)).unwrap();
+    let mut m: Value = serde_json::from_str(&raw).unwrap();
+    m["disconnect"].as_object_mut().unwrap().remove("noticed");
+    st2.store.conn().execute("UPDATE threads SET cloud_monitor=?2 WHERE id=?1", rusqlite::params![f.id, m.to_string()]).unwrap();
+    for _ in 0..2 {
+        st2.store.conn().execute("UPDATE threads SET status='stopped' WHERE id=?1", [&f.id]).unwrap();
+        let t = st2.store.thread(&f.id).unwrap();
+        spawn_cloud(st2.clone(), st2.sink(), f.id.clone(), t.generation, f.launch(&st2, RECOVERY_FAKE), None, false).await.unwrap();
+        until("the late notice", LIMIT, || (notices(&st2).len() == 2).then_some(())).await;
+        settled(&st2, &f.id).await;
+        stop_monitor(&st2, &f.id).await;
+    }
+    let all = notices(&st2);
+    assert_eq!(all.len(), 2, "the late notice is written once");
+    assert_eq!(all[1].data, Some(json!({"disconnect": cause})));
 }
 
 /// The other ending: the stream is reported lost, and the same turn completes on it after all.
