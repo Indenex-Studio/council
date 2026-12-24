@@ -197,6 +197,28 @@ class OtherWorktrees(unittest.TestCase):
         self.assertIn(str(child / "combined"), self.registered(), "its registration was not this run's to remove")
         self.assertIn(str(self.other), self.registered())
 
+    def test_when_its_own_worktree_cannot_be_unregistered_nothing_else_is_cleaned_up(self):
+        import contextlib, io
+        made = {}
+        def execute(args, pins, pins_file, work):
+            run.add_worktree(work / "combined", self.base)
+            # Git refuses to remove a locked worktree, also with --force given once.
+            self.git("worktree", "lock", str(work / "combined"))
+            made["tree"] = str(work / "combined")
+            return 0
+        run.execute = execute
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(run.main(), 0)
+        now = self.registered()
+        self.assertIn(made["tree"], now, "git did unregister it, so this test shows nothing")
+        self.assertIn("could not unregister this run's own worktree", said.getvalue())
+        self.assertNotIn(str(self.tmp), said.getvalue(), "the note names no local path")
+        self.assertFalse(Path(made["tree"]).parent.exists(), "the run's private folder is removed all the same")
+        self.assertEqual(run.CREATED, set(), "and it is not tried again")
+        self.assertIn(str(self.other), now, "the unrelated registration is gone")
+        self.assertEqual(snapshot(self.work), self.before)
+
     def test_the_script_never_asks_git_to_prune(self):
         source = (HERE / "run.py").read_text()
         self.assertNotIn('"prune"', source)
