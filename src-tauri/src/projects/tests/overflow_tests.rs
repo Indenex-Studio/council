@@ -336,7 +336,7 @@ async fn graphical_work_runs_on_codex_cloud_when_claude_workers_run_on_the_web()
         s.max_workers = 8;
     }
     for args in [
-        json!({"title": "Reply times", "task": "Do the thing. Show the time on replies.", "visual": true, "backend": "claude", "account": "Claude"}),
+        json!({"title": "Reply times", "task": "Do the thing. Show the time on replies.", "visual": true, "backend": "claude", "account": "Claude", "speed": "standard"}),
         json!({"title": "Menu", "task": "Do the thing. Restyle the menu.", "visual": true}),
     ] {
         let (t, row) = spawn(&st, &p, args.clone()).await;
@@ -364,8 +364,11 @@ async fn graphical_work_runs_on_codex_cloud_when_claude_workers_run_on_the_web()
         v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         v
     };
-    let e = refused(base(json!({"effort": "medium"}))).await;
-    assert!(e.contains("can't honor the effort"), "{e}");
+    // Asking for this computer doesn't get around it.
+    for extra in [json!({"effort": "medium"}), json!({"effort": "medium", "cloud": false})] {
+        let e = refused(base(extra)).await;
+        assert!(e.contains("can't honor the effort"), "{e}");
+    }
     // Work that needs this computer still runs here.
     let (t, row) = spawn(&st, &p, base(json!({"title": "Hero", "task": "Do the thing. Sculpt it in Blender."}))).await;
     assert!(row["placement"].as_str().unwrap().starts_with("local: it uses artwork"), "{row}");
@@ -380,8 +383,10 @@ async fn graphical_work_runs_on_codex_cloud_when_claude_workers_run_on_the_web()
     for a in st.store.accounts().unwrap().into_iter().filter(|a| a.kind == BackendKind::Codex) {
         st.store.remove_account(&a.id).unwrap();
     }
-    let e = refused(base(json!({}))).await;
-    assert!(e.contains("can't run on Codex cloud either"), "{e}");
+    for extra in [json!({}), json!({"cloud": false})] {
+        let e = refused(base(extra)).await;
+        assert!(e.contains("can't run on Codex cloud either"), "{e}");
+    }
     assert_eq!(st.store.threads(Some(&p.id)).unwrap().len(), before);
     assert_eq!(launches(&d), 2);
 }

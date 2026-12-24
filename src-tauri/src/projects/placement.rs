@@ -34,9 +34,10 @@ pub const OVERRULED: &str = "a run on this computer was asked for, but nothing i
 pub const NO_WEB_GRAPHICS: &str = "Claude on the web can't do graphical work: Council can't bring its pictures back for the user's sign-off.";
 
 /// Graphical work the project's "Claude workers run on the web" setting would send where it can't
-/// be done. Cloud first places it on Codex cloud instead. An explicit `cloud` is left as asked.
+/// be done. Cloud first places it on Codex cloud instead, also when the request says `cloud=false`,
+/// which cloud first overrules. An explicit `cloud=true` is left as asked.
 pub fn web_graphics(st: &AppState, project: &Project, args: &Value) -> bool {
-    args["visual"] == true && args.get("cloud").is_none() && project.worker_tools.claude_cloud_default && st.settings().cloud_first
+    args["visual"] == true && args["cloud"] != true && project.worker_tools.claude_cloud_default && st.settings().cloud_first
 }
 
 pub enum Placement {

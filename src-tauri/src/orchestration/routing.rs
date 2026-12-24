@@ -674,7 +674,7 @@ fn delegate_once(
             if provider == "claude" && fixed.is_some() && crate::projects::placement::web_graphics(st, project, args) {
                 let here = crate::projects::placement::local_only(args).is_some();
                 for k in ["model", "effort", "speed"] {
-                    ensure!(here || args.get(k).is_none(), "{} It would run on Codex cloud, which can't honor the {k} chosen here. Start it again without {k} only if the user accepts that", crate::projects::placement::NO_WEB_GRAPHICS);
+                    ensure!(here || args.get(k).is_none() || (k == "speed" && args[k] == "standard"), "{} It would run on Codex cloud, which can't honor the {k} chosen here. Start it again without {k} only if the user accepts that", crate::projects::placement::NO_WEB_GRAPHICS);
                 }
                 return Ok(account.clone());
             }
