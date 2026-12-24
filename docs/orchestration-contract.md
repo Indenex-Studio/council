@@ -108,6 +108,16 @@ The [Claude adapter](../src-tauri/src/backends/claude_cloud.rs) launches with `-
 
 Council records the reported identity even on a mismatch. A different exact ID or a conflicting reported effort raises an error. Legacy Claude aliases `opus`, `sonnet` and `haiku`, including their `[1m]` forms, can resolve to an ID in the same family. No such resolution establishes subscription coverage.
 
+### Standard Opus
+
+A generic Claude `opus` choice means Opus 5.6. Council requests it as the exact ID `claude-opus-5-6` (`opus[1m]` as `claude-opus-5-6[1m]`), in any letter case, so the request, the stored thread model and the run evidence all name the version. [`standard_model`](../src-tauri/src/orchestration/mod.rs) is the only place that knows the ID.
+
+- **Where it applies.** The *Claude model* setting is read at every local launch and stays as typed in Settings. A model given for a new worker (the app, MCP `spawn_worker`) or for a switch is stored on the thread as the exact ID.
+- **What stays.** An exact ID, including an older Opus such as `claude-opus-5-5`, is passed on unchanged. So are `sonnet`, `haiku`, `opusplan` and every Codex model. With no model chosen, Council passes no `--model` and the CLI keeps its own default. Effort, permissions and tools are untouched. A thread that already started with `opus` stored keeps that request and its history: the CLI resolves it as before.
+- **Availability.** Resolving the name proves nothing about an account. A new explicit choice still needs `claude-opus-5-6` confirmed for that account, and a denial or a paid flag on that ID stops the generic choice too. Council never starts another model in its place. If the CLI reports a different model than `claude-opus-5-6`, the run fails with the mismatch. The same ID with or without `[1m]` is the same model.
+- **Claude web.** The web session chooses its own model. Council sends none and still refuses a web launch while a Claude model is set or requested.
+- **Subagents.** Council's Claude launches offer no subagent tool (`Task`/`Agent` are not in `--tools`), so there is no subagent model to set.
+
 ### Cloud status and recovery
 
 - **Claude** returns `cloud_pending` after a verified launch receipt. A message acknowledgement establishes acceptance only. Restart or a delivery refresh can check GitHub. A non-null `read_worker.cloud_delivery.verified_head` identifies a pushed commit ahead of the pinned launch base. It may be a checkpoint. Check [Claude Code on the web](https://claude.ai/code) for replies, prompts, completion and stopping the session.

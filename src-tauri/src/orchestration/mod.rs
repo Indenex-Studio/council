@@ -107,6 +107,39 @@ pub fn model_id(m: &str) -> Result<()> {
     Ok(())
 }
 
+/// The exact model Council launches for Claude's generic `opus` choice.
+pub const STANDARD_OPUS: &str = "claude-opus-5-6";
+
+/// The exact ID for a generic Claude `opus` choice (any letter case, keeping a `[1m]` suffix),
+/// or None for everything else: exact IDs, older Opus pins and other families stay as given.
+/// This names the request only. It never establishes that an account can use the model.
+pub fn standard_model(model: &str) -> Option<String> {
+    let lower = model.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "opus" => Some(STANDARD_OPUS.into()),
+        "opus[1m]" => Some(format!("{STANDARD_OPUS}[1m]")),
+        _ => None,
+    }
+}
+
+/// `standard_model` for a model chosen for `kind`. Only Claude has a generic Opus.
+pub fn standard_for(kind: BackendKind, model: Option<String>) -> Option<String> {
+    match (kind, model) {
+        (BackendKind::Claude, Some(m)) => Some(standard_model(&m).unwrap_or(m)),
+        (_, m) => m,
+    }
+}
+
+/// A `spawn_worker` request with a generic `opus` model named exactly, unless it asks for Codex.
+pub fn standard_request(args: &Value) -> Value {
+    let mut out = args.clone();
+    let codex = [&args["backend"], &args["provider"]].iter().any(|v| *v == "codex");
+    if let (false, Some(id)) = (codex, args["model"].as_str().and_then(standard_model)) {
+        out["model"] = json!(id);
+    }
+    out
+}
+
 fn validate(v: &Value, provider: Option<&str>) -> Result<()> {
     for (k, x) in v.as_object().context("Expected a policy object")? {
         match k.as_str() {
@@ -234,7 +267,9 @@ fn legacy_choice(
         BackendKind::Claude => &s.claude_model,
         BackendKind::Codex => &s.codex_model,
     };
-    let mut model = (!legacy.is_empty()).then(|| legacy.clone());
+    // The settings default is a generic choice, not a stored pin: `opus` names the standard Opus
+    // at every launch. An explicit thread model below is kept exactly as stored.
+    let mut model = standard_for(kind, (!legacy.is_empty()).then(|| legacy.clone()));
     let mut scoped_model = false;
     let mut effort = None;
     let mut pin = None;

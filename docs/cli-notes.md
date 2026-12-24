@@ -135,7 +135,7 @@ Re-verify whenever either CLI updates: `claude --version`, `codex --version`, an
 | MCP | `--mcp-config <json-or-file>` + `--strict-mcp-config` | Only Council's MCP server. |
 | Ignore user settings | `--setting-sources ""` | No user hooks/plugins/permissions leak in. |
 | System prompt | `--append-system-prompt <text>` | Coordinator template, project instructions. |
-| Model | `--model <alias-or-id>` | Aliases: `fable`, `opus`, `sonnet`. |
+| Model | `--model <alias-or-id>` | Aliases: `fable`, `opus`, `sonnet`. Council passes a generic `opus` choice as the exact ID `claude-opus-5-6` (below). |
 | Effort | `--effort low\|medium\|high\|xhigh\|max` | Optional per seat. |
 | Sign-in check | `claude auth status --json` | `loggedIn`, `authMethod`, `loginExpiresAt`, `configDirectory`. Exit 0 either way: read `loggedIn`. |
 | Version | `claude --version` | `2.1.351 (Claude Code)` |

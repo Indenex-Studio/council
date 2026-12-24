@@ -70,6 +70,14 @@ elif "--resume" in args:
     for line in sys.stdin:
         send(type="system", subtype="init", session_id="legacy-session", model="sonnet")
         send(type="result", subtype="success", result="resumed")
+elif args[args.index("--model") + 1] == "claude-opus-5-6":
+    # A generic opus request arrives as the exact standard ID, with the requested effort.
+    assert "opus" not in args and args.count("--model") == 1
+    assert args[args.index("--effort") + 1] == "high"
+    assert args[args.index("--permission-mode") + 1] == "default"
+    for line in sys.stdin:
+        send(type="system", subtype="init", session_id="opus-session", model="claude-opus-5-6")
+        send(type="result", subtype="success", result="done", usage={"input_tokens": 5})
 else:
     assert args[args.index("--model") + 1] == "fixture-claude"
     assert args[args.index("--effort") + 1] == "medium"

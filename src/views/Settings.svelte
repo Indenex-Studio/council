@@ -359,8 +359,8 @@
       <input id="cp" type="text" placeholder="Empty = find claude on PATH" bind:value={draft.claude_path} />
       <label for="xp">Codex path</label>
       <input id="xp" type="text" placeholder="Empty = find codex on PATH" bind:value={draft.codex_path} />
-      <label for="cm">Claude model</label>
-      <input id="cm" type="text" placeholder="Empty = Claude Code’s default (e.g. opus, sonnet)" bind:value={draft.claude_model} />
+      <label for="cm">Claude model{#if /^\s*opus(\[1m\])?\s*$/i.test(draft.claude_model)}<span class="small muted block">opus starts Opus 5.6 (claude-opus-5-6). Enter an exact ID to keep another version.</span>{/if}</label>
+      <input id="cm" type="text" placeholder="Empty = Claude Code’s default (e.g. opus, claude-opus-5-5, sonnet)" bind:value={draft.claude_model} />
       <label for="xm">Codex model</label>
       <input id="xm" type="text" placeholder="Empty = Codex’s default" bind:value={draft.codex_model} />
     </div>

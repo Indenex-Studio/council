@@ -393,7 +393,10 @@ pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
         {
             bail!("{provider} reported a different effort than requested")
         }
-        if mismatch && !resolved_alias {
+        // The `[1m]` suffix asks for a context size. The CLI may report the same exact ID
+        // with or without it, which is not another model.
+        let same_id = provider == "claude" && alias.trim_end_matches("[1m]") == m.trim_end_matches("[1m]");
+        if mismatch && !resolved_alias && !same_id {
             bail!("{provider} reported a different model than requested")
         }
     }

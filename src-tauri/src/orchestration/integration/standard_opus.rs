@@ -1,0 +1,297 @@
+//! A generic Claude `opus` choice names the standard Opus exactly, from the selection through
+//! to the CLI arguments. Nothing here makes the model available on an account.
+use super::*;
+use crate::backends::{claude, LaunchSpec};
+
+const OPUS: &str = STANDARD_OPUS;
+
+fn with_claude_model(st: &AppState, model: &str) {
+    st.settings.write().unwrap().claude_model = model.into();
+}
+
+fn args(spec: &LaunchSpec) -> Vec<String> {
+    claude::plan(spec).args_str()
+}
+
+fn after<'a>(a: &'a [String], flag: &str) -> Option<&'a str> {
+    a.iter().position(|x| x == flag).map(|i| a[i + 1].as_str())
+}
+
+fn catalog_row(st: &AppState, a: &Account, id: &str, extra: Value) {
+    let mut row = json!({"id":id,"account_id":a.id,"provider":a.kind.as_str(),"source":"claude:init","account_available":true,
+        "verified":true,"billing":"unknown","efforts":["medium","high"],"speeds":["standard"],"capabilities":["coding"]});
+    row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    st.store
+        .conn()
+        .execute("INSERT OR REPLACE INTO orchestration_models VALUES(?,?,?)", params![a.id, id, row.to_string()])
+        .unwrap();
+}
+
+fn request(p: &str, a: &Account, model: Option<&str>) -> projects::NewThread {
+    projects::NewThread {
+        project_id: p.into(),
+        title: "job".into(),
+        task: "wire objective".into(),
+        account_id: a.id.clone(),
+        profile: "read_only".into(),
+        model: model.map(String::from),
+        created_by: "user".into(),
+        issue: None,
+        visual: false,
+        cloud: false,
+        device: None,
+        start_from: None,
+    }
+}
+
+#[test]
+fn only_the_generic_opus_choice_is_resolved() {
+    assert_eq!(OPUS, "claude-opus-5-6");
+    for (given, want) in [("opus", OPUS.to_string()), ("Opus", OPUS.to_string()), (" OPUS ", OPUS.to_string()),
+        ("opus[1m]", format!("{OPUS}[1m]")), ("Opus[1M]", format!("{OPUS}[1m]"))] {
+        assert_eq!(standard_model(given), Some(want), "{given}");
+    }
+    // Exact IDs (older pins included), other families and the CLI's other aliases stay as given.
+    for kept in ["", OPUS, "claude-opus-5-6[1m]", "claude-opus-5-5", "claude-opus-5-5[1m]", "claude-opus-4-1", "opusplan",
+        "sonnet", "sonnet[1m]", "haiku", "claude-sonnet-5-5", "default", "best", "opus-5-5", "gpt-opus"] {
+        assert_eq!(standard_model(kept), None, "{kept}");
+    }
+    assert_eq!(standard_for(BackendKind::Claude, Some("opus".into())).as_deref(), Some(OPUS));
+    assert_eq!(standard_for(BackendKind::Claude, Some("claude-opus-5-5".into())).as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(standard_for(BackendKind::Codex, Some("opus".into())).as_deref(), Some("opus"));
+    assert_eq!(standard_for(BackendKind::Claude, None), None);
+
+    let named = |v: Value| standard_request(&v)["model"].clone();
+    assert_eq!(named(json!({"title":"t","model":"opus"})), OPUS);
+    assert_eq!(named(json!({"backend":"claude","model":"opus[1m]"})), format!("{OPUS}[1m]"));
+    assert_eq!(named(json!({"backend":"codex","model":"opus"})), "opus");
+    assert_eq!(named(json!({"provider":"codex","model":"opus"})), "opus");
+    assert_eq!(named(json!({"model":"claude-opus-5-5"})), "claude-opus-5-5");
+    assert!(named(json!({"title":"t"})).is_null());
+    let whole = json!({"title":"t","task":"x","effort":"high","pinned":true,"model":"sonnet"});
+    assert_eq!(standard_request(&whole), whole);
+}
+
+#[test]
+fn settings_default_resolves_and_everything_else_is_preserved() {
+    let (st, _, p, _, b) = fixture();
+    let pick = |explicit: Option<&str>| launch(&st.store, &st.settings(), &b, Some(&p), None, explicit, None);
+    // Unspecified stays the CLI's own default: no model and no effort are requested.
+    let default = pick(None).unwrap();
+    assert!(default.model.is_none() && default.effort.is_none());
+
+    with_claude_model(&st, "opus");
+    let choice = pick(None).unwrap();
+    assert_eq!(choice.model.as_deref(), Some(OPUS));
+    assert!(choice.effort.is_none());
+    with_claude_model(&st, "Opus[1m]");
+    assert_eq!(pick(None).unwrap().model, Some(format!("{OPUS}[1m]")));
+    for kept in ["claude-opus-5-5", "claude-opus-5-5[1m]", "sonnet", "haiku", "opusplan", "claude-sonnet-5-5"] {
+        with_claude_model(&st, kept);
+        assert_eq!(pick(None).unwrap().model.as_deref(), Some(kept));
+    }
+    // Codex has no generic Opus. Its setting is passed on verbatim.
+    let s: Settings = toml::from_str("codex_model='opus'").unwrap();
+    assert_eq!(resolve(&st.store, &s, BackendKind::Codex, None, None, None, None).unwrap().model.as_deref(), Some("opus"));
+
+    // An effort set by policy still applies next to the resolved model.
+    with_claude_model(&st, "opus");
+    let effort = json!({"scope":"provider","provider":"claude","policy":{"effort":"high"}});
+    let s = st.settings();
+    let layered = resolve(&st.store, &s, BackendKind::Claude, None, None, None, Some(&effort)).unwrap();
+    assert_eq!((layered.model.as_deref(), layered.effort.as_deref()), (Some(OPUS), Some("high")));
+    // A denial of the exact ID also denies the generic choice instead of launching another model.
+    let denied = json!({"scope":"provider","provider":"claude","policy":{"denied":[OPUS]}});
+    let e = resolve(&st.store, &s, BackendKind::Claude, None, None, None, Some(&denied)).unwrap_err();
+    assert_eq!(e.to_string(), "Model denied");
+    with_claude_model(&st, "claude-opus-5-5");
+    let s = st.settings();
+    assert_eq!(resolve(&st.store, &s, BackendKind::Claude, None, None, None, Some(&denied)).unwrap().model.as_deref(),
+        Some("claude-opus-5-5"));
+}
+
+#[test]
+fn a_started_agent_keeps_its_recorded_opus_request() {
+    let (st, _, p, _, b) = fixture();
+    with_claude_model(&st, "opus");
+    for stored in ["opus", "claude-opus-5-5", "sonnet"] {
+        let t = st.store.create_thread(&p, "old", "task", "claude", &b.id, Some(stored), "read_only", "user").unwrap();
+        st.store.set_thread_session(&t.id, Some("earlier-session")).unwrap();
+        events::begin(&st.store, &t.id, Some(&p), &b, Some(t.generation), Some(stored), None).unwrap();
+        let t = st.store.thread(&t.id).unwrap();
+        for _ in 0..2 {
+            let choice = launch(&st.store, &st.settings(), &b, Some(&p), Some(&t.id), t.model.as_deref(), None).unwrap();
+            assert_eq!(choice.model.as_deref(), Some(stored));
+            events::begin(&st.store, &t.id, Some(&p), &b, Some(t.generation), choice.model.as_deref(), None).unwrap();
+        }
+        assert_eq!(st.store.thread(&t.id).unwrap().model.as_deref(), Some(stored), "history is not rewritten");
+        let mixed: Option<bool> = st.store.conn()
+            .query_row("SELECT json_extract(body,'$.mixed') FROM orchestration_runs WHERE id=?", [&t.id], |r| r.get(0)).unwrap();
+        assert_eq!(mixed, None);
+    }
+}
+
+#[test]
+fn availability_is_never_invented_for_the_standard_opus() {
+    let (st, _, p, _, b) = fixture();
+    // A new explicit choice needs the exact ID confirmed for this account, as any exact ID does.
+    for model in ["opus", OPUS] {
+        let e = projects::prepare_thread(&st, &request(&p, &b, Some(model)), json!({})).unwrap_err().to_string();
+        assert!(e.contains("Routing blocked"), "{model}: {e}");
+    }
+    assert!(st.store.threads(Some(&p)).unwrap().is_empty());
+    // Seen on the account but not confirmed as included: still blocked.
+    catalog_row(&st, &b, OPUS, json!({}));
+    assert!(projects::prepare_thread(&st, &request(&p, &b, Some("opus")), json!({})).is_err());
+    // An older Opus being confirmed does not stand in for 5.6, and 5.6 does not replace it.
+    catalog_row(&st, &b, "claude-opus-5-5", json!({}));
+    fake_proof(&st, &b, "claude-opus-5-5");
+    assert!(projects::prepare_thread(&st, &request(&p, &b, Some("opus")), json!({})).is_err());
+    let old = projects::prepare_thread(&st, &request(&p, &b, Some("claude-opus-5-5")), json!({})).unwrap();
+    assert_eq!(old.model.as_deref(), Some("claude-opus-5-5"));
+    let choice = launch(&st.store, &st.settings(), &b, Some(&p), Some(&old.id), old.model.as_deref(), None).unwrap();
+    assert_eq!(choice.model.as_deref(), Some("claude-opus-5-5"));
+
+    // Confirmed: both spellings start a thread that stores and launches the exact ID.
+    fake_proof(&st, &b, OPUS);
+    for model in ["opus", OPUS] {
+        let t = projects::prepare_thread(&st, &request(&p, &b, Some(model)), json!({})).unwrap();
+        assert_eq!(t.model.as_deref(), Some(OPUS));
+        let choice = launch(&st.store, &st.settings(), &b, Some(&p), Some(&t.id), t.model.as_deref(), None).unwrap();
+        assert_eq!(choice.model.as_deref(), Some(OPUS));
+    }
+    // A coordinator's request pins the exact ID, never the alias.
+    let mut n = request(&p, &b, Some("opus"));
+    n.created_by = "coordinator".into();
+    let t = projects::prepare_thread(&st, &n, json!({"model":"opus","pinned":true})).unwrap();
+    let saved = ipc::get_state(&st, json!({"scope":"agent","thread_id":t.id})).unwrap();
+    assert_eq!(saved["policy"]["model"], OPUS);
+    assert_eq!(t.model.as_deref(), Some(OPUS));
+
+    // A denial or a paid flag on the exact ID stops the generic settings default too.
+    with_claude_model(&st, "opus");
+    let pick = || launch(&st.store, &st.settings(), &b, Some(&p), None, None, None);
+    assert_eq!(pick().unwrap().model.as_deref(), Some(OPUS));
+    catalog_row(&st, &b, OPUS, json!({"requires_extra_usage":true}));
+    assert_eq!(pick().unwrap_err().to_string(), "Model unavailable on this account");
+    catalog_row(&st, &b, OPUS, json!({"account_available":false}));
+    assert_eq!(pick().unwrap_err().to_string(), "Model unavailable on this account");
+}
+
+#[test]
+fn claude_web_never_claims_a_model() {
+    let (st, _, p, _, b) = fixture();
+    let web = json!({"cloud":true});
+    let pick = || launch(&st.store, &st.settings(), &b, Some(&p), None, None, Some(&web));
+    assert!(pick().unwrap().model.is_none(), "the web session chooses its own model");
+    with_claude_model(&st, "opus");
+    let e = pick().unwrap_err().to_string();
+    assert!(e.contains("Claude web sessions cannot enforce model"), "{e}");
+    let mut n = request(&p, &b, Some("opus"));
+    n.cloud = true;
+    n.profile = "edit_in_worktree".into();
+    assert!(projects::prepare_thread(&st, &n, json!({})).unwrap_err().to_string().contains("web session's model"));
+}
+
+#[test]
+fn a_different_opus_than_requested_is_an_error_not_a_downgrade() {
+    let (st, _, _, _, b) = fixture();
+    let init = |model: &str| json!({"type":"system","subtype":"init","model":model});
+    let run = |requested: &str, reported: &str| {
+        let g = events::begin(&st.store, "seat", None, &b, None, Some(requested), None).unwrap();
+        events::observe(&st.store, "seat", g, &init(reported))
+    };
+    run(OPUS, OPUS).unwrap();
+    assert_eq!(run(OPUS, "claude-opus-5-5").unwrap_err().to_string(), "claude reported a different model than requested");
+    assert!(run(OPUS, "claude-sonnet-5-5").is_err());
+    // The recorded request and the reported model stay visible after the mismatch.
+    let body: String = st.store.conn().query_row("SELECT body FROM orchestration_runs WHERE id='seat'", [], |r| r.get(0)).unwrap();
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((body["requested_model"].as_str(), body["confirmed_model"].as_str()), (Some(OPUS), Some("claude-sonnet-5-5")));
+    // The context-size suffix is not another model, in either direction.
+    run(&format!("{OPUS}[1m]"), OPUS).unwrap();
+    run(OPUS, &format!("{OPUS}[1m]")).unwrap();
+    assert!(run(&format!("{OPUS}[1m]"), "claude-opus-5-5[1m]").is_err());
+    // An older exact pin is confirmed only by itself, and a stored alias keeps its family rule.
+    run("claude-opus-5-5", "claude-opus-5-5").unwrap();
+    assert!(run("claude-opus-5-5", OPUS).is_err());
+    run("opus", "claude-opus-5-5").unwrap();
+    assert!(run("opus", "claude-sonnet-5-5").is_err());
+}
+
+#[tokio::test]
+async fn launch_arguments_name_the_exact_model() {
+    let (st, _, _, _, b) = fixture();
+    let cwd = || Path::new(env!("CARGO_MANIFEST_DIR")).to_owned();
+    // Unspecified: no --model at all, so the CLI keeps its own default.
+    let plain = args(&crate::chats::seat_spec(&st, &b, cwd()).await.unwrap());
+    assert!(!plain.contains(&"--model".to_string()) && !plain.contains(&"--effort".to_string()));
+
+    with_claude_model(&st, "opus");
+    let spec = crate::chats::seat_spec(&st, &b, cwd()).await.unwrap();
+    assert_eq!(spec.model.as_deref(), Some(OPUS));
+    let seat = args(&spec);
+    assert_eq!(after(&seat, "--model"), Some(OPUS));
+    assert_eq!(seat.iter().filter(|a| *a == "--model").count(), 1);
+    // Only the model argument was added to the default launch.
+    let mut without = seat.clone();
+    let at = without.iter().position(|a| a == "--model").unwrap();
+    without.drain(at..at + 2);
+    assert_eq!(without, plain);
+
+    for (setting, want) in [("opus[1m]", "claude-opus-5-6[1m]"), ("claude-opus-5-5", "claude-opus-5-5"), ("sonnet", "sonnet")] {
+        with_claude_model(&st, setting);
+        let a = args(&crate::chats::seat_spec(&st, &b, cwd()).await.unwrap());
+        assert_eq!(after(&a, "--model"), Some(want));
+    }
+
+    // A worker: the resolved model sits beside unchanged effort, tools and permission arguments.
+    with_claude_model(&st, "opus");
+    let choice = launch(&st.store, &st.settings(), &b, None, None, None, None).unwrap();
+    let mut worker = LaunchSpec::chat_seat(st.settings().claude_path.into(), b.clone(), cwd());
+    worker.role = crate::backends::Role::Worker;
+    worker.profile = crate::backends::PermissionProfile::ReadOnly;
+    let before = args(&worker);
+    worker.model = choice.model;
+    worker.effort = Some("high".into());
+    let a = args(&worker);
+    assert_eq!((after(&a, "--model"), after(&a, "--effort")), (Some(OPUS), Some("high")));
+    for flag in ["--tools", "--allowedTools", "--disallowedTools", "--permission-mode", "--permission-prompts", "--permission-prompt-tool"] {
+        assert_eq!(after(&a, flag), after(&before, flag), "{flag}");
+    }
+    assert_eq!(after(&a, "--permission-mode"), Some("default"));
+    assert!(!a.iter().any(|x| x.contains("skip-permissions")));
+    // Council offers a Claude worker no subagent tool, so there is no second model to choose.
+    let tools = after(&a, "--tools").unwrap();
+    assert!(!tools.split(',').any(|t| matches!(t, "Task" | "Agent")), "{tools}");
+}
+
+#[tokio::test]
+async fn coordinator_request_for_opus_reaches_the_cli_as_the_exact_id() {
+    use crate::mcp::{Grant, Owner};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut st, _, p, _, b) = fixture();
+    Arc::get_mut(&mut st).unwrap().paths = Paths::under(dir.path());
+    st.paths.ensure().unwrap();
+    let grant = Grant { owner: Owner::Coordinator, project_id: p.clone(), thread_id: "caller".into() };
+    let args = json!({"title":"standard","task":"probe","backend":"claude","account":b.name,"model":"opus","effort":"high","cloud":false});
+    // Not confirmed for this account: refused, and nothing is started on another model.
+    let e = spawn_via_mcp(&st, &grant, args.clone()).await.unwrap_err().to_string();
+    assert!(e.contains("Routing blocked"), "{e}");
+    assert!(st.store.threads(Some(&p)).unwrap().is_empty());
+
+    catalog_row(&st, &b, OPUS, json!({}));
+    fake_proof(&st, &b, OPUS);
+    let reply = spawn_via_mcp(&st, &grant, args).await.unwrap();
+    assert_eq!(reply["provider"], "claude", "{reply}");
+    let id = reply["id"].as_str().unwrap();
+    // The stand-in CLI only answers `--model claude-opus-5-6 --effort high`.
+    wait_session(&st, id, "opus-session").await;
+    assert_eq!(st.store.thread(id).unwrap().model.as_deref(), Some(OPUS));
+    let view = ipc::get_state(&st, json!({"scope":"agent","thread_id":id})).unwrap();
+    let run = &view["agents"][0];
+    assert_eq!((run["requested_model"].as_str(), run["confirmed_model"].as_str()), (Some(OPUS), Some(OPUS)));
+    assert_eq!(run["effort"], "high");
+    assert_eq!(view["policy"]["model"], OPUS);
+    projects::stop(&st, id).await.unwrap();
+}

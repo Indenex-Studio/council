@@ -85,7 +85,7 @@ establishes a provider ID, availability, speed or entitlement.
 | --- | --- | --- |
 | Architecture, complex engineering, graphics, important review | GPT-6.3 Astra | medium, high or xhigh |
 | General coding and tests | GPT-6.2 Sol | medium |
-| Engineering and independent leadership | Opus 5.5 | medium or high |
+| Engineering and independent leadership | Opus 5.6 | medium or high |
 | Bounded throughput | Sonnet 5.5 | medium |
 | Visual QA | Terra 6.1 | medium |
 | Transformations | Luna 6 | low |
