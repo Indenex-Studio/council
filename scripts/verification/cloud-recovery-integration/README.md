@@ -217,6 +217,10 @@ those commands passed on that tree, within the limits above.
   tests, T498's seven named cases and T500's three. Before it was recorded, the nine tests passed
   four times in a row on that tree, with one to four test threads. T498 had moved on again when
   this set ran; the evidence names the newer commit, which no run here tested.
+- `refresh-6` is the newest set: every step passed on tree `90fed09c`, with all nine combined tests
+  (the restart test and its control among them), T498's nine named cases and T500's three, each
+  listed by name in its evidence. T498 had moved on again when it ran; the evidence names the newer
+  commit, which no run here tested.
 
 What went wrong along the way, none of it retried silently:
 
