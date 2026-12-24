@@ -76,12 +76,15 @@ pub(super) fn notify(st: Arc<AppState>, sink: Sink, rx: mpsc::UnboundedReceiver<
 // One note per project when every restore is decided within the window. A
 // restore that is still undecided after it (a launcher that hangs, a store
 // that keeps failing) must not hide what is already known about the others,
-// so the summary is written then and again for whatever arrives later.
+// so the summary is written then, and at most once per window for whatever
+// is decided later.
 async fn summarize(st: &AppState, sink: &Sink, mut rx: mpsc::UnboundedReceiver<Thread>, window: Duration, retry: Duration) {
     let mut unavailable = Vec::new();
     let due = tokio::time::sleep(window);
     tokio::pin!(due);
-    let mut waiting = true;
+    // The first window always writes: an earlier start may have crashed
+    // between a timeout and its note.
+    let mut unwritten = true;
     loop {
         let closed = tokio::select! {
             t = rx.recv() => match t {
@@ -89,17 +92,15 @@ async fn summarize(st: &AppState, sink: &Sink, mut rx: mpsc::UnboundedReceiver<T
                 // also carries pre-registration failures with no monitor to update.
                 Some(t) => {
                     if t.codex_interrupted() { unavailable.push(t); }
-                    // After the window, write each late arrival once the
-                    // channel is momentarily empty.
-                    if waiting || !rx.is_empty() { continue; }
-                    false
+                    if !unwritten {
+                        unwritten = true;
+                        due.as_mut().reset(tokio::time::Instant::now() + window);
+                    }
+                    continue;
                 }
                 None => true,
             },
-            _ = &mut due, if waiting => {
-                waiting = false;
-                false
-            }
+            _ = &mut due, if unwritten => false,
         };
         // A failed write keeps the batch. The timeout markers stay durable
         // either way, and the next startup picks them up.
@@ -108,11 +109,13 @@ async fn summarize(st: &AppState, sink: &Sink, mut rx: mpsc::UnboundedReceiver<T
             if attempt > 0 { tokio::time::sleep(retry).await; }
             if let Ok(items) = st.store.record_codex_notices(&unavailable) {
                 unavailable.clear();
+                unwritten = false;
                 for item in items { super::emit_item(sink, &item); }
                 break;
             }
         }
         if closed { return; }
+        if unwritten { due.as_mut().reset(tokio::time::Instant::now() + window); }
     }
 }
 
@@ -532,17 +535,19 @@ mod tests {
         st.store.mark_threads_interrupted().unwrap();
         let sink = st.sink();
         let (report, results) = mpsc::unbounded_channel();
-        let summary = summarize(&st, &sink, results, Duration::from_millis(50), Duration::from_millis(10));
+        let summary = summarize(&st, &sink, results, Duration::from_millis(200), Duration::from_millis(10));
         tokio::pin!(summary);
         // One restore is decided. Another never is and keeps its sender.
         report.send(cut_off(&st, &ids[0], at)).unwrap();
-        let wait = Duration::from_millis(400);
+        let wait = Duration::from_secs(1);
         assert!(tokio::time::timeout(wait, &mut summary).await.is_err(), "still listening");
         let first = summaries(&st, &ids);
         assert_eq!(first.len(), 1, "written at the window, not when the channel closes");
         assert!(first[0].text.contains("workers 1 after 30 seconds"));
-        // A later decision is reported by itself, once.
+        // A later decision is reported once, a window after it arrives.
         report.send(cut_off(&st, &ids[1], at)).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut summary).await.is_err());
+        assert_eq!(summaries(&st, &ids).len(), 1, "late results are batched, not written one by one");
         assert!(tokio::time::timeout(wait, &mut summary).await.is_err());
         let second = summaries(&st, &ids);
         assert_eq!(second.len(), 2);
