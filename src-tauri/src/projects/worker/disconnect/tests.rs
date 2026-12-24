@@ -123,8 +123,8 @@ impl Fixture {
 #[tokio::test]
 async fn each_stream_loss_records_its_own_cause_time_and_turn_without_cli_text() {
     for (prompt, cause, exit_code, phrase) in [
-        ("d498-stream-error", Cause::StreamError, None, "Codex reported that its stream was lost"),
-        ("d498-stderr-stream", Cause::StreamError, None, "Codex reported that its stream was lost"),
+        ("d498-lost-event", Cause::StreamError, None, "Codex reported that its stream was lost"),
+        ("d498-lost-stderr", Cause::StreamError, None, "Codex reported that its stream was lost"),
         ("d498-eof", Cause::EofWithoutTerminal, None, "the stream closed without a result"),
         ("d498-exit", Cause::LauncherExit, Some(3), "the Codex launcher exited with code 3 before a result"),
         ("d498-signal", Cause::LauncherExit, None, "the Codex launcher exited before a result"),
@@ -233,7 +233,7 @@ async fn late_terminal_settles_the_turn_and_clears_the_cause() {
     assert_eq!((m.state.as_str(), m.disconnect.clone()), ("completed", None));
     assert!(json!(t)["cloud_monitor"].get("disconnect").is_none());
     // The time of the loss stays, as before this change.
-    assert_eq!(m.transport_error, Some(lost.at));
+    assert!(m.transport_error.is_some_and(|at| at >= lost.at));
     assert_eq!(f.items().iter().filter(|i| i.kind == "assistant").map(|i| i.text.as_str()).collect::<Vec<_>>(), ["Late answer"]);
     let notices = f.notices();
     assert_eq!(notices.len(), 1);
@@ -271,7 +271,8 @@ async fn cause_survives_restart_and_busy_and_resets_only_on_a_new_turn() {
     assert!(restored.generation > before.generation);
     let m = restored.cloud_monitor.clone().unwrap();
     assert_eq!(m.disconnect, Some(first.clone()));
-    assert_eq!((m.last_activity, m.transport_error), (progress, Some(first.at)));
+    assert_eq!(m.last_activity, progress);
+    assert!(m.transport_error.is_some_and(|at| at >= first.at));
     assert_eq!(restored.session_id.as_deref(), first.task.as_deref());
     assert_eq!(json!(restored)["cloud_monitor"]["disconnect"]["cause"], "eof_without_terminal");
     assert_eq!(f.notices().len(), 1, "a restart announces nothing new");
@@ -317,34 +318,41 @@ async fn cause_survives_restart_and_busy_and_resets_only_on_a_new_turn() {
 }
 
 #[test]
-fn first_sign_wins_and_an_unexplained_end_is_never_given_a_reason() {
-    let exit = |ok, code| End { eof: true, exit: Some((ok, code)), ..Default::default() };
+fn first_sign_wins_with_its_own_time_and_an_unexplained_end_is_never_given_a_reason() {
+    let exit = |ok, code| End { eof: true, exit: Some((ok, code)), at: 90, last_progress: Some(80), ..Default::default() };
     let clean = Tracker::default();
-    assert_eq!(clean.finish(exit(true, Some(0))), Cause::EofWithoutTerminal.into());
-    assert_eq!(clean.finish(End { eof: true, ..Default::default() }), Cause::EofWithoutTerminal.into());
-    assert_eq!(clean.finish(exit(false, Some(2))), Lost { cause: Cause::LauncherExit, exit_code: Some(2), said: None });
-    assert_eq!(clean.finish(exit(false, None)), Lost { cause: Cause::LauncherExit, exit_code: None, said: None });
-    assert_eq!(clean.finish(End { stream_error: true, ..exit(false, Some(1)) }), Cause::StreamError.into());
-    assert_eq!(clean.finish(End { unrecorded: true, stream_error: true, ..exit(false, Some(1)) }), Cause::OutcomeNotRecorded.into());
-    assert_eq!(clean.finish(End::default()), Cause::AmbiguousStream.into());
+    let ended = |cause, exit_code| Lost { exit_code, ..Lost::new(cause, 90, Some(80)) };
+    assert_eq!(clean.finish(exit(true, Some(0))), ended(Cause::EofWithoutTerminal, None));
+    assert_eq!(clean.finish(End { exit: None, ..exit(true, None) }), ended(Cause::EofWithoutTerminal, None));
+    assert_eq!(clean.finish(exit(false, Some(2))), ended(Cause::LauncherExit, Some(2)));
+    assert_eq!(clean.finish(exit(false, None)), ended(Cause::LauncherExit, None));
+    assert_eq!(clean.finish(End { stream_error: true, ..exit(false, Some(1)) }), ended(Cause::StreamError, None));
+    assert_eq!(clean.finish(End { unrecorded: true, stream_error: true, ..exit(false, Some(1)) }), ended(Cause::OutcomeNotRecorded, None));
+    assert_eq!(clean.finish(End::default()), Lost::new(Cause::AmbiguousStream, 0, None));
+
+    // The first sign keeps its own time and the progress known then, whatever follows it.
     let mut seen = Tracker::default();
-    seen.note(Cause::MalformedStream);
-    seen.note(Cause::ReadFailure);
-    assert_eq!(seen.finish(End { unrecorded: true, ..exit(false, Some(1)) }), Cause::MalformedStream.into());
+    seen.note(Cause::MalformedStream, 50, Some(40));
+    seen.note(Cause::ReadFailure, 70, Some(60));
+    let lost = seen.finish(End { unrecorded: true, said: Some("fixed"), ..exit(false, Some(1)) });
+    assert_eq!(lost, Lost { said: Some("fixed"), ..Lost::new(Cause::MalformedStream, 50, Some(40)) });
 
     // One turn keeps its first record. Another turn replaces it. Progress is only copied.
-    let mut m = CloudMonitor { last_activity: Some(40), activity: Some("Writing".into()), ..Default::default() };
-    record(&mut m, Cause::StreamError.into(), "turn-1", Some("item-1"), Some("task-1"), 50);
-    record(&mut m, Lost { cause: Cause::LauncherExit, exit_code: Some(1), said: None }, "turn-1", None, None, 60);
+    let mut m = CloudMonitor { last_activity: Some(65), activity: Some("Writing".into()), ..Default::default() };
+    record(&mut m, lost, "turn-1", Some("item-1"), Some("task-1"));
+    record(&mut m, ended(Cause::LauncherExit, Some(1)), "turn-1", None, None);
     let kept = m.disconnect.clone().unwrap();
-    assert_eq!((kept.cause, kept.at, kept.last_progress, kept.exit_code), (Cause::StreamError, 50, Some(40), None));
+    assert_eq!((kept.cause, kept.at, kept.last_progress, kept.exit_code), (Cause::MalformedStream, 50, Some(40), None));
     new_turn(&mut m, "turn-1");
-    assert_eq!(m.disconnect, Some(kept));
-    record(&mut m, Lost { cause: Cause::LauncherExit, exit_code: Some(1), said: None }, "turn-2", None, Some("task-1"), 70);
-    assert_eq!(m.disconnect.as_ref().map(|d| (d.cause, d.at, d.exit_code)), Some((Cause::LauncherExit, 70, Some(1))));
+    assert_eq!(m.disconnect, Some(kept.clone()));
+    record(&mut m, ended(Cause::LauncherExit, Some(1)), "turn-2", None, Some("task-1"));
+    let next = m.disconnect.clone().unwrap();
+    assert_eq!((next.cause, next.at, next.last_progress, next.exit_code), (Cause::LauncherExit, 90, Some(80), Some(1)));
+    assert_ne!(notice_ref(&kept), notice_ref(&next));
+    assert_eq!(notice_ref(&kept), "disconnect-turn-1-50");
     new_turn(&mut m, "turn-3");
     assert_eq!(m.disconnect, None);
-    assert_eq!((m.last_activity, m.activity.as_deref()), (Some(40), Some("Writing")));
+    assert_eq!((m.last_activity, m.activity.as_deref()), (Some(65), Some("Writing")));
 
     // Notices are fixed wording. An unknown cause from a newer build adds none.
     let unknown = CloudDisconnect::new(Cause::Unknown, 1, None, None, None, None, None);
@@ -355,7 +363,8 @@ fn first_sign_wins_and_an_unexplained_end_is_never_given_a_reason() {
 #[tokio::test]
 async fn a_launch_without_a_task_id_stores_no_path_or_prompt_text() {
     // T505: the launcher's diagnostic named a private path and echoed the brief.
-    let brief = "d498-nolaunch SENTINEL-BRIEF-FIRST private plan\nSENTINEL-BRIEF-SECOND line of the brief";
+    // The brief has repeated spaces and words that read like a lost stream.
+    let brief = "d498-nolaunch SENTINEL-BRIEF-FIRST  private   plan, reconnect when the stream ended\nSENTINEL-BRIEF-SECOND line  of the brief: transport error, timed out";
     let f = Fixture::with_task(false);
     f.start(Some(brief), true).await;
     f.until("failed", |f| f.thread().status == "failed").await;
@@ -369,12 +378,12 @@ async fn a_launch_without_a_task_id_stores_no_path_or_prompt_text() {
     assert_eq!((d.cause, d.exit_code, d.task, d.item, d.noticed), (Cause::LauncherExit, Some(2), None, None, true));
     assert_eq!(f.notices().len(), 1);
     let exposed = f.exposed();
-    for leak in ["SENTINEL", "/home/fixture", "notes.txt", "fixture-home", "fixture\\\\dir", "private plan", "failed to read"] {
+    for leak in ["SENTINEL", "/home/fixture", "notes.txt", "fixture-home", "fixture\\\\dir", "private", "plan,", "failed to read", "timed out", "transport error"] {
         assert!(!exposed.contains(leak), "{leak} was recorded");
     }
 
     // A refused launch still quotes the stated limit, and nothing private around it.
-    let brief = "d498-refused SENTINEL-BRIEF-FIRST private plan\nSENTINEL-BRIEF-SECOND line of the brief";
+    let brief = "d498-refused SENTINEL-BRIEF-FIRST  private   plan\nSENTINEL-BRIEF-SECOND line  of the brief";
     let f = Fixture::with_task(false);
     f.start(Some(brief), true).await;
     f.until("failed", |f| f.thread().status == "failed").await;
@@ -382,40 +391,115 @@ async fn a_launch_without_a_task_id_stores_no_path_or_prompt_text() {
     let t = f.thread();
     let error = t.error.clone().unwrap();
     assert!(error.starts_with(crate::projects::cloud_capacity::REFUSED), "{error}");
-    assert!(error.contains("too many concurrent cloud tasks for this account (limit 30) in [path] while sending '[prompt]"), "{error}");
+    // Fixed words and the validated limit. The wait is the account's cooldown.
+    let fixed = "Codex did not accept the cloud task: Codex reported a capacity or rate limit (limit 30). Nothing was created in Codex. New cloud tasks on this account wait ";
+    assert!(error.strip_prefix(fixed).and_then(|rest| rest.strip_suffix(" min.")).is_some_and(|n| n.parse::<u32>().is_ok()), "{error}");
     // Nothing was created, so there is no stream to have lost.
     assert_eq!(t.cloud_monitor.and_then(|m| m.disconnect), None);
     assert!(f.notices().is_empty());
     let exposed = f.exposed();
-    for leak in ["SENTINEL", "/home/fixture", "private plan"] {
+    for leak in ["SENTINEL", "/home/fixture", "private", "of the brief", "too many", "sending", "[prompt]", "[path]"] {
         assert!(!exposed.contains(leak), "{leak} was recorded");
     }
 }
 
 #[test]
-fn launcher_text_is_reduced_to_fixed_words_or_masked() {
-    for (stderr, fixed) in [
-        ("error: unauthorized for /home/fixture/x", Some("Codex reported a sign-in or permission problem")),
-        ("Please log in again SENTINEL", Some("Codex reported a sign-in or permission problem")),
-        ("Usage limit reached token=fixture-secret", Some("Codex reported a usage or rate limit")),
-        ("error: failed to read /home/fixture/x for 'SENTINEL'", None),
-        ("", None),
+fn only_the_launchers_own_words_are_classified_and_none_of_them_is_kept() {
+    const SIGN_IN: Option<&str> = Some("Codex reported a sign-in or permission problem");
+    const LIMIT: Option<&str> = Some("Codex reported a usage or rate limit");
+    let read = |stderr: &str, prompt: &str| {
+        let d = Echo::new(prompt).diagnostic(stderr);
+        (d.said(), d.stream_error(), d.limit())
+    };
+    // With a prompt that shares no word with them, the launcher's phrases are read as before.
+    for (stderr, expected) in [
+        ("error: unauthorized for /home/fixture/x", (SIGN_IN, false, None)),
+        ("Please log in again", (SIGN_IN, false, None)),
+        ("Usage limit reached token=fixture-secret", (LIMIT, false, None)),
+        ("Error: too many concurrent cloud tasks for this account (limit 30).", (LIMIT, false, Some(30))),
+        ("Error: rate-limited, limit: 12", (LIMIT, false, Some(12))),
+        ("Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect.", (None, true, None)),
+        ("Reconnecting... 2/5", (None, true, None)),
+        ("request timed out", (None, true, None)),
+        ("error: failed to read /home/fixture/x", (None, false, None)),
+        ("", (None, false, None)),
+        // Whole words only, and only a plain number directly after the word.
+        ("the logic inside prevents a streamlined outcome", (None, false, None)),
+        ("rate limit: limit 30000", (LIMIT, false, None)),
+        ("rate limit: limit 0", (LIMIT, false, None)),
+        ("rate limit: limit of 30", (LIMIT, false, None)),
+        ("rate limit: limit 3x", (LIMIT, false, None)),
     ] {
-        assert_eq!(said(stderr), fixed, "{stderr}");
+        assert_eq!(read(stderr, "Build the thing"), expected, "{stderr}");
     }
-    let lost = Lost { cause: Cause::LauncherExit, exit_code: Some(1), said: said("unauthorized SENTINEL /home/fixture") };
+
+    // An echo of the prompt decides nothing: whole, with other spacing or case, escaped, or cut short.
+    let prompt = "Fix the login  flow, then reconnect\n\nIf the stream ended or timed out, raise the limit 77\nunauthorized quota";
+    for stderr in [
+        "error: bad argument 'Fix the login  flow, then reconnect'",
+        "error: bad argument: fix the LOGIN flow, then   Reconnect",
+        "error: bad argument \"then reconnect\\n\\nIf the stream ended or timed out, raise the limit 77\\nunauthorized quota\"",
+        "error: bad argument 'If the stream ended or timed out, raise the lim",
+        "error: bad argument 'Fix the login flow, then reconn",
+        "error: bad argument 'unauth",
+    ] {
+        assert_eq!(read(stderr, prompt), (None, false, None), "{stderr}");
+    }
+    // The launcher's own words beside an echo still count, the echo's do not.
+    assert_eq!(read("error: forbidden. Prompt was: Fix the login flow, then reconnect", prompt), (SIGN_IN, false, None));
+    assert_eq!(read("Error: too many requests (limit 30) for: raise it to 77", "raise it to 77"), (LIMIT, false, Some(30)));
+    assert_eq!(read("Error: too many requests, limit 77", "raise it to 77"), (LIMIT, false, None), "the prompt's own number");
+    assert_eq!(read("Error: too many requests (limit 30)", prompt), (LIMIT, false, None), "the prompt's own word");
+    // A word of the prompt between two others never joins them into a phrase, and it costs the phrase.
+    assert!(!Echo::new("never").diagnostic("stream never ended").stream_error());
+    assert!(!Echo::new("the stream").diagnostic("stream ended").stream_error());
+    assert!(Echo::new("never").diagnostic("stream ended").stream_error());
+
+    let lost = Lost { exit_code: Some(1), said: Echo::new("").diagnostic("unauthorized SENTINEL /home/fixture").said(), ..Lost::new(Cause::LauncherExit, 1, None) };
     assert_eq!(no_task_id(lost), "No cloud task ID received (the Codex launcher exited with code 1 before a result; \
         Codex reported a sign-in or permission problem). Verify the task in Codex before creating another worker.");
-    assert_eq!(no_task_id(Cause::Unknown.into()), "No cloud task ID received. Verify the task in Codex before creating another worker.");
+    assert_eq!(no_task_id(Lost::new(Cause::Unknown, 1, None)), "No cloud task ID received. Verify the task in Codex before creating another worker.");
+    assert_eq!(refused(None, 2), "Codex did not accept the cloud task: Codex reported a capacity or rate limit. \
+        Nothing was created in Codex. New cloud tasks on this account wait 2 min.");
+    assert!(crate::projects::cloud_capacity::never_created(Some(&refused(Some(30), 1))));
+}
 
-    let prompt = "Fix the SENTINEL login flow in the private repository\n\nSecond SENTINEL paragraph, long enough to be cut\nok";
-    // A whole echo, an echo cut mid-line by the excerpt's length limit, and several kinds of path.
-    let excerpt = "error: bad argument 'Fix the SENTINEL login flow in the private repository' / error: at /home/fixture/a.rs \
-        and ~/fixture and (C:\\fixture\\b) / error: limit 30 reached for Second SENTINEL paragraph, lon";
-    let masked = mask(excerpt, prompt);
-    assert_eq!(masked, "error: bad argument '[prompt]' / error: at [path] and [path] and [path] / error: limit 30 reached for [prompt]");
-    assert_eq!(mask("Error: too many concurrent cloud tasks (limit 30)", prompt), "Error: too many concurrent cloud tasks (limit 30)");
-    assert_eq!(mask("ok then", "ok"), "ok then", "a very short prompt line is not a sentinel");
+#[tokio::test]
+async fn an_echoed_prompt_never_decides_the_cause() {
+    // The review's case: "reconnect" in the prompt turned a sign-in failure into stream_error.
+    for (prompt, cause, exit_code) in [
+        ("d498-signin then reconnect  if the stream ended or timed out", Cause::LauncherExit, Some(1)),
+        ("d498-signin plain", Cause::LauncherExit, Some(1)),
+        // The stream's own error event still ends the turn as before, but is not called a stream error.
+        ("d498-echo-error then reconnect", Cause::AmbiguousStream, None),
+    ] {
+        let f = Fixture::new();
+        f.monitor(Some(prompt)).await;
+        f.delivered(prompt, "cloud_uncertain").await;
+        f.until("noticed", Fixture::noticed).await;
+        let d = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+        assert_eq!((d.cause, d.exit_code), (cause, exit_code), "{prompt}");
+        assert_eq!(f.notices().len(), 1, "{prompt}");
+        assert!(!f.notices()[0].text.contains("stream was lost"), "{prompt}");
+        f.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_cause_is_timed_when_it_is_first_seen_not_when_the_stream_ends() {
+    let f = Fixture::new();
+    f.monitor(Some("d498-malformed-progress")).await;
+    f.delivered("d498-malformed-progress", "cloud_uncertain").await;
+    f.until("noticed", Fixture::noticed).await;
+    let m = f.thread().cloud_monitor.unwrap();
+    let d = m.disconnect.clone().unwrap();
+    let progress = m.last_activity.unwrap();
+    assert_eq!(d.cause, Cause::MalformedStream);
+    // The unreadable line came 0.4 s before the progress and the end of the stream.
+    assert!(d.at + 300 <= progress, "cause at {} after progress at {progress}", d.at);
+    assert!(m.transport_error.unwrap() >= progress);
+    assert_eq!(d.last_progress, None, "progress after the cause is not what was known at it");
+    f.stop().await;
 }
 
 #[tokio::test]
@@ -451,17 +535,81 @@ async fn one_notice_per_disconnect_episode_also_across_turns_and_restarts() {
     f.stop().await;
     assert_eq!(causes(&f), ["stream_error", "ambiguous_stream"]);
 
-    // Council closed after storing the record and before writing its notice: the restart writes it, once.
-    let mut m = f.thread().cloud_monitor.unwrap();
-    m.disconnect.as_mut().unwrap().noticed = false;
-    f.st.store.save_cloud_monitor(&f.id, f.thread().generation, &m).unwrap();
-    for _ in 0..2 {
-        f.monitor(None).await;
-        f.until("late notice", |f| f.thread().status == "working" && f.noticed()).await;
-        f.stop().await;
-    }
-    assert_eq!(causes(&f), ["stream_error", "ambiguous_stream", "ambiguous_stream"]);
-    assert_eq!(f.notices()[2].data, Some(json!({"disconnect": second})));
     assert_eq!(f.thread().cloud_monitor.unwrap().disconnect, Some(second));
     f.assert_redacted("notices");
+}
+
+#[tokio::test]
+async fn failed_notice_writes_leave_exactly_one_notice_after_restart() {
+    let unmark = |f: &Fixture| {
+        let mut m = f.thread().cloud_monitor.unwrap();
+        m.disconnect.as_mut().unwrap().noticed = false;
+        f.st.store.save_cloud_monitor(&f.id, f.thread().generation, &m).unwrap();
+    };
+    let stored_mark = |f: &Fixture| f.thread().cloud_monitor.unwrap().disconnect.unwrap().noticed;
+    async fn restart(f: &Fixture) {
+        f.stop().await;
+        f.monitor(None).await;
+        f.until("restored", |f| f.thread().status == "working").await;
+    }
+
+    // 1. The notice cannot be inserted. Nothing is marked, monitoring goes on, and it is written later.
+    let f = Fixture::new();
+    f.st.store.conn().execute_batch("CREATE TRIGGER t498_no_notice BEFORE INSERT ON thread_items
+        WHEN NEW.ref LIKE 'disconnect-%' BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;").unwrap();
+    f.monitor(Some("d498-eof")).await;
+    f.delivered("d498-eof", "cloud_uncertain").await;
+    f.until("recorded", |f| f.thread().cloud_monitor.is_some_and(|m| m.disconnect.is_some())).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(f.notices().is_empty() && !stored_mark(&f));
+    assert!(is_running(&f.st, &f.id).await && f.thread().status == "working", "a failed notice does not fail the worker");
+    restart(&f).await;
+    assert!(f.notices().is_empty() && !stored_mark(&f), "still failing: still unmarked");
+    f.st.store.conn().execute_batch("DROP TRIGGER t498_no_notice").unwrap();
+    for _ in 0..2 {
+        restart(&f).await;
+        f.until("noticed", Fixture::noticed).await;
+        assert_eq!(f.notices().len(), 1);
+    }
+    f.stop().await;
+
+    // 2. The notice is inserted but its mark cannot be stored. The notice itself prevents a second one.
+    let f = Fixture::new();
+    f.st.store.conn().execute_batch("CREATE TRIGGER t498_no_mark BEFORE UPDATE OF cloud_monitor ON threads
+        WHEN json_extract(NEW.cloud_monitor, '$.disconnect.noticed') = 1
+        BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;").unwrap();
+    f.monitor(Some("d498-eof")).await;
+    f.delivered("d498-eof", "cloud_uncertain").await;
+    f.until("notice", |f| f.notices().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!stored_mark(&f));
+    assert!(is_running(&f.st, &f.id).await && f.thread().status == "working", "a failed mark does not fail the worker");
+    restart(&f).await;
+    assert!(!stored_mark(&f) && f.notices().len() == 1, "still failing: found, not written again");
+    f.st.store.conn().execute_batch("DROP TRIGGER t498_no_mark").unwrap();
+    for _ in 0..2 {
+        restart(&f).await;
+        f.until("marked", Fixture::noticed).await;
+        assert_eq!(f.notices().len(), 1);
+    }
+
+    // 3. Either half lost on its own, as after a close between the two writes.
+    restart(&f).await;
+    f.stop().await;
+    unmark(&f);
+    restart(&f).await;
+    f.until("marked again", Fixture::noticed).await;
+    assert_eq!(f.notices().len(), 1, "the mark was lost, the notice was not");
+    f.stop().await;
+    unmark(&f);
+    f.st.store.conn().execute("DELETE FROM thread_items WHERE thread_id=?1 AND ref LIKE 'disconnect-%'", [&f.id]).unwrap();
+    for _ in 0..2 {
+        f.monitor(None).await;
+        f.until("written again", |f| f.thread().status == "working" && f.noticed()).await;
+        f.stop().await;
+        assert_eq!(f.notices().len(), 1, "the notice was lost, so it is written once");
+    }
+    let record = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+    assert_eq!(f.notices()[0].data, Some(json!({"disconnect": record})));
+    assert_eq!(f.notices()[0].ref_, Some(notice_ref(&record)));
 }

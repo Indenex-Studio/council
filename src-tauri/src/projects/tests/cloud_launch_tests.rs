@@ -61,7 +61,8 @@ async fn a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker() {
     let failed = st.store.thread(&th.id).unwrap();
     let error = failed.error.clone().unwrap();
     assert!(error.starts_with(cloud_capacity::REFUSED), "{error}");
-    assert!(error.contains("too many concurrent cloud tasks for this account (limit 30)"), "the CLI's reason is kept: {error}");
+    assert!(error.contains("Codex reported a capacity or rate limit (limit 30)"), "the stated limit is kept, in fixed words: {error}");
+    assert!(!error.contains("too many concurrent"), "nothing the CLI printed is quoted: {error}");
     assert!(!error.contains("fixture-secret"), "stderr is scrubbed: {error}");
     assert_eq!(fs::read_to_string(launcher.join("calls")).unwrap().lines().count(), 1);
     assert!(cloud_rescue::stranded(&failed));

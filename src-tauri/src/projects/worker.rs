@@ -395,7 +395,6 @@ struct Ctx {
     starts_pending: std::collections::HashSet<u64>,
     /// A safe excerpt of what the last Codex cloud invocation wrote to stderr (see
     /// `cloud_capacity::excerpt`). Only surfaced when no task ID arrived.
-    cloud_stderr: Option<String>,
     spec: LaunchSpec,
 }
 
@@ -471,7 +470,6 @@ impl Ctx {
             starts_pending: Default::default(),
             retired: false,
             turns_due: 0,
-            cloud_stderr: None,
             spec: spec.clone(),
         }
     }
@@ -1221,7 +1219,8 @@ enum CloudTurn {
     Failed(CloudFailure),
     /// A new task's launcher exited without writing anything on stdout: Codex created nothing
     /// (it refused the task, typically at its concurrent-task limit). Safe to try again.
-    Refused,
+    /// Carries the limit the refusal stated, if it stated one as a plain number.
+    Refused(Option<u32>),
 }
 
 impl CloudLaunch {
@@ -1367,7 +1366,6 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         starts_pending: Default::default(),
         retired: false,
         turns_due: 0,
-        cloud_stderr: None,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     let mut initial = first;
@@ -1482,20 +1480,20 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         let Some(result) = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await? else {
             break;
         };
-        if matches!(result, CloudTurn::Refused) {
+        if let CloudTurn::Refused(limit) = result {
             // Nothing was created in Codex. The account cools down, and the queue's next pass puts
             // this worker back in the cloud queue (cloud_rescue) to launch again after it.
-            let why = ctx.cloud_stderr.clone().unwrap_or_else(|| "the Codex CLI gave no reason".into());
             let account = &launch.account.id;
             let others = super::cloud_capacity::running(&st, account).saturating_sub(1);
             let wait = super::cloud_capacity::refused(&st, account, others);
-            eprintln!("council: Codex refused a cloud task for thread {} ({why})", thread.number);
+            // The log and the stored error quote nothing the launcher printed.
+            eprintln!("council: Codex refused a cloud task for thread {} (capacity or rate limit)", thread.number);
             super::queue::recheck_after(st.clone(), sink.clone(), wait as u64 + 50);
             // No "task status unknown" notice: Codex created nothing, so there is nothing to check.
             monitor.detach(now_ms());
             publish(&ctx, &monitor)?;
             let mins = (wait + 59_999) / 60_000;
-            bail!("{}: {why}. Nothing was created in Codex. New cloud tasks on this account wait {mins} min.", super::cloud_capacity::REFUSED);
+            bail!(disconnect::refused(limit, mins));
         }
         if creating && ctx.codex_thread.is_some() {
             super::cloud_capacity::accepted(&st, &launch.account.id);
@@ -1503,7 +1501,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         if ctx.codex_thread.is_none() && !matches!(result, CloudTurn::Stopped) {
             let lost = match &result {
                 CloudTurn::Dropped(lost) => *lost,
-                _ => Cause::AmbiguousStream.into(),
+                _ => Lost::new(Cause::AmbiguousStream, now_ms(), monitor.last_activity),
             };
             detached(&ctx, &mut monitor, Some(lost), item.as_ref())?;
             // This error is stored and shown. It quotes nothing the launcher printed.
@@ -1515,7 +1513,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 CloudTurn::Expired => Some("cloud_pending"),
                 CloudTurn::Busy if retries < 3 => Some("cloud_retry"),
                 CloudTurn::Busy => Some("cloud_rejected"),
-                CloudTurn::Dropped(_) | CloudTurn::Stopped | CloudTurn::Refused => Some("cloud_uncertain"),
+                CloudTurn::Dropped(_) | CloudTurn::Stopped | CloudTurn::Refused(_) => Some("cloud_uncertain"),
             };
             if let Some(next) = next { delivery(&ctx, it, "cloud_sending", next)?; }
         }
@@ -1554,7 +1552,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
                 tokio::task::yield_now().await;
             }
-            CloudTurn::Stopped | CloudTurn::Refused => break,
+            CloudTurn::Stopped | CloudTurn::Refused(_) => break,
             CloudTurn::Failed(cause) => {
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
                 // The outcome and its status signal are already committed.
@@ -1650,7 +1648,7 @@ fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, lost: Option<Lost>, item: Opt
     if let Some(lost) = lost {
         monitor.transport_error = Some(now);
         disconnect::record(monitor, lost, &ctx.stream_turn, item.map(|it| it.id.as_str()),
-            ctx.codex_thread.as_deref(), now);
+            ctx.codex_thread.as_deref());
     }
     monitor.detach(now);
     publish(ctx, monitor)?;
@@ -1663,14 +1661,38 @@ fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, lost: Option<Lost>, item: Opt
 }
 
 /// One notice per recorded stream loss, however often its turn detaches and
-/// whether or not the monitor had ever counted as connected. The record
-/// itself remembers the notice, so a restart cannot repeat or skip it.
+/// whether or not the monitor had ever counted as connected.
+///
+/// The notice and the record's `noticed` mark are two writes, and either can
+/// fail. The notice carries a reference derived from the record, and it is
+/// looked up before it is written: writing it twice is impossible, and it is
+/// only marked once it is known to exist. A notice that could not be written
+/// stays unmarked and is tried again at the next detach or restore. A mark
+/// that could not be stored is found again through the notice itself.
 fn announce(ctx: &Ctx, monitor: &mut CloudMonitor) -> Result<()> {
-    let Some(record) = monitor.disconnect.as_mut().filter(|d| !d.noticed) else { return Ok(()) };
-    record.noticed = true;
-    let record = record.clone();
-    ctx.add("system", "Council", &disconnect::notice(Some(&record)), Some(json!({"disconnect": record})), None, None);
-    publish(ctx, monitor)
+    let Some(record) = monitor.disconnect.as_ref().filter(|d| !d.noticed) else { return Ok(()) };
+    let key = disconnect::notice_ref(record);
+    let mut noticed = record.clone();
+    noticed.noticed = true;
+    let store = &ctx.st.store;
+    match store.item_by_ref(&ctx.thread_id, "system", &key) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            let data = json!({"disconnect": noticed});
+            match store.add_item(&ctx.thread_id, "system", "Council", &disconnect::notice(Some(&noticed)), Some(&data), None, Some(&key)) {
+                Ok(item) => emit_item(&ctx.sink, &item),
+                Err(_) => return Ok(()),
+            }
+        }
+        // Unknown whether it exists. Neither write nor mark.
+        Err(_) => return Ok(()),
+    }
+    let mut marked = monitor.clone();
+    marked.disconnect = Some(noticed);
+    // Only a stored mark is kept in memory. A failure here is not a reason
+    // to stop monitoring: the next publish or restore settles it.
+    if publish(ctx, &marked).is_ok() { *monitor = marked; }
+    Ok(())
 }
 
 fn quiet_timer(monitor: &CloudMonitor) -> tokio::time::Sleep {
@@ -1973,6 +1995,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     // Anything at all on stdout, even unreadable, may mean Codex accepted the task.
     let mut any_output = false;
     let mut seen = disconnect::Tracker::default();
+    let echo = disconnect::Echo::new(msg);
     loop {
         tokio::select! {
             _ = quiet_timer(monitor), if !monitor.warned && !done && failure.is_none() => warn_quiet(ctx, monitor).await?,
@@ -1980,7 +2003,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Ok(Some(l)) => {
                     any_output = true;
                     let Ok(v) = serde_json::from_str::<Value>(&l) else {
-                        seen.note(Cause::MalformedStream);
+                        seen.note(Cause::MalformedStream, now_ms(), monitor.last_activity);
                         outcome_unknown = true;
                         continue;
                     };
@@ -1998,7 +2021,13 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or_default();
                         if stream_error(message) {
                             outcome_unknown = true;
-                            seen.note(Cause::StreamError);
+                            // The same text decides the cause only if it is not the prompt's.
+                            let cause = if echo.diagnostic(message).stream_error() {
+                                Cause::StreamError
+                            } else {
+                                Cause::AmbiguousStream
+                            };
+                            seen.note(cause, now_ms(), monitor.last_activity);
                             detached(ctx, monitor, Some(seen.finish(Default::default())), item)?;
                         } else if rejected_busy(message) && message.trim().lines().count() == 1 {
                             busy = true;
@@ -2012,7 +2041,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             retry_unsafe = true;
                         } else {
                             // Unbound, or a failure that contradicts a busy rejection.
-                            seen.note(Cause::AmbiguousStream);
+                            seen.note(Cause::AmbiguousStream, now_ms(), monitor.last_activity);
                             outcome_unknown = true;
                         }
                         continue;
@@ -2046,12 +2075,16 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         // ordinary warning item leaves the outcome readable.
                         let lost = v["item"]["type"] == "error"
                             && stream_error(v["item"]["message"].as_str().unwrap_or_default());
-                        if lost {
-                            seen.note(Cause::StreamError);
+                        let cause = if lost {
+                            let verified = echo.diagnostic(v["item"]["message"].as_str().unwrap_or_default());
+                            Some(if verified.stream_error() { Cause::StreamError } else { Cause::AmbiguousStream })
                         } else if kind.is_empty() {
-                            seen.note(Cause::MalformedStream);
-                        } else if !stream.matched {
-                            seen.note(Cause::AmbiguousStream);
+                            Some(Cause::MalformedStream)
+                        } else {
+                            (!stream.matched).then_some(Cause::AmbiguousStream)
+                        };
+                        if let Some(cause) = cause {
+                            seen.note(cause, now_ms(), monitor.last_activity);
                         }
                         outcome_unknown |= !stream.matched || kind.is_empty() || lost;
                         retry_unsafe |= !stream.started && kind != "thread.started";
@@ -2072,7 +2105,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Ok(None) => { eof = true; break; }
                 // This cannot undo a completion that was already verified.
                 Err(_) => {
-                    seen.note(Cause::ReadFailure);
+                    seen.note(Cause::ReadFailure, now_ms(), monitor.last_activity);
                     any_output = true;
                     outcome_unknown = true;
                     break;
@@ -2100,7 +2133,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             }
         }
     }
-    let mut end = disconnect::End { eof, ..Default::default() };
+    // When reading stopped, before any wait on the local process.
+    let mut end = disconnect::End { eof, at: now_ms(), last_progress: monitor.last_activity, ..Default::default() };
     // Record a verified completion before any wait on the local process.
     if let Some((terminal, line)) = completion.take() {
         *monitor = terminal;
@@ -2135,12 +2169,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         }
     };
     ctx.flush_raw();
-    // Kept only for a refused launch (see run_cloud): a scrubbed excerpt,
-    // with paths and any echo of the prompt removed as well.
-    ctx.cloud_stderr = super::cloud_capacity::excerpt(&err).map(|e| disconnect::mask(&e, msg));
-    // Beyond that, only two facts about the diagnostic leave this function.
-    end.stream_error = stream_error(&err);
-    end.said = disconnect::said(&err);
+    // No word of the diagnostic leaves this function. It is classified after
+    // every echo of the prompt is taken out, and only fixed descriptions and
+    // one validated number come back.
+    let diagnostic = echo.diagnostic(&err);
+    end.stream_error = diagnostic.stream_error();
+    end.said = diagnostic.said();
     if done {
         return Ok((!stopping).then_some(CloudTurn::Done));
     }
@@ -2153,7 +2187,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     // or usage error) stays an uncertain launch that may exist in Codex.
     if !resume && ctx.codex_thread.is_none() && !any_output && eof && exited
         && super::cloud_capacity::capacity_refusal(&err) {
-        return Ok(Some(CloudTurn::Refused));
+        return Ok(Some(CloudTurn::Refused(diagnostic.limit())));
     }
     let explicit_rejection = if err.trim().is_empty() { busy } else {
         err.trim().lines().count() == 1 && rejected_busy(&err)

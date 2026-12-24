@@ -12,54 +12,99 @@ use crate::store::{CloudDisconnect, CloudDisconnectCause as Cause, CloudMonitor}
 pub(super) struct Lost {
     pub cause: Cause,
     pub exit_code: Option<i32>,
+    /// When the cause was first seen, not when the monitor detached.
+    pub at: i64,
+    /// The provider progress known at that moment.
+    pub last_progress: Option<i64>,
     /// A fixed description of the launcher's own diagnostic, if it matched one.
     /// Shown once in a launch error. Never stored on the monitor.
     pub said: Option<&'static str>,
 }
 
-impl From<Cause> for Lost {
-    fn from(cause: Cause) -> Self {
-        Self { cause, exit_code: None, said: None }
+impl Lost {
+    pub(super) fn new(cause: Cause, at: i64, last_progress: Option<i64>) -> Self {
+        Self { cause, exit_code: None, at, last_progress, said: None }
     }
 }
 
-/// Which kind of problem the launcher's diagnostic names. Only the fixed
-/// description leaves this function, never a word of the diagnostic: it can
-/// hold private paths and the prompt itself.
-pub(super) fn said(stderr: &str) -> Option<&'static str> {
-    let e = stderr.to_ascii_lowercase();
-    let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
-    if has(&["unauthorized", "log in", "login", "sign in", "forbidden", "permission denied"]) {
-        Some("Codex reported a sign-in or permission problem")
-    } else if has(&["usage limit", "rate limit", "too many", "quota"]) {
-        Some("Codex reported a usage or rate limit")
-    } else {
-        None
+/// The words of one prompt. A CLI can echo its argument, whole, cut short
+/// or reshaped, so nothing that could be such an echo is ever read as a
+/// diagnosis.
+pub(super) struct Echo(std::collections::BTreeSet<String>);
+
+fn words(s: &str) -> impl Iterator<Item = String> + '_ {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase)
+}
+
+impl Echo {
+    pub(super) fn new(prompt: &str) -> Self {
+        Self(words(prompt).collect())
+    }
+
+    // A word of the prompt, or the start of one where an echo was cut off.
+    fn holds(&self, word: &str) -> bool {
+        self.0.range::<str, _>((std::ops::Bound::Included(word), std::ops::Bound::Unbounded)).next().is_some_and(|w| w.starts_with(word))
+    }
+
+    /// What the launcher printed, without anything the prompt could account for.
+    pub(super) fn diagnostic(&self, text: &str) -> Diagnostic {
+        Diagnostic(words(text).map(|w| (!self.holds(&w)).then_some(w)).collect())
     }
 }
 
-/// For the one error that still quotes the launcher (a refused launch, where
-/// the stated limit is the point): remove anything shaped like a path and
-/// every echo of the prompt from an already scrubbed excerpt.
-pub(super) fn mask(excerpt: &str, prompt: &str) -> String {
-    const ECHO: usize = 16;
-    let mut out = excerpt.to_owned();
-    let mut lines: Vec<&str> = prompt.lines().map(str::trim).filter(|l| l.chars().count() >= 4).collect();
-    lines.sort_by_key(|l| std::cmp::Reverse(l.len()));
-    for line in lines {
-        out = out.replace(line, "[prompt]");
-        // The excerpt is cut to length, so an echo can end mid-line.
-        let Some((cut, _)) = line.char_indices().nth(ECHO) else { continue };
-        while let Some(at) = out.find(&line[..cut]) {
-            let same: usize = out[at..].chars().zip(line.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
-            out.replace_range(at..at + same, "[prompt]");
+/// The launcher's own words, in order. None stands where a possible echo
+/// was, so its neighbours never join into a phrase. Whole words are matched,
+/// never parts of them, and every word of a phrase must be the launcher's
+/// own. A prompt that uses the same words therefore costs the specific
+/// description, and never produces a wrong one. Nothing kept here leaves
+/// this type: callers get fixed descriptions and one validated number.
+pub(super) struct Diagnostic(Vec<Option<String>>);
+
+impl Diagnostic {
+    // A trailing `*` accepts any ending of that word.
+    fn has(&self, phrases: &[&[&str]]) -> bool {
+        phrases.iter().any(|phrase| self.0.windows(phrase.len()).any(|at| {
+            at.iter().zip(*phrase).all(|(word, want)| word.as_deref().is_some_and(|word| match want.strip_suffix('*') {
+                Some(stem) => word.starts_with(stem),
+                None => word == *want,
+            }))
+        }))
+    }
+
+    /// The diagnostic itself names a lost stream. The same phrases as
+    /// `codex::stream_error`, which keeps deciding how the turn ends.
+    pub(super) fn stream_error(&self) -> bool {
+        self.has(&[&["stream", "ended"], &["stream", "disconnected"], &["reconnect*"], &["connection", "reset"],
+            &["timed", "out"], &["transport", "error"]])
+    }
+
+    /// Which kind of problem it names, in Council's words.
+    pub(super) fn said(&self) -> Option<&'static str> {
+        if self.has(&[&["unauthorized"], &["log", "in"], &["login"], &["sign", "in"], &["forbidden"], &["permission", "denied"]]) {
+            Some("Codex reported a sign-in or permission problem")
+        } else if self.has(&[&["usage", "limit"], &["rate", "limit*"], &["too", "many"], &["quota"]]) {
+            Some("Codex reported a usage or rate limit")
+        } else {
+            None
         }
     }
-    out.split(' ').map(|word| {
-        let path = word.contains(['/', '\\']) || word.trim_start_matches(['\'', '"', '(', '`']).starts_with('~');
-        // A separator of the excerpt itself is not a path.
-        if path && word != "/" { "[path]" } else { word }
-    }).collect::<Vec<_>>().join(" ")
+
+    /// The limit a refusal states: the word "limit" directly followed by a
+    /// plain number from 1 to 9999. Anything else is not a limit value.
+    pub(super) fn limit(&self) -> Option<u32> {
+        self.0.windows(2).find_map(|w| match (w[0].as_deref(), w[1].as_deref()) {
+            (Some("limit"), Some(n)) if n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()) =>
+                n.parse().ok().filter(|n| (1..=9999).contains(n)),
+            _ => None,
+        })
+    }
+}
+
+/// The error of a launch Codex refused. Fixed wording and a validated number only.
+pub(super) fn refused(limit: Option<u32>, wait_minutes: i64) -> String {
+    let limit = limit.map(|n| format!(" (limit {n})")).unwrap_or_default();
+    format!("{}: Codex reported a capacity or rate limit{limit}. Nothing was created in Codex. New cloud tasks on this account wait {wait_minutes} min.",
+        crate::projects::cloud_capacity::REFUSED)
 }
 
 /// How the launcher's output and process ended, once reading stopped.
@@ -73,25 +118,30 @@ pub(super) struct End {
     pub stream_error: bool,
     /// A verified result was read but could not be committed.
     pub unrecorded: bool,
-    /// See [said].
+    /// See [Diagnostic::said].
     pub said: Option<&'static str>,
+    /// When reading stopped, and the provider progress known then.
+    pub at: i64,
+    pub last_progress: Option<i64>,
 }
 
 /// What one exec stream showed. The first sign of trouble is the cause:
-/// whatever follows a broken stream is a consequence of it.
+/// whatever follows a broken stream is a consequence of it. Its time and the
+/// progress known then are taken with it, so later events cannot move them.
 #[derive(Debug, Default)]
-pub(super) struct Tracker(Option<Cause>);
+pub(super) struct Tracker(Option<(Cause, i64, Option<i64>)>);
 
 impl Tracker {
-    pub(super) fn note(&mut self, cause: Cause) {
-        self.0.get_or_insert(cause);
+    pub(super) fn note(&mut self, cause: Cause, now: i64, last_progress: Option<i64>) {
+        self.0.get_or_insert((cause, now, last_progress));
     }
 
     /// Only for a stream that ended without a usable terminal event.
     pub(super) fn finish(&self, end: End) -> Lost {
-        let (cause, exit_code) = if let Some(cause) = self.0 {
-            (cause, None)
-        } else if end.unrecorded {
+        if let Some((cause, at, last_progress)) = self.0 {
+            return Lost { said: end.said, ..Lost::new(cause, at, last_progress) };
+        }
+        let (cause, exit_code) = if end.unrecorded {
             (Cause::OutcomeNotRecorded, None)
         } else if end.stream_error {
             (Cause::StreamError, None)
@@ -103,17 +153,23 @@ impl Tracker {
                 _ => (Cause::AmbiguousStream, None),
             }
         };
-        Lost { cause, exit_code, said: end.said }
+        Lost { exit_code, said: end.said, ..Lost::new(cause, end.at, end.last_progress) }
     }
 }
 
 /// Record the loss on the monitor. One turn keeps its first cause and time,
 /// so a later consequence in the same stream cannot rewrite them. Nothing
 /// else on the monitor changes: progress, activity and bindings stay as seen.
-pub(super) fn record(monitor: &mut CloudMonitor, lost: Lost, turn: &str, item: Option<&str>, task: Option<&str>, now: i64) {
+pub(super) fn record(monitor: &mut CloudMonitor, lost: Lost, turn: &str, item: Option<&str>, task: Option<&str>) {
     if monitor.disconnect.as_ref().is_some_and(|d| d.turn.as_deref() == Some(turn)) { return; }
-    monitor.disconnect = Some(CloudDisconnect::new(lost.cause, now, Some(turn), item, task,
-        monitor.last_activity, lost.exit_code));
+    monitor.disconnect = Some(CloudDisconnect::new(lost.cause, lost.at, Some(turn), item, task,
+        lost.last_progress, lost.exit_code));
+}
+
+/// The timeline reference of a record's one notice. The same record always
+/// gives the same reference, which is what makes writing the notice repeatable.
+pub(super) fn notice_ref(record: &CloudDisconnect) -> String {
+    format!("disconnect-{}-{}", record.turn.as_deref().unwrap_or("turn"), record.at)
 }
 
 /// Only a confirmed new turn ends the previous turn's record: the task has

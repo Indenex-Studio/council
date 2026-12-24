@@ -13,11 +13,11 @@ progress() {
   printf '%s\n' '{"type":"item.completed","item":{"id":"p1","type":"agent_message","text":"Real progress"}}'
 }
 case "$msg" in
-  d498-stream-error)
+  d498-lost-event)
     bound
     printf '%s\n' '{"type":"error","message":"stream disconnected: '"$secret"'"}'
     exit 1;;
-  d498-stderr-stream)
+  d498-lost-stderr)
     bound
     echo "Error: app-server stream disconnected: $secret" >&2
     exit 1;;
@@ -83,6 +83,23 @@ case "$msg" in
   d498-refused*)
     echo "Error: too many concurrent cloud tasks for this account (limit 30) in /home/fixture/private while sending '$msg'" >&2
     exit 1;;
+  d498-signin*)
+    # A sign-in failure whose diagnostic echoes the prompt, whatever words that holds.
+    bound
+    echo "error: unauthorized, log in again. The prompt was: $msg" >&2
+    exit 1;;
+  d498-echo-error*)
+    # The same echo inside the stream's own error event.
+    bound
+    printf '%s\n' '{"type":"error","message":"invalid request: '"$msg"'"}'
+    exit 1;;
+  d498-malformed-progress)
+    # Unreadable output first, real progress only afterwards.
+    bound
+    printf '%s\n' '{"type":"item.completed","item":{"text":"'"$secret"
+    sleep 0.4
+    progress
+    exit 0;;
   d498-hold)
     bound; progress
     exec sleep 30;;
