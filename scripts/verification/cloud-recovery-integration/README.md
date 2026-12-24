@@ -192,7 +192,10 @@ those commands passed on that tree, within the limits above.
   the older behaviour: a harness error, not a defect in the combined code. Every other step of that
   run passed. The control now removes the notice and the mark together. The checks for one notice
   across the restarts, and for no message text or task ID in it, are unchanged.
-- `refresh-5b` is the same tree with the corrected test. See the evidence for its result.
+- `refresh-5b` is the same tree with the corrected test: every step passed, with all nine combined
+  tests, T498's seven named cases and T500's three. Before it was recorded, the nine tests passed
+  four times in a row on that tree, with one to four test threads. T498 had moved on again when
+  this set ran; the evidence names the newer commit, which no run here tested.
 
 What went wrong along the way, none of it retried silently:
 
