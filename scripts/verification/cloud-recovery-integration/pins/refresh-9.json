@@ -1,0 +1,124 @@
+{
+  "name": "refresh-9",
+  "notes": [
+    "Pins given by the coordinator after T498's commit 392e7534, which reads only fixed launcher statements from a diagnostic. T499, T500 and T501 are as in refresh-8.",
+    "T498 renamed its classification test to only_recognized_statements_at_the_start_of_a_line_are_read at this pin."
+  ],
+  "base": "c45a010dda2375b9f3190a3978b3146677b08b1e",
+  "combined_tree": "2e9aab4394dca4f63eaf63370c011b3477e576c6",
+  "pins": [
+    {
+      "task": 498,
+      "branch": "claude/council-t498-cloud-disconnect-diagnostics-and-transpo",
+      "commit": "392e753440c5abc95528c7bab6915c20c088289e",
+      "paths": [
+        "src-tauri/src/projects/tests/cloud_launch_tests.rs",
+        "src-tauri/src/projects/worker.rs",
+        "src-tauri/src/projects/worker/disconnect.rs",
+        "src-tauri/src/projects/worker/disconnect/tests.rs",
+        "src-tauri/src/store/mod.rs",
+        "src-tauri/src/store/projects.rs",
+        "src-tauri/tests/fakes/fake_codex_cloud_disconnect.sh"
+      ],
+      "tests": [
+        "projects::worker::disconnect::",
+        "store::projects::tests::cloud_",
+        "projects::tests::cloud_launch_tests::"
+      ],
+      "exact_tests": [
+        "projects::worker::disconnect::tests::a_launch_without_a_task_id_stores_no_path_or_prompt_text",
+        "projects::worker::disconnect::tests::an_echoed_prompt_never_decides_the_cause",
+        "projects::worker::disconnect::tests::a_cause_is_timed_when_it_is_first_seen_not_when_the_stream_ends",
+        "projects::worker::disconnect::tests::failed_notice_writes_leave_exactly_one_notice_after_restart",
+        "projects::worker::disconnect::tests::cause_survives_restart_and_busy_and_resets_only_on_a_new_turn",
+        "projects::worker::disconnect::tests::one_notice_per_disconnect_episode_also_across_turns_and_restarts",
+        "projects::tests::cloud_launch_tests::a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker",
+        "projects::worker::disconnect::tests::a_file_name_or_token_in_the_diagnostic_decides_neither_cause_nor_limit",
+        "projects::worker::disconnect::tests::a_loss_before_the_receipt_learns_the_task_the_same_turn_then_pins",
+        "projects::worker::disconnect::tests::quoted_values_decide_neither_cause_nor_limit",
+        "projects::worker::disconnect::tests::private_text_in_a_multiline_value_never_changes_cause_or_limit",
+        "projects::worker::disconnect::tests::only_recognized_statements_at_the_start_of_a_line_are_read"
+      ],
+      "source_cases": [
+        {
+          "path": "src-tauri/src/projects/worker/disconnect/tests.rs",
+          "test": "private_text_in_a_multiline_value_never_changes_cause_or_limit",
+          "variants": [
+            "lf",
+            "crlf",
+            "escaped",
+            "unclosed",
+            "single",
+            "backtick",
+            "unquoted",
+            "em-space",
+            "no-break-space",
+            "em-space-stream",
+            "curly",
+            "curly-path",
+            "curly-lines",
+            "guillemets",
+            "corner",
+            "bare-suffix",
+            "bare-colon",
+            "pipe",
+            "curly-plain",
+            "plain-stream",
+            "plain-stream-crlf",
+            "plain-stream-suffix",
+            "unknown-first",
+            "plain-sign-in",
+            "plain",
+            "plain-crlf"
+          ]
+        }
+      ]
+    },
+    {
+      "task": 499,
+      "branch": "claude/council-t499-codex-cloud-recovery-after-interrupted-r",
+      "commit": "6bd5e8c236109b66b561357369670c618b7ec2b2",
+      "paths": [
+        "src-tauri/src/projects/cloud.rs",
+        "src-tauri/src/projects/recovery.rs",
+        "src-tauri/src/projects/recovery/receipt.rs",
+        "src-tauri/src/projects/recovery/receipt/tests.rs"
+      ],
+      "tests": [
+        "projects::recovery::"
+      ]
+    },
+    {
+      "task": 500,
+      "branch": "claude/council-t500-prevent-stale-cloud-records-starving-unr",
+      "commit": "dc45f9fa7de61dacd3a2fce4ae165ab4d200c8e6",
+      "paths": [
+        "src-tauri/src/orchestration/dispatch.rs",
+        "src-tauri/src/orchestration/dispatch/capacity_tests.rs",
+        "src-tauri/src/projects/tests/cloud_autopilot_tests.rs"
+      ],
+      "tests": [
+        "orchestration::dispatch::",
+        "projects::tests::cloud_autopilot_tests::"
+      ],
+      "exact_tests": [
+        "projects::tests::cloud_autopilot_tests::a_finished_claude_session_releases_its_slot_and_files",
+        "projects::tests::cloud_autopilot_tests::a_claude_session_is_silent_only_after_its_branch_was_read",
+        "orchestration::dispatch::capacity_tests::an_unresolved_send_keeps_its_reservations_until_resolved"
+      ]
+    },
+    {
+      "task": 501,
+      "branch": "claude/council-t501-escalate-disconnected-reviewers-without",
+      "commit": "747ca186bfe77c8894a3fed560c9104d7148d52d",
+      "paths": [
+        "src-tauri/src/projects/autopilot.rs",
+        "src-tauri/src/projects/autopilot_failure_tests.rs"
+      ],
+      "tests": [
+        "projects::autopilot::tests::",
+        "projects::autopilot_failure_tests::"
+      ]
+    }
+  ]
+}

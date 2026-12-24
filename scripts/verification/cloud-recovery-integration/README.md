@@ -44,7 +44,8 @@ All sets are on base `c45a010d`.
 | `refresh-5b` | `c8274652` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `8541ed91` |
 | `refresh-6` | `87195ff9` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `90fed09c` |
 | `refresh-7` | `e6ff751a` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `019798e0` |
-| `refresh-8` (default) | `ca90ddbb` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `72e9d3d5` |
+| `refresh-8` | `ca90ddbb` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `72e9d3d5` |
+| `refresh-9` (default) | `392e7534` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `2e9aab43` |
 
 T499 has the same tree in every set, and T498 up to `refresh-3b`; their later commits there are
 empty. In `refresh-4` T498 changes the disconnect record and its notices (`3b7077bf` has the same
@@ -137,6 +138,14 @@ adds `quoted_values_decide_neither_cause_nor_limit`, ten in all. `refresh-8` add
 `only_the_launchers_own_words_are_classified_and_none_of_them_is_kept`, the test that holds T498's
 cases with the spaces U+2003 and U+00A0, twelve in all. The step with T498's own tests runs every
 test of its disconnect module besides.
+
+In `refresh-9` that last test is called `only_recognized_statements_at_the_start_of_a_line_are_read`.
+T498's multiline test is one test with a table of variants, so its name alone does not show which
+variants it holds. For it the pin set lists 26 by name: typographic quotes, guillemets, corner
+brackets, a pipe, bare suffixes, the multiline forms, and the positive controls in which the
+launcher's own plain statement decides. The tree step fails unless each stands in that test's source
+in the combined tree; the named step then runs the test. The test has no branch that skips a
+variant, which was checked by reading it, not by the runner.
 
 From `refresh-6` on, each set's evidence lists by name the combined tests and the named cases that
 the test output reports as run and passed, and a named step fails unless exactly its names passed.

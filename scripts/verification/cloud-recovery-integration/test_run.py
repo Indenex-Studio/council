@@ -226,6 +226,14 @@ class OtherWorktrees(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_a_tests_source_is_found_by_its_exact_name_only(self):
+        text = 'fn one() {\n    ("a", 1);\n}\n\nasync fn one_more() {\n    ("b", 2);\n}\n'
+        self.assertEqual(run.test_source(text, "one"), 'fn one() {\n    ("a", 1);\n}')
+        self.assertIn('("b",', run.test_source(text, "one_more"))
+        self.assertNotIn('("b",', run.test_source(text, "one"))
+        self.assertIsNone(run.test_source(text, "on"))
+        self.assertIsNone(run.test_source(text + text, "one"), "a name that is there twice is not trusted")
+
     def test_local_paths_are_scrubbed(self):
         private = Path("/somewhere/council-t503-run-abc")
         text = f"fatal: {private}/combined is bad; {run.ROOT}/src-tauri; {Path.home()}/.config"

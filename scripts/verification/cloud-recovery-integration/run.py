@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 OVERLAY = HERE / "overlay"
 EVIDENCE = HERE / "evidence"
-DEFAULT_PINS = "refresh-8"
+DEFAULT_PINS = "refresh-9"
 TEST_FILE = "cloud_recovery_combined_tests.rs"
 FAKE_FILE = "fake_codex_cloud_recovery.sh"
 HOST_FILE = "src-tauri/src/projects/autopilot_failure_tests.rs"
@@ -135,6 +135,18 @@ def add_worktree(tree, commit):
     tree = Path(tree)
     git("worktree", "add", "-q", "--detach", str(tree), commit)
     CREATED.add(tree)
+
+
+def test_source(text, name):
+    """The source of one top-level test function, from its `fn` line to its closing brace."""
+    lines = text.splitlines()
+    starts = [i for i, line in enumerate(lines) if re.match(rf"(async )?fn {re.escape(name)}\(", line)]
+    if len(starts) != 1:
+        return None
+    for end in range(starts[0] + 1, len(lines)):
+        if lines[end] == "}":
+            return "\n".join(lines[starts[0]:end + 1])
+    return None
 
 
 def sha256(path):
@@ -314,7 +326,21 @@ def execute(args, pins, pins_file, work):
                     raise Failed(f"{path} differs from T{pin['task']}")
         if facts["combined_tree"] != pins["combined_tree"]:
             raise Failed(f"combined tree is {facts['combined_tree']}, the pin set expects {pins['combined_tree']}")
-        return f"tree {facts['combined_tree']}; each changed path equals its branch"
+        # Variants a pin set expects inside one table-driven test: each must stand in that test's
+        # source in the combined tree. Whether the test then runs and passes is its named step.
+        found = 0
+        for pin in pins["pins"]:
+            for case in pin.get("source_cases", []):
+                body = test_source((tree / case["path"]).read_text(), case["test"])
+                if body is None:
+                    raise Failed(f"no test {case['test']} in {case['path']}")
+                missing = [m for m in case["variants"] if f'("{m}",' not in body]
+                if missing:
+                    raise Failed(f"{case['test']} has no variant named: {', '.join(missing)}")
+                found += len(case["variants"])
+        facts["source_cases"] = [{"task": pin["task"], **case} for pin in pins["pins"] for case in pin.get("source_cases", [])]
+        seen_cases = f"; {found} named variants found in the source of their tests" if found else ""
+        return f"tree {facts['combined_tree']}; each changed path equals its branch{seen_cases}"
 
     def overlay():
         shutil.copy2(OVERLAY / TEST_FILE, tree / "src-tauri/src/projects" / TEST_FILE)
@@ -442,6 +468,9 @@ def report(r):
     for s in named:
         lines += ["", f"{s['title']}: the test output names these as run and passed:",
                   *[f"- `{name.rsplit('::', 1)[-1]}`" for name in s["ran_ok"]]]
+    for case in r.get("source_cases", []):
+        lines += ["", f"Variants found by name in the source of `{case['test']}` (T{case['task']}), which ran in the named step:",
+                  ", ".join(f"`{v}`" for v in case["variants"])]
     failing = [(s["title"], name) for s in r["steps"] for name in s.get("failing", [])]
     if failing:
         lines += ["", "Failing tests:", *[f"- {title}: `{name}`" for title, name in failing]]
