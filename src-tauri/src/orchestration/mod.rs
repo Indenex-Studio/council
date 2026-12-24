@@ -143,11 +143,16 @@ pub(crate) fn guard_base(
         return Ok(());
     };
     ensure!(!denied.iter().any(|id| id.as_str() == Some(base)), "Model denied");
-    let c = store.conn();
+    open_rows(&store.conn(), account, kind, base)
+}
+
+/// Every catalog row for this exact ID must be free of paid flags and available. No row is no
+/// restriction. Any restricting row wins.
+fn open_rows(c: &rusqlite::Connection, account: Option<&str>, kind: BackendKind, id: &str) -> Result<()> {
     let mut q = c.prepare(
         "SELECT body FROM orchestration_models WHERE model=?1 COLLATE NOCASE AND (account=?2 OR ?2 IS NULL)",
     )?;
-    for body in q.query_map(params![base, account], |r| r.get::<_, String>(0))? {
+    for body in q.query_map(params![id, account], |r| r.get::<_, String>(0))? {
         let v: Value = serde_json::from_str(&body?)?;
         if v["provider"].as_str().is_some_and(|p| p != kind.as_str()) {
             continue;
@@ -161,6 +166,31 @@ pub(crate) fn guard_base(
         ensure!(open, "Model unavailable on this account");
     }
     Ok(())
+}
+
+/// The account's policy for a model the provider reports in place of the one requested (the same
+/// ID with or without `[1m]`, or the ID behind a stored alias). The reported ID must pass what a
+/// direct selection of it would: the denials that apply to this agent, and the restrictions on
+/// its own catalog row and on its base ID. The launch only checked the requested ID.
+pub(crate) fn guard_reported(
+    c: &rusqlite::Connection,
+    account: &str,
+    kind: BackendKind,
+    project: Option<&str>,
+    agent: &str,
+    model: &str,
+) -> Result<()> {
+    let base = context_base(kind, model);
+    for layer in routing::layers_on(c, kind.as_str(), project, Some(agent), None)? {
+        for id in layer["denied"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            ensure!(
+                !id.eq_ignore_ascii_case(model) && !base.is_some_and(|b| id.eq_ignore_ascii_case(b)),
+                "Model denied"
+            );
+        }
+    }
+    open_rows(c, Some(account), kind, model)?;
+    base.map_or(Ok(()), |b| open_rows(c, Some(account), kind, b))
 }
 
 /// `standard_model` for a model chosen for `kind`. Only Claude has a generic Opus.

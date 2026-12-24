@@ -370,7 +370,29 @@ pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
             && body["requested_model"]
                 .as_str()
                 .is_some_and(|wanted| wanted.trim_end_matches("[1m]") == m.trim_end_matches("[1m]"));
-        if mismatch && !same_id {
+        // Legacy Claude aliases resolve to a full ID. Never treat another
+        // family (or a different exact ID) as a successful pin.
+        let alias = body["requested_model"].as_str().unwrap_or_default();
+        let family = alias.trim_end_matches("[1m]");
+        let resolved_alias = provider == "claude"
+            && matches!(family, "opus" | "sonnet" | "haiku")
+            && m.split('-').any(|part| part == family);
+        // An equivalent ID is still another selection. Accept it only if this account's policy
+        // would let it be chosen directly: the launch checked the requested ID, not this one.
+        let refused = if mismatch && (same_id || resolved_alias) {
+            guard_reported(
+                &c,
+                &account,
+                BackendKind::parse(&provider)?,
+                body["project_id"].as_str(),
+                id,
+                m,
+            )
+            .err()
+        } else {
+            None
+        };
+        if mismatch && (!same_id || refused.is_some()) {
             body["reason"] = json!("Provider returned a different ID")
         }
         if let Some(e) = v["result"]["reasoningEffort"].as_str() {
@@ -386,18 +408,14 @@ pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
                 params![account, m, row(&account, &provider, m).to_string()],
             )?;
         }
-        // Legacy Claude aliases resolve to a full ID. Never treat another
-        // family (or a different exact ID) as a successful pin.
-        let alias = body["requested_model"].as_str().unwrap_or_default();
-        let family = alias.trim_end_matches("[1m]");
-        let resolved_alias = provider == "claude"
-            && matches!(family, "opus" | "sonnet" | "haiku")
-            && m.split('-').any(|part| part == family);
         if body["effort"].is_string()
             && body["confirmed_effort"].is_string()
             && body["effort"] != body["confirmed_effort"]
         {
             bail!("{provider} reported a different effort than requested")
+        }
+        if let Some(e) = refused {
+            bail!("{provider} reported {m}, which this account's policy does not allow: {e}")
         }
         if mismatch && !resolved_alias && !same_id {
             bail!("{provider} reported a different model than requested")

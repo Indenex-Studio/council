@@ -698,3 +698,122 @@ fn a_generic_opus_policy_saves_and_previews_through_the_desktop_commands() {
         assert_eq!(launched.unwrap().as_deref(), Some(OPUS), "{policy}");
     }
 }
+
+/// T507: the model the provider reports is held to the account's policy before it is accepted
+/// as the same model as the request. The launch only checked the requested ID.
+#[test]
+fn a_reported_variant_is_held_to_the_account_policy_before_it_is_accepted() {
+    let wide = format!("{OPUS}[1m]");
+    const DIFFERENT: &str = "Provider returned a different ID";
+    // One real worker thread per case, so project and agent policy layers apply as at launch.
+    let report = |st: &Arc<AppState>, p: &str, b: &Account, requested: &str, reported: &str| {
+        let t = st.store.create_thread(p, "job", "task", "claude", &b.id, Some(requested), "read_only", "user").unwrap();
+        let g = events::begin(&st.store, &t.id, Some(p), b, Some(t.generation), Some(requested), None).unwrap();
+        let outcome = events::observe(&st.store, &t.id, g, &json!({"type":"system","subtype":"init","model":reported}));
+        let body: String = st.store.conn().query_row("SELECT body FROM orchestration_runs WHERE id=?", [&t.id], |r| r.get(0)).unwrap();
+        let run: Value = serde_json::from_str(&body).unwrap();
+        // What was requested and what was reported are recorded either way.
+        assert_eq!((run["requested_model"].as_str(), run["confirmed_model"].as_str()), (Some(requested), Some(reported)));
+        (outcome.map_err(|e| e.to_string()), run["reason"].as_str().unwrap_or_default().to_string(), t.id)
+    };
+    let deny = |st: &Arc<AppState>, scope: Value, ids: &[&str]| {
+        let mut input = scope;
+        input["policy"] = json!({"denied": ids});
+        save(&st.store, &input).unwrap();
+    };
+
+    // Unrestricted: the base request answered with its [1m] variant is accepted, and the reverse.
+    let (st, _, p, _, b) = fixture();
+    for (requested, reported) in [(OPUS, wide.as_str()), (wide.as_str(), OPUS), (OPUS, OPUS)] {
+        let (outcome, reason, _) = report(&st, &p, &b, requested, reported);
+        assert!(outcome.is_ok() && reason != DIFFERENT, "{requested} -> {reported}: {outcome:?} {reason}");
+    }
+    // Open rows for both IDs, even confirmed ones, change nothing.
+    for id in [OPUS, wide.as_str()] {
+        catalog_row(&st, &b, id, json!({}));
+        fake_proof(&st, &b, id);
+    }
+    assert!(report(&st, &p, &b, OPUS, &wide).0.is_ok());
+    // Another Opus is a mismatch, not an equivalent, with or without the suffix.
+    for reported in ["claude-opus-5-5", "claude-opus-5-5[1m]", "claude-sonnet-5-5"] {
+        let (outcome, reason, _) = report(&st, &p, &b, OPUS, reported);
+        assert_eq!(outcome.unwrap_err(), "claude reported a different model than requested", "{reported}");
+        assert_eq!(reason, DIFFERENT);
+    }
+
+    // Denials of the variant, at each scope a direct selection would meet them.
+    for ids in [&[wide.as_str()][..], &["opus[1m]"][..]] {
+        for scope in ["global", "provider", "project", "agent"] {
+            let (st, _, p, _, b) = fixture();
+            let (_, _, agent) = report(&st, &p, &b, OPUS, OPUS);
+            let key = match scope {
+                "global" => json!({"scope":"global"}),
+                "provider" => json!({"scope":"provider","provider":"claude"}),
+                "project" => json!({"scope":"project","project_id":p,"provider":"claude"}),
+                _ => json!({"scope":"agent","thread_id":agent,"provider":"claude"}),
+            };
+            // The direct selection is refused...
+            deny(&st, key.clone(), ids);
+            let direct = if scope == "agent" {
+                launch(&st.store, &st.settings(), &b, Some(&p), Some(&agent), Some(&wide), None).map(|_| ())
+            } else {
+                projects::prepare_thread(&st, &request(&p, &b, Some(&wide)), json!({})).map(|_| ())
+            };
+            assert!(direct.is_err(), "{scope} {ids:?}");
+            // ...and so is receiving it in answer to the base request, on that agent.
+            let generation = st.store.thread(&agent).unwrap().generation;
+            let g = events::begin(&st.store, &agent, Some(&p), &b, Some(generation), Some(OPUS), None).unwrap();
+            let e = events::observe(&st.store, &agent, g, &json!({"type":"system","subtype":"init","model":wide})).unwrap_err().to_string();
+            assert!(e.contains(&wide) && e.contains("Model denied"), "{scope} {ids:?}: {e}");
+            if scope != "agent" {
+                let (outcome, reason, _) = report(&st, &p, &b, OPUS, &wide);
+                assert!(outcome.unwrap_err().contains("Model denied"), "{scope} {ids:?}");
+                assert_eq!(reason, DIFFERENT);
+            }
+            // The base itself, exactly as requested, is still accepted.
+            let (outcome, reason, _) = report(&st, &p, &b, OPUS, OPUS);
+            assert!(outcome.is_ok() && reason != DIFFERENT, "{scope} {ids:?}");
+        }
+    }
+    // A denial in another project, or for Codex, is not this agent's.
+    let (st, _, p, _, b) = fixture();
+    deny(&st, json!({"scope":"project","project_id":"elsewhere","provider":"claude"}), &[&wide]);
+    deny(&st, json!({"scope":"provider","provider":"codex"}), &[&wide]);
+    assert!(report(&st, &p, &b, OPUS, &wide).0.is_ok());
+
+    // Usage flags on the reported variant's own row, however it was reached.
+    for flag in [json!({"requires_extra_usage":true}), json!({"extra_usage":true}), json!({"paid":true}), json!({"requires_credits":true}),
+        json!({"subscription_included":false}), json!({"account_available":false}), json!({"billing":"credits"})] {
+        let (st, _, p, _, b) = fixture();
+        catalog_row(&st, &b, &wide, flag.clone());
+        assert!(projects::prepare_thread(&st, &request(&p, &b, Some(&wide)), json!({})).is_err(), "{flag}");
+        for requested in [OPUS, "opus", "opus[1m]"] {
+            let (outcome, reason, _) = report(&st, &p, &b, requested, &wide);
+            let e = outcome.unwrap_err();
+            assert!(e.contains("Model unavailable on this account"), "{flag} {requested}: {e}");
+            assert_eq!(reason, DIFFERENT, "{flag} {requested}");
+        }
+        // The flag stays on the row: the report does not overwrite the evidence.
+        let kept: String = st.store.conn()
+            .query_row("SELECT body FROM orchestration_models WHERE account=? AND model=?", params![b.id, wide], |r| r.get(0)).unwrap();
+        let kept: Value = serde_json::from_str(&kept).unwrap();
+        assert!(flag.as_object().unwrap().iter().all(|(k, v)| &kept[k] == v), "{flag}: {kept}");
+        assert!(report(&st, &p, &b, OPUS, OPUS).0.is_ok(), "{flag}");
+        // Another account's flag is not this account's.
+        let other = st.store.add_account(BackendKind::Claude, "other", Some(Path::new("/run/media/system/NVME2TB/WAR/council-test/o"))).unwrap();
+        assert!(report(&st, &p, &other, OPUS, &wide).0.is_ok(), "{flag}");
+    }
+    // A restricted base refuses the variant request answered with the base, and a stored alias
+    // answered with a denied or flagged ID.
+    let (st, _, p, _, b) = fixture();
+    catalog_row(&st, &b, OPUS, json!({"requires_extra_usage":true}));
+    assert!(report(&st, &p, &b, &wide, OPUS).0.unwrap_err().contains("Model unavailable on this account"));
+    assert!(report(&st, &p, &b, "opus", OPUS).0.unwrap_err().contains("Model unavailable on this account"));
+    assert!(report(&st, &p, &b, "opus", &wide).0.is_err(), "the variant answers to its base");
+    assert!(report(&st, &p, &b, "opus", "claude-opus-5-5").0.is_ok(), "an older Opus is untouched by 5.6's flag");
+    let (st, _, p, _, b) = fixture();
+    deny(&st, json!({"scope":"provider","provider":"claude"}), &["opus"]);
+    assert!(report(&st, &p, &b, "opus", OPUS).0.unwrap_err().contains("Model denied"));
+    assert!(report(&st, &p, &b, "opus[1m]", &wide).0.unwrap_err().contains("Model denied"));
+    assert!(report(&st, &p, &b, "opus", "claude-opus-5-5").0.is_ok());
+}
