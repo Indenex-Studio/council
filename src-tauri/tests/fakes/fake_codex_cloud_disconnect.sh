@@ -186,6 +186,35 @@ case "$msg" in
     sleep 1.5 2>/dev/null &
     sleep 0.3
     exit 3;;
+  d498-mixed-stderr-first*)
+    # T533: the launcher states the loss on stderr. Progress follows, then (for -malformed)
+    # unreadable output, then an error event on stdout, then the end.
+    bound
+    echo "Error: app-server stream disconnected: $secret" >&2
+    sleep 0.5
+    progress
+    case "$msg" in *-malformed)
+      sleep 0.3
+      printf '%s\n' '{"type":"item.completed","item":{"text":"'"$secret";;
+    esac
+    sleep 0.5
+    printf '%s\n' '{"type":"error","message":"stream disconnected: '"$secret"'"}'
+    sleep 0.3
+    exit 1;;
+  d498-mixed-stdout-first*)
+    # The other order: unreadable output (for -malformed) or an error event first, progress,
+    # then the statement on stderr.
+    bound
+    case "$msg" in
+      *-malformed) printf '%s\n' '{"type":"item.completed","item":{"text":"'"$secret";;
+      *) printf '%s\n' '{"type":"error","message":"stream disconnected: '"$secret"'"}';;
+    esac
+    sleep 0.5
+    progress
+    sleep 0.5
+    echo "Error: app-server stream disconnected: $secret" >&2
+    sleep 0.3
+    exit 1;;
   d498-hold)
     bound; progress
     exec sleep 30;;

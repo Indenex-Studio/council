@@ -1968,21 +1968,23 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     // The provider progress known right now, for the diagnostic reader: 0 is none.
     let progress = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(monitor.last_activity.unwrap_or(0)));
     let known = progress.clone();
+    // The diagnostic so far, with when each part arrived, so a statement in it is dated by its
+    // arrival and can be weighed against the output while the turn still runs.
+    let said = std::sync::Arc::new(std::sync::Mutex::new(disconnect::Stderr::default()));
+    let saying = said.clone();
     let mut err_reader = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
-        let mut bytes = Vec::new();
-        // How much had arrived by when, so a statement is dated by its arrival and not by the end of the turn.
-        let mut arrived: Vec<(usize, disconnect::When)> = Vec::new();
-        let mut truncated = false;
         loop {
             let n = stderr.read(&mut buf).await.ok()?;
-            if n == 0 { return if truncated { None } else { String::from_utf8(bytes).ok().map(|text| (text, arrived)) }; }
-            if bytes.len() + n > 32_000 {
-                truncated = true;
-            } else if !truncated {
-                bytes.extend_from_slice(&buf[..n]);
+            let mut said = saying.lock().ok()?;
+            if n == 0 { return (!said.truncated).then_some(()); }
+            if said.bytes.len() + n > 32_000 {
+                said.truncated = true;
+            } else if !said.truncated {
+                said.bytes.extend_from_slice(&buf[..n]);
                 let last_progress = Some(known.load(std::sync::atomic::Ordering::Relaxed)).filter(|&at| at != 0);
-                arrived.push((bytes.len(), disconnect::When { at: now_ms(), last_progress }));
+                let total = said.bytes.len();
+                said.arrived.push((total, disconnect::When { at: now_ms(), last_progress }));
             }
         }
     });
@@ -2048,7 +2050,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                                 Cause::AmbiguousStream
                             };
                             seen.note(cause, now_ms(), monitor.last_activity);
-                            detached(ctx, monitor, Some(seen.finish(Default::default())), item)?;
+                            // A loss the launcher already stated in its diagnostic came first, and keeps its time.
+                            let stated = said.lock().ok().and_then(|said| said.stream_error(&echo, false));
+                            detached(ctx, monitor, Some(seen.finish(disconnect::End { stream_error: stated, ..Default::default() })), item)?;
                         } else if rejected_busy(message) && message.trim().lines().count() == 1 {
                             busy = true;
                         } else if stream.matched && kind == "turn.failed" && !busy {
@@ -2186,23 +2190,20 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         let _ = child.start_kill();
     }
     // A partial diagnostic cannot establish that a busy retry is safe.
-    let (err, arrived) = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut err_reader).await {
-        Ok(Ok(Some(read))) => read,
-        _ => {
-            err_reader.abort();
-            outcome_unknown = true;
-            Default::default()
-        }
-    };
+    let complete = matches!(tokio::time::timeout(std::time::Duration::from_secs(2), &mut err_reader).await, Ok(Ok(Some(()))));
+    if !complete {
+        err_reader.abort();
+        outcome_unknown = true;
+    }
+    let said = said.lock().map(|mut said| std::mem::take(&mut *said)).unwrap_or_default();
+    let err = if complete { String::from_utf8(said.bytes.clone()).unwrap_or_default() } else { String::new() };
     ctx.flush_raw();
     // No word of the diagnostic leaves this function. It is classified after
     // every echo of the prompt is taken out, and only fixed descriptions and
     // one validated number come back.
     let diagnostic = echo.diagnostic(&err);
     // A loss the launcher stated is dated by when that statement arrived.
-    end.stream_error = diagnostic.stream_error_after().map(|bytes| {
-        arrived.iter().find(|(total, _)| *total >= bytes).map_or(disconnect::When { at: end.at, last_progress: end.last_progress }, |(_, when)| *when)
-    });
+    end.stream_error = if complete && !err.is_empty() { said.stream_error(&echo, true) } else { None };
     end.said = diagnostic.said();
     if done {
         return Ok((!stopping).then_some(CloudTurn::Done));

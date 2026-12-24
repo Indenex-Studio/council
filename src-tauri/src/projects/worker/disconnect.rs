@@ -144,7 +144,8 @@ impl Echo {
         let last = said.len() - 1;
         self.words.windows(said.len()).any(|prompt| (0..=last).all(|i| {
             let (prompt, word) = (prompt[i].as_str(), said[i].as_str());
-            prompt == word || (i == 0 && prompt.ends_with(word)) || (i == last && prompt.starts_with(word))
+            // One word can be cut at both ends: `reconnecting` out of `isReconnectingNow`.
+            prompt == word || (last == 0 && prompt.contains(word)) || (i == 0 && prompt.ends_with(word)) || (i == last && prompt.starts_with(word))
         }))
     }
 
@@ -257,6 +258,30 @@ pub(super) fn refused(refusal: Refusal, wait_minutes: i64) -> String {
 pub(super) struct When {
     pub at: i64,
     pub last_progress: Option<i64>,
+}
+
+/// What the launcher has written to its diagnostic channel so far, shared
+/// between the task that reads it and the turn. It stays here: the turn
+/// only ever takes fixed facts and times out of it.
+#[derive(Default)]
+pub(super) struct Stderr {
+    pub bytes: Vec<u8>,
+    /// How much had arrived by when, with the provider progress known then.
+    pub arrived: Vec<(usize, When)>,
+    pub truncated: bool,
+}
+
+impl Stderr {
+    /// When the launcher stated that its stream was lost, if it has. While
+    /// it is still writing, only whole lines count: the end of an unfinished
+    /// line could still change what it says.
+    pub(super) fn stream_error(&self, echo: &Echo, finished: bool) -> Option<When> {
+        if self.truncated { return None; }
+        let whole = if finished { self.bytes.len() } else { self.bytes.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1) };
+        let text = std::str::from_utf8(&self.bytes[..whole]).ok()?;
+        let after = echo.diagnostic(text).stream_error_after()?;
+        self.arrived.iter().find(|(total, _)| *total >= after).map(|(_, when)| *when)
+    }
 }
 
 /// How the launcher's output and process ended. Each part carries the time

@@ -675,6 +675,8 @@ fn only_recognized_statements_at_the_start_of_a_line_are_read() {
         "Error: too many requests (limit 7341)\nError: app-server stream disconnected\nreconnecting soon",
         "we timed outside the window; rate limit exceeded (limit 7341)x; unauthorized-users forbidden",
         "the stream ended\ttoo many requests (limit 7341), connection resets, misstream disconnected",
+        // T533: one word cut at both ends.
+        "isReconnectingNow or xforbiddeny, an_unauthorizedly_named flag and nonreconnectingness",
     ] {
         let at: Vec<usize> = prompt.char_indices().map(|(i, _)| i).chain([prompt.len()]).collect();
         for (n, &from) in at.iter().enumerate() {
@@ -686,6 +688,17 @@ fn only_recognized_statements_at_the_start_of_a_line_are_read() {
             }
         }
     }
+    for (stderr, prompt) in [("Reconnecting", "isReconnectingNow"), ("Reconnecting... 2/5", "isReconnectingNow"),
+        ("error: forbidden", "xforbiddeny"), ("unauthorized: no", "preunauthorizedly"), ("Reconnecting", "Reconnecting")] {
+        assert_eq!(read(stderr, prompt), NOTHING, "{stderr:?} of {prompt:?}");
+    }
+    // A prompt word that does not hold the whole statement word suppresses nothing.
+    assert_eq!(read("Reconnecting... 2/5", "isReconnectNow, reconnect, reconnected, connecting"), (None, true, None));
+    assert_eq!(read("error: forbidden", "forbid, forbidding, bidden"), (SIGN_IN, false, None));
+    assert_eq!(read("error: unauthorized, log in again", "authorized or unauthorize"), (SIGN_IN, false, None));
+    // Only a one-word statement is looked for inside one word.
+    assert_eq!(read("stream ended", "xstream endedy"), NOTHING);
+    assert_eq!(read("stream ended", "mainstreamy ended"), (None, true, None));
     // The launcher's own statements beside those prompts still count.
     let prompt = "note that too many requests (limit 7341) valuable items were sent and the downstream disconnected yesterday";
     assert_eq!(read("Error: too many concurrent cloud tasks for this account (limit 30)", prompt), (LIMIT, false, Some(30)));
@@ -1224,6 +1237,21 @@ async fn an_echo_cut_inside_a_word_decides_neither_limit_nor_cause() {
         assert!(error.starts_with("Codex did not accept the cloud task: the launcher ended without creating one, and Council did not recognize its reason."), "{end}: {error}");
         assert!(!error.contains("7341") && !error.contains("limit") && !error.contains("SENTINEL"), "{end}: {error}");
     }
+    // T533: one word cut at both ends, and the same statement under a prompt that does not hold it.
+    for (prompt, piece, cause) in [
+        ("d498-clip set isReconnectingNow to false", "Reconnecting", Cause::LauncherExit),
+        ("d498-clip set isReconnectingNow to false", "Reconnecting... 2/5", Cause::LauncherExit),
+        ("d498-clip set isReconnectNow to false", "Reconnecting... 2/5", Cause::StreamError),
+        ("d498-clip set isReconnectingNow to false", "Error: connection reset", Cause::StreamError),
+    ] {
+        let f = Fixture::new();
+        cut(&f, piece);
+        f.monitor(Some(prompt)).await;
+        f.delivered(prompt, "cloud_uncertain").await;
+        f.until("noticed", Fixture::noticed).await;
+        assert_eq!(f.thread().cloud_monitor.unwrap().disconnect.unwrap().cause, cause, "{piece} of {prompt}");
+        f.stop().await;
+    }
     // Positive control: the launcher's own refusal, in words the prompt does not hold.
     let f = Fixture::with_task(false);
     cut(&f, "Error: too many concurrent cloud tasks for this account (limit 30)");
@@ -1291,4 +1319,36 @@ async fn exit_closed_output_and_a_stated_loss_are_each_dated_when_seen() {
     assert!(d.at >= progress && d.at <= progress + 800, "exit at {}, progress at {progress}", d.at);
     assert!(d.at + 500 <= detached, "exit at {}, detached at {detached}", d.at);
     assert_eq!(d.last_progress, Some(progress));
+}
+
+#[tokio::test]
+async fn the_earliest_sign_across_output_and_diagnostic_is_stored_and_noticed() {
+    // T533. A loss can show on stderr and on stdout, in either order, with progress and
+    // unreadable output in between. The first sign is the record, in storage and in the notice.
+    for (prompt, cause) in [
+        ("d498-mixed-stderr-first", Cause::StreamError),
+        ("d498-mixed-stderr-first-malformed", Cause::StreamError),
+        ("d498-mixed-stdout-first", Cause::StreamError),
+        ("d498-mixed-stdout-first-malformed", Cause::MalformedStream),
+    ] {
+        let f = Fixture::new();
+        f.monitor(Some(prompt)).await;
+        f.delivered(prompt, "cloud_uncertain").await;
+        f.until("noticed", Fixture::noticed).await;
+        // Wait for the stream to end, so every later sign has been seen.
+        f.until("ended", |f| f.thread().cloud_monitor.is_some_and(|m| m.last_activity.is_some())).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let m = f.thread().cloud_monitor.unwrap();
+        let d = m.disconnect.clone().unwrap();
+        let progress = m.last_activity.unwrap();
+        assert_eq!(d.cause, cause, "{prompt}");
+        // The first sign came half a second before the progress.
+        assert!(d.at + 300 <= progress, "{prompt}: cause at {}, progress at {progress}", d.at);
+        assert_eq!(d.last_progress, None, "{prompt}: progress after the cause is not what was known at it");
+        let notices = f.notices();
+        assert_eq!(notices.len(), 1, "{prompt}");
+        assert_eq!(notices[0].data, Some(json!({"disconnect": d})), "{prompt}");
+        assert!(notices[0].text.contains(&phrase(d.cause, d.exit_code).unwrap()), "{prompt}");
+        f.stop().await;
+    }
 }
