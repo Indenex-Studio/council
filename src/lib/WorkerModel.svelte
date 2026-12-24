@@ -3,7 +3,7 @@
   import { app } from "./state.svelte";
   import RoutingDecision from "./RoutingDecision.svelte";
   import {
-    available, decisionProblem, getRouting, nativeRouting, onCoverageExpiry, previewRouting,
+    decisionProblem, deniedBy, getRouting, nativeRouting, onCoverageExpiry, previewRouting, usable as selectable,
     type Decision, type Model, type Policy, type Scope, type Snapshot,
   } from "./orchestration";
 
@@ -39,9 +39,9 @@
   function eligible(m: Model) {
     const visualFit = !visual || (Array.isArray(m.capabilities) &&
       m.capabilities.some(c => ["vision", "visual", "visual_qa"].includes(c)));
-    return visualFit && available(m) && (!fixedModel || m.id === fixedModel) &&
+    return visualFit && selectable(m, models) && (!fixedModel || m.id === fixedModel) &&
       (!fixedEffort || m.efforts.includes(fixedEffort)) &&
-      !rules?.denied?.includes(m.id) && (!rules?.allowed || rules.allowed.includes(m.id));
+      !deniedBy(rules, m.id, provider) && (!rules?.allowed || rules.allowed.includes(m.id));
   }
   const selected = $derived(models.find(m => m.id === model && eligible(m)));
   const options = $derived<Policy>({ ...(model && { model }), ...(effort && { effort }) });

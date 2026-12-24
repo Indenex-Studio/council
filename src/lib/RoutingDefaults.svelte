@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { available, standardModel, type Model, type Policy } from "./orchestration";
+  import { deniedBy, standardModel, usable, type Model, type Policy } from "./orchestration";
 
   let { policy, models, fields, change }: {
     policy: Policy; models: Model[]; fields: string[]; change: (policy: Policy) => void;
@@ -8,7 +8,7 @@
   const roles = { coordinator: "Coordinator", worker: "Worker", reviewer: "Reviewer" };
   type Role = keyof typeof roles;
   const enabled = (key: keyof Policy) => fields.includes(key);
-  const choices = $derived(models.filter(m => available(m) && !policy.denied?.includes(m.id)));
+  const choices = $derived(models.filter(m => usable(m, models) && !deniedBy(policy, m.id)));
   const ids = $derived([...new Set(choices.map(m => m.id))]);
   const limits = { max_parallel: "Parallel workers", max_retries: "Retries per task" };
 
