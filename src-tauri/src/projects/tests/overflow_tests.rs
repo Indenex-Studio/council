@@ -319,3 +319,74 @@ async fn overflow_keeps_gpu_work_local() {
     assert_eq!((saved.status.as_str(), saved.cloud), ("queued", false));
     assert_eq!(launches(&d), 0);
 }
+
+/// Graphical work in a project whose workers all run in the cloud (both project settings on). Claude
+/// on the web can't do it, so it goes to Codex cloud and stays graphical, instead of being refused.
+#[tokio::test]
+async fn graphical_work_runs_on_codex_cloud_when_claude_workers_run_on_the_web() {
+    let (d, st, _sink, p) = overflow_fixture();
+    let mut config = project_input(&p);
+    config.worker_tools.codex_cloud_env = "frozen".into();
+    config.worker_tools.claude_cloud_default = true;
+    config.worker_tools.cloud_default = true;
+    let p = st.store.update_project(&p.id, &config).unwrap();
+    {
+        let mut s = st.settings.write().unwrap();
+        s.cloud_first = true;
+        s.max_workers = 8;
+    }
+    for args in [
+        json!({"title": "Reply times", "task": "Do the thing. Show the time on replies.", "visual": true, "backend": "claude", "account": "Claude", "speed": "standard"}),
+        json!({"title": "Menu", "task": "Do the thing. Restyle the menu.", "visual": true}),
+    ] {
+        let (t, row) = spawn(&st, &p, args.clone()).await;
+        let placement = row["placement"].as_str().unwrap();
+        assert!(placement.starts_with("cloud: "), "{args}: {row}");
+        assert_eq!(placement.contains("can't do graphical work"), args.get("backend").is_some(), "{args}: {row}");
+        assert!(t.cloud && t.backend == "codex" && t.visual, "{args}: {t:?}");
+        wait_status(&st, &t.id, &["idle", "failed"]).await;
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "idle");
+        stop_and_wait(&st, &t.id).await;
+    }
+    assert_eq!(launches(&d), 2);
+
+    // Refused, with the reason and nothing started: an effort no cloud can honor (never dropped
+    // here), an explicit Claude web request, routing facts no Codex model is verified for (the
+    // fixture has none), and no Codex account at all. Never a fallback to this computer.
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: p.id.clone(), thread_id: "fixture".into() };
+    let before = st.store.threads(Some(&p.id)).unwrap().len();
+    let refused = |args: serde_json::Value| {
+        let (st, grant) = (st.clone(), grant.clone());
+        async move { crate::mcp::tools::call(&st, &grant, "spawn_worker", &args).await.unwrap_err().to_string() }
+    };
+    let base = |extra: serde_json::Value| {
+        let mut v = json!({"title": "No", "task": "Restyle the menu.", "visual": true, "backend": "claude"});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v
+    };
+    // Asking for this computer doesn't get around it.
+    for extra in [json!({"effort": "medium"}), json!({"effort": "medium", "cloud": false})] {
+        let e = refused(base(extra)).await;
+        assert!(e.contains("can't honor the effort"), "{e}");
+    }
+    // Work that needs this computer still runs here.
+    let (t, row) = spawn(&st, &p, base(json!({"title": "Hero", "task": "Do the thing. Sculpt it in Blender."}))).await;
+    assert!(row["placement"].as_str().unwrap().starts_with("local: it uses artwork"), "{row}");
+    assert!(!t.cloud && t.visual && t.backend == "claude", "{t:?}");
+    let before = before + 1;
+    let e = refused(base(json!({"backend": "codex", "effort": "medium"}))).await;
+    assert!(e.contains("only if the user accepts"), "{e}");
+    let e = refused(base(json!({"cloud": true}))).await;
+    assert!(e.contains("can't do graphical work"), "{e}");
+    let e = refused(base(json!({"risk": "routine"}))).await;
+    assert!(e.contains("can't run on Codex cloud either"), "{e}");
+    for a in st.store.accounts().unwrap().into_iter().filter(|a| a.kind == BackendKind::Codex) {
+        st.store.remove_account(&a.id).unwrap();
+    }
+    for extra in [json!({}), json!({"cloud": false})] {
+        let e = refused(base(extra)).await;
+        assert!(e.contains("can't run on Codex cloud either"), "{e}");
+    }
+    assert_eq!(st.store.threads(Some(&p.id)).unwrap().len(), before);
+    assert_eq!(launches(&d), 2);
+}
