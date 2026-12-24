@@ -98,6 +98,17 @@ async fn settled(st: &AppState, id: &str) {
     }
 }
 
+/// The old process is gone: end its monitor task, which a test cannot kill, and put the worker's
+/// saved row back exactly as that process last wrote it.
+async fn end_process(st: &AppState, id: &str) {
+    let saved: (String, Option<String>, Option<String>, Option<i64>) = st.store.conn().query_row(
+        "SELECT status,error,cloud_monitor,updated_at FROM threads WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+    stop_monitor(st, id).await;
+    st.store.conn().execute("UPDATE threads SET status=?2,error=?3,cloud_monitor=?4,updated_at=?5 WHERE id=?1",
+        rusqlite::params![id, saved.0, saved.1, saved.2, saved.3]).unwrap();
+    *st.status_tx.lock().unwrap() = None;
+}
+
 async fn stop_monitor(st: &AppState, id: &str) {
     let _ = stop(st, id).await;
     until("the monitor to stop", LIMIT, || None::<()>.or_else(|| {
@@ -341,12 +352,10 @@ impl Lost {
         self.f.r.st()
     }
 
-    /// Send the reviewer one follow-up turn through the real monitor.
-    async fn turn(&self, reviewer: &str, prompt: &str) {
+    /// Start one follow-up turn of the reviewer through the real monitor. Returns once the
+    /// launcher has run.
+    async fn launch(&self, reviewer: &str, prompt: &str) {
         let st = self.st();
-        // The rig's reviewer is a stored record that claims a lost stream. Clear that claim, so
-        // every loss below is one the stream reader itself recorded.
-        st.store.conn().execute("UPDATE threads SET status='idle',cloud_monitor=NULL WHERE id=?1", [reviewer]).unwrap();
         let t = st.store.thread(reviewer).unwrap();
         let launch = CloudLaunch { program: fake(RECOVERY_FAKE), account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
             cwd: self.cwd.clone(), env: None, model: None };
@@ -362,10 +371,24 @@ impl Lost {
         st.store.conn().execute("UPDATE orchestration_tasks SET body=?2 WHERE id=?1", [reviewer, facts.as_str()]).unwrap();
         started.unwrap();
         launched.unwrap_or_else(|_| panic!("the launcher never ran: {:?}", st.store.thread(reviewer).unwrap().error));
+    }
+
+    /// Send the reviewer one follow-up turn whose stream the stand-in CLI loses.
+    async fn turn(&self, reviewer: &str, prompt: &str) {
+        let st = self.st();
+        // The rig's reviewer is a stored record that claims a lost stream. Clear that claim, so
+        // every loss below is one the stream reader itself recorded.
+        st.store.conn().execute("UPDATE threads SET status='idle',cloud_monitor=NULL WHERE id=?1", [reviewer]).unwrap();
+        self.launch(reviewer, prompt).await;
         until("the reviewer's stream to be lost", LIMIT, || {
             st.store.thread(reviewer).unwrap().cloud_monitor.and_then(|m| m.disconnect).map(|_| ())
         }).await;
         settled(st, reviewer).await;
+    }
+
+    /// What the worker's own timeline says about lost reviews.
+    fn said(&self) -> usize {
+        self.st().store.items(&self.f.worker, None).unwrap().iter().filter(|i| i.text.contains("Its outcome is unknown")).count()
     }
 
     fn reviewer(&self) -> Thread {
@@ -453,13 +476,12 @@ async fn t503_restart_does_not_repeat_the_report_and_a_new_head_is_reviewed_on_i
     f.tick().await;
     assert_eq!(f.told().len(), 1, "{:?} {:?}", l.reviewer().cloud_monitor, cause);
     assert_eq!(f.lost_actions(), [(f.head.clone(), format!("lost-review:{}:{}", f.reviewer, r.generation))]);
-    let before = l.reviewer().cloud_monitor.unwrap();
-    // Council exits. The old monitor is only waiting; end it so that it cannot write again.
-    stop_monitor(l.st(), &f.reviewer).await;
-    l.st().store.conn().execute("UPDATE threads SET status='working',cloud_monitor=?2 WHERE id=?1",
-        rusqlite::params![f.reviewer, serde_json::to_string(&before).unwrap()]).unwrap();
+    // Council exits. Ending the old monitor must not look like someone stopping it just now,
+    // which would give the review another 45 minutes and make the checks below prove nothing.
+    let saved = l.reviewer();
+    end_process(l.st(), &f.reviewer).await;
+    assert_eq!((l.reviewer().updated_at, l.reviewer().cloud_monitor), (saved.updated_at, saved.cloud_monitor.clone()));
     let items = l.st().store.items(&f.reviewer, None).unwrap().len();
-    *l.st().status_tx.lock().unwrap() = None;
 
     // A fresh process opens the same database.
     let root = f.r._root.path();
@@ -491,6 +513,20 @@ async fn t503_restart_does_not_repeat_the_report_and_a_new_head_is_reviewed_on_i
     assert_eq!(f.told().len(), 1, "the same lost turn under a new monitor");
     assert_eq!(f.lost_actions().len(), 1);
     l.assert_untouched(&sent, items);
+    // Every sign of the task is still more than 45 minutes old after the restart and the restore.
+    let overdue = crate::store::now_ms() - 45 * MINUTE;
+    let now = h2.st.store.thread(&f.reviewer).unwrap();
+    let m = now.cloud_monitor.as_ref().unwrap();
+    let signs = [Some(m.since), m.last_event, m.last_activity, m.last_check, m.last_busy, m.transport_error];
+    assert!(signs.iter().flatten().all(|at| *at <= overdue), "{m:?}");
+    assert!(now.status != "stopped" || now.updated_at.is_none_or(|at| at <= overdue), "{:?}", now.updated_at);
+    // Control: the review is still due, and only the record of the report holds a second one
+    // back. With that record taken away, the very next pass reports it again.
+    h2.st.store.conn().execute("DELETE FROM autopilot_actions WHERE action LIKE 'lost-review:%'", []).unwrap();
+    heartbeat::tick(&h2.st, &h2.st.sink(), crate::store::now_ms(), false).await;
+    assert_eq!(f.told().len(), 2, "control: without its record the report is made again");
+    heartbeat::tick(&h2.st, &h2.st.sink(), crate::store::now_ms(), false).await;
+    assert_eq!(f.told().len(), 2);
 
     // The worker commits again. The first process is the one whose fake CLIs are running, so it
     // drives the new head: its own reviewer passes it, whatever became of the old review.
@@ -503,10 +539,9 @@ async fn t503_restart_does_not_repeat_the_report_and_a_new_head_is_reviewed_on_i
     let log = log.lock().unwrap();
     assert_eq!(log.len(), 1);
     assert_ne!(log[0].sha, f.head);
-    assert_eq!(f.told().len(), 1, "the superseded head is not reported again");
-    assert_eq!(f.lost_actions(), [(f.head.clone(), format!("lost-review:{}:{}", f.reviewer, r.generation))]);
+    assert_eq!(f.told().len(), 2, "the superseded head is not reported again");
+    assert!(f.lost_actions().iter().all(|(sha, _)| *sha == f.head), "{:?}", f.lost_actions());
     assert_eq!(calls(&l.cwd), sent, "the old reviewer was never contacted");
-    assert_ne!(f.r.status(&f.reviewer), "done", "the old review is left as it is");
     f.r.assert_everything_kept();
 }
 
@@ -577,4 +612,150 @@ async fn t503_each_lost_reviewer_is_reported_exactly_once() {
     assert!(numbers.iter().all(|n| held.contains(n)), "both keep their reservations: {held:?}");
     assert_eq!(l.f.r.reviewers_of(&l.f.worker).len() + l.f.r.reviewers_of(&second).len(), 2, "no replacement reviewers");
     l.f.r.assert_everything_kept();
+}
+
+fn waiting_notes(st: &AppState, project: &str) -> usize {
+    st.pending_notes.lock().unwrap().get(project).map_or(0, |n| n.iter().filter(|n| n.text().contains("Its outcome is unknown")).count())
+}
+
+/// Council exits while it reports a really lost review, at each write of the report in turn. The
+/// process that starts next reports it exactly once, with the coordinator's note waiting, and
+/// later restarts add nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t503_report_cut_off_at_the_claim_or_note_is_made_once_by_the_next_start() {
+    let l = Lost::new().await;
+    let f = &l.f;
+    l.turn(&f.reviewer, "c503-lost-eof").await;
+    let sent = calls(&l.cwd);
+    age(l.st(), &f.reviewer, 46);
+    let store = &l.st().store;
+    // The exit: the write fails, and this process reports nothing more.
+    for table in ["thread_items", "coordinator_notes"] {
+        store.conn().execute_batch(&format!("CREATE TRIGGER cut AFTER INSERT ON {table} WHEN NEW.text LIKE '%outcome is unknown%' BEGIN SELECT RAISE(ABORT,'exit'); END")).unwrap();
+        f.tick().await;
+        assert_eq!((f.told().len(), l.said(), f.lost_actions().len()), (0, 0, 0), "cut at {table}: nothing half-written");
+        store.conn().execute_batch("DROP TRIGGER cut").unwrap();
+    }
+    end_process(l.st(), &f.reviewer).await;
+    let items = store.items(&f.reviewer, None).unwrap().len();
+
+    // The next start makes the whole report, once.
+    let root = f.r._root.path();
+    let start = || {
+        let h = host(root, &root.join("council.db"), &root.join("claude"));
+        h.st.settings.write().unwrap().cloud_first = false;
+        h.st.store.mark_threads_interrupted().unwrap();
+        h
+    };
+    let h2 = start();
+    for _ in 0..3 {
+        heartbeat::tick(&h2.st, &h2.st.sink(), crate::store::now_ms(), false).await;
+    }
+    assert_eq!((f.told().len(), l.said(), f.lost_actions().len()), (1, 1, 1));
+    assert_eq!(waiting_notes(&h2.st, &f.r.project.id), 1, "the coordinator's note waits for it");
+    assert!(f.told()[0].contains("cloud-review-1") && f.told()[0].contains(&f.head[..8]));
+    l.assert_untouched(&sent, items);
+
+    // Another start right after the report, and a restored monitor: nothing is said again.
+    let h3 = start();
+    let stopped = h3.st.store.thread(&f.reviewer).unwrap();
+    h3.st.store.begin_codex_run(&f.reviewer, stopped.account_id.as_deref().unwrap(), stopped.generation, false).unwrap();
+    for _ in 0..3 {
+        heartbeat::tick(&h3.st, &h3.st.sink(), crate::store::now_ms(), false).await;
+    }
+    assert_eq!((f.told().len(), l.said(), f.lost_actions().len()), (1, 1, 1));
+    assert_eq!(waiting_notes(&h3.st, &f.r.project.id), 1, "restored once, not doubled");
+    l.assert_untouched(&sent, items);
+}
+
+/// After the stream is lost, the reviewer's local monitor fails as well (its next start is refused
+/// before any launcher runs). The remote turn may still be running, so no second reviewer starts,
+/// before or after the report. (A replacement once the provider reports a failure is covered by
+/// T501's own test on a stored record, not here.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t503_failed_local_monitor_with_unknown_outcome_is_not_replaced() {
+    let l = Lost::new().await;
+    let f = &l.f;
+    l.turn(&f.reviewer, "c503-lost-eof").await;
+    let sent = calls(&l.cwd);
+    assert_eq!(sent, ["cloud-review-1 c503-lost-eof"]);
+    stop_monitor(l.st(), &f.reviewer).await;
+
+    // The user restores the monitor and acknowledges the lost message without resending it.
+    // Then a local failure: their next message is refused by routing (the rig has no model
+    // registry), so the monitor fails before any launcher runs.
+    let st = l.st();
+    let t = l.reviewer();
+    let launch = CloudLaunch { program: fake(RECOVERY_FAKE), account: st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
+        cwd: l.cwd.clone(), env: None, model: None };
+    spawn_cloud(st.clone(), st.sink(), f.reviewer.clone(), t.generation, launch, None, false).await.unwrap();
+    until("the restored monitor", LIMIT, || st.workers.try_lock().ok().filter(|w| w.contains_key(&f.reviewer)).map(|_| ())).await;
+    settled(st, &f.reviewer).await;
+    let lost_row = st.store.items(&f.reviewer, None).unwrap().into_iter().find(|i| i.kind == "user" && i.text == "c503-lost-eof").unwrap();
+    assert_eq!(lost_row.status.as_deref(), Some("cloud_uncertain"));
+    let generation = l.reviewer().generation;
+    recover_cloud(st, &st.sink(), &f.reviewer, generation, &lost_row.id, "cloud_uncertain").await.unwrap();
+    let _ = send(st.clone(), st.sink(), &f.reviewer, "c503-again", "Council").await;
+    until("the local failure", LIMIT, || (f.r.status(&f.reviewer) == "failed").then_some(())).await;
+    until("the monitor to end", LIMIT, || st.workers.try_lock().ok().filter(|w| !w.contains_key(&f.reviewer)).map(|_| ())).await;
+    let failed = l.reviewer();
+    let m = failed.cloud_monitor.clone().unwrap();
+    assert_eq!(failed.status, "failed");
+    assert!(m.disconnected && !matches!(m.state.as_str(), "completed" | "failed"), "the remote outcome is still unknown: {m:?}");
+    assert_eq!(calls(&l.cwd), sent, "the failure was local");
+    let items = st.store.items(&f.reviewer, None).unwrap().len();
+
+    f.tick().await;
+    f.tick().await;
+    assert!(f.told().is_empty(), "within its time: {:?}", f.told());
+    l.assert_untouched(&sent, items);
+    age(st, &f.reviewer, 46);
+    tokio::join!(f.tick(), f.tick());
+    f.tick().await;
+    assert_eq!((f.told().len(), l.said()), (1, 1));
+    l.assert_untouched(&sent, items);
+
+    assert_eq!(f.r.reviewers_of(&f.worker).len(), 1, "no replacement while the outcome is unknown");
+    f.r.assert_everything_kept();
+}
+
+/// The worker moves to a new head while the lost review is still out. Its verdict for the old head
+/// then arrives on the same stream: it counts for nothing, the reviewer is finished without a
+/// reminder or any other prompt, and only the new head is reviewed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t503_stale_verdict_after_a_head_change_gets_no_reminder() {
+    for verdict in ["PASS", "FAIL"] {
+        let l = Lost::new().await;
+        let f = &l.f;
+        l.turn(&f.reviewer, "c503-late").await;
+        let sent = calls(&l.cwd);
+        age(l.st(), &f.reviewer, 46);
+        f.tick().await;
+        assert_eq!(f.told().len(), 1, "{verdict}");
+        let before: Vec<String> = l.st().store.items(&f.reviewer, None).unwrap().into_iter().map(|i| i.id).collect();
+
+        let wt = l.st().store.thread(&f.worker).unwrap().worktree_path.unwrap();
+        git::git(Path::new(&wt), &["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "--allow-empty", "-qm", "more"]).unwrap();
+        let answer = format!("Checked it.\nCOUNCIL_VERDICT: {verdict} {}", f.head);
+        std::fs::write(l.cwd.join("answer.json"), json!(answer).to_string()).unwrap();
+        std::fs::write(l.cwd.join("gate"), "").unwrap();
+        until("the stale verdict to arrive", LIMIT, || l.reviewer().cloud_monitor.filter(|m| m.state == "completed").map(|_| ())).await;
+        f.tick().await;
+        until("the obsolete reviewer to be finished", LIMIT, || (f.r.status(&f.reviewer) == "done").then_some(())).await;
+
+        let log = Mutex::new(vec![]);
+        f.r.drive("the new head to pass", true, &mut pass, &log, |r| r.status(&f.worker) == "done").await;
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1, "{verdict}: only the new head is reviewed");
+        assert_ne!(log[0].sha, f.head, "{verdict}");
+        // Nothing was said to the old reviewer: its own answer is the only new entry of its timeline.
+        let added: Vec<_> = l.st().store.items(&f.reviewer, None).unwrap().into_iter()
+            .filter(|i| !before.contains(&i.id) && i.kind != "assistant").map(|i| (i.kind, i.text)).collect();
+        assert!(added.iter().all(|(kind, _)| kind != "user"), "{verdict}: {added:?}");
+        assert_eq!(calls(&l.cwd), sent, "{verdict}: the old reviewer was contacted");
+        assert!(!f.r.actions(&f.reviewer).iter().any(|a| matches!(a.as_str(), "remind" | "resume")), "{verdict}: {:?}", f.r.actions(&f.reviewer));
+        assert!(!f.r.actions(&f.worker).contains(&"correct".to_string()), "{verdict}: an old finding was sent back");
+        assert_eq!(f.told().len(), 1, "{verdict}: no report for the superseded head");
+        f.r.assert_everything_kept();
+    }
 }

@@ -62,5 +62,11 @@
         "projects::autopilot_failure_tests::"
       ]
     }
-  ]
+  ],
+  "skip_combined": [
+    "t503_report_cut_off",
+    "t503_failed_local_monitor",
+    "t503_stale_verdict"
+  ],
+  "skip_reason": "they describe T501's later fixes, which this pin set does not have"
 }

@@ -1,0 +1,72 @@
+{
+  "name": "refresh-2",
+  "notes": [
+    "Pins given by the coordinator after T501's fixes and a further T500 change. T498 and T499 are as in the refresh set."
+  ],
+  "base": "c45a010dda2375b9f3190a3978b3146677b08b1e",
+  "combined_tree": "409358f9340418a0ae4aadd77f64c8a44eb4bcc4",
+  "pins": [
+    {
+      "task": 498,
+      "branch": "claude/council-t498-cloud-disconnect-diagnostics-and-transpo",
+      "commit": "f2c8ab2438c20d1824decb6c3193310529831cba",
+      "paths": [
+        "src-tauri/src/projects/worker.rs",
+        "src-tauri/src/projects/worker/disconnect.rs",
+        "src-tauri/src/projects/worker/disconnect/tests.rs",
+        "src-tauri/src/store/mod.rs",
+        "src-tauri/src/store/projects.rs",
+        "src-tauri/tests/fakes/fake_codex_cloud_disconnect.sh"
+      ],
+      "tests": [
+        "projects::worker::disconnect::",
+        "store::projects::tests::cloud_"
+      ]
+    },
+    {
+      "task": 499,
+      "branch": "claude/council-t499-codex-cloud-recovery-after-interrupted-r",
+      "commit": "6bd5e8c236109b66b561357369670c618b7ec2b2",
+      "paths": [
+        "src-tauri/src/projects/cloud.rs",
+        "src-tauri/src/projects/recovery.rs",
+        "src-tauri/src/projects/recovery/receipt.rs",
+        "src-tauri/src/projects/recovery/receipt/tests.rs"
+      ],
+      "tests": [
+        "projects::recovery::"
+      ]
+    },
+    {
+      "task": 500,
+      "branch": "claude/council-t500-prevent-stale-cloud-records-starving-unr",
+      "commit": "0ca5f413c1ccfc073249564da2371ee3181cead2",
+      "paths": [
+        "src-tauri/src/orchestration/dispatch.rs",
+        "src-tauri/src/orchestration/dispatch/capacity_tests.rs",
+        "src-tauri/src/projects/tests/cloud_autopilot_tests.rs"
+      ],
+      "tests": [
+        "orchestration::dispatch::",
+        "projects::tests::cloud_autopilot_tests::"
+      ],
+      "exact_tests": [
+        "projects::tests::cloud_autopilot_tests::a_finished_or_silent_claude_session_releases_its_slot_and_files",
+        "projects::tests::cloud_autopilot_tests::a_claude_session_is_silent_only_after_its_branch_was_read"
+      ]
+    },
+    {
+      "task": 501,
+      "branch": "claude/council-t501-escalate-disconnected-reviewers-without",
+      "commit": "747ca186bfe77c8894a3fed560c9104d7148d52d",
+      "paths": [
+        "src-tauri/src/projects/autopilot.rs",
+        "src-tauri/src/projects/autopilot_failure_tests.rs"
+      ],
+      "tests": [
+        "projects::autopilot::tests::",
+        "projects::autopilot_failure_tests::"
+      ]
+    }
+  ]
+}

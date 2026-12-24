@@ -5,8 +5,11 @@
     python3 scripts/verification/cloud-recovery-integration/run.py --full             # and the whole lib suite
     python3 scripts/verification/cloud-recovery-integration/run.py --pins original    # another pin set
 
-It works in a disposable folder: a detached git worktree of the pinned base, the four pinned commits
-merged onto it, and this folder's test overlay copied in. It changes no branch and pushes nothing.
+It works in a private folder that it creates itself, new on every run, inside --work or the system
+temporary folder: a detached git worktree of the pinned base, the four pinned commits merged onto
+it, and this folder's test overlay copied in. Afterwards it removes that private folder and nothing
+else. It never deletes --work, --target or anything it did not create, and it refuses a --work that
+is a symbolic link. It changes no branch and pushes nothing.
 The result is written to evidence/<pin set>/ next to this script, and evidence/EVIDENCE.md is
 rewritten as a summary of every pin set on record. Full logs stay in the work folder and are never
 copied here.
@@ -50,11 +53,64 @@ class Failed(Exception):
     pass
 
 
+GIT_LOG = None  # set to the run's private log once there is one
+
+
 def git(*args, cwd=ROOT, env=None):
     out = subprocess.run(["git", *args], cwd=cwd, env={**os.environ, **(env or {})}, capture_output=True, text=True)
     if out.returncode:
-        raise Failed(f"git {' '.join(args)}: exit {out.returncode}: {out.stderr.strip()[:300]}")
+        # What git printed can hold paths, remote addresses and names. It goes to the private log
+        # only: the evidence gets the subcommand and the exit code.
+        if GIT_LOG:
+            with open(GIT_LOG, "a") as log:
+                log.write(f"$ git {' '.join(args)}\nexit {out.returncode}\n{out.stderr}\n")
+        raise Failed(f"git {args[0]} failed with exit code {out.returncode}")
     return out.stdout.strip()
+
+
+def scrub(text, private=()):
+    """Take local paths out of text that is written to the evidence."""
+    text = str(text)
+    for path, name in [*((str(p), "<work>") for p in private), (str(ROOT), "<repo>"), (str(Path.home()), "<home>"),
+                       (tempfile.gettempdir(), "<tmp>")]:
+        if path and path != "/":
+            text = text.replace(path, name)
+    return text
+
+
+def private_child(work):
+    """Create this run's own folder, new and private, inside `work`. Returns (child, parent).
+
+    `work` is the caller's: it is used as given, never emptied and never removed. A symbolic link is
+    refused, so the child cannot land somewhere the caller did not name.
+    """
+    if work is None:
+        parent = Path(tempfile.gettempdir())
+    else:
+        if os.path.islink(work):
+            raise SystemExit(f"--work must not be a symbolic link: {work}")
+        if os.path.lexists(work) and not os.path.isdir(work):
+            raise SystemExit(f"--work is not a folder: {work}")
+        os.makedirs(work, exist_ok=True)
+        parent = Path(work)
+    parent = parent.resolve(strict=True)
+    # mkdtemp creates it exclusively, with a random name, for this user only.
+    child = Path(tempfile.mkdtemp(prefix="council-t503-run-", dir=parent))
+    return child, parent
+
+
+def remove_private(child, parent):
+    """Remove the folder `private_child` made. Anything else is refused and left alone."""
+    child = Path(child)
+    if (child.parent != Path(parent) or not child.name.startswith("council-t503-run-")
+            or os.path.islink(child) or not os.path.isdir(child)):
+        raise Failed("refusing to remove a folder this run did not create")
+    tree = child / "combined"
+    if tree.is_dir() and not os.path.islink(tree):
+        subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT, capture_output=True)
+    # rmtree removes links themselves and never follows them.
+    shutil.rmtree(child)
+    subprocess.run(["git", "worktree", "prune"], cwd=ROOT, capture_output=True)
 
 
 def sha256(path):
@@ -63,9 +119,11 @@ def sha256(path):
 
 class Run:
     def __init__(self, work):
+        global GIT_LOG
         self.work = work
         self.logs = work / "logs"
         self.logs.mkdir(parents=True, exist_ok=True)
+        GIT_LOG = self.logs / "git.log"
         self.steps = []
         self.facts = {}
 
@@ -80,16 +138,18 @@ class Run:
             entry["detail"] = body() or ""
             entry["pass"] = True
         except Failed as e:
-            entry["detail"] = str(e)
+            entry["detail"] = scrub(e, [self.work])
         except Exception as e:  # a harness defect is a failure too, never a pass
-            entry["detail"] = f"harness error: {type(e).__name__}: {e}"
+            with open(self.logs / "harness.log", "a") as log:
+                log.write(f"{key}: {type(e).__name__}: {e}\n")
+            entry["detail"] = f"harness error: {type(e).__name__} (see the private log)"
         entry["seconds"] = round(time.monotonic() - start)
         print(f"[{key}] {'pass' if entry['pass'] else 'FAIL'}: {entry['detail']} ({entry['seconds']} s)", flush=True)
         return entry["pass"]
 
     def command(self, shown, command, cwd, env=None):
         """Run a command with its output in the step's log. Returns (exit code, output)."""
-        self.current["commands"].append(shown)
+        self.current["commands"].append(scrub(shown, [self.work]))
         log_path = self.logs / f"{self.current['key']}.log"
         with open(log_path, "a+") as log:
             log.write(f"$ {shown}\n")
@@ -123,24 +183,33 @@ class Run:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--pins", default="refresh", help="pin set: a file name in pins/ without .json (default: refresh)")
+    parser.add_argument("--pins", default="refresh-2", help="pin set: a file name in pins/ without .json (default: refresh-2)")
     parser.add_argument("--target", type=Path, help="cargo target folder to reuse (default: a new one in the work folder)")
-    parser.add_argument("--work", type=Path, help="disposable work folder (default: a new temporary folder)")
+    parser.add_argument("--work", type=Path, help="folder in which the run creates its own private folder (default: the system temporary folder). Never deleted.")
+    parser.add_argument("--evidence", type=Path, default=EVIDENCE, help="where the results are written (default: evidence/ next to this script)")
     parser.add_argument("--full", action="store_true", help="also run the whole `cargo test --lib` suite of the combined tree")
-    parser.add_argument("--keep", action="store_true", help="keep the work folder and its git worktree afterwards")
+    parser.add_argument("--keep", action="store_true", help="keep the run's private folder and its git worktree afterwards")
     args = parser.parse_args()
     if os.environ.get("CLAUDE_CODE_REMOTE") != "true" and os.environ.get("COUNCIL_PROOF_CLOUD") != "1":
         raise SystemExit("This doesn't look like a cloud container. Builds and tests must never run on the user's computers.\n"
                          "In a cloud worker that isn't recognised (Codex), set COUNCIL_PROOF_CLOUD=1.")
-    work = (args.work or Path(tempfile.mkdtemp(prefix="council-t503-"))).resolve()
-    tree = work / "combined"
-    if tree.exists():
-        raise SystemExit(f"{tree} already exists. Use a new --work folder: the tree is rebuilt from scratch every time.")
-    work.mkdir(parents=True, exist_ok=True)
     pins_file = HERE / "pins" / f"{args.pins}.json"
     pins = json.loads(pins_file.read_text())
     if pins["name"] != args.pins:
         raise SystemExit(f"{pins_file} names itself {pins['name']}")
+    work, parent = private_child(args.work)
+    try:
+        return execute(args, pins, pins_file, work)
+    finally:
+        if args.keep:
+            print(f"Kept: {work}")
+        else:
+            remove_private(work, parent)
+
+
+def execute(args, pins, pins_file, work):
+    evidence = args.evidence
+    tree = work / "combined"
     base = pins["base"]
     run = Run(work)
     facts = run.facts
@@ -265,6 +334,15 @@ def main():
         shown = "cargo test --locked --lib -- " + " ".join(tail)
         return lambda: run.cargo_tests(shown, ["test", "--locked", "--lib", "--", *tail], crate, target)
 
+    def exact(names):
+        def body():
+            shown = "cargo test --locked --lib -- --exact " + " ".join(names)
+            detail = run.cargo_tests(shown, ["test", "--locked", "--lib", "--", "--exact", *names], crate, target)
+            if run.current["passed"] != len(names):
+                raise Failed(f"{run.current['passed']} of {len(names)} named tests ran")
+            return f"all {len(names)} named tests ran and passed: " + ", ".join(n.rsplit("::", 1)[-1] for n in names)
+        return body
+
     ok = run.step("tools", "Tools", tools)
     ok = ok and run.step("pins", "Pins and paths", verify_pins)
     ok = ok and run.step("tree", "Combined tree", reconstruct)
@@ -273,27 +351,27 @@ def main():
     ok = ok and run.step("compile", "Compilation of every target", compile_all)
     if ok:
         # Later steps still run after a failure here: each result is evidence of its own.
-        run.step("combined", "Combined regression tests (this harness)", tests(["t503_", "--test-threads=1"]))
+        left_out = pins.get("skip_combined", [])
+        facts["combined_left_out"] = {"filters": left_out, "reason": pins.get("skip_reason", "")} if left_out else None
+        run.step("combined", "Combined regression tests (this harness)", tests(["t503_", "--test-threads=1"], skip=left_out))
         for pin in pins["pins"]:
             run.step(f"t{pin['task']}", f"T{pin['task']}'s own tests in the combined tree", tests(pin["tests"], skip=["t503_"]))
+            if pin.get("exact_tests"):
+                run.step(f"t{pin['task']}-named", f"T{pin['task']}'s named cases, each by its exact name", exact(pin["exact_tests"]))
         if args.full:
             run.step("full", "Whole lib suite of the combined tree", tests([], skip=["t503_"]))
-    planned = 6 + 1 + len(pins["pins"]) + (1 if args.full else 0)
+    planned = 6 + 1 + len(pins["pins"]) + sum(1 for p in pins["pins"] if p.get("exact_tests")) + (1 if args.full else 0)
     not_run = planned - len(run.steps)
 
     result = {"pass": all(s["pass"] for s in run.steps) and not not_run, "steps_not_run": not_run, "full": args.full, **facts,
               "steps": [{k: v for k, v in s.items()} for s in run.steps]}
-    out = EVIDENCE / pins["name"]
+    out = evidence / pins["name"]
     out.mkdir(parents=True, exist_ok=True)
     (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     (out / "EVIDENCE.md").write_text(report(result))
-    (EVIDENCE / "EVIDENCE.md").write_text(summary())
+    (evidence / "EVIDENCE.md").write_text(summary(evidence))
     print(report(result))
     print(f"Logs (not for committing): {run.logs}")
-    if not args.keep:
-        if tree.exists():
-            subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT)
-        shutil.rmtree(work, ignore_errors=True)
     return 0 if result["pass"] else 1
 
 
@@ -321,6 +399,7 @@ def report(r):
         lines.append(f"| {s['title']} | {'pass' if s['pass'] else '**FAIL**'}: {s['detail']} | {s.get('seconds', 0)} s | {commands} |")
     if r["steps_not_run"]:
         lines += ["", f"**{r['steps_not_run']} planned steps did not run** because an earlier step failed. They are not passes."]
+    lines += left_out_lines(r)
     if not r["full"]:
         lines += ["", "The whole lib suite was not run in this run (`--full`)."]
     failing = [(s["title"], name) for s in r["steps"] for name in s.get("failing", [])]
@@ -329,19 +408,27 @@ def report(r):
     return "\n".join(lines) + "\n"
 
 
+def left_out_lines(r):
+    out = r.get("combined_left_out")
+    if not out:
+        return []
+    return ["", f"**Combined tests not run on this pin set** ({out['reason']}): " + ", ".join(f"`{f}*`" for f in out["filters"])
+            + ". They are not passes."]
+
+
 def verdict(r):
     if r["pass"]:
         return "every step passed"
     return "NOT PASSED"
 
 
-def summary():
+def summary(evidence=EVIDENCE):
     """evidence/EVIDENCE.md: one section for every pin set that has a result on record."""
     lines = ["# Combined cloud recovery runs on record", "",
              "Written by `run.py` from the results in this folder. Do not edit by hand.",
              "A run in which every step passed means the listed commands passed on the listed tree. It is not a",
              "review verdict, and it covers only what the README's test table describes, within its limits.", ""]
-    for file in sorted(EVIDENCE.glob("*/result.json")):
+    for file in sorted(Path(evidence).glob("*/result.json")):
         r = json.loads(file.read_text())
         name = r["pin_set"]
         lines += [f"## Pin set `{name}`: {verdict(r)}", "", *[f"> {note}\n" for note in r.get("notes", [])],
@@ -354,6 +441,7 @@ def summary():
         lines += [f"| {s['title']} | {'pass' if s['pass'] else '**FAIL**'}: {s['detail']} |" for s in r["steps"]]
         if r["steps_not_run"]:
             lines.append(f"\n**{r['steps_not_run']} planned steps did not run.** They are not passes.")
+        lines += left_out_lines(r)
         failing = [name for s in r["steps"] for name in s.get("failing", [])]
         lines += [*(["", "Failing tests: " + ", ".join(f"`{n}`" for n in failing)] if failing else []),
                   "", f"Details, commands and times: [{name}/EVIDENCE.md]({name}/EVIDENCE.md).", ""]
