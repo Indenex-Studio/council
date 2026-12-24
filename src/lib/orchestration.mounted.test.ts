@@ -718,3 +718,145 @@ it("ignores a late success after the visual requirement changes", async () => {
   expect(target.textContent).toContain("below quality floor");
   expect(button("Start worker").disabled).toBe(true);
 });
+
+// T497: a saved generic opus validates, previews and saves like the exact ID the backend routes.
+it("accepts a saved generic opus in the routing editor and still blocks a real mismatch", async () => {
+  const opus: Model = { ...model, id: "claude-opus-5-6", provider: "claude", account_id: "anthropic" };
+  const older: Model = { ...opus, id: "claude-opus-5-5" };
+  app.accounts = [{ id: "anthropic", name: "anthropic", kind: "claude", folder: null }];
+  const saved = { model: "opus", pinned: true };
+  ipc.mockResolvedValue({ ...data, policy: saved, models: [opus, older] });
+  component = mount(RoutingPanel, { target });
+  await settle();
+  change("Scope", "claude");
+  await settle();
+  expect(target.textContent).not.toContain("is unavailable");
+  expect(select("Model").selectedOptions[0].textContent).toBe("opus (claude-opus-5-6)");
+  expect(button("Preview route").disabled).toBe(false);
+  const route = { provider: "claude", account_id: "anthropic", status: "selected", speed: "standard", effort: "medium", reason: "Pinned model" };
+  change("Preview account", "anthropic");
+  ipc.mockResolvedValueOnce({ ...route, model: opus.id });
+  button("Preview route").click();
+  await settle();
+  expect(target.textContent).toContain("Pinned model");
+  expect(target.textContent).not.toContain("Blocked");
+  // An edit saves the policy as typed, and the editor accepts the same policy back.
+  change("Effort", "high");
+  expect(button("Save routing").disabled).toBe(false);
+  ipc.mockResolvedValueOnce({ ...data, policy: { ...saved, effort: "high" }, models: [opus, older] });
+  button("Save routing").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_set", { input: { scope: "provider", provider: "claude", policy: { ...saved, effort: "high" } } });
+  expect(target.textContent).toContain("Routing saved.");
+  // A preview that names another Opus is still a mismatch for the pin.
+  ipc.mockResolvedValueOnce({ ...route, model: older.id });
+  button("Preview route").click();
+  await settle();
+  expect(target.textContent).toContain("The preview did not select the requested model.");
+  // Without the exact ID confirmed, the generic name stays unavailable.
+  await unmount(component);
+  ipc.mockResolvedValue({ ...data, policy: saved, models: [older] });
+  component = mount(RoutingPanel, { target });
+  await settle();
+  change("Scope", "claude");
+  await settle();
+  expect(target.textContent).toContain("claude-opus-5-6 is unavailable");
+  expect(button("Preview route").disabled).toBe(true);
+});
+
+// T502: every picker and list applies the same eligibility as the backend.
+const claude: Model = { ...model, provider: "claude", account_id: "first", id: "claude-opus-5-6" };
+const wide: Model = { ...claude, id: "claude-opus-5-6[1m]" };
+const olderOpus: Model = { ...claude, id: "claude-opus-5-5" };
+const olderWide: Model = { ...claude, id: "claude-opus-5-5[1m]" };
+const sonnet: Model = { ...claude, id: "claude-sonnet-5-5" };
+const family = [claude, wide, olderOpus, olderWide, sonnet];
+const enabled = (field: HTMLSelectElement) => [...field.options].filter(o => !o.disabled).map(o => o.value);
+async function openEditor(policy: Snapshot["policy"], models = family) {
+  app.accounts = [{ id: "first", name: "first", kind: "claude", folder: null }];
+  ipc.mockResolvedValue({ ...data, policy, models,
+    supported_policy_fields: ["role_defaults", "denied", "preferred", "fallbacks", "model", "pinned"] });
+  component = mount(RoutingPanel, { target });
+  await settle();
+  change("Scope", "claude");
+  await settle();
+}
+
+it("keeps 5.6 and its [1m] variant disabled in the editor while generic opus is denied", async () => {
+  for (const denied of [["opus"], ["claude-opus-5-6"]]) {
+    await openEditor({ denied });
+    const rest = [olderOpus.id, olderWide.id, sonnet.id];
+    expect(enabled(select("Model"))).toEqual(["", ...rest]);
+    expect(select("Model").querySelector<HTMLOptionElement>(`option[value="${claude.id}"]`)!.textContent).toBe(claude.id + " (denied)");
+    expect(select("Model").querySelector<HTMLOptionElement>(`option[value="${wide.id}"]`)!.textContent).toBe(wide.id + " (denied)");
+    expect(enabled(select("Add to Preferred"))).toEqual(rest);
+    expect(enabled(select("Add to Fallbacks"))).toEqual(rest);
+    expect(enabled(select("Worker model"))).toEqual(["", ...rest]);
+    // An exact older pin stays selectable and valid next to the denial.
+    change("Model", olderOpus.id);
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    expect(button("Preview route").disabled).toBe(false);
+    await unmount(component);
+  }
+  // Denying only the variant leaves the base selectable.
+  await openEditor({ denied: ["opus[1m]"] });
+  expect(enabled(select("Model"))).toEqual(["", claude.id, olderOpus.id, olderWide.id, sonnet.id]);
+  await unmount(component);
+  // A paid base disables its variant, and an older variant answers only to its own base.
+  await openEditor({}, [{ ...claude, paid: true }, wide, olderOpus, olderWide, sonnet]);
+  expect(enabled(select("Model"))).toEqual(["", olderOpus.id, olderWide.id, sonnet.id]);
+  // A saved request for the denied model is refused, not silently accepted.
+  await unmount(component);
+  await openEditor({ denied: ["opus"], model: wide.id, pinned: true });
+  expect(target.querySelector('[role="alert"]')!.textContent).toContain("is denied");
+  expect(button("Preview route").disabled).toBe(true);
+});
+
+it("keeps a [1m] variant disabled in the worker picker while its base is denied or restricted", async () => {
+  const claudeProject = { ...project, default_worker_accounts: ["first"] } as Project;
+  const cases: [Snapshot, string[]][] = [
+    // The backend reports a generic denial with the exact ID beside it.
+    [{ ...data, models: family, constraints: { denied: ["opus", claude.id] } }, [olderOpus.id, olderWide.id, sonnet.id]],
+    [{ ...data, models: family, constraints: { denied: [claude.id] } }, [olderOpus.id, olderWide.id, sonnet.id]],
+    [{ ...data, models: family, constraints: { denied: ["opus"] } }, [olderOpus.id, olderWide.id, sonnet.id]],
+    [{ ...data, models: [{ ...claude, requires_extra_usage: true }, wide, olderOpus, olderWide, sonnet] }, [olderOpus.id, olderWide.id, sonnet.id]],
+    [{ ...data, models: [{ ...claude, account_available: false }, wide, sonnet] }, [sonnet.id]],
+    // Older pins answer to their own base only, and nothing restricted means everything is offered.
+    [{ ...data, models: family, constraints: { denied: [olderOpus.id] } }, [claude.id, wide.id, sonnet.id]],
+    [{ ...data, models: family }, family.map(m => m.id)],
+  ];
+  for (const [snapshot, offered] of cases) {
+    app.accounts = [{ id: "first", name: "first", kind: "claude", folder: null }];
+    ipc.mockImplementation(async cmd => cmd === "orchestration_preview"
+      ? { status: "blocked", provider: "claude", model: null, effort: null, speed: "standard", reason: "test" } : snapshot);
+    openWorker(claudeProject);
+    await settle();
+    expect(enabled(select("Model"))).toEqual(["", ...offered]);
+    if (!offered.includes(wide.id)) {
+      expect(select("Model").querySelector<HTMLOptionElement>(`option[value="${wide.id}"]`)!.textContent).toBe(wide.id + " (unavailable)");
+    }
+    await unmount(component);
+  }
+  component = mount(RoutingPanel, { target });
+});
+
+it("labels a confirmed generic opus in the routing order as the model it routes to", async () => {
+  const rows = () => [...target.querySelectorAll(".list .row .grow")].map(e => e.textContent);
+  await openEditor({ profile: "balanced", preferred: ["opus", sonnet.id], fallbacks: ["opus[1m]"] });
+  expect(rows()).toEqual(["opus (claude-opus-5-6)", sonnet.id, "opus[1m] (claude-opus-5-6[1m])"]);
+  expect(target.querySelector('[role="alert"]')).toBeNull();
+  // The exact IDs it stands for cannot be added a second time.
+  expect(enabled(select("Add to Preferred"))).toEqual([wide.id, olderOpus.id, olderWide.id]);
+  await unmount(component);
+  // Not confirmed, or the base restricted: unavailable, as before.
+  await openEditor({ preferred: ["opus"], fallbacks: ["opus[1m]"] }, [{ ...claude, paid: true }, wide, olderOpus, sonnet]);
+  expect(rows()).toEqual(["opus (unavailable)", "opus[1m] (unavailable)"]);
+  expect(target.querySelector('[role="alert"]')!.textContent).toContain("unavailable");
+  await unmount(component);
+  await openEditor({ preferred: ["opus"] }, [olderOpus, sonnet]);
+  expect(rows()).toEqual(["opus (unavailable)"]);
+  await unmount(component);
+  // An exact older entry is labelled as typed.
+  await openEditor({ preferred: [olderOpus.id] });
+  expect(rows()).toEqual([olderOpus.id]);
+});

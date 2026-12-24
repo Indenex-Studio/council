@@ -9,6 +9,7 @@ use crate::{
 use std::{path::Path, sync::Arc, time::Duration};
 
 mod queue_recovery;
+mod standard_opus;
 
 fn fake_proof(st: &AppState, a: &Account, id: &str) {
     st.store
