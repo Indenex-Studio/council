@@ -19,8 +19,16 @@ the tree that was proven. It differs when something else merged in between; then
 
 ```bash
 python3 scripts/proof.py --setup   # once per container
+python3 scripts/proof.py --check   # seconds: can this container run it?
 python3 scripts/proof.py
+python3 scripts/proof.py --result  # after a lost connection
 ```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Proven |
+| 1 | A check failed |
+| 2 | Not known. This container can't run the proof, or the run was cut off. Not a finding against the commit, and not a pass |
 
 It never runs on the user's computers and refuses to start outside a cloud container. Claude cloud
 containers are recognised; in a Codex cloud container set `COUNCIL_PROOF_CLOUD=1`.
@@ -42,9 +50,35 @@ pass `--base <commit>`, the `origin/main` commit named in the author's report. W
 
 Each run first installs exactly the npm packages the commit locks. A leftover `.only` in a front-end test fails.
 
-A failed check, a check that ran no tests, a missing tool or a timeout all mean **not proven**. There are
-no automatic retries: if a test fails and then passes on a second run, say so in the pull request and
-name the test.
+A failed check, a check that ran no tests or only some of them, a missing tool or a timeout all mean
+**not proven**. There are no automatic retries. The report says when it isn't the first run of that commit
+in the container, and how the earlier ones went. If a test fails and then passes, name the test in the
+pull request.
+
+## When the connection drops
+
+The checks run in a process of their own, so they go on when the command or the chat that started them is
+cut off. In the same container, `--result` waits for that run and prints its report, now or later. Running
+the proof again while it is still going follows the same run instead of starting a second. Once a minute it
+prints what is still being worked on, so a long compile doesn't look like a dead worker.
+
+The result is lost with the container. A reviewer whose container is gone has to prove the commit again.
+
+## Containers that can't run it
+
+`--check` names everything that is missing: tools, development libraries, a working Rust toolchain, the
+virtual display, disk space and the locked crates. `--setup` installs all of it, Rust included, except
+Node, and needs root or `sudo` and the internet. A manifest or lock file that is wrong in the commit itself
+is a failed check, not a missing piece.
+
+Codex cloud has the internet only while the environment is set up, unless agent internet access is on. So a
+Codex environment needs this once, in its settings:
+
+- Setup script and maintenance script: `COUNCIL_PROOF_CLOUD=1 python3 scripts/proof.py --setup`
+- Environment variable: `COUNCIL_PROOF_CLOUD` = `1`
+
+A reviewer that still can't run the proof ends with `COUNCIL_VERDICT: BLOCKED <sha>`. Council then sends no
+correction to the worker, starts no second reviewer, and tells the user once what is missing.
 
 ## What it does not show
 

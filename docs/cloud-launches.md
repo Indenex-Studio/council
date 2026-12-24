@@ -17,11 +17,11 @@ Cloud work stays in the cloud. Local is a last resort for work that has no cloud
   the number of tasks that were running for 30 minutes, so the queue stops just under it. An
   accepted launch ends the cooldown. The remembered limit lapses 30 minutes after the last
   refusal, and the `cloud_task_limit` setting applies again.
-- The CLI's stderr is kept as a scrubbed excerpt in the worker's error, so the real cause is
-  visible: only diagnostic lines (errors, limits, refusals), the last three, credentials removed
-  (the first word naming a credential cuts the rest of the line; user:password@ logins, known
-  token prefixes and long opaque strings are redacted), at most 300 characters. It is shown only when no task ID arrived. Refusals
-  don't notify the coordinator, since nothing needs doing.
+- Nothing the CLI printed is kept: a prompt, a path or a credential can stand anywhere in it. The
+  worker's error, the log and the notice about a lost stream use Council's own fixed words. They name a
+  limit, a sign-in problem or a lost stream only when a line begins exactly as the CLI words one and the
+  prompt doesn't contain it (`projects/worker/disconnect.rs`). Otherwise they say that the reason wasn't
+  recognized. Refusals don't notify the coordinator, since nothing needs doing.
 - Launches refused in one burst count as one strike, so a burst doesn't jump to the longest wait.
 
 ## Refused launches go back to the cloud queue (`projects/cloud_rescue.rs`)

@@ -117,8 +117,97 @@ pub struct CloudMonitor {
     pub last_busy: Option<i64>,
     pub last_check: Option<i64>,
     pub transport_error: Option<i64>,
+    /// Why the local stream of the latest lost turn ended. Absent in snapshots
+    /// from older builds, and an unreadable value is dropped, not an error.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "CloudDisconnect::lenient")]
+    pub disconnect: Option<CloudDisconnect>,
     pub warned: bool,
     pub disconnected: bool,
+}
+
+/// What Council itself saw when a cloud turn's local stream was lost. It is a
+/// label, never CLI text, and it says nothing about the network or the task.
+/// A user stop, a provider failure and a busy rejection are not disconnects.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudDisconnectCause {
+    /// The CLI itself reported that its stream was lost.
+    StreamError,
+    /// Output closed cleanly with no terminal event.
+    EofWithoutTerminal,
+    /// A line that is not a typed JSON event.
+    MalformedStream,
+    /// Readable events that cannot be bound to this task, or contradict each other.
+    AmbiguousStream,
+    /// Reading the launcher's output failed.
+    ReadFailure,
+    /// The launcher exited unsuccessfully with no terminal event.
+    LauncherExit,
+    /// A verified result could not be committed locally.
+    OutcomeNotRecorded,
+    /// Written by a newer build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Enum, numbers and validated IDs only, so nothing a CLI printed can be stored here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CloudDisconnect {
+    pub cause: CloudDisconnectCause,
+    pub at: i64,
+    /// Council's local ID for the explicit turn whose stream was lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    /// The follow-up row that turn was sending, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    /// The Codex task the turn was bound to, if a receipt had pinned one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// The last provider progress seen before the loss. Never a local event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress: Option<i64>,
+    /// Only with `launcher_exit`, and only when the launcher returned a code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// The timeline already has this episode's one notice. Stored with the
+    /// record, so a restart neither repeats the notice nor loses it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noticed: bool,
+}
+
+impl CloudDisconnect {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(cause: CloudDisconnectCause, at: i64, turn: Option<&str>, item: Option<&str>,
+        task: Option<&str>, last_progress: Option<i64>, exit_code: Option<i32>) -> Self {
+        Self {
+            cause, at, turn: turn.map(str::to_owned), item: item.map(str::to_owned),
+            task: task.map(str::to_owned), last_progress, exit_code, noticed: false,
+        }.clean()
+    }
+
+    /// Only fills a missing task, and only with a well-formed ID. The caller
+    /// proves that the ID was pinned for this record's own turn.
+    pub(crate) fn bind_task(&mut self, task: &str) -> bool {
+        if self.task.is_some() || !valid_codex_id(task) { return false; }
+        self.task = Some(task.to_owned());
+        true
+    }
+
+    // IDs are opaque tokens. Anything else is dropped, on write and on read.
+    fn clean(mut self) -> Self {
+        for id in [&mut self.turn, &mut self.item, &mut self.task] {
+            if id.as_deref().is_some_and(|id| !valid_codex_id(id)) { *id = None; }
+        }
+        self.last_progress = self.last_progress.filter(|&at| at > 0 && at <= self.at);
+        if self.cause != CloudDisconnectCause::LauncherExit { self.exit_code = None; }
+        self
+    }
+
+    fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Self>, D::Error> {
+        let value = Option::<serde_json::Value>::deserialize(d)?;
+        Ok(value.and_then(|v| serde_json::from_value::<Self>(v).ok()).map(Self::clean))
+    }
 }
 
 /// One interrupted turn. Carry its original wall deadline across process
@@ -2285,6 +2374,56 @@ mod tests {
         m.passive = false;
         m.detach(now);
         assert_eq!(m.status(3, now).connectivity, "unknown");
+    }
+
+    #[test]
+    fn cloud_disconnect_storage_is_backward_compatible_and_holds_no_text() {
+        use CloudDisconnectCause as Cause;
+        // A snapshot from before the field, and one without any cause.
+        let old = r#"{"state":"unknown","since":5,"transport_error":9,"disconnected":true}"#;
+        let m: CloudMonitor = serde_json::from_str(old).unwrap();
+        assert_eq!((m.transport_error, m.disconnect.clone()), (Some(9), None));
+        assert!(!serde_json::to_string(&m).unwrap().contains("disconnect\""));
+        assert!(serde_json::to_value(&m).unwrap().get("disconnect").is_none());
+
+        let d = CloudDisconnect::new(Cause::LauncherExit, 100, Some("turn-1"), Some("item-1"),
+            Some("cloud-thread-1"), Some(90), Some(3));
+        let saved = CloudMonitor { disconnect: Some(d.clone()), last_activity: Some(90), ..m.clone() };
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(json["disconnect"], serde_json::json!({"cause":"launcher_exit","at":100,"turn":"turn-1",
+            "item":"item-1","task":"cloud-thread-1","last_progress":90,"exit_code":3}));
+        assert_eq!(serde_json::from_value::<CloudMonitor>(json).unwrap(), saved);
+        for (cause, label) in [(Cause::StreamError, "stream_error"), (Cause::EofWithoutTerminal, "eof_without_terminal"),
+            (Cause::MalformedStream, "malformed_stream"), (Cause::AmbiguousStream, "ambiguous_stream"),
+            (Cause::ReadFailure, "read_failure"), (Cause::OutcomeNotRecorded, "outcome_not_recorded")] {
+            assert_eq!(serde_json::to_value(cause).unwrap(), label);
+        }
+
+        // Text can enter neither through the constructor nor through a stored row.
+        let dirty = CloudDisconnect::new(Cause::StreamError, 100, Some("token=fixture-secret"),
+            Some("/home/fixture/path"), Some("Bearer fixture-secret"), Some(101), Some(7));
+        assert_eq!(dirty, CloudDisconnect { cause: Cause::StreamError, at: 100, turn: None, item: None,
+            task: None, last_progress: None, exit_code: None, noticed: false });
+        // Whether its notice was written travels with the record.
+        let noticed = CloudMonitor { disconnect: Some(CloudDisconnect { noticed: true, ..d.clone() }), ..m.clone() };
+        let json = serde_json::to_value(&noticed).unwrap();
+        assert_eq!(json["disconnect"]["noticed"], true);
+        assert_eq!(serde_json::from_value::<CloudMonitor>(json).unwrap(), noticed);
+        let stored = r#"{"state":"unknown","last_activity":50,"disconnect":{"cause":"stream_error","at":100,
+            "turn":"a b","task":"../x","item":"ok-1","message":"fixture-secret","stderr":"/home/fixture"}}"#;
+        let m: CloudMonitor = serde_json::from_str(stored).unwrap();
+        assert_eq!(m.disconnect.as_ref().unwrap().item.as_deref(), Some("ok-1"));
+        assert!(m.disconnect.as_ref().unwrap().turn.is_none() && m.disconnect.as_ref().unwrap().task.is_none());
+        assert!(!serde_json::to_string(&m).unwrap().contains("fixture"));
+
+        // A newer cause is kept as unknown. A broken value never loses the monitor.
+        let newer = r#"{"last_activity":50,"disconnect":{"cause":"something_new","at":100}}"#;
+        let m: CloudMonitor = serde_json::from_str(newer).unwrap();
+        assert_eq!(m.disconnect.unwrap().cause, Cause::Unknown);
+        for broken in [r#""text""#, "7", "[]", r#"{"cause":"stream_error"}"#, r#"{"cause":5,"at":1}"#, "null"] {
+            let m: CloudMonitor = serde_json::from_str(&format!(r#"{{"last_activity":50,"disconnect":{broken}}}"#)).unwrap();
+            assert_eq!((m.last_activity, m.disconnect), (Some(50), None), "{broken}");
+        }
     }
 
     fn input(name: &str) -> ProjectInput {

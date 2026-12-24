@@ -145,12 +145,13 @@ async fn codex_cloud_worker_is_reviewed_in_the_cloud() {
 
 #[test]
 fn cloud_verdict_lines_are_parsed_strictly() {
-    use crate::projects::cloud::parse_verdict;
+    use crate::projects::cloud::{parse_verdict, Outcome};
     let sha = "a".repeat(40);
-    assert_eq!(parse_verdict(&format!("ok\nCOUNCIL_VERDICT: PASS {sha}")), Some((true, sha.clone())));
-    assert_eq!(parse_verdict(&format!("COUNCIL_VERDICT: FAIL `{sha}`\n")), Some((false, sha.clone())));
+    assert_eq!(parse_verdict(&format!("ok\nCOUNCIL_VERDICT: PASS {sha}")), Some((Outcome::Pass, sha.clone())));
+    assert_eq!(parse_verdict(&format!("COUNCIL_VERDICT: FAIL `{sha}`\n")), Some((Outcome::Fail, sha.clone())));
+    assert_eq!(parse_verdict(&format!("COUNCIL_VERDICT: BLOCKED {sha}")), Some((Outcome::Blocked, sha.clone())));
     // The last verdict line wins.
-    assert_eq!(parse_verdict(&format!("COUNCIL_VERDICT: FAIL {sha}\nCOUNCIL_VERDICT: PASS {sha}")), Some((true, sha.clone())));
+    assert_eq!(parse_verdict(&format!("COUNCIL_VERDICT: FAIL {sha}\nCOUNCIL_VERDICT: PASS {sha}")), Some((Outcome::Pass, sha.clone())));
     // Quoted text after the verdict line can't flip it: only the last line counts.
     assert_eq!(parse_verdict(&format!("COUNCIL_VERDICT: FAIL {sha}\nquoted text")), None);
     for bad in ["no verdict", "COUNCIL_VERDICT: PASS", "COUNCIL_VERDICT: MAYBE aaaa", "COUNCIL_VERDICT: PASS abc123"] {
@@ -264,14 +265,17 @@ async fn claude_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread) {
 
 /// Pin a cloud reviewer's task as a real launch would and give it a verdict line for `sha`.
 async fn cloud_verdict(st: &Arc<AppState>, sink: &Sink, r: &Thread, sha: &str, passed: bool) {
+    cloud_says(st, sink, r, sha, if passed { "PASS" } else { "FAIL" }, "Checked it.").await;
+}
+
+async fn cloud_says(st: &Arc<AppState>, sink: &Sink, r: &Thread, sha: &str, word: &str, text: &str) {
     launch_settled(st, r).await;
     if r.session_id.is_none() {
         let _ = st.store.begin_cloud_dispatch(&r.id);
         st.store.pin_codex_session(&r.id, r.generation, &format!("cloud-review-{}", &sha[..6])).unwrap();
     }
     let r = st.store.thread(&r.id).unwrap();
-    let word = if passed { "PASS" } else { "FAIL" };
-    st.store.add_item(&r.id, "assistant", "Codex", &format!("Checked it.\nCOUNCIL_VERDICT: {word} {sha}"), None, None, None).unwrap();
+    st.store.add_item(&r.id, "assistant", "Codex", &format!("{text}\nCOUNCIL_VERDICT: {word} {sha}"), None, None, None).unwrap();
     completed_turn(st, &r);
     autopilot::advance(st, sink, &r.id).await;
 }
@@ -323,6 +327,57 @@ async fn claude_cloud_worker_is_reviewed_once_it_marks_its_finish() {
     autopilot::advance(&st, &sink, &t.id).await;
     eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
     assert!(autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.sha == second && c.action == "done"));
+}
+
+/// A reviewer whose container lacks the tools: the commit is neither passed nor sent back, no second
+/// reviewer meets the same container, the user is told once, and a later pass still completes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewer_without_its_tools_blocks_the_review_not_the_work() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let head = "c".repeat(40);
+    fs::write(d.path().join("head"), &head).unwrap();
+    fs::write(d.path().join("message"), format!("Finish the task\n\n{}\n", claude_cloud::done_line(&t))).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    let r = reviewers(&st, &t).remove(0);
+    cloud_says(&st, &sink, &r, &head, "BLOCKED", "Missing: cargo, xvfb-run.").await;
+    for _ in 0..3 {
+        autopilot::advance(&st, &sink, &r.id).await;
+        autopilot::advance(&st, &sink, &t.id).await;
+    }
+    eventually("the blocked reviewer to be finished", || st.store.thread(&r.id).unwrap().status == "done").await;
+    autopilot::advance(&st, &sink, &t.id).await;
+    let steps = autopilot::history(&st, &t.id).unwrap();
+    let told: Vec<_> = steps.iter().filter(|c| c.action == "escalate").collect();
+    assert_eq!(told.len(), 1, "{steps:?}");
+    assert!(told[0].detail.as_deref().unwrap().contains("Missing: cargo, xvfb-run."), "{told:?}");
+    assert!(!steps.iter().any(|c| c.action == "correct"), "no correction is used up");
+    assert_eq!(reviewers(&st, &t).len(), 1, "no second reviewer in the same environment");
+    assert!(!autopilot::history(&st, &r.id).unwrap().iter().any(|c| c.action == "remind"), "a blocked reviewer gave its answer");
+    assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "review"), "it is no verdict");
+    assert_ne!(st.store.thread(&t.id).unwrap().status, "done");
+
+    // The environment is fixed and the same reviewer finishes the review of the same commit.
+    cloud_verdict(&st, &sink, &r, &head, true).await;
+    autopilot::advance(&st, &sink, &t.id).await;
+    eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
+}
+
+/// Finishing a reviewer stops it before it is marked done, and a restart can come in between. One that
+/// already said it is blocked gets no further turn in the same environment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_reviewer_found_stopped_is_not_resumed() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let head = "c".repeat(40);
+    fs::write(d.path().join("head"), &head).unwrap();
+    fs::write(d.path().join("message"), format!("Finish the task\n\n{}\n", claude_cloud::done_line(&t))).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    let r = reviewers(&st, &t).remove(0);
+    cloud_says(&st, &sink, &r, &head, "BLOCKED", "Missing: cargo.").await;
+    eventually("the blocked reviewer to be finished", || st.store.thread(&r.id).unwrap().status == "done").await;
+    st.store.conn().execute("UPDATE threads SET status='stopped' WHERE id=?1", [&r.id]).unwrap();
+    autopilot::advance(&st, &sink, &r.id).await;
+    let steps = autopilot::history(&st, &r.id).unwrap();
+    assert!(!steps.iter().any(|c| c.action == "resume"), "{steps:?}");
 }
 
 /// A queued worker with its own files, in a project where three workers may run at once.

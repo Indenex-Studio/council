@@ -13,7 +13,7 @@ mod parked;
 mod topics;
 
 pub use chats::{Chat, Message, NewMessage, Seat};
-pub use projects::{CloudMonitor, validate_short, Decision, Item, Project, ProjectInput, Thread, WorkerTools};
+pub use projects::{CloudDisconnect, CloudDisconnectCause, CloudMonitor, validate_short, Decision, Item, Project, ProjectInput, Thread, WorkerTools};
 pub use visuals::{NewVisual, Visual};
 pub use devices::Device;
 pub use coordinator_notes::CoordinatorNote;
