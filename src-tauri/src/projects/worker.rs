@@ -15,13 +15,16 @@ use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec, Prom
 use crate::backends::codex::{rejected_busy, stream_error};
 use crate::chats::Sink;
 use crate::state::AppState;
-use crate::store::{now_ms, CloudMonitor, Item, Thread};
+use crate::store::{now_ms, CloudDisconnectCause as Cause, CloudMonitor, Item, Thread};
+use disconnect::Lost;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+
+mod disconnect;
 
 #[derive(Debug)]
 pub enum Cmd {
@@ -1209,8 +1212,9 @@ enum CloudTurn {
     Done,
     /// The task is still busy with an earlier turn: try again later.
     Busy,
-    /// No terminal event. Remote progress and delivery are unknown.
-    Dropped,
+    /// No terminal event. Remote progress and delivery are unknown. Carries
+    /// what Council saw of the local stream, never why the provider did it.
+    Dropped(Lost),
     /// The deadline passed inside the final synchronous pre-spawn checks.
     Expired,
     Stopped,
@@ -1493,7 +1497,11 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             super::cloud_capacity::accepted(&st, &launch.account.id);
         }
         if ctx.codex_thread.is_none() && !matches!(result, CloudTurn::Stopped) {
-            detached(&ctx, &mut monitor, true)?;
+            let lost = match &result {
+                CloudTurn::Dropped(lost) => *lost,
+                _ => Cause::AmbiguousStream.into(),
+            };
+            detached(&ctx, &mut monitor, Some(lost), item.as_ref())?;
             let why = ctx.cloud_stderr.as_deref().map(|e| format!(" (Codex said: {e})")).unwrap_or_default();
             bail!("No cloud task ID received{why}. Verify the task in Codex before creating another worker.");
         }
@@ -1503,7 +1511,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 CloudTurn::Expired => Some("cloud_pending"),
                 CloudTurn::Busy if retries < 3 => Some("cloud_retry"),
                 CloudTurn::Busy => Some("cloud_rejected"),
-                CloudTurn::Dropped | CloudTurn::Stopped | CloudTurn::Refused => Some("cloud_uncertain"),
+                CloudTurn::Dropped(_) | CloudTurn::Stopped | CloudTurn::Refused => Some("cloud_uncertain"),
             };
             if let Some(next) = next { delivery(&ctx, it, "cloud_sending", next)?; }
         }
@@ -1530,11 +1538,11 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
                 drain = false;
                 ctx.add("system", "Council", "Codex rejected the message as busy after three retries. The queue is paused. Retry the oldest message when ready.", None, None, None);
-                detached(&ctx, &mut monitor, false)?;
+                detached(&ctx, &mut monitor, None, None)?;
             }
-            CloudTurn::Dropped => {
+            CloudTurn::Dropped(lost) => {
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
-                detached(&ctx, &mut monitor, true)?;
+                detached(&ctx, &mut monitor, Some(lost), item.as_ref())?;
             }
             CloudTurn::Expired => {
                 // No spawn. Pause here in case the timeout is waiting for
@@ -1589,6 +1597,8 @@ impl std::fmt::Display for SupersededTerminal {
 // row. Never add another status writer after this commit.
 fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Item>, error: Option<&str>) -> Result<bool> {
     let session = ctx.codex_thread.as_deref().context(SupersededTerminal)?;
+    // The outcome is known after all, so the stream loss explains nothing.
+    monitor.disconnect = None;
     let handoffs = ctx.st.store.handoffs.load(std::sync::atomic::Ordering::Acquire);
     let result = ctx.st.store.commit_codex_terminal(
         &ctx.thread_id, ctx.generation, &ctx.account_id, session, ctx.cloud_env.as_deref(),
@@ -1628,16 +1638,21 @@ fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Ite
     }
 }
 
-fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, transport: bool) -> Result<()> {
+/// `lost` is a stream loss and its cause. None is a detach that is not one
+/// (a busy rejection): it records no cause and leaves an earlier one alone.
+fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, lost: Option<Lost>, item: Option<&Item>) -> Result<()> {
     let now = now_ms();
-    let notify = !monitor.disconnected || (transport && monitor.transport_error.is_none());
-    if transport {
+    let notify = !monitor.disconnected || (lost.is_some() && monitor.transport_error.is_none());
+    if let Some(lost) = lost {
         monitor.transport_error = Some(now);
+        disconnect::record(monitor, lost, &ctx.stream_turn, item.map(|it| it.id.as_str()),
+            ctx.codex_thread.as_deref(), now);
     }
     monitor.detach(now);
     publish(ctx, monitor)?;
     if notify {
-        ctx.add("system", "Council", "No live cloud stream. Task status unknown. Council cannot passively reconnect or replay missed messages and logs. Check chatgpt.com/codex. Sending a message starts a follow-up turn.", None, None, None);
+        let cause = monitor.disconnect.as_ref().filter(|_| lost.is_some());
+        ctx.add("system", "Council", &disconnect::notice(cause), cause.map(|d| json!({"disconnect": d})), None, None);
     }
     Ok(())
 }
@@ -1941,6 +1956,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let mut stream = CloudStream::default();
     // Anything at all on stdout, even unreadable, may mean Codex accepted the task.
     let mut any_output = false;
+    let mut seen = disconnect::Tracker::default();
     loop {
         tokio::select! {
             _ = quiet_timer(monitor), if !monitor.warned && !done && failure.is_none() => warn_quiet(ctx, monitor).await?,
@@ -1948,6 +1964,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 Ok(Some(l)) => {
                     any_output = true;
                     let Ok(v) = serde_json::from_str::<Value>(&l) else {
+                        seen.note(Cause::MalformedStream);
                         outcome_unknown = true;
                         continue;
                     };
@@ -1965,7 +1982,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or_default();
                         if stream_error(message) {
                             outcome_unknown = true;
-                            detached(ctx, monitor, true)?;
+                            seen.note(Cause::StreamError);
+                            detached(ctx, monitor, Some(seen.finish(Default::default())), item)?;
                         } else if rejected_busy(message) && message.trim().lines().count() == 1 {
                             busy = true;
                         } else if stream.matched && kind == "turn.failed" && !busy {
@@ -1978,6 +1996,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             retry_unsafe = true;
                         } else {
                             // Unbound, or a failure that contradicts a busy rejection.
+                            seen.note(Cause::AmbiguousStream);
                             outcome_unknown = true;
                         }
                         continue;
@@ -2011,6 +2030,13 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         // ordinary warning item leaves the outcome readable.
                         let lost = v["item"]["type"] == "error"
                             && stream_error(v["item"]["message"].as_str().unwrap_or_default());
+                        if lost {
+                            seen.note(Cause::StreamError);
+                        } else if kind.is_empty() {
+                            seen.note(Cause::MalformedStream);
+                        } else if !stream.matched {
+                            seen.note(Cause::AmbiguousStream);
+                        }
                         outcome_unknown |= !stream.matched || kind.is_empty() || lost;
                         retry_unsafe |= !stream.started && kind != "thread.started";
                         continue;
@@ -2018,6 +2044,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     if kind == "thread.started" {
                         monitor.receipt_turn = Some(ctx.stream_turn.clone());
                         monitor.receipt_item = item.map(|it| it.id.clone());
+                        disconnect::new_turn(monitor, &ctx.stream_turn);
                     }
                     publish(ctx, monitor)?;
                     for e in codex::parse_exec_line(&l) {
@@ -2026,7 +2053,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 }
                 Ok(None) => { eof = true; break; }
                 // This cannot undo a completion that was already verified.
-                Err(_) => { any_output = true; outcome_unknown = true; break; }
+                Err(_) => {
+                    seen.note(Cause::ReadFailure);
+                    any_output = true;
+                    outcome_unknown = true;
+                    break;
+                }
             },
             _ = tokio::time::sleep_until(commit_at), if completion.is_some() => break,
             c = rx.recv() => match c {
@@ -2050,6 +2082,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             }
         }
     }
+    let mut end = disconnect::End { eof, ..Default::default() };
     // Record a verified completion before any wait on the local process.
     if let Some((terminal, line)) = completion.take() {
         *monitor = terminal;
@@ -2058,12 +2091,14 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         } else {
             done = false;
             outcome_unknown = true;
+            end.unrecorded = true;
         }
     }
     // The launcher may outlive its result or its stdout. Bound local cleanup.
     let mut exited = false;
-    if matches!(tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await, Ok(Ok(_))) {
+    if let Ok(Ok(status)) = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
         exited = true;
+        end.exit = Some((status.success(), status.code()));
         // Without EOF a descendant may still hold stdout. Keep the group
         // armed, so it cannot outlive a recorded completion or Stop.
         if eof { group.0 = None; }
@@ -2084,6 +2119,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     ctx.flush_raw();
     // Kept only as a scrubbed excerpt, shown when no task ID arrived (see run_cloud).
     ctx.cloud_stderr = super::cloud_capacity::excerpt(&err);
+    // Only whether the diagnostic names a lost stream leaves this function.
+    end.stream_error = stream_error(&err);
     if done {
         return Ok((!stopping).then_some(CloudTurn::Done));
     }
@@ -2112,13 +2149,14 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         monitor.disconnected = true;
         monitor.stream_generation = None;
         if !publish_terminal(ctx, monitor, item, Some(cause.message()))? {
-            return Ok(Some(CloudTurn::Dropped));
+            end.unrecorded = true;
+            return Ok(Some(CloudTurn::Dropped(seen.finish(end))));
         }
         return Ok(Some(CloudTurn::Failed(cause)));
     }
     // EOF, transport errors and unrecognised diagnostics are ambiguous.
     // Never resubmit a possibly accepted prompt or echo raw stderr.
-    Ok(Some(CloudTurn::Dropped))
+    Ok(Some(CloudTurn::Dropped(seen.finish(end))))
 }
 
 #[cfg(test)]
