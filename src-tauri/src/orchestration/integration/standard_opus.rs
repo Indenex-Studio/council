@@ -295,3 +295,145 @@ async fn coordinator_request_for_opus_reaches_the_cli_as_the_exact_id() {
     assert_eq!(view["policy"]["model"], OPUS);
     projects::stop(&st, id).await.unwrap();
 }
+
+/// T495: a `[1m]` selection is the base model with a larger context. It cannot pass where the
+/// base ID is paid, denied or unavailable, whichever way the selection was spelled.
+#[test]
+fn a_context_suffix_never_evades_a_restriction_on_its_base_id() {
+    assert_eq!(context_base(BackendKind::Claude, "claude-opus-5-6[1m]"), Some(OPUS));
+    assert_eq!(context_base(BackendKind::Claude, "claude-opus-5-5[1M]"), Some("claude-opus-5-5"));
+    for none in [OPUS, "opus", "[1m]", "", "sonnet"] {
+        assert_eq!(context_base(BackendKind::Claude, none), None, "{none}");
+    }
+    assert_eq!(context_base(BackendKind::Codex, "gpt[1m]"), None);
+
+    let wide = format!("{OPUS}[1m]");
+    let restrictions = [json!({"paid":true}), json!({"requires_credits":true}), json!({"extra_usage":true}),
+        json!({"requires_extra_usage":true}), json!({"subscription_included":false}), json!({"account_available":false}),
+        json!({"billing":"credits"}), json!({"fable":true})];
+
+    // The settings default, generic and exact, on the legacy launch path.
+    for setting in ["opus[1m]", "Opus[1M]", wide.as_str()] {
+        for restriction in &restrictions {
+            let (st, _, p, _, b) = fixture();
+            with_claude_model(&st, setting);
+            let pick = || launch(&st.store, &st.settings(), &b, Some(&p), None, None, None);
+            assert_eq!(pick().unwrap().model.as_deref(), Some(wide.as_str()), "legitimate suffix is kept");
+            catalog_row(&st, &b, OPUS, restriction.clone());
+            assert_eq!(pick().unwrap_err().to_string(), "Model unavailable on this account", "{setting} {restriction}");
+            // Conflicting evidence: an open row for the suffixed ID does not outvote the base.
+            catalog_row(&st, &b, &wide, json!({}));
+            fake_proof(&st, &b, &wide);
+            assert!(pick().is_err(), "{setting} {restriction}");
+            // The chat-seat launch builds no arguments at all.
+            let seat = tokio::runtime::Runtime::new().unwrap()
+                .block_on(crate::chats::seat_spec(&st, &b, Path::new(env!("CARGO_MANIFEST_DIR")).to_owned()));
+            assert!(seat.is_err(), "{setting} {restriction}");
+            // Lifting the base restriction restores the launch, suffix intact.
+            catalog_row(&st, &b, OPUS, json!({}));
+            assert_eq!(pick().unwrap().model.as_deref(), Some(wide.as_str()));
+        }
+        // A denial of the base ID, and still a denial of the suffixed ID itself.
+        let (st, _, _, _, _) = fixture();
+        with_claude_model(&st, setting);
+        let s = st.settings();
+        for id in [OPUS, wide.as_str()] {
+            let denied = json!({"scope":"provider","provider":"claude","policy":{"denied":[id]}});
+            let e = resolve(&st.store, &s, BackendKind::Claude, None, None, None, Some(&denied)).unwrap_err();
+            assert_eq!(e.to_string(), "Model denied", "{setting} {id}");
+        }
+        let other = json!({"scope":"provider","provider":"claude","policy":{"denied":["claude-opus-5-5"]}});
+        assert_eq!(resolve(&st.store, &s, BackendKind::Claude, None, None, None, Some(&other)).unwrap().model.as_deref(),
+            Some(wide.as_str()));
+    }
+
+    // A restriction on the suffixed ID alone still applies, and leaves the base selectable.
+    let (st, _, p, _, b) = fixture();
+    with_claude_model(&st, "opus[1m]");
+    let pick = || launch(&st.store, &st.settings(), &b, Some(&p), None, None, None);
+    catalog_row(&st, &b, &wide, json!({"paid":true}));
+    assert_eq!(pick().unwrap_err().to_string(), "Model unavailable on this account");
+    with_claude_model(&st, "opus");
+    assert_eq!(pick().unwrap().model.as_deref(), Some(OPUS));
+
+    // Another account's restriction is not this account's, and older pins answer to their own base.
+    let (st, _, p, _, b) = fixture();
+    let other = st.store.add_account(BackendKind::Claude, "other", Some(Path::new("/run/media/system/NVME2TB/WAR/council-test/o"))).unwrap();
+    catalog_row(&st, &other, OPUS, json!({"paid":true}));
+    with_claude_model(&st, "opus[1m]");
+    assert_eq!(launch(&st.store, &st.settings(), &b, Some(&p), None, None, None).unwrap().model.as_deref(), Some(wide.as_str()));
+    assert!(launch(&st.store, &st.settings(), &other, Some(&p), None, None, None).is_err());
+    catalog_row(&st, &b, OPUS, json!({"paid":true}));
+    for kept in ["claude-opus-5-5[1m]", "claude-opus-5-5", "sonnet[1m]", "sonnet"] {
+        with_claude_model(&st, kept);
+        assert_eq!(launch(&st.store, &st.settings(), &b, Some(&p), None, None, None).unwrap().model.as_deref(), Some(kept));
+    }
+    catalog_row(&st, &b, "claude-opus-5-5", json!({"paid":true}));
+    with_claude_model(&st, "claude-opus-5-5[1m]");
+    assert!(launch(&st.store, &st.settings(), &b, Some(&p), None, None, None).is_err());
+    // Nothing chosen: still the CLI default, whatever the catalog says.
+    with_claude_model(&st, "");
+    assert!(launch(&st.store, &st.settings(), &b, Some(&p), None, None, None).unwrap().model.is_none());
+}
+
+#[test]
+fn a_confirmed_suffix_route_still_answers_to_its_base_id() {
+    let wide = format!("{OPUS}[1m]");
+    for model in ["opus[1m]", wide.as_str()] {
+        let (st, _, p, _, b) = fixture();
+        let start = || projects::prepare_thread(&st, &request(&p, &b, Some(model)), json!({}));
+        // Unconfirmed: blocked, as any exact ID.
+        assert!(start().unwrap_err().to_string().contains("Routing blocked"));
+        catalog_row(&st, &b, &wide, json!({}));
+        fake_proof(&st, &b, &wide);
+        // Confirmed with no base evidence, or an open base row: the suffix is stored and launched.
+        let t = start().unwrap();
+        assert_eq!(t.model.as_deref(), Some(wide.as_str()));
+        catalog_row(&st, &b, OPUS, json!({}));
+        let choice = launch(&st.store, &st.settings(), &b, Some(&p), Some(&t.id), t.model.as_deref(), None).unwrap();
+        assert_eq!(choice.model.as_deref(), Some(wide.as_str()));
+        let mut spec = LaunchSpec::chat_seat(st.settings().claude_path.into(), b.clone(), env!("CARGO_MANIFEST_DIR").into());
+        spec.model = choice.model;
+        assert_eq!(after(&args(&spec), "--model"), Some(wide.as_str()));
+
+        // The base turns paid or unavailable: neither a new thread nor the prepared one launches.
+        for restriction in [json!({"paid":true}), json!({"account_available":false}), json!({"requires_extra_usage":true})] {
+            catalog_row(&st, &b, OPUS, restriction.clone());
+            let e = start().unwrap_err().to_string();
+            assert!(e.contains("Routing blocked") && e.contains("base model"), "{model} {restriction}: {e}");
+            assert!(launch(&st.store, &st.settings(), &b, Some(&p), Some(&t.id), t.model.as_deref(), None).is_err());
+        }
+        catalog_row(&st, &b, OPUS, json!({}));
+        start().unwrap();
+        // The base is denied by policy while the suffixed ID is not named.
+        save(&st.store, &json!({"scope":"provider","provider":"claude","policy":{"denied":[OPUS]}})).unwrap();
+        let e = start().unwrap_err().to_string();
+        assert!(e.contains("Model denied"), "{model}: {e}");
+        assert!(launch(&st.store, &st.settings(), &b, Some(&p), Some(&t.id), t.model.as_deref(), None).is_err());
+        // The suffixed ID denied by name stays denied.
+        save(&st.store, &json!({"scope":"provider","provider":"claude","policy":{"denied":[wide]}})).unwrap();
+        assert!(start().is_err());
+        save(&st.store, &json!({"scope":"provider","provider":"claude","policy":{}})).unwrap();
+        start().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn coordinator_request_for_wide_opus_is_refused_while_the_base_is_paid() {
+    use crate::mcp::{Grant, Owner};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut st, _, p, _, b) = fixture();
+    Arc::get_mut(&mut st).unwrap().paths = Paths::under(dir.path());
+    st.paths.ensure().unwrap();
+    let grant = Grant { owner: Owner::Coordinator, project_id: p.clone(), thread_id: "caller".into() };
+    let wide = format!("{OPUS}[1m]");
+    catalog_row(&st, &b, &wide, json!({}));
+    fake_proof(&st, &b, &wide);
+    catalog_row(&st, &b, OPUS, json!({"paid":true}));
+    for model in ["opus[1m]", wide.as_str()] {
+        let args = json!({"title":"wide","task":"probe","backend":"claude","account":b.name,"model":model,"effort":"high","cloud":false});
+        let e = spawn_via_mcp(&st, &grant, args).await.unwrap_err().to_string();
+        assert!(e.contains("Model unavailable on this account"), "{model}: {e}");
+    }
+    assert!(st.store.threads(Some(&p)).unwrap().is_empty());
+}

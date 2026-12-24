@@ -287,6 +287,7 @@ pub(super) fn select(
     }
     let mut input = json!({"provider":provider,"role":role,"speed":"standard","now_ms":crate::store::now_ms(),"history":[]});
     let pin = constraints(&policies, account)?;
+    let denied_ids: Vec<Value> = pin["denied"].as_array().cloned().unwrap_or_default();
     // A pre-routing local thread can name an alias absent from model/list.
     // Never extend this exception to a new selection or a different runner.
     let existing = thread.as_ref().is_some_and(|t| {
@@ -430,6 +431,9 @@ pub(super) fn select(
     }
     let model = out["model"].as_str().context("Missing model")?;
     model_id(model)?;
+    // A `[1m]` route never outruns a denial, paid flag or unavailability of its base ID.
+    guard_base(store, account, kind, model, &denied_ids)
+        .map_err(|e| anyhow::anyhow!("Routing blocked: {e} (base model of {model})"))?;
     validate(&json!({"effort":out["effort"]}), Some(provider))?;
     Ok(Choice {
         model: Some(model.to_string()),

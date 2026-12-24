@@ -122,6 +122,47 @@ pub fn standard_model(model: &str) -> Option<String> {
     }
 }
 
+/// A Claude ID without its `[1m]` context suffix, when it has one. The suffix asks for a context
+/// size on the same model, so whatever restricts the base ID restricts the suffixed one too.
+pub fn context_base(kind: BackendKind, model: &str) -> Option<&str> {
+    let at = model.len().checked_sub(4)?;
+    (kind == BackendKind::Claude && at > 0 && model.is_char_boundary(at) && model[at..].eq_ignore_ascii_case("[1m]"))
+        .then(|| &model[..at])
+}
+
+/// Refuse a `[1m]` selection whose base ID is denied, paid or unavailable. The suffixed ID's own
+/// restrictions are checked where it is selected. Any restricting row wins over a permissive one.
+pub(crate) fn guard_base(
+    store: &Store,
+    account: Option<&str>,
+    kind: BackendKind,
+    model: &str,
+    denied: &[Value],
+) -> Result<()> {
+    let Some(base) = context_base(kind, model) else {
+        return Ok(());
+    };
+    ensure!(!denied.iter().any(|id| id.as_str() == Some(base)), "Model denied");
+    let c = store.conn();
+    let mut q = c.prepare(
+        "SELECT body FROM orchestration_models WHERE model=?1 COLLATE NOCASE AND (account=?2 OR ?2 IS NULL)",
+    )?;
+    for body in q.query_map(params![base, account], |r| r.get::<_, String>(0))? {
+        let v: Value = serde_json::from_str(&body?)?;
+        if v["provider"].as_str().is_some_and(|p| p != kind.as_str()) {
+            continue;
+        }
+        let open = v["account_available"] == true
+            && v["subscription_included"] != false
+            && v.get("billing").is_none_or(|b| b == "unknown" || b == "subscription")
+            && ["paid", "requires_credits", "extra_usage", "requires_extra_usage", "fable"]
+                .iter()
+                .all(|k| v.get(*k).is_none_or(|flag| flag == false));
+        ensure!(open, "Model unavailable on this account");
+    }
+    Ok(())
+}
+
 /// `standard_model` for a model chosen for `kind`. Only Claude has a generic Opus.
 pub fn standard_for(kind: BackendKind, model: Option<String>) -> Option<String> {
     match (kind, model) {
@@ -296,8 +337,9 @@ fn legacy_choice(
     }
     if let Some(m) = &model {
         model_id(m)?;
+        let base = context_base(kind, m);
         ensure!(
-            !denied.iter().any(|id| id.as_str() == Some(m.as_str())),
+            !denied.iter().any(|id| id.as_str() == Some(m.as_str()) || (base.is_some() && id.as_str() == base)),
             "Model denied"
         );
         ensure!(
@@ -320,6 +362,7 @@ impl Choice {
         let Some(model) = &self.model else {
             return Ok(self);
         };
+        guard_base(store, account, kind, model, &[])?;
         let c = store.conn();
         let body:Option<String>=c.query_row("SELECT body FROM orchestration_models WHERE model=?1 AND (account=?2 OR ?2 IS NULL) AND json_extract(body,'$.provider')=?3 ORDER BY json_extract(body,'$.available') DESC LIMIT 1",params![model,account,kind.as_str()],|r|r.get(0)).optional()?;
         if let Some(data) = body {
