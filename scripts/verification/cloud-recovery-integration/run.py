@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 OVERLAY = HERE / "overlay"
 EVIDENCE = HERE / "evidence"
-DEFAULT_PINS = "refresh-5b"
+DEFAULT_PINS = "refresh-6"
 TEST_FILE = "cloud_recovery_combined_tests.rs"
 FAKE_FILE = "fake_codex_cloud_recovery.sh"
 HOST_FILE = "src-tauri/src/projects/autopilot_failure_tests.rs"
@@ -47,6 +47,7 @@ TOOLS = {"git": ["git", "--version"], "cargo": ["cargo", "--version"], "rustc": 
          "python3": ["python3", "--version"], "sh": None, "node": ["node", "--version"], "npm": ["npm", "--version"]}
 CARGO = re.compile(r"^test result: (?P<verdict>ok|FAILED)\. (?P<passed>\d+) passed; (?P<failed>\d+) failed; (?P<ignored>\d+) ignored", re.M)
 FAILED_TEST = re.compile(r"^test (\S+) \.\.\. FAILED$", re.M)
+PASSED_TEST = re.compile(r"^test (\S+) \.\.\. ok$", re.M)
 TIMEOUT = 60 * 60
 
 
@@ -173,7 +174,9 @@ class Run:
         passed = sum(int(m["passed"]) for m in results)
         failed = sum(int(m["failed"]) for m in results)
         ignored = sum(int(m["ignored"]) for m in results)
-        self.current.update(passed=passed, failed=failed, ignored=ignored, failing=sorted(set(FAILED_TEST.findall(output))))
+        self.current.update(passed=passed, failed=failed, ignored=ignored, failing=sorted(set(FAILED_TEST.findall(output))),
+                            # Names are kept for the steps where they are the point, not for whole suites.
+                            ran_ok=sorted(set(PASSED_TEST.findall(output))) if self.current["key"] == "combined" or self.current["key"].endswith("-named") else [])
         if code or failed:
             names = ", ".join(self.current["failing"]) or "no test named in the output"
             raise Failed(f"exit code {code}; {passed} passed, {failed} failed, {ignored} ignored. Failing: {names}")
@@ -349,7 +352,7 @@ def execute(args, pins, pins_file, work):
                 raise Failed("not a test of this tree: " + ", ".join(missing))
             shown = "cargo test --locked --lib -- --exact " + " ".join(names)
             detail = run.cargo_tests(shown, ["test", "--locked", "--lib", "--", "--exact", *names], crate, target)
-            if run.current["passed"] != len(names):
+            if run.current["passed"] != len(names) or run.current["ran_ok"] != sorted(names):
                 raise Failed(f"{run.current['passed']} of {len(names)} named tests ran")
             return f"all {len(names)} named tests ran and passed: " + ", ".join(n.rsplit("::", 1)[-1] for n in names)
         return body
@@ -413,6 +416,10 @@ def report(r):
     lines += left_out_lines(r)
     if not r["full"]:
         lines += ["", "The whole lib suite was not run in this run (`--full`)."]
+    named = [s for s in r["steps"] if (s["key"] == "combined" or s["key"].endswith("-named")) and s.get("ran_ok")]
+    for s in named:
+        lines += ["", f"{s['title']}: the test output names these as run and passed:",
+                  *[f"- `{name.rsplit('::', 1)[-1]}`" for name in s["ran_ok"]]]
     failing = [(s["title"], name) for s in r["steps"] for name in s.get("failing", [])]
     if failing:
         lines += ["", "Failing tests:", *[f"- {title}: `{name}`" for title, name in failing]]

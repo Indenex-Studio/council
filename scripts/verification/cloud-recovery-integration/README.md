@@ -34,7 +34,8 @@ All sets are on base `c45a010d`.
 | `refresh-3b` | `f2c8ab24` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `e70a6e99` |
 | `refresh-4` | `3b7077bf` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `cdde184f` |
 | `refresh-5` | `c8274652` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `8541ed91` |
-| `refresh-5b` (default) | `c8274652` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `8541ed91` |
+| `refresh-5b` | `c8274652` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `8541ed91` |
+| `refresh-6` (default) | `87195ff9` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `90fed09c` |
 
 T499 has the same tree in every set, and T498 up to `refresh-3b`; their later commits there are
 empty. In `refresh-4` T498 changes the disconnect record and its notices (`3b7077bf` has the same
@@ -117,6 +118,12 @@ rejection after the task's receipt keeps the lost turn's record) and
 `a_cause_is_timed_when_it_is_first_seen_not_when_the_stream_ends`,
 `failed_notice_writes_leave_exactly_one_notice_after_restart`, the busy and notice cases above, and
 the updated launch test `a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker`.
+
+`refresh-6` adds two more of T498's: `a_file_name_or_token_in_the_diagnostic_decides_neither_cause_nor_limit`
+and `a_loss_before_the_receipt_learns_the_task_the_same_turn_then_pins`, nine in all.
+
+From `refresh-6` on, each set's evidence lists by name the combined tests and the named cases that
+the test output reports as run and passed, and a named step fails unless exactly its names passed.
 
 Before a named step runs, the runner asks the test executable for its list of tests. A name that is
 not in it fails the step and is reported, and the step still requires every named test to run.
