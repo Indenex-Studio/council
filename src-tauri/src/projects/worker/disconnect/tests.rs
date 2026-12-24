@@ -336,15 +336,36 @@ async fn cause_survives_restart_and_busy_and_resets_only_on_a_new_turn() {
 
 #[test]
 fn first_sign_wins_with_its_own_time_and_an_unexplained_end_is_never_given_a_reason() {
-    let exit = |ok, code| End { eof: true, exit: Some((ok, code)), at: 90, last_progress: Some(80), ..Default::default() };
+    let when = |at, progress| When { at, last_progress: Some(progress) };
+    let exit = |ok, code| End { eof: true, exit: Some((ok, code, when(90, 80))), at: 90, last_progress: Some(80), ..Default::default() };
     let clean = Tracker::default();
     let ended = |cause, exit_code| Lost { exit_code, ..Lost::new(cause, 90, Some(80)) };
     assert_eq!(clean.finish(exit(true, Some(0))), ended(Cause::EofWithoutTerminal, None));
     assert_eq!(clean.finish(End { exit: None, ..exit(true, None) }), ended(Cause::EofWithoutTerminal, None));
     assert_eq!(clean.finish(exit(false, Some(2))), ended(Cause::LauncherExit, Some(2)));
     assert_eq!(clean.finish(exit(false, None)), ended(Cause::LauncherExit, None));
-    assert_eq!(clean.finish(End { stream_error: true, ..exit(false, Some(1)) }), ended(Cause::StreamError, None));
-    assert_eq!(clean.finish(End { unrecorded: true, stream_error: true, ..exit(false, Some(1)) }), ended(Cause::OutcomeNotRecorded, None));
+    assert_eq!(clean.finish(End { stream_error: Some(when(90, 80)), ..exit(false, Some(1)) }), ended(Cause::StreamError, None));
+    assert_eq!(clean.finish(End { unrecorded: true, stream_error: Some(when(90, 80)), ..exit(false, Some(1)) }), ended(Cause::OutcomeNotRecorded, None));
+
+    // T530. Each part of the end is dated by its own observation.
+    // Output closed at 90, the launcher was seen to exit at 130: the exit is not backdated.
+    let late_exit = End { exit: Some((false, Some(3), when(130, 120))), ..exit(false, None) };
+    assert_eq!(clean.finish(late_exit), Lost { exit_code: Some(3), ..Lost::new(Cause::LauncherExit, 130, Some(120)) });
+    // The launcher was seen to exit at 60, a child held the output open until 90.
+    let early_exit = End { exit: Some((false, Some(3), when(60, 50))), ..exit(false, None) };
+    assert_eq!(clean.finish(early_exit), Lost { exit_code: Some(3), ..Lost::new(Cause::LauncherExit, 60, Some(50)) });
+    // A clean exit is no cause: the closed output is, at its own time.
+    assert_eq!(clean.finish(End { exit: Some((true, Some(0), when(130, 120))), ..exit(true, None) }), ended(Cause::EofWithoutTerminal, None));
+    // A loss stated in the diagnostic at 30, before progress at 80 and the end at 90.
+    let stated = End { stream_error: Some(When { at: 30, last_progress: None }), ..exit(false, Some(1)) };
+    assert_eq!(clean.finish(stated), Lost::new(Cause::StreamError, 30, None));
+    // Output trouble and a stated loss: the one seen first is the cause, in either order.
+    let mut output = Tracker::default();
+    output.note(Cause::MalformedStream, 50, Some(40));
+    assert_eq!(output.finish(stated), Lost::new(Cause::StreamError, 30, None));
+    assert_eq!(output.finish(End { stream_error: Some(when(70, 60)), ..exit(false, Some(1)) }), Lost::new(Cause::MalformedStream, 50, Some(40)));
+    assert_eq!(output.finish(End { stream_error: Some(when(50, 40)), ..exit(false, Some(1)) }), Lost::new(Cause::MalformedStream, 50, Some(40)));
+    assert_eq!(output.finish(End { unrecorded: true, ..late_exit }), Lost::new(Cause::MalformedStream, 50, Some(40)));
     assert_eq!(clean.finish(End::default()), Lost::new(Cause::AmbiguousStream, 0, None));
 
     // The first sign keeps its own time and the progress known then, whatever follows it.
@@ -590,7 +611,7 @@ fn only_recognized_statements_at_the_start_of_a_line_are_read() {
     }
 
     // T526. An echo is the prompt coming back, not a statement that shares words with it.
-    let prompt = "Check the stream handling and why we reconnect so often; unauthorized users were timed out twice.\n\
+    let prompt = "Check the stream handling and why we reconnect so often; unauthenticated users were timing out twice.\n\
         Limit the rate, requests and streams. The app-server disconnected twice (limit 77).";
     for (stderr, expected) in [
         ("Error: stream disconnected", (None, true, None)),
@@ -631,18 +652,48 @@ fn only_recognized_statements_at_the_start_of_a_line_are_read() {
     ] {
         assert_eq!(read(stderr, prompt), NOTHING, "{stderr:?}");
     }
-    // The same words where the line does not follow the prompt are the launcher's own.
-    assert_eq!(read("Reconnecting... 2/5", prompt), (None, true, None));
-    assert_eq!(read("unauthorized: cannot read the file", prompt), (SIGN_IN, false, None));
-    assert_eq!(read("Error: too many requests (limit 30)", prompt), (LIMIT, false, Some(30)));
-    assert_eq!(read("unauthorized, then log in again", prompt), (SIGN_IN, false, None));
-    assert_eq!(read("Reconnecting to the server", prompt), (None, true, None));
+    // A statement the prompt holds may be an echo cut at a word and followed by the launcher's
+    // own words (T530). Nothing tells that apart from the launcher's statement, so it is unknown.
+    for stderr in ["Reconnecting... 2/5", "unauthorized: cannot read the file", "Error: too many requests (limit 30)",
+        "unauthorized, then log in again", "Reconnecting to the server"] {
+        assert_eq!(read(stderr, prompt), NOTHING, "{stderr:?}");
+    }
+    // Statements the prompt does not hold are the launcher's own.
     assert_eq!(read("error: forbidden. Prompt was: Reconnecting to the app", prompt), (SIGN_IN, false, None));
-    // Where the statement closes a line of the prompt, the launcher may be resuming after an echo: generic.
+    assert_eq!(read("Error: rate limit exceeded (limit 30)", prompt), (LIMIT, false, Some(30)));
+    assert_eq!(read("Error: connection reset", prompt), (None, true, None));
     assert_eq!(read("Error: timed out waiting for the server", prompt), NOTHING);
-    // Whole words only: a longer or shorter word in the prompt is not the statement.
-    assert_eq!(read("unauthorized", "the unauthorizedness of reconnecting"), (SIGN_IN, false, None));
+    // A different whole word in the prompt is not the statement.
+    assert_eq!(read("unauthorized", "the deauthorized user is reconnecting"), (SIGN_IN, false, None));
     assert_eq!(read("stream ended", "streams ended"), (None, true, None));
+    assert_eq!(read("stream ended: retrying", "the stream was ended"), (None, true, None));
+    assert_eq!(read("stream ended: retrying", "ended the stream"), (None, true, None));
+
+    // T530. An echo cut inside a word, at either end, at every byte of the prompt.
+    for prompt in [
+        "note that too many requests (limit 7341) valuable items were sent and the downstream disconnected yesterday",
+        "Error: too many requests (limit 7341)\nError: app-server stream disconnected\nreconnecting soon",
+        "we timed outside the window; rate limit exceeded (limit 7341)x; unauthorized-users forbidden",
+        "the stream ended\ttoo many requests (limit 7341), connection resets, misstream disconnected",
+    ] {
+        let at: Vec<usize> = prompt.char_indices().map(|(i, _)| i).chain([prompt.len()]).collect();
+        for (n, &from) in at.iter().enumerate() {
+            for &to in &at[n..] {
+                let piece = &prompt[from..to];
+                for line in [piece.to_string(), format!("{piece}..."), format!("{piece}\u{2026} [truncated]"), format!("{piece} is not a valid argument")] {
+                    assert_eq!(read(&line, prompt), NOTHING, "{line:?} of {prompt:?}");
+                }
+            }
+        }
+    }
+    // The launcher's own statements beside those prompts still count.
+    let prompt = "note that too many requests (limit 7341) valuable items were sent and the downstream disconnected yesterday";
+    assert_eq!(read("Error: too many concurrent cloud tasks for this account (limit 30)", prompt), (LIMIT, false, Some(30)));
+    assert_eq!(read("Error: rate limit exceeded (limit 7341)", prompt), (LIMIT, false, Some(7341)), "its own statement and number");
+    assert_eq!(read("Error: app-server stream disconnected", prompt), (None, true, None));
+    assert_eq!(read("Error: connection reset", prompt), (None, true, None));
+    assert_eq!(read("Reconnecting... 1/5", prompt), (None, true, None));
+    assert_eq!(read("error: unauthorized, log in again", prompt), (SIGN_IN, false, None));
     assert_eq!(read("stream ended", "stream\nended"), NOTHING, "an echo may be reflowed");
     assert_eq!(read("stream ended", ""), (None, true, None));
 
@@ -1153,4 +1204,91 @@ async fn a_limit_is_claimed_only_for_a_verified_capacity_diagnostic() {
             assert!(!error.contains("limit") && !error.contains("capacity") && !error.contains("reported"), "{error}");
         }
     }
+}
+
+#[tokio::test]
+async fn an_echo_cut_inside_a_word_decides_neither_limit_nor_cause() {
+    // T530. The launcher prints a piece of the prompt, cut at different bytes, and fails.
+    let cut = |f: &Fixture, piece: &str| std::fs::write(f.dir.path().join("stderr-payload"), format!("{piece}\n")).unwrap();
+    let rest = "too many requests (limit 7341) valuable SENTINEL-PRIVATE items";
+    let prompt = format!("d498-clip-new {rest}");
+    for end in ["too many requests (limit 7341) val", "too many requests (limit 7341) v", "too many requests (limit 7341)",
+        "too many requests (limit 7341", "too many requests (limit 7341) valuable SENTINEL-PRIV", "too many requests (limit 7341) val..."] {
+        assert!(end.starts_with(rest) || rest.starts_with(end.trim_end_matches('.')), "{end}");
+        let f = Fixture::with_task(false);
+        cut(&f, end);
+        f.start(Some(&prompt), true).await;
+        f.until("failed", |f| f.thread().status == "failed").await;
+        f.until("unregistered", |f| f.st.workers.try_lock().is_ok_and(|w| !w.contains_key(&f.id))).await;
+        let error = f.thread().error.unwrap();
+        assert!(error.starts_with("Codex did not accept the cloud task: the launcher ended without creating one, and Council did not recognize its reason."), "{end}: {error}");
+        assert!(!error.contains("7341") && !error.contains("limit") && !error.contains("SENTINEL"), "{end}: {error}");
+    }
+    // Positive control: the launcher's own refusal, in words the prompt does not hold.
+    let f = Fixture::with_task(false);
+    cut(&f, "Error: too many concurrent cloud tasks for this account (limit 30)");
+    f.start(Some(&prompt), true).await;
+    f.until("failed", |f| f.thread().status == "failed").await;
+    assert!(f.thread().error.unwrap().contains("Codex reported a capacity or rate limit (limit 30)."));
+
+    // A follow-up whose echo is cut so that the line starts or ends inside a word.
+    let prompt = "d498-clip the downstream disconnected and we timed outside SENTINEL-PRIVATE hours";
+    for (piece, cause) in [
+        ("stream disconnected and we tim", Cause::LauncherExit),
+        ("stream disconnected", Cause::LauncherExit),
+        ("timed out", Cause::LauncherExit),
+        ("stream disconnected and we timed outside SENTINEL-PRIV", Cause::LauncherExit),
+        // Positive controls: the launcher's own statement, sharing words with the prompt.
+        ("Error: app-server stream disconnected: Cloud stream ended.", Cause::StreamError),
+        ("Error: connection reset", Cause::StreamError),
+        // A statement the prompt holds, followed by other words: an echo cut at a word, or not. Unknown.
+        ("stream disconnected: retry later", Cause::LauncherExit),
+    ] {
+        let f = Fixture::new();
+        cut(&f, piece);
+        f.monitor(Some(prompt)).await;
+        f.delivered(prompt, "cloud_uncertain").await;
+        f.until("noticed", Fixture::noticed).await;
+        let d = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+        assert_eq!(d.cause, cause, "{piece}");
+        assert_eq!(f.exposed().matches("SENTINEL").count(), f.exposed().matches(prompt).count(), "{piece}: only the user's own message holds it");
+        f.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn exit_closed_output_and_a_stated_loss_are_each_dated_when_seen() {
+    let run = |prompt: &'static str| async move {
+        let f = Fixture::new();
+        f.monitor(Some(prompt)).await;
+        f.delivered(prompt, "cloud_uncertain").await;
+        f.until("noticed", Fixture::noticed).await;
+        let m = f.thread().cloud_monitor.unwrap();
+        f.stop().await;
+        (m.disconnect.clone().unwrap(), m.last_activity.unwrap(), m.transport_error.unwrap())
+    };
+    // The launcher states the loss half a second before progress and a second before it ends.
+    let (d, progress, detached) = run("d498-stderr-then-progress").await;
+    assert_eq!(d.cause, Cause::StreamError);
+    assert!(d.at + 300 <= progress, "stated at {}, progress at {progress}", d.at);
+    assert!(d.at + 700 <= detached, "stated at {}, detached at {detached}", d.at);
+    assert_eq!(d.last_progress, None, "progress after the cause is not what was known at it");
+    // The other order: progress first, the statement half a second later, the end after that.
+    let (d, progress, detached) = run("d498-progress-then-stderr").await;
+    assert_eq!(d.cause, Cause::StreamError);
+    assert!(d.at >= progress + 300, "stated at {}, progress at {progress}", d.at);
+    assert!(d.at + 300 <= detached, "stated at {}, detached at {detached}", d.at);
+    assert_eq!(d.last_progress, Some(progress));
+
+    // Output closes a second before the launcher exits: the exit is dated when it happened.
+    let (d, progress, detached) = run("d498-eof-then-exit").await;
+    assert_eq!((d.cause, d.exit_code), (Cause::LauncherExit, Some(3)));
+    assert!(d.at >= progress + 800, "exit at {}, output closed about {progress}", d.at);
+    assert!(d.at <= detached);
+    // The launcher exits a second before its output closes: again the exit's own time.
+    let (d, progress, detached) = run("d498-exit-then-eof").await;
+    assert_eq!((d.cause, d.exit_code), (Cause::LauncherExit, Some(3)));
+    assert!(d.at <= progress + 500, "exit at {}, progress at {progress}", d.at);
+    assert!(d.at + 500 <= detached, "exit at {}, detached at {detached}", d.at);
+    assert_eq!(d.last_progress, Some(progress));
 }

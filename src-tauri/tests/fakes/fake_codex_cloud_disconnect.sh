@@ -155,6 +155,36 @@ case "$msg" in
     # A genuine refusal that states no number.
     echo "Error: too many requests" >&2
     exit 1;;
+  d498-clip*)
+    # T530: the launcher prints a piece of the prompt, cut at bytes the test chose, then fails.
+    case "$msg" in d498-clip-new*) ;; *) bound;; esac
+    cat stderr-payload >&2
+    exit 1;;
+  d498-stderr-then-progress)
+    # T530: the launcher states the loss first. Progress and the end come later.
+    bound
+    echo "Error: app-server stream disconnected: $secret" >&2
+    sleep 0.5
+    progress
+    sleep 0.5
+    exit 1;;
+  d498-progress-then-stderr)
+    bound; progress
+    sleep 0.5
+    echo "Error: app-server stream disconnected: $secret" >&2
+    sleep 0.5
+    exit 1;;
+  d498-eof-then-exit)
+    # T530: output closes a second before the launcher exits.
+    bound; progress
+    exec >&-
+    sleep 1
+    exit 3;;
+  d498-exit-then-eof)
+    # The launcher exits at once. A child keeps its output open for another second.
+    bound; progress
+    sleep 1 2>/dev/null &
+    exit 3;;
   d498-hold)
     bound; progress
     exec sleep 30;;

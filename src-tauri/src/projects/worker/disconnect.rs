@@ -28,12 +28,10 @@ impl Lost {
 }
 
 /// The words of one prompt, in order. A CLI can echo its argument, so a
-/// line that repeats the prompt is never read as the launcher's own
-/// statement. Sharing a word with the prompt is not repeating it.
+/// statement the prompt itself contains is never read as the launcher's
+/// own. Sharing some of its words with the prompt is not containing it.
 pub(super) struct Echo {
     words: Vec<String>,
-    /// For each word, whether it is the last of its prompt line.
-    ends_line: Vec<bool>,
 }
 
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -88,8 +86,6 @@ struct Statement {
     limit: Option<u32>,
     /// The line is the statement and nothing else.
     whole: bool,
-    /// The words of whatever follows it, only to tell an echo from a statement.
-    then: Vec<String>,
 }
 
 impl Statement {
@@ -125,40 +121,31 @@ impl Statement {
                 rest = after;
             }
         }
-        Some(Self { kind, words, limit, whole: rest.is_empty() || rest == ".", then: self::words(&said[words.len()..]).collect() })
+        Some(Self { kind, words, limit, whole: rest.is_empty() || rest == "." })
     }
 }
 
 impl Echo {
     pub(super) fn new(prompt: &str) -> Self {
-        let (mut all, mut ends_line) = (vec![], vec![]);
-        for line in prompt.split(['\n', '\r']) {
-            all.extend(words(line));
-            ends_line.resize(all.len(), false);
-            if let Some(last) = ends_line.last_mut() { *last = true; }
-        }
-        Self { words: all, ends_line }
+        Self { words: words(prompt).collect() }
     }
 
-    /// Whether a line that reads as a statement is the prompt coming back.
-    /// It is when the prompt holds the statement word for word and the line
-    /// then goes on as the prompt does, word for word, until the line ends
-    /// (an echo may be cut short) or that line of the prompt ends (the
-    /// launcher may resume after its echo). A prompt that merely uses some
-    /// of the same words, or the statement in a sentence that this line
-    /// does not follow, does not make it an echo.
+    /// Whether a line that reads as a statement may be the prompt coming
+    /// back. It may be whenever the prompt holds the statement's words in
+    /// order, wherever, and whatever the line says after them: an echo can
+    /// be cut anywhere and the launcher can go on in its own words right
+    /// after it, which nothing tells apart from a statement of its own. An
+    /// echo can also be cut inside a word, so the statement's first word may
+    /// be the end of a prompt word and its last word the beginning of one.
+    /// A prompt that only uses some of the same words, or all of them apart
+    /// from each other, does not hold the statement.
     fn repeats(&self, statement: &Statement) -> bool {
         let said: Vec<String> = words(statement.words).collect();
-        (0..self.words.len().saturating_sub(said.len() - 1)).filter(|&at| self.words[at..at + said.len()] == said[..]).any(|at| {
-            // Follow the prompt from the statement on, for as long as the line has words.
-            let mut at = at + said.len();
-            for next in &statement.then {
-                if self.ends_line[at - 1] { return true; }
-                if self.words.get(at) != Some(next) { return false; }
-                at += 1;
-            }
-            true
-        })
+        let last = said.len() - 1;
+        self.words.windows(said.len()).any(|prompt| (0..=last).all(|i| {
+            let (prompt, word) = (prompt[i].as_str(), said[i].as_str());
+            prompt == word || (i == 0 && prompt.ends_with(word)) || (i == last && prompt.starts_with(word))
+        }))
     }
 
     /// Read what the launcher printed. Lines are taken in order while each
@@ -171,11 +158,13 @@ impl Echo {
     pub(super) fn diagnostic(&self, text: &str) -> Diagnostic {
         let mut read = Diagnostic::default();
         for line in text.split(['\n', '\r']).map(|l| l.trim_matches([' ', '\t'])).filter(|l| !l.is_empty()) {
+            // Where this line ends in the text, to date it by when it arrived.
+            let end = line.as_ptr() as usize - text.as_ptr() as usize + line.len();
             let Some(statement) = Statement::read(line) else { break };
             // An echo proves nothing, and nothing after it is the launcher's for certain.
             if self.repeats(&statement) { break; }
             match statement.kind {
-                Kind::Stream => read.stream = true,
+                Kind::Stream => { read.stream.get_or_insert(end); }
                 Kind::SignIn => read.sign_in = true,
                 Kind::Capacity => {
                     read.capacity = true;
@@ -192,7 +181,8 @@ impl Echo {
 /// get fixed descriptions and one validated number.
 #[derive(Default)]
 pub(super) struct Diagnostic {
-    stream: bool,
+    /// Where the first line stating a lost stream ends.
+    stream: Option<usize>,
     sign_in: bool,
     capacity: bool,
     limit: Option<u32>,
@@ -203,6 +193,11 @@ impl Diagnostic {
     /// `codex::stream_error`, which keeps deciding how the turn ends, this
     /// never searches free text.
     pub(super) fn stream_error(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// How many bytes of the text had to arrive before that statement was complete.
+    pub(super) fn stream_error_after(&self) -> Option<usize> {
         self.stream
     }
 
@@ -257,15 +252,26 @@ pub(super) fn refused(refusal: Refusal, wait_minutes: i64) -> String {
         crate::projects::cloud_capacity::REFUSED)
 }
 
-/// How the launcher's output and process ended, once reading stopped.
+/// When something was observed, and the provider progress known then.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct When {
+    pub at: i64,
+    pub last_progress: Option<i64>,
+}
+
+/// How the launcher's output and process ended. Each part carries the time
+/// it was itself observed: output can close long before the launcher exits,
+/// or after it, and a diagnostic can arrive long before either.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct End {
     /// Output closed. False when reading stopped for another reason.
     pub eof: bool,
-    /// The launcher's exit, if it exited in time: success, and its code if it has one.
-    pub exit: Option<(bool, Option<i32>)>,
-    /// The launcher's own diagnostic named a lost stream. Only this fact is kept.
-    pub stream_error: bool,
+    /// The launcher's exit, if it exited in time: success, its code if it
+    /// has one, and when the exit was seen.
+    pub exit: Option<(bool, Option<i32>, When)>,
+    /// The launcher's own diagnostic named a lost stream, and when that
+    /// statement arrived. Only this is kept.
+    pub stream_error: Option<When>,
     /// A verified result was read but could not be committed.
     pub unrecorded: bool,
     /// See [Diagnostic::said].
@@ -288,22 +294,25 @@ impl Tracker {
 
     /// Only for a stream that ended without a usable terminal event.
     pub(super) fn finish(&self, end: End) -> Lost {
-        if let Some((cause, at, last_progress)) = self.0 {
-            return Lost { said: end.said, ..Lost::new(cause, at, last_progress) };
-        }
-        let (cause, exit_code) = if end.unrecorded {
-            (Cause::OutcomeNotRecorded, None)
-        } else if end.stream_error {
-            (Cause::StreamError, None)
-        } else {
-            match end.exit {
-                Some((false, exit_code)) => (Cause::LauncherExit, exit_code),
+        let lost = |cause, when: When| Lost { said: end.said, ..Lost::new(cause, when.at, when.last_progress) };
+        let stopped = When { at: end.at, last_progress: end.last_progress };
+        // Trouble in the output and a loss stated in the diagnostic come on
+        // two channels. Whichever was seen first is the cause.
+        let stated = end.stream_error.map(|when| (Cause::StreamError, when));
+        let output = self.0.map(|(cause, at, last_progress)| (cause, When { at, last_progress }));
+        match (output, stated) {
+            (Some((cause, when)), Some((_, stated))) if when.at <= stated.at => lost(cause, when),
+            (Some((cause, when)), None) => lost(cause, when),
+            _ if end.unrecorded && output.is_none() => lost(Cause::OutcomeNotRecorded, stopped),
+            (_, Some((cause, when))) => lost(cause, when),
+            (None, None) => match end.exit {
+                // Dated when the exit was seen, not when the output closed.
+                Some((false, exit_code, when)) => Lost { exit_code, ..lost(Cause::LauncherExit, when) },
                 // A clean exit, or a launcher still running behind closed output.
-                _ if end.eof => (Cause::EofWithoutTerminal, None),
-                _ => (Cause::AmbiguousStream, None),
-            }
-        };
-        Lost { exit_code, said: end.said, ..Lost::new(cause, end.at, end.last_progress) }
+                _ if end.eof => lost(Cause::EofWithoutTerminal, stopped),
+                _ => lost(Cause::AmbiguousStream, stopped),
+            },
+        }
     }
 }
 
