@@ -244,9 +244,11 @@ those commands passed on that tree, within the limits above.
   (the restart test and its control among them), T498's nine named cases and T500's three, each
   listed by name in its evidence. T498 had moved on again when it ran; the evidence names the newer
   commit, which no run here tested.
-- `refresh-7` is the newest set and the first run with the runner that never prunes worktrees: every
+- `refresh-7` is the first run with the runner that never prunes worktrees: every
   step passed on tree `019798e0`, with nine combined tests, T498's ten named cases and T500's three,
   and each branch at its pin on `origin` when it ran.
+- `refresh-8` is the newest set: every step passed on tree `72e9d3d5`, with nine combined tests,
+  T498's twelve named cases and T500's three, and each branch at its pin on `origin` when it ran.
 
 What went wrong along the way, none of it retried silently:
 
