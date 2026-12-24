@@ -140,6 +140,14 @@ shows up; that is not a statement that they are wanted. Each is a question for t
    manual restore, until a recorded result or a new turn (up to `refresh-3b` its receipt, in
    `refresh-4` only once the task has started it). This matches T498's intent.
 
+## Checking this independently
+
+A reviewer needs a cloud container in which `python3 scripts/proof.py --setup` can finish: it
+installs system packages, so it needs `sudo` (or root), and afterwards `cargo` and `xvfb-run` must be
+on the path, with node and npm. See [docs/proof.md](../../../docs/proof.md). The harness itself needs
+the same tools except `xvfb-run`. Where they are missing, neither the proof nor this harness can run,
+and that is a gap, not a pass.
+
 ## Limits
 
 - **A restart is simulated.** A test cannot end its own process, so "Council restarts" is a second
@@ -166,9 +174,15 @@ the commands, times, tool versions and harness file hashes. Every set was run wi
 **A set in which every step passed is not an overall success of the combined change.** It says that
 those commands passed on that tree, within the limits above.
 
-- The `original` and `refresh` results were made with the first version of the runner and of the
-  restart test, before the review findings below were fixed. They are kept as they were recorded and
-  were not regenerated. Their restart test did not prove what it claimed (see below).
+- `original`, the pins this work was assigned, was run again with the corrected runner and tests:
+  every step passed on tree `eec25cf4`. Five combined tests ran there, among them the restart test
+  with its control (the review is still overdue after the restart, and with the record of the report
+  removed the next pass reports again). The three tests for T501's later fixes and the notice test
+  are left out for that set, as its evidence says. The first record for these pins, made with the
+  first runner and a restart test that could pass for the wrong reason, is kept unchanged in
+  [evidence/superseded/original/](evidence/superseded/original/EVIDENCE.md) and is superseded.
+- The `refresh` result was made with that first runner and restart test too. It is kept as recorded
+  and was not regenerated; `refresh-2` and later hold the same or newer commits of every branch.
 - `refresh` holds T501's revision in which the coordinator reported review failures: duplicate
   notes on restart, replacement on an ambiguous local failure, and obsolete reminders. As a control,
   the three newer tests were run once against that T501 revision (its `autopilot.rs` and test file in

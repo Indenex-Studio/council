@@ -10,7 +10,7 @@ review verdict, and it covers only what the README's test table describes, withi
 
 - Base `c45a010dda2375b9f3190a3978b3146677b08b1e`, combined tree `eec25cf4e7cfcb2f795c3f8d3655e61e6b485f06`
 - Pins: T498 `d012d33f712cb0df0b92984cb7ac743c065e7938`, T499 `77d268a55a93016e822158dd422b598a63a84069`, T500 `f72bae3ff8843afa5b8e6c332872df98ba86b22c`, T501 `e77f0b279dcf63c98d0c57780ff6d77e698c1180`
-- Branches that had moved past their pin when this ran, untested here: T498 (now `f2c8ab2438c20d1824decb6c3193310529831cba`), T499 (now `6bd5e8c236109b66b561357369670c618b7ec2b2`), T500 (now `68c16d12ddbf529ec0bc8318bd26db17f443eb28`), T501 (now `aa45e529b0287f0227041b8c61df351b367747d9`)
+- Branches that had moved past their pin when this ran, untested here: T498 (now `51bf21d6a0ee1471cd1011f4d7786f247ee5f4dc`), T499 (now `6bd5e8c236109b66b561357369670c618b7ec2b2`), T500 (now `dc45f9fa7de61dacd3a2fce4ae165ab4d200c8e6`), T501 (now `747ca186bfe77c8894a3fed560c9104d7148d52d`)
 - Missing tools: none
 
 | Step | Result |
@@ -27,6 +27,8 @@ review verdict, and it covers only what the README's test table describes, withi
 | T500's own tests in the combined tree | pass: 9 tests passed, 0 failed, 0 ignored |
 | T501's own tests in the combined tree | pass: 37 tests passed, 0 failed, 0 ignored |
 | Whole lib suite of the combined tree | pass: 925 tests passed, 0 failed, 13 ignored |
+
+**Combined tests not run on this pin set** (they describe T501's later fixes, which this pin set does not have. The notice test needs T498's notice mark, which is in T498 from 41e120c on.): `t503_report_cut_off*`, `t503_failed_local_monitor*`, `t503_stale_verdict*`, `t503_loss_notice_is_written_once*`. They are not passes.
 
 Details, commands and times: [original/EVIDENCE.md](original/EVIDENCE.md).
 
