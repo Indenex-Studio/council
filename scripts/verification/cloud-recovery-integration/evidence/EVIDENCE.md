@@ -112,6 +112,66 @@ Details, commands and times: [refresh-2/EVIDENCE.md](refresh-2/EVIDENCE.md).
 
 Details, commands and times: [refresh-3/EVIDENCE.md](refresh-3/EVIDENCE.md).
 
+## Pin set `refresh-3b`: every step passed
+
+> The refresh-3 pins again, with one of T500's named cases under the name it has at this pin: dc45f9fa restored a_finished_claude_session_releases_its_slot_and_files. The refresh-3 run looked for the older name, found 2 of 3, and is kept as it was recorded.
+
+> T498 had moved on when this set was run; refresh-4 holds its newer commit.
+
+- Base `c45a010dda2375b9f3190a3978b3146677b08b1e`, combined tree `e70a6e99738afb7da1977ad4c73e2c0224447323`
+- Pins: T498 `f2c8ab2438c20d1824decb6c3193310529831cba`, T499 `6bd5e8c236109b66b561357369670c618b7ec2b2`, T500 `dc45f9fa7de61dacd3a2fce4ae165ab4d200c8e6`, T501 `747ca186bfe77c8894a3fed560c9104d7148d52d`
+- Branches that had moved past their pin when this ran, untested here: T498 (now `3b7077bfc2f8567e8cdad2147ea21de5148e8a2f`)
+- Missing tools: none
+
+| Step | Result |
+|---|---|
+| Tools | pass: git version 2.43.0, cargo 1.97.0 (c980f4866 2026-06-30), rustc 1.97.0 (2d8144b78 2026-07-07), Python 3.13.18, sh present, v22.24.0, 10.9.9 |
+| Pins and paths | pass: 4 pins on base c45a010dda23, 15 changed paths, none shared; moved past its pin on origin, with the pin still in its history: T498 |
+| Combined tree | pass: tree e70a6e99738afb7da1977ad4c73e2c0224447323; each changed path equals its branch |
+| Test overlay | pass: 2 files added, 3 lines appended to a test-only module; no production source changed |
+| Front end for embedding | pass: front end built for embedding |
+| Compilation of every target | pass: library, app binary and 4 test executables compiled (15 warning lines) |
+| Combined regression tests (this harness) | pass: 8 tests passed, 0 failed, 0 ignored |
+| T498's own tests in the combined tree | pass: 8 tests passed, 0 failed, 0 ignored |
+| T499's own tests in the combined tree | pass: 19 tests passed, 0 failed, 0 ignored |
+| T500's own tests in the combined tree | pass: 27 tests passed, 0 failed, 0 ignored |
+| T500's named cases, each by its exact name | pass: all 3 named tests ran and passed: a_finished_claude_session_releases_its_slot_and_files, a_claude_session_is_silent_only_after_its_branch_was_read, an_unresolved_send_keeps_its_reservations_until_resolved |
+| T501's own tests in the combined tree | pass: 42 tests passed, 0 failed, 0 ignored |
+| Whole lib suite of the combined tree | pass: 933 tests passed, 0 failed, 13 ignored |
+
+**Combined tests not run on this pin set** (T498 at this pin keeps no mark of its notice in the disconnect record, which this test reads. It applies from T498 41e120c on.): `t503_loss_notice_is_written_once*`. They are not passes.
+
+Details, commands and times: [refresh-3b/EVIDENCE.md](refresh-3b/EVIDENCE.md).
+
+## Pin set `refresh-4`: every step passed
+
+> Pins given by the coordinator after T498 changed the disconnect record and its notices: errors of a launch without a task ID quote nothing the launcher printed, and each lost stream gets one notice, remembered in the record.
+
+> T498's commit 3b7077bf has the same tree as 41e120c1, which the coordinator named first. T499, T500 and T501 are as in refresh-3.
+
+- Base `c45a010dda2375b9f3190a3978b3146677b08b1e`, combined tree `cdde184f206ac3d330239b06506f406bf68107cf`
+- Pins: T498 `3b7077bfc2f8567e8cdad2147ea21de5148e8a2f`, T499 `6bd5e8c236109b66b561357369670c618b7ec2b2`, T500 `dc45f9fa7de61dacd3a2fce4ae165ab4d200c8e6`, T501 `747ca186bfe77c8894a3fed560c9104d7148d52d`
+- Missing tools: none
+
+| Step | Result |
+|---|---|
+| Tools | pass: git version 2.43.0, cargo 1.97.0 (c980f4866 2026-06-30), rustc 1.97.0 (2d8144b78 2026-07-07), Python 3.13.18, sh present, v22.24.0, 10.9.9 |
+| Pins and paths | pass: 4 pins on base c45a010dda23, 15 changed paths, none shared; each branch on origin is at its pin |
+| Combined tree | pass: tree cdde184f206ac3d330239b06506f406bf68107cf; each changed path equals its branch |
+| Test overlay | pass: 2 files added, 3 lines appended to a test-only module; no production source changed |
+| Front end for embedding | pass: front end built for embedding |
+| Compilation of every target | pass: library, app binary and 4 test executables compiled (15 warning lines) |
+| Combined regression tests (this harness) | pass: 9 tests passed, 0 failed, 0 ignored |
+| T498's own tests in the combined tree | pass: 11 tests passed, 0 failed, 0 ignored |
+| T498's named cases, each by its exact name | pass: all 4 named tests ran and passed: a_launch_without_a_task_id_stores_no_path_or_prompt_text, launcher_text_is_reduced_to_fixed_words_or_masked, cause_survives_restart_and_busy_and_resets_only_on_a_new_turn, one_notice_per_disconnect_episode_also_across_turns_and_restarts |
+| T499's own tests in the combined tree | pass: 19 tests passed, 0 failed, 0 ignored |
+| T500's own tests in the combined tree | pass: 27 tests passed, 0 failed, 0 ignored |
+| T500's named cases, each by its exact name | pass: all 3 named tests ran and passed: a_finished_claude_session_releases_its_slot_and_files, a_claude_session_is_silent_only_after_its_branch_was_read, an_unresolved_send_keeps_its_reservations_until_resolved |
+| T501's own tests in the combined tree | pass: 42 tests passed, 0 failed, 0 ignored |
+| Whole lib suite of the combined tree | pass: 936 tests passed, 0 failed, 13 ignored |
+
+Details, commands and times: [refresh-4/EVIDENCE.md](refresh-4/EVIDENCE.md).
+
 ## Limitations
 
 - The CLIs are stand-ins. No provider, account or network was used, and no real `codex` or `claude` ran.

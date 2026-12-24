@@ -167,6 +167,12 @@ those commands passed on that tree, within the limits above.
   obsolete reviewer was never finished. They pass on T501's fixed revision. That control was run by
   hand and is not in the evidence files.
 - A branch that had moved past its pin when a set was run is named in that set's evidence as untested.
+- `refresh-3` did not pass, and its record is kept. Its step for T500's named cases ran 2 of 3:
+  the pin set asked for `a_finished_or_silent_claude_session_releases_its_slot_and_files`, a name
+  T500 had changed back at `dc45f9fa`. That was an error in this harness's pin data, not a failing
+  test. `refresh-3b` is the same tree with the right name, and all three ran and passed.
+- `refresh-4` is the newest set: every step passed, with all nine combined tests, T498's four named
+  cases, T500's three, and each branch at its pin on `origin` when it ran.
 
 What went wrong along the way, none of it retried silently:
 
