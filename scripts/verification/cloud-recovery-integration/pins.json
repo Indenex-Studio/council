@@ -1,0 +1,52 @@
+{
+  "base": "c45a010dda2375b9f3190a3978b3146677b08b1e",
+  "combined_tree": "eec25cf4e7cfcb2f795c3f8d3655e61e6b485f06",
+  "pins": [
+    {
+      "task": 498,
+      "branch": "claude/council-t498-cloud-disconnect-diagnostics-and-transpo",
+      "commit": "d012d33f712cb0df0b92984cb7ac743c065e7938",
+      "paths": [
+        "src-tauri/src/projects/worker.rs",
+        "src-tauri/src/projects/worker/disconnect.rs",
+        "src-tauri/src/projects/worker/disconnect/tests.rs",
+        "src-tauri/src/store/mod.rs",
+        "src-tauri/src/store/projects.rs",
+        "src-tauri/tests/fakes/fake_codex_cloud_disconnect.sh"
+      ],
+      "tests": ["projects::worker::disconnect::", "store::projects::tests::cloud_"]
+    },
+    {
+      "task": 499,
+      "branch": "claude/council-t499-codex-cloud-recovery-after-interrupted-r",
+      "commit": "77d268a55a93016e822158dd422b598a63a84069",
+      "paths": [
+        "src-tauri/src/projects/cloud.rs",
+        "src-tauri/src/projects/recovery.rs",
+        "src-tauri/src/projects/recovery/receipt.rs",
+        "src-tauri/src/projects/recovery/receipt/tests.rs"
+      ],
+      "tests": ["projects::recovery::"]
+    },
+    {
+      "task": 500,
+      "branch": "claude/council-t500-prevent-stale-cloud-records-starving-unr",
+      "commit": "f72bae3ff8843afa5b8e6c332872df98ba86b22c",
+      "paths": [
+        "src-tauri/src/orchestration/dispatch.rs",
+        "src-tauri/src/orchestration/dispatch/capacity_tests.rs"
+      ],
+      "tests": ["orchestration::dispatch::"]
+    },
+    {
+      "task": 501,
+      "branch": "claude/council-t501-escalate-disconnected-reviewers-without",
+      "commit": "e77f0b279dcf63c98d0c57780ff6d77e698c1180",
+      "paths": [
+        "src-tauri/src/projects/autopilot.rs",
+        "src-tauri/src/projects/autopilot_failure_tests.rs"
+      ],
+      "tests": ["projects::autopilot::tests::", "projects::autopilot_failure_tests::"]
+    }
+  ]
+}
