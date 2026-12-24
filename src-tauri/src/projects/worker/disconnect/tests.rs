@@ -421,137 +421,175 @@ async fn a_launch_without_a_task_id_stores_no_path_or_prompt_text() {
 }
 
 #[test]
-fn only_the_launchers_own_words_are_classified_and_none_of_them_is_kept() {
+fn only_recognized_statements_at_the_start_of_a_line_are_read() {
     const SIGN_IN: Option<&str> = Some("Codex reported a sign-in or permission problem");
     const LIMIT: Option<&str> = Some("Codex reported a usage or rate limit");
+    const NOTHING: (Option<&str>, bool, Option<u32>) = (None, false, None);
     let read = |stderr: &str, prompt: &str| {
         let d = Echo::new(prompt).diagnostic(stderr);
         (d.said(), d.stream_error(), d.limit())
     };
-    // With a prompt that shares no word with them, the launcher's phrases are read as before.
     for (stderr, expected) in [
-        ("error: unauthorized for /home/fixture/x", (SIGN_IN, false, None)),
-        ("Please log in again", (SIGN_IN, false, None)),
-        ("Usage limit reached token=fixture-secret", (LIMIT, false, None)),
-        ("Error: too many concurrent cloud tasks for this account (limit 30).", (LIMIT, false, Some(30))),
-        ("Error: rate-limited, limit: 12", (LIMIT, false, Some(12))),
+        // Approved forms: the statements this repository's fakes and Codex's known messages use.
         ("Error: app-server stream disconnected: Cloud stream ended. Reopen the conversation to reconnect.", (None, true, None)),
-        ("Reconnecting... 2/5", (None, true, None)),
-        ("request timed out", (None, true, None)),
-        ("error: failed to read /home/fixture/x", (None, false, None)),
-        ("", (None, false, None)),
+        ("Error: too many concurrent cloud tasks for this account (limit 30). token=fixture-secret", (LIMIT, false, Some(30))),
+        ("Error: too many concurrent cloud tasks for this account (limit 30)", (LIMIT, false, Some(30))),
         ("Error: too many requests (limit 30) for this account", (LIMIT, false, Some(30))),
-        ("Error: too many requests.\nlimit 9999.", (LIMIT, false, None)),
-        // Whole words only.
-        ("the logic inside prevents a streamlined outcome", (None, false, None)),
-        // A limit only in one of two exact shapes, in the capacity diagnostic's own line (T518).
-        ("Error: too many requests, token limit-7341-private", (LIMIT, false, None)),
-        ("Error: too many requests limit-7341", (LIMIT, false, None)),
-        ("Error: too many requests limit=7341", (LIMIT, false, None)),
-        ("Error: too many requests limit:7341", (LIMIT, false, None)),
-        ("Error: too many requests limit 7341 private", (LIMIT, false, None)),
-        ("Error: too many requests limit 7341-private", (LIMIT, false, None)),
-        ("Error: too many requests 'limit 7341'", (LIMIT, false, None)),
-        ("Error: too many requests (limit 7341-private)", (LIMIT, false, None)),
-        ("Error: too many requests (limit 7341 private)", (LIMIT, false, None)),
-        ("Error: too many requests /tmp/limit 7341", (LIMIT, false, None)),
-        ("rate limit: limit 30000", (LIMIT, false, None)),
-        ("rate limit: limit 0", (LIMIT, false, None)),
-        ("rate limit: limit 030", (LIMIT, false, None)),
-        ("rate limit: limit of 30", (LIMIT, false, None)),
-        ("rate limit: limit 3x", (LIMIT, false, None)),
-        ("rate limit: limit 3.5", (LIMIT, false, None)),
-        ("rate limit: limit -3", (LIMIT, false, None)),
-        // A number beside a diagnostic that is not about capacity is not a limit.
-        ("error: unauthorized (limit 30)", (SIGN_IN, false, None)),
-        ("note: (limit 30)\nError: too many requests", (LIMIT, false, None)),
-        // Paths, file names, identifiers, key=value and quoted values are not statements (T518).
-        ("error: unauthorized: cannot read /home/fixture/.codex/settings.json", (SIGN_IN, false, None)),
+        ("too many requests (limit 9999).", (LIMIT, false, Some(9999))),
+        ("Error: too many requests", (LIMIT, false, None)),
+        ("ERROR: Rate limit exceeded, retry later", (LIMIT, false, None)),
+        ("error: rate-limited", (LIMIT, false, None)),
+        ("Usage limit reached. token=fixture-secret", (LIMIT, false, None)),
+        ("stream disconnected: token=fixture-secret /home/fixture/x", (None, true, None)),
+        ("transport error: fixture-secret", (None, true, None)),
+        ("connection reset", (None, true, None)),
+        ("Reconnecting... 2/5", (None, true, None)),
+        ("Error: request timed out", (None, true, None)),
+        ("error: unauthorized, log in again", (SIGN_IN, false, None)),
         ("error: unauthorized: cannot read /home/fixture/.codex/reconnect.json", (SIGN_IN, false, None)),
-        ("error: unauthorized: reconnect.json reconnect_state reconnect-token mode=reconnect C:\\reconnect ~/reconnect", (SIGN_IN, false, None)),
-        ("error: unauthorized: see 'reconnect' or \"stream ended\" or `timed out`", (SIGN_IN, false, None)),
-        ("error: cannot read /etc/unauthorized.d/login.conf (quota.json)", (None, false, None)),
-        ("error: 'unauthorized", (None, false, None)),
-        ("stream\nended", (None, false, None)),
-        // Quoted spans anywhere in a word say nothing, also after key= (T520).
-        ("error: unauthorized path=\"/private/reconnect reconnect file\"", (SIGN_IN, false, None)),
-        ("error: path=\"/private/reconnect reconnect file\" unauthorized", (None, false, None)),
+        ("  Error: permission denied\t", (SIGN_IN, false, None)),
+        ("\n\nError: forbidden\n", (SIGN_IN, false, None)),
+        // Whole recognized lines are read one after another, with any line break.
+        ("Error: too many requests\nError: rate limit reached (limit 30)\nReconnecting", (LIMIT, true, Some(30))),
+        ("Error: too many requests (limit 30)\r\nerror: stream disconnected.\r\n", (LIMIT, true, Some(30))),
+        ("error: unauthorized\rError: stream ended", (SIGN_IN, true, None)),
+
+        // A statement is read only at the start of its line. Free text is never searched.
+        ("the stream disconnected", NOTHING),
+        ("note: stream disconnected", NOTHING),
+        ("warning: too many requests (limit 30)", NOTHING),
+        ("failed: unauthorized", NOTHING),
+        ("Error:  unauthorized", NOTHING),
+        ("Error:unauthorized", NOTHING),
+        ("error: cannot read /etc/unauthorized.d/login.conf (quota.json)", NOTHING),
+        ("error: failed to read /home/fixture/x", NOTHING),
+        ("the logic inside prevents a streamlined outcome", NOTHING),
+        ("please reconnect", NOTHING),
+        ("reconnect", NOTHING),
+        ("", NOTHING),
+        // The statement must end where its words end.
+        ("unauthorizedx", NOTHING),
+        ("unauthorized-private", NOTHING),
+        ("unauthorized_token", NOTHING),
+        ("unauthorized=1", NOTHING),
+        ("unauthorized/x", NOTHING),
+        ("stream  disconnected", NOTHING),
+        ("stream\tdisconnected", NOTHING),
+        ("stream\ndisconnected", NOTHING),
+        ("reconnecting.json", (None, true, None)),
+        // Unfamiliar delimiters and Unicode punctuation directly after it: unknown.
+        ("unauthorized\u{2003}token", NOTHING),
+        ("unauthorized\u{a0}token", NOTHING),
+        ("unauthorized\u{3000}", NOTHING),
+        ("unauthorized\u{ff1a} x", NOTHING),
+        ("unauthorized\u{2014}x", NOTHING),
+        ("unauthorized\u{201c}x\u{201d}", NOTHING),
+        ("unauthorized\u{2026}", NOTHING),
+        ("stream disconnected\u{2028}x", NOTHING),
+        ("\u{201c}unauthorized\u{201d}", NOTHING),
+        ("\u{feff}unauthorized", NOTHING),
+        ("\u{2003}unauthorized", NOTHING),
+        ("un\u{200b}authorized", NOTHING),
+        ("unauthorized|x", NOTHING),
+        ("unauthorized>x", NOTHING),
+        ("unauthorized!", NOTHING),
+
+        // Nothing after a statement is read. No suffix adds a cause or a number, however it is written (T520, T522, T524).
+        ("Error: too many requests \u{201c}private (limit 7341) value\u{201d}", (LIMIT, false, None)),
+        ("Error: too many requests \u{2018}private (limit 7341) value\u{2019}", (LIMIT, false, None)),
+        ("Error: too many requests \u{ab}private (limit 7341) value\u{bb}", (LIMIT, false, None)),
+        ("Error: too many requests \u{300c}private (limit 7341) value\u{300d}", (LIMIT, false, None)),
+        ("Error: too many requests \u{201e}private (limit 7341) value\u{201c}", (LIMIT, false, None)),
+        ("Error: too many requests \u{ff02}private (limit 7341) value\u{ff02}", (LIMIT, false, None)),
         ("Error: too many requests token=\"private (limit 7341) value\"", (LIMIT, false, None)),
         ("Error: too many requests token='private (limit 7341) value'", (LIMIT, false, None)),
         ("Error: too many requests token=`private (limit 7341) value`", (LIMIT, false, None)),
-        ("Error: too many requests [\"x\" (limit 7341)]", (LIMIT, false, None)),
-        ("Error: too many requests (\"limit 7341\")", (LIMIT, false, None)),
-        // An escaped quote does not end the span, and an unterminated span takes the rest of the line.
-        ("Error: too many requests token=\"a \\\" (limit 7341) reconnect\"", (LIMIT, false, None)),
-        ("Error: too many requests token=\"a \\\\\" (limit 30)", (LIMIT, false, None)),
-        ("Error: too many requests token=\"private (limit 7341) reconnect", (LIMIT, false, None)),
-        ("Error: too many requests \\\"quoted\\\" (limit 7341) reconnect", (LIMIT, false, None)),
-        ("error: note='it''s (limit 7341) reconnect' unauthorized", (None, false, None)),
-        // An unquoted value has no known end either: nothing after it is read.
-        ("Error: too many requests token=private (limit 7341) reconnect", (LIMIT, false, None)),
-        ("Error: too many requests in /private/my dir (limit 7341) reconnect", (LIMIT, false, None)),
-        ("Error: too many requests C:\\private dir (limit 7341) reconnect", (LIMIT, false, None)),
-        // Positive controls: plain statements before any value still count, apostrophes included.
-        ("Error: too many requests (limit 30) token=\"private (limit 7341) value\"", (LIMIT, false, Some(30))),
-        ("Error: the account's quota is used up (limit 30)", (LIMIT, false, Some(30))),
-        ("Error: users' sessions timed out", (None, true, None)),
-        ("Error: can't continue, stream disconnected path=\"/private/x\"", (None, true, None)),
-        ("error: unauthorized, log in again", (SIGN_IN, false, None)),
-        // A value ends the reading of the whole diagnostic, not of its line (T522).
-        ("Error: too many requests token=\"private\n(limit 7341) reconnect\"", (LIMIT, false, None)),
+        ("Error: too many requests <private (limit 7341) value>", (LIMIT, false, None)),
+        ("Error: too many requests {private (limit 7341) value}", (LIMIT, false, None)),
+        ("Error: too many requests | private (limit 7341) value", (LIMIT, false, None)),
+        ("Error: too many requests private (limit 7341) value", (LIMIT, false, None)),
+        ("Error: too many requests, limit 7341", (LIMIT, false, None)),
+        ("Error: too many requests limit 7341", (LIMIT, false, None)),
+        ("Error: too many requests: (limit 7341)", (LIMIT, false, None)),
+        ("Error: too many requests  (limit 7341)", (LIMIT, false, None)),
+        ("Error: too many requests\u{2003}(limit 7341)", NOTHING),
+        ("Error: too many requests\u{a0}(limit 7341)", NOTHING),
+        ("Error: too many requests, token limit-7341-private limit=7341 limit:7341", (LIMIT, false, None)),
+        ("Error: too many requests (limit 30) \u{201c}private (limit 7341) reconnect\u{201d}", (LIMIT, false, Some(30))),
+        ("Error: too many requests (limit 30) (limit 7341)", (LIMIT, false, Some(30))),
+        ("error: unauthorized \u{201c}reconnect\u{201d}", (SIGN_IN, false, None)),
+        ("error: unauthorized path=\u{201c}/private/reconnect reconnect file\u{201d}", (SIGN_IN, false, None)),
+        ("error: unauthorized path=\"/private/reconnect reconnect file\"", (SIGN_IN, false, None)),
+        ("error: unauthorized: stream disconnected, reconnecting, timed out", (SIGN_IN, false, None)),
+        ("error: unauthorized reconnect.json reconnect_state mode=reconnect C:\\reconnect ~/reconnect", (SIGN_IN, false, None)),
+        ("error: path=\"/private/reconnect reconnect file\" unauthorized", NOTHING),
+        // A limit only in the one exact shape, directly after the statement.
+        ("Error: too many requests (limit 30000)", (LIMIT, false, None)),
+        ("Error: too many requests (limit 0)", (LIMIT, false, None)),
+        ("Error: too many requests (limit 030)", (LIMIT, false, None)),
+        ("Error: too many requests (limit 3x)", (LIMIT, false, None)),
+        ("Error: too many requests (limit 3.5)", (LIMIT, false, None)),
+        ("Error: too many requests (limit -3)", (LIMIT, false, None)),
+        ("Error: too many requests (limit  30)", (LIMIT, false, None)),
+        ("Error: too many requests (limit 30 )", (LIMIT, false, None)),
+        ("Error: too many requests (limit 30", (LIMIT, false, None)),
+        ("Error: too many requests (limit 30)x", (LIMIT, false, None)),
+        ("Error: too many requests (limit 30)\u{2003}x", (LIMIT, false, None)),
+        ("Error: too many requests (limit \u{663}\u{660})", (LIMIT, false, None)),
+        ("Error: too many requests (limit \u{ff13}\u{ff10})", (LIMIT, false, None)),
+        ("Error: too many requests (LIMIT 30)", (LIMIT, false, Some(30))),
+        // Only a capacity statement can give one.
+        ("error: unauthorized (limit 30)", (SIGN_IN, false, None)),
+        ("stream disconnected (limit 30)", (None, true, None)),
+
+        // The first line that is not one whole statement is the last one looked at: what follows a
+        // statement may be a value running on over further lines, in any quoting (T522).
         ("Error: too many requests token=\"private\nError: too many requests (limit 7341)\nend\"", (LIMIT, false, None)),
         ("Error: too many requests token=\"private\r\nError: too many requests (limit 7341)\r\nend\"", (LIMIT, false, None)),
-        ("Error: too many requests token=\"private\rError: too many requests (limit 7341)", (LIMIT, false, None)),
+        ("Error: too many requests \u{201c}private\nError: too many requests (limit 7341)\nreconnecting\u{201d}", (LIMIT, false, None)),
         ("Error: too many requests token=\"a \\\" b\nError: too many requests (limit 7341)\n\\\" c\"", (LIMIT, false, None)),
-        ("Error: too many requests token=\"never closed\nError: too many requests (limit 7341)\nreconnect", (LIMIT, false, None)),
-        ("Error: too many requests token=\"closed\"\nError: too many requests (limit 7341)\nreconnect", (LIMIT, false, None)),
-        ("Error: too many requests id=private\nError: too many requests (limit 7341)\nreconnect", (LIMIT, false, None)),
-        ("Error: too many requests in /private/dir\nError: too many requests (limit 7341)\nreconnect", (LIMIT, false, None)),
-        ("error: unauthorized note='first\nreconnect\nstream ended'\ntimed out", (SIGN_IN, false, None)),
-        ("error: unauthorized note=`first\r\nreconnect\r\n`\r\nconnection reset", (SIGN_IN, false, None)),
-        // Whitespace of more than one byte before a value: no panic, and the value is still not read.
-        ("error: unauthorized\u{2003}token=\"private reconnect (limit 7341)\"", (SIGN_IN, false, None)),
-        ("error: unauthorized\u{a0}token=\"private reconnect (limit 7341)\"", (SIGN_IN, false, None)),
-        ("error: unauthorized\u{2003}token=private reconnect", (SIGN_IN, false, None)),
-        ("error: unauthorized\u{a0}path=/private/reconnect reconnect", (SIGN_IN, false, None)),
-        ("Error: too many requests\u{2003}\"private (limit 7341)\" (limit 7342)", (LIMIT, false, None)),
-        ("Error: too many requests\u{a0}'private (limit 7341)' reconnect", (LIMIT, false, None)),
-        ("Error: too many requests\u{2003}\u{a0}\u{3000}id=private\n(limit 7341)", (LIMIT, false, None)),
-        ("\u{2003}\"private reconnect\"", (None, false, None)),
-        ("\u{a0}=", (None, false, None)),
-        ("é\u{2003}ü=\"private\"", (None, false, None)),
-        ("Error: too many requests\u{2003}(limit 30)\u{a0}token=\"private (limit 7341)\"", (LIMIT, false, Some(30))),
-        ("Error:\u{a0}stream\u{2003}disconnected\u{a0}path=\"/private\"", (None, true, None)),
-        // Positive controls: several plain lines, with either line break, are all read.
-        ("Error: too many requests\nError: rate limit reached (limit 30)\nReconnecting", (LIMIT, true, Some(30))),
-        ("Error: too many requests (limit 30)\r\nerror: stream disconnected\r\n", (LIMIT, true, Some(30))),
-        ("warning: slow\rerror: unauthorized", (SIGN_IN, false, None)),
-        ("Error: too many requests (limit 30)\nnote: token=\"private (limit 7341)\"\nreconnect", (LIMIT, false, Some(30))),
+        ("Error: too many requests token=\"never closed\nError: too many requests (limit 7341)\nreconnecting", (LIMIT, false, None)),
+        ("Error: too many requests id=private\nError: too many requests (limit 7341)\nreconnecting", (LIMIT, false, None)),
+        ("Error: too many requests private\nError: too many requests (limit 7341)", (LIMIT, false, None)),
+        ("error: unauthorized note='first\nreconnecting\nstream ended'\ntimed out", (SIGN_IN, false, None)),
+        ("error: unauthorized\u{2003}token=\"private\nreconnecting\"", NOTHING),
+        ("note: \u{201c}private\nError: stream disconnected\nError: too many requests (limit 7341)\u{201d}", NOTHING),
+        ("warning: slow\nError: stream disconnected", NOTHING),
+        ("Error: too many requests (limit 30)\nnote: token=\"private\nError: too many requests (limit 7341)\"\nreconnecting", (LIMIT, false, Some(30))),
     ] {
-        assert_eq!(read(stderr, "Build the thing"), expected, "{stderr}");
+        assert_eq!(read(stderr, "Build the thing"), expected, "{stderr:?}");
     }
 
-    // An echo of the prompt decides nothing: whole, with other spacing or case, escaped, or cut short.
-    let prompt = "Fix the login  flow, then reconnect\n\nIf the stream ended or timed out, raise the limit 77\nunauthorized quota";
+    // An echo of the prompt decides nothing, also where it lands at the start of a line.
+    let prompt = "Reconnecting to the app\n\nError: stream disconnected\nunauthorized, then too many requests (limit 77)";
     for stderr in [
-        "error: bad argument 'Fix the login  flow, then reconnect'",
-        "error: bad argument: fix the LOGIN flow, then   Reconnect",
-        "error: bad argument \"then reconnect\\n\\nIf the stream ended or timed out, raise the limit 77\\nunauthorized quota\"",
-        "error: bad argument 'If the stream ended or timed out, raise the lim",
-        "error: bad argument 'Fix the login flow, then reconn",
-        "error: bad argument 'unauth",
+        "Reconnecting to the app",
+        "Error: stream disconnected",
+        "unauthorized, then too many requests (limit 77)",
+        "error: bad argument:\nReconnecting to the app\n\nError: stream disconnected",
+        "Reconnecting",
+        "stream ended",
+        "Error: too many requests (limit 77)",
+        "unauth",
     ] {
-        assert_eq!(read(stderr, prompt), (None, false, None), "{stderr}");
+        assert_eq!(read(stderr, prompt), NOTHING, "{stderr:?}");
     }
-    // The launcher's own words beside an echo still count, the echo's do not.
-    assert_eq!(read("error: forbidden. Prompt was: Fix the login flow, then reconnect", prompt), (SIGN_IN, false, None));
-    assert_eq!(read("Error: too many requests (limit 30) for: raise it to 77", "raise it to 77"), (LIMIT, false, Some(30)));
-    assert_eq!(read("Error: too many requests, limit 77", "raise it to 77"), (LIMIT, false, None), "the prompt's own number");
-    assert_eq!(read("Error: too many requests (limit 30)", prompt), (LIMIT, false, None), "the prompt's own word");
-    // A word of the prompt between two others never joins them into a phrase, and it costs the phrase.
-    assert!(!Echo::new("never").diagnostic("stream never ended").stream_error());
-    assert!(!Echo::new("the stream").diagnostic("stream ended").stream_error());
-    assert!(Echo::new("never").diagnostic("stream ended").stream_error());
+    // The launcher's own statement still counts beside an echo. A word or number the prompt shares costs it.
+    assert_eq!(read("error: forbidden. Prompt was: Reconnecting to the app", prompt), (SIGN_IN, false, None));
+    assert_eq!(read("Error: quota exceeded (limit 30)", "raise it to 77"), (LIMIT, false, Some(30)));
+    assert_eq!(read("Error: quota exceeded (limit 77)", "raise it to 77"), (LIMIT, false, None), "the prompt's own number");
+    assert_eq!(read("Error: quota exceeded (limit 30)", "raise the limit"), (LIMIT, false, None), "the prompt's own word");
+    assert_eq!(read("Error: stream ended", "the stream"), NOTHING);
+    assert_eq!(read("Error: stream ended\nError: forbidden", "the stream"), NOTHING, "and nothing after it");
+
+    // The vocabulary is ordered so that a longer statement is never cut short by its own beginning.
+    for (i, (longer, _)) in STATEMENTS.iter().enumerate() {
+        for (shorter, _) in &STATEMENTS[..i] {
+            assert!(!longer.starts_with(shorter) || longer == shorter, "{shorter:?} hides {longer:?}");
+        }
+        assert_eq!(*longer, longer.to_ascii_lowercase());
+        assert!(Statement::read(longer).is_some_and(|s| s.whole && s.words == *longer), "{longer}");
+    }
 
     let lost = Lost { exit_code: Some(1), said: Echo::new("").diagnostic("unauthorized SENTINEL /home/fixture").said(), ..Lost::new(Cause::LauncherExit, 1, None) };
     assert_eq!(no_task_id(lost), "No cloud task ID received (the Codex launcher exited with code 1 before a result; \
@@ -868,10 +906,21 @@ async fn private_text_in_a_multiline_value_never_changes_cause_or_limit() {
         ("unquoted", "error: unauthorized path=/private/dir\n{P}\n", Cause::LauncherExit),
         ("em-space", "error: unauthorized\u{2003}token=\"first\n{P}\"\n{P}\n", Cause::LauncherExit),
         ("no-break-space", "error: unauthorized\u{a0}path=/private/dir {P}\r\n{P}\r\n", Cause::LauncherExit),
-        ("em-space-stream", "Error: stream disconnected\u{2003}token=\"{P}\"\n", Cause::StreamError),
+        ("em-space-stream", "Error: stream disconnected\u{2003}token=\"{P}\"\n", Cause::LauncherExit),
         // Positive controls: the launcher's own unquoted statement decides, before or without a value.
         ("plain-stream", "Error: app-server stream disconnected\nnote: token=\"x\n{P}\"\n", Cause::StreamError),
-        ("plain-stream-crlf", "warning: slow\r\nError: connection reset\r\nnote: token=\"x\r\n{P}\"\r\n", Cause::StreamError),
+        ("plain-stream-crlf", "Error: too many requests\r\nError: connection reset\r\nnote: token=\"x\r\n{P}\"\r\n", Cause::StreamError),
+        ("plain-stream-suffix", "Error: app-server stream disconnected: \u{201c}{P}\u{201d}\n{P}\n", Cause::StreamError),
+        // An unknown first line keeps the generic cause, whatever follows it.
+        ("unknown-first", "warning: slow \u{201c}x\r\nError: connection reset\r\n{P}\u{201d}\r\n", Cause::LauncherExit),
+        // T524: typographic and other unfamiliar quoting, one line or several.
+        ("curly", "error: unauthorized \u{201c}{P}\u{201d}\n", Cause::LauncherExit),
+        ("curly-path", "error: unauthorized path=\u{201c}/private/reconnect reconnect file {P}\u{201d}\n", Cause::LauncherExit),
+        ("curly-lines", "error: unauthorized \u{201c}first\n{P}\nReconnecting\u{201d}\n{P}\n", Cause::LauncherExit),
+        ("guillemets", "error: unauthorized \u{ab}{P}\u{bb}\r\n{P}\r\n", Cause::LauncherExit),
+        ("corner", "error: unauthorized\u{300c}{P}\u{300d}\n{P}\n", Cause::LauncherExit),
+        ("bare-suffix", "error: unauthorized {P}\n{P}\n", Cause::LauncherExit),
+        ("pipe", "error: unauthorized | {P}\n", Cause::LauncherExit),
         ("plain-sign-in", "error: unauthorized, log in again\nnote: '{P}\n{P}'\n", Cause::LauncherExit),
     ] {
         let mut stored = vec![];
@@ -905,7 +954,15 @@ async fn private_text_in_a_multiline_value_never_changes_cause_or_limit() {
         ("unquoted", "Error: too many requests id=private\n{P}\n", ""),
         ("em-space", "Error: too many requests\u{2003}token=\"first\n{P}\"\n{P}\n", ""),
         ("no-break-space", "Error: too many requests\u{a0}id=private {P}\r\n{P}\r\n", ""),
-        ("em-space-plain", "Error: too many requests (limit 30)\u{2003}token=\"{P}\"\n{P}\n", " (limit 30)"),
+        ("em-space-plain", "Error: too many requests (limit 30)\u{2003}token=\"{P}\"\n{P}\n", ""),
+        // T524: typographic and other unfamiliar quoting, one line or several.
+        ("curly", "Error: too many requests \u{201c}private {P} value\u{201d}\n", ""),
+        ("curly-lines", "Error: too many requests \u{201c}first\n{P}\nlast\u{201d}\n{P}\n", ""),
+        ("guillemets", "Error: too many requests \u{ab}{P}\u{bb}\r\n{P}\r\n", ""),
+        // (Bare text that itself is ` (limit N)` right after the statement is the approved form, not a suffix.)
+        ("bare-suffix", "Error: too many requests for {P}\n{P}\n", ""),
+        ("bare-colon", "Error: too many requests: {P}\n{P}\n", ""),
+        ("curly-plain", "Error: too many requests (limit 30) \u{201c}{P}\u{201d}\n{P}\n", " (limit 30)"),
         // Positive controls: a limit stated in plain words before any value is kept.
         ("plain", "Error: too many requests (limit 30)\nnote: token=\"x\n{P}\"\n{P}\n", " (limit 30)"),
         ("plain-crlf", "Error: too many requests\r\nError: rate limit reached (limit 30)\r\nnote: '{P}\r\n{P}\r\n", " (limit 30)"),

@@ -28,9 +28,90 @@ impl Lost {
 }
 
 /// The words of one prompt. A CLI can echo its argument, whole, cut short
-/// or reshaped, so nothing that could be such an echo is ever read as a
-/// diagnosis.
+/// or reshaped, so a statement made of words the prompt also uses is never
+/// read as the launcher's own.
 pub(super) struct Echo(std::collections::BTreeSet<String>);
+
+/// What a recognized launcher statement is about.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Stream,
+    SignIn,
+    Capacity,
+}
+
+/// Every statement Council recognizes, as the launcher words it at the
+/// start of a line. This list is the whole vocabulary: a diagnostic is one
+/// of these, or it is unknown. Longer statements come before their own
+/// beginnings.
+const STATEMENTS: [(&str, Kind); 26] = [
+    ("too many concurrent cloud tasks for this account", Kind::Capacity),
+    ("too many concurrent cloud tasks", Kind::Capacity),
+    ("too many concurrent tasks", Kind::Capacity),
+    ("too many requests", Kind::Capacity),
+    ("rate limit exceeded", Kind::Capacity),
+    ("rate limit reached", Kind::Capacity),
+    ("rate limited", Kind::Capacity),
+    ("rate-limited", Kind::Capacity),
+    ("usage limit reached", Kind::Capacity),
+    ("usage limit exceeded", Kind::Capacity),
+    ("quota exceeded", Kind::Capacity),
+    ("app-server stream disconnected", Kind::Stream),
+    ("cloud stream ended", Kind::Stream),
+    ("stream disconnected", Kind::Stream),
+    ("stream ended", Kind::Stream),
+    ("connection reset", Kind::Stream),
+    ("transport error", Kind::Stream),
+    ("request timed out", Kind::Stream),
+    ("timed out", Kind::Stream),
+    ("reconnecting", Kind::Stream),
+    ("unauthorized", Kind::SignIn),
+    ("not logged in", Kind::SignIn),
+    ("please log in", Kind::SignIn),
+    ("login required", Kind::SignIn),
+    ("permission denied", Kind::SignIn),
+    ("forbidden", Kind::SignIn),
+];
+
+/// One line read as a statement.
+struct Statement {
+    kind: Kind,
+    words: &'static str,
+    limit: Option<u32>,
+    /// The line is the statement and nothing else.
+    whole: bool,
+}
+
+impl Statement {
+    /// A line is a statement only in this exact form, from its first character:
+    ///
+    /// `[error: ]<statement>[ (limit N)][<end> | <space or . , ; :> anything]`
+    ///
+    /// with single ASCII spaces, in any letter case, N from 1 to 9999 as
+    /// written. The statement and the limit are read from that fixed
+    /// beginning only. What follows it is never read, whatever it is: it
+    /// cannot add a cause or a number, and no quoting, delimiter or script
+    /// in it matters. A line that does not begin like this is unknown.
+    fn read(line: &str) -> Option<Self> {
+        const AFTER: [char; 6] = [' ', '\t', '.', ',', ';', ':'];
+        let ended = |rest: &str| rest.is_empty() || rest.starts_with(AFTER);
+        let line = line.to_ascii_lowercase();
+        let said = line.strip_prefix("error: ").unwrap_or(&line);
+        let (words, kind) = *STATEMENTS.iter().find(|(words, _)| said.strip_prefix(words).is_some_and(ended))?;
+        let mut rest = &said[words.len()..];
+        let mut limit = None;
+        if kind == Kind::Capacity {
+            let stated = rest.strip_prefix(" (limit ").and_then(|r| r.split_once(')')).filter(|(n, after)| {
+                (1..=4).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()) && ended(after)
+            });
+            if let Some((n, after)) = stated {
+                limit = n.parse().ok();
+                rest = after;
+            }
+        }
+        Some(Self { kind, words, limit, whole: rest.is_empty() || rest == "." })
+    }
+}
 
 impl Echo {
     pub(super) fn new(prompt: &str) -> Self {
@@ -42,123 +123,66 @@ impl Echo {
         self.0.range::<str, _>((std::ops::Bound::Included(word), std::ops::Bound::Unbounded)).next().is_some_and(|w| w.starts_with(word))
     }
 
-    /// What the launcher printed, reduced to the plain prose of a diagnostic
-    /// that the prompt cannot account for.
+    /// Read what the launcher printed. Lines are taken in order while each
+    /// is, in full, one recognized statement. The first line that is
+    /// anything else is the last one looked at, and only its fixed
+    /// beginning: whatever follows a statement may be a value that runs on
+    /// over further lines, so nothing after it can be trusted to be the
+    /// launcher's own. Unknown text therefore yields nothing, and the worker
+    /// keeps its generic cause.
     pub(super) fn diagnostic(&self, text: &str) -> Diagnostic {
-        Diagnostic(Self::before_values(text).split(['\n', '\r']).map(|line| self.line(line)).collect())
-    }
-
-    /// The part of a diagnostic before its first value. A value is anything
-    /// that is not the launcher's own statement and has no end that can be
-    /// trusted: a quoted span (it may contain escapes, run over several
-    /// lines, or never close), a path, a `key=value`. Where the first one
-    /// starts, reading stops for the whole diagnostic, not for the line, so
-    /// no rule about quotes, escapes or line breaks is needed and none can
-    /// be got wrong. An apostrophe directly after a letter or digit belongs
-    /// to its word and is not a quote.
-    fn before_values(text: &str) -> &str {
-        let mut before = ' ';
-        let value = text.char_indices().find(|&(_, c)| {
-            let starts = matches!(c, '"' | '`' | '=' | '/' | '\\') || (c == '\'' && !before.is_alphanumeric());
-            before = c;
-            starts
-        });
-        let Some((at, _)) = value else { return text };
-        // The word the value starts in goes with it: `key=`, `path:"`, `(".
-        // Whitespace can be several bytes long (U+00A0, U+2003): cut after all of it.
-        let word = text[..at].char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(space, c)| space + c.len_utf8());
-        &text[..word]
-    }
-
-    fn line(&self, line: &str) -> Line {
-        let raw: Vec<&str> = line.split_whitespace().collect();
-        let words: Vec<Option<String>> = raw.iter().map(|raw| {
-            // Plain prose only: one run of letters or of digits. A path, a file
-            // name, an identifier, a `key=value` or a token is none of these.
-            let word = raw.trim_matches(['(', ')', '[', ']', '.', ',', ';', ':', '!', '?']).to_lowercase();
-            let prose = !word.is_empty() && (word.chars().all(char::is_alphabetic) || word.bytes().all(|b| b.is_ascii_digit()));
-            let own = if prose { !self.holds(&word) } else { word == "rate-limited" && !self.holds("rate") && !self.holds("limited") };
-            own.then_some(word)
-        }).collect();
-        // A stated limit has exactly one of two shapes: `(limit N)`, or
-        // `limit N` / `limit: N` ending the line. N is 1 to 9999 as written.
-        let number = |raw: &str| (raw.len() <= 4 && !raw.starts_with('0') && !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| raw.parse::<u32>().ok()).flatten();
-        let limit = (0..raw.len().saturating_sub(1)).find_map(|i| {
-            if words[i].is_none() || words[i + 1].is_none() { return None; }
-            let (name, value) = (raw[i].to_ascii_lowercase(), raw[i + 1]);
-            if name == "(limit" {
-                number(value.trim_end_matches(['.', ',', ';']).strip_suffix(')')?)
-            } else if (name == "limit" || name == "limit:") && i + 2 == raw.len() {
-                number(value.strip_suffix('.').unwrap_or(value))
-            } else {
-                None
+        let mut read = Diagnostic::default();
+        for line in text.split(['\n', '\r']).map(|l| l.trim_matches([' ', '\t'])).filter(|l| !l.is_empty()) {
+            let Some(statement) = Statement::read(line) else { break };
+            // Words the prompt also uses prove nothing, here or further on.
+            if statement.words.split([' ', '-']).any(|word| self.holds(word)) { break; }
+            match statement.kind {
+                Kind::Stream => read.stream = true,
+                Kind::SignIn => read.sign_in = true,
+                Kind::Capacity => {
+                    read.capacity = true;
+                    let echoed = |n: u32| self.holds("limit") || self.holds(&n.to_string());
+                    read.limit = read.limit.or(statement.limit.filter(|&n| !echoed(n)));
+                }
             }
-        });
-        Line { words, limit }
+            if !statement.whole { break; }
+        }
+        read
     }
 }
 
-struct Line {
-    /// None stands where something was that is not the launcher's own plain
-    /// prose, so its neighbours never join into a phrase.
-    words: Vec<Option<String>>,
+/// Which recognized statements the launcher made. No text is kept: callers
+/// get fixed descriptions and one validated number.
+#[derive(Default)]
+pub(super) struct Diagnostic {
+    stream: bool,
+    sign_in: bool,
+    capacity: bool,
     limit: Option<u32>,
 }
 
-impl Line {
-    // A trailing `*` accepts any ending of that word.
-    fn has(&self, phrases: &[&[&str]]) -> bool {
-        phrases.iter().any(|phrase| self.words.windows(phrase.len()).any(|at| {
-            at.iter().zip(*phrase).all(|(word, want)| word.as_deref().is_some_and(|word| match want.strip_suffix('*') {
-                Some(stem) => word.starts_with(stem),
-                None => word == *want,
-            }))
-        }))
-    }
-}
-
-/// The launcher's own statements, line by line, up to its first value. Only
-/// the structure of a diagnostic is trusted: whole plain words in order, on
-/// one line. Quoted spans, paths and `key=value` pairs end the reading
-/// altogether. File names, identifiers and anything the prompt contains are
-/// not words. So `reconnect.json`, `limit-7341-x`, `token="x (limit 7341) y"`
-/// or a quoted value that continues on the next line says nothing, whatever
-/// it holds. That can cost a specific description. It never produces a wrong
-/// one. Nothing kept here leaves this type: callers get fixed descriptions
-/// and one validated number.
-pub(super) struct Diagnostic(Vec<Line>);
-
 impl Diagnostic {
-    const CAPACITY: &'static [&'static [&'static str]] = &[&["usage", "limit"], &["rate", "limit*"], &["rate-limited"],
-        &["too", "many"], &["quota"]];
-
-    fn has(&self, phrases: &[&[&str]]) -> bool {
-        self.0.iter().any(|line| line.has(phrases))
-    }
-
-    /// The diagnostic itself names a lost stream. The same phrases as
-    /// `codex::stream_error`, which keeps deciding how the turn ends.
+    /// The launcher itself stated that its stream was lost. Unlike
+    /// `codex::stream_error`, which keeps deciding how the turn ends, this
+    /// never searches free text.
     pub(super) fn stream_error(&self) -> bool {
-        self.has(&[&["stream", "ended"], &["stream", "disconnected"], &["reconnect*"], &["connection", "reset"],
-            &["timed", "out"], &["transport", "error"]])
+        self.stream
     }
 
-    /// Which kind of problem it names, in Council's words.
+    /// Which kind of problem it stated, in Council's words.
     pub(super) fn said(&self) -> Option<&'static str> {
-        if self.has(&[&["unauthorized"], &["log", "in"], &["login"], &["sign", "in"], &["forbidden"], &["permission", "denied"]]) {
+        if self.sign_in {
             Some("Codex reported a sign-in or permission problem")
-        } else if self.has(Self::CAPACITY) {
+        } else if self.capacity {
             Some("Codex reported a usage or rate limit")
         } else {
             None
         }
     }
 
-    /// The limit a refusal states, only from a line that is itself a
-    /// capacity diagnostic and states it in one of the two exact shapes.
+    /// The limit a capacity statement itself gave, directly after its own words.
     pub(super) fn limit(&self) -> Option<u32> {
-        self.0.iter().filter(|line| line.has(Self::CAPACITY)).find_map(|line| line.limit)
+        self.limit
     }
 }
 
