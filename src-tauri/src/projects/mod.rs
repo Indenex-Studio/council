@@ -22,7 +22,7 @@ pub(crate) mod workspace;
 pub mod heartbeat;
 pub mod instructions;
 pub(crate) mod queue;
-mod recovery;
+pub(crate) mod recovery;
 pub mod resource_pause;
 pub(crate) mod queue_health;
 mod publication;
@@ -32,6 +32,7 @@ pub mod routine;
 pub mod status;
 pub(crate) mod throughput;
 pub mod worker;
+pub(crate) mod web_turns;
 pub(crate) mod lifecycle;
 mod review;
 pub(crate) mod review_gate;
@@ -1500,6 +1501,10 @@ const STOP_CONFIRM: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn confirm_stopped(st: &AppState, thread_id: &str, limit: std::time::Duration) -> Result<()> {
     let _ = command(st, thread_id, Cmd::Stop).await;
+    wait_stopped(st, thread_id, limit).await
+}
+
+async fn wait_stopped(st: &AppState, thread_id: &str, limit: std::time::Duration) -> Result<()> {
     let deadline = tokio::time::Instant::now() + limit;
     while is_running(st, thread_id).await {
         if tokio::time::Instant::now() >= deadline {
@@ -1657,6 +1662,50 @@ pub async fn mark_done(st: &Arc<AppState>, sink: &Sink, thread_id: &str) -> Resu
     // Launches register under this lock, so none can start before the cleanup has moved the old files.
     let workers = st.workers.lock().await;
     let t = crate::store::Store::thread_in(&st.store.conn(), thread_id)?;
+    finish(st, sink, workers, t).await
+}
+
+/// `seen` is still in the same run, task and turn, and no message to it is on its way. Whoever
+/// decides something from a snapshot checks this before acting on it: anyone may have started
+/// another turn while a branch or a verdict was being read.
+pub(crate) fn same_turn(st: &AppState, seen: &Thread) -> Result<bool> {
+    let turn = |t: &Thread| t.cloud_monitor.as_ref().map(|m| (m.since, m.last_event));
+    let now = st.store.thread(&seen.id)?;
+    Ok(now.generation == seen.generation && now.session_id == seen.session_id && now.status == seen.status
+        && turn(&now) == turn(seen) && !message_underway(st, &seen.id)?)
+}
+
+fn message_underway(st: &AppState, thread_id: &str) -> Result<bool> {
+    Ok(st.store.cloud_head(thread_id)?.is_some_and(|i|
+        matches!(i.status.as_deref(), Some("cloud_pending" | "cloud_queued" | "cloud_sending" | "cloud_retry"))))
+}
+
+/// Mark done only the turn that was `seen`. False when the thread has moved on: it is left alone.
+pub(crate) async fn mark_done_if(st: &Arc<AppState>, sink: &Sink, seen: &Thread) -> Result<bool> {
+    {
+        // Messages are queued, and turns started, under this lock.
+        let workers = st.workers.lock().await;
+        if !same_turn(st, seen)? {
+            return Ok(false);
+        }
+        if let Some(entry) = workers.get(&seen.id) {
+            let _ = entry.send_for_generation(seen.generation, Cmd::Stop);
+        }
+    }
+    wait_stopped(st, &seen.id, STOP_CONFIRM).await?;
+    let workers = st.workers.lock().await;
+    let t = crate::store::Store::thread_in(&st.store.conn(), &seen.id)?;
+    // Stopping changes its status and monitor, but not its run.
+    if workers.contains_key(&seen.id) || t.generation != seen.generation || t.session_id != seen.session_id
+        || status::RUNNING.contains(&t.status.as_str()) || message_underway(st, &seen.id)? {
+        return Ok(false);
+    }
+    finish(st, sink, workers, t).await?;
+    Ok(true)
+}
+
+async fn finish(st: &Arc<AppState>, sink: &Sink, workers: tokio::sync::MutexGuard<'_, std::collections::HashMap<String, worker::Registration>>, t: Thread) -> Result<()> {
+    let thread_id = t.id.as_str();
     let proof = crate::optimization::completion::verify(st, &t).await;
     let applied = st.store.finish_worker(thread_id, t.generation, proof.as_ref())?;
     // Released before anything below can start a worker (which takes the same lock).

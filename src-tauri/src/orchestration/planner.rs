@@ -468,12 +468,17 @@ impl<'a> Task<'a> {
         )
     }
 
+    /// A writer nobody can see any more. It keeps its files, but not a slot.
+    fn files_only(&self) -> bool {
+        self.status == "reserved"
+    }
+
     fn hold(&self) -> Option<&'static str> {
         match self.status {
             "done" | "completed" | "succeeded" if !self.gaps.is_empty() => {
                 Some("unavailable_checks")
             }
-            "stalled" | "uncertain" => Some("verify_worker"),
+            "stalled" | "uncertain" | "reserved" => Some("verify_worker"),
             _ if self.stalled_corrections > 0 => Some("stalled_correction"),
             _ if self.live() => Some("active"),
             "pending" | "queued" | "ready" | "failed" | "changes_requested" => {
@@ -611,6 +616,10 @@ impl<'a> Pool<'a> {
             let free = self.resources.entry(key).or_insert(1);
             *free = free.saturating_sub(need);
         }
+        self.own(id, task);
+    }
+
+    fn own(&mut self, id: &'a str, task: &'a Task<'_>) {
         for file in &task.files {
             self.owners.push((id, file));
         }
@@ -709,6 +718,8 @@ fn schedule(input: &Value) -> Result<Value, String> {
             if let Some(p) = task.provider {
                 occupied.insert(p, id);
             }
+        } else if task.files_only() {
+            pool.own(id, task);
         }
     }
 
@@ -1311,6 +1322,19 @@ mod tests {
             plan(&json!({"max_parallel":0,"tasks":[{"id":"x"}]}))["ready"],
             json!([])
         );
+    }
+
+    #[test]
+    fn a_files_only_reservation_uses_no_slot() {
+        let p = plan(&json!({"max_parallel":1,"provider_caps":{"claude":1},"tasks":[
+            {"id":"quiet","status":"reserved","provider":"claude","files":["src/a"]},
+            {"id":"other","provider":"claude","files":["src/b"]}]}));
+        assert_eq!(p["ready"], json!(["other"]));
+        assert_eq!(reason(&p, "quiet"), "verify_worker");
+        let p = plan(&json!({"max_parallel":1,"tasks":[
+            {"id":"quiet","status":"reserved","files":["src/a"]},
+            {"id":"same","files":["src/a/b"]}]}));
+        assert_eq!(reason(&p, "same"), "file_conflict");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Only create() may start a session. All other paths require its persisted receipt.
-use super::{cloud, git, note, AppState, Project, Sink, Thread};
+use super::{cloud, git, note, web_turns, AppState, Project, Sink, Thread};
 use crate::{
     backends::{
         claude::cloud::{seed_folder, valid_id, Client},
@@ -112,32 +112,54 @@ pub fn applies(t: &Thread) -> bool {
 /// the assignment with this trailer line, so the pushed branch itself says when it is done.
 pub const DONE_TRAILER: &str = "Council-Done";
 
-/// The exact trailer line for this worker.
-pub fn done_line(t: &Thread) -> String {
-    format!("{DONE_TRAILER}: {}", t.id)
+/// The exact trailer line for this worker's launch (turn 0) or a later message (see
+/// [`web_turns`]).
+pub fn done_line(t: &Thread, turn: i64) -> String {
+    match turn {
+        0 => format!("{DONE_TRAILER}: {}", t.id),
+        n => format!("{DONE_TRAILER}: {} {n}", t.id),
+    }
 }
 
-/// What the brief and every correction ask of the session about finishing.
-pub fn finish_rule(t: &Thread) -> String {
+/// What the brief asks of the session about finishing.
+fn finish_rule(t: &Thread) -> String {
     format!(
         "Push often to `{}`; Council treats a push as a checkpoint. Only when the whole assignment is finished and pushed, end the last commit message with the line `{}` (or push an empty commit with that line) so Council knows you are done and starts an independent review. Never add that line to a checkpoint.",
         t.branch.as_deref().unwrap_or_default(),
-        done_line(t)
+        done_line(t, 0)
     )
 }
 
-/// Whether a commit message carries this worker's finish trailer.
-pub fn marks_done(message: &str, t: &Thread) -> bool {
-    let line = done_line(t);
-    message.lines().any(|l| l.trim() == line)
+/// What every later message asks. Only a line with its own number shows that the session finished
+/// this message and not an earlier one.
+fn follow_up_rule(t: &Thread, turn: i64) -> String {
+    format!(
+        "Council's finish line changes with every message. When everything you were asked is finished and pushed to `{}`, end the last commit message with the line `{}`, or push an empty commit with that line if nothing needed to change. Don't use an earlier `{DONE_TRAILER}` line again.",
+        t.branch.as_deref().unwrap_or_default(),
+        done_line(t, turn)
+    )
 }
 
-/// Whether the commit at `head` on GitHub is marked finished for this worker.
-pub async fn finished(st: &AppState, repo: &str, head: &str, t: &Thread) -> Result<bool> {
+/// The newest turn a commit message marks as finished for this worker, if it carries its trailer.
+pub fn finish_mark(message: &str, t: &Thread) -> Option<i64> {
+    let bare = done_line(t, 0);
+    message.lines().filter_map(|l| {
+        let rest = l.trim().strip_prefix(&bare)?;
+        if rest.is_empty() {
+            return Some(0);
+        }
+        rest.strip_prefix(' ')?.trim().parse().ok().filter(|n| *n > 0)
+    }).max()
+}
+
+/// The turn that the commit at `head` on GitHub marks as finished for this worker, if any.
+pub async fn finished(st: &AppState, repo: &str, head: &str, t: &Thread) -> Result<Option<i64>> {
     ensure!(sha(head), "Invalid Claude branch head");
     let path = format!("repos/{repo}/commits/{head}");
     let message = github::gh(st, &["api", &path, "-q", ".commit.message"].map(String::from)).await?;
-    Ok(marks_done(&message, t))
+    // A number Council never gave out says nothing about a later message.
+    let (given, _) = web_turns::latest(&st.store, &t.id)?;
+    Ok(finish_mark(&message, t).map(|n| if n > given { 0 } else { n }))
 }
 
 fn sha(s: &str) -> bool {
@@ -314,6 +336,10 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
         .account(t.account_id.as_deref().context("Missing Claude account")?)?;
     let program = crate::setup::find_cli(BackendKind::Claude, &st.settings(), &st.paths.home)?;
     let dir = tempfile::tempdir_in(&st.paths.runtime)?;
+    // One message at a time, so that the session gets them in the order of their numbers.
+    let slot = st.web_sends.lock().unwrap_or_else(|p| p.into_inner()).entry(t.id.clone()).or_default().clone();
+    let _slot = slot.lock().await;
+    let turn = web_turns::begin(&st.store, &t.id)?;
     let sent = Client {
         program: &program,
         account: &account,
@@ -324,7 +350,7 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
             st.store.require_cloud_session(t)
         },
     }
-    .send(session(t)?, message)
+    .send(session(t)?, &format!("{message}\n\n{}", follow_up_rule(t, turn)))
     .await;
     // A retried message keeps its first receipt's time, so note when it really reached the session.
     if sent.as_ref().map_or_else(|e| e.is::<crate::outgoing::UnconfirmedCloudSend>(), |_| true) {
@@ -332,6 +358,8 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
         if let Err(e) = super::autopilot::web_session_messaged(&st.store, &t.id) {
             eprintln!("council: couldn't note the message to thread {}: {e:#}", t.number);
         }
+    } else {
+        web_turns::fail(&st.store, &t.id, turn)?;
     }
     sent?;
     note(

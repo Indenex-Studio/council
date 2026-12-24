@@ -291,7 +291,7 @@ async fn claude_cloud_worker_is_reviewed_once_it_marks_its_finish() {
     assert!(reviewers(&st, &t).is_empty(), "a checkpoint is never reviewed");
 
     // Marked finished: one cloud reviewer on that exact commit.
-    fs::write(root.join("message"), format!("Finish the task\n\n{}\n", claude_cloud::done_line(&t))).unwrap();
+    fs::write(root.join("message"), format!("Finish the task\n\n{}\n", claude_cloud::done_line(&t, 0))).unwrap();
     autopilot::advance(&st, &sink, &t.id).await;
     let started = reviewers(&st, &t);
     assert_eq!(started.len(), 1, "{:?}", autopilot::history(&st, &t.id));
@@ -308,7 +308,11 @@ async fn claude_cloud_worker_is_reviewed_once_it_marks_its_finish() {
     }
     let followups = asked();
     assert_eq!(followups.len(), 1, "one correction request");
-    assert!(followups[0].text.contains(&claude_cloud::done_line(&t)), "{}", followups[0].text);
+    // The trailer goes only to the session, with this message's own number.
+    assert!(!followups[0].text.contains("Council-Done"), "{}", followups[0].text);
+    eventually("the delivery", || root.join("followups").exists()).await;
+    let sent = fs::read_to_string(root.join("followups")).unwrap();
+    assert!(sent.contains(&format!("`{}`", claude_cloud::done_line(&t, 1))), "{sent}");
     assert_eq!(st.store.thread(&t.id).unwrap().status, "cloud_pending");
     assert!(!autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action == "escalate"), "waiting for the fix is not an escalation");
 
@@ -349,10 +353,9 @@ fn hours_pass(st: &AppState, t: &Thread, hours: i64) {
 }
 
 /// A Claude web session is `cloud_pending` until it is marked done. It holds its planner slot and
-/// files only while it may still be working: not once its push is judged finished, and not when its
-/// branch shows nothing new for hours. A message to it counts as work again.
+/// files until it marks its push finished. A message to it counts as work again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finished_or_silent_claude_session_releases_its_slot_and_files() {
+async fn a_finished_claude_session_releases_its_slot_and_files() {
     use crate::orchestration::dispatch;
     let (d, st, sink, t) = claude_fixture().await;
     let waiting = queued_behind(&st, &t);
@@ -368,7 +371,7 @@ async fn a_finished_or_silent_claude_session_releases_its_slot_and_files() {
     assert_eq!(hold().as_deref(), Some("file_conflict"));
 
     // Finished: it holds nothing while Council has it reviewed.
-    fs::write(d.path().join("message"), claude_cloud::done_line(&t)).unwrap();
+    fs::write(d.path().join("message"), claude_cloud::done_line(&t, 0)).unwrap();
     autopilot::advance(&st, &sink, &t.id).await;
     launch_settled(&st, &reviewers(&st, &t)[0]).await;
     assert_eq!(hold(), None);
@@ -385,7 +388,8 @@ async fn a_finished_or_silent_claude_session_releases_its_slot_and_files() {
 }
 
 /// Hours without a push are silence only once the branch was read again. Council may have been
-/// closed, or GitHub unreachable, while the session kept pushing.
+/// closed, or GitHub unreachable, while the session kept pushing. Silence is still no proof that
+/// the session ended, so its files stay reserved, but it no longer takes a slot.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claude_session_is_silent_only_after_its_branch_was_read() {
     use crate::orchestration::dispatch;
@@ -402,12 +406,24 @@ async fn a_claude_session_is_silent_only_after_its_branch_was_read() {
     autopilot::advance(&st, &sink, &t.id).await;
     assert_eq!(hold().as_deref(), Some("file_conflict"), "it pushed meanwhile");
 
-    // With nothing on GitHub at all, the first read hours after the launch releases it.
+    // With nothing on GitHub at all, it is silent from the first read hours after the launch.
     st.store.conn().execute("DELETE FROM autopilot_actions WHERE thread_id=?1", [&t.id]).unwrap();
     hours_pass(&st, &t, 5);
-    assert_eq!(hold().as_deref(), Some("file_conflict"));
+    let active = || autopilot::web_session_active(&st.store, &st.store.thread(&t.id).unwrap()).unwrap();
+    assert!(active());
     autopilot::web_session_read(&st.store, &t.id, None).unwrap();
-    assert_eq!(hold(), None);
+    assert!(!active());
+    parallel(&st, &t, 1);
+    assert_eq!(hold().as_deref(), Some("file_conflict"));
+
+    // Nothing else would ever clear that, so it is said, once.
+    let said = || st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains("keeps its files reserved")).count();
+    assert_eq!(said(), 0);
+    fs::remove_file(d.path().join("head")).unwrap();
+    for _ in 0..3 {
+        autopilot::advance(&st, &sink, &t.id).await;
+    }
+    assert_eq!(said(), 1);
 }
 
 /// A message just before the quiet period ends restarts it: the session is working on that.
@@ -433,7 +449,7 @@ async fn a_claude_correction_waits_for_its_files() {
     let other = queued_behind(&st, &t);
     let head = "c".repeat(40);
     fs::write(d.path().join("head"), &head).unwrap();
-    fs::write(d.path().join("message"), claude_cloud::done_line(&t)).unwrap();
+    fs::write(d.path().join("message"), claude_cloud::done_line(&t, 0)).unwrap();
     autopilot::advance(&st, &sink, &t.id).await;
     st.store.set_thread_status(&other.id, "working", None).unwrap();
     let r = reviewers(&st, &t).remove(0);
@@ -461,7 +477,7 @@ async fn a_waiting_claude_correction_goes_ahead_of_queued_work() {
         let (other, next) = (queued_behind(&st, &t), queued_behind(&st, &t));
         let head = "c".repeat(40);
         fs::write(d.path().join("head"), &head).unwrap();
-        fs::write(d.path().join("message"), claude_cloud::done_line(&t)).unwrap();
+        fs::write(d.path().join("message"), claude_cloud::done_line(&t, 0)).unwrap();
         autopilot::advance(&st, &sink, &t.id).await;
         st.store.set_thread_status(&other.id, "working", None).unwrap();
         let r = reviewers(&st, &t).remove(0);
@@ -532,22 +548,52 @@ async fn claude_cloud_worker_started_before_handoffs_is_left_alone() {
     st.settings.write().unwrap().autonomous_handoffs = true;
     fs::write(d.path().join("comparison"), "ahead").unwrap();
     fs::write(d.path().join("head"), "f".repeat(40)).unwrap();
-    fs::write(d.path().join("message"), claude_cloud::done_line(&t)).unwrap();
+    fs::write(d.path().join("message"), claude_cloud::done_line(&t, 0)).unwrap();
     autopilot::advance(&st, &sink, &t.id).await;
     assert!(reviewers(&st, &t).is_empty(), "turning handoffs on never sweeps existing work");
     assert!(autopilot::history(&st, &t.id).unwrap().iter().all(|c| c.action == "finish-marker"));
+}
+
+/// Each message to a web session gets the next number, in the order the session receives them. One
+/// that certainly never left is void; one whose answer was lost still counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_to_a_claude_session_are_numbered_in_order() {
+    use crate::projects::web_turns;
+    let (d, st, sink, t) = claude_fixture().await;
+    let send = |text: &'static str| send(st.clone(), sink.clone(), &t.id, text, "User");
+    let (a, b, c) = tokio::join!(send("one"), send("two"), send("three"));
+    a.and(b).and(c).unwrap();
+    let sent = fs::read_to_string(d.path().join("followups")).unwrap();
+    let numbers: Vec<_> = sent.lines().filter_map(|l| l.split(&format!("`{} ", claude_cloud::done_line(&t, 0))).nth(1)?.split('`').next()).collect();
+    assert_eq!(numbers, ["1", "2", "3"], "{sent}");
+    assert!(st.store.items(&t.id, None).unwrap().iter().all(|i| !i.text.contains("Council-Done")), "only the session sees it");
+
+    fs::write(d.path().join("lose-followup"), "").unwrap();
+    send("lost").await.unwrap_err();
+    assert_eq!(web_turns::latest(&st.store, &t.id).unwrap(), (4, 4), "it may have arrived");
+    parallel(&st, &t, 0);
+    send("held").await.unwrap_err();
+    assert_eq!(web_turns::latest(&st.store, &t.id).unwrap(), (5, 4), "it never left");
 }
 
 #[test]
 fn claude_finish_trailer_must_name_this_worker_on_its_own_line() {
     let (_d, st, _sink, _, p) = setup(true);
     let t = st.store.create_thread(&p.id, "Fix", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
-    let line = claude_cloud::done_line(&t);
-    assert!(claude_cloud::marks_done(&format!("Fix it\n\n{line}"), &t));
-    assert!(claude_cloud::marks_done(&format!("Fix it\n  {line}  \n"), &t));
-    assert!(!claude_cloud::marks_done("Fix it", &t));
-    assert!(!claude_cloud::marks_done(&format!("Fix it: {line} later"), &t), "a mention is not the trailer");
-    assert!(!claude_cloud::marks_done("Council-Done: someone-else", &t));
+    let line = claude_cloud::done_line(&t, 0);
+    let mark = |message: &str| claude_cloud::finish_mark(message, &t);
+    assert_eq!(mark(&format!("Fix it\n\n{line}")), Some(0));
+    assert_eq!(mark(&format!("Fix it\n  {line}  \n")), Some(0));
+    assert_eq!(mark("Fix it"), None);
+    assert_eq!(mark(&format!("Fix it: {line} later")), None, "a mention is not the trailer");
+    assert_eq!(mark("Council-Done: someone-else"), None);
+    // Later messages ask for their own number.
+    assert_eq!(mark(&format!("Fix it\n\n{}", claude_cloud::done_line(&t, 3))), Some(3));
+    assert_eq!(mark(&format!("Fix it\n\n{}\n{line}", claude_cloud::done_line(&t, 2))), Some(2));
+    for not in ["x", "-1", "0", "2 done", "2x"] {
+        assert_eq!(mark(&format!("Fix it\n\n{line} {not}")), None, "{not}");
+    }
+    assert_eq!(mark(&format!("Fix it\n\n{line}2")), None, "another id");
 }
 
 #[tokio::test(flavor = "multi_thread")]

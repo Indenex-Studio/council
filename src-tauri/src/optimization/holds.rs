@@ -110,6 +110,19 @@ pub(crate) fn list(st: &AppState, after: Option<i64>) -> Result<Value> {
     Ok(json!({"total":total,"holds":holds,"next":next}))
 }
 
+/// Launches of this project that only the owner can clear, as `(worker id, assignment facts)`.
+/// The planner counts exactly what [`list`] shows, so the two can't disagree.
+pub(crate) fn reserved(c: &Connection, project: &str) -> Result<Vec<(String, Value)>> {
+    if !installed(c)? {
+        return Ok(vec![]);
+    }
+    let rows = c
+        .prepare(&format!("SELECT {FIELDS} {HELD} AND q.project=? ORDER BY q.seq"))?
+        .query_map([project], |r| Ok(row(r)))?
+        .collect::<rusqlite::Result<Result<Vec<_>>>>()??;
+    Ok(rows.into_iter().map(|(hold, task, ..)| (hold.id, task.facts)).collect())
+}
+
 /// The tombstone stays, so this assignment can never get a second send right
 /// and its dependents keep waiting. See completion::phase.
 pub(crate) fn release(c: &mut Connection, expected: &Hold) -> Result<()> {

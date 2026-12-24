@@ -140,6 +140,7 @@ elif '--cloud' in a and '-p' in a:
     if (root/'lose-followup').exists():
         with (root/'attempts').open('a') as log: print(a[-1], file=log)
         sys.exit('lost follow-up response')
+    with (root/'followups').open('a') as log: print(a[a.index('-p')+1], file=log)
     print('{"ok":true,"session_id":"'+a[-1]+'"}')
 elif '--cloud' in a:
     assert git('status','--porcelain')=='' and 'Council requires org/demo' in a[-1]

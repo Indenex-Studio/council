@@ -1233,10 +1233,10 @@ async fn interrupted_cloud_keeps_conflicting_work_reserved() {
     st.store.begin_cloud_dispatch(&first.id).unwrap();
     st.store.mark_threads_interrupted().unwrap();
     assert_eq!(st.store.thread(&first.id).unwrap().status, "failed");
-    assert!(!admission::claim(&st, &conflict).unwrap());
+    assert!(!matches!(admission::claim(&st, &conflict), Ok(true)));
     admission::recover(&st).unwrap();
     admission::recover(&st).unwrap();
-    assert!(!admission::claim(&st, &conflict).unwrap());
+    assert!(!matches!(admission::claim(&st, &conflict), Ok(true)));
     let batch = notices::take(&st, &st.sink(), &c).unwrap();
     assert_eq!(batch.prompt.matches("failed").count(), 1);
     assert!(!notices::pending(&st, &projects[0]));
