@@ -31,11 +31,12 @@ pub(super) fn layers_on(
     ] {
         let Some(id) = id else { continue };
         let k = json!([scope, id, p]).to_string();
-        let value = if replace_key.as_deref() == Some(&k) {
+        let mut value = if replace_key.as_deref() == Some(&k) {
             replacement.unwrap()["policy"].clone()
         } else {
             read(c, &k)?
         };
+        standard_policy(Some(provider), &mut value);
         if value["provider"].as_str().is_some_and(|p| p != provider) {
             bail!("Provider restriction conflicts with account");
         }
@@ -281,12 +282,18 @@ pub(super) fn select(
         thread.as_ref().map_or("worker", |t| t.kind.as_str())
     };
     let mut policies = layers(store, provider, project, id, options)?;
-    if let Some(request) = options.and_then(|o| o.get("request")) {
+    let request = options.and_then(|o| o.get("request")).map(|r| {
+        let mut r = r.clone();
+        standard_policy(Some(provider), &mut r);
+        r
+    });
+    if let Some(request) = &request {
         validate(request, Some(provider))?;
         policies.push(request.clone());
     }
     let mut input = json!({"provider":provider,"role":role,"speed":"standard","now_ms":crate::store::now_ms(),"history":[]});
     let pin = constraints(&policies, account)?;
+    let denied_ids: Vec<Value> = pin["denied"].as_array().cloned().unwrap_or_default();
     // A pre-routing local thread can name an alias absent from model/list.
     // Never extend this exception to a new selection or a different runner.
     let existing = thread.as_ref().is_some_and(|t| {
@@ -301,6 +308,12 @@ pub(super) fn select(
          OR EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?1 AND
            (account IS NOT ?2 OR json_extract(body,'$.requested_model') IS NOT ?3 OR json_extract(body,'$.effort') IS NOT NULL))",
         params![id,account,explicit],|r|r.get::<_,bool>(0))?;
+    // Only a started agent still on its recorded pre-routing request keeps a generic `opus`
+    // as stored. Every other selection is routed as the standard Opus ID, whoever passed it.
+    let standard = (!existing || previously_routed)
+        .then(|| standard_for(kind, explicit.map(String::from)))
+        .flatten();
+    let explicit = standard.as_deref().or(explicit);
     let mut enabled = facts.get("complexity").is_some()
         || facts.get("context_tokens").is_some()
         || facts["task_kind"].is_string()
@@ -404,7 +417,16 @@ pub(super) fn select(
         }
     }
     input["scopes"]["task"] = hard.clone();
-    let (models, usage) = evidence(store, provider, account, cloud)?;
+    let (mut models, usage) = evidence(store, provider, account, cloud)?;
+    // An explicit `[1m]` request whose base ID is denied, paid or unavailable is refused by name.
+    if let Some(m) = hard["model"].as_str() {
+        guard_base(store, account, kind, m, &denied_ids)
+            .map_err(|e| anyhow::anyhow!("Routing blocked: {e} (base model of {m})"))?;
+    }
+    // Automatic routing never ranks such a variant: the next eligible model takes its place.
+    models.retain(|m| {
+        m["id"].as_str().is_none_or(|id| guard_base(store, account, kind, id, &denied_ids).is_ok())
+    });
     input["models"] = Value::Array(models);
     input["usage"] = Value::Array(usage);
     input["now_ms"] = json!(crate::store::now_ms());
@@ -430,6 +452,9 @@ pub(super) fn select(
     }
     let model = out["model"].as_str().context("Missing model")?;
     model_id(model)?;
+    // A `[1m]` route never outruns a denial, paid flag or unavailability of its base ID.
+    guard_base(store, account, kind, model, &denied_ids)
+        .map_err(|e| anyhow::anyhow!("Routing blocked: {e} (base model of {model})"))?;
     validate(&json!({"effort":out["effort"]}), Some(provider))?;
     Ok(Choice {
         model: Some(model.to_string()),
@@ -566,6 +591,7 @@ fn delegate_once(
             .unwrap()
             .extend(p.as_object().context("Invalid policy")?.clone());
     }
+    standard_policy(None, &mut common);
     let restricted = common["account_id"]
         .as_str()
         .map(|id| st.store.account(id))

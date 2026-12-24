@@ -250,7 +250,64 @@ export function automatic(model: Model) {
   return available(model) && !model.legacy && model.current !== false && model.auto !== false;
 }
 
-export function policyProblem(p: Policy, models: Model[]): string {
+// Mirrors the backend (orchestration::standard_model and standard_policy): a generic Claude
+// `opus` names the standard Opus ID. This is a name, never evidence that an account has it.
+export const STANDARD_OPUS = "claude-opus-5-6";
+export function standardModel(id: string): string {
+  const name = id.trim().toLowerCase();
+  return name === "opus" ? STANDARD_OPUS : name === "opus[1m]" ? STANDARD_OPUS + "[1m]" : id;
+}
+// The policy as routing reads it. A generic entry in allowed or denied also covers the exact ID.
+export function standardPolicy(p: Policy, provider?: Provider): Policy {
+  if (provider === "codex" || p.provider === "codex") return p;
+  const exact = (ids?: string[]) => ids?.map(standardModel);
+  const both = (ids?: string[]) => ids && [...new Set([...ids, ...ids.map(standardModel)])];
+  const out: Policy = { ...p };
+  if (p.model) out.model = standardModel(p.model);
+  if (p.preferred) out.preferred = exact(p.preferred);
+  if (p.fallbacks) out.fallbacks = exact(p.fallbacks);
+  if (p.allowed) out.allowed = both(p.allowed);
+  if (p.denied) out.denied = both(p.denied);
+  if (p.role_defaults) {
+    out.role_defaults = Object.fromEntries(Object.entries(p.role_defaults).map(([role, route]) =>
+      [role, route?.model ? { ...route, model: standardModel(route.model) } : route])) as Policy["role_defaults"];
+  }
+  return out;
+}
+
+// Shared eligibility, mirroring the backend's guard_base. A Claude `[1m]` ID is its base model
+// with a larger context, so it answers to a denial or restriction of the base ID too.
+export function contextBase(id: string): string | undefined {
+  return id.length > 4 && id.slice(-4).toLowerCase() === "[1m]" ? id.slice(0, -4) : undefined;
+}
+// Whether the policy's denials cover this ID: by name, through a generic `opus` entry, or
+// through the base of a `[1m]` variant.
+export function deniedBy(p: Pick<Policy, "denied" | "provider"> | undefined, id: string, provider?: Provider): boolean {
+  if (!p?.denied) return false;
+  const codex = provider === "codex" || p.provider === "codex";
+  if (codex) return p.denied.includes(id);
+  // Claude IDs are lowercase, so a denial counts in any letter case.
+  const name = (v: string) => standardModel(v).toLowerCase();
+  const list = p.denied.map(name);
+  const base = contextBase(name(id));
+  return list.includes(name(id)) || (base !== undefined && list.includes(base));
+}
+// A `[1m]` variant whose base row on the same account is paid or unavailable. An open or
+// confirmed row for the variant itself never outvotes it.
+export function restrictedBase(model: Model, models: Model[]): boolean {
+  const base = model.provider === "claude" ? contextBase(model.id)?.toLowerCase() : undefined;
+  return base !== undefined && models.some(m => m.provider === model.provider && m.account_id === model.account_id &&
+    m.id.toLowerCase() === base && (m.account_available === false || m.subscription_included === false ||
+      [m.paid, m.requires_credits, m.extra_usage, m.requires_extra_usage, m.fable].some(v => v !== undefined && v !== false) ||
+      (m.billing !== undefined && m.billing !== "unknown" && m.billing !== "subscription")));
+}
+// The one test every picker, list and validation uses for "this model can be chosen".
+export function usable(model: Model, models: Model[]): boolean {
+  return available(model) && !restrictedBase(model, models);
+}
+
+export function policyProblem(draft: Policy, models: Model[], provider?: Provider): string {
+  const p = standardPolicy(draft, provider);
   if (p.max_parallel != null && (!Number.isSafeInteger(p.max_parallel) || p.max_parallel < 0 || p.max_parallel > 64)) {
     return "Parallel workers must be a whole number from 0 to 64.";
   }
@@ -258,7 +315,7 @@ export function policyProblem(p: Policy, models: Model[]): string {
     return "Retries must be a nonnegative whole number.";
   }
   for (const [role, route] of Object.entries(p.role_defaults ?? {})) {
-    const problem = policyProblem({ model: route.model, effort: route.effort, denied: p.denied }, models);
+    const problem = policyProblem({ model: route.model, effort: route.effort, denied: p.denied }, models, provider);
     if (problem) return role + " · " + problem;
   }
   if (p.profile && !profiles.some(profile => profile === p.profile)) return "Unsupported profile. Choose another profile or inherit.";
@@ -266,7 +323,7 @@ export function policyProblem(p: Policy, models: Model[]): string {
   if (p.pinned && !p.model) return "Choose a model to pin.";
   const requested = [...(p.preferred ?? []), ...(p.fallbacks ?? [])];
   if (new Set(requested).size !== requested.length) return "A model can appear only once in the routing order.";
-  const choices = models.filter(available);
+  const choices = models.filter(m => usable(m, models));
   for (const id of requested) {
     if (!choices.some(m => m.id === id && automatic(m))) return id + " is unavailable for automatic routing.";
   }
@@ -277,7 +334,7 @@ export function policyProblem(p: Policy, models: Model[]): string {
     requested.push(p.model);
   }
   for (const id of requested) {
-    if (p.denied?.includes(id)) return id + " is denied. Remove the conflict before saving.";
+    if (deniedBy(p, id, provider)) return id + " is denied. Remove the conflict before saving.";
     if (!choices.some(m => m.id === id)) return id + " is unavailable. Choose a supported model or remove it.";
   }
   if (p.effort && !choices.some(m => (!p.model || m.id === p.model) && m.efforts.includes(p.effort!))) {
@@ -288,14 +345,15 @@ export function policyProblem(p: Policy, models: Model[]): string {
 
 // Preview is advisory. Never copy a substituted or unverified selection into
 // an explicit thread request, even if the backend reports it as selected.
-export function decisionProblem(d: Decision, p: Policy, models: Model[], explicit = true): string {
+export function decisionProblem(d: Decision, request: Policy, models: Model[], explicit = true): string {
+  const p = standardPolicy(request, d.provider ?? undefined);
   const exact = explicit || p.pinned;
   if (d.status === "blocked") return d.reason || "Routing blocked.";
   if (exact && p.model && p.model !== d.model) return "The preview did not select the requested model.";
-  if (d.model && (p.denied?.includes(d.model) || (p.allowed && !p.allowed.includes(d.model)))) return "The preview selected a denied model.";
+  if (d.model && (deniedBy(p, d.model, d.provider ?? undefined) || (p.allowed && !p.allowed.includes(d.model)))) return "The preview selected a denied model.";
   if (d.speed && d.speed !== "standard") return "The preview selected an unsupported speed.";
   if (exact && p.effort && d.effort !== p.effort) return "The preview did not select the requested effort.";
-  if (d.model && !models.some(m => (exact && p.model ? available(m) : automatic(m)) && m.provider === d.provider && m.id === d.model &&
+  if (d.model && !models.some(m => (exact && p.model ? available(m) : automatic(m)) && !restrictedBase(m, models) && m.provider === d.provider && m.id === d.model &&
     (!d.effort || m.efforts.includes(d.effort)))) return "The selection is unverified for this account or effort.";
   return "";
 }

@@ -400,6 +400,8 @@ pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                         bail!("Unknown spawn_worker field {key}");
                     }
                 }
+                let standard = crate::orchestration::standard_request(args);
+                let args = &standard;
                 let project = st.store.project(&g.project_id)?;
                 let profile = match args.get("permission_profile") {
                     Some(value) => value.as_str().context("permission_profile must be a string")?,
