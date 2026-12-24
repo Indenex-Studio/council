@@ -112,11 +112,8 @@ enum Reservation {
     Confirmed,
     /// It may still be working, but Council can't see the turn. It keeps its reservation.
     Uncertain,
-    /// A web session whose newest push was judged finished, with nothing sent to it since.
+    /// A web session that marked its latest turn finished (see [`turn_ended`]).
     Finished,
-    /// A web session released because its branch showed nothing new for hours. That is no proof
-    /// that it ended, so diagnostics count it apart from finished work.
-    Silent,
     /// No turn of its own.
     Free,
 }
@@ -127,39 +124,80 @@ impl Reservation {
     }
 }
 
-/// Keep equal to `autopilot::CLAUDE_SILENT_MS`, which decides when silence releases a session.
-const WEB_SILENT_MS: i64 = 3 * 60 * 60_000;
+/// Something recorded about a web session. At the same time they sort in this order, so a message
+/// is never taken to be answered by a push or marker of that same moment.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Event {
+    Message,
+    /// The last delivery reached the session. A retry keeps its first receipt's time.
+    Delivered,
+    /// The first branch read that found this head.
+    Seen(String),
+    /// That head's commit carries the session's finish trailer.
+    Marked(String),
+}
+
+/// Whether the records prove that a web session launched at `started` ended its latest turn.
+///
+/// Only its own finish trailer proves an end. Silence, a push, a quiet branch, a verdict and an
+/// escalation don't. The trailer names the session, not the turn, and a push is known only from
+/// when Council first read it. So a marked head ends a turn only if it is the newest head and was
+/// first seen after that turn's message. If the turn before hadn't ended when the message went
+/// out, the head may still belong to that one, and nothing later can tell them apart.
+fn turn_ended(started: i64, mut events: Vec<(i64, Event)>) -> bool {
+    events.sort();
+    // When the open turn began. A head must be seen after it.
+    let mut open = Some(started);
+    let mut newest: Option<(i64, String)> = None;
+    for (at, event) in events {
+        match event {
+            Event::Message if open.is_some() => return false,
+            Event::Message => open = Some(at),
+            Event::Delivered => open = Some(at),
+            Event::Seen(sha) => {
+                // Two heads first read at one moment: which is newer is unknown.
+                if newest.as_ref().is_some_and(|(t, _)| *t == at) {
+                    return false;
+                }
+                // A push after the finish: it works again, unasked.
+                open = open.or(Some(at - 1));
+                newest = Some((at, sha));
+            }
+            Event::Marked(sha) => {
+                if open.is_some_and(|began| newest.as_ref().is_some_and(|(t, n)| *n == sha && *t > began)) {
+                    open = None;
+                }
+            }
+        }
+    }
+    open.is_none()
+}
 
 // A Claude web session stays "cloud_pending" from launch until it is marked
-// done, so its status alone can't say whether it still works. Autopilot's
-// answer compares times only. A finish recorded for an older push, or an
-// escalation of one, can be newer than a push or message the session is
-// working on, so a release also needs a finish for the newest push.
+// done, so its status alone can't say whether it still works. Autopilot also
+// counts quiet and silent sessions as over, which is right for asking for a
+// review but proves no end, so here it can only keep a session reserved.
 fn web_session(store: &Store, t: &Thread) -> Result<Reservation> {
+    let Some(started) = t.started_at else { return Ok(Reservation::Uncertain) };
     if crate::projects::autopilot::web_session_active(store, t)? {
         return Ok(Reservation::Uncertain);
     }
-    let (last, finished, read): (Option<i64>, Option<i64>, Option<i64>) = store.conn().query_row(
-        "WITH a AS (SELECT rowid AS n,sha,action,created_at FROM autopilot_actions WHERE thread_id=?1 AND completed=1)
-         SELECT (SELECT max(at) FROM (
-                    SELECT ?2 AS at
-                    UNION ALL SELECT created_at FROM a WHERE action IN ('seen','messaged')
-                    UNION ALL SELECT created_at FROM thread_items
-                        WHERE thread_id=?1 AND kind='user' AND coalesce(status,'')<>'failed')),
-                (SELECT max(created_at) FROM a WHERE action IN ('marked','quiet')
-                    AND sha=(SELECT sha FROM a WHERE action='seen' ORDER BY created_at DESC,n DESC LIMIT 1)),
-                (SELECT max(created_at) FROM a WHERE action='read')",
-        params![t.id, t.started_at],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    let Some(last) = last else { return Ok(Reservation::Uncertain) };
-    Ok(if finished.is_some_and(|at| at >= last) {
-        Reservation::Finished
-    } else if read.is_some_and(|at| at - last >= WEB_SILENT_MS) {
-        Reservation::Silent
-    } else {
-        Reservation::Uncertain
-    })
+    // The launch prompt is saved before the launch, so only later messages count.
+    let events = store.conn().prepare(
+        "SELECT created_at,action,sha FROM autopilot_actions
+            WHERE thread_id=?1 AND completed=1 AND action IN ('seen','marked','messaged')
+         UNION ALL SELECT created_at,'message','' FROM thread_items
+            WHERE thread_id=?1 AND kind='user' AND coalesce(status,'')<>'failed' AND created_at>?2",
+    )?.query_map(params![t.id, started], |r| {
+        let sha = r.get(2)?;
+        Ok((r.get(0)?, match r.get::<_, String>(1)?.as_str() {
+            "seen" => Event::Seen(sha),
+            "marked" => Event::Marked(sha),
+            "messaged" => Event::Delivered,
+            _ => Event::Message,
+        }))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(if turn_ended(started, events) { Reservation::Finished } else { Reservation::Uncertain })
 }
 
 // A detached observer still uses "working" for silence warnings. Keep
@@ -196,66 +234,82 @@ struct Capacity {
     max_parallel: u64,
     /// Local turns in every project, against `max_workers`. None for a cloud candidate.
     local: Option<(usize, usize)>,
-    peers: Vec<(String, i64, Reservation)>,
+    /// The candidate's provider and its limit, when the project limits providers.
+    provider: String,
+    provider_cap: Option<u64>,
+    peers: Vec<Peer>,
+}
+
+struct Peer {
+    id: String,
+    number: i64,
+    provider: String,
+    state: Reservation,
 }
 
 /// Thread numbers listed in a diagnosis. The counts are always complete.
 const LISTED: usize = 10;
 
 impl Capacity {
-    fn count(&self, kind: Reservation) -> usize {
-        self.peers.iter().filter(|p| p.2 == kind).count()
-    }
-
-    fn summary(&self) -> Value {
-        let list = |kind| {
-            let mut n: Vec<_> = self.peers.iter().filter(|p| p.2 == kind).map(|p| p.1).collect();
+    /// Reservations of every provider, or of one.
+    fn summary(&self, provider: Option<&str>) -> Value {
+        let numbers = |state| {
+            let mut n: Vec<_> = self.peers.iter()
+                .filter(|p| p.state == state && provider.is_none_or(|v| v == p.provider))
+                .map(|p| p.number).collect();
             n.sort_unstable();
-            n.truncate(LISTED);
             n
         };
+        let mut uncertain = numbers(Reservation::Uncertain);
         let mut v = json!({
             "max_parallel": self.max_parallel,
-            "confirmed": self.count(Reservation::Confirmed),
-            "uncertain": self.count(Reservation::Uncertain),
-            "uncertain_workers": list(Reservation::Uncertain),
-            "released_finished": self.count(Reservation::Finished),
-            "released_silent": self.count(Reservation::Silent),
+            "confirmed": numbers(Reservation::Confirmed).len(),
+            "uncertain": uncertain.len(),
+            "released_finished": numbers(Reservation::Finished).len(),
         });
+        uncertain.truncate(LISTED);
+        v["uncertain_workers"] = json!(uncertain);
         if let Some((running, max)) = self.local {
             v["local_running"] = json!(running);
             v["max_workers"] = json!(max);
+        }
+        if let Some(cap) = self.provider_cap {
+            v["provider"] = json!(self.provider);
+            v["provider_cap"] = json!(cap);
         }
         v
     }
 
     /// Say which limit this block met and what would clear it. The reason code stays as it is:
-    /// the queue and handoffs match on it.
+    /// the queue and handoffs match on it. A provider's limit counts only that provider's work.
     fn explain(&self, block: &mut Value) {
-        let uncertain = self.count(Reservation::Uncertain);
-        let held = self.count(Reservation::Confirmed) + uncertain;
-        let limit = match block["reason"].as_str() {
-            Some("parallel_limit") if self.max_parallel == 0 => "paused",
-            Some("parallel_limit") if held as u64 >= self.max_parallel => "project_cap",
-            Some("parallel_limit") => "local_workers",
-            Some("provider_limit") => "provider_cap",
-            Some("file_conflict") => "files",
+        let reason = block["reason"].as_str().unwrap_or_default().to_owned();
+        let mut v = self.summary((reason == "provider_limit").then_some(self.provider.as_str()));
+        let uncertain = v["uncertain"].as_u64().unwrap_or(0);
+        let held = v["confirmed"].as_u64().unwrap_or(0) + uncertain;
+        let limit = match reason.as_str() {
+            "parallel_limit" if self.max_parallel == 0 => "paused",
+            "parallel_limit" if held >= self.max_parallel => "project_cap",
+            "parallel_limit" => "local_workers",
+            "provider_limit" if self.provider_cap == Some(0) => "provider_paused",
+            "provider_limit" => "provider_cap",
+            "file_conflict" => "files",
             _ => return,
         };
-        let owner = self.peers.iter().find(|p| limit == "files" && block["owner"] == p.0);
-        let unsure = owner.map_or(uncertain > 0, |p| p.2 == Reservation::Uncertain);
+        let owner = self.peers.iter().find(|p| limit == "files" && block["owner"] == p.id);
+        let unsure = owner.map_or(uncertain > 0, |p| p.state == Reservation::Uncertain);
         let action = match limit {
             "paused" => "max_parallel is 0, which pauses new work. Raise it to start work.",
+            "provider_paused" => "provider_caps gives this provider no slots, so waiting won't start it. Raise its cap, or use a provider that has slots.",
             "local_workers" => "Every local worker slot on this computer is in use. Wait for one to finish.",
             _ if unsure => "Council can't see whether the uncertain workers finished. Check their own sessions and mark the finished ones done. The rest keep their reservations.",
             _ => "Wait for a running worker to finish.",
         };
-        let mut v = self.summary();
         v["limit"] = json!(limit);
         v["action"] = json!(action);
-        if let Some((_, number, kind)) = owner {
-            v["owner_number"] = json!(number);
-            v["owner_state"] = json!(if *kind == Reservation::Uncertain { "uncertain" } else { "confirmed" });
+        if let Some(p) = owner {
+            v["owner_number"] = json!(p.number);
+            v["owner_state"] = json!(if p.state == Reservation::Uncertain { "uncertain" } else { "confirmed" });
         }
         block["capacity"] = v;
     }
@@ -344,7 +398,7 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
             other_local += 1
         }
         if peer.project_id == t.project_id && state != Reservation::Free {
-            capacity.peers.push((peer.id.clone(), peer.number, state));
+            capacity.peers.push(Peer { id: peer.id.clone(), number: peer.number, provider: peer.backend.clone(), state });
         }
         if peer.project_id != t.project_id || (!active && !dependencies.contains(&peer.id)) {
             continue;
@@ -392,6 +446,9 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
     candidate["attempts"] = json!(attempts);
     tasks.push(candidate);
     config["tasks"] = Value::Array(tasks);
+    // With a map present, a provider it leaves out has no slots.
+    capacity.provider = t.backend.clone();
+    capacity.provider_cap = config.get("provider_caps").map(|caps| caps[&t.backend].as_u64().unwrap_or(0));
     // The planner applies the profile's default limit.
     capacity.max_parallel = planner::plan(&json!({
         "profile": config["profile"], "max_parallel": config["max_parallel"], "tasks": []
@@ -417,7 +474,7 @@ pub fn snapshot(st: &AppState, t: &Thread) -> Result<Option<Value>> {
     for block in p["blocked"].as_array_mut().into_iter().flatten().filter(|b| b["id"] == t.id) {
         capacity.explain(block);
     }
-    p["capacity"] = capacity.summary();
+    p["capacity"] = capacity.summary(None);
     Ok(Some(p))
 }
 

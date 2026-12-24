@@ -84,6 +84,14 @@ impl World {
         t
     }
 
+    /// Council closed while this Codex cloud turn ran.
+    fn interrupt(&self, t: &Thread) {
+        self.st.store.conn().execute("UPDATE threads SET cloud_phase='sent',session_id='s',generation=1,started_at=?2,
+            branch='codex/x',base='main',reserved_repo='org/demo' WHERE id=?1", params![t.id, self.now]).unwrap();
+        self.st.store.mark_threads_interrupted().unwrap();
+        assert!(self.st.store.thread(&t.id).unwrap().codex_interrupted());
+    }
+
     /// The queued candidate, on files nobody else declares unless said otherwise.
     fn next(&self, files: &str) -> Thread {
         self.worker(&self.project, "claude", true, "queued", files)
@@ -95,6 +103,19 @@ impl World {
 
     fn plan(&self, t: &Thread) -> Value {
         snapshot(&self.st, t).unwrap().unwrap()
+    }
+
+    /// `t` alone keeps the only slot, and with a second slot it still keeps its files.
+    fn reserved(&self, t: &Thread, next: &Thread, what: &str) {
+        self.policy(json!({"max_parallel": 1}));
+        let b = self.block(next);
+        assert_eq!(b["reason"], "parallel_limit", "{what}");
+        assert_eq!((&b["capacity"]["limit"], &b["capacity"]["uncertain_workers"]), (&json!("project_cap"), &json!([t.number])), "{what}");
+        self.policy(json!({"max_parallel": 2}));
+        let b = self.block(next);
+        assert_eq!((&b["reason"], &b["capacity"]["owner_state"], &b["capacity"]["owner_number"]),
+            (&json!("file_conflict"), &json!("uncertain"), &json!(t.number)), "{what}");
+        self.policy(json!({"max_parallel": 1}));
     }
 
     fn block(&self, t: &Thread) -> Value {
@@ -124,49 +145,106 @@ fn fourteen_finished_web_sessions_hold_no_slot() {
     assert_eq!((&c["released_finished"], &c["uncertain"], &c["confirmed"]), (&json!(14), &json!(0), &json!(0)));
 }
 
-/// A finish belongs to one push. What the session was given or pushed after it is new work, even
-/// when Council records something about the old push later still.
+/// A finish belongs to one turn. What the session was given or pushed after it is new work, even
+/// when Council records something about the old push later still. A later marked push ends that
+/// work again only if it can't belong to an earlier turn.
 #[test]
 fn a_finish_for_older_work_releases_nothing() {
-    let newer: [(&str, fn(&World, &Thread)); 4] = [
-        ("a checkpoint read while the old push was being judged", |w, t| {
+    let newer: [(&str, bool, fn(&World, &Thread)); 5] = [
+        ("an unmarked push", true, |w, t| w.action(t, "y", "seen", 30 * MIN)),
+        ("an unmarked push read while the old one was being judged", true, |w, t| {
             w.action(t, "y", "seen", 30 * MIN);
             w.action(t, "x", "marked", 20 * MIN);
         }),
-        ("the same for a push judged by its quiet period", |w, t| {
-            w.action(t, "y", "seen", 30 * MIN);
-            w.action(t, "x", "quiet", 20 * MIN);
-        }),
-        ("a message, then an escalation of the old push", |w, t| {
+        ("a message, then an escalation of the old push", true, |w, t| {
             w.message(t, "sent", 30 * MIN);
             w.action(t, "x", "escalate", 20 * MIN);
         }),
-        ("a retried message, then an escalation of the old push", |w, t| {
-            w.message(t, "failed", 2 * HOUR);
+        ("a retried message, then an escalation of the old push", true, |w, t| {
+            w.message(t, "sent", 50 * MIN);
             w.action(t, "", "messaged", 30 * MIN);
             w.action(t, "x", "escalate", 20 * MIN);
         }),
+        ("two messages: the next finish may answer only the first", false, |w, t| {
+            w.message(t, "sent", 40 * MIN);
+            w.message(t, "sent", 30 * MIN);
+        }),
     ];
-    for (what, change) in newer {
+    for (what, clear, change) in newer {
         let w = world(1);
         let t = w.finished("src/a");
         let next = w.next("src/a");
         assert_eq!(w.hold(&next), None, "{what}: finished first");
         change(&w, &t);
-        assert_eq!(w.hold(&next).as_deref(), Some("parallel_limit"), "{what}");
-        w.policy(json!({"max_parallel": 2}));
-        assert_eq!(w.hold(&next).as_deref(), Some("file_conflict"), "{what}: its files stay reserved");
-        // Judging the newest push does release it.
+        w.reserved(&t, &next, what);
         w.action(&t, "z", "seen", 10 * MIN);
+        w.reserved(&t, &next, what);
         w.action(&t, "z", "marked", 9 * MIN);
-        assert_eq!(w.hold(&next), None, "{what}: finished again");
+        if clear {
+            assert_eq!(w.hold(&next), None, "{what}: finished again");
+        } else {
+            w.reserved(&t, &next, what);
+        }
     }
 }
 
-/// Age, a push, a verdict on a checkpoint or an unanswered delivery never prove an end.
+/// The trailer names the session, not the turn, and Council knows a push only from its first read.
+/// A marker that may belong to the turn before a message, or shares its time, proves nothing.
+#[test]
+fn a_finish_that_may_precede_a_message_releases_nothing() {
+    // (message, seen, marked), in minutes before now, for a session launched hours ago.
+    for (what, message, seen, marked) in [
+        ("seen before the message, marked after it", 40, 50, 30),
+        ("pushed at an unknown time around a message to a busy session", 50, 40, 30),
+        ("message and first read at the same time", 40, 40, 30),
+        ("message and marker at the same time", 30, 40, 30),
+        ("all at the same time", 30, 30, 30),
+    ] {
+        let w = world(1);
+        let t = w.web("src/a", 5 * HOUR);
+        w.message(&t, "sent", message * MIN);
+        w.action(&t, "x", "seen", seen * MIN);
+        w.action(&t, "x", "marked", marked * MIN);
+        w.reserved(&t, &w.next("src/a"), what);
+    }
+    // The same around a message to a session that had finished.
+    for (what, message, seen) in [("head first read with the message", 40, 40), ("head read before delivery", 45, 42)] {
+        let w = world(1);
+        let t = w.finished("src/a");
+        w.message(&t, "sent", message * MIN);
+        w.action(&t, "", "messaged", 40 * MIN);
+        w.action(&t, "y", "seen", seen * MIN);
+        w.action(&t, "y", "marked", 30 * MIN);
+        w.reserved(&t, &w.next("src/a"), what);
+    }
+    // Two heads first read at the same time, or a head read at the launch time.
+    let w = world(1);
+    let t = w.finished("src/a");
+    w.action(&t, "y", "seen", HOUR);
+    w.reserved(&t, &w.next("src/a"), "which head is newer");
+    let w = world(1);
+    let t = w.web("src/a", HOUR);
+    w.action(&t, "x", "seen", HOUR);
+    w.action(&t, "x", "marked", HOUR);
+    w.reserved(&t, &w.next("src/a"), "launch time");
+}
+
+/// Silence, a push, a quiet branch, a verdict on a checkpoint or an unanswered delivery never prove an end.
 #[test]
 fn unknown_web_sessions_keep_slots_and_files() {
-    let unknown: [(&str, fn(&World, &Thread)); 6] = [
+    let unknown: [(&str, fn(&World, &Thread)); 9] = [
+        ("silent for days with the branch read just now", |w, t| w.action(t, "", "read", 0)),
+        ("silent for hours after a push", |w, t| {
+            w.action(t, "x", "seen", 9 * HOUR);
+            w.action(t, "", "read", 0);
+        }),
+        ("a quiet checkpoint, reviewed and escalated", |w, t| {
+            w.action(t, "x", "seen", 9 * HOUR);
+            w.action(t, "x", "quiet", 6 * HOUR);
+            w.verdict(t, "x", false);
+            w.action(t, "x", "escalate", HOUR);
+            w.action(t, "", "read", 0);
+        }),
         ("launched days ago, never read", |_, _| {}),
         ("pushed only", |w, t| w.action(t, "x", "seen", 2 * HOUR)),
         ("pushed long ago and not read since", |w, t| {
@@ -192,41 +270,7 @@ fn unknown_web_sessions_keep_slots_and_files() {
         let w = world(1);
         let t = w.web("src/a", 72 * HOUR);
         change(&w, &t);
-        let next = w.next("src/a");
-        let b = w.block(&next);
-        assert_eq!(b["reason"], "parallel_limit", "{what}");
-        assert_eq!((&b["capacity"]["limit"], &b["capacity"]["uncertain_workers"]), (&json!("project_cap"), &json!([t.number])), "{what}");
-        w.policy(json!({"max_parallel": 2}));
-        let b = w.block(&next);
-        assert_eq!((&b["reason"], &b["capacity"]["owner_state"], &b["capacity"]["owner_number"]),
-            (&json!("file_conflict"), &json!("uncertain"), &json!(t.number)), "{what}");
-    }
-}
-
-/// Autopilot releases a session whose branch was read hours after its last activity. That policy
-/// stays, and the diagnosis doesn't call it finished.
-#[test]
-fn a_silence_release_is_reported_apart_from_finished_work() {
-    for escalated in [false, true] {
-        let w = world(1);
-        let t = w.finished("src/a");
-        w.message(&t, "sent", 4 * HOUR);
-        w.action(&t, "x", "seen", 5 * HOUR);
-        w.action(&t, "x", "marked", 5 * HOUR);
-        if escalated {
-            w.action(&t, "x", "escalate", MIN);
-        }
-        let next = w.next("next");
-        assert_eq!(w.hold(&next), None);
-        let c = &w.plan(&next)["capacity"];
-        assert_eq!((&c["released_silent"], &c["released_finished"]), (&json!(1), &json!(0)));
-        // The limit is the one autopilot uses.
-        w.action(&t, "", "read", 4 * HOUR - WEB_SILENT_MS);
-        assert!(!autopilot::web_session_active(&w.st.store, &t).unwrap());
-        assert_eq!(w.hold(&next), None);
-        w.action(&t, "", "read", 4 * HOUR - WEB_SILENT_MS + 1);
-        assert_eq!(w.hold(&next).as_deref(), Some("parallel_limit"));
-        assert_eq!(autopilot::web_session_active(&w.st.store, &t).unwrap(), !escalated);
+        w.reserved(&t, &w.next("src/a"), what);
     }
 }
 
@@ -279,11 +323,48 @@ fn each_cap_is_named_and_enforced() {
     w.policy(json!({"profile": "quality"}));
     let next = w.next("next");
     assert_eq!(w.plan(&next)["capacity"]["max_parallel"], 2);
-    // A provider's cap.
-    w.policy(json!({"max_parallel": 5, "provider_caps": {"claude": 1, "codex": 1}}));
-    w.web("src/a", HOUR);
-    let b = w.block(&next);
-    assert_eq!((&b["reason"], &b["capacity"]["limit"], &b["capacity"]["uncertain"]), (&json!("provider_limit"), &json!("provider_cap"), &json!(1)));
+}
+
+/// A provider's limit is explained by that provider's own work and cap.
+#[test]
+fn a_provider_limit_counts_only_that_provider() {
+    let w = world(5);
+    w.policy(json!({"max_parallel": 5, "provider_caps": {"claude": 1, "codex": 3}}));
+    let claude = w.next("next");
+    // An uncertain Codex turn doesn't explain a Claude limit met by visible work.
+    let t = w.worker(&w.project, "codex", true, "working", "src/codex");
+    w.interrupt(&t);
+    assert_eq!(w.hold(&claude), None);
+    w.worker(&w.project, "claude", false, "working", "src/a");
+    let b = w.block(&claude);
+    let c = &b["capacity"];
+    assert_eq!((&b["reason"], &c["limit"], &c["provider"], &c["provider_cap"]), (&json!("provider_limit"), &json!("provider_cap"), &json!("claude"), &json!(1)));
+    assert_eq!((&c["confirmed"], &c["uncertain"], &c["uncertain_workers"]), (&json!(1), &json!(0), &json!([])));
+    assert_eq!(c["action"], "Wait for a running worker to finish.");
+    // The plan's own summary still covers the whole project.
+    assert_eq!(w.plan(&claude)["capacity"]["uncertain"], 1);
+    // Its own uncertain work does.
+    let w = world(5);
+    w.policy(json!({"max_parallel": 5, "provider_caps": {"claude": 1, "codex": 3}}));
+    let t = w.web("src/a", HOUR);
+    let c = &w.block(&w.next("next"))["capacity"];
+    assert_eq!((&c["uncertain_workers"], &c["limit"]), (&json!([t.number]), &json!("provider_cap")));
+    assert!(c["action"].as_str().unwrap().contains("mark the finished ones done"));
+    // No slots at all, set or left out of the map: nothing to wait for, whatever else runs.
+    for caps in [json!({"claude": 0, "codex": 3}), json!({"codex": 3})] {
+        for busy in [false, true] {
+            let w = world(5);
+            w.policy(json!({"max_parallel": 5, "provider_caps": caps}));
+            if busy {
+                w.worker(&w.project, "codex", true, "working", "src/codex");
+                w.web("src/a", HOUR);
+            }
+            let b = w.block(&w.next("next"));
+            let c = &b["capacity"];
+            assert_eq!((&b["reason"], &c["limit"], &c["provider_cap"]), (&json!("provider_limit"), &json!("provider_paused"), &json!(0)));
+            assert!(c["action"].as_str().unwrap().contains("waiting won't start it"));
+        }
+    }
 }
 
 /// Another project's cloud work never counts here. Its local work counts only against this
@@ -335,10 +416,7 @@ fn terminal_states_release_and_interrupted_codex_turns_do_not() {
     }
     let w = world(1);
     let t = w.worker(&w.project, "codex", true, "working", "src/a");
-    w.st.store.conn().execute("UPDATE threads SET cloud_phase='sent',session_id='s',generation=1,started_at=?2,
-        branch='codex/x',base='main',reserved_repo='org/demo' WHERE id=?1", params![t.id, w.now]).unwrap();
-    w.st.store.mark_threads_interrupted().unwrap();
-    assert!(w.st.store.thread(&t.id).unwrap().codex_interrupted());
+    w.interrupt(&t);
     let b = w.block(&w.next("next"));
     assert_eq!((&b["capacity"]["uncertain"], &b["capacity"]["confirmed"]), (&json!(1), &json!(0)));
 }

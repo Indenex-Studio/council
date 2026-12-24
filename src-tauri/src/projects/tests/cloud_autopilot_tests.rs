@@ -349,10 +349,9 @@ fn hours_pass(st: &AppState, t: &Thread, hours: i64) {
 }
 
 /// A Claude web session is `cloud_pending` until it is marked done. It holds its planner slot and
-/// files only while it may still be working: not once its push is judged finished, and not when its
-/// branch shows nothing new for hours. A message to it counts as work again.
+/// files until it marks its push finished. A message to it counts as work again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finished_or_silent_claude_session_releases_its_slot_and_files() {
+async fn a_finished_claude_session_releases_its_slot_and_files() {
     use crate::orchestration::dispatch;
     let (d, st, sink, t) = claude_fixture().await;
     let waiting = queued_behind(&st, &t);
@@ -385,7 +384,8 @@ async fn a_finished_or_silent_claude_session_releases_its_slot_and_files() {
 }
 
 /// Hours without a push are silence only once the branch was read again. Council may have been
-/// closed, or GitHub unreachable, while the session kept pushing.
+/// closed, or GitHub unreachable, while the session kept pushing. Silence is still no proof that
+/// the session ended, so its slot and files stay reserved.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claude_session_is_silent_only_after_its_branch_was_read() {
     use crate::orchestration::dispatch;
@@ -402,12 +402,16 @@ async fn a_claude_session_is_silent_only_after_its_branch_was_read() {
     autopilot::advance(&st, &sink, &t.id).await;
     assert_eq!(hold().as_deref(), Some("file_conflict"), "it pushed meanwhile");
 
-    // With nothing on GitHub at all, the first read hours after the launch releases it.
+    // With nothing on GitHub at all, it is silent from the first read hours after the launch.
     st.store.conn().execute("DELETE FROM autopilot_actions WHERE thread_id=?1", [&t.id]).unwrap();
     hours_pass(&st, &t, 5);
-    assert_eq!(hold().as_deref(), Some("file_conflict"));
+    let active = || autopilot::web_session_active(&st.store, &st.store.thread(&t.id).unwrap()).unwrap();
+    assert!(active());
     autopilot::web_session_read(&st.store, &t.id, None).unwrap();
-    assert_eq!(hold(), None);
+    assert!(!active());
+    assert_eq!(hold().as_deref(), Some("file_conflict"));
+    parallel(&st, &t, 1);
+    assert_eq!(hold().as_deref(), Some("parallel_limit"));
 }
 
 /// A message just before the quiet period ends restarts it: the session is working on that.
