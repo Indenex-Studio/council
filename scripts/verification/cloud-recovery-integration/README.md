@@ -33,7 +33,8 @@ All sets are on base `c45a010d`.
 | `refresh-3` | `f2c8ab24` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `e70a6e99` |
 | `refresh-3b` | `f2c8ab24` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `e70a6e99` |
 | `refresh-4` | `3b7077bf` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `cdde184f` |
-| `refresh-5` (default) | `c8274652` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `8541ed91` |
+| `refresh-5` | `c8274652` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `8541ed91` |
+| `refresh-5b` (default) | `c8274652` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `8541ed91` |
 
 T499 has the same tree in every set, and T498 up to `refresh-3b`; their later commits there are
 empty. In `refresh-4` T498 changes the disconnect record and its notices (`3b7077bf` has the same
@@ -80,7 +81,7 @@ logs each invocation), and the rig's fake Claude. No provider, account or networ
 | Test | Branches | What it shows |
 |---|---|---|
 | `t503_interrupted_turn_keeps_cause_receipt_and_reservation_across_restarts` | 498, 499, 500 | A worker's stream closes after the receipt. The cause, the receipt kept at restart and the planner's uncertain reservation all name the same turn. Across two restarts and an expired recovery window nothing is sent, the receipt is written once and the slot stays held. A completed follow-up the user sends releases it. |
-| `t503_loss_notice_is_written_once_across_recovery_restarts` | 498, 499 | One notice for the lost stream, carrying the record and neither the message nor the task ID. T499's restart summary and recovery monitor and two restored monitors add none. Control: with the record's notice mark removed, as if Council had closed before writing the notice, a restore writes it, once. Needs T498 from `41e120c1`, so only `refresh-4` and later run it. |
+| `t503_loss_notice_is_written_once_across_recovery_restarts` | 498, 499 | One notice for the lost stream, carrying the record and neither the message nor the task ID. T499's restart summary and recovery monitor and two restored monitors add none. Control: with the notice and the record's mark both removed, as if Council had closed before writing it, a restore writes it, once, and marks the record again. Needs T498 from `41e120c1`, so only `refresh-4` and later run it. |
 | `t503_same_turn_completion_after_a_lost_stream_releases_the_slot` | 498, 500 | The CLI reports a lost stream, then the same turn completes on it. The slot is held while the outcome is unknown and freed by the verified result, and the cause is cleared. |
 | `t503_lost_reviewer_is_reported_once_then_its_same_turn_pass_counts` | 498, 500, 501 | A reviewer's stream is lost. After 46 minutes it is reported once (also under concurrent passes), keeps its reservation and is never contacted. The same turn then delivers a pass for the same head: the worker and reviewer finish with no second report. |
 | `t503_restart_does_not_repeat_the_report_and_a_new_head_is_reviewed_on_its_own` | 498, 499, 500, 501 | The report is not repeated after a restart or under a restored monitor generation. A new commit gets its own reviewer and passes; the old review is not reported again, counted or contacted. |
@@ -180,8 +181,18 @@ those commands passed on that tree, within the limits above.
   the pin set asked for `a_finished_or_silent_claude_session_releases_its_slot_and_files`, a name
   T500 had changed back at `dc45f9fa`. That was an error in this harness's pin data, not a failing
   test. `refresh-3b` is the same tree with the right name, and all three ran and passed.
-- `refresh-4` is the newest set: every step passed, with all nine combined tests, T498's four named
-  cases, T500's three, and each branch at its pin on `origin` when it ran.
+- `refresh-4`: every step passed, with all nine combined tests, T498's four named cases, T500's
+  three, and each branch at its pin on `origin` when it ran. Its notice test had the older control
+  described next; the corrected test was not run again on this set.
+- `refresh-5` did not pass, and its record is kept. This harness's notice test timed out in its last
+  control, after both restarts and both restored monitors had shown one notice. The control removed
+  the record's notice mark and waited for a second notice. T498 at `c8274652` looks the notice up by
+  a reference made from the record's turn and time, finds it and writes none, which is what its own
+  test `failed_notice_writes_leave_exactly_one_notice_after_restart` requires. So the control tested
+  the older behaviour: a harness error, not a defect in the combined code. Every other step of that
+  run passed. The control now removes the notice and the mark together. The checks for one notice
+  across the restarts, and for no message text or task ID in it, are unchanged.
+- `refresh-5b` is the same tree with the corrected test. See the evidence for its result.
 
 What went wrong along the way, none of it retried silently:
 
