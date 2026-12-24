@@ -12,15 +12,30 @@ Cloud containers only, like `scripts/proof.py` (run `python3 scripts/proof.py --
 in a Codex cloud container set `COUNCIL_PROOF_CLOUD=1`). It needs git, cargo, python3, sh, node and
 npm, and the four pinned commits reachable from `origin` or already in the local repository.
 
+**The runner deletes only what it created.** Each run makes its own new private folder, inside
+`--work` if given and otherwise in the system temporary folder, and removes that folder alone when it
+ends, whether it passed or failed. `--work`, `--target` and everything else in them are never emptied
+or removed, and a `--work` that is a symbolic link is refused. `test_run.py` checks this:
+
+    python3 -B -m unittest discover -s scripts/verification/cloud-recovery-integration -p "test_*.py"
+
 ## Pin sets
 
 Each file in `pins/` names a base, four commits, the paths each may change, its own tests and the
 tree the merge must produce. Results are kept per set, so a newer set never replaces an older result.
+All sets are on base `c45a010d`.
 
-| Set | What it is |
-|---|---|
-| `original` | The pins first assigned: T498 `d012d33f`, T499 `77d268a5`, T500 `f72bae3f`, T501 `e77f0b27`. |
-| `refresh` (default) | After T500's corrections: T498 `f2c8ab24`, T499 `6bd5e8c2`, T500 `436712fb`, T501 `a951dd37`. T498, T499 and T501 have the same trees as before. T500 changes `dispatch.rs` and its tests, and now also the existing `projects/tests/cloud_autopilot_tests.rs`, whose tests run in T500's step. |
+| Set | T498 | T499 | T500 | T501 | Combined tree |
+|---|---|---|---|---|---|
+| `original` | `d012d33f` | `77d268a5` | `f72bae3f` | `e77f0b27` | `eec25cf4` |
+| `refresh` | `f2c8ab24` | `6bd5e8c2` | `436712fb` | `a951dd37` | `efa178db` |
+| `refresh-2` | `f2c8ab24` | `6bd5e8c2` | `0ca5f413` | `747ca186` | `409358f9` |
+| `refresh-3` (default) | `f2c8ab24` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `e70a6e99` |
+
+T498 and T499 have the same trees in every set; their later commits are empty. T500 changes
+`dispatch.rs` and its tests in each step, and from `refresh` on also the existing
+`projects/tests/cloud_autopilot_tests.rs`. T501's fixes for duplicate reports, replacements and
+obsolete prompts arrive in `refresh-2`.
 
 ## What a run does
 
@@ -36,17 +51,20 @@ tree the merge must produce. Results are kept per set, so a newer set never repl
 4. Builds the front end (the app embeds it) and compiles every target with `cargo test --locked --no-run`:
    the library, the app binary, the lib tests and the integration test programs. This is the
    compile check for `CloudMonitor.disconnect` and the new modules meeting the other branches' code.
-5. Runs the combined tests, then each branch's own tests in the combined tree.
+5. Runs the combined tests, then each branch's own tests in the combined tree, then the cases a
+   pin set names one by one, each by its exact name, so a renamed or missing case is a failure.
 6. Writes `evidence/<set>/EVIDENCE.md` and `result.json`, rewrites the summary
-   `evidence/EVIDENCE.md` from every set on record, then removes the work folder.
+   `evidence/EVIDENCE.md` from every set on record, then removes its private folder.
 
 Nothing is retried. A failed step, a step that ran no tests, a missing tool or a timeout is reported
-as not passed. Logs stay in the work folder (`--work DIR --keep` to read them) and are not committed:
-they hold container paths and generated IDs.
+as not passed. Logs stay in the run's private folder (`--keep` to read them) and are not committed:
+they hold container paths and generated IDs. What git prints on an error goes there too; the
+evidence gets only the git subcommand and its exit code, and local paths are replaced in every
+recorded detail and command.
 
 ## The combined tests
 
-All five drive the real stream reader, store, restart recovery, planner and autopilot. The only
+All eight drive the real stream reader, store, restart recovery, planner and autopilot. The only
 stand-ins are the CLIs: T498's `fake_codex_cloud_disconnect.sh`, this harness's
 `fake_codex_cloud_recovery.sh` (it prints fixed events for whichever task it is asked to resume and
 logs each invocation), and the rig's fake Claude. No provider, account or network is used.
@@ -58,6 +76,22 @@ logs each invocation), and the rig's fake Claude. No provider, account or networ
 | `t503_lost_reviewer_is_reported_once_then_its_same_turn_pass_counts` | 498, 500, 501 | A reviewer's stream is lost. After 46 minutes it is reported once (also under concurrent passes), keeps its reservation and is never contacted. The same turn then delivers a pass for the same head: the worker and reviewer finish with no second report. |
 | `t503_restart_does_not_repeat_the_report_and_a_new_head_is_reviewed_on_its_own` | 498, 499, 500, 501 | The report is not repeated after a restart or under a restored monitor generation. A new commit gets its own reviewer and passes; the old review is not reported again, counted or contacted. |
 | `t503_each_lost_reviewer_is_reported_exactly_once` | 498, 500, 501 | Two workers, two lost reviewers: one report each, naming its own task and head, and both keep their reservations. |
+
+| `t503_report_cut_off_at_the_claim_or_note_is_made_once_by_the_next_start` | 498, 501 | Council exits while reporting a lost review, at the worker's note and at the coordinator's note in turn: nothing is left half-written. The next start reports it once, with the coordinator's note waiting, and a further start and a restored monitor add nothing. |
+| `t503_failed_local_monitor_with_unknown_outcome_is_not_replaced` | 498, 501 | After the loss the reviewer's local monitor also fails (its next message is refused before any launcher runs). No second reviewer starts, before or after the one report. |
+| `t503_stale_verdict_after_a_head_change_gets_no_reminder` | 498, 501 | The worker commits while the lost review is out; the review's pass or fail for the old head then arrives on the same stream. It counts for nothing, the reviewer is finished without a reminder or any message, and only the new head is reviewed. |
+
+The last three need T501's fixes, so the `original` and `refresh` sets leave them out and say so.
+The restart test carries its own control: after the restart it checks that every sign of the task is
+still more than 45 minutes old, then removes the record of the report and sees the very next pass
+report again. So the review was still due, and only that record held a second report back.
+
+T500's named cases run by exact name in their own step: the two reservation cases in
+`cloud_autopilot_tests` (`a_finished_or_silent_claude_session_releases_its_slot_and_files`, whose name
+and comment are from `main` and no longer describe what T500 makes it check, and
+`a_claude_session_is_silent_only_after_its_branch_was_read`), and from `refresh-3`
+`an_unresolved_send_keeps_its_reservations_until_resolved`. They are T500's tests, run on the
+combined tree; this harness adds no web-session test of its own.
 
 ## Observations
 
@@ -98,31 +132,45 @@ shows up; that is not a statement that they are wanted. Each is a question for t
 
 [evidence/EVIDENCE.md](evidence/EVIDENCE.md) is the summary of the runs on record, written by the
 runner: the exact trees, each step's result and counts, and the limitations. Each set's own file adds
-the commands, times, tool versions and harness file hashes.
+the commands, times, tool versions and harness file hashes. Every set was run with `--full`.
 
-On both pin sets every step passed, with `--full`. **That is not an overall success of the combined
-change.** It says that these commands passed on these trees. In particular:
+**A set in which every step passed is not an overall success of the combined change.** It says that
+those commands passed on that tree, within the limits above.
 
-- The coordinator reports review failures in T501's pinned revision: duplicate notes on restart,
-  replacement on an ambiguous local failure, and obsolete reminders. None of the five tests here
-  reproduces or covers them. The restart test passes in its own scenario (one reviewer, one restart,
-  one restored monitor); it does not show that the reported duplicate cannot happen.
-- T500 and T501 had already moved past their `refresh` pins when the runs were made. The evidence
-  names the newer commits. They are untested here.
-- The observations above hold on both sets.
+- The `original` and `refresh` results were made with the first version of the runner and of the
+  restart test, before the review findings below were fixed. They are kept as they were recorded and
+  were not regenerated. Their restart test did not prove what it claimed (see below).
+- `refresh` holds T501's revision in which the coordinator reported review failures: duplicate
+  notes on restart, replacement on an ambiguous local failure, and obsolete reminders. As a control,
+  the three newer tests were run once against that T501 revision (its `autopilot.rs` and test file in
+  the `refresh-2` tree). All three failed there: a second reviewer was started after the local
+  failure, a cut-off report left a claim and a coordinator note without the worker's note, and the
+  obsolete reviewer was never finished. They pass on T501's fixed revision. That control was run by
+  hand and is not in the evidence files.
+- A branch that had moved past its pin when a set was run is named in that set's evidence as untested.
 
 What went wrong along the way, none of it retried silently:
 
+- **An independent review of this harness failed, rightly, on three points.** The first runner
+  removed the whole `--work` folder at the end, with anything else in it. In the restart test,
+  ending the old monitor reset the reviewer's last-changed time, which gave it a fresh 45 minutes and
+  made the "no second report" check pass for the wrong reason. And raw git error text could reach
+  the evidence. All three are fixed, and `test_run.py`, the restart control and the scrubbing cover them.
 - The first run on record stopped at the pin check: all four branches had moved since the pins were
   assigned. Nothing was built or tested in it. That led to the pin sets.
 - The next run failed in the runner's own overlay check, which compared `git status` lines with
   their leading space stripped. Fixed; no test had run.
-- While the tests were being written, two of them failed intermittently under parallel load. Both
-  were races in the tests, which read and back-dated the monitor's saved record before the live
-  monitor had finished writing its notice and quiet warning. The tests now wait for that. After the
-  fix, 48 runs of the five tests under sixfold parallel load had no failure (original pins).
+- Two of the first five tests failed intermittently under parallel load while they were being
+  written. Both were races in the tests, which read and back-dated the monitor's saved record before
+  the live monitor had finished writing its notice and quiet warning. The tests now wait for that.
+  The eight tests then passed 20 times out of 20 under fourfold parallel load (`refresh-2` tree).
+- In the local-failure test, a message queued together with the monitor's restore was sometimes sent
+  and sometimes left waiting, depending on when the lost message was acknowledged. That was not
+  investigated. The test now restores the monitor, waits for it to go quiet, acknowledges, and only
+  then sends, which behaved the same in every run.
+- That test does not go on to a provider-reported failure and the replacement that follows; T501's
+  own test covers that on a stored record.
 - The cargo target folder of the runs on record was reused from earlier builds in the same
   container, so their compile times are not from scratch. A from-scratch compile of the original
   tree's lib tests took 5 min 45 s.
-- No tool was missing. `scripts/proof.py --setup` had been run once. `scripts/proof.py` itself was
-  not run: this branch adds no product change to prove, and the trees tested here are not this branch.
+- No tool was missing in this container. `scripts/proof.py --setup` had been run once.

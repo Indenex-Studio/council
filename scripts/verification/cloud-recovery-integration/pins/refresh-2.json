@@ -1,7 +1,8 @@
 {
   "name": "refresh-2",
   "notes": [
-    "Pins given by the coordinator after T501's fixes and a further T500 change. T498 and T499 are as in the refresh set."
+    "Pins given by the coordinator after T501's fixes and a further T500 change. T498 and T499 are as in the refresh set.",
+    "Its T500 pin predates T500's fix for an interrupted send; see refresh-3."
   ],
   "base": "c45a010dda2375b9f3190a3978b3146677b08b1e",
   "combined_tree": "409358f9340418a0ae4aadd77f64c8a44eb4bcc4",

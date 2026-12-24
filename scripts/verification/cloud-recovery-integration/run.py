@@ -34,6 +34,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 OVERLAY = HERE / "overlay"
 EVIDENCE = HERE / "evidence"
+DEFAULT_PINS = "refresh-3"
 TEST_FILE = "cloud_recovery_combined_tests.rs"
 FAKE_FILE = "fake_codex_cloud_recovery.sh"
 HOST_FILE = "src-tauri/src/projects/autopilot_failure_tests.rs"
@@ -183,7 +184,7 @@ class Run:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--pins", default="refresh-2", help="pin set: a file name in pins/ without .json (default: refresh-2)")
+    parser.add_argument("--pins", default=DEFAULT_PINS, help=f"pin set: a file name in pins/ without .json (default: {DEFAULT_PINS})")
     parser.add_argument("--target", type=Path, help="cargo target folder to reuse (default: a new one in the work folder)")
     parser.add_argument("--work", type=Path, help="folder in which the run creates its own private folder (default: the system temporary folder). Never deleted.")
     parser.add_argument("--evidence", type=Path, default=EVIDENCE, help="where the results are written (default: evidence/ next to this script)")

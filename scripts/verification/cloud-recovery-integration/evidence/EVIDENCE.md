@@ -58,6 +58,33 @@ Details, commands and times: [original/EVIDENCE.md](original/EVIDENCE.md).
 
 Details, commands and times: [refresh/EVIDENCE.md](refresh/EVIDENCE.md).
 
+## Pin set `refresh-2`: every step passed
+
+> Pins given by the coordinator after T501's fixes and a further T500 change. T498 and T499 are as in the refresh set.
+
+- Base `c45a010dda2375b9f3190a3978b3146677b08b1e`, combined tree `409358f9340418a0ae4aadd77f64c8a44eb4bcc4`
+- Pins: T498 `f2c8ab2438c20d1824decb6c3193310529831cba`, T499 `6bd5e8c236109b66b561357369670c618b7ec2b2`, T500 `0ca5f413c1ccfc073249564da2371ee3181cead2`, T501 `747ca186bfe77c8894a3fed560c9104d7148d52d`
+- Branches that had moved past their pin when this ran, untested here: T500 (now `dc45f9fa7de61dacd3a2fce4ae165ab4d200c8e6`)
+- Missing tools: none
+
+| Step | Result |
+|---|---|
+| Tools | pass: git version 2.43.0, cargo 1.97.0 (c980f4866 2026-06-30), rustc 1.97.0 (2d8144b78 2026-07-07), Python 3.13.18, sh present, v22.24.0, 10.9.9 |
+| Pins and paths | pass: 4 pins on base c45a010dda23, 15 changed paths, none shared; moved past its pin on origin, with the pin still in its history: T500 |
+| Combined tree | pass: tree 409358f9340418a0ae4aadd77f64c8a44eb4bcc4; each changed path equals its branch |
+| Test overlay | pass: 2 files added, 3 lines appended to a test-only module; no production source changed |
+| Front end for embedding | pass: front end built for embedding |
+| Compilation of every target | pass: library, app binary and 4 test executables compiled (15 warning lines) |
+| Combined regression tests (this harness) | pass: 8 tests passed, 0 failed, 0 ignored |
+| T498's own tests in the combined tree | pass: 8 tests passed, 0 failed, 0 ignored |
+| T499's own tests in the combined tree | pass: 19 tests passed, 0 failed, 0 ignored |
+| T500's own tests in the combined tree | pass: 25 tests passed, 0 failed, 0 ignored |
+| T500's named cases, each by its exact name | pass: all 2 named tests ran and passed: a_finished_or_silent_claude_session_releases_its_slot_and_files, a_claude_session_is_silent_only_after_its_branch_was_read |
+| T501's own tests in the combined tree | pass: 42 tests passed, 0 failed, 0 ignored |
+| Whole lib suite of the combined tree | pass: 931 tests passed, 0 failed, 13 ignored |
+
+Details, commands and times: [refresh-2/EVIDENCE.md](refresh-2/EVIDENCE.md).
+
 ## Limitations
 
 - The CLIs are stand-ins. No provider, account or network was used, and no real `codex` or `claude` ran.

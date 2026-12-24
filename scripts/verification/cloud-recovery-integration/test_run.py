@@ -154,7 +154,7 @@ class EndToEnd(unittest.TestCase):
         out = self.script("--work", str(work))
         self.assertEqual(out.returncode, 1, out.stderr)
         self.assertEqual(snapshot(work), before)
-        result = json.loads((self.tmp / "evidence" / "refresh-2" / "result.json").read_text())
+        result = json.loads((self.tmp / "evidence" / run.DEFAULT_PINS / "result.json").read_text())
         self.assertFalse(result["pass"])
         self.assertIn("cargo", result["missing_tools"])
         self.assertGreater(result["steps_not_run"], 0)
