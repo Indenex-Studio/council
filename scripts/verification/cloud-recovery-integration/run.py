@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Rebuild the combined cloud recovery tree (T498 to T501) and run the combined regression tests.
 
-    python3 scripts/verification/cloud-recovery-integration/run.py            # focused tests
-    python3 scripts/verification/cloud-recovery-integration/run.py --full     # and the whole lib suite
+    python3 scripts/verification/cloud-recovery-integration/run.py                    # the current pins
+    python3 scripts/verification/cloud-recovery-integration/run.py --full             # and the whole lib suite
+    python3 scripts/verification/cloud-recovery-integration/run.py --pins original    # another pin set
 
 It works in a disposable folder: a detached git worktree of the pinned base, the four pinned commits
 merged onto it, and this folder's test overlay copied in. It changes no branch and pushes nothing.
-The result is written to evidence/EVIDENCE.md and evidence/result.json next to this script. Full
-logs stay in the work folder and are never copied here.
+The result is written to evidence/<pin set>/ next to this script, and evidence/EVIDENCE.md is
+rewritten as a summary of every pin set on record. Full logs stay in the work folder and are never
+copied here.
 
 Like scripts/proof.py it only runs in a cloud container, and there are no retries: a failed step, a
 step that ran no tests, a missing tool or a timeout is recorded as not passed.
@@ -121,6 +123,8 @@ class Run:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--pins", default="refresh", help="pin set: a file name in pins/ without .json (default: refresh)")
+    parser.add_argument("--target", type=Path, help="cargo target folder to reuse (default: a new one in the work folder)")
     parser.add_argument("--work", type=Path, help="disposable work folder (default: a new temporary folder)")
     parser.add_argument("--full", action="store_true", help="also run the whole `cargo test --lib` suite of the combined tree")
     parser.add_argument("--keep", action="store_true", help="keep the work folder and its git worktree afterwards")
@@ -133,14 +137,19 @@ def main():
     if tree.exists():
         raise SystemExit(f"{tree} already exists. Use a new --work folder: the tree is rebuilt from scratch every time.")
     work.mkdir(parents=True, exist_ok=True)
-    pins = json.loads((HERE / "pins.json").read_text())
+    pins_file = HERE / "pins" / f"{args.pins}.json"
+    pins = json.loads(pins_file.read_text())
+    if pins["name"] != args.pins:
+        raise SystemExit(f"{pins_file} names itself {pins['name']}")
     base = pins["base"]
     run = Run(work)
     facts = run.facts
+    facts["pin_set"] = pins["name"]
+    facts["notes"] = pins.get("notes", [])
     facts["base"] = base
     facts["pins"] = [{k: p[k] for k in ("task", "branch", "commit")} for p in pins["pins"]]
     facts["harness"] = {name: sha256(path) for name, path in
-                        (("run.py", HERE / "run.py"), ("pins.json", HERE / "pins.json"),
+                        (("run.py", HERE / "run.py"), (f"pins/{args.pins}.json", pins_file),
                          (f"overlay/{TEST_FILE}", OVERLAY / TEST_FILE), (f"overlay/{FAKE_FILE}", OVERLAY / FAKE_FILE))}
     facts["harness_commit"] = git("rev-parse", "HEAD")
     facts["harness_dirty"] = bool(git("status", "--porcelain", "--", str(HERE.relative_to(ROOT)), ":!" + str(EVIDENCE.relative_to(ROOT))))
@@ -160,22 +169,27 @@ def main():
     def verify_pins():
         remote = "origin" in git("remote").split()
         facts["remote_checked"] = remote
-        problems, seen = [], {}
+        problems, seen, moved = [], {}, []
         for pin in pins["pins"]:
             if remote:
                 # By name, as the branch is known on GitHub. FETCH_HEAD is what the branch is now.
                 git("fetch", "-q", "origin", pin["branch"])
                 tip = git("rev-parse", "FETCH_HEAD")
                 pin["remote_tip"] = tip
-                if tip != pin["commit"]:
-                    problems.append(f"T{pin['task']}: the branch is now at {tip}, not the pinned commit")
+                git("cat-file", "-e", f"{pin['commit']}^{{commit}}")
+                # A branch may have moved on: the run is then about the pin, and says so. A pin
+                # that is no longer in the branch's history is a different matter.
+                if subprocess.run(["git", "merge-base", "--is-ancestor", pin["commit"], tip], cwd=ROOT).returncode:
+                    problems.append(f"T{pin['task']}: the pinned commit is not in the history of the branch, now at {tip}")
+                elif tip != pin["commit"]:
+                    moved.append(f"T{pin['task']}")
             git("cat-file", "-e", f"{pin['commit']}^{{commit}}")
             if git("merge-base", base, pin["commit"]) != base:
                 problems.append(f"T{pin['task']}: not built on the pinned base")
             paths = sorted(git("diff", "--name-only", f"{base}...{pin['commit']}").splitlines())
             pin["found_paths"] = paths
             if paths != sorted(pin["paths"]):
-                problems.append(f"T{pin['task']}: changed paths differ from pins.json: {paths}")
+                problems.append(f"T{pin['task']}: changed paths differ from the pin set: {paths}")
             for path in paths:
                 if path in seen:
                     problems.append(f"{path} is changed by both T{seen[path]} and T{pin['task']}")
@@ -184,6 +198,8 @@ def main():
         if problems:
             raise Failed("; ".join(problems))
         where = "each branch on origin is at its pin" if remote else "no origin remote here: pins checked against local objects only"
+        if moved:
+            where = f"on origin {', '.join(moved)} have moved past their pins, which are still in their history"
         return f"4 pins on base {base[:12]}, {len(seen)} changed paths, none shared; {where}"
 
     def reconstruct():
@@ -202,7 +218,7 @@ def main():
                 if git("rev-parse", f"HEAD:{path}", cwd=tree) != git("rev-parse", f"{pin['commit']}:{path}"):
                     raise Failed(f"{path} differs from T{pin['task']}")
         if facts["combined_tree"] != pins["combined_tree"]:
-            raise Failed(f"combined tree is {facts['combined_tree']}, pins.json expects {pins['combined_tree']}")
+            raise Failed(f"combined tree is {facts['combined_tree']}, the pin set expects {pins['combined_tree']}")
         return f"tree {facts['combined_tree']}; each changed path equals its branch"
 
     def overlay():
@@ -228,7 +244,8 @@ def main():
         return "front end built for embedding"
 
     crate = tree / "src-tauri"
-    target = work / "target"
+    target = (args.target or work / "target").resolve()
+    facts["reused_target"] = bool(args.target)
 
     def compile_all():
         shown = "cargo test --locked --no-run"
@@ -266,9 +283,11 @@ def main():
 
     result = {"pass": all(s["pass"] for s in run.steps) and not not_run, "steps_not_run": not_run, "full": args.full, **facts,
               "steps": [{k: v for k, v in s.items()} for s in run.steps]}
-    EVIDENCE.mkdir(exist_ok=True)
-    (EVIDENCE / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-    (EVIDENCE / "EVIDENCE.md").write_text(report(result))
+    out = EVIDENCE / pins["name"]
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    (out / "EVIDENCE.md").write_text(report(result))
+    (EVIDENCE / "EVIDENCE.md").write_text(summary())
     print(report(result))
     print(f"Logs (not for committing): {run.logs}")
     if not args.keep:
@@ -279,19 +298,23 @@ def main():
 
 
 def report(r):
-    lines = [f"# Combined cloud recovery run: {'PASS' if r['pass'] else 'NOT PASSED'}", "",
-             "Written by `run.py`. Do not edit by hand. It holds commit IDs, commands, counts and test names only.", "",
+    lines = [f"# Combined cloud recovery run, pin set `{r['pin_set']}`: {verdict(r)}", "",
+             "Written by `run.py`. Do not edit by hand. It holds commit IDs, commands, counts and test names only.",
+             "It reports what this harness ran. It is not a review verdict on any branch.", "",
+             *[f"> {note}\n" for note in r.get("notes", [])],
              f"- Base: `{r['base']}`"]
     for p in r.get("pins", []):
         tip = p.get("remote_tip")
-        seen = "branch tip on origin matched" if tip == p["commit"] else (f"branch tip on origin was `{tip}`" if tip else "branch tip not checked")
+        seen = "branch tip on origin matched" if tip == p["commit"] else (
+            f"**the branch on origin had moved on to `{tip}`, which this run did not test**" if tip else "branch tip not checked")
         lines.append(f"- T{p['task']}: `{p['commit']}` ({seen})")
     lines += [f"- Combined tree: `{r.get('combined_tree', 'not built')}` (merge commit `{r.get('combined_commit', 'none')}`, fixed identity and date)",
               f"- Overlay on that tree: {', '.join(f'`{o}`' for o in r.get('overlay', [])) or 'not applied'}",
               f"- Harness commit `{r['harness_commit']}`{', with uncommitted harness changes' if r['harness_dirty'] else ''}; file hashes (sha256):"]
     lines += [f"  - `{name}` `{digest}`" for name, digest in r["harness"].items()]
     lines += [f"- Tools: {', '.join(f'{k}: {v}' for k, v in r.get('tools', {}).items()) or 'not checked'}",
-              f"- Missing tools: {', '.join(r.get('missing_tools', [])) or 'none'}", "",
+              f"- Missing tools: {', '.join(r.get('missing_tools', [])) or 'none'}",
+              f"- Cargo target folder: {'reused from an earlier build in this container, so compile times are not from scratch' if r.get('reused_target') else 'new'}", "",
               "| Step | Result | Time | Commands |", "|---|---|---|---|"]
     for s in r["steps"]:
         commands = "<br>".join(f"`{c}`" for c in s["commands"]) or "git only"
@@ -304,6 +327,44 @@ def report(r):
     if failing:
         lines += ["", "Failing tests:", *[f"- {title}: `{name}`" for title, name in failing]]
     return "\n".join(lines) + "\n"
+
+
+def verdict(r):
+    if r["pass"]:
+        return "every step passed"
+    return "NOT PASSED"
+
+
+def summary():
+    """evidence/EVIDENCE.md: one section for every pin set that has a result on record."""
+    lines = ["# Combined cloud recovery runs on record", "",
+             "Written by `run.py` from the results in this folder. Do not edit by hand.",
+             "A run in which every step passed means the listed commands passed on the listed tree. It is not a",
+             "review verdict, and it covers only what the README's test table describes, within its limits.", ""]
+    for file in sorted(EVIDENCE.glob("*/result.json")):
+        r = json.loads(file.read_text())
+        name = r["pin_set"]
+        lines += [f"## Pin set `{name}`: {verdict(r)}", "", *[f"> {note}\n" for note in r.get("notes", [])],
+                  f"- Base `{r['base']}`, combined tree `{r.get('combined_tree', 'not built')}`",
+                  "- Pins: " + ", ".join(f"T{p['task']} `{p['commit']}`" for p in r.get("pins", []))]
+        moved = [f"T{p['task']} (now `{p['remote_tip']}`)" for p in r.get("pins", []) if p.get("remote_tip") not in (None, p["commit"])]
+        if moved:
+            lines.append(f"- Branches that had moved past their pin when this ran, untested here: {', '.join(moved)}")
+        lines += [f"- Missing tools: {', '.join(r.get('missing_tools', [])) or 'none'}", "", "| Step | Result |", "|---|---|"]
+        lines += [f"| {s['title']} | {'pass' if s['pass'] else '**FAIL**'}: {s['detail']} |" for s in r["steps"]]
+        if r["steps_not_run"]:
+            lines.append(f"\n**{r['steps_not_run']} planned steps did not run.** They are not passes.")
+        failing = [name for s in r["steps"] for name in s.get("failing", [])]
+        lines += [*(["", "Failing tests: " + ", ".join(f"`{n}`" for n in failing)] if failing else []),
+                  "", f"Details, commands and times: [{name}/EVIDENCE.md]({name}/EVIDENCE.md).", ""]
+    lines += ["## Limitations", "",
+              "- The CLIs are stand-ins. No provider, account or network was used, and no real `codex` or `claude` ran.",
+              "- A restart is a second application state on the same or a copied database, not a process exit.",
+              "- The 45 minute reporting bound is crossed by back-dating the saved times of a record the real code wrote.",
+              "- Model routing is set aside for the reviewer's lost turn, which is a follow-up turn, not a first turn.",
+              "- Claude web sessions beside these workers, the app window, and the release build are not covered.",
+              "- Results are for the pinned commits only. See the README for the observations the tests record and for the full limits.", ""]
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

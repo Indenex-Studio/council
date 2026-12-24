@@ -1,4 +1,8 @@
 {
+  "name": "original",
+  "notes": [
+    "The pins this task was assigned first. All four branches have since moved; see the refresh set."
+  ],
   "base": "c45a010dda2375b9f3190a3978b3146677b08b1e",
   "combined_tree": "eec25cf4e7cfcb2f795c3f8d3655e61e6b485f06",
   "pins": [
@@ -14,7 +18,10 @@
         "src-tauri/src/store/projects.rs",
         "src-tauri/tests/fakes/fake_codex_cloud_disconnect.sh"
       ],
-      "tests": ["projects::worker::disconnect::", "store::projects::tests::cloud_"]
+      "tests": [
+        "projects::worker::disconnect::",
+        "store::projects::tests::cloud_"
+      ]
     },
     {
       "task": 499,
@@ -26,7 +33,9 @@
         "src-tauri/src/projects/recovery/receipt.rs",
         "src-tauri/src/projects/recovery/receipt/tests.rs"
       ],
-      "tests": ["projects::recovery::"]
+      "tests": [
+        "projects::recovery::"
+      ]
     },
     {
       "task": 500,
@@ -36,7 +45,9 @@
         "src-tauri/src/orchestration/dispatch.rs",
         "src-tauri/src/orchestration/dispatch/capacity_tests.rs"
       ],
-      "tests": ["orchestration::dispatch::"]
+      "tests": [
+        "orchestration::dispatch::"
+      ]
     },
     {
       "task": 501,
@@ -46,7 +57,10 @@
         "src-tauri/src/projects/autopilot.rs",
         "src-tauri/src/projects/autopilot_failure_tests.rs"
       ],
-      "tests": ["projects::autopilot::tests::", "projects::autopilot_failure_tests::"]
+      "tests": [
+        "projects::autopilot::tests::",
+        "projects::autopilot_failure_tests::"
+      ]
     }
   ]
 }
