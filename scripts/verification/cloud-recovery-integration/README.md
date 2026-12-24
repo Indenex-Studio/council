@@ -32,11 +32,14 @@ All sets are on base `c45a010d`.
 | `refresh-2` | `f2c8ab24` | `6bd5e8c2` | `0ca5f413` | `747ca186` | `409358f9` |
 | `refresh-3` | `f2c8ab24` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `e70a6e99` |
 | `refresh-3b` | `f2c8ab24` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `e70a6e99` |
-| `refresh-4` (default) | `3b7077bf` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `cdde184f` |
+| `refresh-4` | `3b7077bf` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `cdde184f` |
+| `refresh-5` (default) | `c8274652` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `8541ed91` |
 
 T499 has the same tree in every set, and T498 up to `refresh-3b`; their later commits there are
 empty. In `refresh-4` T498 changes the disconnect record and its notices (`3b7077bf` has the same
-tree as `41e120c1`, the commit with that change). `refresh-3b` is `refresh-3` again with one of
+tree as `41e120c1`, the commit with that change). In `refresh-5` T498 fixes four review findings
+and also changes one assertion in the existing `projects/tests/cloud_launch_tests.rs`, a seventh
+path. `refresh-3b` is `refresh-3` again with one of
 T500's named cases under the name it has at that pin; see Results. T500 changes
 `dispatch.rs` and its tests in each step, and from `refresh` on also the existing
 `projects/tests/cloud_autopilot_tests.rs`. T501's fixes for duplicate reports, replacements and
@@ -77,7 +80,7 @@ logs each invocation), and the rig's fake Claude. No provider, account or networ
 | Test | Branches | What it shows |
 |---|---|---|
 | `t503_interrupted_turn_keeps_cause_receipt_and_reservation_across_restarts` | 498, 499, 500 | A worker's stream closes after the receipt. The cause, the receipt kept at restart and the planner's uncertain reservation all name the same turn. Across two restarts and an expired recovery window nothing is sent, the receipt is written once and the slot stays held. A completed follow-up the user sends releases it. |
-| `t503_loss_notice_is_written_once_across_recovery_restarts` | 498, 499 | One notice for the lost stream, carrying the record and neither the message nor the task ID. T499's restart summary and recovery monitor and two restored monitors add none. Control: with the record's notice mark removed, as if Council had closed before writing the notice, a restore writes it, once. Needs T498 from `41e120c1`, so only `refresh-4` runs it. |
+| `t503_loss_notice_is_written_once_across_recovery_restarts` | 498, 499 | One notice for the lost stream, carrying the record and neither the message nor the task ID. T499's restart summary and recovery monitor and two restored monitors add none. Control: with the record's notice mark removed, as if Council had closed before writing the notice, a restore writes it, once. Needs T498 from `41e120c1`, so only `refresh-4` and later run it. |
 | `t503_same_turn_completion_after_a_lost_stream_releases_the_slot` | 498, 500 | The CLI reports a lost stream, then the same turn completes on it. The slot is held while the outcome is unknown and freed by the verified result, and the cause is cleared. |
 | `t503_lost_reviewer_is_reported_once_then_its_same_turn_pass_counts` | 498, 500, 501 | A reviewer's stream is lost. After 46 minutes it is reported once (also under concurrent passes), keeps its reservation and is never contacted. The same turn then delivers a pass for the same head: the worker and reviewer finish with no second report. |
 | `t503_restart_does_not_repeat_the_report_and_a_new_head_is_reviewed_on_its_own` | 498, 499, 500, 501 | The report is not repeated after a restart or under a restored monitor generation. A new commit gets its own reviewer and passes; the old review is not reported again, counted or contacted. |
@@ -107,6 +110,12 @@ and `launcher_text_is_reduced_to_fixed_words_or_masked` (nothing private in the 
 without a task ID), `cause_survives_restart_and_busy_and_resets_only_on_a_new_turn` (a busy
 rejection after the task's receipt keeps the lost turn's record) and
 `one_notice_per_disconnect_episode_also_across_turns_and_restarts`.
+
+`refresh-5` names seven: `a_launch_without_a_task_id_stores_no_path_or_prompt_text`,
+`an_echoed_prompt_never_decides_the_cause`,
+`a_cause_is_timed_when_it_is_first_seen_not_when_the_stream_ends`,
+`failed_notice_writes_leave_exactly_one_notice_after_restart`, the busy and notice cases above, and
+the updated launch test `a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker`.
 
 Before a named step runs, the runner asks the test executable for its list of tests. A name that is
 not in it fails the step and is reported, and the step still requires every named test to run.
