@@ -349,10 +349,9 @@ fn hours_pass(st: &AppState, t: &Thread, hours: i64) {
 }
 
 /// A Claude web session is `cloud_pending` until it is marked done. It holds its planner slot and
-/// files only while it may still be working: not once its push is judged finished, and not when its
-/// branch shows nothing new for hours. A message to it counts as work again.
+/// files until it marks its push finished. A message to it counts as work again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finished_or_silent_claude_session_releases_its_slot_and_files() {
+async fn a_finished_claude_session_releases_its_slot_and_files() {
     use crate::orchestration::dispatch;
     let (d, st, sink, t) = claude_fixture().await;
     let waiting = queued_behind(&st, &t);

@@ -64,9 +64,10 @@ impl World {
             params![t.id, sha, action, self.now - ago]).unwrap();
     }
 
-    fn message(&self, t: &Thread, status: &str, ago: i64) {
+    fn message(&self, t: &Thread, status: &str, ago: i64) -> crate::store::Item {
         let i = self.st.store.add_item(&t.id, "user", "Council", "Secret message", None, Some(status), None).unwrap();
         self.st.store.conn().execute("UPDATE thread_items SET created_at=?2 WHERE id=?1", params![i.id, self.now - ago]).unwrap();
+        i
     }
 
     fn verdict(&self, t: &Thread, sha: &str, passed: bool) {
@@ -227,6 +228,68 @@ fn a_finish_that_may_precede_a_message_releases_nothing() {
     w.action(&t, "x", "seen", HOUR);
     w.action(&t, "x", "marked", HOUR);
     w.reserved(&t, &w.next("src/a"), "launch time");
+}
+
+/// A marked push can't show that a cut-off send arrived: the session may have yet to act on it.
+/// Once the send is resolved, the same records release the session, so nothing stays blocked.
+#[test]
+fn an_unresolved_send_keeps_its_reservations_until_resolved() {
+    for (delivered, before) in [(false, false), (true, false), (false, true)] {
+        for outcome in ["sent", "failed"] {
+            let what = format!("delivered {delivered}, sent before any finish {before}, then {outcome}");
+            let w = world(1);
+            let t = if before { w.web("src/a", 5 * HOUR) } else { w.finished("src/a") };
+            let next = w.next("src/a");
+            // Cut off while sending, or the provider's answer was lost after it may have arrived.
+            let send = w.message(&t, "sending", 50 * MIN);
+            if delivered {
+                w.action(&t, "", "messaged", 49 * MIN);
+            }
+            w.reserved(&t, &next, &what);
+            w.action(&t, "y", "seen", 30 * MIN);
+            w.action(&t, "y", "marked", 29 * MIN);
+            w.action(&t, "", "read", 0);
+            w.reserved(&t, &next, &what);
+            w.st.store.record_delivery(&send, outcome).unwrap();
+            if before && outcome == "sent" {
+                // It went to a session that hadn't finished, so the marker may answer the launch.
+                w.reserved(&t, &next, &what);
+            } else {
+                assert_eq!(w.hold(&next), None, "{what}");
+            }
+            // The owner's own word always settles it.
+            w.st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?", [&t.id]).unwrap();
+            assert_eq!(w.hold(&next), None, "{what}: marked done");
+        }
+    }
+    // A message saved without a receipt is unresolved too.
+    let w = world(1);
+    let t = w.finished("src/a");
+    let i = w.message(&t, "sent", 50 * MIN);
+    w.st.store.conn().execute("UPDATE thread_items SET status=NULL WHERE id=?", [&i.id]).unwrap();
+    w.action(&t, "y", "seen", 30 * MIN);
+    w.action(&t, "y", "marked", 29 * MIN);
+    w.reserved(&t, &w.next("src/a"), "no receipt");
+}
+
+/// What a resolved message, a failed one and none at all leave behind once the session finishes.
+#[test]
+fn resolved_and_finished_sessions_release_both() {
+    for (what, messages) in [("no message", vec![]), ("failed only", vec!["failed", "failed"]), ("sent", vec!["sent"]), ("failed, then sent", vec!["failed", "sent"])] {
+        let w = world(1);
+        let t = w.finished("src/a");
+        for (n, status) in messages.iter().enumerate() {
+            w.message(&t, status, (50 - n as i64) * MIN);
+        }
+        if messages.contains(&"sent") {
+            w.reserved(&t, &w.next("src/a"), what);
+            w.action(&t, "", "messaged", 45 * MIN);
+            w.action(&t, "y", "seen", 30 * MIN);
+            w.action(&t, "y", "marked", 29 * MIN);
+        }
+        // The only slot and the same files are both free.
+        assert_eq!(w.hold(&w.next("src/a")), None, "{what}");
+    }
 }
 
 /// Silence, a push, a quiet branch, a verdict on a checkpoint or an unanswered delivery never prove an end.

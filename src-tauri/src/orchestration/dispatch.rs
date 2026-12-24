@@ -128,6 +128,8 @@ impl Reservation {
 /// is never taken to be answered by a push or marker of that same moment.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
+    /// A message was sent, or its send was cut off, and nothing says whether it arrived.
+    Unresolved,
     Message,
     /// The last delivery reached the session. A retry keeps its first receipt's time.
     Delivered,
@@ -143,7 +145,8 @@ enum Event {
 /// escalation don't. The trailer names the session, not the turn, and a push is known only from
 /// when Council first read it. So a marked head ends a turn only if it is the newest head and was
 /// first seen after that turn's message. If the turn before hadn't ended when the message went
-/// out, the head may still belong to that one, and nothing later can tell them apart.
+/// out, the head may still belong to that one, and nothing later can tell them apart. Nor can a
+/// marked head show that an unresolved message arrived: the session may have yet to act on it.
 fn turn_ended(started: i64, mut events: Vec<(i64, Event)>) -> bool {
     events.sort();
     // When the open turn began. A head must be seen after it.
@@ -151,6 +154,7 @@ fn turn_ended(started: i64, mut events: Vec<(i64, Event)>) -> bool {
     let mut newest: Option<(i64, String)> = None;
     for (at, event) in events {
         match event {
+            Event::Unresolved => return false,
             Event::Message if open.is_some() => return false,
             Event::Message => open = Some(at),
             Event::Delivered => open = Some(at),
@@ -182,11 +186,13 @@ fn web_session(store: &Store, t: &Thread) -> Result<Reservation> {
     if crate::projects::autopilot::web_session_active(store, t)? {
         return Ok(Reservation::Uncertain);
     }
-    // The launch prompt is saved before the launch, so only later messages count.
+    // The launch prompt is saved before the launch, so only later messages count. A failed one
+    // never arrived. Only "sent" confirms delivery: "sending" may be in flight, cut off or
+    // unconfirmed, and a message without a status has no receipt.
     let events = store.conn().prepare(
         "SELECT created_at,action,sha FROM autopilot_actions
             WHERE thread_id=?1 AND completed=1 AND action IN ('seen','marked','messaged')
-         UNION ALL SELECT created_at,'message','' FROM thread_items
+         UNION ALL SELECT created_at,CASE status WHEN 'sent' THEN 'message' ELSE 'unresolved' END,'' FROM thread_items
             WHERE thread_id=?1 AND kind='user' AND coalesce(status,'')<>'failed' AND created_at>?2",
     )?.query_map(params![t.id, started], |r| {
         let sha = r.get(2)?;
@@ -194,7 +200,8 @@ fn web_session(store: &Store, t: &Thread) -> Result<Reservation> {
             "seen" => Event::Seen(sha),
             "marked" => Event::Marked(sha),
             "messaged" => Event::Delivered,
-            _ => Event::Message,
+            "message" => Event::Message,
+            _ => Event::Unresolved,
         }))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(if turn_ended(started, events) { Reservation::Finished } else { Reservation::Uncertain })
