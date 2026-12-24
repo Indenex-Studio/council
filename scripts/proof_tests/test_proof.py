@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import proof  # noqa: E402
@@ -30,6 +31,24 @@ class Counting(unittest.TestCase):
         self.assertEqual(proof.tests_run("      Tests  1 failed | 3 passed (4)\n", proof.VITEST), (0, 0))
         self.assertEqual(proof.tests_run("Ran 2 tests in 0.1s\n\nOK (skipped=2)\n", proof.UNITTEST), (0, 2))
         self.assertEqual(proof.tests_run("", proof.VITEST), (0, 0))
+
+
+class Missing(unittest.TestCase):
+    """Which side a Rust problem is on. `cargo` answers as told; everything else is there."""
+
+    def lacks(self, metadata, fetch, stderr=""):
+        answers = {"metadata": metadata, "fetch": fetch}
+
+        def cargo(command, **_):
+            return subprocess.CompletedProcess(command, answers.get(command[1], 0) if command[0] == "cargo" else 0, "v99", stderr)
+        with mock.patch.object(proof.shutil, "which", return_value="/bin/x"), mock.patch.object(proof.subprocess, "run", cargo):
+            return [m for m in proof.missing() if "crates" in m]
+
+    def test_only_unreachable_crates_are_the_containers_fault(self):
+        self.assertEqual(self.lacks(0, 0), [])
+        self.assertEqual(len(self.lacks(0, 101, "failed to download")), 1)
+        self.assertEqual(self.lacks(0, 101, "the lock file needs to be updated but --locked was passed"), [])
+        self.assertEqual(self.lacks(101, 101, "invalid Cargo.toml"), [])
 
 
 class Refusing(unittest.TestCase):
@@ -88,7 +107,7 @@ class Running(unittest.TestCase):
         self.root = Path(folder.name) / "repo"
         source = Path(proof.__file__).read_text()
         for path, text in ((".gitignore", "target\n"), ("scripts/proof.py", source.replace('\nif __name__ ==', STAND_IN + '\nif __name__ ==')),
-                           ("src-tauri/keep", ""), ("bin/npm", "#!/bin/sh\n")):
+                           ("src-tauri/keep", ""), ("bin/npm", '#!/bin/sh\n[ -z "$NPM_SAYS" ] && exit 0\necho "npm error code $NPM_SAYS"\nexit 1\n')):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_text(text)
         (self.root / "bin/npm").chmod(0o755)
@@ -142,7 +161,8 @@ class Running(unittest.TestCase):
                 break
         self.go.write_text("fail")
         self.assertEqual((first.wait(30), second.wait(30)), (1, 1))
-        self.assertEqual(len((self.root / "src-tauri/target/proof-runs.jsonl").read_text().splitlines()), 1)
+        runs = (self.root / "src-tauri/target/proof-runs.jsonl").read_text().split("\n")
+        self.assertEqual(len({json.loads(line)["run"] for line in runs if line}), 1)
 
     def test_a_second_run_says_how_the_first_went(self):
         self.go.parent.mkdir(parents=True)
@@ -167,6 +187,24 @@ class Running(unittest.TestCase):
         got = self.ask("--result")
         self.assertEqual(got.returncode, 2)
         self.assertIn("ended without a result", got.stderr)
+        # The next run says so, also when the record's last line was cut off.
+        with open(self.root / "src-tauri/target/proof-runs.jsonl", "a") as runs:
+            runs.write('{"run": "x", "comm')
+        self.go.write_text("pass")
+        got = self.ask()
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("Run 2 of this commit in this container.** Earlier: cut off.", got.stdout)
+
+    def test_a_commit_that_cant_be_installed_failed_and_an_unreachable_registry_says_nothing(self):
+        got = self.ask(NPM_SAYS="EUSAGE")
+        self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+        self.assertIn("| Locked npm packages | **FAIL**", got.stdout)
+        self.assertEqual(self.ask(NPM_SAYS="ENOTFOUND").returncode, 2)
+
+    def test_a_defect_in_the_script_is_not_a_failed_check(self):
+        got = self.ask("--check", LACKS="not json")
+        self.assertEqual(got.returncode, 2)
+        self.assertIn("The proof script itself failed", got.stderr)
 
     def test_a_result_is_only_for_its_own_commit(self):
         self.go.parent.mkdir(parents=True)

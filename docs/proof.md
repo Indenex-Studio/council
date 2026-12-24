@@ -67,8 +67,9 @@ The result is lost with the container. A reviewer whose container is gone has to
 ## Containers that can't run it
 
 `--check` names everything that is missing: tools, development libraries, a working Rust toolchain, the
-virtual display, disk space and the locked crates. `--setup` installs all of it, Rust included, and needs
-root or `sudo` and the internet.
+virtual display, disk space and the locked crates. `--setup` installs all of it, Rust included, except
+Node, and needs root or `sudo` and the internet. A manifest or lock file that is wrong in the commit itself
+is a failed check, not a missing piece.
 
 Codex cloud has the internet only while the environment is set up, unless agent internet access is on. So a
 Codex environment needs this once, in its settings:

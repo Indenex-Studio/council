@@ -1190,7 +1190,8 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
         }
         return;
     }
-    if r.status == "stopped" && !verdicts(&items).iter().any(|v| v.by_thread == r.id) {
+    let answered = verdicts(&items).iter().any(|v| v.by_thread == r.id) || is_blocked(st, target, &r.id);
+    if r.status == "stopped" && !answered {
         // A restart cut the review off: continue it once instead of counting it as silent.
         if claim(st, &r.id, "", "resume", None).unwrap_or(false) {
             let Some(_slot) = take_slot(st, sink, r).await else {
@@ -1215,7 +1216,7 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     if r.status != "idle" {
         return;
     }
-    if verdicts(&items).iter().any(|v| v.by_thread == r.id) || is_blocked(st, target, &r.id) {
+    if answered {
         if claim(st, &r.id, "", "done", None).unwrap_or(false) {
             if let Err(e) = super::mark_done(st, sink, &r.id).await {
                 release(st, &r.id, "", "done");

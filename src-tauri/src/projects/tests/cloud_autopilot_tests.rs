@@ -362,6 +362,24 @@ async fn a_reviewer_without_its_tools_blocks_the_review_not_the_work() {
     eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
 }
 
+/// Finishing a reviewer stops it before it is marked done, and a restart can come in between. One that
+/// already said it is blocked gets no further turn in the same environment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_reviewer_found_stopped_is_not_resumed() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let head = "c".repeat(40);
+    fs::write(d.path().join("head"), &head).unwrap();
+    fs::write(d.path().join("message"), format!("Finish the task\n\n{}\n", claude_cloud::done_line(&t))).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    let r = reviewers(&st, &t).remove(0);
+    cloud_says(&st, &sink, &r, &head, "BLOCKED", "Missing: cargo.").await;
+    eventually("the blocked reviewer to be finished", || st.store.thread(&r.id).unwrap().status == "done").await;
+    st.store.conn().execute("UPDATE threads SET status='stopped' WHERE id=?1", [&r.id]).unwrap();
+    autopilot::advance(&st, &sink, &r.id).await;
+    let steps = autopilot::history(&st, &r.id).unwrap();
+    assert!(!steps.iter().any(|c| c.action == "resume"), "{steps:?}");
+}
+
 /// A queued worker with its own files, in a project where three workers may run at once.
 fn queued_behind(st: &Arc<AppState>, t: &Thread) -> Thread {
     use crate::orchestration::dispatch;

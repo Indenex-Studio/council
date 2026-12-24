@@ -247,9 +247,10 @@ def missing():
     free = shutil.disk_usage(ROOT).free / 1e9
     if not (ROOT / "src-tauri/target/debug").exists() and free < DISK_GB:
         out.append(f"{DISK_GB} GB of free disk (there is {free:.0f} GB)")
-    if cargo:
+    # A Cargo.toml that can't even be read is the commit's own fault, not the container's: the checks
+    # will fail on it. So is a Cargo.lock that doesn't fit it.
+    if cargo and said(["cargo", "metadata", "--no-deps", "--format-version", "1"]) is not None:
         fetch = subprocess.run(["cargo", "fetch", "--locked"], cwd=ROOT / "src-tauri", capture_output=True, text=True)
-        # A Cargo.lock that doesn't fit Cargo.toml is the commit's own fault: the checks will fail on it.
         if fetch.returncode and "--locked" not in fetch.stderr:
             out.append("the locked Rust crates (not downloaded, and they can't be downloaded now)")
     return out
@@ -263,12 +264,24 @@ def environment():
                       f"node {said(['node', '--version'])}", f"WebKitGTK {said(['pkg-config', '--modversion', 'webkit2gtk-4.1'])}"])
 
 
-def earlier(commit):
-    """How runs of this commit that ended before in this container went, oldest first."""
-    if not EARLIER.exists():
-        return []
-    runs = [json.loads(line) for line in EARLIER.read_text().splitlines()]
-    return [r["outcome"] for r in runs if r["commit"] == commit]
+def note_run(run_id, commit, outcome):
+    """Keep how a run is going, beside the results that the next run clears. The last line for a run counts."""
+    with open(EARLIER, "a") as runs:
+        # A new line first: an exit can leave half a line behind.
+        runs.write("\n" + json.dumps({"run": run_id, "commit": commit, "outcome": outcome}) + "\n")
+
+
+def earlier(run_id, commit):
+    """How the other runs of this commit in this container went, oldest first."""
+    runs = {}
+    for line in EARLIER.read_text().splitlines() if EARLIER.exists() else []:
+        try:
+            entry = json.loads(line)
+            if entry["commit"] == commit and entry["run"] != run_id:
+                runs[entry["run"]] = entry["outcome"]
+        except (ValueError, KeyError, TypeError):
+            continue  # cut off while it was written
+    return list(runs.values())
 
 
 def report(result):
@@ -316,8 +329,9 @@ def setup():
                 install_rust()
         except (OSError, subprocess.CalledProcessError) as e:
             cannot(f"--setup could not install everything: {e}")
-    subprocess.run(["npm", "ci"], cwd=ROOT)
-    check()
+    if shutil.which("npm"):
+        subprocess.run(["npm", "ci"], cwd=ROOT)
+    check()  # names what is still missing, Node included
 
 
 def check():
@@ -384,7 +398,7 @@ def follow():
 
 def landed(base):
     if not (OUT / "proof.json").exists():
-        raise SystemExit("No proof in this container. Run scripts/proof.py on the main commit instead.")
+        cannot("No proof in this container. Run scripts/proof.py on the main commit instead.")
     proof = json.loads((OUT / "proof.json").read_text())
     git("fetch", "-q", "origin", "main")
     tree = git("rev-parse", f"{base}^{{tree}}")
@@ -397,12 +411,32 @@ def landed(base):
 def prove(base):
     commit, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
     base_commit = git("rev-parse", base)
+    run_id = f"{os.getpid()}-{time.time_ns()}"
+    note_run(run_id, commit, "cut off")
+    done, active = {}, {}
+
+    def finish(steps):
+        failed = ", ".join(s["name"] for s in steps if not s["pass"])
+        result = {"pass": not failed, "commit": commit, "tree": tree, "base": base, "base_commit": base_commit,
+                  "environment": environment(), "earlier": earlier(run_id, commit), "steps": steps}
+        note_run(run_id, commit, f"FAIL ({failed})" if failed else "PASS")
+        (OUT / "proof.md").write_text(report(result))
+        # Last: this file is what says that the run finished.
+        (OUT / "proof.json.new").write_text(json.dumps(result, indent=2) + "\n")
+        os.replace(OUT / "proof.json.new", OUT / "proof.json")
+        print("\n" + report(result), flush=True)
+
     # The packages this commit locks, not whatever an earlier commit left installed.
+    began = time.monotonic()
     try:
         run("packages", ["npm", "ci", "--prefer-offline"])
     except Failed as e:
-        cannot(f"**Council proof: NOT RUN.** npm ci failed, {e} (log: {OUT / 'packages.log'})")
-    done, active = {}, {}
+        log = OUT / "packages.log"
+        # npm's words for a package.json it can't read, or one that doesn't fit its lock file.
+        if not re.search(r"^npm error code (EUSAGE|EJSONPARSE)$", log.read_text(), re.M):
+            cannot(f"**Council proof: NOT RUN.** npm ci failed, {e} (log: {log})")
+        return finish([{"name": "packages", "title": "Locked npm packages", "pass": False, "seconds": round(time.monotonic() - began),
+                        "detail": f"package.json and package-lock.json can't be installed as committed, so no other check ran (log: {log})"}])
 
     def column(names):
         for name in names:
@@ -414,6 +448,9 @@ def prove(base):
             seconds = round(time.monotonic() - began)
             done[name] = {"name": name, "title": STEPS[name][1], "pass": ok, "detail": detail, "seconds": seconds}
             del active[name]
+            if not ok:
+                failed = ", ".join(n for n, s in list(done.items()) if not s["pass"])
+                note_run(run_id, commit, f"FAIL ({failed}), then cut off")
             print(f"{'pass' if ok else 'FAIL'}  {name}: {detail} ({seconds} s)", flush=True)
 
     # A silent hour of compiling looks like a dead worker to whoever watches it.
@@ -435,16 +472,7 @@ def prove(base):
     if git("rev-parse", "HEAD") != commit or git("status", "--porcelain"):
         steps.append({"name": "unchanged", "title": "Checkout unchanged", "pass": False, "seconds": 0,
                       "detail": "files or the commit changed while the checks ran"})
-    result = {"pass": all(s["pass"] for s in steps), "commit": commit, "tree": tree, "base": base,
-              "base_commit": base_commit, "environment": environment(), "earlier": earlier(commit), "steps": steps}
-    failed = ", ".join(s["name"] for s in steps if not s["pass"])
-    with open(EARLIER, "a") as runs:
-        runs.write(json.dumps({"commit": commit, "outcome": f"FAIL ({failed})" if failed else "PASS"}) + "\n")
-    (OUT / "proof.md").write_text(report(result))
-    # Last: this file is what says that the run finished.
-    (OUT / "proof.json.new").write_text(json.dumps(result, indent=2) + "\n")
-    os.replace(OUT / "proof.json.new", OUT / "proof.json")
-    print("\n" + report(result), flush=True)
+    finish(steps)
 
 
 def main():
@@ -488,3 +516,5 @@ if __name__ == "__main__":
         sys.exit(main())
     except subprocess.CalledProcessError as e:  # git, before any check ran
         cannot(f"`{' '.join(e.cmd)}` failed: {(e.stderr or '').strip()}")
+    except Exception as e:  # a defect in this script; Python's own exit code 1 would read as a failed check
+        cannot(f"The proof script itself failed: {type(e).__name__}: {e}")
