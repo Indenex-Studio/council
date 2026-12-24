@@ -592,3 +592,109 @@ fn denials_and_older_pins_hold_in_preview_and_launch() {
     standard_policy(None, &mut codex);
     assert_eq!(codex, json!({"provider":"codex","model":"opus","denied":["opus"]}));
 }
+
+/// T497: a variant whose base is restricted is left out of the ranking, so automatic routing
+/// moves on to the next eligible model. Asking for that variant by name is still refused.
+#[test]
+fn automatic_routing_skips_a_restricted_variant_and_keeps_its_fallback() {
+    let wide = format!("{OPUS}[1m]");
+    let restrictions: [(&str, Value, Value); 4] = [
+        ("generic denial", json!({"denied":["opus"]}), json!({})),
+        ("exact denial", json!({"denied":[OPUS]}), json!({})),
+        ("paid base", json!({}), json!({"paid":true})),
+        ("unavailable base", json!({}), json!({"account_available":false})),
+    ];
+    for (name, policy, base) in &restrictions {
+        let (st, _, p, _, b) = fixture();
+        let sonnet = "claude-sonnet-5-5";
+        for id in [wide.as_str(), sonnet] {
+            catalog_row(&st, &b, id, json!({}));
+            fake_proof(&st, &b, id);
+        }
+        catalog_row(&st, &b, OPUS, base.clone());
+        fake_proof(&st, &b, OPUS);
+        st.store.conn().execute("DELETE FROM orchestration_models WHERE model='fixture-claude'", []).unwrap();
+        let mut routed = policy.clone();
+        routed["profile"] = json!("balanced");
+        routed["preferred"] = json!([wide, sonnet]);
+        save(&st.store, &json!({"scope":"provider","provider":"claude","policy":routed})).unwrap();
+
+        let (preview, launched) = preview_and_launch(&st, &p, &b, None);
+        assert_eq!((preview["status"].as_str(), preview["model"].as_str()), (Some("selected"), Some(sonnet)), "{name}: {preview}");
+        assert_eq!(launched.unwrap().as_deref(), Some(sonnet), "{name}");
+        // Named explicitly, the restricted variant and its base are refused in preview and launch.
+        for model in [wide.as_str(), "opus[1m]", "opus"] {
+            let (preview, launched) = preview_and_launch(&st, &p, &b, Some(model));
+            assert_eq!(preview["status"], "blocked", "{name} {model}: {preview}");
+            assert!(launched.is_err(), "{name} {model}");
+        }
+        let e = projects::prepare_thread(&st, &request(&p, &b, Some(&wide)), json!({})).unwrap_err().to_string();
+        assert!(e.contains("Routing blocked"), "{name}: {e}");
+        // With the restriction lifted the variant is ranked again.
+        catalog_row(&st, &b, OPUS, json!({}));
+        save(&st.store, &json!({"scope":"provider","provider":"claude","policy":{"profile":"balanced","preferred":[wide, sonnet]}})).unwrap();
+        let (preview, launched) = preview_and_launch(&st, &p, &b, None);
+        assert_eq!(preview["model"], wide.as_str(), "{name}: {preview}");
+        assert_eq!(launched.unwrap().as_deref(), Some(wide.as_str()), "{name}");
+    }
+}
+
+/// T497: the recorded reason follows the same rule as the check. An accepted `[1m]` report is
+/// not called a different ID, and a real mismatch still is.
+#[test]
+fn an_accepted_context_suffix_is_not_reported_as_a_different_id() {
+    let (st, _, _, _, b) = fixture();
+    let wide = format!("{OPUS}[1m]");
+    let reason = |requested: &str, reported: &str| {
+        let g = events::begin(&st.store, "seat", None, &b, None, Some(requested), None).unwrap();
+        let outcome = events::observe(&st.store, "seat", g, &json!({"type":"system","subtype":"init","model":reported}));
+        let body: String = st.store.conn().query_row("SELECT body FROM orchestration_runs WHERE id='seat'", [], |r| r.get(0)).unwrap();
+        let run: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((run["requested_model"].as_str(), run["confirmed_model"].as_str()), (Some(requested), Some(reported)));
+        (outcome.is_ok(), run["reason"].as_str().unwrap_or_default().to_string())
+    };
+    const DIFFERENT: &str = "Provider returned a different ID";
+    for (requested, reported) in [(wide.as_str(), OPUS), (OPUS, wide.as_str()), (OPUS, OPUS), (wide.as_str(), wide.as_str())] {
+        let (ok, text) = reason(requested, reported);
+        assert!(ok && text != DIFFERENT, "{requested} -> {reported}: {text}");
+    }
+    for (requested, reported) in [(OPUS, "claude-opus-5-5"), (wide.as_str(), "claude-opus-5-5[1m]"), (wide.as_str(), "claude-opus-5-5"),
+        (OPUS, "claude-sonnet-5-5"), ("claude-opus-5-5", OPUS)] {
+        let (ok, text) = reason(requested, reported);
+        assert!(!ok && text == DIFFERENT, "{requested} -> {reported}: {text}");
+    }
+    // A stored alias is accepted within its family and still shows that the ID differs from the name.
+    let (ok, text) = reason("opus", "claude-opus-5-5");
+    assert!(ok && text == DIFFERENT, "{text}");
+}
+
+/// T497: Save accepts a generic opus once the exact ID is confirmed and returns it as typed.
+#[test]
+fn a_generic_opus_policy_saves_and_previews_through_the_desktop_commands() {
+    let (st, _, p, _, b) = fixture();
+    catalog_row(&st, &b, OPUS, json!({}));
+    fake_proof(&st, &b, OPUS);
+    let scope = json!({"scope":"provider","provider":"claude"});
+    for policy in [json!({"model":"opus","pinned":true}), json!({"model":"opus"}), json!({"role_defaults":{"worker":{"model":"opus"}}})] {
+        let mut draft = scope.clone();
+        draft["policy"] = policy.clone();
+        draft["account_id"] = json!(b.id);
+        // The editor's Preview of the unsaved draft, its Save, and the Preview of what was saved.
+        let mut asked = draft.clone();
+        asked["scope"] = json!("project");
+        asked["project_id"] = json!(p);
+        asked["preview_kind"] = json!("policy");
+        let before = ipc::preview_state(&st, asked.clone()).unwrap();
+        assert_eq!((before["status"].as_str(), before["model"].as_str()), (Some("selected"), Some(OPUS)), "{policy}: {before}");
+        let saved = ipc::set_state(&st, draft.clone()).unwrap();
+        assert_eq!(saved["policy"], policy, "returned as typed, so the editor's comparison holds");
+        asked.as_object_mut().unwrap().remove("policy");
+        let after = ipc::preview_state(&st, asked).unwrap();
+        assert_eq!(after["model"], OPUS, "{policy}: {after}");
+        if policy["pinned"] == true {
+            assert_eq!(ipc::get_state(&st, draft).unwrap()["constraints"]["model"], OPUS);
+        }
+        let (_, launched) = preview_and_launch(&st, &p, &b, None);
+        assert_eq!(launched.unwrap().as_deref(), Some(OPUS), "{policy}");
+    }
+}

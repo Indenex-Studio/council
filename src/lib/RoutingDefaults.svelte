@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { available, type Model, type Policy } from "./orchestration";
+  import { available, standardModel, type Model, type Policy } from "./orchestration";
 
   let { policy, models, fields, change }: {
     policy: Policy; models: Model[]; fields: string[]; change: (policy: Policy) => void;
@@ -35,12 +35,13 @@
   {#each Object.keys(roles) as name}
     {@const role = name as Role}
     {@const route = policy.role_defaults?.[role]}
-    {@const efforts = [...new Set(choices.filter(m => !route?.model || m.id === route.model).flatMap(m => m.efforts))]}
+    {@const exact = route?.model && policy.provider !== "codex" ? standardModel(route.model) : route?.model}
+    {@const efforts = [...new Set(choices.filter(m => !exact || m.id === exact).flatMap(m => m.efforts))]}
     <div class="fields">
       <label>{roles[role]} model
         <select value={route?.model ?? ""} disabled={!enabled("role_defaults")} onchange={e => setRole(role, "model", e.currentTarget.value)}>
           <option value="">Inherit</option>
-          {#if route?.model && !ids.includes(route.model)}<option value={route.model} disabled>{route.model} (unavailable)</option>{/if}
+          {#if route?.model && !ids.includes(route.model)}<option value={route.model} disabled>{route.model}{exact !== route.model && ids.includes(exact!) ? " (" + exact + ")" : " (unavailable)"}</option>{/if}
           {#each ids as id}<option value={id}>{id}</option>{/each}
         </select>
       </label>

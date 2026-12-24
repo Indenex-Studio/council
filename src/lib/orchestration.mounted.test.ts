@@ -718,3 +718,48 @@ it("ignores a late success after the visual requirement changes", async () => {
   expect(target.textContent).toContain("below quality floor");
   expect(button("Start worker").disabled).toBe(true);
 });
+
+// T497: a saved generic opus validates, previews and saves like the exact ID the backend routes.
+it("accepts a saved generic opus in the routing editor and still blocks a real mismatch", async () => {
+  const opus: Model = { ...model, id: "claude-opus-5-6", provider: "claude", account_id: "anthropic" };
+  const older: Model = { ...opus, id: "claude-opus-5-5" };
+  app.accounts = [{ id: "anthropic", name: "anthropic", kind: "claude", folder: null }];
+  const saved = { model: "opus", pinned: true };
+  ipc.mockResolvedValue({ ...data, policy: saved, models: [opus, older] });
+  component = mount(RoutingPanel, { target });
+  await settle();
+  change("Scope", "claude");
+  await settle();
+  expect(target.textContent).not.toContain("is unavailable");
+  expect(select("Model").selectedOptions[0].textContent).toBe("opus (claude-opus-5-6)");
+  expect(button("Preview route").disabled).toBe(false);
+  const route = { provider: "claude", account_id: "anthropic", status: "selected", speed: "standard", effort: "medium", reason: "Pinned model" };
+  change("Preview account", "anthropic");
+  ipc.mockResolvedValueOnce({ ...route, model: opus.id });
+  button("Preview route").click();
+  await settle();
+  expect(target.textContent).toContain("Pinned model");
+  expect(target.textContent).not.toContain("Blocked");
+  // An edit saves the policy as typed, and the editor accepts the same policy back.
+  change("Effort", "high");
+  expect(button("Save routing").disabled).toBe(false);
+  ipc.mockResolvedValueOnce({ ...data, policy: { ...saved, effort: "high" }, models: [opus, older] });
+  button("Save routing").click();
+  await settle();
+  expect(ipc).toHaveBeenLastCalledWith("orchestration_set", { input: { scope: "provider", provider: "claude", policy: { ...saved, effort: "high" } } });
+  expect(target.textContent).toContain("Routing saved.");
+  // A preview that names another Opus is still a mismatch for the pin.
+  ipc.mockResolvedValueOnce({ ...route, model: older.id });
+  button("Preview route").click();
+  await settle();
+  expect(target.textContent).toContain("The preview did not select the requested model.");
+  // Without the exact ID confirmed, the generic name stays unavailable.
+  await unmount(component);
+  ipc.mockResolvedValue({ ...data, policy: saved, models: [older] });
+  component = mount(RoutingPanel, { target });
+  await settle();
+  change("Scope", "claude");
+  await settle();
+  expect(target.textContent).toContain("claude-opus-5-6 is unavailable");
+  expect(button("Preview route").disabled).toBe(true);
+});

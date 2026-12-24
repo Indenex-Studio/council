@@ -364,7 +364,13 @@ pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
         let mismatch = body["requested_model"]
             .as_str()
             .is_some_and(|wanted| wanted != m);
-        if mismatch {
+        // The `[1m]` suffix asks for a context size. The CLI may report the same exact ID
+        // with or without it, which is not another model, here or in the recorded reason.
+        let same_id = provider == "claude"
+            && body["requested_model"]
+                .as_str()
+                .is_some_and(|wanted| wanted.trim_end_matches("[1m]") == m.trim_end_matches("[1m]"));
+        if mismatch && !same_id {
             body["reason"] = json!("Provider returned a different ID")
         }
         if let Some(e) = v["result"]["reasoningEffort"].as_str() {
@@ -393,9 +399,6 @@ pub fn observe(store: &Store, id: &str, g: i64, v: &Value) -> Result<()> {
         {
             bail!("{provider} reported a different effort than requested")
         }
-        // The `[1m]` suffix asks for a context size. The CLI may report the same exact ID
-        // with or without it, which is not another model.
-        let same_id = provider == "claude" && alias.trim_end_matches("[1m]") == m.trim_end_matches("[1m]");
         if mismatch && !resolved_alias && !same_id {
             bail!("{provider} reported a different model than requested")
         }

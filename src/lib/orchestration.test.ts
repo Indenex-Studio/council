@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { decisionProblem, getRouting, policyProblem, previewRouting, setRouting, type Model } from "./orchestration";
+import { decisionProblem, getRouting, policyProblem, previewRouting, setRouting, standardModel, standardPolicy, type Model } from "./orchestration";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const ipc = vi.mocked(invoke);
@@ -46,4 +46,64 @@ it("rejects a same-provider switch response for a stale account", async () => {
     model: model.id, effort: "medium", speed: "standard", reason: "stale" });
   await expect(previewRouting({ scope: "agent", thread_id: "worker" }, "codex",
     { model: model.id }, "destination")).rejects.toThrow("Invalid");
+});
+
+// T497: a saved generic opus is validated and previewed as the backend routes it.
+const opus: Model = { provider: "claude", account_id: "test", id: "claude-opus-5-6", available: true,
+  efforts: ["medium", "high"], speeds: ["standard"] };
+const older: Model = { ...opus, id: "claude-opus-5-5" };
+const selected = (id: string) => ({ status: "selected", provider: "claude", model: id, effort: "medium", speed: "standard", reason: "test" }) as const;
+
+it("names only the generic opus as the standard ID", () => {
+  expect(["opus", "Opus", " OPUS ", "opus[1m]", "Opus[1M]"].map(standardModel)).toEqual(
+    ["claude-opus-5-6", "claude-opus-5-6", "claude-opus-5-6", "claude-opus-5-6[1m]", "claude-opus-5-6[1m]"]);
+  for (const kept of ["", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5-5[1m]", "opusplan", "sonnet", "sonnet[1m]", "haiku"]) {
+    expect(standardModel(kept)).toBe(kept);
+  }
+  const typed = { model: "opus", preferred: ["opus"], fallbacks: ["sonnet"], denied: ["opus"], allowed: ["opus", "sonnet"],
+    role_defaults: { worker: { model: "opus", effort: "high" }, reviewer: { effort: "medium" } } };
+  expect(standardPolicy(typed)).toEqual({ model: opus.id, preferred: [opus.id], fallbacks: ["sonnet"], denied: ["opus", opus.id],
+    allowed: ["opus", "sonnet", opus.id], role_defaults: { worker: { model: opus.id, effort: "high" }, reviewer: { effort: "medium" } } });
+  expect(typed.model).toBe("opus");
+  expect(standardPolicy(typed, "codex")).toBe(typed);
+  expect(standardPolicy({ ...typed, provider: "codex" }).model).toBe("opus");
+});
+
+it("accepts a saved generic opus when the exact ID is confirmed, and only then", () => {
+  for (const p of [{ model: "opus" }, { model: "opus", pinned: true }, { model: "Opus", effort: "high" }, { preferred: ["opus"] },
+    { fallbacks: ["opus"] }, { role_defaults: { worker: { model: "opus", effort: "medium" } } }]) {
+    expect(policyProblem(p, [opus, older], "claude")).toBe("");
+    expect(policyProblem(p, [opus, older])).toBe("");
+    // Unconfirmed, restricted or another version only: still refused.
+    expect(policyProblem(p, [older], "claude")).toBeTruthy();
+    expect(policyProblem(p, [{ ...opus, available: false }], "claude")).toBeTruthy();
+    expect(policyProblem(p, [{ ...opus, paid: true }], "claude")).toBeTruthy();
+  }
+  expect(policyProblem({ model: "opus", effort: "max" }, [opus])).toBeTruthy();
+  // A denial under either spelling conflicts with either spelling of the model.
+  for (const denied of ["opus", opus.id]) {
+    for (const id of ["opus", opus.id]) {
+      expect(policyProblem({ model: id, denied: [denied] }, [opus, older])).toContain("denied");
+    }
+    expect(policyProblem({ model: older.id, pinned: true, denied: [denied] }, [opus, older])).toBe("");
+  }
+  // Explicit pins are validated exactly as typed.
+  expect(policyProblem({ model: older.id, pinned: true }, [opus, older])).toBe("");
+  expect(policyProblem({ model: older.id, pinned: true }, [opus])).toBeTruthy();
+  // Codex has no generic Opus.
+  expect(policyProblem({ model: "opus" }, [{ ...opus, provider: "codex" }], "codex")).toBeTruthy();
+});
+
+it("matches a preview of the exact ID to a generic request without hiding a real mismatch", () => {
+  for (const explicit of [true, false]) {
+    for (const p of [{ model: "opus", pinned: true }, { model: opus.id, pinned: true }]) {
+      expect(decisionProblem(selected(opus.id), p, [opus, older], explicit)).toBe("");
+      expect(decisionProblem(selected(older.id), p, [opus, older], explicit)).toBe("The preview did not select the requested model.");
+    }
+    expect(decisionProblem(selected(opus.id), { model: older.id, pinned: true }, [opus, older], explicit)).toBeTruthy();
+    expect(decisionProblem(selected(opus.id), { denied: ["opus"] }, [opus, older], explicit)).toBe("The preview selected a denied model.");
+    expect(decisionProblem(selected(opus.id), { allowed: ["opus"] }, [opus, older], explicit)).toBe("");
+    expect(decisionProblem(selected(older.id), { allowed: ["opus"] }, [opus, older], explicit)).toBeTruthy();
+  }
+  expect(decisionProblem(selected(opus.id), { model: "opus" }, [older])).toBe("The selection is unverified for this account or effort.");
 });

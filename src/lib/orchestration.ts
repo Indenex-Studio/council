@@ -250,7 +250,33 @@ export function automatic(model: Model) {
   return available(model) && !model.legacy && model.current !== false && model.auto !== false;
 }
 
-export function policyProblem(p: Policy, models: Model[]): string {
+// Mirrors the backend (orchestration::standard_model and standard_policy): a generic Claude
+// `opus` names the standard Opus ID. This is a name, never evidence that an account has it.
+export const STANDARD_OPUS = "claude-opus-5-6";
+export function standardModel(id: string): string {
+  const name = id.trim().toLowerCase();
+  return name === "opus" ? STANDARD_OPUS : name === "opus[1m]" ? STANDARD_OPUS + "[1m]" : id;
+}
+// The policy as routing reads it. A generic entry in allowed or denied also covers the exact ID.
+export function standardPolicy(p: Policy, provider?: Provider): Policy {
+  if (provider === "codex" || p.provider === "codex") return p;
+  const exact = (ids?: string[]) => ids?.map(standardModel);
+  const both = (ids?: string[]) => ids && [...new Set([...ids, ...ids.map(standardModel)])];
+  const out: Policy = { ...p };
+  if (p.model) out.model = standardModel(p.model);
+  if (p.preferred) out.preferred = exact(p.preferred);
+  if (p.fallbacks) out.fallbacks = exact(p.fallbacks);
+  if (p.allowed) out.allowed = both(p.allowed);
+  if (p.denied) out.denied = both(p.denied);
+  if (p.role_defaults) {
+    out.role_defaults = Object.fromEntries(Object.entries(p.role_defaults).map(([role, route]) =>
+      [role, route?.model ? { ...route, model: standardModel(route.model) } : route])) as Policy["role_defaults"];
+  }
+  return out;
+}
+
+export function policyProblem(draft: Policy, models: Model[], provider?: Provider): string {
+  const p = standardPolicy(draft, provider);
   if (p.max_parallel != null && (!Number.isSafeInteger(p.max_parallel) || p.max_parallel < 0 || p.max_parallel > 64)) {
     return "Parallel workers must be a whole number from 0 to 64.";
   }
@@ -258,7 +284,7 @@ export function policyProblem(p: Policy, models: Model[]): string {
     return "Retries must be a nonnegative whole number.";
   }
   for (const [role, route] of Object.entries(p.role_defaults ?? {})) {
-    const problem = policyProblem({ model: route.model, effort: route.effort, denied: p.denied }, models);
+    const problem = policyProblem({ model: route.model, effort: route.effort, denied: p.denied }, models, provider);
     if (problem) return role + " · " + problem;
   }
   if (p.profile && !profiles.some(profile => profile === p.profile)) return "Unsupported profile. Choose another profile or inherit.";
@@ -288,7 +314,8 @@ export function policyProblem(p: Policy, models: Model[]): string {
 
 // Preview is advisory. Never copy a substituted or unverified selection into
 // an explicit thread request, even if the backend reports it as selected.
-export function decisionProblem(d: Decision, p: Policy, models: Model[], explicit = true): string {
+export function decisionProblem(d: Decision, request: Policy, models: Model[], explicit = true): string {
+  const p = standardPolicy(request, d.provider ?? undefined);
   const exact = explicit || p.pinned;
   if (d.status === "blocked") return d.reason || "Routing blocked.";
   if (exact && p.model && p.model !== d.model) return "The preview did not select the requested model.";

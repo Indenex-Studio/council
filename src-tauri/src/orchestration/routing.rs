@@ -417,7 +417,16 @@ pub(super) fn select(
         }
     }
     input["scopes"]["task"] = hard.clone();
-    let (models, usage) = evidence(store, provider, account, cloud)?;
+    let (mut models, usage) = evidence(store, provider, account, cloud)?;
+    // An explicit `[1m]` request whose base ID is denied, paid or unavailable is refused by name.
+    if let Some(m) = hard["model"].as_str() {
+        guard_base(store, account, kind, m, &denied_ids)
+            .map_err(|e| anyhow::anyhow!("Routing blocked: {e} (base model of {m})"))?;
+    }
+    // Automatic routing never ranks such a variant: the next eligible model takes its place.
+    models.retain(|m| {
+        m["id"].as_str().is_none_or(|id| guard_base(store, account, kind, id, &denied_ids).is_ok())
+    });
     input["models"] = Value::Array(models);
     input["usage"] = Value::Array(usage);
     input["now_ms"] = json!(crate::store::now_ms());
