@@ -32,13 +32,9 @@ impl Lost {
 /// diagnosis.
 pub(super) struct Echo(std::collections::BTreeSet<String>);
 
-fn words(s: &str) -> impl Iterator<Item = String> + '_ {
-    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase)
-}
-
 impl Echo {
     pub(super) fn new(prompt: &str) -> Self {
-        Self(words(prompt).collect())
+        Self(prompt.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect())
     }
 
     // A word of the prompt, or the start of one where an echo was cut off.
@@ -46,29 +42,85 @@ impl Echo {
         self.0.range::<str, _>((std::ops::Bound::Included(word), std::ops::Bound::Unbounded)).next().is_some_and(|w| w.starts_with(word))
     }
 
-    /// What the launcher printed, without anything the prompt could account for.
+    /// What the launcher printed, reduced to the plain prose of a diagnostic
+    /// that the prompt cannot account for.
     pub(super) fn diagnostic(&self, text: &str) -> Diagnostic {
-        Diagnostic(words(text).map(|w| (!self.holds(&w)).then_some(w)).collect())
+        Diagnostic(text.lines().map(|line| self.line(line)).collect())
+    }
+
+    fn line(&self, line: &str) -> Line {
+        const QUOTES: [char; 3] = ['\'', '"', '`'];
+        let raw: Vec<&str> = line.split_whitespace().collect();
+        let mut quote = None;
+        let words: Vec<Option<String>> = raw.iter().map(|raw| {
+            // Quoted text is a value the launcher repeats, not its own statement.
+            let open = raw.trim_start_matches(['(', '[']);
+            let opened = quote.is_none() && open.starts_with(QUOTES);
+            if opened { quote = open.chars().next(); }
+            let quoted = quote.is_some();
+            let close = raw.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
+            if quote.is_some_and(|q| close.ends_with(q) && !(opened && open.len() == 1)) { quote = None; }
+            if quoted { return None; }
+            // Plain prose only: one run of letters or of digits. A path, a file
+            // name, an identifier, a `key=value` or a token is none of these.
+            let word = raw.trim_matches(['(', ')', '[', ']', '.', ',', ';', ':', '!', '?']).to_lowercase();
+            let prose = !word.is_empty() && (word.chars().all(char::is_alphabetic) || word.bytes().all(|b| b.is_ascii_digit()));
+            let own = if prose { !self.holds(&word) } else { word == "rate-limited" && !self.holds("rate") && !self.holds("limited") };
+            own.then_some(word)
+        }).collect();
+        // A stated limit has exactly one of two shapes: `(limit N)`, or
+        // `limit N` / `limit: N` ending the line. N is 1 to 9999 as written.
+        let number = |raw: &str| (raw.len() <= 4 && !raw.starts_with('0') && !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| raw.parse::<u32>().ok()).flatten();
+        let limit = (0..raw.len().saturating_sub(1)).find_map(|i| {
+            if words[i].is_none() || words[i + 1].is_none() { return None; }
+            let (name, value) = (raw[i].to_ascii_lowercase(), raw[i + 1]);
+            if name == "(limit" {
+                number(value.trim_end_matches(['.', ',', ';']).strip_suffix(')')?)
+            } else if (name == "limit" || name == "limit:") && i + 2 == raw.len() {
+                number(value.strip_suffix('.').unwrap_or(value))
+            } else {
+                None
+            }
+        });
+        Line { words, limit }
     }
 }
 
-/// The launcher's own words, in order. None stands where a possible echo
-/// was, so its neighbours never join into a phrase. Whole words are matched,
-/// never parts of them, and every word of a phrase must be the launcher's
-/// own. A prompt that uses the same words therefore costs the specific
-/// description, and never produces a wrong one. Nothing kept here leaves
-/// this type: callers get fixed descriptions and one validated number.
-pub(super) struct Diagnostic(Vec<Option<String>>);
+struct Line {
+    /// None stands where something was that is not the launcher's own plain
+    /// prose, so its neighbours never join into a phrase.
+    words: Vec<Option<String>>,
+    limit: Option<u32>,
+}
 
-impl Diagnostic {
+impl Line {
     // A trailing `*` accepts any ending of that word.
     fn has(&self, phrases: &[&[&str]]) -> bool {
-        phrases.iter().any(|phrase| self.0.windows(phrase.len()).any(|at| {
+        phrases.iter().any(|phrase| self.words.windows(phrase.len()).any(|at| {
             at.iter().zip(*phrase).all(|(word, want)| word.as_deref().is_some_and(|word| match want.strip_suffix('*') {
                 Some(stem) => word.starts_with(stem),
                 None => word == *want,
             }))
         }))
+    }
+}
+
+/// The launcher's own statements, line by line. Only the structure of a
+/// diagnostic is trusted: whole plain words in order, on one line. Paths,
+/// file names, quoted values, identifiers and anything the prompt contains
+/// are not words here, so `reconnect.json` or `limit-7341-x` says nothing.
+/// That can cost a specific description. It never produces a wrong one.
+/// Nothing kept here leaves this type: callers get fixed descriptions and
+/// one validated number.
+pub(super) struct Diagnostic(Vec<Line>);
+
+impl Diagnostic {
+    const CAPACITY: &'static [&'static [&'static str]] = &[&["usage", "limit"], &["rate", "limit*"], &["rate-limited"],
+        &["too", "many"], &["quota"]];
+
+    fn has(&self, phrases: &[&[&str]]) -> bool {
+        self.0.iter().any(|line| line.has(phrases))
     }
 
     /// The diagnostic itself names a lost stream. The same phrases as
@@ -82,21 +134,17 @@ impl Diagnostic {
     pub(super) fn said(&self) -> Option<&'static str> {
         if self.has(&[&["unauthorized"], &["log", "in"], &["login"], &["sign", "in"], &["forbidden"], &["permission", "denied"]]) {
             Some("Codex reported a sign-in or permission problem")
-        } else if self.has(&[&["usage", "limit"], &["rate", "limit*"], &["too", "many"], &["quota"]]) {
+        } else if self.has(Self::CAPACITY) {
             Some("Codex reported a usage or rate limit")
         } else {
             None
         }
     }
 
-    /// The limit a refusal states: the word "limit" directly followed by a
-    /// plain number from 1 to 9999. Anything else is not a limit value.
+    /// The limit a refusal states, only from a line that is itself a
+    /// capacity diagnostic and states it in one of the two exact shapes.
     pub(super) fn limit(&self) -> Option<u32> {
-        self.0.windows(2).find_map(|w| match (w[0].as_deref(), w[1].as_deref()) {
-            (Some("limit"), Some(n)) if n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()) =>
-                n.parse().ok().filter(|n| (1..=9999).contains(n)),
-            _ => None,
-        })
+        self.0.iter().filter(|line| line.has(Self::CAPACITY)).find_map(|line| line.limit)
     }
 }
 
@@ -161,9 +209,21 @@ impl Tracker {
 /// so a later consequence in the same stream cannot rewrite them. Nothing
 /// else on the monitor changes: progress, activity and bindings stay as seen.
 pub(super) fn record(monitor: &mut CloudMonitor, lost: Lost, turn: &str, item: Option<&str>, task: Option<&str>) {
-    if monitor.disconnect.as_ref().is_some_and(|d| d.turn.as_deref() == Some(turn)) { return; }
+    if monitor.disconnect.as_ref().is_some_and(|d| d.turn.as_deref() == Some(turn)) {
+        if let Some(task) = task { bind_task(monitor, turn, task); }
+        return;
+    }
     monitor.disconnect = Some(CloudDisconnect::new(lost.cause, lost.at, Some(turn), item, task,
         lost.last_progress, lost.exit_code));
+}
+
+/// A stream can be lost before its receipt and still deliver the receipt
+/// afterwards. Once that receipt has pinned the task for this same turn, the
+/// record of that turn learns it. Nothing else changes: not the cause, not
+/// its time, not whether its notice was written. A record of another turn,
+/// or one that already names a task, is never touched.
+pub(super) fn bind_task(monitor: &mut CloudMonitor, turn: &str, task: &str) -> bool {
+    monitor.disconnect.as_mut().filter(|d| d.turn.as_deref() == Some(turn)).is_some_and(|d| d.bind_task(task))
 }
 
 /// The timeline reference of a record's one notice. The same record always

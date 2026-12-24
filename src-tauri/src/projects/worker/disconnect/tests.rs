@@ -423,12 +423,39 @@ fn only_the_launchers_own_words_are_classified_and_none_of_them_is_kept() {
         ("request timed out", (None, true, None)),
         ("error: failed to read /home/fixture/x", (None, false, None)),
         ("", (None, false, None)),
-        // Whole words only, and only a plain number directly after the word.
+        ("Error: too many requests (limit 30) for this account", (LIMIT, false, Some(30))),
+        ("Error: too many requests.\nlimit 9999.", (LIMIT, false, None)),
+        // Whole words only.
         ("the logic inside prevents a streamlined outcome", (None, false, None)),
+        // A limit only in one of two exact shapes, in the capacity diagnostic's own line (T518).
+        ("Error: too many requests, token limit-7341-private", (LIMIT, false, None)),
+        ("Error: too many requests limit-7341", (LIMIT, false, None)),
+        ("Error: too many requests limit=7341", (LIMIT, false, None)),
+        ("Error: too many requests limit:7341", (LIMIT, false, None)),
+        ("Error: too many requests limit 7341 private", (LIMIT, false, None)),
+        ("Error: too many requests limit 7341-private", (LIMIT, false, None)),
+        ("Error: too many requests 'limit 7341'", (LIMIT, false, None)),
+        ("Error: too many requests (limit 7341-private)", (LIMIT, false, None)),
+        ("Error: too many requests (limit 7341 private)", (LIMIT, false, None)),
+        ("Error: too many requests /tmp/limit 7341", (LIMIT, false, None)),
         ("rate limit: limit 30000", (LIMIT, false, None)),
         ("rate limit: limit 0", (LIMIT, false, None)),
+        ("rate limit: limit 030", (LIMIT, false, None)),
         ("rate limit: limit of 30", (LIMIT, false, None)),
         ("rate limit: limit 3x", (LIMIT, false, None)),
+        ("rate limit: limit 3.5", (LIMIT, false, None)),
+        ("rate limit: limit -3", (LIMIT, false, None)),
+        // A number beside a diagnostic that is not about capacity is not a limit.
+        ("error: unauthorized (limit 30)", (SIGN_IN, false, None)),
+        ("note: (limit 30)\nError: too many requests", (LIMIT, false, None)),
+        // Paths, file names, identifiers, key=value and quoted values are not statements (T518).
+        ("error: unauthorized: cannot read /home/fixture/.codex/settings.json", (SIGN_IN, false, None)),
+        ("error: unauthorized: cannot read /home/fixture/.codex/reconnect.json", (SIGN_IN, false, None)),
+        ("error: unauthorized: reconnect.json reconnect_state reconnect-token mode=reconnect C:\\reconnect ~/reconnect", (SIGN_IN, false, None)),
+        ("error: unauthorized: see 'reconnect' or \"stream ended\" or `timed out`", (SIGN_IN, false, None)),
+        ("error: cannot read /etc/unauthorized.d/login.conf (quota.json)", (None, false, None)),
+        ("error: 'unauthorized", (None, false, None)),
+        ("stream\nended", (None, false, None)),
     ] {
         assert_eq!(read(stderr, "Build the thing"), expected, "{stderr}");
     }
@@ -612,4 +639,103 @@ async fn failed_notice_writes_leave_exactly_one_notice_after_restart() {
     let record = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
     assert_eq!(f.notices()[0].data, Some(json!({"disconnect": record})));
     assert_eq!(f.notices()[0].ref_, Some(notice_ref(&record)));
+}
+
+#[tokio::test]
+async fn a_file_name_or_token_in_the_diagnostic_decides_neither_cause_nor_limit() {
+    // T518: settings.json or reconnect.json, the same unauthorized launch.
+    for name in ["settings", "reconnect"] {
+        let prompt = format!("d498-authfile-{name}");
+        let f = Fixture::new();
+        f.monitor(Some(&prompt)).await;
+        f.delivered(&prompt, "cloud_uncertain").await;
+        f.until("noticed", Fixture::noticed).await;
+        let d = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+        assert_eq!((d.cause, d.exit_code), (Cause::LauncherExit, Some(1)), "{name}");
+        assert_eq!(f.notices()[0].text, notice(Some(&d)));
+        assert!(f.notices()[0].text.contains("launcher exited with code 1"), "{name}");
+        f.stop().await;
+    }
+    // The same for the first turn of a new task.
+    for name in ["settings", "reconnect"] {
+        let f = Fixture::with_task(false);
+        f.start(Some(&format!("d498-authfile-{name}")), true).await;
+        f.until("noticed", Fixture::noticed).await;
+        assert_eq!(f.thread().cloud_monitor.unwrap().disconnect.unwrap().cause, Cause::LauncherExit, "{name}");
+        f.stop().await;
+    }
+
+    // T518: limit-7341-private is a token, not a stated limit. The refusal stays, the number goes.
+    let f = Fixture::with_task(false);
+    f.start(Some("d498-limit-token"), true).await;
+    f.until("failed", |f| f.thread().status == "failed").await;
+    f.until("unregistered", |f| f.st.workers.try_lock().is_ok_and(|w| !w.contains_key(&f.id))).await;
+    let error = f.thread().error.unwrap();
+    let fixed = "Codex did not accept the cloud task: Codex reported a capacity or rate limit. Nothing was created in Codex. New cloud tasks on this account wait ";
+    assert!(error.starts_with(fixed), "{error}");
+    assert!(!f.exposed().contains("7341"), "{error}");
+}
+
+#[tokio::test]
+async fn a_loss_before_the_receipt_learns_the_task_the_same_turn_then_pins() {
+    // T518: follow-up turns already know their task. A new task does not, until its receipt.
+    for prompt in ["d498-early-loss", "d498-early-loss-then-end"] {
+        let f = Fixture::with_task(false);
+        f.start(Some(prompt), true).await;
+        f.until("loss before the receipt", |f| f.thread().cloud_monitor.is_some_and(|m| m.disconnect.is_some_and(|d| d.noticed))).await;
+        let early = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+        assert_eq!((early.cause, early.task.clone()), (Cause::StreamError, None), "{prompt}");
+        assert_eq!(f.thread().session_id, None, "{prompt}");
+        f.until("task bound", |f| f.thread().cloud_monitor.is_some_and(|m| m.disconnect.is_some_and(|d| d.task.is_some()))).await;
+        let t = f.thread();
+        let bound = t.cloud_monitor.clone().unwrap().disconnect.unwrap();
+        assert_eq!(t.session_id.as_deref(), Some("cloud-thread-1"), "{prompt}");
+        // Only the task changed: the same cause, first time, turn and notice.
+        assert_eq!(bound, crate::store::CloudDisconnect { task: t.session_id.clone(), ..early.clone() }, "{prompt}");
+        if prompt.ends_with("-then-end") {
+            f.until("stream ended", |f| f.thread().cloud_monitor.is_some_and(|m| m.state == "unknown" && m.receipt_turn.is_some())).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // It survives a stop and a restart of the monitor, with still one notice.
+        for _ in 0..2 {
+            f.stop().await;
+            assert_eq!(f.thread().cloud_monitor.unwrap().disconnect, Some(bound.clone()), "{prompt}");
+            f.monitor(None).await;
+            f.until("restored", |f| f.thread().status == "working").await;
+        }
+        assert_eq!(json!(f.thread())["cloud_monitor"]["disconnect"]["task"], "cloud-thread-1", "{prompt}");
+        assert_eq!(f.notices().len(), 1, "{prompt}");
+        assert_eq!(f.notices()[0].ref_, Some(notice_ref(&bound)), "{prompt}");
+        f.assert_redacted(prompt);
+        f.stop().await;
+    }
+}
+
+#[test]
+fn only_a_same_turn_record_without_a_task_is_bound() {
+    let lost = Lost::new(Cause::StreamError, 50, Some(40));
+    let mut m = CloudMonitor::default();
+    assert!(!bind_task(&mut m, "turn-1", "task-1"), "nothing to bind");
+    record(&mut m, lost, "turn-1", Some("item-1"), None);
+    m.disconnect.as_mut().unwrap().noticed = true;
+    let first = m.disconnect.clone().unwrap();
+    // Another turn, or a malformed ID, proves nothing.
+    assert!(!bind_task(&mut m, "turn-2", "task-2"));
+    assert!(!bind_task(&mut m, "turn-1", "../task"));
+    assert!(!bind_task(&mut m, "turn-1", ""));
+    assert_eq!(m.disconnect, Some(first.clone()));
+    assert!(bind_task(&mut m, "turn-1", "task-1"));
+    let bound = m.disconnect.clone().unwrap();
+    assert_eq!(bound, CloudDisconnect { task: Some("task-1".into()), ..first });
+    assert_eq!(notice_ref(&bound), "disconnect-turn-1-50");
+    // A named task is never replaced, also not through a later detach of the same turn.
+    assert!(!bind_task(&mut m, "turn-1", "task-9"));
+    record(&mut m, Lost::new(Cause::LauncherExit, 90, None), "turn-1", None, Some("task-9"));
+    assert_eq!(m.disconnect, Some(bound));
+    // A later detach of the same turn binds as well, and changes nothing else.
+    let mut m = CloudMonitor::default();
+    record(&mut m, lost, "turn-1", None, None);
+    record(&mut m, Lost::new(Cause::LauncherExit, 90, None), "turn-1", None, Some("task-1"));
+    let d = m.disconnect.unwrap();
+    assert_eq!((d.cause, d.at, d.task.as_deref()), (Cause::StreamError, 50, Some("task-1")));
 }

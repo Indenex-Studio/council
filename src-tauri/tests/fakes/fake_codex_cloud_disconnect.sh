@@ -100,6 +100,22 @@ case "$msg" in
     sleep 0.4
     progress
     exit 0;;
+  d498-authfile-*)
+    # T518: an unauthorized launch. Only the name of a file in the diagnostic differs between runs.
+    bound
+    echo "error: unauthorized: cannot read /home/fixture/.codex/${msg#d498-authfile-}.json (${msg#d498-authfile-}.json), see '${msg#d498-authfile-}' or timed-out.log" >&2
+    exit 1;;
+  d498-limit-token*)
+    # T518: a refusal whose only number sits inside an opaque token.
+    echo "Error: too many concurrent cloud tasks for this account, token limit-7341-private limit=7341 limit:7341 'limit 7341' limit 7341 private" >&2
+    exit 1;;
+  d498-early-loss*)
+    # T518: the CLI reports the loss before its receipt, then delivers the receipt.
+    printf '%s\n' '{"type":"error","message":"stream disconnected: '"$secret"'"}'
+    sleep 0.4
+    bound
+    case "$msg" in *-then-end) exit 1;; esac
+    exec sleep 30;;
   d498-hold)
     bound; progress
     exec sleep 30;;

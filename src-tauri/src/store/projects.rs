@@ -186,6 +186,14 @@ impl CloudDisconnect {
         }.clean()
     }
 
+    /// Only fills a missing task, and only with a well-formed ID. The caller
+    /// proves that the ID was pinned for this record's own turn.
+    pub(crate) fn bind_task(&mut self, task: &str) -> bool {
+        if self.task.is_some() || !valid_codex_id(task) { return false; }
+        self.task = Some(task.to_owned());
+        true
+    }
+
     // IDs are opaque tokens. Anything else is dropped, on write and on read.
     fn clean(mut self) -> Self {
         for id in [&mut self.turn, &mut self.item, &mut self.task] {

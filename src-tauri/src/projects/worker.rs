@@ -2015,6 +2015,13 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         ctx.st.store.pin_codex_receipt(&ctx.thread_id, ctx.generation,
                             &ctx.account_id, ctx.cloud_env.as_deref(), id)?;
                         ctx.codex_thread.get_or_insert_with(|| id.to_owned());
+                        // The store has just pinned this ID for this stream. A loss
+                        // recorded earlier in the same turn now belongs to that task.
+                        if let Some(task) = ctx.codex_thread.as_deref() {
+                            if disconnect::bind_task(monitor, &ctx.stream_turn, task) {
+                                publish(ctx, monitor)?;
+                            }
+                        }
                     }
                     if done || failure.is_some() { continue; }
                     if kind == "error" || kind == "turn.failed" {
