@@ -77,8 +77,8 @@ case "$msg" in
     exit 0;;
   d498-nolaunch*)
     # A new task that never returns an ID. The diagnostic names a private path and echoes the brief.
-    echo "error: failed to read /home/fixture/private/notes.txt for prompt '$msg' ~/fixture-home C:\\fixture\\dir" >&2
     echo "error: unauthorized, log in again at /home/fixture/.codex" >&2
+    echo "error: failed to read /home/fixture/private/notes.txt for prompt '$msg' ~/fixture-home C:\\fixture\\dir" >&2
     exit 2;;
   d498-refused*)
     echo "Error: too many concurrent cloud tasks for this account (limit 30) in /home/fixture/private while sending '$msg'" >&2
@@ -128,6 +128,14 @@ case "$msg" in
   d498-plain-cap*)
     # Positive control: the same refusal, stating its limit in plain words.
     echo 'Error: too many requests (limit 30) token="private (limit 7341) value"' >&2
+    exit 1;;
+  d498-payload-bound*)
+    # T522: the test writes the exact bytes of the diagnostic, line breaks included.
+    bound
+    cat stderr-payload >&2
+    exit 1;;
+  d498-payload-new*)
+    cat stderr-payload >&2
     exit 1;;
   d498-hold)
     bound; progress

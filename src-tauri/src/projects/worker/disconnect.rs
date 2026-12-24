@@ -45,48 +45,33 @@ impl Echo {
     /// What the launcher printed, reduced to the plain prose of a diagnostic
     /// that the prompt cannot account for.
     pub(super) fn diagnostic(&self, text: &str) -> Diagnostic {
-        Diagnostic(text.lines().map(|line| self.line(line)).collect())
+        Diagnostic(Self::before_values(text).split(['\n', '\r']).map(|line| self.line(line)).collect())
     }
 
-    /// Stands for every character of a quoted span, spaces included.
-    const QUOTED: char = '\u{1}';
-
-    /// Blank out quoted spans wherever they start: at a word, after `key=`,
-    /// inside brackets. A quoted span is a value the launcher repeats, never
-    /// its own statement. Inside a span a backslash escapes the next
-    /// character. A span that never closes runs to the end of the line. An
-    /// apostrophe directly after a letter or digit is part of a word.
-    fn unquoted(line: &str) -> String {
-        let mut out = String::with_capacity(line.len());
-        let (mut quote, mut escaped, mut before) = (None, false, ' ');
-        for c in line.chars() {
-            match quote {
-                Some(_) if escaped => escaped = false,
-                Some(_) if c == '\\' => escaped = true,
-                Some(q) if c == q => quote = None,
-                Some(_) => {}
-                None if matches!(c, '"' | '`') || (c == '\'' && !before.is_alphanumeric()) => quote = Some(c),
-                None => {
-                    out.push(c);
-                    before = c;
-                    continue;
-                }
-            }
-            out.push(Self::QUOTED);
+    /// The part of a diagnostic before its first value. A value is anything
+    /// that is not the launcher's own statement and has no end that can be
+    /// trusted: a quoted span (it may contain escapes, run over several
+    /// lines, or never close), a path, a `key=value`. Where the first one
+    /// starts, reading stops for the whole diagnostic, not for the line, so
+    /// no rule about quotes, escapes or line breaks is needed and none can
+    /// be got wrong. An apostrophe directly after a letter or digit belongs
+    /// to its word and is not a quote.
+    fn before_values(text: &str) -> &str {
+        let mut before = ' ';
+        let value = text.char_indices().find(|&(_, c)| {
+            let starts = matches!(c, '"' | '`' | '=' | '/' | '\\') || (c == '\'' && !before.is_alphanumeric());
             before = c;
-        }
-        out
+            starts
+        });
+        let Some((at, _)) = value else { return text };
+        // The word the value starts in goes with it: `key=`, `path:"`, `(".
+        let word = text[..at].rfind(char::is_whitespace).map_or(0, |space| space + 1);
+        &text[..word]
     }
 
     fn line(&self, line: &str) -> Line {
-        let line = Self::unquoted(line);
         let raw: Vec<&str> = line.split_whitespace().collect();
-        // Where an unquoted value starts, nobody can say where it ends: a path
-        // or a `key=value` may run on with spaces. The rest of the line is not read.
-        let mut value = false;
         let words: Vec<Option<String>> = raw.iter().map(|raw| {
-            value |= raw.contains(['=', '/', '\\', Self::QUOTED]);
-            if value { return None; }
             // Plain prose only: one run of letters or of digits. A path, a file
             // name, an identifier, a `key=value` or a token is none of these.
             let word = raw.trim_matches(['(', ')', '[', ']', '.', ',', ';', ':', '!', '?']).to_lowercase();
@@ -132,15 +117,15 @@ impl Line {
     }
 }
 
-/// The launcher's own statements, line by line. Only the structure of a
-/// diagnostic is trusted: whole plain words in order, on one line, before
-/// any value. Quoted spans, paths, `key=value` pairs and everything after
-/// them, file names, identifiers and anything the prompt contains are not
-/// words here, so `reconnect.json`, `limit-7341-x` or
-/// `token="x (limit 7341) y"` says nothing.
-/// That can cost a specific description. It never produces a wrong one.
-/// Nothing kept here leaves this type: callers get fixed descriptions and
-/// one validated number.
+/// The launcher's own statements, line by line, up to its first value. Only
+/// the structure of a diagnostic is trusted: whole plain words in order, on
+/// one line. Quoted spans, paths and `key=value` pairs end the reading
+/// altogether. File names, identifiers and anything the prompt contains are
+/// not words. So `reconnect.json`, `limit-7341-x`, `token="x (limit 7341) y"`
+/// or a quoted value that continues on the next line says nothing, whatever
+/// it holds. That can cost a specific description. It never produces a wrong
+/// one. Nothing kept here leaves this type: callers get fixed descriptions
+/// and one validated number.
 pub(super) struct Diagnostic(Vec<Line>);
 
 impl Diagnostic {

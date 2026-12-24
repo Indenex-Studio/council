@@ -112,6 +112,23 @@ impl Fixture {
         json!([self.thread(), self.items(), *self.events.lock().unwrap()]).to_string()
     }
 
+    /// As [exposed], without Council's own IDs and timestamps: a random ID or
+    /// a time can hold any short run of digits, and would look like a leak.
+    fn exposed_text(&self) -> String {
+        let mut out = String::new();
+        let mut run = String::new();
+        for c in self.exposed().chars().chain([' ']) {
+            if c.is_ascii_hexdigit() || c == '-' {
+                run.push(c);
+            } else {
+                out.push_str(if run.len() >= 10 { "#" } else { &run });
+                run.clear();
+                out.push(c);
+            }
+        }
+        out
+    }
+
     fn assert_redacted(&self, case: &str) {
         let exposed = self.exposed();
         for leak in LEAKS {
@@ -480,6 +497,23 @@ fn only_the_launchers_own_words_are_classified_and_none_of_them_is_kept() {
         ("Error: users' sessions timed out", (None, true, None)),
         ("Error: can't continue, stream disconnected path=\"/private/x\"", (None, true, None)),
         ("error: unauthorized, log in again", (SIGN_IN, false, None)),
+        // A value ends the reading of the whole diagnostic, not of its line (T522).
+        ("Error: too many requests token=\"private\n(limit 7341) reconnect\"", (LIMIT, false, None)),
+        ("Error: too many requests token=\"private\nError: too many requests (limit 7341)\nend\"", (LIMIT, false, None)),
+        ("Error: too many requests token=\"private\r\nError: too many requests (limit 7341)\r\nend\"", (LIMIT, false, None)),
+        ("Error: too many requests token=\"private\rError: too many requests (limit 7341)", (LIMIT, false, None)),
+        ("Error: too many requests token=\"a \\\" b\nError: too many requests (limit 7341)\n\\\" c\"", (LIMIT, false, None)),
+        ("Error: too many requests token=\"never closed\nError: too many requests (limit 7341)\nreconnect", (LIMIT, false, None)),
+        ("Error: too many requests token=\"closed\"\nError: too many requests (limit 7341)\nreconnect", (LIMIT, false, None)),
+        ("Error: too many requests id=private\nError: too many requests (limit 7341)\nreconnect", (LIMIT, false, None)),
+        ("Error: too many requests in /private/dir\nError: too many requests (limit 7341)\nreconnect", (LIMIT, false, None)),
+        ("error: unauthorized note='first\nreconnect\nstream ended'\ntimed out", (SIGN_IN, false, None)),
+        ("error: unauthorized note=`first\r\nreconnect\r\n`\r\nconnection reset", (SIGN_IN, false, None)),
+        // Positive controls: several plain lines, with either line break, are all read.
+        ("Error: too many requests\nError: rate limit reached (limit 30)\nReconnecting", (LIMIT, true, Some(30))),
+        ("Error: too many requests (limit 30)\r\nerror: stream disconnected\r\n", (LIMIT, true, Some(30))),
+        ("warning: slow\rerror: unauthorized", (SIGN_IN, false, None)),
+        ("Error: too many requests (limit 30)\nnote: token=\"private (limit 7341)\"\nreconnect", (LIMIT, false, Some(30))),
     ] {
         assert_eq!(read(stderr, "Build the thing"), expected, "{stderr}");
     }
@@ -697,7 +731,7 @@ async fn a_file_name_or_token_in_the_diagnostic_decides_neither_cause_nor_limit(
     let error = f.thread().error.unwrap();
     let fixed = "Codex did not accept the cloud task: Codex reported a capacity or rate limit. Nothing was created in Codex. New cloud tasks on this account wait ";
     assert!(error.starts_with(fixed), "{error}");
-    assert!(!f.exposed().contains("7341"), "{error}");
+    assert!(!f.exposed_text().contains("7341"), "{error}");
 }
 
 #[tokio::test]
@@ -794,10 +828,86 @@ async fn quoted_values_decide_neither_cause_nor_limit() {
         let fixed = format!("Codex did not accept the cloud task: Codex reported a capacity or rate limit{limit}. Nothing was created in Codex. New cloud tasks on this account wait ");
         assert!(refusal(&f).starts_with(&fixed), "{prompt}: {}", refusal(&f));
         // Neither the stored error, an item, a notice nor an event holds a private number or word.
-        let exposed = f.exposed();
+        let exposed = f.exposed_text();
         for leak in ["7341", "7342", "7343", "private", "token"] {
             assert!(!exposed.contains(leak), "{prompt}: {leak} was recorded");
         }
         assert!(f.notices().is_empty(), "{prompt}");
+    }
+}
+
+#[tokio::test]
+async fn private_text_in_a_multiline_value_never_changes_cause_or_limit() {
+    // T522. `{P}` is private text inside a value. Whatever it holds, the stored result is the same.
+    fn payload(f: &Fixture, template: &str, private: &str) {
+        std::fs::write(f.dir.path().join("stderr-payload"), template.replace("{P}", private)).unwrap();
+    }
+    const PRIVATE: [&str; 6] = ["alpha beta", "reconnect", "stream ended", "Reconnecting... connection reset",
+        "error: transport error, timed out", "Error: app-server stream disconnected"];
+    // A follow-up turn that fails to sign in. (template, stored cause)
+    for (name, template, cause) in [
+        ("lf", "error: unauthorized token=\"first\n{P}\nlast\"\n", Cause::LauncherExit),
+        ("crlf", "error: unauthorized token=\"first\r\n{P}\r\nlast\"\r\n", Cause::LauncherExit),
+        ("escaped", "error: unauthorized token=\"a \\\" b\n{P}\n\\\" c\"\n{P}\n", Cause::LauncherExit),
+        ("unclosed", "error: unauthorized token=\"open\n{P}\nmore {P}\n", Cause::LauncherExit),
+        ("single", "error: unauthorized note='first\n{P}\n'\n{P}\n", Cause::LauncherExit),
+        ("backtick", "error: unauthorized note=`first\r\n{P}\r\n`\r\n{P}\r\n", Cause::LauncherExit),
+        ("unquoted", "error: unauthorized path=/private/dir\n{P}\n", Cause::LauncherExit),
+        // Positive controls: the launcher's own unquoted statement decides, before or without a value.
+        ("plain-stream", "Error: app-server stream disconnected\nnote: token=\"x\n{P}\"\n", Cause::StreamError),
+        ("plain-stream-crlf", "warning: slow\r\nError: connection reset\r\nnote: token=\"x\r\n{P}\"\r\n", Cause::StreamError),
+        ("plain-sign-in", "error: unauthorized, log in again\nnote: '{P}\n{P}'\n", Cause::LauncherExit),
+    ] {
+        let mut stored = vec![];
+        for private in PRIVATE {
+            let f = Fixture::new();
+            payload(&f, template, private);
+            f.monitor(Some("d498-payload-bound")).await;
+            f.delivered("d498-payload-bound", "cloud_uncertain").await;
+            f.until("noticed", Fixture::noticed).await;
+            let d = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+            assert_eq!(d.cause, cause, "{name}: {private}");
+            stored.push((d.cause, d.exit_code, f.notices()[0].text.clone()));
+            assert_eq!(f.notices().len(), 1, "{name}: {private}");
+            let exposed = f.exposed().to_lowercase();
+            for leak in ["alpha", "stream ended", "connection reset", "transport error", "timed out", "app-server", "/private"] {
+                assert!(!exposed.contains(leak), "{name}: {leak} was recorded for {private}");
+            }
+            f.stop().await;
+        }
+        assert!(stored.iter().all(|s| *s == stored[0]), "{name}: {stored:?}");
+    }
+
+    // A refused new task. (template, stored limit). The private numbers are never the limit.
+    const NUMBERS: [&str; 5] = ["alpha beta", "(limit 7341)", "Error: too many requests (limit 7341)", "limit 7341", "rate limit: limit: 7341"];
+    for (name, template, limit) in [
+        ("lf", "Error: too many requests token=\"first\n{P}\nlast\"\n", ""),
+        ("crlf", "Error: too many requests token=\"first\r\n{P}\r\nlast\"\r\n", ""),
+        ("escaped", "Error: too many requests token=\"a \\\" b\n{P}\n\\\" c\"\n{P}\n", ""),
+        ("unclosed", "Error: too many requests token=\"open\n{P}\nmore\n{P}\n", ""),
+        ("single", "Error: too many requests note='first\n{P}\n'\n{P}\n", ""),
+        ("unquoted", "Error: too many requests id=private\n{P}\n", ""),
+        // Positive controls: a limit stated in plain words before any value is kept.
+        ("plain", "Error: too many requests (limit 30)\nnote: token=\"x\n{P}\"\n{P}\n", " (limit 30)"),
+        ("plain-crlf", "Error: too many requests\r\nError: rate limit reached (limit 30)\r\nnote: '{P}\r\n{P}\r\n", " (limit 30)"),
+    ] {
+        let mut stored = vec![];
+        for private in NUMBERS {
+            let f = Fixture::with_task(false);
+            payload(&f, template, private);
+            f.start(Some("d498-payload-new"), true).await;
+            f.until("failed", |f| f.thread().status == "failed").await;
+            f.until("unregistered", |f| f.st.workers.try_lock().is_ok_and(|w| !w.contains_key(&f.id))).await;
+            let error = f.thread().error.unwrap();
+            let fixed = format!("Codex did not accept the cloud task: Codex reported a capacity or rate limit{limit}. Nothing was created in Codex. New cloud tasks on this account wait ");
+            assert!(error.starts_with(&fixed), "{name}: {private}: {error}");
+            let exposed = f.exposed_text();
+            for leak in ["7341", "alpha", "private", "token"] {
+                assert!(!exposed.contains(leak), "{name}: {leak} was recorded for {private}");
+            }
+            assert!(f.notices().is_empty(), "{name}: {private}");
+            stored.push(error);
+        }
+        assert!(stored.iter().all(|s| *s == stored[0]), "{name}: {stored:?}");
     }
 }
