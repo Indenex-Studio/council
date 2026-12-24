@@ -182,13 +182,12 @@ pub(crate) fn guard_reported(
 ) -> Result<()> {
     let base = context_base(kind, model);
     for layer in routing::layers_on(c, kind.as_str(), project, Some(agent), None)? {
-        // Every allow-list that applies must name the reported ID itself, as routing requires.
+        // Every allow-list that applies must name the reported ID exactly, as routing requires
+        // (policy::qualify). The layer already reads a generic `opus` entry as the exact ID too.
+        // An entry in another letter case admits nothing here, as it admits nothing there.
         if let Some(allowed) = layer.get("allowed") {
             let allowed = allowed.as_array().context("Expected model list")?;
-            ensure!(
-                allowed.iter().filter_map(Value::as_str).any(|id| id.eq_ignore_ascii_case(model)),
-                "Model not allowed"
-            );
+            ensure!(allowed.iter().any(|id| id.as_str() == Some(model)), "Model not allowed");
         }
         for id in layer["denied"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             ensure!(

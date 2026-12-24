@@ -907,3 +907,86 @@ fn a_reported_variant_must_be_on_every_applicable_allow_list() {
     assert!(events::observe(&st.store, &old.id, g, &init(OPUS)).unwrap_err().to_string().contains("Model not allowed"));
     events::observe(&st.store, &old.id, g, &init("claude-opus-5-5")).unwrap();
 }
+
+/// T515: an allow-list admits a reported ID exactly when it admits a direct selection of that
+/// ID: exact matching, after a generic `opus` entry has been read as the exact ID.
+#[test]
+fn allow_list_membership_is_the_same_for_a_direct_selection_and_a_report() {
+    let wide = format!("{OPUS}[1m]");
+    // (entry, admits the base, admits the variant)
+    let entries: [(&str, bool, bool); 12] = [
+        ("claude-opus-5-6", true, false),
+        ("claude-opus-5-6[1m]", false, true),
+        ("opus", true, false),
+        ("OPUS", true, false),
+        ("Opus", true, false),
+        ("opus[1m]", false, true),
+        ("Opus[1M]", false, true),
+        ("OPUS[1M]", false, true),
+        // A mixed-case exact ID is not that ID, for a selection or for a report.
+        ("CLAUDE-OPUS-5-6[1M]", false, false),
+        ("claude-opus-5-6[1M]", false, false),
+        ("CLAUDE-OPUS-5-6", false, false),
+        ("Claude-Opus-5-6", false, false),
+    ];
+    for (entry, base, variant) in entries {
+        // Both substitution directions: the request is allowed by its canonical ID, and the
+        // entry under test is the only thing that could admit the other ID.
+        for (requested, reported, admitted) in [(OPUS, wide.as_str(), variant), (wide.as_str(), OPUS, base)] {
+            for scope in ["global", "provider", "project"] {
+                let (st, _, p, _, b) = fixture();
+                for id in [OPUS, wide.as_str()] {
+                    catalog_row(&st, &b, id, json!({}));
+                    fake_proof(&st, &b, id);
+                }
+                let mut key = match scope {
+                    "global" => json!({"scope":"global"}),
+                    "provider" => json!({"scope":"provider","provider":"claude"}),
+                    _ => json!({"scope":"project","project_id":p,"provider":"claude"}),
+                };
+                key["policy"] = json!({"allowed":[requested, entry]});
+                save(&st.store, &key).unwrap();
+                let case = format!("{scope} [{requested}, {entry}] -> {reported}");
+
+                let direct = projects::prepare_thread(&st, &request(&p, &b, Some(reported)), json!({}))
+                    .and_then(|t| launch(&st.store, &st.settings(), &b, Some(&p), Some(&t.id), t.model.as_deref(), None));
+                let t = projects::prepare_thread(&st, &request(&p, &b, Some(requested)), json!({})).unwrap();
+                let choice = launch(&st.store, &st.settings(), &b, Some(&p), Some(&t.id), t.model.as_deref(), None).unwrap();
+                assert_eq!(choice.model.as_deref(), Some(requested), "{case}");
+                let g = events::begin(&st.store, &t.id, Some(&p), &b, Some(t.generation), choice.model.as_deref(), None).unwrap();
+                let reported_outcome = events::observe(&st.store, &t.id, g, &json!({"type":"system","subtype":"init","model":reported}));
+
+                assert_eq!(direct.is_ok(), admitted, "direct selection, {case}: {:?}", direct.as_ref().err());
+                assert_eq!(reported_outcome.is_ok(), admitted, "report, {case}: {:?}", reported_outcome.as_ref().err());
+                if let Err(e) = &reported_outcome {
+                    assert!(e.to_string().contains("Model not allowed"), "{case}: {e}");
+                }
+                // The request reported exactly as requested is always accepted under its own entry.
+                let t = projects::prepare_thread(&st, &request(&p, &b, Some(requested)), json!({})).unwrap();
+                let g = events::begin(&st.store, &t.id, Some(&p), &b, Some(t.generation), Some(requested), None).unwrap();
+                events::observe(&st.store, &t.id, g, &json!({"type":"system","subtype":"init","model":requested})).unwrap();
+            }
+        }
+    }
+
+    // The other protections on a report are untouched by exact allow-list matching.
+    let (st, _, p, _, b) = fixture();
+    for id in [OPUS, wide.as_str()] {
+        catalog_row(&st, &b, id, json!({}));
+        fake_proof(&st, &b, id);
+    }
+    let report = |policy: Value, row: Value| {
+        save(&st.store, &json!({"scope":"provider","provider":"claude","policy":policy})).unwrap();
+        let t = st.store.create_thread(&p, "job", "task", "claude", &b.id, Some(OPUS), "read_only", "user").unwrap();
+        catalog_row(&st, &b, &wide, row);
+        let g = events::begin(&st.store, &t.id, Some(&p), &b, Some(t.generation), Some(OPUS), None).unwrap();
+        events::observe(&st.store, &t.id, g, &json!({"type":"system","subtype":"init","model":wide})).map_err(|e| e.to_string())
+    };
+    report(json!({"allowed":[OPUS, wide]}), json!({})).unwrap();
+    assert!(report(json!({"allowed":[OPUS, wide],"denied":[wide]}), json!({})).unwrap_err().contains("Model denied"));
+    assert!(report(json!({"allowed":[OPUS, wide],"denied":["CLAUDE-OPUS-5-6[1M]"]}), json!({})).unwrap_err().contains("Model denied"));
+    for flag in [json!({"paid":true}), json!({"requires_extra_usage":true}), json!({"account_available":false})] {
+        assert!(report(json!({"allowed":[OPUS, wide]}), flag).unwrap_err().contains("Model unavailable on this account"));
+    }
+    report(json!({"allowed":[OPUS, wide]}), json!({})).unwrap();
+}
