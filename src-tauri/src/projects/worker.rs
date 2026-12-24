@@ -1220,7 +1220,7 @@ enum CloudTurn {
     /// A new task's launcher exited without writing anything on stdout: Codex created nothing
     /// (it refused the task, typically at its concurrent-task limit). Safe to try again.
     /// Carries the limit the refusal stated, if it stated one as a plain number.
-    Refused(Option<u32>),
+    Refused(disconnect::Refusal),
 }
 
 impl CloudLaunch {
@@ -1480,20 +1480,20 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         let Some(result) = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await? else {
             break;
         };
-        if let CloudTurn::Refused(limit) = result {
+        if let CloudTurn::Refused(refusal) = result {
             // Nothing was created in Codex. The account cools down, and the queue's next pass puts
             // this worker back in the cloud queue (cloud_rescue) to launch again after it.
             let account = &launch.account.id;
             let others = super::cloud_capacity::running(&st, account).saturating_sub(1);
             let wait = super::cloud_capacity::refused(&st, account, others);
             // The log and the stored error quote nothing the launcher printed.
-            eprintln!("council: Codex refused a cloud task for thread {} (capacity or rate limit)", thread.number);
+            eprintln!("{}", refusal.log(thread.number));
             super::queue::recheck_after(st.clone(), sink.clone(), wait as u64 + 50);
             // No "task status unknown" notice: Codex created nothing, so there is nothing to check.
             monitor.detach(now_ms());
             publish(&ctx, &monitor)?;
             let mins = (wait + 59_999) / 60_000;
-            bail!(disconnect::refused(limit, mins));
+            bail!(disconnect::refused(refusal, mins));
         }
         if creating && ctx.codex_thread.is_some() {
             super::cloud_capacity::accepted(&st, &launch.account.id);
@@ -2194,7 +2194,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     // or usage error) stays an uncertain launch that may exist in Codex.
     if !resume && ctx.codex_thread.is_none() && !any_output && eof && exited
         && super::cloud_capacity::capacity_refusal(&err) {
-        return Ok(Some(CloudTurn::Refused(diagnostic.limit())));
+        // That routing is the queue's. What is said about it comes from the verified diagnostic alone.
+        return Ok(Some(CloudTurn::Refused(diagnostic.refusal())));
     }
     let explicit_rejection = if err.trim().is_empty() { busy } else {
         err.trim().lines().count() == 1 && rejected_busy(&err)

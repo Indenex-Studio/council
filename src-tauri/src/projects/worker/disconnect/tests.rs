@@ -427,7 +427,7 @@ fn only_recognized_statements_at_the_start_of_a_line_are_read() {
     const NOTHING: (Option<&str>, bool, Option<u32>) = (None, false, None);
     let read = |stderr: &str, prompt: &str| {
         let d = Echo::new(prompt).diagnostic(stderr);
-        (d.said(), d.stream_error(), d.limit())
+        (d.said(), d.stream_error(), match d.refusal() { Refusal::Reported(n) => n, Refusal::Unverified => None })
     };
     for (stderr, expected) in [
         // Approved forms: the statements this repository's fakes and Codex's known messages use.
@@ -659,9 +659,32 @@ fn only_recognized_statements_at_the_start_of_a_line_are_read() {
     assert_eq!(no_task_id(lost), "No cloud task ID received (the Codex launcher exited with code 1 before a result; \
         Codex reported a sign-in or permission problem). Verify the task in Codex before creating another worker.");
     assert_eq!(no_task_id(Lost::new(Cause::Unknown, 1, None)), "No cloud task ID received. Verify the task in Codex before creating another worker.");
-    assert_eq!(refused(None, 2), "Codex did not accept the cloud task: Codex reported a capacity or rate limit. \
+    assert_eq!(refused(Refusal::Reported(None), 2), "Codex did not accept the cloud task: Codex reported a capacity or rate limit. \
         Nothing was created in Codex. New cloud tasks on this account wait 2 min.");
-    assert!(crate::projects::cloud_capacity::never_created(Some(&refused(Some(30), 1))));
+    assert_eq!(refused(Refusal::Unverified, 2), "Codex did not accept the cloud task: the launcher ended without creating one, \
+        and Council did not recognize its reason. Nothing was created in Codex. New cloud tasks on this account wait 2 min.");
+    for refusal in [Refusal::Reported(Some(30)), Refusal::Reported(None), Refusal::Unverified] {
+        assert!(crate::projects::cloud_capacity::never_created(Some(&refused(refusal, 1))), "the queue sends it again");
+    }
+    assert_eq!(Refusal::Reported(Some(30)).log(7), "council: Codex refused a cloud task for thread 7 (capacity or rate limit)");
+    assert_eq!(Refusal::Unverified.log(7), "council: no cloud task was created for thread 7 (reason not recognized)");
+    // A limit is claimed only for a recognized capacity statement and nothing that contradicts it.
+    let refusal = |stderr: &str, prompt: &str| Echo::new(prompt).diagnostic(stderr).refusal();
+    for (stderr, prompt, expected) in [
+        ("Error: too many requests (limit 30)", "", Refusal::Reported(Some(30))),
+        ("Error: too many requests", "", Refusal::Reported(None)),
+        ("Error: rate limit exceeded, retry later", "explain rate limits", Refusal::Reported(None)),
+        ("error: invalid argument: explain rate limits", "explain rate limits", Refusal::Unverified),
+        ("error: invalid argument: too many requests (limit 30)", "", Refusal::Unverified),
+        ("explain rate limits", "explain rate limits", Refusal::Unverified),
+        ("rate limit exceeded", "is the rate limit exceeded", Refusal::Unverified),
+        ("error: unknown option --rate-limited", "", Refusal::Unverified),
+        ("HTTP 429", "", Refusal::Unverified),
+        ("", "", Refusal::Unverified),
+        ("Error: forbidden\nnote: too many requests", "", Refusal::Unverified),
+    ] {
+        assert_eq!(refusal(stderr, prompt), expected, "{stderr:?}");
+    }
 }
 
 #[tokio::test]
@@ -1016,8 +1039,10 @@ async fn private_text_in_a_multiline_value_never_changes_cause_or_limit() {
         ("unclosed", "Error: too many requests token=\"open\n{P}\nmore\n{P}\n", ""),
         ("single", "Error: too many requests note='first\n{P}\n'\n{P}\n", ""),
         ("unquoted", "Error: too many requests id=private\n{P}\n", ""),
-        ("em-space", "Error: too many requests\u{2003}token=\"first\n{P}\"\n{P}\n", ""),
-        ("no-break-space", "Error: too many requests\u{a0}id=private {P}\r\n{P}\r\n", ""),
+        ("em-space", "Error: too many requests\u{2003}token=\"first\n{P}\"\n{P}\n", "?"),
+        ("no-break-space", "Error: too many requests\u{a0}id=private {P}\r\n{P}\r\n", "?"),
+        ("unknown-lead", "note: too many requests {P}\n{P}\n", "?"),
+        ("unknown-usage", "error: invalid argument: rate limit {P}\n", "?"),
         ("em-space-plain", "Error: too many requests (limit 30)\u{2003}token=\"{P}\"\n{P}\n", ""),
         // T524: typographic and other unfamiliar quoting, one line or several.
         ("curly", "Error: too many requests \u{201c}private {P} value\u{201d}\n", ""),
@@ -1039,7 +1064,10 @@ async fn private_text_in_a_multiline_value_never_changes_cause_or_limit() {
             f.until("failed", |f| f.thread().status == "failed").await;
             f.until("unregistered", |f| f.st.workers.try_lock().is_ok_and(|w| !w.contains_key(&f.id))).await;
             let error = f.thread().error.unwrap();
-            let fixed = format!("Codex did not accept the cloud task: Codex reported a capacity or rate limit{limit}. Nothing was created in Codex. New cloud tasks on this account wait ");
+            // "?" stands for a refusal whose statement is not recognized: no cause is claimed (T528).
+            let why = if limit == "?" { "the launcher ended without creating one, and Council did not recognize its reason".to_string() }
+                else { format!("Codex reported a capacity or rate limit{limit}") };
+            let fixed = format!("Codex did not accept the cloud task: {why}. Nothing was created in Codex. New cloud tasks on this account wait ");
             assert!(error.starts_with(&fixed), "{name}: {private}: {error}");
             let exposed = f.exposed_text();
             for leak in ["7341", "alpha", "private", "token"] {
@@ -1082,5 +1110,47 @@ async fn a_prompt_that_mentions_streams_keeps_a_real_stream_loss_and_an_echo_sta
         let d = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
         assert_eq!((d.cause, d.exit_code), (Cause::LauncherExit, Some(1)), "{prompt:?}");
         f.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_limit_is_claimed_only_for_a_verified_capacity_diagnostic() {
+    // T528. The queue treats all of these as refused, on its own phrase check, and sends the task
+    // again. What the stored error says about Codex comes from the verified diagnostic alone.
+    const NEUTRAL: &str = "the launcher ended without creating one, and Council did not recognize its reason";
+    const REPORTED: &str = "Codex reported a capacity or rate limit";
+    let limit_30 = format!("{REPORTED} (limit 30)");
+    for (prompt, why) in [
+        // A usage error that quotes the prompt: no limit was reported by anyone.
+        ("d498-invalid-arg explain rate limits", NEUTRAL),
+        ("d498-invalid-arg explain rate limits SENTINEL-PRIVATE (limit 7341)", NEUTRAL),
+        ("d498-invalid-arg too many requests (limit 7341)", NEUTRAL),
+        ("d498-invalid-arg Error: too many requests (limit 7341)", NEUTRAL),
+        // Genuine refusals, with and without a number.
+        ("d498-plain-cap", limit_30.as_str()),
+        ("d498-refused", limit_30.as_str()),
+        ("d498-cap-bare", REPORTED),
+        ("d498-cap-bare explain rate limits", REPORTED),
+    ] {
+        assert!(crate::projects::cloud_capacity::capacity_refusal(&format!("error: invalid argument: {prompt}")) || !prompt.contains("invalid"), "{prompt}");
+        let f = Fixture::with_task(false);
+        f.start(Some(prompt), true).await;
+        f.until("failed", |f| f.thread().status == "failed").await;
+        f.until("unregistered", |f| f.st.workers.try_lock().is_ok_and(|w| !w.contains_key(&f.id))).await;
+        let t = f.thread();
+        let error = t.error.clone().unwrap();
+        let fixed = format!("Codex did not accept the cloud task: {why}. Nothing was created in Codex. New cloud tasks on this account wait ");
+        assert!(error.strip_prefix(fixed.as_str()).and_then(|rest| rest.strip_suffix(" min.")).is_some_and(|n| n.parse::<u32>().is_ok()), "{prompt}: {error}");
+        // Queue behaviour is the same for all: nothing exists in Codex, the task is sent again, the account waits.
+        assert!(crate::projects::cloud_capacity::never_created(t.error.as_deref()), "{prompt}");
+        assert_eq!(t.cloud_monitor.and_then(|m| m.disconnect), None, "{prompt}");
+        assert!(f.notices().is_empty(), "{prompt}");
+        let exposed = f.exposed_text();
+        for leak in ["SENTINEL", "7341", "invalid argument", "explain", "too many"] {
+            assert!(!exposed.contains(leak), "{prompt}: {leak} was recorded");
+        }
+        if why == NEUTRAL {
+            assert!(!error.contains("limit") && !error.contains("capacity") && !error.contains("reported"), "{error}");
+        }
     }
 }

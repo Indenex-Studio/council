@@ -147,6 +147,14 @@ case "$msg" in
     bound
     printf '%s\n' "$msg" | tail -n +2 >&2
     exit 1;;
+  d498-invalid-arg*)
+    # T528: a usage error that quotes the prompt. The queue's phrase check sees "rate limit" in it.
+    echo "error: invalid argument: ${msg#d498-invalid-arg }" >&2
+    exit 2;;
+  d498-cap-bare*)
+    # A genuine refusal that states no number.
+    echo "Error: too many requests" >&2
+    exit 1;;
   d498-hold)
     bound; progress
     exec sleep 30;;

@@ -217,16 +217,43 @@ impl Diagnostic {
         }
     }
 
-    /// The limit a capacity statement itself gave, directly after its own words.
-    pub(super) fn limit(&self) -> Option<u32> {
-        self.limit
+    /// What may be said about a launch the queue treats as refused. Whether
+    /// it is refused is the queue's decision (`cloud_capacity`), made on
+    /// other grounds. This is only what Council may claim Codex said.
+    pub(super) fn refusal(&self) -> Refusal {
+        if self.capacity { Refusal::Reported(self.limit) } else { Refusal::Unverified }
     }
 }
 
-/// The error of a launch Codex refused. Fixed wording and a validated number only.
-pub(super) fn refused(limit: Option<u32>, wait_minutes: i64) -> String {
-    let limit = limit.map(|n| format!(" (limit {n})")).unwrap_or_default();
-    format!("{}: Codex reported a capacity or rate limit{limit}. Nothing was created in Codex. New cloud tasks on this account wait {wait_minutes} min.",
+/// What the launcher verifiably said when a launch is treated as refused.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Refusal {
+    /// A recognized capacity statement, with the limit it gave, if any.
+    Reported(Option<u32>),
+    /// Nothing recognized. No cause is claimed.
+    Unverified,
+}
+
+impl Refusal {
+    /// For the log. Nothing the launcher printed.
+    pub(super) fn log(self, thread: i64) -> String {
+        match self {
+            Self::Reported(_) => format!("council: Codex refused a cloud task for thread {thread} (capacity or rate limit)"),
+            Self::Unverified => format!("council: no cloud task was created for thread {thread} (reason not recognized)"),
+        }
+    }
+}
+
+/// The error of a launch treated as refused. Fixed wording and a validated
+/// number only. A limit is claimed only when the launcher verifiably
+/// reported one. Otherwise no cause is given.
+pub(super) fn refused(refusal: Refusal, wait_minutes: i64) -> String {
+    let why = match refusal {
+        Refusal::Reported(Some(n)) => format!("Codex reported a capacity or rate limit (limit {n})"),
+        Refusal::Reported(None) => "Codex reported a capacity or rate limit".to_string(),
+        Refusal::Unverified => "the launcher ended without creating one, and Council did not recognize its reason".to_string(),
+    };
+    format!("{}: {why}. Nothing was created in Codex. New cloud tasks on this account wait {wait_minutes} min.",
         crate::projects::cloud_capacity::REFUSED)
 }
 
