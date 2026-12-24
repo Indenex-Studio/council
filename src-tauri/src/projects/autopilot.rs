@@ -48,10 +48,15 @@
 //! lifecycle is the Codex cloud one: a cloud reviewer, corrections sent to the same web session as
 //! a follow-up, and done on a pass. A later push moves the head, so a review never covers a commit
 //! the session has since replaced.
+//!
+//! A cloud reviewer whose stream was lost has an unknown outcome: its remote turn may still run, and
+//! Council can't look passively. It stays outstanding (never done, passed, messaged, resumed or
+//! replaced by itself), and after `LOST_REVIEW_MS` without a sign from it Council tells the
+//! coordinator and the user once (`escalate_lost_reviews`). A verdict that arrives later counts.
 use super::{coordinator, git, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
-use crate::store::{now_ms, Item, Store, Thread};
+use crate::store::{now_ms, CloudMonitor, Item, Store, Thread};
 use anyhow::{Context, Result};
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -67,6 +72,8 @@ pub const DEFAULT_CORRECTIONS: u32 = 2;
 const STALE_CLAIM_MS: i64 = 5 * 60_000;
 /// A reviewer still waiting on someone (a question, a usage limit) this long counts as silent.
 const STUCK_REVIEWER_MS: i64 = 30 * 60_000;
+/// A cloud reviewer without a live stream or a known outcome is reported this long after its last sign.
+const LOST_REVIEW_MS: i64 = CloudMonitor::QUIET_MS;
 /// Times Council resumes a crashed worker by itself at one commit before it escalates. A new commit
 /// is progress, so it starts a new budget, up to `CRASH_RESUMES_TOTAL` for the worker's lifetime.
 pub const CRASH_RESUMES: u32 = 2;
@@ -579,6 +586,35 @@ fn cloud_turn_completed(t: &Thread) -> bool {
     t.cloud_monitor.as_ref().is_some_and(|m| m.state == "completed" && m.recovery.is_none())
 }
 
+/// A confirmed cloud reviewer with no live stream and no recorded outcome. The remote turn may be
+/// running, finished or gone; nothing here says which. A connected stream is never lost, however
+/// long its turn takes.
+fn outcome_unknown(r: &Thread) -> bool {
+    codex_cloud(r)
+        && matches!(r.status.as_str(), "working" | "idle" | "stopped")
+        && r.cloud_monitor.as_ref().is_none_or(|m| m.disconnected && !matches!(m.state.as_str(), "completed" | "failed"))
+}
+
+/// The last thing Council saw of a cloud task or tried with it. Restoring its monitor after a
+/// restart is neither, so that never moves this.
+fn last_sign(r: &Thread, now: i64) -> i64 {
+    let Some(m) = &r.cloud_monitor else { return 0 };
+    [Some(m.since), m.last_event, m.last_activity, m.last_check, m.last_busy, m.transport_error]
+        .into_iter()
+        .flatten()
+        .filter(|at| *at <= now)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Whether a review started at `started` has been without a stream or an outcome for too long.
+fn lost_review(r: &Thread, started: i64, now: i64) -> bool {
+    // Someone just stopped its local monitor, or a restored one still has its recovery window.
+    let stopped = r.updated_at.filter(|at| r.status == "stopped" && *at <= now).unwrap_or(0);
+    let recovering = r.cloud_monitor.as_ref().and_then(|m| m.deadline()).is_some_and(|at| now < at);
+    outcome_unknown(r) && !recovering && now - last_sign(r, now).max(started).max(stopped) >= LOST_REVIEW_MS
+}
+
 /// The cloud task is still settled in the same completed turn as `seen`: idle, completed, the
 /// same generation and turn, and no follow-up queued or in flight (a completed turn drains the
 /// next queued message at once, which would start a new turn on top of the reviewed head).
@@ -854,6 +890,7 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         return publish_cloud(st, sink, t).await;
     }
     match decide(&f) {
+        Step::Wait if f.idle && f.ahead => escalate_lost_reviews(st, sink, t, &f).await?,
         Step::Wait => {}
         Step::Commit => {
             if claim(st, &t.id, &head, "commit", None)? {
@@ -1127,6 +1164,48 @@ async fn escalate(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, reaso
     Ok(())
 }
 
+/// The current head waits for a cloud reviewer whose stream was lost: tell the coordinator and the
+/// user, once per head, reviewer and monitor generation. Only a report. The reviewer stays
+/// outstanding and untouched, and the worker keeps its slot, files and branch: this is not an
+/// `escalate` step, which `web_session_active` reads as the end of a web session's work.
+async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &Facts) -> Result<()> {
+    let done = history(st, &t.id)?;
+    for review in done.iter().filter(|c| c.sha == f.head && c.action.starts_with("review:") && c.completed) {
+        let Some(r) = review.detail.as_deref().and_then(|id| st.store.thread(id).ok()) else { continue };
+        let now = now_ms();
+        if !lost_review(&r, review.created_at, now) || f.verdicts.iter().any(|v| v.by_thread == r.id && v.sha == f.head) {
+            continue;
+        }
+        // Hidden from the board by the user: Council leaves it exactly as it is.
+        if crate::orchestration::archive::is_archived(&st.store.conn(), &r.id) {
+            continue;
+        }
+        // A restored monitor has a new generation but follows the same lost turn: that was already
+        // reported unless something happened with the task since.
+        let reviewer = format!("lost-review:{}:", r.id);
+        if done.iter().any(|c| c.sha == f.head && c.action.starts_with(&reviewer) && c.live(now) && c.created_at >= last_sign(&r, now)) {
+            continue;
+        }
+        // The head may have moved on since it was read.
+        if t.cloud && !cloud_settled(st, t)? {
+            return Ok(());
+        }
+        let action = format!("{reviewer}{}", r.generation);
+        if !claim(st, &t.id, &f.head, &action, None)? {
+            continue;
+        }
+        let text = format!(
+            "The cloud review of thread {} \"{}\" at {} by thread {} (Codex task {}) has had no live stream or verdict for {} minutes. Its outcome is unknown: it may still be running, so this is neither a pass nor a fail. Council keeps waiting and has not messaged, stopped or replaced it. It needs a decision: check the task on chatgpt.com/codex. If it finished, ask thread {} to repeat its COUNCIL_VERDICT line so Council can record it. Start another review only once you know this one has ended.",
+            t.number, t.title, &f.head[..8.min(f.head.len())], r.number, r.session_id.as_deref().unwrap_or_default(), LOST_REVIEW_MS / 60_000, r.number,
+        );
+        super::note(st, sink, &t.id, &text);
+        coordinator::note(st, sink, &t.project_id, format!("[Council] {text}")).await;
+        complete(st, &t.id, &f.head, &action);
+        coordinator::notify_desktop(st, "A cloud review needs a decision", &text);
+    }
+    Ok(())
+}
+
 /// A request already went out for this head and the worker has since ended a turn without
 /// changing it. (Its status bumps `updated_at` when the request starts and ends that turn.)
 fn answered_without_change(st: &AppState, t: &Thread, head: &str, action: &str) -> bool {
@@ -1170,6 +1249,11 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
             complete(st, &r.id, "", "silent");
             Box::pin(advance(st, sink, target)).await;
         }
+        return;
+    }
+    // Its remote turn may still be running: a message could repeat the review, and giving up on it
+    // would start a second one. It stays outstanding (see `escalate_lost_reviews`).
+    if r.status == "stopped" && outcome_unknown(r) {
         return;
     }
     if r.status == "stopped" && !verdicts(&items).iter().any(|v| v.by_thread == r.id) {
@@ -1905,6 +1989,75 @@ mod tests {
         st.settings.write().unwrap().autonomous_handoffs = true;
         sync_enabled(&st);
         assert!(enabled_since(&st).unwrap() >= since, "turning it off and on again starts a new window");
+    }
+
+    fn cloud_review(status: &str, monitor: CloudMonitor) -> Thread {
+        let st = state();
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let mut r = st.store.insert_thread(&p.id, "Review", "task", "codex", "x", None, "read_only", ORIGIN, "worker", true).unwrap();
+        r.session_id = Some("task-1".into());
+        r.status = status.into();
+        r.updated_at = None;
+        r.cloud_monitor = Some(monitor);
+        r
+    }
+
+    #[test]
+    fn a_lost_review_is_due_exactly_at_its_bound() {
+        let at = 1_000_000_000;
+        let lost = |m: CloudMonitor| CloudMonitor { state: "unknown".into(), disconnected: true, ..m };
+        let due = |r: &Thread, started: i64, when: i64| lost_review(r, started, when);
+        // T497: locally working, acknowledged, stream gone, outcome unknown. The latest sign counts.
+        for m in [
+            CloudMonitor { since: at, ..Default::default() },
+            CloudMonitor { last_event: Some(at), ..Default::default() },
+            CloudMonitor { last_activity: Some(at), last_event: Some(at - 9), ..Default::default() },
+            CloudMonitor { transport_error: Some(at), last_activity: Some(at - LOST_REVIEW_MS), ..Default::default() },
+            CloudMonitor { last_check: Some(at), ..Default::default() },
+            CloudMonitor { last_busy: Some(at), ..Default::default() },
+        ] {
+            for status in ["working", "idle", "stopped"] {
+                let r = cloud_review(status, lost(m.clone()));
+                assert!(!due(&r, 0, at + LOST_REVIEW_MS - 1), "{status} {m:?}");
+                assert!(due(&r, 0, at + LOST_REVIEW_MS), "{status} {m:?}");
+            }
+        }
+        // Without usable times, the launch bounds it. A time in the future never postpones it.
+        let r = cloud_review("working", lost(CloudMonitor { last_event: Some(i64::MAX), ..Default::default() }));
+        assert!(!due(&r, at, at + LOST_REVIEW_MS - 1));
+        assert!(due(&r, at, at + LOST_REVIEW_MS));
+        let mut r = cloud_review("working", Default::default());
+        r.cloud_monitor = None;
+        assert!(due(&r, at, at + LOST_REVIEW_MS));
+        // Someone who just stopped it gets the full time too.
+        let mut r = cloud_review("stopped", lost(CloudMonitor { since: at - LOST_REVIEW_MS, ..Default::default() }));
+        r.updated_at = Some(at);
+        assert!(!due(&r, 0, at + LOST_REVIEW_MS - 1));
+        assert!(due(&r, 0, at + LOST_REVIEW_MS));
+    }
+
+    #[test]
+    fn only_a_confirmed_cloud_review_without_a_stream_or_outcome_is_lost() {
+        let late = 100 * LOST_REVIEW_MS;
+        let unknown = CloudMonitor { state: "unknown".into(), disconnected: true, since: 1, ..Default::default() };
+        assert!(lost_review(&cloud_review("working", unknown.clone()), 1, late));
+        // A connected turn may take as long as it needs.
+        for state in ["live", "stale"] {
+            let m = CloudMonitor { state: state.into(), disconnected: false, ..unknown.clone() };
+            assert!(!lost_review(&cloud_review("working", m), 1, late), "{state}");
+        }
+        for state in ["completed", "failed"] {
+            assert!(!lost_review(&cloud_review("idle", CloudMonitor { state: state.into(), ..unknown.clone() }), 1, late), "{state}");
+        }
+        for status in ["queued", "starting", "failed", "done"] {
+            assert!(!lost_review(&cloud_review(status, unknown.clone()), 1, late), "{status}");
+        }
+        let mut r = cloud_review("working", unknown.clone());
+        r.session_id = None;
+        assert!(!lost_review(&r, 1, late), "never acknowledged");
+        let mut r = cloud_review("working", unknown);
+        r.cloud = false;
+        assert!(!lost_review(&r, 1, late), "a local reviewer has a process to watch");
     }
 
     #[test]

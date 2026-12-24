@@ -576,6 +576,267 @@ async fn a_reviewer_that_crashes_is_replaced_on_the_next_reconcile() {
     r.assert_everything_kept();
 }
 
+const MINUTE: i64 = 60_000;
+
+/// A finished worker whose head waits for a Codex cloud reviewer. The provider is only a stored
+/// monitor record: nothing here launches a cloud task.
+struct CloudReview {
+    r: Rig,
+    worker: String,
+    head: String,
+    reviewer: String,
+}
+
+impl CloudReview {
+    async fn new() -> Self {
+        let mut r = rig(3, 1);
+        r.st().settings.write().unwrap().cloud_first = false;
+        // A seat nobody has used yet: its notes stay in the store, where the test reads them.
+        r.st().store.create_thread_kind(&r.project.id, "Coordinator", "Project chat", "claude", &r.author.id, None, "read_only", "user", "coordinator").unwrap();
+        r.st().settings.write().unwrap().autonomous_handoffs = false;
+        let worker = r.spawn("Parser", "Implement the parser.", &[]).await;
+        until("the worker to finish", LIMIT, || (r.status(&worker) == "idle").then_some(())).await;
+        let head = current_head(r.st(), &r.st().store.thread(&worker).unwrap()).await.unwrap();
+        let codex = r.st().store.add_account(BackendKind::Codex, "codex", Some(&r._root.path().join("acct-codex"))).unwrap();
+        let review = r.st().store.insert_thread(&r.project.id, "Review: Parser", "Review it.", "codex", &codex.id, None, "read_only", autopilot::ORIGIN, "worker", true).unwrap();
+        // The store steps of a real cloud launch, up to the acknowledged session.
+        r.st().store.reserve_branch(&review.id, &r.project, "codex/review", "main").unwrap();
+        r.st().store.set_thread_cloud(&review.id, None, "codex/review", "main").unwrap();
+        r.st().store.set_thread_started(&review.id).unwrap();
+        r.st().store.begin_cloud_dispatch(&review.id).unwrap();
+        r.st().store.pin_codex_session(&review.id, 0, "cloud-review-1").unwrap();
+        r.st().settings.write().unwrap().autonomous_handoffs = true;
+        autopilot::sync_enabled(r.st());
+        autopilot::history(r.st(), &worker).unwrap();
+        let old = crate::store::now_ms() - 200 * MINUTE;
+        {
+            let c = r.st().store.conn();
+            c.execute("UPDATE autopilot_actions SET created_at=?1 WHERE action='enabled_since'", [old]).unwrap();
+            c.execute(
+                "INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'review:1',?3,?4,1)",
+                rusqlite::params![worker, head, review.id, old],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE threads SET generation=1,started_at=?2,updated_at=?2 WHERE id=?1",
+                rusqlite::params![review.id, old],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT OR REPLACE INTO orchestration_tasks(id,body) VALUES(?1,?2)",
+                rusqlite::params![review.id, json!({"task_kind":"review","review_of":worker}).to_string()],
+            )
+            .unwrap();
+        }
+        let f = CloudReview { r, worker, head, reviewer: review.id };
+        f.lost(1, 60);
+        f
+    }
+
+    fn set(&self, status: &str, generation: i64, monitor: Value) {
+        let c = self.r.st().store.conn();
+        c.execute(
+            "UPDATE threads SET status=?2,generation=?3,cloud_monitor=?4 WHERE id=?1",
+            rusqlite::params![self.reviewer, status, generation, monitor.to_string()],
+        )
+        .unwrap();
+    }
+
+    /// T497: acknowledged and locally working, but the stream dropped `minutes` ago.
+    fn lost(&self, generation: i64, minutes: i64) {
+        let at = crate::store::now_ms() - minutes * MINUTE;
+        self.set("working", generation, json!({"state":"unknown","disconnected":true,"since":at,"last_event":at,
+            "last_activity":at,"last_check":at,"transport_error":at}));
+    }
+
+    async fn tick(&self) {
+        heartbeat::tick(self.r.st(), &self.r.st().sink(), crate::store::now_ms(), false).await;
+    }
+
+    /// What the coordinator was told about lost reviews.
+    fn told(&self) -> Vec<String> {
+        self.r.st().store.coordinator_notes().unwrap().into_iter().map(|n| n.text).filter(|t| t.contains("Its outcome is unknown")).collect()
+    }
+
+    fn lost_actions(&self) -> Vec<(String, String)> {
+        let all = autopilot::history(self.r.st(), &self.worker).unwrap();
+        all.into_iter().filter(|c| c.action.starts_with("lost-review:")).map(|c| (c.sha, c.action)).collect()
+    }
+
+    /// The remote task was neither messaged, resumed, retired nor replaced, and the worker kept
+    /// everything it holds.
+    fn assert_untouched(&self) {
+        let store = &self.r.st().store;
+        assert_eq!(self.r.reviewers_of(&self.worker).len(), 1, "no second reviewer");
+        assert!(store.items(&self.reviewer, None).unwrap().is_empty(), "nothing was sent to the reviewer");
+        assert!(self.r.actions(&self.reviewer).is_empty(), "{:?}", self.r.actions(&self.reviewer));
+        assert_ne!(self.r.status(&self.reviewer), "done");
+        let worker = store.thread(&self.worker).unwrap();
+        assert_eq!(worker.status, "idle", "unknown is not a pass");
+        assert!(worker.branch.is_some() && Path::new(worker.worktree_path.as_deref().unwrap()).exists());
+        assert!(!store.items(&self.worker, None).unwrap().iter().any(|i| i.kind == "review"));
+        let actions = self.r.actions(&self.worker);
+        assert!(!actions.iter().any(|a| matches!(a.as_str(), "escalate" | "done" | "correct")), "{actions:?}");
+        assert!(autopilot::web_session_active(store, &worker).unwrap(), "a report never ends the worker's own hold");
+        self.r.assert_everything_kept();
+    }
+
+    /// The reviewer's turn is verified as completed with this verdict line.
+    async fn completes(&self, verdict: &str) {
+        let now = crate::store::now_ms();
+        self.r.st().store.add_item(&self.reviewer, "assistant", "Codex", &format!("Checked it.\nCOUNCIL_VERDICT: {verdict} {}", self.head), None, None, None).unwrap();
+        self.set("idle", 1, json!({"state":"completed","disconnected":true,"since":now,"last_event":now,"last_activity":now}));
+        autopilot::advance(self.r.st(), &self.r.st().sink(), &self.reviewer).await;
+    }
+}
+
+/// Regression (T497): a reviewer whose stream dropped left its worker waiting forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_cloud_review_is_reported_once_and_a_late_pass_still_counts() {
+    let f = CloudReview::new().await;
+    f.lost(1, 40);
+    f.tick().await;
+    assert!(f.told().is_empty(), "still within its time");
+
+    f.lost(1, 46);
+    // Concurrent passes and later ticks add nothing.
+    tokio::join!(f.tick(), f.tick());
+    f.tick().await;
+    let told = f.told();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&f.head[..8]) && told[0].contains("cloud-review-1") && told[0].contains("neither a pass nor a fail"), "{told:?}");
+    assert_eq!(f.lost_actions(), [(f.head.clone(), format!("lost-review:{}:1", f.reviewer))]);
+    f.assert_untouched();
+
+    f.completes("PASS").await;
+    until("the worker to be done", LIMIT, || (f.r.status(&f.worker) == "done").then_some(())).await;
+    assert_eq!(f.r.status(&f.reviewer), "done");
+    assert_eq!(f.told().len(), 1);
+    assert_eq!(f.r.reviewers_of(&f.worker).len(), 1);
+}
+
+/// A late failure takes the ordinary correction path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_failure_of_a_reported_review_is_sent_back() {
+    let f = CloudReview::new().await;
+    f.tick().await;
+    assert_eq!(f.told().len(), 1);
+    f.completes("FAIL").await;
+    until("the correction", LIMIT, || f.r.actions(&f.worker).contains(&"correct".to_string()).then_some(())).await;
+    assert_ne!(f.r.status(&f.worker), "done");
+}
+
+/// A restart stops the local monitor and restoring it starts a new generation, but it is still the
+/// same lost turn: no second report, no message to it and no replacement. Losing a later attempt is new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_neither_repeats_the_report_nor_disturbs_the_lost_review() {
+    let f = CloudReview::new().await;
+    f.tick().await;
+    assert_eq!(f.told().len(), 1);
+
+    // Council exits: its status loop ends, and a fresh process opens the same database.
+    *f.r.st().status_tx.lock().unwrap() = None;
+    let root = f.r._root.path();
+    let h2 = host(root, &root.join("council.db"), &root.join("claude"));
+    h2.st.settings.write().unwrap().cloud_first = false;
+    h2.st.store.mark_threads_interrupted().unwrap();
+    assert_eq!(f.r.status(&f.reviewer), "stopped");
+    for _ in 0..2 {
+        heartbeat::tick(&h2.st, &h2.st.sink(), crate::store::now_ms(), false).await;
+    }
+    assert_eq!(f.told().len(), 1);
+    f.assert_untouched();
+    let codex = h2.st.store.thread(&f.reviewer).unwrap();
+    let restored = h2.st.store.begin_codex_run(&f.reviewer, codex.account_id.as_deref().unwrap(), 1, false).unwrap();
+    assert_eq!(restored.generation, 2);
+    heartbeat::tick(&h2.st, &h2.st.sink(), crate::store::now_ms(), false).await;
+    assert_eq!(f.told().len(), 1, "the same lost turn under a new monitor");
+    f.assert_untouched();
+
+    // The report is an hour old when someone's follow-up to the task is lost as well.
+    h2.st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at-?1 WHERE action LIKE 'lost-review:%'", [60 * MINUTE]).unwrap();
+    f.lost(2, 46);
+    heartbeat::tick(&h2.st, &h2.st.sink(), crate::store::now_ms(), false).await;
+    heartbeat::tick(&h2.st, &h2.st.sink(), crate::store::now_ms(), false).await;
+    assert_eq!(f.told().len(), 2);
+    assert_eq!(f.lost_actions().len(), 2);
+    f.assert_untouched();
+}
+
+/// Council was closed when the bound passed: the first pass after the restart reports it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_lost_while_council_was_closed_is_reported_after_the_restart() {
+    let f = CloudReview::new().await;
+    f.lost(1, 10);
+    f.r.st().store.mark_threads_interrupted().unwrap();
+    f.tick().await;
+    assert!(f.told().is_empty());
+    f.assert_untouched();
+    f.lost(1, 46);
+    f.r.st().store.mark_threads_interrupted().unwrap();
+    f.tick().await;
+    f.tick().await;
+    assert_eq!(f.told().len(), 1);
+    f.assert_untouched();
+}
+
+/// A connected review may run for hours, and one hidden by the user or whose worker has moved on is
+/// left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_connected_hidden_and_superseded_reviews_are_not_reported() {
+    let f = CloudReview::new().await;
+    let now = crate::store::now_ms();
+    f.set("working", 1, json!({"state":"live","disconnected":false,"stream_generation":1,"since":now - 180 * MINUTE,
+        "last_event":now - 170 * MINUTE,"last_activity":now - 170 * MINUTE,"last_check":now - 180 * MINUTE}));
+    f.tick().await;
+    assert!(f.told().is_empty(), "a long turn on a live stream");
+    f.assert_untouched();
+
+    // Only a stopped review can be hidden; it stays hidden until it runs again.
+    f.lost(1, 60);
+    f.r.st().store.mark_threads_interrupted().unwrap();
+    let hidden = [f.reviewer.clone()];
+    let out = crate::orchestration::archive::archive(&f.r.st().store.conn(), &f.r.project.id, &hidden, "hidden", now).unwrap();
+    assert_eq!(out.archived, hidden);
+    f.tick().await;
+    assert!(f.told().is_empty(), "hidden by the user");
+    f.assert_untouched();
+    crate::orchestration::archive::restore(&f.r.st().store.conn(), &f.r.project.id, &hidden).unwrap();
+    f.lost(1, 60);
+
+    // The worker is busy again (a user's message, say): its old head is no longer waiting.
+    f.r.st().store.set_thread_status(&f.worker, "working", None).unwrap();
+    f.tick().await;
+    assert!(f.told().is_empty());
+    f.r.st().store.set_thread_status(&f.worker, "idle", None).unwrap();
+
+    // Its new commit gets its own reviewer and passes, whatever became of the old review.
+    let wt = f.r.st().store.thread(&f.worker).unwrap().worktree_path.unwrap();
+    git::git(Path::new(&wt), &["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "--allow-empty", "-qm", "more"]).unwrap();
+    let log = Mutex::new(vec![]);
+    f.r.drive("the new head to pass", true, &mut pass, &log, |r| r.status(&f.worker) == "done").await;
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_ne!(log[0].sha, f.head);
+    assert!(f.told().is_empty() && f.lost_actions().is_empty(), "a superseded head is never reported");
+    assert_eq!(f.r.status(&f.reviewer), "working", "the old review is left as it is");
+}
+
+/// Someone else's recorded pass for the same head finishes the worker without the lost review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_manual_review_finishes_a_worker_whose_cloud_review_was_lost() {
+    let f = CloudReview::new().await;
+    f.tick().await;
+    assert_eq!(f.told().len(), 1);
+    let st = f.r.st();
+    let manual = st.store.create_thread(&f.r.project.id, "Manual review", "Review it.", "claude", &f.r.reviewers[0].id, None, "read_only", "user").unwrap();
+    let grant = Grant { owner: Owner::Worker, project_id: f.r.project.id.clone(), thread_id: manual.id };
+    crate::mcp::tools::call(st, &grant, "record_review", &json!({"id": f.worker, "expected_sha": f.head, "passed": true, "summary": "Checked by hand."})).await.unwrap();
+    until("the worker to be done", LIMIT, || (f.r.status(&f.worker) == "done").then_some(())).await;
+    assert_eq!(f.r.status(&f.reviewer), "working", "the lost review is left as it is");
+    assert_eq!(f.told().len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stalled_worker_holds_only_its_own_dependents() {
     let mut r = rig(2, 1);
