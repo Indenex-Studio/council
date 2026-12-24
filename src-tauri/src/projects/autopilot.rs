@@ -288,6 +288,8 @@ pub(crate) struct Facts {
     pub reviewers: usize,
     /// Reviewers started for this head that ended without a verdict.
     pub silent_reviewers: usize,
+    /// Cloud reviewers started for this head without a verdict whose outcome is unknown.
+    pub unknown_reviewers: usize,
     /// Correction requests already sent, for any head.
     pub corrections: u32,
     pub correction_limit: u32,
@@ -339,7 +341,8 @@ pub(crate) fn decide(f: &Facts) -> Step {
     if accounts.len() >= f.required {
         return Step::Done;
     }
-    let outstanding = f.reviewers.saturating_sub(latest.len() + f.silent_reviewers);
+    // Someone else's verdict never stands in for a review that may still be running.
+    let outstanding = f.reviewers.saturating_sub(latest.len() + f.silent_reviewers).max(f.unknown_reviewers);
     if outstanding > 0 {
         return Step::Wait;
     }
@@ -587,11 +590,11 @@ fn cloud_turn_completed(t: &Thread) -> bool {
 }
 
 /// A confirmed cloud reviewer with no live stream and no recorded outcome. The remote turn may be
-/// running, finished or gone; nothing here says which. A connected stream is never lost, however
-/// long its turn takes.
+/// running, finished or gone; nothing here says which, and neither does its local status: `failed`
+/// may only be its monitor. A connected stream is never lost, however long its turn takes.
 fn outcome_unknown(r: &Thread) -> bool {
     codex_cloud(r)
-        && matches!(r.status.as_str(), "working" | "idle" | "stopped")
+        && !matches!(r.status.as_str(), "queued" | "starting" | "done")
         && r.cloud_monitor.as_ref().is_none_or(|m| m.disconnected && !matches!(m.state.as_str(), "completed" | "failed"))
 }
 
@@ -700,14 +703,20 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
     // next pass takes its claim over.
     let reviews: Vec<&Claimed> = done.iter().filter(|c| c.sha == head && c.action.starts_with("review:") && c.live(now)).collect();
     let verdicts = verdicts(&items);
-    let silent_reviewers = reviews
+    let unanswered: Vec<(Option<Thread>, i64)> = reviews
         .iter()
         .filter_map(|c| c.detail.as_deref().map(|id| (id, c.created_at)))
         .filter(|(id, _)| !verdicts.iter().any(|v| v.by_thread == *id && v.sha == head))
-        .filter(|(id, at)| match st.store.thread(id) {
-            Ok(r) => matches!(r.status.as_str(), "done" | "failed")
+        .map(|(id, at)| (st.store.thread(id).ok(), at))
+        .collect();
+    let unknown_reviewers = unanswered.iter().filter(|(r, _)| r.as_ref().is_some_and(outcome_unknown)).count();
+    let silent_reviewers = unanswered
+        .iter()
+        .filter(|(r, at)| match r {
+            Some(r) if outcome_unknown(r) => false,
+            Some(r) => matches!(r.status.as_str(), "done" | "failed")
                 || (!matches!(r.status.as_str(), "working" | "starting" | "idle" | "queued" | "stopped") && *at < now - STUCK_REVIEWER_MS),
-            Err(_) => true,
+            None => true,
         })
         .count();
     let facts = crate::orchestration::dispatch::facts(&st.store, &t.id).unwrap_or(Value::Null);
@@ -729,6 +738,7 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         verdicts,
         reviewers: reviews.len(),
         silent_reviewers,
+        unknown_reviewers,
         corrections: done.iter().filter(|c| c.action == "correct").count() as u32,
         correction_limit,
         required: if critical { 2 } else { 1 },
@@ -1183,7 +1193,7 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
         // A restored monitor has a new generation but follows the same lost turn: that was already
         // reported unless something happened with the task since.
         let reviewer = format!("lost-review:{}:", r.id);
-        if done.iter().any(|c| c.sha == f.head && c.action.starts_with(&reviewer) && c.live(now) && c.created_at >= last_sign(&r, now)) {
+        if done.iter().any(|c| c.sha == f.head && c.action.starts_with(&reviewer) && c.created_at >= last_sign(&r, now)) {
             continue;
         }
         // The head may have moved on since it was read.
@@ -1191,19 +1201,71 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
             return Ok(());
         }
         let action = format!("{reviewer}{}", r.generation);
-        if !claim(st, &t.id, &f.head, &action, None)? {
-            continue;
-        }
         let text = format!(
             "The cloud review of thread {} \"{}\" at {} by thread {} (Codex task {}) has had no live stream or verdict for {} minutes. Its outcome is unknown: it may still be running, so this is neither a pass nor a fail. Council keeps waiting and has not messaged, stopped or replaced it. It needs a decision: check the task on chatgpt.com/codex. If it finished, ask thread {} to repeat its COUNCIL_VERDICT line so Council can record it. Start another review only once you know this one has ended.",
             t.number, t.title, &f.head[..8.min(f.head.len())], r.number, r.session_id.as_deref().unwrap_or_default(), LOST_REVIEW_MS / 60_000, r.number,
         );
-        super::note(st, sink, &t.id, &text);
-        coordinator::note(st, sink, &t.project_id, format!("[Council] {text}")).await;
-        complete(st, &t.id, &f.head, &action);
+        if !report_once(st, sink, t, &f.head, &action, &text)? {
+            continue;
+        }
         coordinator::notify_desktop(st, "A cloud review needs a decision", &text);
     }
     Ok(())
+}
+
+/// Record a step together with its notes for the thread and the coordinator, in one transaction: an
+/// exit at any point leaves either all of them or none, so nothing is ever said twice or lost.
+/// False when the step was recorded before. The coordinator takes its note when its turn ends or
+/// on the heartbeat, which also restores notes left by an exit.
+fn report_once(st: &AppState, sink: &Sink, t: &Thread, sha: &str, action: &str, text: &str) -> Result<bool> {
+    // Without a coordinator there is nobody to hold a note for (as in `coordinator::note`).
+    let seat = st.store.seat_thread(&t.project_id, "coordinator")?.is_some();
+    let id = uuid::Uuid::new_v4().to_string();
+    {
+        // Every coordinator note is stored under this lock, so the newest one below is this one.
+        let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let c = st.store.conn();
+            init(&c)?;
+            let tx = c.unchecked_transaction()?;
+            let now = now_ms();
+            if tx.execute(
+                "INSERT OR IGNORE INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,?3,?4,1)",
+                params![t.id, sha, action, now],
+            )? == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO thread_items(id,thread_id,kind,label,text,created_at) VALUES(?1,?2,'system','Council',?3,?4)",
+                params![id, t.id, text, now],
+            )?;
+            if seat {
+                tx.execute(
+                    "INSERT INTO coordinator_notes(project_id,text,created_at) VALUES(?1,?2,?3)",
+                    params![t.project_id, format!("[Council] {text}"), now],
+                )?;
+            }
+            tx.commit()?;
+        }
+        if seat {
+            if let Some(note) = coordinator::restore(&st.store).remove(&t.project_id).and_then(|mut notes| notes.pop()) {
+                pending.entry(t.project_id.clone()).or_default().push(note);
+            }
+        }
+    }
+    if let Ok(item) = st.store.item(&id) {
+        super::emit_item(sink, &item);
+    }
+    Ok(true)
+}
+
+/// Whether the worker has moved on from the commit this reviewer was started on, so its verdict no
+/// longer matters. An error means the current head couldn't be read.
+async fn superseded(st: &AppState, r: &Thread, target: &str) -> Result<bool> {
+    let started = history(st, target)?.into_iter().find(|c| c.action.starts_with("review:") && c.detail.as_deref() == Some(r.id.as_str()));
+    let Some(started) = started else { return Ok(false) };
+    let t = st.store.thread(target)?;
+    Ok(t.status == "done" || super::current_head(st, &t).await? != started.sha)
 }
 
 /// A request already went out for this head and the worker has since ended a turn without
@@ -1255,6 +1317,23 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     // would start a second one. It stays outstanding (see `escalate_lost_reviews`).
     if r.status == "stopped" && outcome_unknown(r) {
         return;
+    }
+    // An obsolete review is never reminded or continued. Its turn is over, so it is just finished.
+    // While the head can't be read, nothing is sent either; the next heartbeat looks again.
+    if matches!(r.status.as_str(), "idle" | "stopped") && !verdicts(&items).iter().any(|v| v.by_thread == r.id) {
+        match superseded(st, r, target).await {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Err(e) = super::mark_done(st, sink, &r.id).await {
+                    eprintln!("council: obsolete reviewer thread {} could not be marked done: {e:#}", r.number);
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("council: reviewer thread {} waits: its worker's head can't be read: {e:#}", r.number);
+                return;
+            }
+        }
     }
     if r.status == "stopped" && !verdicts(&items).iter().any(|v| v.by_thread == r.id) {
         // A restart cut the review off: continue it once instead of counting it as silent.
@@ -1810,7 +1889,7 @@ mod tests {
     }
 
     fn facts() -> Facts {
-        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, corrections: 0, correction_limit: 2, required: 1 }
+        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, corrections: 0, correction_limit: 2, required: 1 }
     }
 
     #[test]
@@ -1877,6 +1956,19 @@ mod tests {
         f.verdicts.push(v("h1", true, "r3", "a3"));
         f.reviewers = 3;
         assert_eq!(decide(&f), Step::Done);
+    }
+
+    #[test]
+    fn a_review_of_unknown_outcome_is_never_replaced() {
+        let mut f = facts();
+        f.required = 2;
+        f.reviewers = 2;
+        f.unknown_reviewers = 1;
+        // The other reviewer and an outside one passed on the same account: still one pass.
+        f.verdicts = vec![v("h1", true, "r2", "a2"), v("h1", true, "manual", "a2")];
+        assert_eq!(decide(&f), Step::Wait);
+        f.verdicts.push(v("h1", true, "other", "a3"));
+        assert_eq!(decide(&f), Step::Done, "enough independent passes need no answer from it");
     }
 
     #[test]
@@ -2016,7 +2108,7 @@ mod tests {
             CloudMonitor { last_check: Some(at), ..Default::default() },
             CloudMonitor { last_busy: Some(at), ..Default::default() },
         ] {
-            for status in ["working", "idle", "stopped"] {
+            for status in ["working", "idle", "stopped", "failed"] {
                 let r = cloud_review(status, lost(m.clone()));
                 assert!(!due(&r, 0, at + LOST_REVIEW_MS - 1), "{status} {m:?}");
                 assert!(due(&r, 0, at + LOST_REVIEW_MS), "{status} {m:?}");
@@ -2049,7 +2141,7 @@ mod tests {
         for state in ["completed", "failed"] {
             assert!(!lost_review(&cloud_review("idle", CloudMonitor { state: state.into(), ..unknown.clone() }), 1, late), "{state}");
         }
-        for status in ["queued", "starting", "failed", "done"] {
+        for status in ["queued", "starting", "done"] {
             assert!(!lost_review(&cloud_review(status, unknown.clone()), 1, late), "{status}");
         }
         let mut r = cloud_review("working", unknown.clone());

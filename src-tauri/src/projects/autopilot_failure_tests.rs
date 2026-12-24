@@ -780,6 +780,102 @@ async fn a_review_lost_while_council_was_closed_is_reported_after_the_restart() 
     f.assert_untouched();
 }
 
+/// An exit while a lost review is being reported leaves either the whole report or none of it, so
+/// the pass after a restart neither repeats nor loses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_report_is_completed_or_absent_never_repeated() {
+    let f = CloudReview::new().await;
+    let store = &f.r.st().store;
+    let said = || store.items(&f.worker, None).unwrap().iter().filter(|i| i.text.contains("Its outcome is unknown")).count();
+    // Cut off at each write in turn.
+    for table in ["thread_items", "coordinator_notes"] {
+        store.conn().execute_batch(&format!("CREATE TRIGGER cut AFTER INSERT ON {table} WHEN NEW.text LIKE '%outcome is unknown%' BEGIN SELECT RAISE(ABORT,'exit'); END")).unwrap();
+        f.tick().await;
+        assert_eq!((f.told().len(), said(), f.lost_actions().len()), (0, 0, 0), "{table}");
+        store.conn().execute_batch("DROP TRIGGER cut").unwrap();
+    }
+    f.tick().await;
+    assert_eq!((f.told().len(), said()), (1, 1));
+    let waiting = |st: &AppState| st.pending_notes.lock().unwrap().get(&f.r.project.id).map_or(0, |n| n.iter().filter(|n| n.text().contains("Its outcome is unknown")).count());
+    assert_eq!(waiting(f.r.st()), 1, "the running coordinator gets it without a restart");
+
+    // Even a claim left looking unfinished and long stale is not taken over.
+    store.conn().execute("UPDATE autopilot_actions SET completed=0,created_at=created_at-?1 WHERE action LIKE 'lost-review:%'", [30 * MINUTE]).unwrap();
+    f.lost(1, 80);
+    *f.r.st().status_tx.lock().unwrap() = None;
+    let root = f.r._root.path();
+    let h2 = host(root, &root.join("council.db"), &root.join("claude"));
+    h2.st.settings.write().unwrap().cloud_first = false;
+    for _ in 0..2 {
+        heartbeat::tick(&h2.st, &h2.st.sink(), crate::store::now_ms(), false).await;
+    }
+    assert_eq!((f.told().len(), said(), waiting(&h2.st)), (1, 1, 1));
+    f.assert_untouched();
+}
+
+/// Only the local monitor failed: the remote review may still be running, so it isn't replaced
+/// until its outcome is known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_local_monitor_does_not_start_a_second_review() {
+    let f = CloudReview::new().await;
+    let failed = |state: &str, minutes: i64| {
+        let at = crate::store::now_ms() - minutes * MINUTE;
+        f.set("failed", 1, json!({"state":state,"disconnected":true,"since":at,"last_event":at}));
+    };
+    failed("unknown", 5);
+    f.tick().await;
+    f.assert_untouched();
+    assert!(f.told().is_empty());
+    failed("unknown", 46);
+    f.tick().await;
+    f.tick().await;
+    f.assert_untouched();
+    assert_eq!(f.told().len(), 1);
+
+    // The provider reports that the turn failed: now it is replaced, once.
+    failed("failed", 0);
+    let log = Mutex::new(vec![]);
+    f.r.drive("the replacement to pass", true, &mut pass, &log, |r| r.status(&f.worker) == "done").await;
+    assert_eq!(f.r.reviewers_of(&f.worker).len(), 2);
+}
+
+/// Marking the lost reviewer done by hand is the explicit go-ahead for a replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_review_marked_done_by_hand_is_replaced_once() {
+    let f = CloudReview::new().await;
+    f.tick().await;
+    f.assert_untouched();
+    mark_done(f.r.st(), &f.r.st().sink(), &f.reviewer).await.unwrap();
+    let log = Mutex::new(vec![]);
+    f.r.drive("the replacement to pass", true, &mut pass, &log, |r| r.status(&f.worker) == "done").await;
+    assert_eq!(f.r.reviewers_of(&f.worker).len(), 2);
+}
+
+/// The branch moved on before the lost review answered. Its verdict counts for nothing, and the
+/// obsolete reviewer is finished without another prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_verdict_for_a_superseded_head_is_never_followed_up() {
+    for verdict in ["PASS", "FAIL"] {
+        let f = CloudReview::new().await;
+        f.tick().await;
+        let wt = f.r.st().store.thread(&f.worker).unwrap().worktree_path.unwrap();
+        git::git(Path::new(&wt), &["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "--allow-empty", "-qm", "more"]).unwrap();
+        f.completes(verdict).await;
+        f.tick().await;
+        let sent: Vec<_> = f.r.st().store.items(&f.reviewer, None).unwrap().into_iter().filter(|i| i.kind != "assistant").collect();
+        assert!(sent.is_empty(), "{verdict}: {sent:?}");
+        assert!(!f.r.actions(&f.reviewer).iter().any(|a| matches!(a.as_str(), "remind" | "resume")), "{verdict}");
+        assert_eq!(f.r.status(&f.reviewer), "done", "{verdict}");
+
+        let log = Mutex::new(vec![]);
+        f.r.drive("the new head to pass", true, &mut pass, &log, |r| r.status(&f.worker) == "done").await;
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1, "{verdict}: only the new head is reviewed");
+        assert_ne!(log[0].sha, f.head);
+        assert!(!f.r.actions(&f.worker).contains(&"correct".to_string()), "{verdict}: an old finding is never sent back");
+    }
+}
+
 /// A connected review may run for hours, and one hidden by the user or whose worker has moved on is
 /// left alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
