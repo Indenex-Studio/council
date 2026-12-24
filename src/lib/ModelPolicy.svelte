@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { automatic, available, profiles, type Model, type Policy, type Provider } from "./orchestration";
+  import { automatic, deniedBy, profiles, standardModel, usable, type Model, type Policy, type Provider } from "./orchestration";
 
   let { policy: p, models, provider, change }: {
     policy: Policy;
@@ -17,8 +17,13 @@
   }
 
   const ids = $derived([...new Set(models.map(m => m.id))]);
-  const choices = $derived(models.filter(available));
-  const efforts = $derived([...new Set(choices.filter(m => !p.model || p.model === m.id).flatMap(m => m.efforts))]);
+  const choices = $derived(models.filter(m => usable(m, models)));
+  // A generic `opus` reads as the standard Opus ID, except in a Codex policy.
+  const named = (id: string) => provider === "codex" || p.provider === "codex" ? id : standardModel(id);
+  const denied = (id: string) => deniedBy(p, id, provider);
+  // A saved generic `opus` routes as the standard Opus ID (unless the policy is Codex's).
+  const exact = $derived(p.model && named(p.model));
+  const efforts = $derived([...new Set(choices.filter(m => !exact || exact === m.id).flatMap(m => m.efforts))]);
   function supported(id: string) {
     return choices.some(m => m.id === id);
   }
@@ -55,9 +60,9 @@
   <label>Model
     <select value={p.model ?? ""} onchange={e => patch({ model: e.currentTarget.value || undefined, ...(!e.currentTarget.value && { pinned: undefined }) })}>
       <option value="">Automatic / inherit</option>
-      {#if p.model && !ids.includes(p.model)}<option disabled value={p.model}>{p.model} (unavailable)</option>{/if}
+      {#if p.model && !ids.includes(p.model)}<option disabled value={p.model}>{p.model}{exact !== p.model && supported(exact!) ? " (" + exact + ")" : " (unavailable)"}</option>{/if}
       {#each ids as id}
-        <option value={id} disabled={!supported(id) || p.denied?.includes(id)}>{id}{!supported(id) ? " (unavailable)" : p.denied?.includes(id) ? " (denied)" : ""}</option>
+        <option value={id} disabled={!supported(id) || denied(id)}>{id}{!supported(id) ? " (unavailable)" : denied(id) ? " (denied)" : ""}</option>
       {/each}
     </select>
   </label>
@@ -99,14 +104,14 @@
         }}>
           <option value="" disabled>Add a model…</option>
           {#each ids as id}
-            <option value={id} disabled={items.includes(id) || (key !== "denied" && (!choices.some(m => m.id === id && automatic(m)) || p.denied?.includes(id)))}>{id}</option>
+            <option value={id} disabled={items.includes(id) || (key !== "denied" && (items.map(named).includes(id) || !choices.some(m => m.id === id && automatic(m)) || denied(id)))}>{id}</option>
           {/each}
         </select>
       </label>
       <div>
         {#each items as id, i}
           <div class="row small">
-            <span class="grow">{id}{key !== "denied" && !supported(id) ? " (unavailable)" : ""}</span>
+            <span class="grow">{id}{key === "denied" ? "" : !supported(named(id)) ? " (unavailable)" : denied(named(id)) ? " (denied)" : named(id) !== id ? " (" + named(id) + ")" : ""}</span>
             {#if key !== "denied" && i > 0}
               <button class="ghost" aria-label={"Move " + id + " up in " + lists[key]} onclick={() => moveUp(key, i)}>Move up</button>
             {/if}

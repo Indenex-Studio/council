@@ -107,6 +107,167 @@ pub fn model_id(m: &str) -> Result<()> {
     Ok(())
 }
 
+/// The exact model Council launches for Claude's generic `opus` choice.
+pub const STANDARD_OPUS: &str = "claude-opus-5-6";
+
+/// The exact ID for a generic Claude `opus` choice (any letter case, keeping a `[1m]` suffix),
+/// or None for everything else: exact IDs, older Opus pins and other families stay as given.
+/// This names the request only. It never establishes that an account can use the model.
+pub fn standard_model(model: &str) -> Option<String> {
+    let lower = model.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "opus" => Some(STANDARD_OPUS.into()),
+        "opus[1m]" => Some(format!("{STANDARD_OPUS}[1m]")),
+        _ => None,
+    }
+}
+
+/// A Claude ID without its `[1m]` context suffix, when it has one. The suffix asks for a context
+/// size on the same model, so whatever restricts the base ID restricts the suffixed one too.
+pub fn context_base(kind: BackendKind, model: &str) -> Option<&str> {
+    let at = model.len().checked_sub(4)?;
+    (kind == BackendKind::Claude && at > 0 && model.is_char_boundary(at) && model[at..].eq_ignore_ascii_case("[1m]"))
+        .then(|| &model[..at])
+}
+
+/// Refuse a `[1m]` selection whose base ID is denied, paid or unavailable. The suffixed ID's own
+/// restrictions are checked where it is selected. Any restricting row wins over a permissive one.
+pub(crate) fn guard_base(
+    store: &Store,
+    account: Option<&str>,
+    kind: BackendKind,
+    model: &str,
+    denied: &[Value],
+) -> Result<()> {
+    let Some(base) = context_base(kind, model) else {
+        return Ok(());
+    };
+    ensure!(!denied.iter().any(|id| id.as_str() == Some(base)), "Model denied");
+    open_rows(&store.conn(), account, kind, base)
+}
+
+/// Every catalog row for this exact ID must be free of paid flags and available. No row is no
+/// restriction. Any restricting row wins.
+fn open_rows(c: &rusqlite::Connection, account: Option<&str>, kind: BackendKind, id: &str) -> Result<()> {
+    let mut q = c.prepare(
+        "SELECT body FROM orchestration_models WHERE model=?1 COLLATE NOCASE AND (account=?2 OR ?2 IS NULL)",
+    )?;
+    for body in q.query_map(params![id, account], |r| r.get::<_, String>(0))? {
+        let v: Value = serde_json::from_str(&body?)?;
+        if v["provider"].as_str().is_some_and(|p| p != kind.as_str()) {
+            continue;
+        }
+        let open = v["account_available"] == true
+            && v["subscription_included"] != false
+            && v.get("billing").is_none_or(|b| b == "unknown" || b == "subscription")
+            && ["paid", "requires_credits", "extra_usage", "requires_extra_usage", "fable"]
+                .iter()
+                .all(|k| v.get(*k).is_none_or(|flag| flag == false));
+        ensure!(open, "Model unavailable on this account");
+    }
+    Ok(())
+}
+
+/// The account's policy for a model the provider reports in place of the one requested (the same
+/// ID with or without `[1m]`, or the ID behind a stored alias). The reported ID must pass what a
+/// direct selection of it would: the allow-lists and denials that apply to this agent, and the restrictions on
+/// its own catalog row and on its base ID. The launch only checked the requested ID.
+pub(crate) fn guard_reported(
+    c: &rusqlite::Connection,
+    account: &str,
+    kind: BackendKind,
+    project: Option<&str>,
+    agent: &str,
+    model: &str,
+) -> Result<()> {
+    let base = context_base(kind, model);
+    for layer in routing::layers_on(c, kind.as_str(), project, Some(agent), None)? {
+        // Every allow-list that applies must name the reported ID exactly, as routing requires
+        // (policy::qualify). The layer already reads a generic `opus` entry as the exact ID too.
+        // An entry in another letter case admits nothing here, as it admits nothing there.
+        if let Some(allowed) = layer.get("allowed") {
+            let allowed = allowed.as_array().context("Expected model list")?;
+            ensure!(allowed.iter().any(|id| id.as_str() == Some(model)), "Model not allowed");
+        }
+        for id in layer["denied"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            ensure!(
+                !id.eq_ignore_ascii_case(model) && !base.is_some_and(|b| id.eq_ignore_ascii_case(b)),
+                "Model denied"
+            );
+        }
+    }
+    open_rows(c, Some(account), kind, model)?;
+    base.map_or(Ok(()), |b| open_rows(c, Some(account), kind, b))
+}
+
+/// `standard_model` for a model chosen for `kind`. Only Claude has a generic Opus.
+pub fn standard_for(kind: BackendKind, model: Option<String>) -> Option<String> {
+    match (kind, model) {
+        (BackendKind::Claude, Some(m)) => Some(standard_model(&m).unwrap_or(m)),
+        (_, m) => m,
+    }
+}
+
+/// A policy, role default or request as routing reads it for `provider`: every generic Claude
+/// `opus` it names becomes the standard Opus ID, so a policy, a preview and a launch agree. A
+/// generic entry in `allowed` or `denied` keeps its spelling and also covers the exact ID, and a
+/// denial covers its ID in any letter case. The stored policy is not rewritten, and Codex
+/// policies are left alone.
+pub(crate) fn standard_policy(provider: Option<&str>, v: &mut Value) {
+    if provider == Some("codex") || v["provider"] == "codex" {
+        return;
+    }
+    let Some(fields) = v.as_object_mut() else {
+        return;
+    };
+    for (k, x) in fields.iter_mut() {
+        match k.as_str() {
+            "model" => {
+                if let Some(id) = x.as_str().and_then(standard_model) {
+                    *x = json!(id);
+                }
+            }
+            "preferred" | "fallbacks" => {
+                for entry in x.as_array_mut().into_iter().flatten() {
+                    if let Some(id) = entry.as_str().and_then(standard_model) {
+                        *entry = json!(id);
+                    }
+                }
+            }
+            "allowed" | "denied" => {
+                // Claude IDs are lowercase. A denial typed in another letter case still denies the
+                // model everywhere, while an allow-list entry must name it exactly.
+                let denial = k == "denied";
+                if let Some(list) = x.as_array_mut() {
+                    let named = |e: &str| standard_model(e).or_else(|| denial.then(|| e.to_ascii_lowercase()));
+                    let exact: Vec<Value> = list.iter().filter_map(|e| e.as_str().and_then(named)).map(Value::from).collect();
+                    for id in exact {
+                        if !list.contains(&id) {
+                            list.push(id);
+                        }
+                    }
+                }
+            }
+            "role_defaults" => {
+                for route in x.as_object_mut().into_iter().flat_map(|roles| roles.values_mut()) {
+                    standard_policy(provider, route);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A `spawn_worker` request with a generic `opus` model named exactly, unless it asks for Codex.
+pub fn standard_request(args: &Value) -> Value {
+    let mut out = args.clone();
+    let codex = [&args["backend"], &args["provider"]].iter().any(|v| *v == "codex");
+    if let (false, Some(id)) = (codex, args["model"].as_str().and_then(standard_model)) {
+        out["model"] = json!(id);
+    }
+    out
+}
+
 fn validate(v: &Value, provider: Option<&str>) -> Result<()> {
     for (k, x) in v.as_object().context("Expected a policy object")? {
         match k.as_str() {
@@ -234,7 +395,9 @@ fn legacy_choice(
         BackendKind::Claude => &s.claude_model,
         BackendKind::Codex => &s.codex_model,
     };
-    let mut model = (!legacy.is_empty()).then(|| legacy.clone());
+    // The settings default is a generic choice, not a stored pin: `opus` names the standard Opus
+    // at every launch. An explicit thread model below is kept exactly as stored.
+    let mut model = standard_for(kind, (!legacy.is_empty()).then(|| legacy.clone()));
     let mut scoped_model = false;
     let mut effort = None;
     let mut pin = None;
@@ -256,13 +419,17 @@ fn legacy_choice(
         }
     }
     if let Some(m) = explicit.filter(|m| !m.is_empty()) {
-        scoped_model = pin.is_some() || preview.is_some_and(|x| x["policy"]["model"] == m);
+        scoped_model = pin.is_some()
+            || preview.is_some_and(|x| {
+                x["policy"]["model"].as_str().is_some_and(|p| standard_for(kind, Some(p.into())).as_deref() == Some(m))
+            });
         model = Some(m.to_owned())
     }
     if let Some(m) = &model {
         model_id(m)?;
+        let base = context_base(kind, m);
         ensure!(
-            !denied.iter().any(|id| id.as_str() == Some(m.as_str())),
+            !denied.iter().any(|id| id.as_str() == Some(m.as_str()) || (base.is_some() && id.as_str() == base)),
             "Model denied"
         );
         ensure!(
@@ -285,6 +452,7 @@ impl Choice {
         let Some(model) = &self.model else {
             return Ok(self);
         };
+        guard_base(store, account, kind, model, &[])?;
         let c = store.conn();
         let body:Option<String>=c.query_row("SELECT body FROM orchestration_models WHERE model=?1 AND (account=?2 OR ?2 IS NULL) AND json_extract(body,'$.provider')=?3 ORDER BY json_extract(body,'$.available') DESC LIMIT 1",params![model,account,kind.as_str()],|r|r.get(0)).optional()?;
         if let Some(data) = body {
@@ -369,8 +537,10 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
     let launch_preview = destination
         && input["preview_kind"] != "policy"
         && matches!(input["scope"].as_str(), Some("agent" | "project"));
+    // A picker or coordinator proposal for generic `opus` previews the model a launch would use.
+    let proposed = standard_for(kind, input["policy"]["model"].as_str().map(String::from));
     let explicit = if launch_preview {
-        input["policy"]["model"].as_str()
+        proposed.as_deref()
     } else {
         t.as_ref()
             .filter(|t| t.backend == kind.as_str())

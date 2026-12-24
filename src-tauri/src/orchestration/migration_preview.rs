@@ -515,7 +515,13 @@ impl View<'_> {
         } else if explicit.is_some() {
             ("thread.model", "Keep the existing session selection. Coverage is unknown")
         } else {
-            (setting, "Inherit the CLI setting verbatim. Coverage is unknown")
+            // A generic Claude `opus` setting launches as the standard Opus ID (standard_model).
+            let note = if model.as_deref() == Some(legacy.as_str()) {
+                "Inherit the CLI setting verbatim. Coverage is unknown"
+            } else {
+                "Launch the setting's generic Opus as this exact ID. Coverage is unknown"
+            };
+            (setting, note)
         };
         row["model_source"] = json!(source);
         row["reason"] = json!(explanation);
@@ -856,7 +862,8 @@ mod tests {
         assert_eq!(routes[2]["model"], "old-default");
         assert_eq!(routes[3]["status"], "inherited");
         assert_eq!(routes[3]["model_source"], "claude_model");
-        assert_eq!(routes[3]["model"], "Opus[1m]");
+        assert_eq!(routes[3]["model"], "claude-opus-5-6[1m]");
+        assert!(routes[3]["reason"].as_str().is_some_and(|e| e.contains("generic Opus")), "{}", routes[3]);
         assert_eq!(routes[3]["coverage"], "unknown");
         assert_eq!(routes[4]["thread_id"], old.id);
         assert_eq!(routes[4]["status"], "explicit");

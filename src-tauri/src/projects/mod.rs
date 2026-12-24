@@ -678,8 +678,14 @@ pub(crate) fn prepare_thread(st:&AppState,n:&NewThread,options:serde_json::Value
             bail!("This Claude account is at its usage limit");
         }
     }
-    let model = n.model.clone().filter(|m| !m.is_empty());
+    // A new agent's generic `opus` is stored and launched as the standard Opus ID.
+    let model = crate::orchestration::standard_for(account.kind, n.model.clone().filter(|m| !m.is_empty()));
     let mut options = options;
+    if account.kind == BackendKind::Claude {
+        if let Some(id) = options["model"].as_str().and_then(crate::orchestration::standard_model) {
+            options["model"] = json!(id);
+        }
+    }
     let task = options.as_object_mut().context("Expected launch options")?.remove("task").unwrap_or_else(||json!({}));
     dispatch::validate_task(&st.store, &project.id, &n.profile, n.cloud, &task)?;
     // Only supplied fields are hard. Never materialize a routed default as a pin.
@@ -1571,7 +1577,7 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     let account = st.store.account(account_id)?;
     let before = st.store.thread(thread_id)?;
     if crate::orchestration::review_host::assigned(&before) { bail!("Review destination is fixed"); }
-    let model = model.filter(|m| !m.is_empty());
+    let model = crate::orchestration::standard_for(account.kind, model.filter(|m| !m.is_empty()));
     crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&before.project_id), Some(thread_id), model.as_deref(), None)?;
     if before.cloud {
         bail!("A cloud worker can't move to another account; start a new one from its branch instead");

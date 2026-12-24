@@ -46,7 +46,7 @@
     if (!provider && !policy.provider && policy.model && new Set(models.map(m => m.provider)).size > 1) {
       return "Restrict this model to its provider or choose a provider-specific scope.";
     }
-    return policyProblem(policy, models);
+    return policyProblem(policy, models, provider);
   });
   const mismatch = $derived(decision && decisionProblem(decision, policy, models.filter(m => !accountId || m.account_id === accountId), false));
   const agent = $derived(target && data?.agents.find(a => a.thread_id === target.id && a.provider === target.backend &&
