@@ -48,19 +48,45 @@ impl Echo {
         Diagnostic(text.lines().map(|line| self.line(line)).collect())
     }
 
+    /// Stands for every character of a quoted span, spaces included.
+    const QUOTED: char = '\u{1}';
+
+    /// Blank out quoted spans wherever they start: at a word, after `key=`,
+    /// inside brackets. A quoted span is a value the launcher repeats, never
+    /// its own statement. Inside a span a backslash escapes the next
+    /// character. A span that never closes runs to the end of the line. An
+    /// apostrophe directly after a letter or digit is part of a word.
+    fn unquoted(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let (mut quote, mut escaped, mut before) = (None, false, ' ');
+        for c in line.chars() {
+            match quote {
+                Some(_) if escaped => escaped = false,
+                Some(_) if c == '\\' => escaped = true,
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None if matches!(c, '"' | '`') || (c == '\'' && !before.is_alphanumeric()) => quote = Some(c),
+                None => {
+                    out.push(c);
+                    before = c;
+                    continue;
+                }
+            }
+            out.push(Self::QUOTED);
+            before = c;
+        }
+        out
+    }
+
     fn line(&self, line: &str) -> Line {
-        const QUOTES: [char; 3] = ['\'', '"', '`'];
+        let line = Self::unquoted(line);
         let raw: Vec<&str> = line.split_whitespace().collect();
-        let mut quote = None;
+        // Where an unquoted value starts, nobody can say where it ends: a path
+        // or a `key=value` may run on with spaces. The rest of the line is not read.
+        let mut value = false;
         let words: Vec<Option<String>> = raw.iter().map(|raw| {
-            // Quoted text is a value the launcher repeats, not its own statement.
-            let open = raw.trim_start_matches(['(', '[']);
-            let opened = quote.is_none() && open.starts_with(QUOTES);
-            if opened { quote = open.chars().next(); }
-            let quoted = quote.is_some();
-            let close = raw.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
-            if quote.is_some_and(|q| close.ends_with(q) && !(opened && open.len() == 1)) { quote = None; }
-            if quoted { return None; }
+            value |= raw.contains(['=', '/', '\\', Self::QUOTED]);
+            if value { return None; }
             // Plain prose only: one run of letters or of digits. A path, a file
             // name, an identifier, a `key=value` or a token is none of these.
             let word = raw.trim_matches(['(', ')', '[', ']', '.', ',', ';', ':', '!', '?']).to_lowercase();
@@ -107,9 +133,11 @@ impl Line {
 }
 
 /// The launcher's own statements, line by line. Only the structure of a
-/// diagnostic is trusted: whole plain words in order, on one line. Paths,
-/// file names, quoted values, identifiers and anything the prompt contains
-/// are not words here, so `reconnect.json` or `limit-7341-x` says nothing.
+/// diagnostic is trusted: whole plain words in order, on one line, before
+/// any value. Quoted spans, paths, `key=value` pairs and everything after
+/// them, file names, identifiers and anything the prompt contains are not
+/// words here, so `reconnect.json`, `limit-7341-x` or
+/// `token="x (limit 7341) y"` says nothing.
 /// That can cost a specific description. It never produces a wrong one.
 /// Nothing kept here leaves this type: callers get fixed descriptions and
 /// one validated number.

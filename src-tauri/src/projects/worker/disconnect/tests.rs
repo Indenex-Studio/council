@@ -456,6 +456,30 @@ fn only_the_launchers_own_words_are_classified_and_none_of_them_is_kept() {
         ("error: cannot read /etc/unauthorized.d/login.conf (quota.json)", (None, false, None)),
         ("error: 'unauthorized", (None, false, None)),
         ("stream\nended", (None, false, None)),
+        // Quoted spans anywhere in a word say nothing, also after key= (T520).
+        ("error: unauthorized path=\"/private/reconnect reconnect file\"", (SIGN_IN, false, None)),
+        ("error: path=\"/private/reconnect reconnect file\" unauthorized", (None, false, None)),
+        ("Error: too many requests token=\"private (limit 7341) value\"", (LIMIT, false, None)),
+        ("Error: too many requests token='private (limit 7341) value'", (LIMIT, false, None)),
+        ("Error: too many requests token=`private (limit 7341) value`", (LIMIT, false, None)),
+        ("Error: too many requests [\"x\" (limit 7341)]", (LIMIT, false, None)),
+        ("Error: too many requests (\"limit 7341\")", (LIMIT, false, None)),
+        // An escaped quote does not end the span, and an unterminated span takes the rest of the line.
+        ("Error: too many requests token=\"a \\\" (limit 7341) reconnect\"", (LIMIT, false, None)),
+        ("Error: too many requests token=\"a \\\\\" (limit 30)", (LIMIT, false, None)),
+        ("Error: too many requests token=\"private (limit 7341) reconnect", (LIMIT, false, None)),
+        ("Error: too many requests \\\"quoted\\\" (limit 7341) reconnect", (LIMIT, false, None)),
+        ("error: note='it''s (limit 7341) reconnect' unauthorized", (None, false, None)),
+        // An unquoted value has no known end either: nothing after it is read.
+        ("Error: too many requests token=private (limit 7341) reconnect", (LIMIT, false, None)),
+        ("Error: too many requests in /private/my dir (limit 7341) reconnect", (LIMIT, false, None)),
+        ("Error: too many requests C:\\private dir (limit 7341) reconnect", (LIMIT, false, None)),
+        // Positive controls: plain statements before any value still count, apostrophes included.
+        ("Error: too many requests (limit 30) token=\"private (limit 7341) value\"", (LIMIT, false, Some(30))),
+        ("Error: the account's quota is used up (limit 30)", (LIMIT, false, Some(30))),
+        ("Error: users' sessions timed out", (None, true, None)),
+        ("Error: can't continue, stream disconnected path=\"/private/x\"", (None, true, None)),
+        ("error: unauthorized, log in again", (SIGN_IN, false, None)),
     ] {
         assert_eq!(read(stderr, "Build the thing"), expected, "{stderr}");
     }
@@ -738,4 +762,42 @@ fn only_a_same_turn_record_without_a_task_is_bound() {
     record(&mut m, Lost::new(Cause::LauncherExit, 90, None), "turn-1", None, Some("task-1"));
     let d = m.disconnect.unwrap();
     assert_eq!((d.cause, d.at, d.task.as_deref()), (Cause::StreamError, 50, Some("task-1")));
+}
+
+#[tokio::test]
+async fn quoted_values_decide_neither_cause_nor_limit() {
+    // T520: path="/private/reconnect reconnect file" on an unauthorized launch.
+    let f = Fixture::new();
+    f.monitor(Some("d498-quoted-path")).await;
+    f.delivered("d498-quoted-path", "cloud_uncertain").await;
+    f.until("noticed", Fixture::noticed).await;
+    let d = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+    assert_eq!((d.cause, d.exit_code), (Cause::LauncherExit, Some(1)));
+    assert!(f.notices()[0].text.contains("launcher exited with code 1"));
+    assert!(!f.exposed().contains("/private"));
+    f.stop().await;
+    // Positive control: the launcher's own unquoted statement is still read.
+    let f = Fixture::new();
+    f.monitor(Some("d498-lost-stderr")).await;
+    f.delivered("d498-lost-stderr", "cloud_uncertain").await;
+    f.until("noticed", Fixture::noticed).await;
+    assert_eq!(f.thread().cloud_monitor.unwrap().disconnect.unwrap().cause, Cause::StreamError);
+    f.stop().await;
+
+    // T520: too many requests token="private (limit 7341) value". Refused, with no number.
+    let refusal = |f: &Fixture| f.thread().error.unwrap();
+    for (prompt, limit) in [("d498-quoted-limit", ""), ("d498-plain-cap", " (limit 30)")] {
+        let f = Fixture::with_task(false);
+        f.start(Some(prompt), true).await;
+        f.until("failed", |f| f.thread().status == "failed").await;
+        f.until("unregistered", |f| f.st.workers.try_lock().is_ok_and(|w| !w.contains_key(&f.id))).await;
+        let fixed = format!("Codex did not accept the cloud task: Codex reported a capacity or rate limit{limit}. Nothing was created in Codex. New cloud tasks on this account wait ");
+        assert!(refusal(&f).starts_with(&fixed), "{prompt}: {}", refusal(&f));
+        // Neither the stored error, an item, a notice nor an event holds a private number or word.
+        let exposed = f.exposed();
+        for leak in ["7341", "7342", "7343", "private", "token"] {
+            assert!(!exposed.contains(leak), "{prompt}: {leak} was recorded");
+        }
+        assert!(f.notices().is_empty(), "{prompt}");
+    }
 }

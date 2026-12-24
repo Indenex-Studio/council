@@ -116,6 +116,19 @@ case "$msg" in
     bound
     case "$msg" in *-then-end) exit 1;; esac
     exec sleep 30;;
+  d498-quoted-path)
+    # T520: an unauthorized launch whose diagnostic carries a quoted value after key=.
+    bound
+    echo 'error: unauthorized path="/private/reconnect reconnect file" note='"'"'stream ended, timed out'"'"' then reconnect' >&2
+    exit 1;;
+  d498-quoted-limit*)
+    # T520: a refusal whose only numbers sit inside quoted or unquoted values.
+    echo 'Error: too many requests token="private (limit 7341) value" id=private (limit 7342) /private/dir (limit 7343)' >&2
+    exit 1;;
+  d498-plain-cap*)
+    # Positive control: the same refusal, stating its limit in plain words.
+    echo 'Error: too many requests (limit 30) token="private (limit 7341) value"' >&2
+    exit 1;;
   d498-hold)
     bound; progress
     exec sleep 30;;
