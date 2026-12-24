@@ -85,6 +85,33 @@ Details, commands and times: [refresh/EVIDENCE.md](refresh/EVIDENCE.md).
 
 Details, commands and times: [refresh-2/EVIDENCE.md](refresh-2/EVIDENCE.md).
 
+## Pin set `refresh-3`: NOT PASSED
+
+> Pins given by the coordinator after T500's fix for an interrupted send. T498, T499 and T501 are as in refresh-2.
+
+- Base `c45a010dda2375b9f3190a3978b3146677b08b1e`, combined tree `e70a6e99738afb7da1977ad4c73e2c0224447323`
+- Pins: T498 `f2c8ab2438c20d1824decb6c3193310529831cba`, T499 `6bd5e8c236109b66b561357369670c618b7ec2b2`, T500 `dc45f9fa7de61dacd3a2fce4ae165ab4d200c8e6`, T501 `747ca186bfe77c8894a3fed560c9104d7148d52d`
+- Branches that had moved past their pin when this ran, untested here: T498 (now `41e120c13045f5da2098fa582c6bcd21c7aaf4e3`)
+- Missing tools: none
+
+| Step | Result |
+|---|---|
+| Tools | pass: git version 2.43.0, cargo 1.97.0 (c980f4866 2026-06-30), rustc 1.97.0 (2d8144b78 2026-07-07), Python 3.13.18, sh present, v22.24.0, 10.9.9 |
+| Pins and paths | pass: 4 pins on base c45a010dda23, 15 changed paths, none shared; moved past its pin on origin, with the pin still in its history: T498 |
+| Combined tree | pass: tree e70a6e99738afb7da1977ad4c73e2c0224447323; each changed path equals its branch |
+| Test overlay | pass: 2 files added, 3 lines appended to a test-only module; no production source changed |
+| Front end for embedding | pass: front end built for embedding |
+| Compilation of every target | pass: library, app binary and 4 test executables compiled (15 warning lines) |
+| Combined regression tests (this harness) | pass: 8 tests passed, 0 failed, 0 ignored |
+| T498's own tests in the combined tree | pass: 8 tests passed, 0 failed, 0 ignored |
+| T499's own tests in the combined tree | pass: 19 tests passed, 0 failed, 0 ignored |
+| T500's own tests in the combined tree | pass: 27 tests passed, 0 failed, 0 ignored |
+| T500's named cases, each by its exact name | **FAIL**: 2 of 3 named tests ran |
+| T501's own tests in the combined tree | pass: 42 tests passed, 0 failed, 0 ignored |
+| Whole lib suite of the combined tree | pass: 933 tests passed, 0 failed, 13 ignored |
+
+Details, commands and times: [refresh-3/EVIDENCE.md](refresh-3/EVIDENCE.md).
+
 ## Limitations
 
 - The CLIs are stand-ins. No provider, account or network was used, and no real `codex` or `claude` ran.
