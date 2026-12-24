@@ -199,7 +199,7 @@ def main():
             raise Failed("; ".join(problems))
         where = "each branch on origin is at its pin" if remote else "no origin remote here: pins checked against local objects only"
         if moved:
-            where = f"on origin {', '.join(moved)} have moved past their pins, which are still in their history"
+            where = f"moved past its pin on origin, with the pin still in its history: {', '.join(moved)}"
         return f"4 pins on base {base[:12]}, {len(seen)} changed paths, none shared; {where}"
 
     def reconstruct():
@@ -226,13 +226,13 @@ def main():
         shutil.copy2(OVERLAY / FAKE_FILE, tree / "src-tauri/tests/fakes" / FAKE_FILE)
         with open(tree / HOST_FILE, "a") as f:
             f.write(MOD_LINES)
-        status = sorted(git("status", "--porcelain", cwd=tree).splitlines())
-        expected = sorted([f" M {HOST_FILE}", f"?? src-tauri/src/projects/{TEST_FILE}", f"?? src-tauri/tests/fakes/{FAKE_FILE}"])
+        status = sorted(line.strip() for line in git("status", "--porcelain", cwd=tree).splitlines())
+        expected = sorted([f"M {HOST_FILE}", f"?? src-tauri/src/projects/{TEST_FILE}", f"?? src-tauri/tests/fakes/{FAKE_FILE}"])
         if status != expected:
             raise Failed(f"unexpected changes in the tree: {status}")
         if git("diff", "--numstat", cwd=tree).split() != ["3", "0", HOST_FILE]:
             raise Failed("the overlay changed more than the three added lines")
-        facts["overlay"] = [s.strip() for s in status]
+        facts["overlay"] = status
         return "2 files added, 3 lines appended to a test-only module; no production source changed"
 
     def frontend():
