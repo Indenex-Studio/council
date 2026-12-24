@@ -954,3 +954,33 @@ it("keeps async paste private across Ask navigation, failure, retry and cancella
     expect(target.querySelector(".thumb")).toBeNull();
   } finally { await unmount(component); app.accounts = accounts; }
 });
+
+it("shows when each saved assistant reply arrived in project chat, and nothing on other messages", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"], now: new Date(2026, 11, 24, 23, 59, 50) });
+  const project = { id: "A", coordinator_account_id: "c", reviewer_account_id: null } as Project;
+  const sent = new Date(2026, 11, 24, 15, 4).getTime();
+  const item = (id: string, kind: string, created_at: number) => ({ id, thread_id: "c", kind, label: kind, text: id, data: null, status: null, ref: null, created_at });
+  const coordinator = { id: "c", kind: "coordinator", project_id: "A", account_id: "c", generation: 2, status: "working", last_activity: null };
+  vi.spyOn(api, "projectChat").mockResolvedValue({
+    coordinator, reviewer: null, coordinator_running: true, reviewer_running: false, decisions: [], revision: "r", has_older: false,
+    items: [item("question", "user", sent - 1000), item("answer", "assistant", sent), item("undated", "assistant", 0), item("note", "note", sent)],
+  } as unknown as ProjectChat);
+  const component = mount(ProjectChatView, { target, props: { project } });
+  try {
+    await vi.waitFor(() => expect(target.querySelector('[data-item="undated"]')).toBeTruthy());
+    const times = () => [...target.querySelectorAll("time")];
+    expect(times()).toHaveLength(1);
+    expect(times()[0].closest("[data-item]")!.getAttribute("data-item")).toBe("answer");
+    expect(times()[0].dateTime).toBe(new Date(sent).toISOString());
+    const before = times()[0].textContent!;
+    // A reply still being written has no time yet.
+    events.get("thread-event")!({ thread_id: "c", account_id: "c", project_id: "A", generation: 2, kind: "delta", text: "partial", turn_id: "t", message_id: "m" });
+    await vi.waitFor(() => expect(target.querySelector(".live")).toBeTruthy());
+    expect(target.querySelector(".live time")).toBeNull();
+    // Left open past midnight, the same reply gains its date.
+    vi.advanceTimersByTime(30_000);
+    await tick();
+    expect(times()[0].textContent).not.toBe(before);
+    expect(times()[0].textContent).toContain(before);
+  } finally { await unmount(component); vi.useRealTimers(); }
+});
