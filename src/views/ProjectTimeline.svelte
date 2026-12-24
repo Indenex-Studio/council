@@ -24,6 +24,7 @@
   import ChatIndex from "../lib/ChatIndex.svelte";
   import { questionOptions } from "../lib/questions";
   import { parkMessage, saveMessage } from "../lib/knowledge";
+  import { replyTime } from "../lib/replyTime";
 
   let { project }: { project: Project } = $props();
   // The parent keys this component by conversation, including all asynchronous actions.
@@ -32,6 +33,12 @@
   const draft = projectDraft(timeline.id);
   const onDictation = draft.capture(joinText);
   onMount(() => timeline.start());
+  // Changes once a day, so a chat left open past midnight adds the date to yesterday's replies.
+  let today = $state(new Date().toDateString());
+  onMount(() => {
+    const timer = setInterval(() => (today = new Date().toDateString()), 30_000);
+    return () => clearInterval(timer);
+  });
   let showIndex = $state(false);
   const items = $derived(timeline.view?.items ?? []);
   // The latest reply, if nothing of yours came after it: its plain-text choices become buttons.
@@ -208,9 +215,10 @@
 
 {#snippet replyHeader(thread_id: string, item?: Item)}
   {@const seat = seatOf({ thread_id })}
+  {@const at = item && replyTime(item.created_at, today)}
   <div class="who small row">
     <BackendMark kind={seat.kind} size={13} />
-    <span class="muted grow">{seat.name}</span>
+    <span class="muted grow">{seat.name}{#if at}{" · "}<time class="at" datetime={at.iso} title={at.full}>{at.short}</time>{:else if !item}<span class="at hold" aria-hidden="true"> · 00:00 PM</span>{/if}</span>
     <span class="save"><CopyButton text={item?.text ?? ""} /></span>
     <button class="ghost tiny save" onclick={() => item && saveItem(item)} disabled={!timeline.canAct || !item || savedItems[item.id]} title="Save this reply to Knowledge">{item && savedItems[item.id] ? "Saved" : "Save to Knowledge"}</button>
     <button class="ghost tiny save" onclick={() => item && parkItem(item)} disabled={!timeline.canAct || !item || parkedItems[item.id]} title="Put this on the parking lot">{item && parkedItems[item.id] ? "Parked" : "Park"}</button>
@@ -401,9 +409,11 @@
   .user { align-self: flex-end; max-width: 80%; background: var(--selected); border-radius: 12px; padding: 6px 14px 8px; }
   .who { margin-bottom: 2px; gap: 6px; }
   .assistant { max-width: 900px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px 12px; }
+  .at { white-space: nowrap; }
   .save { font-size: 11.5px; padding: 0 6px; opacity: 0; }
   .assistant:hover .save, .save:focus-visible, .save:disabled { opacity: 1; }
-  @media (hover: none) { .save { opacity: 0.7; } }
+  /* The buttons always show on a touch screen: they move to a second line before the name and time wrap. */
+  @media (hover: none) { .save { opacity: 0.7; } .assistant .who .grow { flex: 1 1 auto; } }
   .live { opacity: 0.85; }
   .note { border-left: 3px solid var(--border); padding: 2px 10px; }
   .tool { border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; text-align: left; max-width: 900px; }
@@ -426,7 +436,7 @@
   @media (hover: none) { .hov { opacity: 0.7; } }
 
   /* Keep the same line breaks when streaming ends or seat controls change. */
-  .live .save, .seat button:disabled { visibility: hidden; }
+  .hold, .live .save, .seat button:disabled { visibility: hidden; }
   .chat .seat, .chat .seat select { min-width: 0; }
   .assistant .who { flex-wrap: wrap; }
 </style>
