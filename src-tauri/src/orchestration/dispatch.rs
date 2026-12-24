@@ -156,8 +156,9 @@ fn web_session(store: &Store, t: &Thread) -> Result<Reservation> {
 fn reservation(store: &Store, peer: &Thread, candidate: &Thread, unconfirmed: &HashMap<String, Value>) -> Result<Reservation> {
     if peer.codex_history_only() { return Ok(Reservation::Free); }
     // A reviewer writes nothing, so losing sight of one holds no files. A slot
-    // held until someone looks would stop the project.
-    let lost_reviewer = peer.profile == "read_only" && peer.status == "stopped";
+    // held until someone looks would stop the project. Marked done, someone did
+    // look: that is the go-ahead for the next review.
+    let lost_reviewer = peer.profile == "read_only" && matches!(peer.status.as_str(), "stopped" | "done");
     if candidate.session_id.is_none() && !lost_reviewer
         && (peer.codex_recovery_held() || unconfirmed.contains_key(&peer.id)) {
         return Ok(Reservation::Uncertain);

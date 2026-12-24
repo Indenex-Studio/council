@@ -495,6 +495,33 @@ pub(crate) fn web_session_read(store: &Store, thread: &str, head: Option<&str>) 
     Ok(())
 }
 
+/// The branch head that was read last, if anything was pushed.
+fn head_read(store: &Store, thread: &str) -> Result<Option<String>> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row("SELECT detail FROM autopilot_actions WHERE thread_id=?1 AND sha='' AND action='read'", [thread], |r| r.get(0))
+        .optional()?.flatten())
+}
+
+/// When Council last decided that this web session head is over: it went quiet, or its review began.
+fn judged_at(store: &Store, thread: &str, head: &str) -> Result<Option<i64>> {
+    Ok(store.conn().query_row(
+        "SELECT max(created_at) FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND completed=1 AND (action='quiet' OR action LIKE 'review:%')",
+        params![thread, head],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether the web session's head read last still answers everything it was sent: it carries the
+/// newest message's mark, or was judged over after that message.
+pub(crate) fn web_session_settled(store: &Store, t: &Thread) -> Result<bool> {
+    if super::web_turns::finished(store, t)? {
+        return Ok(true);
+    }
+    let Some(head) = head_read(store, &t.id)? else { return Ok(false) };
+    Ok(judged_at(store, &t.id, &head)? > last_message(store, &t.id)?)
+}
+
 /// The turn that the head read last marks as finished (see `web_turns`), if it is marked.
 pub(crate) fn head_marked(store: &Store, thread: &str) -> Result<Option<i64>> {
     let c = store.conn();
@@ -564,8 +591,16 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
         return wait();
     }
     let project = st.store.project(&t.project_id)?;
-    let head = super::claude_cloud::delivery(st, &project, t).await?;
-    report_kept_files(st, sink, t, head.as_deref())?;
+    let head = match super::claude_cloud::delivery(st, &project, t).await {
+        Ok(head) => head,
+        // A branch still at its base, or not ahead of it, has nothing to review. Its session can be
+        // as silent as any other, and nothing else would say so.
+        Err(e) => {
+            report_kept_files(st, sink, t, head_read(&st.store, &t.id)?.as_deref(), false)?;
+            return Err(e);
+        }
+    };
+    report_kept_files(st, sink, t, head.as_deref(), true)?;
     let Some(head) = head else {
         return wait();
     };
@@ -580,12 +615,9 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
         return wait();
     }
     // A commit message never changes: read it until the head is marked, quiet or under review.
-    let handled = history(st, &t.id)?.iter().any(|c| c.sha == head && (c.action == "quiet" || c.action.starts_with("review:")));
-    let marked = if completed_at(st, &t.id, &head, "marked").is_some() {
-        true
-    } else if handled {
-        false
-    } else {
+    // Being quiet or under review stands only until the next message.
+    let handled = judged_at(&st.store, &t.id, &head)?.is_some_and(|at| at > messaged);
+    if completed_at(st, &t.id, &head, "marked").is_none() && !handled {
         let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
         let marked = super::claude_cloud::finished(st, repo, &head, t).await?;
         if let Some(turn) = marked {
@@ -593,14 +625,21 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
                 complete(st, &t.id, &head, "marked");
             }
         }
-        marked.is_some()
-    };
+    }
+    // A mark that answers an older message says nothing about the newest one. Without its own mark
+    // the head has to stay quiet for the full time again.
+    let marked = super::web_turns::finished(&st.store, t)?;
     let seen = completed_at(st, &t.id, &head, "seen").unwrap_or(now).max(messaged);
     let quiet = if promised_finish_marker(st, &t.id) { CLAUDE_QUIET_MARKED_MS } else { CLAUDE_QUIET_MS };
     if !marked && !handled && now - seen < quiet {
         return wait();
     }
-    if !marked && claim(st, &t.id, &head, "quiet", None)? {
+    if !marked && !handled {
+        // Quiet before the newest message too: this is a new decision.
+        release(st, &t.id, &head, "quiet");
+        if !claim(st, &t.id, &head, "quiet", None)? {
+            return wait();
+        }
         complete(st, &t.id, &head, "quiet");
         super::note(st, sink, &t.id, &format!("No new push to this branch for {} minutes, so Council treats {} as finished and sends it for review.", quiet / 60_000, &head[..8]));
     }
@@ -610,15 +649,16 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
 
 /// A web session that went silent, or was handed to the user, without marking its finish no longer
 /// takes a slot, but nobody else may write its files. Nothing else would ever clear that, so say
-/// it once per message to the session and head. A quiet push under review clears it by itself.
-fn report_kept_files(st: &AppState, sink: &Sink, t: &Thread, head: Option<&str>) -> Result<()> {
+/// it once per message to the session and head. A quiet push under review clears it by itself;
+/// one that can't be `reviewable` never gets there.
+fn report_kept_files(st: &AppState, sink: &Sink, t: &Thread, head: Option<&str>, reviewable: bool) -> Result<()> {
     if t.profile == "read_only" || super::web_turns::finished(&st.store, t)? || web_session_active(&st.store, t)? {
         return Ok(());
     }
     let sha = head.unwrap_or_default();
     let done = history(st, &t.id)?;
     let has = |a: &str| done.iter().any(|c| c.sha == sha && c.action.starts_with(a));
-    if head.is_some() && !has("escalate") && !has("correct") {
+    if head.is_some() && !has("escalate") && !has("correct") && (reviewable || has("quiet")) {
         return Ok(());
     }
     let (_, turn) = super::web_turns::latest(&st.store, &t.id)?;
@@ -685,9 +725,9 @@ fn lost_review(r: &Thread, started: i64, now: i64) -> bool {
 fn cloud_settled(st: &AppState, seen: &Thread) -> Result<bool> {
     let now = st.store.thread(&seen.id)?;
     // A Claude web session has no turns to compare. Its head is pinned by every later step
-    // (reviewer, completion gate), so only check that nobody stopped or relaunched it.
+    // (reviewer, completion gate), so check that nobody stopped, relaunched or messaged it.
     if super::claude_cloud::applies(seen) {
-        return Ok(now.status == "cloud_pending" && now.generation == seen.generation);
+        return Ok(now.status == "cloud_pending" && now.generation == seen.generation && web_session_settled(&st.store, &now)?);
     }
     let turn = |t: &Thread| t.cloud_monitor.as_ref().map(|m| (m.since, m.last_event));
     Ok(now.status == "idle"
@@ -1124,9 +1164,17 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                     }
                     return escalate(st, sink, t, &head, &format!("it passed review but its completion gate failed: {e:#}")).await;
                 }
-                if let Err(e) = super::mark_done(st, sink, &t.id).await {
-                    release(st, &t.id, &head, "done");
-                    return escalate(st, sink, t, &head, &format!("it passed review but could not be marked done: {e:#}")).await;
+                match super::mark_done_if(st, sink, t).await {
+                    Ok(true) => {}
+                    // Given more work during the gate: its next commit is reviewed in turn.
+                    Ok(false) => {
+                        release(st, &t.id, &head, "done");
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        release(st, &t.id, &head, "done");
+                        return escalate(st, sink, t, &head, &format!("it passed review but could not be marked done: {e:#}")).await;
+                    }
                 }
                 complete(st, &t.id, &head, "done");
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" passed independent review at {} and is done. Work that depends on it can start.", t.number, t.title, &head[..8])).await;

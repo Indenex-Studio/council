@@ -352,8 +352,15 @@ async fn claude_cloud_worker_is_reviewed_once_it_marks_its_finish() {
     assert_eq!(st.store.thread(&t.id).unwrap().status, "cloud_pending");
     assert!(!autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action == "escalate"), "waiting for the fix is not an escalation");
 
-    // The marked fix is reviewed by a fresh reviewer, and its pass completes the worker.
+    // A fix that repeats the launch's trailer may predate the correction.
     fs::write(root.join("head"), &second).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert_eq!(reviewers(&st, &t).len(), 1, "an old finish");
+
+    // The marked fix is reviewed by a fresh reviewer, and its pass completes the worker.
+    let second = "e".repeat(40);
+    fs::write(root.join("head"), &second).unwrap();
+    fs::write(root.join("message"), claude_cloud::done_line(&t, 1)).unwrap();
     autopilot::advance(&st, &sink, &t.id).await;
     let started = reviewers(&st, &t);
     assert_eq!(started.len(), 2, "{:?}", autopilot::history(&st, &t.id));
@@ -747,4 +754,82 @@ async fn cloud_images_are_read_from_the_branch() {
 
     // Cloud work and work on another computer are never pushed from here.
     assert!(autopilot::push_for_review(&st, &t, &"a".repeat(40)).await.is_err());
+}
+
+/// The old finish is under review when the user sends more work: its pass can't end that work.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_finish_under_review_cannot_end_newer_work() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let head = "c".repeat(40);
+    fs::write(d.path().join("head"), &head).unwrap();
+    fs::write(d.path().join("message"), claude_cloud::done_line(&t, 0)).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    let r = reviewers(&st, &t).remove(0);
+    launch_settled(&st, &r).await;
+    send(st.clone(), sink.clone(), &t.id, "Also add the second half", "User").await.unwrap();
+    assert!(!crate::projects::web_turns::finished(&st.store, &st.store.thread(&t.id).unwrap()).unwrap());
+    cloud_verdict(&st, &sink, &r, &head, true).await;
+    for _ in 0..3 { autopilot::advance(&st, &sink, &t.id).await; tokio::time::sleep(std::time::Duration::from_millis(200)).await; }
+    let now = st.store.thread(&t.id).unwrap();
+    assert_eq!(now.status, "cloud_pending", "message 1 is still outstanding: {:?}", autopilot::history(&st, &t.id));
+    // Nor when the message goes out while the completion gate asks GitHub.
+    assert!(!crate::projects::mark_done_if(&st, &sink, &now).await.unwrap());
+
+    // The answer to it is reviewed as new work.
+    let next = "d".repeat(40);
+    fs::write(d.path().join("head"), &next).unwrap();
+    fs::write(d.path().join("message"), claude_cloud::done_line(&t, 1)).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    let r = reviewers(&st, &t).into_iter().find(|x| x.id != r.id).unwrap();
+    assert!(r.task.contains(&next));
+    cloud_verdict(&st, &sink, &r, &next, true).await;
+    autopilot::advance(&st, &sink, &t.id).await;
+    eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
+}
+
+/// A push that went quiet is over only until the next message, which gets the full time too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_restarts_the_wait_of_a_quiet_push_under_review() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let head = "c".repeat(40);
+    fs::write(d.path().join("head"), &head).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    hours_pass(&st, &t, 4);
+    autopilot::advance(&st, &sink, &t.id).await;
+    let r = reviewers(&st, &t).remove(0);
+    launch_settled(&st, &r).await;
+    send(st.clone(), sink.clone(), &t.id, "Also add the second half", "User").await.unwrap();
+    cloud_verdict(&st, &sink, &r, &head, true).await;
+    hours_pass(&st, &t, 2);
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "cloud_pending", "{:?}", autopilot::history(&st, &t.id));
+    hours_pass(&st, &t, 2);
+    autopilot::advance(&st, &sink, &t.id).await;
+    eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
+    assert_eq!(reviewers(&st, &t).len(), 1);
+}
+
+/// More work is sent after the finish but before its first read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_finish_is_not_reviewed_while_newer_work_runs() {
+    let (d, st, sink, t) = claude_fixture().await;
+    send(st.clone(), sink.clone(), &t.id, "Also add the second half", "User").await.unwrap();
+    fs::write(d.path().join("head"), "c".repeat(40)).unwrap();
+    fs::write(d.path().join("message"), claude_cloud::done_line(&t, 0)).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert!(reviewers(&st, &t).is_empty(), "{:?}", autopilot::history(&st, &t.id));
+}
+
+/// The branch exists at its base and its session has been silent for hours: there is nothing to
+/// review, but its files stay reserved, so the user is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_session_at_its_base_is_reported() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let base = t.cloud_env.as_deref().unwrap().split_once('@').unwrap().1.to_owned();
+    fs::write(d.path().join("head"), &base).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    hours_pass(&st, &t, 5);
+    for _ in 0..3 { autopilot::advance(&st, &sink, &t.id).await; }
+    assert!(!autopilot::web_session_active(&st.store, &st.store.thread(&t.id).unwrap()).unwrap(), "slot");
+    assert!(st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.contains("keeps its files reserved")), "never told");
 }

@@ -1682,6 +1682,10 @@ fn message_underway(st: &AppState, thread_id: &str) -> Result<bool> {
 
 /// Mark done only the turn that was `seen`. False when the thread has moved on: it is left alone.
 pub(crate) async fn mark_done_if(st: &Arc<AppState>, sink: &Sink, seen: &Thread) -> Result<bool> {
+    // A web session has no process or turn here. Messages to it go out under their own lock, so
+    // either this sees the message or the message finds the thread done.
+    let web = claude_cloud::applies(seen);
+    let _sends = if web { Some(claude_cloud::hold_sends(st, &seen.id).await) } else { None };
     {
         // Messages are queued, and turns started, under this lock.
         let workers = st.workers.lock().await;
@@ -1697,7 +1701,8 @@ pub(crate) async fn mark_done_if(st: &Arc<AppState>, sink: &Sink, seen: &Thread)
     let t = crate::store::Store::thread_in(&st.store.conn(), &seen.id)?;
     // Stopping changes its status and monitor, but not its run.
     if workers.contains_key(&seen.id) || t.generation != seen.generation || t.session_id != seen.session_id
-        || status::RUNNING.contains(&t.status.as_str()) || message_underway(st, &seen.id)? {
+        || status::RUNNING.contains(&t.status.as_str()) || message_underway(st, &seen.id)?
+        || (web && !autopilot::web_session_settled(&st.store, &t)?) {
         return Ok(false);
     }
     finish(st, sink, workers, t).await?;

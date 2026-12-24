@@ -326,6 +326,12 @@ pub async fn create(
     .map_err(|e| anyhow::anyhow!("{e:#} Check claude.ai/code before retrying. For manual folder setup, open Claude Code as account {} in {} while idle. Council pre-accepts folder trust but never answers a prompt.", account.name, cwd.display()))
 }
 
+/// Nothing is sent to this session while the guard lives.
+pub(crate) async fn hold_sends(st: &AppState, thread: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let slot = st.web_sends.lock().unwrap_or_else(|p| p.into_inner()).entry(thread.to_owned()).or_default().clone();
+    slot.lock_owned().await
+}
+
 pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Result<()> {
     super::cloud::check_profile(&t.profile)?;
     anyhow::ensure!(t.profile != "read_only", "Read-only Claude cloud work is unsupported: Council can't tell when its turn ends. Use Codex for cloud reviews.");
@@ -337,8 +343,7 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
     let program = crate::setup::find_cli(BackendKind::Claude, &st.settings(), &st.paths.home)?;
     let dir = tempfile::tempdir_in(&st.paths.runtime)?;
     // One message at a time, so that the session gets them in the order of their numbers.
-    let slot = st.web_sends.lock().unwrap_or_else(|p| p.into_inner()).entry(t.id.clone()).or_default().clone();
-    let _slot = slot.lock().await;
+    let _slot = hold_sends(st, &t.id).await;
     let turn = web_turns::begin(&st.store, &t.id)?;
     let sent = Client {
         program: &program,

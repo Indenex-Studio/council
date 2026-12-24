@@ -387,3 +387,22 @@ async fn a_full_queue_frees_one_place_per_acknowledgement() {
         .iter()
         .any(|h| h["hold"]["id"] == "gone-1" && h["hold"]["project"] == projects[1]));
 }
+
+/// A reviewer whose launch was never confirmed holds its slot until it is marked done, which is how
+/// Council's report asks for a new one.
+#[tokio::test]
+async fn marking_a_lost_reviewer_done_lets_a_new_one_start() {
+    use crate::orchestration::dispatch;
+    for done in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (st, projects, account) = host(root.path());
+        let first = unconfirmed(&st, &projects[0], &account, "fixture/first");
+        st.store.conn().execute("UPDATE threads SET profile='read_only',backend='codex',created_by='autopilot' WHERE id=?1", [&first.id]).unwrap();
+        let next = queued_web(&st, &projects[0], &account, "fixture/second");
+        crate::orchestration::ipc::set_state(&st, json!({"scope":"project","project_id":projects[0],"policy":{"max_parallel":1}})).unwrap();
+        let t = st.store.thread(&first.id).unwrap();
+        assert!(st.store.cloud_launch_unconfirmed(&t).unwrap());
+        if done { st.store.finish_worker(&t.id, t.generation, None).unwrap(); }
+        assert_eq!(dispatch::hold(&st, &next).unwrap().as_deref(), (!done).then_some("parallel_limit"));
+    }
+}
