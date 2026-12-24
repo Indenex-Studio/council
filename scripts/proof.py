@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Prove that the checked-out commit works. This replaces the test jobs on GitHub.
 
-    python3 scripts/proof.py --setup     # once per container: system libraries
+    python3 scripts/proof.py --setup     # once per container: system libraries, Rust, downloads
+    python3 scripts/proof.py --check     # seconds: can this container run the proof at all?
     python3 scripts/proof.py             # run every check, write the report
+    python3 scripts/proof.py --result    # after a lost connection: wait for the run, show its report
     python3 scripts/proof.py --landed    # after the merge: is main exactly what was proven?
 
-Runs in a cloud worker's container, never on the user's computers. See docs/proof.md.
+Exit code 0: proven. 1: a check failed. 2: nothing is known about the commit, because this container
+can't run the proof or the run was cut off. Runs in a cloud worker's container, never on the user's
+computers. See docs/proof.md.
 """
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -18,26 +24,46 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "src-tauri/target/proof"
 APP = OUT / "council"
+# Beside OUT, which every run clears.
+LOCK = ROOT / "src-tauri/target/proof.lock"
+RUN_LOG = ROOT / "src-tauri/target/proof-run.log"
+EARLIER = ROOT / "src-tauri/target/proof-runs.jsonl"
 PACKAGES = """build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev
  libjavascriptcoregtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libssl-dev libxdo-dev cmake clang
  libclang-dev libvulkan-dev glslc gstreamer1.0-plugins-base gstreamer1.0-plugins-good xvfb dbus-x11
  imagemagick""".split()
+# What the builds link against, by pkg-config name. Present tools alone don't mean these are.
+LIBRARIES = """webkit2gtk-4.1 javascriptcoregtk-4.1 libsoup-3.0 gtk+-3.0 librsvg-2.0 ayatana-appindicator3-0.1
+ openssl vulkan""".split()
+TOOLS = "git cc cmake clang glslc pkg-config node npm npx xvfb-run dbus-run-session import identify".split()
+NODE = 22  # vitest's minimum
+DISK_GB = 15  # a build from scratch
+RUSTUP = "https://static.rust-lang.org/rustup/dist/{}-unknown-linux-gnu/rustup-init"
 TIMEOUT = 45 * 60
+HEARTBEAT = 60
 
 # How each test runner reports (tests passed, tests skipped). A step fails unless some test really ran,
 # so a filter or a broken runner that runs nothing can't count as a pass.
-CARGO = r"^test result: ok\. (?P<passed>\d+) passed; 0 failed; (?P<skipped>\d+) ignored"
+# Tests a filter left out make the whole line not count.
+CARGO = r"^test result: ok\. (?P<passed>\d+) passed; 0 failed; (?P<skipped>\d+) ignored; \d+ measured; 0 filtered out"
 VITEST = r"^\s*Tests\s+(?P<passed>\d+) passed(?: \| (?P<skipped>\d+) skipped)?"
 UNITTEST = r"^Ran (?P<ran>\d+) tests? in .*\n\nOK(?: \((?:.*?skipped=(?P<skipped>\d+))?.*\))?$"
 
 
 class Failed(Exception):
     pass
+
+
+def cannot(why):
+    """Stop without a verdict on the commit. Never exit code 1, which means a check failed."""
+    print(f"{why}\nThis says nothing about the commit: it is neither proven nor failed.", file=sys.stderr, flush=True)
+    sys.exit(2)
 
 
 def git(*args):
@@ -195,19 +221,165 @@ def refuse_reason(environ, dirty, has_base, base):
     return None
 
 
+def said(command):
+    """A command's first line of output, or None when it can't run."""
+    try:
+        done = subprocess.run(command, cwd=ROOT / "src-tauri", capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return None if done.returncode else (done.stdout.strip().splitlines() or [""])[0]
+
+
+def missing():
+    """What keeps this container from running the proof, in words for whoever maintains it."""
+    out = [f"{t} (not installed)" for t in TOOLS if not shutil.which(t)]
+    # Asked, not looked up: rustup leaves a `cargo` on PATH that has no toolchain behind it.
+    cargo = said(["cargo", "--version"])
+    if not cargo:
+        out.append("cargo (no working Rust toolchain)")
+    node = said(["node", "--version"]) or ""
+    if node and int(re.match(r"v(\d+)", node)[1]) < NODE:
+        out.append(f"node {NODE} or newer (this is {node})")
+    if shutil.which("pkg-config"):
+        out += [f"{lib} (development library)" for lib in LIBRARIES if said(["pkg-config", "--exists", lib]) is None]
+    if shutil.which("xvfb-run") and shutil.which("dbus-run-session") and said(window(["true"])) is None:
+        out.append("a virtual display (xvfb-run inside dbus-run-session doesn't start)")
+    free = shutil.disk_usage(ROOT).free / 1e9
+    if not (ROOT / "src-tauri/target/debug").exists() and free < DISK_GB:
+        out.append(f"{DISK_GB} GB of free disk (there is {free:.0f} GB)")
+    if cargo:
+        fetch = subprocess.run(["cargo", "fetch", "--locked"], cwd=ROOT / "src-tauri", capture_output=True, text=True)
+        # A Cargo.lock that doesn't fit Cargo.toml is the commit's own fault: the checks will fail on it.
+        if fetch.returncode and "--locked" not in fetch.stderr:
+            out.append("the locked Rust crates (not downloaded, and they can't be downloaded now)")
+    return out
+
+
+def environment():
+    """What the checks ran with, so two reports that disagree can be compared."""
+    system = Path("/etc/os-release").read_text() if Path("/etc/os-release").exists() else ""
+    name = re.search(r'^PRETTY_NAME="?([^"\n]*)', system, re.M)
+    return ", ".join([name[1] if name else "unknown system", said(["rustc", "--version"]) or "no rustc",
+                      f"node {said(['node', '--version'])}", f"WebKitGTK {said(['pkg-config', '--modversion', 'webkit2gtk-4.1'])}"])
+
+
+def earlier(commit):
+    """How runs of this commit that ended before in this container went, oldest first."""
+    if not EARLIER.exists():
+        return []
+    runs = [json.loads(line) for line in EARLIER.read_text().splitlines()]
+    return [r["outcome"] for r in runs if r["commit"] == commit]
+
+
 def report(result):
     lines = [f"**Council proof: {'PASS' if result['pass'] else 'FAIL'}**", "",
-             f"Commit `{result['commit']}`, tree `{result['tree']}`, on top of {result['base']} `{result['base_commit']}`.", "",
-             "| Check | Result | Time |", "|---|---|---|"]
+             f"Commit `{result['commit']}`, tree `{result['tree']}`, on top of {result['base']} `{result['base_commit']}`.", ""]
+    if result.get("environment"):
+        lines += [f"Ran with {result['environment']}.", ""]
+    if result.get("earlier"):
+        lines += [f"**Run {len(result['earlier']) + 1} of this commit in this container.** Earlier: {'; '.join(result['earlier'])}.", ""]
+    lines += ["| Check | Result | Time |", "|---|---|---|"]
     for s in result["steps"]:
         lines.append(f"| {s['title']} | {'pass' if s['pass'] else '**FAIL**'}: {s['detail']} | {s['seconds']} s |")
     return "\n".join(lines) + "\n"
 
 
+def install_rust():
+    url = RUSTUP.format(os.uname().machine)
+    with urllib.request.urlopen(url, timeout=120) as got:
+        program = got.read()
+    with urllib.request.urlopen(url + ".sha256", timeout=120) as got:
+        expected = got.read().split()[0].decode()
+    if hashlib.sha256(program).hexdigest() != expected:
+        cannot("The Rust installer's checksum doesn't match, so it was not run.")
+    with tempfile.TemporaryDirectory() as folder:
+        installer = Path(folder) / "rustup-init"
+        installer.write_bytes(program)
+        installer.chmod(0o755)
+        subprocess.run([str(installer), "-y", "--profile", "minimal", "--default-toolchain", "stable"], check=True)
+
+
 def setup():
-    sudo = [] if os.geteuid() == 0 else ["sudo"]
-    subprocess.run([*sudo, "apt-get", "update", "-qq"], check=True)
-    subprocess.run([*sudo, "apt-get", "install", "-y", "-qq", *PACKAGES], check=True)
+    """Everything the proof needs that isn't in the repository, downloads included: some environments
+    (Codex cloud) only have the internet while they are being set up."""
+    if os.geteuid() and not shutil.which("sudo"):
+        if missing():
+            cannot("This container has neither root nor sudo, so --setup can't install system packages here.\n"
+                   "Run it from the cloud environment's own setup script instead (docs/proof.md).")
+    else:
+        sudo = ["sudo"] if os.geteuid() else []
+        try:
+            # A third-party package source that can't be reached is no reason to stop.
+            subprocess.run([*sudo, "apt-get", "update", "-qq"])
+            subprocess.run([*sudo, "apt-get", "install", "-y", "-qq", *PACKAGES], check=True)
+            if not said(["cargo", "--version"]):
+                install_rust()
+        except (OSError, subprocess.CalledProcessError) as e:
+            cannot(f"--setup could not install everything: {e}")
+    subprocess.run(["npm", "ci"], cwd=ROOT)
+    check()
+
+
+def check():
+    lacks = missing()
+    if lacks:
+        cannot("**Council proof: NOT RUN.** This container can't run it. Missing:\n" + "\n".join(f"- {m}" for m in lacks)
+               + "\nRun scripts/proof.py --setup, or fix the cloud environment's setup script (docs/proof.md).")
+    print(f"This container can run the proof: {environment()}", flush=True)
+
+
+def lock(wait=False):
+    """The lock that a run holds for as long as it lives, or None while another run has it."""
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(LOCK, "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        return handle
+    except BlockingIOError:
+        handle.close()
+        return None
+
+
+def start(base):
+    """Run the checks in a process of their own. A lost connection ends this command, not that one."""
+    held = lock()
+    if not held:
+        running = LOCK.read_text().strip()
+        if running != git("rev-parse", "HEAD"):
+            cannot(f"Another proof is running in this container, for commit {running}. Wait for it with --result.")
+        print("A proof of this commit is already running here. Following it.", flush=True)
+        return
+    shutil.rmtree(OUT, ignore_errors=True)
+    OUT.mkdir(parents=True)
+    held.truncate(0)
+    held.write(git("rev-parse", "HEAD") + "\n")
+    held.flush()
+    with open(RUN_LOG, "w") as log:
+        # It inherits the lock, which is free again when that process ends, however it ends.
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--run", "--base", base], cwd=ROOT, stdin=subprocess.DEVNULL,
+                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True, pass_fds=[held.fileno()])
+    held.close()
+
+
+def follow():
+    """Show the run's output until it ends, then return what it found as an exit code."""
+    if not RUN_LOG.exists():
+        cannot("No proof was started in this container.")
+    with open(RUN_LOG) as log:
+        while True:
+            ended = lock()
+            print(log.read(), end="", flush=True)
+            if ended:
+                commit = LOCK.read_text().strip()
+                ended.close()
+                break
+            time.sleep(1)
+    if not (OUT / "proof.json").exists():
+        cannot(f"The proof of commit {commit} ended without a result. Run it again. What was built is kept.")
+    result = json.loads((OUT / "proof.json").read_text())
+    if result["commit"] != git("rev-parse", "HEAD"):
+        cannot(f"The report above is for commit {result['commit']}, which is not the one checked out now.")
+    return 0 if result["pass"] else 1
 
 
 def landed(base):
@@ -222,71 +394,97 @@ def landed(base):
     print(f"PROVEN: {base} is exactly the proven tree {tree}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--setup", action="store_true")
-    parser.add_argument("--landed", action="store_true")
-    parser.add_argument("--base", default="origin/main", help="without an origin remote: the main commit this one must contain")
-    args = parser.parse_args()
-    if args.landed:
-        return landed(args.base)
-    remote = "origin" in git("remote").split()
-    if remote and args.base != "origin/main":
-        raise SystemExit("--base is only for a checkout without an origin remote. Here the proof must be on the latest origin/main.")
-    if remote:
-        git("fetch", "-q", "origin", "main")
-    elif args.base == "origin/main" and not args.setup:
-        # Codex cloud checkouts have no remote. The merger's --landed check still compares with the real main.
-        raise SystemExit("This checkout has no origin remote. Pass --base with the origin/main commit named in the author's report.")
-    has_base = subprocess.run(["git", "merge-base", "--is-ancestor", args.base, "HEAD"], cwd=ROOT).returncode == 0
-    reason = refuse_reason(os.environ, "" if args.setup else git("status", "--porcelain"), has_base or args.setup, args.base)
-    if reason:
-        raise SystemExit(reason)
-    if args.setup:
-        return setup()
-    missing = [t for t in ("cargo", "npm", "npx", "xvfb-run", "dbus-run-session", "import", "identify") if not shutil.which(t)]
-    if missing:
-        raise SystemExit(f"Can't prove anything here yet (missing: {', '.join(missing)}). Run scripts/proof.py --setup.")
-
-    shutil.rmtree(OUT, ignore_errors=True)
-    OUT.mkdir(parents=True)
+def prove(base):
     commit, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
-    base_commit = git("rev-parse", args.base)
+    base_commit = git("rev-parse", base)
     # The packages this commit locks, not whatever an earlier commit left installed.
     try:
-        run("packages", ["npm", "ci"])
+        run("packages", ["npm", "ci", "--prefer-offline"])
     except Failed as e:
-        raise SystemExit(f"Can't prove anything here: npm ci failed, {e} (log: {OUT / 'packages.log'})")
-    done = {}
+        cannot(f"**Council proof: NOT RUN.** npm ci failed, {e} (log: {OUT / 'packages.log'})")
+    done, active = {}, {}
 
     def column(names):
         for name in names:
-            began = time.monotonic()
+            began = active[name] = time.monotonic()
             try:
                 detail, ok = STEPS[name][0](name), True
             except Exception as e:  # a crash in a check is a failed check, never a missing one
                 detail, ok = f"{e} (log: {OUT / f'{name}.log'})", False
             seconds = round(time.monotonic() - began)
             done[name] = {"name": name, "title": STEPS[name][1], "pass": ok, "detail": detail, "seconds": seconds}
+            del active[name]
             print(f"{'pass' if ok else 'FAIL'}  {name}: {detail} ({seconds} s)", flush=True)
 
+    # A silent hour of compiling looks like a dead worker to whoever watches it.
+    over = threading.Event()
+
+    def heartbeat():
+        while not over.wait(HEARTBEAT):
+            print("...   " + ", ".join(f"{n} {round(time.monotonic() - t)} s" for n, t in list(active.items())), flush=True)
+
+    threading.Thread(target=heartbeat, daemon=True).start()
     threads = [threading.Thread(target=column, args=(c,)) for c in COLUMNS]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
     column(AFTER)
+    over.set()
     steps = [done[n] for n in STEPS]
     if git("rev-parse", "HEAD") != commit or git("status", "--porcelain"):
         steps.append({"name": "unchanged", "title": "Checkout unchanged", "pass": False, "seconds": 0,
                       "detail": "files or the commit changed while the checks ran"})
-    result = {"pass": all(s["pass"] for s in steps), "commit": commit, "tree": tree, "base": args.base,
-              "base_commit": base_commit, "steps": steps}
-    (OUT / "proof.json").write_text(json.dumps(result, indent=2) + "\n")
+    result = {"pass": all(s["pass"] for s in steps), "commit": commit, "tree": tree, "base": base,
+              "base_commit": base_commit, "environment": environment(), "earlier": earlier(commit), "steps": steps}
+    failed = ", ".join(s["name"] for s in steps if not s["pass"])
+    with open(EARLIER, "a") as runs:
+        runs.write(json.dumps({"commit": commit, "outcome": f"FAIL ({failed})" if failed else "PASS"}) + "\n")
     (OUT / "proof.md").write_text(report(result))
-    print("\n" + report(result))
-    return 0 if result["pass"] else 1
+    # Last: this file is what says that the run finished.
+    (OUT / "proof.json.new").write_text(json.dumps(result, indent=2) + "\n")
+    os.replace(OUT / "proof.json.new", OUT / "proof.json")
+    print("\n" + report(result), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    what = parser.add_mutually_exclusive_group()
+    for flag in ("--setup", "--check", "--result", "--landed"):
+        what.add_argument(flag, action="store_true")
+    what.add_argument("--run", action="store_true", help=argparse.SUPPRESS)  # the process that start() leaves running
+    parser.add_argument("--base", default="origin/main", help="without an origin remote: the main commit this one must contain")
+    args = parser.parse_args()
+    # Where rustup puts cargo. A shell that started before --setup, or a new one after it, may not have it.
+    os.environ["PATH"] += os.pathsep + str(Path.home() / ".cargo/bin")
+    if args.landed:
+        return landed(args.base)
+    if args.run:
+        return prove(args.base)
+    if args.setup or args.check or args.result:
+        reason = refuse_reason(os.environ, "", True, args.base)
+        if reason:
+            cannot(reason)
+        return follow() if args.result else setup() if args.setup else check()
+    remote = "origin" in git("remote").split()
+    if remote and args.base != "origin/main":
+        cannot("--base is only for a checkout without an origin remote. Here the proof must be on the latest origin/main.")
+    if remote:
+        git("fetch", "-q", "origin", "main")
+    elif args.base == "origin/main":
+        # Codex cloud checkouts have no remote. The merger's --landed check still compares with the real main.
+        cannot("This checkout has no origin remote. Pass --base with the origin/main commit named in the author's report.")
+    has_base = subprocess.run(["git", "merge-base", "--is-ancestor", args.base, "HEAD"], cwd=ROOT).returncode == 0
+    reason = refuse_reason(os.environ, git("status", "--porcelain"), has_base, args.base)
+    if reason:
+        cannot(reason)
+    check()
+    start(args.base)
+    return follow()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as e:  # git, before any check ran
+        cannot(f"`{' '.join(e.cmd)}` failed: {(e.stderr or '').strip()}")

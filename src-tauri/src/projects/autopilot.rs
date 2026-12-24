@@ -32,7 +32,7 @@
 //! head is the branch on GitHub (the same evidence `record_review` and publication check). With
 //! cloud first on, their reviewer is a read-only *Codex cloud* task too (`cloud_review`): it checks
 //! out the pushed commit and runs builds and tests in its own cloud environment, so a review puts
-//! no load on this computer. It ends its turn with a `COUNCIL_VERDICT: PASS|FAIL <sha>` line,
+//! no load on this computer. It ends its turn with a `COUNCIL_VERDICT: PASS|FAIL|BLOCKED <sha>` line,
 //! which Council records through the same checks as `record_review` (the SHA must still be the
 //! branch head on GitHub). Council never publishes anything from a reviewer, so its sandbox doesn't
 //! have to be read-only. Only when no cloud reviewer can run (no Codex account, a policy that
@@ -48,6 +48,7 @@
 //! lifecycle is the Codex cloud one: a cloud reviewer, corrections sent to the same web session as
 //! a follow-up, and done on a pass. A later push moves the head, so a review never covers a commit
 //! the session has since replaced.
+use super::cloud::Outcome;
 use super::{coordinator, git, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
@@ -281,6 +282,9 @@ pub(crate) struct Facts {
     pub reviewers: usize,
     /// Reviewers started for this head that ended without a verdict.
     pub silent_reviewers: usize,
+    /// Reviewers started for this head whose environment couldn't run the required checks, by what
+    /// they said. Neither a verdict nor silence: another reviewer would miss the same tools.
+    pub blocked_reviewers: Vec<String>,
     /// Correction requests already sent, for any head.
     pub corrections: u32,
     pub correction_limit: u32,
@@ -332,9 +336,14 @@ pub(crate) fn decide(f: &Facts) -> Step {
     if accounts.len() >= f.required {
         return Step::Done;
     }
-    let outstanding = f.reviewers.saturating_sub(latest.len() + f.silent_reviewers);
+    let outstanding = f.reviewers.saturating_sub(latest.len() + f.silent_reviewers + f.blocked_reviewers.len());
     if outstanding > 0 {
         return Step::Wait;
+    }
+    if let Some(why) = f.blocked_reviewers.first() {
+        return Step::Escalate {
+            reason: format!("it has no finding against it, but the reviewer's cloud environment can't run the required checks. Fix that environment, then start another review of this commit. The worker has nothing to correct. The reviewer said: {why}"),
+        };
     }
     if f.silent_reviewers > 0 && f.reviewers > f.required {
         return Step::Escalate { reason: "its reviewers ended without recording a verdict".into() };
@@ -664,10 +673,17 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
     // next pass takes its claim over.
     let reviews: Vec<&Claimed> = done.iter().filter(|c| c.sha == head && c.action.starts_with("review:") && c.live(now)).collect();
     let verdicts = verdicts(&items);
+    let blocked: Vec<(&str, String)> = done
+        .iter()
+        .filter(|c| c.sha == head)
+        .filter_map(|c| Some((c.action.strip_prefix(BLOCKED)?, c.detail.clone().unwrap_or_default())))
+        .filter(|(id, _)| !verdicts.iter().any(|v| v.by_thread == *id && v.sha == head))
+        .collect();
     let silent_reviewers = reviews
         .iter()
         .filter_map(|c| c.detail.as_deref().map(|id| (id, c.created_at)))
         .filter(|(id, _)| !verdicts.iter().any(|v| v.by_thread == *id && v.sha == head))
+        .filter(|(id, _)| !blocked.iter().any(|(b, _)| b == id))
         .filter(|(id, at)| match st.store.thread(id) {
             Ok(r) => matches!(r.status.as_str(), "done" | "failed")
                 || (!matches!(r.status.as_str(), "working" | "starting" | "idle" | "queued" | "stopped") && *at < now - STUCK_REVIEWER_MS),
@@ -693,6 +709,8 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         verdicts,
         reviewers: reviews.len(),
         silent_reviewers,
+        // Only this module's own reviewers hold a slot that `reviewers` counts.
+        blocked_reviewers: blocked.into_iter().filter(|(id, _)| reviews.iter().any(|c| c.detail.as_deref() == Some(id))).map(|(_, why)| why).collect(),
         corrections: done.iter().filter(|c| c.action == "correct").count() as u32,
         correction_limit,
         required: if critical { 2 } else { 1 },
@@ -1180,7 +1198,7 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
                 return;
             };
             let message = if r.cloud {
-                "Council restarted while you were reviewing. Continue the review and end with `COUNCIL_VERDICT: PASS <full commit SHA>` or `COUNCIL_VERDICT: FAIL <full commit SHA>`."
+                "Council restarted while you were reviewing. Continue the review and end with `COUNCIL_VERDICT: PASS <full commit SHA>`, `COUNCIL_VERDICT: FAIL <full commit SHA>` or, when this environment can't run a required check, `COUNCIL_VERDICT: BLOCKED <full commit SHA>`."
             } else {
                 "Council restarted while you were reviewing. Continue the review and record your verdict with record_review."
             };
@@ -1197,7 +1215,7 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     if r.status != "idle" {
         return;
     }
-    if verdicts(&items).iter().any(|v| v.by_thread == r.id) {
+    if verdicts(&items).iter().any(|v| v.by_thread == r.id) || is_blocked(st, target, &r.id) {
         if claim(st, &r.id, "", "done", None).unwrap_or(false) {
             if let Err(e) = super::mark_done(st, sink, &r.id).await {
                 release(st, &r.id, "", "done");
@@ -1215,7 +1233,7 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
             return;
         };
         let text = if r.cloud {
-            "You haven't given a verdict yet. Finish the review and end your final message with one line, exactly `COUNCIL_VERDICT: PASS <full commit SHA>` or `COUNCIL_VERDICT: FAIL <full commit SHA>`, naming the commit you inspected, with your summary above it."
+            "You haven't given a verdict yet. Finish the review and end your final message with one line, exactly `COUNCIL_VERDICT: PASS <full commit SHA>`, `COUNCIL_VERDICT: FAIL <full commit SHA>` or, when this environment can't run a required check, `COUNCIL_VERDICT: BLOCKED <full commit SHA>`, naming the commit you inspected, with your summary above it."
         } else {
             "You haven't recorded a verdict yet. Call record_review now with the worker id, the exact expected_sha you inspected, passed true or false, and a summary of your checks and findings."
         };
@@ -1387,7 +1405,8 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
          Build and run the relevant tests in your environment. Do not commit or push anything.\n\n\
          The worker's task was:\n{task}\n\n\
          Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question. \
-         For a failure, state exactly what must change. End with `COUNCIL_VERDICT: PASS {head}` or `COUNCIL_VERDICT: FAIL {head}`.",
+         For a failure, state exactly what must change. End with `COUNCIL_VERDICT: PASS {head}` or `COUNCIL_VERDICT: FAIL {head}`, \
+         or with `COUNCIL_VERDICT: BLOCKED {head}` when you found nothing wrong but this environment can't run a check the repository requires.",
         number = t.number, title = t.title, id = t.id, task = t.task,
     );
     let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
@@ -1601,13 +1620,15 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
     // The reviewer's newest message. An older verdict read again is harmless: each verdict for a
     // commit is recorded once.
     let Some(last) = st.store.items(&r.id, None)?.into_iter().rev().find(|i| i.kind == "assistant") else { return Ok(()) };
-    let Some((passed, sha)) = super::cloud::parse_verdict(&last.text) else { return Ok(()) };
+    let Some((outcome, sha)) = super::cloud::parse_verdict(&last.text) else { return Ok(()) };
     let items = st.store.items(target, None)?;
     if verdicts(&items).iter().any(|v| v.by_thread == r.id && v.sha == sha) {
         return Ok(());
     }
-    // Each answer is handled once, whatever its outcome.
-    if !claim(st, &r.id, &sha, "cloud-verdict", None)? {
+    // Each answer is handled once, whatever its outcome. A reviewer that was blocked may still give
+    // its verdict on the same commit later, so that is a step of its own.
+    let step = if outcome == Outcome::Blocked { "cloud-blocked" } else { "cloud-verdict" };
+    if !claim(st, &r.id, &sha, step, None)? {
         return Ok(());
     }
     // A cloud reviewer was started for one exact commit, and can push: its verdict counts only for
@@ -1618,15 +1639,18 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
         history(st, &r.id)?.into_iter().find(|c| c.action == "review-head").map(|c| c.sha)
     };
     if started.as_deref() != Some(sha.as_str()) {
-        complete(st, &r.id, &sha, "cloud-verdict");
+        complete(st, &r.id, &sha, step);
         let why = "its verdict names another commit than the one it was started on";
         refused(st, r, target, why).await;
         anyhow::bail!("{why}");
     }
     let mut t = st.store.thread(target)?;
     let summary: String = last.text.chars().take(4000).collect();
+    if outcome == Outcome::Blocked {
+        return blocked(st, r, &t, &sha, &last.text).await;
+    }
     let by = format!("Thread {}: {}", r.number, r.title);
-    match crate::mcp::tools::record_verdict(st, r, &mut t, passed, &summary, &sha, &r.backend, &by).await {
+    match crate::mcp::tools::record_verdict(st, r, &mut t, outcome == Outcome::Pass, &summary, &sha, &r.backend, &by).await {
         Ok(_) => {
             complete(st, &r.id, &sha, "cloud-verdict");
             // Autopilot's reviewers are finished by `reviewer_finished`; the coordinator's here.
@@ -1654,6 +1678,33 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
             Err(e)
         }
     }
+}
+
+/// The step that records, on the reviewed worker, that a reviewer (its id follows) was blocked.
+const BLOCKED: &str = "blocked:";
+
+fn is_blocked(st: &AppState, target: &str, reviewer: &str) -> bool {
+    let action = format!("{BLOCKED}{reviewer}");
+    history(st, target).is_ok_and(|h| h.iter().any(|c| c.action == action))
+}
+
+/// A reviewer's environment couldn't run the required checks. That is no verdict on the commit: the
+/// worker gets no correction for it, and no further reviewer is started into the same environment.
+/// The worker's next pass tells the coordinator and the user (`decide`).
+async fn blocked(st: &Arc<AppState>, r: &Thread, t: &Thread, sha: &str, text: &str) -> Result<()> {
+    let why: String = text.lines().filter(|l| !l.contains(super::cloud::VERDICT_PREFIX)).collect::<Vec<_>>().join("\n").trim().chars().take(600).collect();
+    let action = format!("{BLOCKED}{}", r.id);
+    if claim(st, &t.id, sha, &action, Some(&why))? {
+        complete(st, &t.id, sha, &action);
+    }
+    complete(st, &r.id, sha, "cloud-blocked");
+    // Autopilot's reviewers are finished by `reviewer_finished`; the coordinator's here.
+    if r.created_by != ORIGIN {
+        let sink = st.sink();
+        let _ = super::mark_done(st, &sink, &r.id).await;
+        coordinator::note(st, &sink, &r.project_id, format!("[Council] The cloud review by thread {} of thread {} \"{}\" could not run the required checks in its environment, so {} is neither passed nor failed. Don't send the worker a correction for this. Tell the user what the environment is missing, and start another review once it is fixed. The reviewer said: {why}", r.number, t.number, t.title, &sha[..8])).await;
+    }
+    Ok(())
 }
 
 /// Network failures a cloud verdict is retried through before it counts as refused.
@@ -1726,7 +1777,7 @@ mod tests {
     }
 
     fn facts() -> Facts {
-        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, corrections: 0, correction_limit: 2, required: 1 }
+        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, blocked_reviewers: vec![], corrections: 0, correction_limit: 2, required: 1 }
     }
 
     #[test]
@@ -1804,6 +1855,27 @@ mod tests {
         f.reviewers = 2;
         f.silent_reviewers = 2;
         assert!(matches!(decide(&f), Step::Escalate { .. }));
+    }
+
+    #[test]
+    fn a_blocked_reviewer_is_neither_replaced_nor_held_against_the_worker() {
+        let mut f = facts();
+        f.reviewers = 1;
+        f.blocked_reviewers = vec!["no cargo".into()];
+        assert!(matches!(decide(&f), Step::Escalate { reason } if reason.contains("no cargo")));
+        // A later review of the same commit still decides.
+        f.verdicts = vec![v("h1", true, "r2", "a2")];
+        assert_eq!(decide(&f), Step::Done);
+        // Critical work waits for its other reviewer, and a real finding still goes back.
+        let mut f = facts();
+        f.required = 2;
+        f.reviewers = 2;
+        f.blocked_reviewers = vec!["no cargo".into()];
+        assert_eq!(decide(&f), Step::Wait);
+        f.verdicts = vec![v("h1", true, "r2", "a2")];
+        assert!(matches!(decide(&f), Step::Escalate { .. }));
+        f.verdicts = vec![v("h1", false, "r2", "a2")];
+        assert!(matches!(decide(&f), Step::Correct { .. }));
     }
 
     #[test]

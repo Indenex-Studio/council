@@ -62,7 +62,10 @@ With [autonomous handoffs](orchestration-contract.md#autonomous-handoffs) on, a 
 cloud worker is reviewed by a **read-only Codex cloud task** on another Codex account (never the
 author's when another exists). It fetches the pushed branch, inspects the exact commit, builds and
 runs the tests in its own cloud environment, and ends its last message with
-`COUNCIL_VERDICT: PASS <sha>` or `COUNCIL_VERDICT: FAIL <sha>`. Council records that verdict with
+`COUNCIL_VERDICT: PASS <sha>` or `COUNCIL_VERDICT: FAIL <sha>`. A reviewer that found nothing wrong
+but whose environment can't run a check the repository requires ends with `COUNCIL_VERDICT: BLOCKED
+<sha>` instead. That is no verdict: the worker gets no correction, no second reviewer is started into
+the same environment, and Council tells the user once what is missing. Council records a verdict with
 the same checks as `record_review`: the SHA must still be the branch's head on GitHub, the
 reviewer must be independent under the review policy, and an autopilot reviewer's verdict must
 name the commit it was asked to review. A reviewer that ends without a verdict line is reminded
