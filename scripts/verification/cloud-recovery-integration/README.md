@@ -43,7 +43,8 @@ All sets are on base `c45a010d`.
 | `refresh-5` | `c8274652` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `8541ed91` |
 | `refresh-5b` | `c8274652` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `8541ed91` |
 | `refresh-6` | `87195ff9` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `90fed09c` |
-| `refresh-7` (default) | `e6ff751a` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `019798e0` |
+| `refresh-7` | `e6ff751a` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `019798e0` |
+| `refresh-8` (default) | `ca90ddbb` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `72e9d3d5` |
 
 T499 has the same tree in every set, and T498 up to `refresh-3b`; their later commits there are
 empty. In `refresh-4` T498 changes the disconnect record and its notices (`3b7077bf` has the same
@@ -131,7 +132,11 @@ the updated launch test `a_refused_launch_goes_back_to_the_cloud_queue_as_the_sa
 
 `refresh-6` adds two more of T498's: `a_file_name_or_token_in_the_diagnostic_decides_neither_cause_nor_limit`
 and `a_loss_before_the_receipt_learns_the_task_the_same_turn_then_pins`, nine in all. `refresh-7`
-adds `quoted_values_decide_neither_cause_nor_limit`, ten in all.
+adds `quoted_values_decide_neither_cause_nor_limit`, ten in all. `refresh-8` adds
+`private_text_in_a_multiline_value_never_changes_cause_or_limit` and
+`only_the_launchers_own_words_are_classified_and_none_of_them_is_kept`, the test that holds T498's
+cases with the spaces U+2003 and U+00A0, twelve in all. The step with T498's own tests runs every
+test of its disconnect module besides.
 
 From `refresh-6` on, each set's evidence lists by name the combined tests and the named cases that
 the test output reports as run and passed, and a named step fails unless exactly its names passed.
