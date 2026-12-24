@@ -181,9 +181,10 @@ case "$msg" in
     sleep 1
     exit 3;;
   d498-exit-then-eof)
-    # The launcher exits at once. A child keeps its output open for another second.
+    # The launcher exits soon. A child keeps its output open for more than a second longer.
     bound; progress
-    sleep 1 2>/dev/null &
+    sleep 1.5 2>/dev/null &
+    sleep 0.3
     exit 3;;
   d498-hold)
     bound; progress

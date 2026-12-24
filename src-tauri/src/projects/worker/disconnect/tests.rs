@@ -1288,7 +1288,7 @@ async fn exit_closed_output_and_a_stated_loss_are_each_dated_when_seen() {
     // The launcher exits a second before its output closes: again the exit's own time.
     let (d, progress, detached) = run("d498-exit-then-eof").await;
     assert_eq!((d.cause, d.exit_code), (Cause::LauncherExit, Some(3)));
-    assert!(d.at <= progress + 500, "exit at {}, progress at {progress}", d.at);
+    assert!(d.at >= progress && d.at <= progress + 800, "exit at {}, progress at {progress}", d.at);
     assert!(d.at + 500 <= detached, "exit at {}, detached at {detached}", d.at);
     assert_eq!(d.last_progress, Some(progress));
 }
