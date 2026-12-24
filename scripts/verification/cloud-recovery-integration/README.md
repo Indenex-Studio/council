@@ -48,7 +48,8 @@ All sets are on base `c45a010d`.
 | `refresh-9` | `392e7534` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `2e9aab43` |
 | `refresh-9b` | `392e7534` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `2e9aab43` |
 | `refresh-10` | `7535fb81` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `061f9e6a` |
-| `refresh-11` (default) | `47902e92` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `fb99b643` |
+| `refresh-11` | `47902e92` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `fb99b643` |
+| `refresh-12` (default) | `f01d403d` | `6bd5e8c2` | `dc45f9fa` | `747ca186` | `a0ac662e` |
 
 T499 has the same tree in every set, and T498 up to `refresh-3b`; their later commits there are
 empty. In `refresh-4` T498 changes the disconnect record and its notices (`3b7077bf` has the same
@@ -159,6 +160,9 @@ queue side of a refused launch is T498's updated launch test
 `a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker`, among the fourteen, with the
 rest of `cloud_launch_tests` in T498's own step. The recovery side is T499's step and the combined
 tests. All of it runs on the fake CLIs.
+
+`refresh-12` adds `an_echo_cut_inside_a_word_decides_neither_limit_nor_cause` and
+`exit_closed_output_and_a_stated_loss_are_each_dated_when_seen`, sixteen in all.
 
 From `refresh-6` on, each set's evidence lists by name the combined tests and the named cases that
 the test output reports as run and passed, and a named step fails unless exactly its names passed.
