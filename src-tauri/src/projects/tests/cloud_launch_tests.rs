@@ -51,6 +51,8 @@ async fn a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker() {
     st.store.conn().execute("UPDATE threads SET status='starting' WHERE id=?1", [&th.id]).unwrap();
     let launcher = d.path().join("launcher");
     fake_launcher(&launcher);
+    // On a busy machine the usual test cooldown can end, and the worker launch again, between two checks.
+    cloud_capacity::set_cooldown(&st, Some(600_000));
     let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: launcher.clone(), env: None, model: None };
     worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), th.generation, launch, Some("refused-always: build the thing".into()), true).await.unwrap();
     until("the launch to fail", || st.store.thread(&th.id).unwrap().status == "failed").await;
@@ -61,7 +63,8 @@ async fn a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker() {
     let failed = st.store.thread(&th.id).unwrap();
     let error = failed.error.clone().unwrap();
     assert!(error.starts_with(cloud_capacity::REFUSED), "{error}");
-    assert!(error.contains("too many concurrent cloud tasks for this account (limit 30)"), "the CLI's reason is kept: {error}");
+    assert!(error.contains("Codex reported a capacity or rate limit (limit 30)"), "the stated limit is kept, in fixed words: {error}");
+    assert!(!error.contains("too many concurrent"), "nothing the CLI printed is quoted: {error}");
     assert!(!error.contains("fixture-secret"), "stderr is scrubbed: {error}");
     assert_eq!(fs::read_to_string(launcher.join("calls")).unwrap().lines().count(), 1);
     assert!(cloud_rescue::stranded(&failed));
@@ -83,7 +86,7 @@ async fn a_refused_launch_goes_back_to_the_cloud_queue_as_the_same_worker() {
     let phase: String = st.store.conn().query_row("SELECT phase FROM optimization_work_queue WHERE id=?1", [&th.id], |r| r.get(0)).unwrap();
     assert_eq!(phase, "queued", "its queue entry is back in the queue too");
     // Once the cooldown has passed, an ordinary queue pass launches it again in the cloud.
-    std::thread::sleep(Duration::from_millis(cloud_capacity::backoff(1) as u64 + 10));
+    cloud_capacity::set_cooldown(&st, None);
     assert_eq!(cloud_capacity::hold(&st, &requeued), None);
     queue::recheck(&st, &sink).await;
     until("the queue to start it again", || st.store.thread(&th.id).unwrap().status == "failed").await;

@@ -15,13 +15,16 @@ use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec, Prom
 use crate::backends::codex::{rejected_busy, stream_error};
 use crate::chats::Sink;
 use crate::state::AppState;
-use crate::store::{now_ms, CloudMonitor, Item, ReceiptBinding, Thread};
+use crate::store::{now_ms, CloudDisconnectCause as Cause, CloudMonitor, Item, ReceiptBinding, Thread};
+use disconnect::Lost;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+
+mod disconnect;
 
 #[derive(Debug)]
 pub enum Cmd {
@@ -396,9 +399,6 @@ struct Ctx {
     turns_due: u32,
     retired: bool,
     starts_pending: std::collections::HashSet<u64>,
-    /// A safe excerpt of what the last Codex cloud invocation wrote to stderr (see
-    /// `cloud_capacity::excerpt`). Only surfaced when no task ID arrived.
-    cloud_stderr: Option<String>,
     spec: LaunchSpec,
 }
 
@@ -474,7 +474,6 @@ impl Ctx {
             starts_pending: Default::default(),
             retired: false,
             turns_due: 0,
-            cloud_stderr: None,
             spec: spec.clone(),
         }
     }
@@ -1215,15 +1214,17 @@ enum CloudTurn {
     Done,
     /// The task is still busy with an earlier turn: try again later.
     Busy,
-    /// No terminal event. Remote progress and delivery are unknown.
-    Dropped,
+    /// No terminal event. Remote progress and delivery are unknown. Carries
+    /// what Council saw of the local stream, never why the provider did it.
+    Dropped(Lost),
     /// The deadline passed inside the final synchronous pre-spawn checks.
     Expired,
     Stopped,
     Failed(CloudFailure),
     /// A new task's launcher exited without writing anything on stdout: Codex created nothing
     /// (it refused the task, typically at its concurrent-task limit). Safe to try again.
-    Refused,
+    /// Carries the limit the refusal stated, if it stated one as a plain number.
+    Refused(disconnect::Refusal),
 }
 
 impl CloudLaunch {
@@ -1369,7 +1370,6 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         starts_pending: Default::default(),
         retired: false,
         turns_due: 0,
-        cloud_stderr: None,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
     let mut initial = first;
@@ -1388,6 +1388,10 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         // Restoring a monitor is local. Even a promptless exec resume reads stdin.
         // The registration transaction already detached the old generation.
         publish(&ctx, &monitor)?;
+        // A loss that was recorded just before Council closed still gets its one notice.
+        if !matches!(monitor.state.as_str(), "completed" | "failed") {
+            announce(&ctx, &mut monitor)?;
+        }
         if monitor.state == "completed" {
             ctx.set_status("idle", None);
         } else {
@@ -1479,28 +1483,32 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         let Some(result) = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await? else {
             break;
         };
-        if matches!(result, CloudTurn::Refused) {
+        if let CloudTurn::Refused(refusal) = result {
             // Nothing was created in Codex. The account cools down, and the queue's next pass puts
             // this worker back in the cloud queue (cloud_rescue) to launch again after it.
-            let why = ctx.cloud_stderr.clone().unwrap_or_else(|| "the Codex CLI gave no reason".into());
             let account = &launch.account.id;
             let others = super::cloud_capacity::running(&st, account).saturating_sub(1);
             let wait = super::cloud_capacity::refused(&st, account, others);
-            eprintln!("council: Codex refused a cloud task for thread {} ({why})", thread.number);
+            // The log and the stored error quote nothing the launcher printed.
+            eprintln!("{}", refusal.log(thread.number));
             super::queue::recheck_after(st.clone(), sink.clone(), wait as u64 + 50);
             // No "task status unknown" notice: Codex created nothing, so there is nothing to check.
             monitor.detach(now_ms());
             publish(&ctx, &monitor)?;
             let mins = (wait + 59_999) / 60_000;
-            bail!("{}: {why}. Nothing was created in Codex. New cloud tasks on this account wait {mins} min.", super::cloud_capacity::REFUSED);
+            bail!(disconnect::refused(refusal, mins));
         }
         if creating && ctx.codex_thread.is_some() {
             super::cloud_capacity::accepted(&st, &launch.account.id);
         }
         if ctx.codex_thread.is_none() && !matches!(result, CloudTurn::Stopped) {
-            detached(&ctx, &mut monitor, true)?;
-            let why = ctx.cloud_stderr.as_deref().map(|e| format!(" (Codex said: {e})")).unwrap_or_default();
-            bail!("No cloud task ID received{why}. Verify the task in Codex before creating another worker.");
+            let lost = match &result {
+                CloudTurn::Dropped(lost) => *lost,
+                _ => Lost::new(Cause::AmbiguousStream, now_ms(), monitor.last_activity),
+            };
+            detached(&ctx, &mut monitor, Some(lost), item.as_ref())?;
+            // This error is stored and shown. It quotes nothing the launcher printed.
+            bail!(disconnect::no_task_id(lost));
         }
         if let Some(it) = &item {
             let next = match &result {
@@ -1508,7 +1516,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 CloudTurn::Expired => Some("cloud_pending"),
                 CloudTurn::Busy if retries < 3 => Some("cloud_retry"),
                 CloudTurn::Busy => Some("cloud_rejected"),
-                CloudTurn::Dropped | CloudTurn::Stopped | CloudTurn::Refused => Some("cloud_uncertain"),
+                CloudTurn::Dropped(_) | CloudTurn::Stopped | CloudTurn::Refused(_) => Some("cloud_uncertain"),
             };
             if let Some(next) = next { delivery(&ctx, it, "cloud_sending", next)?; }
         }
@@ -1534,11 +1542,11 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
                 drain = false;
                 ctx.add("system", "Council", "Codex rejected the message as busy after three retries. The queue is paused. Retry the oldest message when ready.", None, None, None);
-                detached(&ctx, &mut monitor, false)?;
+                detached(&ctx, &mut monitor, None, None)?;
             }
-            CloudTurn::Dropped => {
+            CloudTurn::Dropped(lost) => {
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
-                detached(&ctx, &mut monitor, true)?;
+                detached(&ctx, &mut monitor, Some(lost), item.as_ref())?;
             }
             CloudTurn::Expired => {
                 // No spawn. Pause here in case the timeout is waiting for
@@ -1546,7 +1554,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
                 tokio::task::yield_now().await;
             }
-            CloudTurn::Stopped | CloudTurn::Refused => break,
+            CloudTurn::Stopped | CloudTurn::Refused(_) => break,
             CloudTurn::Failed(cause) => {
                 pause_cloud(&st, &sink, &thread_id, ctx.generation)?;
                 // The outcome and its status signal are already committed.
@@ -1593,6 +1601,8 @@ impl std::fmt::Display for SupersededTerminal {
 // row. Never add another status writer after this commit.
 fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Item>, error: Option<&str>) -> Result<bool> {
     let session = ctx.codex_thread.as_deref().context(SupersededTerminal)?;
+    // The outcome is known after all, so the stream loss explains nothing.
+    monitor.disconnect = None;
     let handoffs = ctx.st.store.handoffs.load(std::sync::atomic::Ordering::Acquire);
     let result = ctx.st.store.commit_codex_terminal(
         &ctx.thread_id, ctx.generation, &ctx.account_id, session, ctx.cloud_env.as_deref(),
@@ -1631,17 +1641,58 @@ fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Ite
     }
 }
 
-fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, transport: bool) -> Result<()> {
+/// `lost` is a stream loss and its cause. None is a detach that is not one
+/// (a busy rejection): it records no cause and leaves an earlier one alone.
+fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, lost: Option<Lost>, item: Option<&Item>) -> Result<()> {
     let now = now_ms();
-    let notify = !monitor.disconnected || (transport && monitor.transport_error.is_none());
-    if transport {
+    let was_connected = !monitor.disconnected;
+    if let Some(lost) = lost {
         monitor.transport_error = Some(now);
+        disconnect::record(monitor, lost, &ctx.stream_turn, item.map(|it| it.id.as_str()),
+            ctx.codex_thread.as_deref());
     }
     monitor.detach(now);
     publish(ctx, monitor)?;
-    if notify {
-        ctx.add("system", "Council", "No live cloud stream. Task status unknown. Council cannot passively reconnect or replay missed messages and logs. Check chatgpt.com/codex. Sending a message starts a follow-up turn.", None, None, None);
+    if lost.is_some() {
+        announce(ctx, monitor)?;
+    } else if was_connected {
+        ctx.add("system", "Council", &disconnect::notice(None), None, None, None);
     }
+    Ok(())
+}
+
+/// One notice per recorded stream loss, however often its turn detaches and
+/// whether or not the monitor had ever counted as connected.
+///
+/// The notice and the record's `noticed` mark are two writes, and either can
+/// fail. The notice carries a reference derived from the record, and it is
+/// looked up before it is written: writing it twice is impossible, and it is
+/// only marked once it is known to exist. A notice that could not be written
+/// stays unmarked and is tried again at the next detach or restore. A mark
+/// that could not be stored is found again through the notice itself.
+fn announce(ctx: &Ctx, monitor: &mut CloudMonitor) -> Result<()> {
+    let Some(record) = monitor.disconnect.as_ref().filter(|d| !d.noticed) else { return Ok(()) };
+    let key = disconnect::notice_ref(record);
+    let mut noticed = record.clone();
+    noticed.noticed = true;
+    let store = &ctx.st.store;
+    match store.item_by_ref(&ctx.thread_id, "system", &key) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            let data = json!({"disconnect": noticed});
+            match store.add_item(&ctx.thread_id, "system", "Council", &disconnect::notice(Some(&noticed)), Some(&data), None, Some(&key)) {
+                Ok(item) => emit_item(&ctx.sink, &item),
+                Err(_) => return Ok(()),
+            }
+        }
+        // Unknown whether it exists. Neither write nor mark.
+        Err(_) => return Ok(()),
+    }
+    let mut marked = monitor.clone();
+    marked.disconnect = Some(noticed);
+    // Only a stored mark is kept in memory. A failure here is not a reason
+    // to stop monitoring: the next publish or restore settles it.
+    if publish(ctx, &marked).is_ok() { *monitor = marked; }
     Ok(())
 }
 
@@ -1915,17 +1966,26 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let mut group = CloudGroup(pid);
     let stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
+    // The provider progress known right now, for the diagnostic reader: 0 is none.
+    let progress = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(monitor.last_activity.unwrap_or(0)));
+    let known = progress.clone();
+    // The diagnostic so far, with when each part arrived, so a statement in it is dated by its
+    // arrival and can be weighed against the output while the turn still runs.
+    let said = std::sync::Arc::new(std::sync::Mutex::new(disconnect::Stderr::default()));
+    let saying = said.clone();
     let mut err_reader = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
-        let mut bytes = Vec::new();
-        let mut truncated = false;
         loop {
             let n = stderr.read(&mut buf).await.ok()?;
-            if n == 0 { return if truncated { None } else { String::from_utf8(bytes).ok() }; }
-            if bytes.len() + n > 32_000 {
-                truncated = true;
-            } else if !truncated {
-                bytes.extend_from_slice(&buf[..n]);
+            let mut said = saying.lock().ok()?;
+            if n == 0 { return (!said.truncated).then_some(()); }
+            if said.bytes.len() + n > 32_000 {
+                said.truncated = true;
+            } else if !said.truncated {
+                said.bytes.extend_from_slice(&buf[..n]);
+                let last_progress = Some(known.load(std::sync::atomic::Ordering::Relaxed)).filter(|&at| at != 0);
+                let total = said.bytes.len();
+                said.arrived.push((total, disconnect::When { at: now_ms(), last_progress }));
             }
         }
     });
@@ -1944,13 +2004,22 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     let mut stream = CloudStream::default();
     // Anything at all on stdout, even unreadable, may mean Codex accepted the task.
     let mut any_output = false;
+    let mut seen = disconnect::Tracker::default();
+    let echo = disconnect::Echo::new(msg);
+    // The launcher's exit, with the time it was seen. It can come before or after its output closes.
+    let mut exit = None;
     loop {
+        progress.store(monitor.last_activity.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
         tokio::select! {
+            status = child.wait(), if exit.is_none() => {
+                exit = Some((status.ok(), disconnect::When { at: now_ms(), last_progress: monitor.last_activity }));
+            }
             _ = quiet_timer(monitor), if !monitor.warned && !done && failure.is_none() => warn_quiet(ctx, monitor).await?,
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
                     any_output = true;
                     let Ok(v) = serde_json::from_str::<Value>(&l) else {
+                        seen.note(Cause::MalformedStream, now_ms(), monitor.last_activity);
                         outcome_unknown = true;
                         continue;
                     };
@@ -1962,13 +2031,29 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         ctx.st.store.pin_codex_receipt(&ctx.thread_id, ctx.generation,
                             &ctx.account_id, ctx.cloud_env.as_deref(), id)?;
                         ctx.codex_thread.get_or_insert_with(|| id.to_owned());
+                        // The store has just pinned this ID for this stream. A loss
+                        // recorded earlier in the same turn now belongs to that task.
+                        if let Some(task) = ctx.codex_thread.as_deref() {
+                            if disconnect::bind_task(monitor, &ctx.stream_turn, task) {
+                                publish(ctx, monitor)?;
+                            }
+                        }
                     }
                     if done || failure.is_some() { continue; }
                     if kind == "error" || kind == "turn.failed" {
                         let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or_default();
                         if stream_error(message) {
                             outcome_unknown = true;
-                            detached(ctx, monitor, true)?;
+                            // The same text decides the cause only if it is not the prompt's.
+                            let cause = if echo.diagnostic(message).stream_error() {
+                                Cause::StreamError
+                            } else {
+                                Cause::AmbiguousStream
+                            };
+                            seen.note(cause, now_ms(), monitor.last_activity);
+                            // A loss the launcher already stated in its diagnostic came first, and keeps its time.
+                            let stated = said.lock().ok().and_then(|said| said.stream_error(&echo, false));
+                            detached(ctx, monitor, Some(seen.finish(disconnect::End { stream_error: stated, ..Default::default() })), item)?;
                         } else if rejected_busy(message) && message.trim().lines().count() == 1 {
                             busy = true;
                         } else if stream.matched && kind == "turn.failed" && !busy {
@@ -1981,6 +2066,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             retry_unsafe = true;
                         } else {
                             // Unbound, or a failure that contradicts a busy rejection.
+                            seen.note(Cause::AmbiguousStream, now_ms(), monitor.last_activity);
                             outcome_unknown = true;
                         }
                         continue;
@@ -2014,6 +2100,17 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         // ordinary warning item leaves the outcome readable.
                         let lost = v["item"]["type"] == "error"
                             && stream_error(v["item"]["message"].as_str().unwrap_or_default());
+                        let cause = if lost {
+                            let verified = echo.diagnostic(v["item"]["message"].as_str().unwrap_or_default());
+                            Some(if verified.stream_error() { Cause::StreamError } else { Cause::AmbiguousStream })
+                        } else if kind.is_empty() {
+                            Some(Cause::MalformedStream)
+                        } else {
+                            (!stream.matched).then_some(Cause::AmbiguousStream)
+                        };
+                        if let Some(cause) = cause {
+                            seen.note(cause, now_ms(), monitor.last_activity);
+                        }
                         outcome_unknown |= !stream.matched || kind.is_empty() || lost;
                         retry_unsafe |= !stream.started && kind != "thread.started";
                         continue;
@@ -2025,6 +2122,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             generation: ctx.generation, session, account: ctx.account_id.clone(), env: ctx.cloud_env.clone(),
                         });
                     }
+                    if stream.started {
+                        disconnect::new_turn(monitor, &ctx.stream_turn);
+                    }
                     publish(ctx, monitor)?;
                     for e in codex::parse_exec_line(&l) {
                         ctx.apply(e);
@@ -2032,7 +2132,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                 }
                 Ok(None) => { eof = true; break; }
                 // This cannot undo a completion that was already verified.
-                Err(_) => { any_output = true; outcome_unknown = true; break; }
+                Err(_) => {
+                    seen.note(Cause::ReadFailure, now_ms(), monitor.last_activity);
+                    any_output = true;
+                    outcome_unknown = true;
+                    break;
+                }
             },
             _ = tokio::time::sleep_until(commit_at), if completion.is_some() => break,
             c = rx.recv() => match c {
@@ -2056,6 +2161,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             }
         }
     }
+    // When reading stopped, before any wait on the local process.
+    let mut end = disconnect::End { eof, at: now_ms(), last_progress: monitor.last_activity, ..Default::default() };
     // Record a verified completion before any wait on the local process.
     if let Some((terminal, line)) = completion.take() {
         *monitor = terminal;
@@ -2064,12 +2171,20 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         } else {
             done = false;
             outcome_unknown = true;
+            end.unrecorded = true;
         }
     }
     // The launcher may outlive its result or its stdout. Bound local cleanup.
     let mut exited = false;
-    if matches!(tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await, Ok(Ok(_))) {
+    progress.store(monitor.last_activity.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    if exit.is_none() {
+        if let Ok(status) = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+            exit = Some((status.ok(), disconnect::When { at: now_ms(), last_progress: monitor.last_activity }));
+        }
+    }
+    if let Some((Some(status), when)) = exit {
         exited = true;
+        end.exit = Some((status.success(), status.code(), when));
         // Without EOF a descendant may still hold stdout. Keep the group
         // armed, so it cannot outlive a recorded completion or Stop.
         if eof { group.0 = None; }
@@ -2079,17 +2194,21 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         let _ = child.start_kill();
     }
     // A partial diagnostic cannot establish that a busy retry is safe.
-    let err = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut err_reader).await {
-        Ok(Ok(Some(err))) => err,
-        _ => {
-            err_reader.abort();
-            outcome_unknown = true;
-            String::new()
-        }
-    };
+    let complete = matches!(tokio::time::timeout(std::time::Duration::from_secs(2), &mut err_reader).await, Ok(Ok(Some(()))));
+    if !complete { err_reader.abort(); }
+    let said = said.lock().map(|mut said| std::mem::take(&mut *said)).unwrap_or_default();
+    // Nor can one that isn't readable text.
+    let err = String::from_utf8(said.bytes.clone()).ok().filter(|_| complete);
+    outcome_unknown |= err.is_none();
+    let err = err.unwrap_or_default();
     ctx.flush_raw();
-    // Kept only as a scrubbed excerpt, shown when no task ID arrived (see run_cloud).
-    ctx.cloud_stderr = super::cloud_capacity::excerpt(&err);
+    // No word of the diagnostic leaves this function. It is classified after
+    // every echo of the prompt is taken out, and only fixed descriptions and
+    // one validated number come back.
+    let diagnostic = echo.diagnostic(&err);
+    // A loss the launcher stated is dated by when that statement arrived.
+    end.stream_error = if complete && !err.is_empty() { said.stream_error(&echo, true) } else { None };
+    end.said = diagnostic.said();
     if done {
         return Ok((!stopping).then_some(CloudTurn::Done));
     }
@@ -2102,7 +2221,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     // or usage error) stays an uncertain launch that may exist in Codex.
     if !resume && ctx.codex_thread.is_none() && !any_output && eof && exited
         && super::cloud_capacity::capacity_refusal(&err) {
-        return Ok(Some(CloudTurn::Refused));
+        // That routing is the queue's. What is said about it comes from the verified diagnostic alone.
+        return Ok(Some(CloudTurn::Refused(diagnostic.refusal())));
     }
     let explicit_rejection = if err.trim().is_empty() { busy } else {
         err.trim().lines().count() == 1 && rejected_busy(&err)
@@ -2118,13 +2238,14 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         monitor.disconnected = true;
         monitor.stream_generation = None;
         if !publish_terminal(ctx, monitor, item, Some(cause.message()))? {
-            return Ok(Some(CloudTurn::Dropped));
+            end.unrecorded = true;
+            return Ok(Some(CloudTurn::Dropped(seen.finish(end))));
         }
         return Ok(Some(CloudTurn::Failed(cause)));
     }
     // EOF, transport errors and unrecognised diagnostics are ambiguous.
     // Never resubmit a possibly accepted prompt or echo raw stderr.
-    Ok(Some(CloudTurn::Dropped))
+    Ok(Some(CloudTurn::Dropped(seen.finish(end))))
 }
 
 #[cfg(test)]

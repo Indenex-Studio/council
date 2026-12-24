@@ -1,6 +1,13 @@
+import json
+import os
+import signal
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import proof  # noqa: E402
@@ -8,7 +15,8 @@ import proof  # noqa: E402
 
 class Counting(unittest.TestCase):
     def test_reads_each_runner(self):
-        cargo = "test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured\ntest result: ok. 3 passed; 0 failed; 0 ignored\n"
+        cargo = "test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.0s\n" \
+                "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.0s\n"
         self.assertEqual(proof.tests_run(cargo, proof.CARGO), (15, 1))
         self.assertEqual(proof.tests_run("\x1b[2m      Tests \x1b[22m \x1b[32m490 passed\x1b[39m (490)\n", proof.VITEST), (490, 0))
         self.assertEqual(proof.tests_run("      Tests  1 passed | 3 skipped (4)\n", proof.VITEST), (1, 3))
@@ -17,10 +25,30 @@ class Counting(unittest.TestCase):
 
     def test_failures_and_empty_runs_count_nothing(self):
         self.assertEqual(proof.tests_run("test result: FAILED. 12 passed; 1 failed; 0 ignored\n", proof.CARGO), (0, 0))
-        self.assertEqual(proof.tests_run("test result: ok. 0 passed; 0 failed; 9 ignored\n", proof.CARGO), (0, 9))
+        self.assertEqual(proof.tests_run("test result: ok. 0 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 1.0s\n", proof.CARGO), (0, 9))
+        # A filter left tests out, so this is not the suite.
+        self.assertEqual(proof.tests_run("test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 900 filtered out; finished in 1.0s\n", proof.CARGO), (0, 0))
         self.assertEqual(proof.tests_run("      Tests  1 failed | 3 passed (4)\n", proof.VITEST), (0, 0))
         self.assertEqual(proof.tests_run("Ran 2 tests in 0.1s\n\nOK (skipped=2)\n", proof.UNITTEST), (0, 2))
         self.assertEqual(proof.tests_run("", proof.VITEST), (0, 0))
+
+
+class Missing(unittest.TestCase):
+    """Which side a Rust problem is on. `cargo` answers as told; everything else is there."""
+
+    def lacks(self, metadata, fetch, stderr=""):
+        answers = {"metadata": metadata, "fetch": fetch}
+
+        def cargo(command, **_):
+            return subprocess.CompletedProcess(command, answers.get(command[1], 0) if command[0] == "cargo" else 0, "v99", stderr)
+        with mock.patch.object(proof.shutil, "which", return_value="/bin/x"), mock.patch.object(proof.subprocess, "run", cargo):
+            return [m for m in proof.missing() if "crates" in m]
+
+    def test_only_unreachable_crates_are_the_containers_fault(self):
+        self.assertEqual(self.lacks(0, 0), [])
+        self.assertEqual(len(self.lacks(0, 101, "failed to download")), 1)
+        self.assertEqual(self.lacks(0, 101, "the lock file needs to be updated but --locked was passed"), [])
+        self.assertEqual(self.lacks(101, 101, "invalid Cargo.toml"), [])
 
 
 class Refusing(unittest.TestCase):
@@ -47,6 +75,152 @@ class Plan(unittest.TestCase):
         text = proof.report({"pass": False, "commit": "c", "tree": "t", "base": "origin/main", "base_commit": "b", "steps": steps})
         self.assertIn("Council proof: FAIL", text)
         self.assertIn("| B | **FAIL**: exit code 1 | 2 s |", text)
+
+    def test_report_names_the_environment_and_earlier_runs(self):
+        text = proof.report({"pass": True, "commit": "c", "tree": "t", "base": "origin/main", "base_commit": "b", "steps": [],
+                             "environment": "Some Linux, rustc 1", "earlier": ["FAIL (rust)"]})
+        self.assertIn("Ran with Some Linux, rustc 1.", text)
+        self.assertIn("**Run 2 of this commit in this container.** Earlier: FAIL (rust).", text)
+
+
+# The script as it is, with one check that waits for a file and then passes or fails as the file says.
+STAND_IN = """
+def only(name):
+    go = ROOT / "src-tauri/target/go"
+    while not go.exists():
+        time.sleep(0.02)
+    if go.read_text() != "pass":
+        raise Failed("it broke")
+    return "it works"
+STEPS, COLUMNS, AFTER, HEARTBEAT = {"only": (only, "Only check")}, [["only"]], [], 0.1
+missing = lambda: json.loads(os.environ.get("LACKS", "[]"))
+environment = lambda: "a stand-in"
+"""
+
+
+class Running(unittest.TestCase):
+    """The run outlives the command that started it, and its result can be read afterwards."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name) / "repo"
+        source = Path(proof.__file__).read_text()
+        for path, text in ((".gitignore", "target\n"), ("scripts/proof.py", source.replace('\nif __name__ ==', STAND_IN + '\nif __name__ ==')),
+                           ("src-tauri/keep", ""), ("bin/npm", '#!/bin/sh\n[ -z "$NPM_SAYS" ] && exit 0\necho "npm error code $NPM_SAYS"\nexit 1\n')):
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(text)
+        (self.root / "bin/npm").chmod(0o755)
+        self.env = {**os.environ, "COUNCIL_PROOF_CLOUD": "1", "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}"}
+        self.git("init", "-q")
+        self.commit("one")
+        self.go = self.root / "src-tauri/target/go"
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, name):
+        (self.root / "src-tauri/keep").write_text(name)
+        self.git("add", ".")
+        self.git("commit", "-qm", name)
+
+    def command(self, *args):
+        return [sys.executable, "-B", "scripts/proof.py", *(args or ("--base", self.git("rev-parse", "HEAD")))]
+
+    def ask(self, *args, **env):
+        return subprocess.run(self.command(*args), cwd=self.root, env={**self.env, **env}, capture_output=True, text=True, timeout=60)
+
+    def begin(self):
+        """Start a run in its own process group and return once its check is running."""
+        child = subprocess.Popen(self.command(), cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        self.addCleanup(child.stdout.close)
+        for line in child.stdout:
+            if line.startswith("...   only"):
+                return child
+        self.fail("the check never started")
+
+    def cut(self, child):
+        os.killpg(child.pid, signal.SIGKILL)
+        child.wait()
+
+    def test_a_lost_connection_loses_neither_the_run_nor_its_result(self):
+        self.cut(self.begin())
+        self.go.write_text("pass")
+        got = self.ask("--result")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("Council proof: PASS", got.stdout)
+        # Still there for whoever asks later.
+        self.assertIn("Council proof: PASS", self.ask("--result").stdout)
+
+    def test_asking_again_follows_the_same_run(self):
+        first = self.begin()
+        second = subprocess.Popen(self.command(), cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(second.stdout.close)
+        for line in second.stdout:
+            if "already running" in line:
+                break
+        self.go.write_text("fail")
+        self.assertEqual((first.wait(30), second.wait(30)), (1, 1))
+        runs = (self.root / "src-tauri/target/proof-runs.jsonl").read_text().split("\n")
+        self.assertEqual(len({json.loads(line)["run"] for line in runs if line}), 1)
+
+    def test_a_second_run_says_how_the_first_went(self):
+        self.go.parent.mkdir(parents=True)
+        self.go.write_text("fail")
+        self.assertEqual(self.ask().returncode, 1)
+        self.go.write_text("pass")
+        got = self.ask()
+        self.assertEqual(got.returncode, 0)
+        self.assertIn("Run 2 of this commit in this container.** Earlier: FAIL (only).", got.stdout)
+
+    def test_a_run_that_was_killed_is_no_verdict(self):
+        child = self.begin()
+        lock = os.stat(self.root / "src-tauri/target/proof.lock").st_ino
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                if int(pid) != child.pid and b"--run" in Path(f"/proc/{pid}/cmdline").read_bytes() \
+                        and any(os.stat(f).st_ino == lock for f in Path(f"/proc/{pid}/fd").iterdir()):
+                    os.kill(int(pid), signal.SIGKILL)
+            except OSError:
+                pass
+        self.assertEqual(child.wait(30), 2)
+        got = self.ask("--result")
+        self.assertEqual(got.returncode, 2)
+        self.assertIn("ended without a result", got.stderr)
+        # The next run says so, also when the record's last line was cut off.
+        with open(self.root / "src-tauri/target/proof-runs.jsonl", "a") as runs:
+            runs.write('{"run": "x", "comm')
+        self.go.write_text("pass")
+        got = self.ask()
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("Run 2 of this commit in this container.** Earlier: cut off.", got.stdout)
+
+    def test_a_commit_that_cant_be_installed_failed_and_an_unreachable_registry_says_nothing(self):
+        got = self.ask(NPM_SAYS="EUSAGE")
+        self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+        self.assertIn("| Locked npm packages | **FAIL**", got.stdout)
+        self.assertEqual(self.ask(NPM_SAYS="ENOTFOUND").returncode, 2)
+
+    def test_a_defect_in_the_script_is_not_a_failed_check(self):
+        got = self.ask("--check", LACKS="not json")
+        self.assertEqual(got.returncode, 2)
+        self.assertIn("The proof script itself failed", got.stderr)
+
+    def test_a_result_is_only_for_its_own_commit(self):
+        self.go.parent.mkdir(parents=True)
+        self.go.write_text("pass")
+        self.assertEqual(self.ask().returncode, 0)
+        self.commit("two")
+        self.assertEqual(self.ask("--result").returncode, 2)
+
+    def test_missing_tools_are_no_failure_of_the_commit(self):
+        for args in ((), ("--check",)):
+            got = self.ask(*args, LACKS='["cargo"]')
+            self.assertEqual(got.returncode, 2)
+            self.assertIn("NOT RUN", got.stderr)
+            self.assertIn("- cargo", got.stderr)
+        self.assertFalse((self.root / "src-tauri/target/proof").exists(), "nothing started")
+        self.assertEqual(self.ask("--result").returncode, 2)
 
 
 if __name__ == "__main__":
