@@ -65,7 +65,8 @@ impl Echo {
         });
         let Some((at, _)) = value else { return text };
         // The word the value starts in goes with it: `key=`, `path:"`, `(".
-        let word = text[..at].rfind(char::is_whitespace).map_or(0, |space| space + 1);
+        // Whitespace can be several bytes long (U+00A0, U+2003): cut after all of it.
+        let word = text[..at].char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(space, c)| space + c.len_utf8());
         &text[..word]
     }
 
