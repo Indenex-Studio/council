@@ -12,12 +12,54 @@ use crate::store::{CloudDisconnect, CloudDisconnectCause as Cause, CloudMonitor}
 pub(super) struct Lost {
     pub cause: Cause,
     pub exit_code: Option<i32>,
+    /// A fixed description of the launcher's own diagnostic, if it matched one.
+    /// Shown once in a launch error. Never stored on the monitor.
+    pub said: Option<&'static str>,
 }
 
 impl From<Cause> for Lost {
     fn from(cause: Cause) -> Self {
-        Self { cause, exit_code: None }
+        Self { cause, exit_code: None, said: None }
     }
+}
+
+/// Which kind of problem the launcher's diagnostic names. Only the fixed
+/// description leaves this function, never a word of the diagnostic: it can
+/// hold private paths and the prompt itself.
+pub(super) fn said(stderr: &str) -> Option<&'static str> {
+    let e = stderr.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
+    if has(&["unauthorized", "log in", "login", "sign in", "forbidden", "permission denied"]) {
+        Some("Codex reported a sign-in or permission problem")
+    } else if has(&["usage limit", "rate limit", "too many", "quota"]) {
+        Some("Codex reported a usage or rate limit")
+    } else {
+        None
+    }
+}
+
+/// For the one error that still quotes the launcher (a refused launch, where
+/// the stated limit is the point): remove anything shaped like a path and
+/// every echo of the prompt from an already scrubbed excerpt.
+pub(super) fn mask(excerpt: &str, prompt: &str) -> String {
+    const ECHO: usize = 16;
+    let mut out = excerpt.to_owned();
+    let mut lines: Vec<&str> = prompt.lines().map(str::trim).filter(|l| l.chars().count() >= 4).collect();
+    lines.sort_by_key(|l| std::cmp::Reverse(l.len()));
+    for line in lines {
+        out = out.replace(line, "[prompt]");
+        // The excerpt is cut to length, so an echo can end mid-line.
+        let Some((cut, _)) = line.char_indices().nth(ECHO) else { continue };
+        while let Some(at) = out.find(&line[..cut]) {
+            let same: usize = out[at..].chars().zip(line.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
+            out.replace_range(at..at + same, "[prompt]");
+        }
+    }
+    out.split(' ').map(|word| {
+        let path = word.contains(['/', '\\']) || word.trim_start_matches(['\'', '"', '(', '`']).starts_with('~');
+        // A separator of the excerpt itself is not a path.
+        if path && word != "/" { "[path]" } else { word }
+    }).collect::<Vec<_>>().join(" ")
 }
 
 /// How the launcher's output and process ended, once reading stopped.
@@ -31,6 +73,8 @@ pub(super) struct End {
     pub stream_error: bool,
     /// A verified result was read but could not be committed.
     pub unrecorded: bool,
+    /// See [said].
+    pub said: Option<&'static str>,
 }
 
 /// What one exec stream showed. The first sign of trouble is the cause:
@@ -45,15 +89,21 @@ impl Tracker {
 
     /// Only for a stream that ended without a usable terminal event.
     pub(super) fn finish(&self, end: End) -> Lost {
-        if let Some(cause) = self.0 { return cause.into(); }
-        if end.unrecorded { return Cause::OutcomeNotRecorded.into(); }
-        if end.stream_error { return Cause::StreamError.into(); }
-        match end.exit {
-            Some((false, exit_code)) => Lost { cause: Cause::LauncherExit, exit_code },
-            // A clean exit, or a launcher still running behind closed output.
-            _ if end.eof => Cause::EofWithoutTerminal.into(),
-            _ => Cause::AmbiguousStream.into(),
-        }
+        let (cause, exit_code) = if let Some(cause) = self.0 {
+            (cause, None)
+        } else if end.unrecorded {
+            (Cause::OutcomeNotRecorded, None)
+        } else if end.stream_error {
+            (Cause::StreamError, None)
+        } else {
+            match end.exit {
+                Some((false, exit_code)) => (Cause::LauncherExit, exit_code),
+                // A clean exit, or a launcher still running behind closed output.
+                _ if end.eof => (Cause::EofWithoutTerminal, None),
+                _ => (Cause::AmbiguousStream, None),
+            }
+        };
+        Lost { cause, exit_code, said: end.said }
     }
 }
 
@@ -66,28 +116,41 @@ pub(super) fn record(monitor: &mut CloudMonitor, lost: Lost, turn: &str, item: O
         monitor.last_activity, lost.exit_code));
 }
 
-/// A new turn's own receipt ends the previous turn's record. A repeated
-/// receipt inside the stream that was lost does not.
+/// Only a confirmed new turn ends the previous turn's record: the task has
+/// started it or reported an item of it. A receipt alone confirms nothing,
+/// because a busy rejection can follow it while the lost turn still runs.
+/// Events of the turn that was lost itself never end its own record.
 pub(super) fn new_turn(monitor: &mut CloudMonitor, turn: &str) {
     if monitor.disconnect.as_ref().is_some_and(|d| d.turn.as_deref() != Some(turn)) {
         monitor.disconnect = None;
     }
 }
 
-/// The disconnect notice. Fixed wording per cause, plus at most an exit code.
+/// Fixed wording per cause, plus at most an exit code.
+pub(super) fn phrase(cause: Cause, exit_code: Option<i32>) -> Option<String> {
+    Some(match (cause, exit_code) {
+        (Cause::StreamError, _) => "Codex reported that its stream was lost".into(),
+        (Cause::EofWithoutTerminal, _) => "the stream closed without a result".into(),
+        (Cause::MalformedStream, _) => "the stream had unreadable output".into(),
+        (Cause::AmbiguousStream, _) => "the stream's output could not be matched to this task".into(),
+        (Cause::ReadFailure, _) => "the stream could not be read".into(),
+        (Cause::LauncherExit, Some(code)) => format!("the Codex launcher exited with code {code} before a result"),
+        (Cause::LauncherExit, None) => "the Codex launcher exited before a result".into(),
+        (Cause::OutcomeNotRecorded, _) => "the result could not be recorded".into(),
+        (Cause::Unknown, _) => return None,
+    })
+}
+
+/// The error of a launch that returned no task ID. Built from fixed wording only.
+pub(super) fn no_task_id(lost: Lost) -> String {
+    let why: Vec<String> = phrase(lost.cause, lost.exit_code).into_iter().chain(lost.said.map(Into::into)).collect();
+    let why = if why.is_empty() { String::new() } else { format!(" ({})", why.join("; ")) };
+    format!("No cloud task ID received{why}. Verify the task in Codex before creating another worker.")
+}
+
+/// The disconnect notice.
 pub(super) fn notice(disconnect: Option<&CloudDisconnect>) -> String {
-    let why = match disconnect.map(|d| (d.cause, d.exit_code)) {
-        None => String::new(),
-        Some((Cause::StreamError, _)) => ": Codex reported that its stream was lost".into(),
-        Some((Cause::EofWithoutTerminal, _)) => ": the stream closed without a result".into(),
-        Some((Cause::MalformedStream, _)) => ": the stream had unreadable output".into(),
-        Some((Cause::AmbiguousStream, _)) => ": the stream's output could not be matched to this task".into(),
-        Some((Cause::ReadFailure, _)) => ": the stream could not be read".into(),
-        Some((Cause::LauncherExit, Some(code))) => format!(": the Codex launcher exited with code {code} before a result"),
-        Some((Cause::LauncherExit, None)) => ": the Codex launcher exited before a result".into(),
-        Some((Cause::OutcomeNotRecorded, _)) => ": the result could not be recorded".into(),
-        Some((Cause::Unknown, _)) => String::new(),
-    };
+    let why = disconnect.and_then(|d| phrase(d.cause, d.exit_code)).map(|p| format!(": {p}")).unwrap_or_default();
     format!("No live cloud stream{why}. Task status unknown. Council cannot passively reconnect or replay missed messages and logs. Check chatgpt.com/codex. Sending a message starts a follow-up turn.")
 }
 

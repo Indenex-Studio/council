@@ -62,11 +62,27 @@ case "$msg" in
     exit 1;;
   d498-busy*)
     if [ ! -f ready ]; then
-      echo "Error: remote thread already has an active turn" >&2
+      # The receipt arrives, then the task rejects the turn: no new turn exists.
+      printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' \
+        '{"type":"error","message":"remote thread already has an active turn"}'
       exit 1
     fi
     bound
     exec sleep 30;;
+  d498-flap)
+    # One episode: the CLI reports the loss, shows more progress, then ends without a result.
+    bound
+    printf '%s\n' '{"type":"error","message":"stream disconnected: '"$secret"'"}'
+    progress
+    exit 0;;
+  d498-nolaunch*)
+    # A new task that never returns an ID. The diagnostic names a private path and echoes the brief.
+    echo "error: failed to read /home/fixture/private/notes.txt for prompt '$msg' ~/fixture-home C:\\fixture\\dir" >&2
+    echo "error: unauthorized, log in again at /home/fixture/.codex" >&2
+    exit 2;;
+  d498-refused*)
+    echo "Error: too many concurrent cloud tasks for this account (limit 30) in /home/fixture/private while sending '$msg'" >&2
+    exit 1;;
   d498-hold)
     bound; progress
     exec sleep 30;;

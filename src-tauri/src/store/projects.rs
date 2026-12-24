@@ -170,6 +170,10 @@ pub struct CloudDisconnect {
     /// Only with `launcher_exit`, and only when the launcher returned a code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// The timeline already has this episode's one notice. Stored with the
+    /// record, so a restart neither repeats the notice nor loses it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noticed: bool,
 }
 
 impl CloudDisconnect {
@@ -178,7 +182,7 @@ impl CloudDisconnect {
         task: Option<&str>, last_progress: Option<i64>, exit_code: Option<i32>) -> Self {
         Self {
             cause, at, turn: turn.map(str::to_owned), item: item.map(str::to_owned),
-            task: task.map(str::to_owned), last_progress, exit_code,
+            task: task.map(str::to_owned), last_progress, exit_code, noticed: false,
         }.clean()
     }
 
@@ -2391,7 +2395,12 @@ mod tests {
         let dirty = CloudDisconnect::new(Cause::StreamError, 100, Some("token=fixture-secret"),
             Some("/home/fixture/path"), Some("Bearer fixture-secret"), Some(101), Some(7));
         assert_eq!(dirty, CloudDisconnect { cause: Cause::StreamError, at: 100, turn: None, item: None,
-            task: None, last_progress: None, exit_code: None });
+            task: None, last_progress: None, exit_code: None, noticed: false });
+        // Whether its notice was written travels with the record.
+        let noticed = CloudMonitor { disconnect: Some(CloudDisconnect { noticed: true, ..d.clone() }), ..m.clone() };
+        let json = serde_json::to_value(&noticed).unwrap();
+        assert_eq!(json["disconnect"]["noticed"], true);
+        assert_eq!(serde_json::from_value::<CloudMonitor>(json).unwrap(), noticed);
         let stored = r#"{"state":"unknown","last_activity":50,"disconnect":{"cause":"stream_error","at":100,
             "turn":"a b","task":"../x","item":"ok-1","message":"fixture-secret","stderr":"/home/fixture"}}"#;
         let m: CloudMonitor = serde_json::from_str(stored).unwrap();

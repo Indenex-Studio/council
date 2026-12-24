@@ -1386,6 +1386,10 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         // Restoring a monitor is local. Even a promptless exec resume reads stdin.
         // The registration transaction already detached the old generation.
         publish(&ctx, &monitor)?;
+        // A loss that was recorded just before Council closed still gets its one notice.
+        if !matches!(monitor.state.as_str(), "completed" | "failed") {
+            announce(&ctx, &mut monitor)?;
+        }
         if monitor.state == "completed" {
             ctx.set_status("idle", None);
         } else {
@@ -1502,8 +1506,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 _ => Cause::AmbiguousStream.into(),
             };
             detached(&ctx, &mut monitor, Some(lost), item.as_ref())?;
-            let why = ctx.cloud_stderr.as_deref().map(|e| format!(" (Codex said: {e})")).unwrap_or_default();
-            bail!("No cloud task ID received{why}. Verify the task in Codex before creating another worker.");
+            // This error is stored and shown. It quotes nothing the launcher printed.
+            bail!(disconnect::no_task_id(lost));
         }
         if let Some(it) = &item {
             let next = match &result {
@@ -1642,7 +1646,7 @@ fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Ite
 /// (a busy rejection): it records no cause and leaves an earlier one alone.
 fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, lost: Option<Lost>, item: Option<&Item>) -> Result<()> {
     let now = now_ms();
-    let notify = !monitor.disconnected || (lost.is_some() && monitor.transport_error.is_none());
+    let was_connected = !monitor.disconnected;
     if let Some(lost) = lost {
         monitor.transport_error = Some(now);
         disconnect::record(monitor, lost, &ctx.stream_turn, item.map(|it| it.id.as_str()),
@@ -1650,11 +1654,23 @@ fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, lost: Option<Lost>, item: Opt
     }
     monitor.detach(now);
     publish(ctx, monitor)?;
-    if notify {
-        let cause = monitor.disconnect.as_ref().filter(|_| lost.is_some());
-        ctx.add("system", "Council", &disconnect::notice(cause), cause.map(|d| json!({"disconnect": d})), None, None);
+    if lost.is_some() {
+        announce(ctx, monitor)?;
+    } else if was_connected {
+        ctx.add("system", "Council", &disconnect::notice(None), None, None, None);
     }
     Ok(())
+}
+
+/// One notice per recorded stream loss, however often its turn detaches and
+/// whether or not the monitor had ever counted as connected. The record
+/// itself remembers the notice, so a restart cannot repeat or skip it.
+fn announce(ctx: &Ctx, monitor: &mut CloudMonitor) -> Result<()> {
+    let Some(record) = monitor.disconnect.as_mut().filter(|d| !d.noticed) else { return Ok(()) };
+    record.noticed = true;
+    let record = record.clone();
+    ctx.add("system", "Council", &disconnect::notice(Some(&record)), Some(json!({"disconnect": record})), None, None);
+    publish(ctx, monitor)
 }
 
 fn quiet_timer(monitor: &CloudMonitor) -> tokio::time::Sleep {
@@ -2044,6 +2060,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     if kind == "thread.started" {
                         monitor.receipt_turn = Some(ctx.stream_turn.clone());
                         monitor.receipt_item = item.map(|it| it.id.clone());
+                    }
+                    if stream.started {
                         disconnect::new_turn(monitor, &ctx.stream_turn);
                     }
                     publish(ctx, monitor)?;
@@ -2117,10 +2135,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         }
     };
     ctx.flush_raw();
-    // Kept only as a scrubbed excerpt, shown when no task ID arrived (see run_cloud).
-    ctx.cloud_stderr = super::cloud_capacity::excerpt(&err);
-    // Only whether the diagnostic names a lost stream leaves this function.
+    // Kept only for a refused launch (see run_cloud): a scrubbed excerpt,
+    // with paths and any echo of the prompt removed as well.
+    ctx.cloud_stderr = super::cloud_capacity::excerpt(&err).map(|e| disconnect::mask(&e, msg));
+    // Beyond that, only two facts about the diagnostic leave this function.
     end.stream_error = stream_error(&err);
+    end.said = disconnect::said(&err);
     if done {
         return Ok((!stopping).then_some(CloudTurn::Done));
     }
