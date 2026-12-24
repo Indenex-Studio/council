@@ -31,11 +31,12 @@ pub(super) fn layers_on(
     ] {
         let Some(id) = id else { continue };
         let k = json!([scope, id, p]).to_string();
-        let value = if replace_key.as_deref() == Some(&k) {
+        let mut value = if replace_key.as_deref() == Some(&k) {
             replacement.unwrap()["policy"].clone()
         } else {
             read(c, &k)?
         };
+        standard_policy(Some(provider), &mut value);
         if value["provider"].as_str().is_some_and(|p| p != provider) {
             bail!("Provider restriction conflicts with account");
         }
@@ -281,7 +282,12 @@ pub(super) fn select(
         thread.as_ref().map_or("worker", |t| t.kind.as_str())
     };
     let mut policies = layers(store, provider, project, id, options)?;
-    if let Some(request) = options.and_then(|o| o.get("request")) {
+    let request = options.and_then(|o| o.get("request")).map(|r| {
+        let mut r = r.clone();
+        standard_policy(Some(provider), &mut r);
+        r
+    });
+    if let Some(request) = &request {
         validate(request, Some(provider))?;
         policies.push(request.clone());
     }
@@ -302,6 +308,12 @@ pub(super) fn select(
          OR EXISTS(SELECT 1 FROM orchestration_runs WHERE id=?1 AND
            (account IS NOT ?2 OR json_extract(body,'$.requested_model') IS NOT ?3 OR json_extract(body,'$.effort') IS NOT NULL))",
         params![id,account,explicit],|r|r.get::<_,bool>(0))?;
+    // Only a started agent still on its recorded pre-routing request keeps a generic `opus`
+    // as stored. Every other selection is routed as the standard Opus ID, whoever passed it.
+    let standard = (!existing || previously_routed)
+        .then(|| standard_for(kind, explicit.map(String::from)))
+        .flatten();
+    let explicit = standard.as_deref().or(explicit);
     let mut enabled = facts.get("complexity").is_some()
         || facts.get("context_tokens").is_some()
         || facts["task_kind"].is_string()
@@ -570,6 +582,7 @@ fn delegate_once(
             .unwrap()
             .extend(p.as_object().context("Invalid policy")?.clone());
     }
+    standard_policy(None, &mut common);
     let restricted = common["account_id"]
         .as_str()
         .map(|id| st.store.account(id))

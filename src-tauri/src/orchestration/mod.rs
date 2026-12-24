@@ -171,6 +171,51 @@ pub fn standard_for(kind: BackendKind, model: Option<String>) -> Option<String> 
     }
 }
 
+/// A policy, role default or request as routing reads it for `provider`: every generic Claude
+/// `opus` it names becomes the standard Opus ID, so a policy, a preview and a launch agree. A
+/// generic entry in `allowed` or `denied` keeps its spelling and also covers the exact ID. The
+/// stored policy is not rewritten, and Codex policies are left alone.
+pub(crate) fn standard_policy(provider: Option<&str>, v: &mut Value) {
+    if provider == Some("codex") || v["provider"] == "codex" {
+        return;
+    }
+    let Some(fields) = v.as_object_mut() else {
+        return;
+    };
+    for (k, x) in fields.iter_mut() {
+        match k.as_str() {
+            "model" => {
+                if let Some(id) = x.as_str().and_then(standard_model) {
+                    *x = json!(id);
+                }
+            }
+            "preferred" | "fallbacks" => {
+                for entry in x.as_array_mut().into_iter().flatten() {
+                    if let Some(id) = entry.as_str().and_then(standard_model) {
+                        *entry = json!(id);
+                    }
+                }
+            }
+            "allowed" | "denied" => {
+                if let Some(list) = x.as_array_mut() {
+                    let exact: Vec<Value> = list.iter().filter_map(|e| e.as_str().and_then(standard_model)).map(Value::from).collect();
+                    for id in exact {
+                        if !list.contains(&id) {
+                            list.push(id);
+                        }
+                    }
+                }
+            }
+            "role_defaults" => {
+                for route in x.as_object_mut().into_iter().flat_map(|roles| roles.values_mut()) {
+                    standard_policy(provider, route);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A `spawn_worker` request with a generic `opus` model named exactly, unless it asks for Codex.
 pub fn standard_request(args: &Value) -> Value {
     let mut out = args.clone();
@@ -332,7 +377,10 @@ fn legacy_choice(
         }
     }
     if let Some(m) = explicit.filter(|m| !m.is_empty()) {
-        scoped_model = pin.is_some() || preview.is_some_and(|x| x["policy"]["model"] == m);
+        scoped_model = pin.is_some()
+            || preview.is_some_and(|x| {
+                x["policy"]["model"].as_str().is_some_and(|p| standard_for(kind, Some(p.into())).as_deref() == Some(m))
+            });
         model = Some(m.to_owned())
     }
     if let Some(m) = &model {
@@ -447,8 +495,10 @@ pub fn preview(store: &Store, s: &Settings, input: &Value) -> Result<Value> {
     let launch_preview = destination
         && input["preview_kind"] != "policy"
         && matches!(input["scope"].as_str(), Some("agent" | "project"));
+    // A picker or coordinator proposal for generic `opus` previews the model a launch would use.
+    let proposed = standard_for(kind, input["policy"]["model"].as_str().map(String::from));
     let explicit = if launch_preview {
-        input["policy"]["model"].as_str()
+        proposed.as_deref()
     } else {
         t.as_ref()
             .filter(|t| t.backend == kind.as_str())

@@ -437,3 +437,158 @@ async fn coordinator_request_for_wide_opus_is_refused_while_the_base_is_paid() {
     }
     assert!(st.store.threads(Some(&p)).unwrap().is_empty());
 }
+
+/// The route a preview shows and the route a new worker launches with, for the same request.
+fn preview_and_launch(st: &Arc<AppState>, p: &str, b: &Account, model: Option<&str>) -> (Value, Result<Option<String>>) {
+    let mut input = json!({"scope":"project","project_id":p,"provider":"claude","account_id":b.id});
+    if let Some(m) = model {
+        input["policy"] = json!({"model":m});
+    }
+    let preview = ipc::preview_state(st, input).unwrap();
+    let launched = projects::prepare_thread(st, &request(p, b, model), json!({})).and_then(|t| {
+        let choice = launch(&st.store, &st.settings(), b, Some(p), Some(&t.id), t.model.as_deref(), None)?;
+        let mut spec = LaunchSpec::chat_seat(st.settings().claude_path.into(), b.clone(), env!("CARGO_MANIFEST_DIR").into());
+        spec.model = choice.model;
+        Ok(after(&args(&spec), "--model").map(String::from))
+    });
+    (preview, launched)
+}
+
+#[test]
+fn preview_and_launch_agree_on_a_generic_opus_request() {
+    let (st, _, p, _, b) = fixture();
+    let wide = format!("{OPUS}[1m]");
+    // Unconfirmed: the preview is blocked and so is the launch, for every spelling.
+    for model in ["opus", "Opus", OPUS, "opus[1m]"] {
+        let (preview, launched) = preview_and_launch(&st, &p, &b, Some(model));
+        assert_eq!(preview["status"], "blocked", "{model}: {preview}");
+        assert!(launched.is_err(), "{model}");
+    }
+    for id in [OPUS, wide.as_str(), "claude-opus-5-5"] {
+        catalog_row(&st, &b, id, json!({}));
+        fake_proof(&st, &b, id);
+    }
+    for (model, want) in [("opus", OPUS), ("OPUS", OPUS), (OPUS, OPUS), ("opus[1m]", wide.as_str()), (wide.as_str(), wide.as_str()),
+        ("claude-opus-5-5", "claude-opus-5-5")] {
+        let (preview, launched) = preview_and_launch(&st, &p, &b, Some(model));
+        assert_eq!((preview["status"].as_str(), preview["model"].as_str()), (Some("selected"), Some(want)), "{model}: {preview}");
+        assert_eq!(launched.unwrap().as_deref(), Some(want), "{model}");
+    }
+    // A base restriction blocks the generic suffix in both.
+    catalog_row(&st, &b, OPUS, json!({"paid":true}));
+    for model in ["opus", "opus[1m]"] {
+        let (preview, launched) = preview_and_launch(&st, &p, &b, Some(model));
+        assert_eq!(preview["status"], "blocked", "{model}: {preview}");
+        assert!(launched.is_err(), "{model}");
+    }
+    let (preview, launched) = preview_and_launch(&st, &p, &b, Some("claude-opus-5-5"));
+    assert_eq!(preview["model"], "claude-opus-5-5");
+    assert_eq!(launched.unwrap().as_deref(), Some("claude-opus-5-5"));
+}
+
+#[test]
+fn policies_and_role_defaults_naming_opus_route_as_the_standard_id() {
+    let policies = [
+        json!({"model":"opus"}),
+        json!({"model":"Opus","pinned":true}),
+        json!({"role_defaults":{"worker":{"model":"opus"}}}),
+        json!({"profile":"balanced","preferred":["opus"]}),
+        json!({"profile":"balanced","preferred":["fixture-missing"],"fallbacks":["opus"]}),
+    ];
+    for policy in &policies {
+        for scope in [json!({"scope":"provider","provider":"claude"}), json!({"scope":"global"})] {
+            let (st, _, p, _, b) = fixture();
+            let mut stored = scope.clone();
+            if scope["scope"] == "global" {
+                stored["scope"] = json!("project");
+                stored["project_id"] = json!(p);
+                stored["provider"] = json!("claude");
+            }
+            stored["policy"] = policy.clone();
+            // Not confirmed: neither the preview nor the launch invents the route.
+            catalog_row(&st, &b, OPUS, json!({}));
+            let saved = save(&st.store, &stored);
+            if saved.is_err() {
+                // A policy that cannot be saved unconfirmed is saved after confirmation below.
+                fake_proof(&st, &b, OPUS);
+                save(&st.store, &stored).unwrap();
+            } else {
+                let (preview, launched) = preview_and_launch(&st, &p, &b, None);
+                // A pin is blocked. A preference falls back to a confirmed model, the same one in both.
+                assert_ne!(preview["model"], OPUS, "{policy}: {preview}");
+                match launched {
+                    Ok(model) => assert_eq!(model.as_deref(), preview["model"].as_str(), "{policy}"),
+                    Err(_) => assert_eq!(preview["status"], "blocked", "{policy}: {preview}"),
+                }
+                assert_eq!(policy["pinned"] == true, preview["status"] == "blocked", "{policy}: {preview}");
+                fake_proof(&st, &b, OPUS);
+            }
+            let (preview, launched) = preview_and_launch(&st, &p, &b, None);
+            assert_eq!((preview["status"].as_str(), preview["model"].as_str()), (Some("selected"), Some(OPUS)), "{policy}: {preview}");
+            assert_eq!(launched.unwrap().as_deref(), Some(OPUS), "{policy}");
+            // The stored policy keeps what was typed.
+            let mut key = stored.clone();
+            key.as_object_mut().unwrap().remove("policy");
+            assert_eq!(get(&st.store, &key).unwrap()["policy"], *policy);
+            // A generic request on top of it agrees with it instead of conflicting.
+            let (preview, launched) = preview_and_launch(&st, &p, &b, Some("opus"));
+            assert_eq!(preview["model"], OPUS, "{policy}: {preview}");
+            assert_eq!(launched.unwrap().as_deref(), Some(OPUS), "{policy}");
+        }
+    }
+}
+
+#[test]
+fn denials_and_older_pins_hold_in_preview_and_launch() {
+    let confirmed = || {
+        let (st, _, p, _, b) = fixture();
+        for id in [OPUS, "claude-opus-5-5"] {
+            catalog_row(&st, &b, id, json!({}));
+            fake_proof(&st, &b, id);
+        }
+        (st, p, b)
+    };
+    // Denying the generic name or the exact ID denies both spellings of the request.
+    for denied in ["opus", OPUS] {
+        let (st, p, b) = confirmed();
+        save(&st.store, &json!({"scope":"provider","provider":"claude","policy":{"denied":[denied]}})).unwrap();
+        for model in ["opus", OPUS] {
+            let (preview, launched) = preview_and_launch(&st, &p, &b, Some(model));
+            assert_eq!(preview["status"], "blocked", "{denied} {model}: {preview}");
+            assert!(launched.is_err(), "{denied} {model}");
+        }
+        let (preview, launched) = preview_and_launch(&st, &p, &b, Some("claude-opus-5-5"));
+        assert_eq!(preview["model"], "claude-opus-5-5", "{preview}");
+        assert_eq!(launched.unwrap().as_deref(), Some("claude-opus-5-5"));
+        // The settings default is denied on the legacy path too.
+        with_claude_model(&st, "opus");
+        save(&st.store, &json!({"scope":"provider","provider":"claude","policy":{}})).unwrap();
+        let s = st.settings();
+        let layer = json!({"scope":"provider","provider":"claude","policy":{"denied":[denied]}});
+        assert_eq!(resolve(&st.store, &s, BackendKind::Claude, None, None, None, Some(&layer)).unwrap_err().to_string(), "Model denied");
+    }
+    // An allow-list naming the generic Opus admits the exact ID and nothing else.
+    let (st, p, b) = confirmed();
+    save(&st.store, &json!({"scope":"provider","provider":"claude","policy":{"allowed":["opus"]}})).unwrap();
+    let (preview, launched) = preview_and_launch(&st, &p, &b, Some("opus"));
+    assert_eq!(preview["model"], OPUS, "{preview}");
+    assert_eq!(launched.unwrap().as_deref(), Some(OPUS));
+    let (preview, launched) = preview_and_launch(&st, &p, &b, Some("claude-opus-5-5"));
+    assert_eq!(preview["status"], "blocked", "{preview}");
+    assert!(launched.is_err());
+
+    // An older exact pin stays the route, and a generic request against it is refused, not rewritten.
+    let (st, p, b) = confirmed();
+    save(&st.store, &json!({"scope":"provider","provider":"claude","policy":{"model":"claude-opus-5-5","pinned":true}})).unwrap();
+    let (preview, launched) = preview_and_launch(&st, &p, &b, None);
+    assert_eq!(preview["model"], "claude-opus-5-5", "{preview}");
+    assert_eq!(launched.unwrap().as_deref(), Some("claude-opus-5-5"));
+    let (preview, launched) = preview_and_launch(&st, &p, &b, Some("opus"));
+    assert_eq!(preview["status"], "blocked", "{preview}");
+    assert!(launched.is_err());
+    // A Codex policy is never read as Claude's Opus.
+    let mut codex = json!({"provider":"codex","model":"opus","denied":["opus"]});
+    standard_policy(Some("codex"), &mut codex);
+    standard_policy(None, &mut codex);
+    assert_eq!(codex, json!({"provider":"codex","model":"opus","denied":["opus"]}));
+}
