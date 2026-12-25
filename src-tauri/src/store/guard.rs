@@ -120,8 +120,10 @@ impl Store {
             });
         }
         let mut store = Self::init(conn)?;
-        let log = log_path(path);
-        store.files = Some(Files { db_id: id(path)?, log_id: id(&log).context("finding the database's log")?, db: path.into(), log });
+        // SQLite follows a link and keeps the log beside the real file.
+        let db = path.canonicalize().context("finding the database")?;
+        let log = log_path(&db);
+        store.files = Some(Files { db_id: id(&db)?, log_id: id(&log).context("finding the database's log")?, db, log });
         Ok(store)
     }
 
@@ -140,6 +142,12 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::NotFound => Some(LogState::Missing),
             Err(_) => None,
         }
+    }
+
+    /// Is `path` the open database? Council must not open it as an ordinary file: closing it again
+    /// would drop the lock.
+    pub fn is_database(&self, path: &Path) -> bool {
+        self.files.as_ref().is_some_and(|f| id(path).is_ok_and(|i| i == f.db_id))
     }
 
     /// Save everything Council has, newest changes included, as a new checked database in `dir`.

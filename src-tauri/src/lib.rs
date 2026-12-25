@@ -279,6 +279,7 @@ pub fn run() {
                 projects::lifecycle::shutdown();
                 backup::sync_on_exit(&exit_state);
                 dbguard::on_exit(&exit_state);
+                updater::start_after_exit();
             }
         });
 }

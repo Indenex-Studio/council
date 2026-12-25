@@ -15,13 +15,14 @@ fn holder() {
     std::thread::sleep(Duration::from_secs(120));
 }
 
+fn holder_command(db: &Path) -> Command {
+    let mut c = Command::new(std::env::current_exe().unwrap());
+    c.args(["--exact", "store::guard::tests::holder", "--nocapture"]).env(DB, db);
+    c
+}
+
 fn hold(db: &Path) -> Child {
-    let mut c = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "store::guard::tests::holder", "--nocapture"])
-        .env(DB, db)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut c = holder_command(db).stdout(Stdio::piped()).spawn().unwrap();
     let out = BufReader::new(c.stdout.take().unwrap());
     assert!(out.lines().map_while(|l| l.ok()).any(|l| l == "HOLDING"), "the other process never opened it");
     c
@@ -162,4 +163,34 @@ fn a_removed_or_replaced_database_is_noticed_and_still_saved() {
     assert_eq!(Store::open(&copy).unwrap().accounts().unwrap()[0].name, "Newest");
     std::fs::write(&db, b"").unwrap();
     assert_eq!(s.log_state(), Some(LogState::Replaced));
+}
+
+#[test]
+fn a_linked_database_is_locked_and_watched_like_any_other() {
+    let t = tempfile::tempdir().unwrap();
+    let real = t.path().join("elsewhere");
+    std::fs::create_dir(&real).unwrap();
+    let db = t.path().join("council.db");
+    drop(Store::open(&real.join("council.db")).unwrap());
+    std::os::unix::fs::symlink(real.join("council.db"), &db).unwrap();
+    let s = Store::open_locked(&db, Duration::ZERO).unwrap();
+    assert_eq!(s.log_state(), Some(LogState::Ours));
+    std::fs::remove_file(real.join("council.db-wal")).unwrap();
+    assert_eq!(s.log_state(), Some(LogState::Missing));
+}
+
+/// Opening and closing the database as an ordinary file would silently drop the lock.
+#[test]
+fn sharing_the_database_is_refused_and_keeps_the_lock() {
+    let t = tempfile::tempdir().unwrap();
+    let mut p = crate::paths::Paths::under(t.path());
+    p.home = t.path().to_path_buf();
+    p.ensure().unwrap();
+    let store = Store::open_locked(&p.db(), Duration::ZERO).unwrap();
+    let st = crate::state::AppState::new(p.clone(), store, Default::default());
+    let e = crate::visuals::share(&st, "p", None, &p.db(), "concept", "", "C", "claude").unwrap_err();
+    assert!(e.to_string().contains("own database"), "{e}");
+    // Locks within one process don't conflict, so another one has to try.
+    let out = holder_command(&p.db()).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(&InUse.to_string()), "{out:?}");
 }
