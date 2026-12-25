@@ -15,7 +15,7 @@ use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec, Prom
 use crate::backends::codex::{rejected_busy, stream_error};
 use crate::chats::Sink;
 use crate::state::AppState;
-use crate::store::{now_ms, CloudDisconnectCause as Cause, CloudMonitor, Item, Thread};
+use crate::store::{now_ms, CloudDisconnectCause as Cause, CloudMonitor, Item, ReceiptBinding, Thread};
 use disconnect::Lost;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -206,6 +206,9 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
             st.store.conn().execute("INSERT OR IGNORE INTO orchestration_tasks(id,body) VALUES(?, '{}')", [id])?;
         }
     }
+    // The claim below writes this turn's receipt to the timeline, unless startup already did.
+    let receipt = candidate.cloud_monitor.as_ref().and_then(|m| m.receipt_turn.clone())
+        .filter(|turn| matches!(st.store.item_by_ref(id, "system", turn), Ok(None)));
     // Reserve only after checking for a duplicate. Registry notifications
     // and persisted output must refer to the same generation.
     let thread = match run {
@@ -232,6 +235,9 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
         event["cloud_status"] = json!(thread.cloud_status);
     }
     emit(sink, id, "process", event);
+    if let Some(Ok(Some(item))) = receipt.map(|turn| st.store.item_by_ref(id, "system", &turn)) {
+        emit_item(sink, &item);
+    }
     Ok(thread)
 }
 
@@ -1465,8 +1471,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             events::begin(&st.store, &thread_id, Some(&thread.project_id), &launch.account, Some(thread.generation), launch.model.as_deref(), None)?;
         }
         // A local attempt, help check or retry provides no provider evidence.
-        monitor.receipt_turn = None;
-        monitor.receipt_item = None;
+        monitor.clear_receipt();
         monitor.stream_generation = None;
         monitor.disconnected = true;
         monitor.state = "connecting".into();
@@ -1519,8 +1524,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             }
             CloudTurn::Busy => {
                 // Only this explicit rejection establishes that the prompt was not accepted.
-                monitor.receipt_turn = None;
-                monitor.receipt_item = None;
+                monitor.clear_receipt();
                 monitor.last_busy = Some(now_ms());
                 monitor.stream_generation = None;
                 monitor.state = "busy".into();
@@ -1607,8 +1611,7 @@ fn publish_terminal(ctx: &mut Ctx, monitor: &mut CloudMonitor, item: Option<&Ite
     );
     match result {
         Ok(updated) => {
-            monitor.receipt_turn = None;
-            monitor.receipt_item = None;
+            monitor.clear_receipt();
             emit_monitor(ctx, monitor);
             if let Some(row) = updated {
                 emit(&ctx.sink, &ctx.thread_id, "item_updated", json!({"item":row}));
@@ -2112,6 +2115,9 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     if kind == "thread.started" {
                         monitor.receipt_turn = Some(ctx.stream_turn.clone());
                         monitor.receipt_item = item.map(|it| it.id.clone());
+                        monitor.receipt_binding = ctx.codex_thread.clone().map(|session| ReceiptBinding {
+                            generation: ctx.generation, session, account: ctx.account_id.clone(), env: ctx.cloud_env.clone(),
+                        });
                     }
                     if stream.started {
                         disconnect::new_turn(monitor, &ctx.stream_turn);

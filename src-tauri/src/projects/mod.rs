@@ -22,7 +22,7 @@ pub(crate) mod workspace;
 pub mod heartbeat;
 pub mod instructions;
 pub(crate) mod queue;
-mod recovery;
+pub(crate) mod recovery;
 pub mod resource_pause;
 pub(crate) mod queue_health;
 mod publication;
@@ -32,6 +32,7 @@ pub mod routine;
 pub mod status;
 pub(crate) mod throughput;
 pub mod worker;
+pub(crate) mod web_turns;
 pub(crate) mod lifecycle;
 mod review;
 pub(crate) mod review_gate;
@@ -657,6 +658,11 @@ pub struct NewThread {
     pub start_from: Option<String>,
 }
 
+/// A future kept on the heap. The steps that start, message and finish work call each other, and
+/// each caller's state would otherwise hold a copy of everything below it: tens of kilobytes per
+/// level, several times over on a thread's 2 MiB stack.
+pub(crate) type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
 pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
     start_configured(st, sink, n, json!({})).await
@@ -734,7 +740,11 @@ pub(crate) fn local_device(
     )))
 }
 
-pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, mut options: serde_json::Value) -> Result<Thread> {
+pub fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, options: serde_json::Value) -> Boxed<'static, Result<Thread>> {
+    Box::pin(start_configured_now(st, sink, n, options))
+}
+
+async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, mut options: serde_json::Value) -> Result<Thread> {
     crate::orchestration::review_host::prepare(&st, &mut n, &mut options)?;
     let thread=prepare_thread(&st,&n,options)?;
     let project=st.store.project(&n.project_id)?;
@@ -1398,7 +1408,12 @@ pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &st
 /// As [send_with], with a marker appended to what the local CLI receives but not to the timeline.
 /// Durable instructions use it to recognize the CLI's echo (see `instructions`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_marked(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String], expected_account: Option<&str>, send_id: Option<&str>, marker: Option<&str>) -> Result<()> {
+pub(crate) fn send_marked<'a>(st: Arc<AppState>, sink: Sink, thread_id: &'a str, text: &'a str, from: &'a str, images: &'a [String], expected_account: Option<&'a str>, send_id: Option<&'a str>, marker: Option<&'a str>) -> Boxed<'a, Result<()>> {
+    Box::pin(send_now(st, sink, thread_id, text, from, images, expected_account, send_id, marker))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_now(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String], expected_account: Option<&str>, send_id: Option<&str>, marker: Option<&str>) -> Result<()> {
     let mut thread = st.store.thread(thread_id)?;
     if expected_account.is_some() && thread.account_id.as_deref() != expected_account {
         bail!("Worker account changed. Check the recipient before attaching images again.");
@@ -1500,6 +1515,10 @@ const STOP_CONFIRM: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn confirm_stopped(st: &AppState, thread_id: &str, limit: std::time::Duration) -> Result<()> {
     let _ = command(st, thread_id, Cmd::Stop).await;
+    wait_stopped(st, thread_id, limit).await
+}
+
+async fn wait_stopped(st: &AppState, thread_id: &str, limit: std::time::Duration) -> Result<()> {
     let deadline = tokio::time::Instant::now() + limit;
     while is_running(st, thread_id).await {
         if tokio::time::Instant::now() >= deadline {
@@ -1657,6 +1676,61 @@ pub async fn mark_done(st: &Arc<AppState>, sink: &Sink, thread_id: &str) -> Resu
     // Launches register under this lock, so none can start before the cleanup has moved the old files.
     let workers = st.workers.lock().await;
     let t = crate::store::Store::thread_in(&st.store.conn(), thread_id)?;
+    finish(st, sink, workers, t).await
+}
+
+/// `seen` is still in the same run, task and turn, and no message to it is on its way. Whoever
+/// decides something from a snapshot checks this before acting on it: anyone may have started
+/// another turn while a branch or a verdict was being read.
+pub(crate) fn same_turn(st: &AppState, seen: &Thread) -> Result<bool> {
+    let turn = |t: &Thread| t.cloud_monitor.as_ref().map(|m| (m.since, m.last_event));
+    let now = st.store.thread(&seen.id)?;
+    Ok(now.generation == seen.generation && now.session_id == seen.session_id && now.status == seen.status
+        && turn(&now) == turn(seen) && !message_underway(st, &seen.id)?)
+}
+
+fn message_underway(st: &AppState, thread_id: &str) -> Result<bool> {
+    Ok(st.store.cloud_head(thread_id)?.is_some_and(|i|
+        matches!(i.status.as_deref(), Some("cloud_pending" | "cloud_queued" | "cloud_sending" | "cloud_retry"))))
+}
+
+/// Mark done only the turn that was `seen`. False when the thread has moved on: it is left alone.
+pub(crate) async fn mark_done_if(st: &Arc<AppState>, sink: &Sink, seen: &Thread) -> Result<bool> {
+    // A web session has no process or turn here. Messages to it go out under their own lock, so
+    // either this sees the message or the message finds the thread done.
+    let web = claude_cloud::applies(seen);
+    let _sends = if web { Some(claude_cloud::hold_sends(st, &seen.id).await) } else { None };
+    {
+        // Messages are queued, and turns started, under this lock.
+        let workers = st.workers.lock().await;
+        if !same_turn(st, seen)? {
+            return Ok(false);
+        }
+        if let Some(entry) = workers.get(&seen.id) {
+            let _ = entry.send_for_generation(seen.generation, Cmd::Stop);
+        }
+    }
+    wait_stopped(st, &seen.id, STOP_CONFIRM).await?;
+    let workers = st.workers.lock().await;
+    let t = crate::store::Store::thread_in(&st.store.conn(), &seen.id)?;
+    // Stopping changes its status and monitor, but not its run.
+    if workers.contains_key(&seen.id) || t.generation != seen.generation || t.session_id != seen.session_id
+        || status::RUNNING.contains(&t.status.as_str()) || message_underway(st, &seen.id)?
+        || (web && !autopilot::web_session_settled(&st.store, &t)?) {
+        return Ok(false);
+    }
+    finish(st, sink, workers, t).await?;
+    Ok(true)
+}
+
+type Workers<'a> = tokio::sync::MutexGuard<'a, std::collections::HashMap<String, worker::Registration>>;
+
+fn finish<'a>(st: &'a Arc<AppState>, sink: &'a Sink, workers: Workers<'a>, t: Thread) -> Boxed<'a, Result<()>> {
+    Box::pin(finish_now(st, sink, workers, t))
+}
+
+async fn finish_now(st: &Arc<AppState>, sink: &Sink, workers: Workers<'_>, t: Thread) -> Result<()> {
+    let thread_id = t.id.as_str();
     let proof = crate::optimization::completion::verify(st, &t).await;
     let applied = st.store.finish_worker(thread_id, t.generation, proof.as_ref())?;
     // Released before anything below can start a worker (which takes the same lock).

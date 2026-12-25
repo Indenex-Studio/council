@@ -131,7 +131,10 @@ elif a[0]=='api':
     if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))
     elif '/compare/' in a[1]: print((root/'comparison').read_text())
     elif '/commits/' in a[1]: print((root/'message').read_text() if (root/'message').exists() else 'checkpoint')
-    elif (root/'head').exists(): print((root/'head').read_text())
+    elif (root/'head').exists():
+        print((root/'head').read_text())
+        # A push that lands right after this read.
+        if (root/'next-head').exists(): (root/'next-head').replace(root/'head')
     else: sys.exit('Branch not found')
 elif a==['--help']: print('--cloud [description|session_id|url] --print --strict-mcp-config --setting-sources --output-format')
 elif a[0]=='auth': print('{"loggedIn":true,"authMethod":"claude.ai"}')
@@ -140,6 +143,7 @@ elif '--cloud' in a and '-p' in a:
     if (root/'lose-followup').exists():
         with (root/'attempts').open('a') as log: print(a[-1], file=log)
         sys.exit('lost follow-up response')
+    with (root/'followups').open('a') as log: print(a[a.index('-p')+1], file=log)
     print('{"ok":true,"session_id":"'+a[-1]+'"}')
 elif '--cloud' in a:
     assert git('status','--porcelain')=='' and 'Council requires org/demo' in a[-1]
