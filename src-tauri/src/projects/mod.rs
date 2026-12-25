@@ -1809,7 +1809,8 @@ pub async fn remove_unstarted(st: &AppState, thread_id: &str) -> Result<Thread> 
     if !waiting.is_empty() {
         bail!("Not removed: thread {} depends on thread {} ({}) and would wait forever", waiting.join(", "), t.number, t.title);
     }
-    st.store.delete_thread(&t.id)?;
+    // A local worker got its worktree or scratch folder before it was queued.
+    remove_claimed(st, &t.id, true, false, STOP_CONFIRM).await?;
     Ok(t)
 }
 
@@ -1831,6 +1832,11 @@ pub async fn remove_thread(st: &AppState, thread_id: &str, delete_worktree: bool
 async fn remove_thread_within(st: &AppState, thread_id: &str, delete_worktree: bool, force: bool, limit: std::time::Duration) -> Result<()> {
     // Held until the record is gone: nothing may relaunch into a folder being removed.
     let _removal = worker::claim_removal(st, thread_id).await?;
+    remove_claimed(st, thread_id, delete_worktree, force, limit).await
+}
+
+/// The caller holds the worker's removal claim.
+async fn remove_claimed(st: &AppState, thread_id: &str, delete_worktree: bool, force: bool, limit: std::time::Duration) -> Result<()> {
     let thread = st.store.thread(thread_id)?;
     if thread.kind != "worker" {
         bail!("Only worker threads can be removed");

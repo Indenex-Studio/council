@@ -8,6 +8,11 @@ fn set(st: &AppState, sql: &str, id: &str) {
     assert_eq!(st.store.conn().execute(sql, [id]).unwrap(), 1, "{sql}");
 }
 
+/// The row as admission reads it, without the Codex status that `thread` derives.
+fn saved(st: &AppState, id: &str) -> Thread {
+    Store::thread_in(&st.store.conn(), id).unwrap()
+}
+
 fn listed(st: &AppState) -> Vec<Hold> {
     holds::list(st, None).unwrap()["holds"].as_array().unwrap().iter()
         .map(|h| serde_json::from_value(h["hold"].clone()).unwrap()).collect()
@@ -186,7 +191,7 @@ async fn hearthwoods_queue_recovers_from_an_update_alone() {
     // 311-314 and 318-321 can't start. 324 and 325 both can, at once and beside 323.
     for id in first.iter().chain(&second) {
         assert_eq!(waiting(id).unwrap()["reason"], "overtaken");
-        assert!(refused(&st, &thread(id)));
+        assert!(refused(&st, &saved(&st, id)));
     }
     for id in &last {
         assert_eq!(waiting(id), None);
@@ -268,4 +273,55 @@ async fn a_launch_that_never_answered_keeps_only_declared_files() {
         assert!(error.contains("may have reached its provider"), "{error}");
         assert!(st.store.thread(&first.id).is_ok());
     }
+}
+
+/// A Codex launch counts as working before it has a task ID. Cut off by a restart, it keeps its
+/// files from the start, although recovery reads its queue row only passes later.
+#[tokio::test]
+async fn a_cut_off_launch_is_held_before_recovery_reaches_its_row() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    crate::orchestration::ipc::set_state(&st, json!({"scope":"project","project_id":projects[0],"policy":{"max_parallel":3}})).unwrap();
+    for n in 0..40 {
+        let t = queued_web(&st, &projects[1], &account, &format!("fixture/old{n}"));
+        set(&st, "UPDATE optimization_work_queue SET phase='done' WHERE id=?", &t.id);
+        set(&st, "UPDATE threads SET status='done' WHERE id=?", &t.id);
+    }
+    let next = queued_web(&st, &projects[0], &account, "fixture/next");
+    let p = st.store.project(&projects[0]).unwrap();
+    let codex = p.coordinator_account_id.clone().unwrap();
+    let t = st.store.insert_thread(&p.id, "cut", "probe", "codex", &codex, None, "edit_in_worktree", "user", "worker", true).unwrap();
+    st.store.queue_cloud_launch(&t, &p, "codex/cut", "main", None, "fixture").unwrap();
+    let t = saved(&st, &t.id);
+    admission::stage(&st, &t).unwrap();
+    assert!(admission::claim(&st, &t).unwrap());
+    st.store.claim_cloud_queue(&t.id).unwrap().unwrap();
+    let run = st.store.begin_codex_run(&t.id, &codex, 0, true).unwrap();
+    st.store.set_run_status(&t.id, run.generation, "working", None).unwrap();
+    admission::observe(&st, &st.store.thread(&t.id).unwrap()).unwrap();
+    st.store.mark_threads_interrupted().unwrap();
+    admission::recover(&st).unwrap();
+    assert_eq!(phase(&st, &t.id).as_deref(), Some("running"), "recovery hasn't reached it");
+    assert!(refused(&st, &next));
+    assert_eq!(listed(&st).len(), 1);
+    // Codex refused it, or it was never sent: no task exists, so nothing is held.
+    for error in [format!("{} probe", crate::projects::cloud_capacity::REFUSED), "Launch stopped. No prompt sent.".into()] {
+        st.store.conn().execute("UPDATE threads SET error=?2 WHERE id=?1", params![t.id, error]).unwrap();
+        assert!(listed(&st).is_empty());
+        assert_eq!(crate::orchestration::dispatch::hold(&st, &next).unwrap(), None, "{error}");
+    }
+    assert!(admission::claim(&st, &next).unwrap());
+}
+
+#[tokio::test]
+async fn removing_a_queued_local_worker_removes_its_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, _) = host(root.path());
+    let t = writer(&st, &projects[0]);
+    let dir = st.paths.projects().join(&projects[0]).join("scratch").join(&t.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    st.store.set_thread_worktree(&t.id, dir.to_str().unwrap(), None, None).unwrap();
+    set(&st, "UPDATE threads SET created_by='coordinator' WHERE id=?", &t.id);
+    projects::remove_unstarted(&st, &t.id).await.unwrap();
+    assert!(!dir.exists() && st.store.thread(&t.id).is_err());
 }
