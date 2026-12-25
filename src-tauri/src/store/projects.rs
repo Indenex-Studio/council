@@ -27,7 +27,7 @@ pub struct WorkerTools {
     pub cloud_default: bool,
     /// Independent opt-in for Claude Code web sessions.
     pub claude_cloud_default: bool,
-    /// Codex cloud environment id for this project (empty = the CLI's default for the repo).
+    /// Codex cloud environment id for this project (empty = OpenAI's default environment with the repo checked out).
     pub codex_cloud_env: String,
     /// Repo folders (besides the root's .md files, docs/ and wiki/) whose Markdown goes into Knowledge.
     pub knowledge_paths: Vec<String>,
@@ -392,7 +392,7 @@ pub struct Thread {
     /// Runs as a cloud task (Codex cloud), not on this computer: no local worktree; its work arrives
     /// as a pushed branch.
     pub cloud: bool,
-    /// Codex cloud environment id (empty = the CLI's default for the repo).
+    /// Codex cloud environment id (empty = OpenAI's default environment with the repo checked out).
     pub cloud_env: Option<String>,
 }
 

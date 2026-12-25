@@ -77,6 +77,10 @@ Codex environment needs this once, in its settings:
 - Setup script and maintenance script: `COUNCIL_PROOF_CLOUD=1 python3 scripts/proof.py --setup`
 - Environment variable: `COUNCIL_PROOF_CLOUD` = `1`
 
+Then put that environment's ID (`asenvcfg_…`) in the project's settings in Council, under **Codex cloud
+environment**. Left empty, Codex runs in OpenAI's default environment, without this setup, even when an
+environment for the repo exists.
+
 A reviewer that still can't run the proof ends with `COUNCIL_VERDICT: BLOCKED <sha>`. Council then sends no
 correction to the worker, starts no second reviewer, and tells the user once what is missing.
 

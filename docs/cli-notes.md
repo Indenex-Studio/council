@@ -337,7 +337,10 @@ shown as an error by itself; only JSON error events count.
 ### Cloud (verified 2026-12-18, codex-cli 0.178.0, Claude Code 2.x)
 
 - **Codex:** `codex exec --cloud --json [--env <id>] <prompt>` streams the usual exec events from a cloud
-  task (repo and base come from the cwd's git remote and branch; usage reports zero tokens). The stream
+  task (repo and base come from the cwd's git remote and branch; usage reports zero tokens). Without `--env`
+  it uses OpenAI's default environment with the repo checked out, never one saved for that repo.
+  `exec resume` refuses `--env` and `-m`: "Cloud resume uses the thread's saved environment and model"
+  (both from the 0.178.0 source). The stream
   can end with "app-server stream disconnected: Cloud stream ended. Reopen the conversation to
   reconnect" while the task keeps running. `codex exec resume --cloud --json <thread> <prompt>` sends a
   follow-up; while a turn is running it fails with "remote thread already has an active turn". There's

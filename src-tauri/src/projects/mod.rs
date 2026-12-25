@@ -2994,7 +2994,7 @@ done
         let calls = || std::fs::read_to_string(t.path().join("calls")).unwrap();
         let launch = worker::CloudLaunch { program: fake("fake_codex_cloud.sh").into(), account: codex.clone(), cwd: t.path().to_path_buf(), env: Some("env_1".into()), model: None };
         assert_eq!(launch.args(None, "go"), ["exec", "--cloud", "--json", "--env", "env_1", "go"]);
-        assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "--env", "env_1", "tid", "more"]);
+        assert_eq!(launch.args(Some("tid"), "more"), ["exec", "resume", "--cloud", "--json", "tid", "more"]);
         // A dropped stream must not cause an automatic follow-up.
         worker::spawn_cloud(st.clone(), sink.clone(), th.id.clone(), th.generation, launch.clone(), Some("drop-me: build the thing".into()), true).await.unwrap();
         let snapshot = || st.store.thread(&th.id).unwrap();
@@ -3061,7 +3061,7 @@ done
         assert_eq!(recovered.state, "completed");
         assert!(recovered.last_busy.is_some() && !recovered.warned);
         let log = calls();
-        let resumed = log.lines().skip(1).map(|l| l.strip_prefix("exec resume --cloud --json --env env_1 cloud-thread-1 ").unwrap()).collect::<Vec<_>>();
+        let resumed = log.lines().skip(1).map(|l| l.strip_prefix("exec resume --cloud --json cloud-thread-1 ").unwrap()).collect::<Vec<_>>();
         assert_eq!(resumed, ["transport", "busy-once summary", "busy-once summary", "Please add tests"]);
         for msg in ["always-busy", "second"] {
             send(st.clone(), sink.clone(), &th.id, msg, "Council").await.unwrap();
