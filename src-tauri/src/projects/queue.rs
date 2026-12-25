@@ -73,6 +73,10 @@ pub(crate) fn waiting_for(st: &AppState, t: &Thread) -> Option<serde_json::Value
     if t.codex_history_only() {
         return because("history only");
     }
+    // Unreadable: don't start what may be a duplicate.
+    if super::overtaken::held(st, &t.id).unwrap_or(true) {
+        return Some(json!({"reason": "overtaken", "action": "Newer workers were started while this one was stuck. Remove it with remove_unstarted_worker, or start it with keep_queued_worker."}));
+    }
     if !t.cloud && coordinator::running_workers(st, None) + super::autopilot::reserved_slots(st) >= st.settings().max_workers as usize {
         return because("Every local worker slot on this computer is in use");
     }
@@ -176,7 +180,7 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Pass>
             let mut entry = selection.entry;
             // Opt-in cloud overflow: waiting local work moves to a Codex cloud task when every
             // local slot is busy, then takes the ordinary cloud path below.
-            if !t.cloud {
+            if !t.cloud && !super::overtaken::held(st, &t.id).unwrap_or(true) {
                 if let Some(moved) = overflow::offload(st, sink, &t) {
                     match admission::entry(&st.store, &moved.project_id, &moved.id) {
                         Ok(e) => {

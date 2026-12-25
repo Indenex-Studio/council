@@ -17,6 +17,7 @@ pub mod files;
 pub mod git;
 mod launch;
 pub(crate) mod overflow;
+pub mod overtaken;
 pub mod placement;
 pub(crate) mod workspace;
 pub mod heartbeat;
@@ -1780,15 +1781,19 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
     resume(st, sink, thread_id, Some(format!("I approved this action, which was blocked before: `{what}`. Please run it now and continue."))).await
 }
 
-/// Remove a worker that is still queued and was never launched, for a coordinator that queued the
-/// same work twice. Anything that may have run, or that the user started, stays the user's to remove.
-pub async fn remove_queued(st: &AppState, thread_id: &str) -> Result<Thread> {
+/// Remove a worker that never got going, for its coordinator: still queued, or a cloud launch that
+/// ended without a session a while ago. Anything else, or that the user started, stays the user's to remove.
+pub async fn remove_unstarted(st: &AppState, thread_id: &str) -> Result<Thread> {
     // Every start from the queue holds this lock from its check to its claim.
     let _queue = st.queue_lock.lock().await;
     let _removal = worker::claim_removal(st, thread_id).await?;
     let t = st.store.thread(thread_id)?;
-    if t.kind != "worker" || t.status != "queued" || t.generation != 0 || t.session_id.is_some() || st.workers.lock().await.contains_key(thread_id) {
-        bail!("Not removed: thread {} ({}) isn't waiting for its first start", t.number, t.title);
+    let queued = t.status == "queued" && t.generation == 0 && t.session_id.is_none();
+    if t.kind != "worker" || !(queued || t.launch_quiet(crate::store::now_ms())) || st.workers.lock().await.contains_key(thread_id) {
+        bail!("Not removed: thread {} ({}) isn't waiting for its first start, and it isn't a cloud launch that ended without a session over 45 minutes ago", t.number, t.title);
+    }
+    if crate::optimization::holds::outlives_removal(&st.store.conn(), &t.id)? {
+        bail!("Not removed: thread {} ({}) may have reached its provider. It takes no slot any more. Its record shows the user what may still run", t.number, t.title);
     }
     if !matches!(t.created_by.as_str(), "coordinator" | "cloud-review") {
         bail!("Not removed: a coordinator didn't start thread {} ({}). Only the user can remove it", t.number, t.title);
@@ -1806,6 +1811,14 @@ pub async fn remove_queued(st: &AppState, thread_id: &str) -> Result<Thread> {
     }
     st.store.delete_thread(&t.id)?;
     Ok(t)
+}
+
+/// Let a queued worker start that Council held because newer ones were started (see `overtaken`).
+pub fn keep_queued(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
+    overtaken::keep(st, t)?;
+    note(st, sink, &t.id, "The coordinator kept this worker. It starts when there is room.");
+    queue::recheck_after(st.clone(), sink.clone(), 0);
+    Ok(())
 }
 
 /// Remove a thread. Its worktree is deleted only if `delete_worktree` (and only if clean, unless

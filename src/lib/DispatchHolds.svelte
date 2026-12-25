@@ -71,7 +71,7 @@
 {#if desktop}
   <details class="card">
     <summary>Unconfirmed cloud launches{total ? ` (${total})` : ""}</summary>
-    <p class="small">Council asked a provider to start these workers but never got confirmation. Each one keeps its files and a queue place reserved, even after you remove the worker, until you acknowledge it here.</p>
+    <p class="small">Council asked a provider to start these workers but never got confirmation. Each one keeps its files and a queue place reserved until you acknowledge it here. After 45 minutes a worker that is still listed gives up its place by itself and keeps only the files its task named. One you removed keeps both.</p>
     <fieldset disabled={saving}>
       {#each rows as h (h.hold.project + "/" + h.hold.id)}
         <button type="button" class="ghost hold" aria-expanded={selected === h} onclick={() => inspect(selected === h ? null : h)}>

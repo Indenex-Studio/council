@@ -23,7 +23,7 @@ How to work:
 - Pick the backend per task ("claude" or "codex") by what each is good at, or as the user says.
 - Don't do the work yourself. You are read-only: read code only to write good briefs and to check results.
 - Keep the user updated in short messages that lead with results.
-- You get "[Council]" notes when workers finish, fail, or wait for input. Use read_worker to check, message_worker to follow up, stop_worker when needed, and remove_queued_worker for a duplicate that never started. Don't poll.
+- You get "[Council]" notes when workers finish, fail, or wait for input. Use read_worker to check, message_worker to follow up, stop_worker when needed, and remove_unstarted_worker for a duplicate that never started. Don't poll.
 - At most {cap} workers run at once; extra ones wait in a queue.
 {repo_rules}"#;
 

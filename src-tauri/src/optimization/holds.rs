@@ -111,8 +111,18 @@ pub(crate) fn list(st: &AppState, after: Option<i64>) -> Result<Value> {
     Ok(json!({"total":total,"holds":holds,"next":next}))
 }
 
+/// Would removing this worker leave a reservation that only the owner can clear? The same test as
+/// work_queue::retire, which keeps one for a launch that may have reached its provider.
+pub(crate) fn outlives_removal(c: &Connection, id: &str) -> Result<bool> {
+    Ok(installed(c)? && c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM optimization_work_queue q JOIN threads t ON t.id=q.id AND t.project_id=q.project
+         WHERE q.id=? AND q.phase IN ('uncertain','launch_unknown') AND t.cloud=1 AND (t.cloud_phase='conflict'
+            OR (t.cloud_phase='sent' AND length(trim(coalesce(t.session_id,'')))=0)))", [id], |r| r.get(0))?)
+}
+
 /// Launches of this project that only the owner can clear, as `(worker id, assignment facts)`.
-/// The planner counts exactly what [`list`] shows, so the two can't disagree.
+/// The planner starts from exactly what [`list`] shows. How long it holds a slot and files is
+/// `dispatch::reservation`'s decision.
 pub(crate) fn reserved(c: &Connection, project: &str) -> Result<Vec<(String, Value)>> {
     if !installed(c)? {
         return Ok(vec![]);

@@ -113,8 +113,8 @@ enum Reservation {
     Confirmed,
     /// It may still be working, but Council can't see the turn. It keeps its reservation.
     Uncertain,
-    /// A web session that has shown nothing new for hours, or a Codex turn whose stream was lost a
-    /// while ago. That proves no end, so nobody else may write its files, but it no longer keeps
+    /// A web session that has shown nothing new for hours, a Codex turn whose stream was lost a
+    /// while ago, or a launch that was never confirmed. That proves no end, so nobody else may write its files, but it no longer keeps
     /// other work from starting.
     Quiet,
     /// A web session that marked its latest message finished (see [`web_turns`]).
@@ -162,9 +162,15 @@ fn reservation(store: &Store, peer: &Thread, candidate: &Thread, unconfirmed: &H
     let lost_reviewer = peer.profile == "read_only" && matches!(peer.status.as_str(), "stopped" | "done");
     if candidate.session_id.is_none() && !lost_reviewer
         && (peer.codex_recovery_held() || unconfirmed.contains_key(&peer.id)) {
-        // A launch that waits for the owner's decision keeps its slot, however long it is silent.
-        let quiet = !unconfirmed.contains_key(&peer.id) && lost(store, peer, now_ms())?;
-        return Ok(if quiet { Reservation::Quiet } else { Reservation::Uncertain });
+        if unconfirmed.contains_key(&peer.id) {
+            // Nothing will ever confirm a launch that lost contact, so after a while it frees its
+            // slot by itself. It keeps the files it declared until the owner decides. The whole
+            // project, assumed for a launch that declared none, would keep everyone waiting.
+            if !peer.launch_quiet(now_ms()) { return Ok(Reservation::Uncertain); }
+            let declared = facts(store, &peer.id)?["files"].as_array().is_some_and(|f| !f.is_empty());
+            return Ok(if declared { Reservation::Quiet } else { Reservation::Free });
+        }
+        return Ok(if lost(store, peer, now_ms())? { Reservation::Quiet } else { Reservation::Uncertain });
     }
     let monitor = peer.cloud_monitor.as_ref().filter(|_| peer.cloud && peer.backend == "codex");
     if peer.status == "working" && monitor.is_some_and(|m| m.passive) {

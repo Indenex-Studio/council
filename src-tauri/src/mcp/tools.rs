@@ -103,8 +103,14 @@ pub fn list(owner: Owner) -> Vec<Value> {
             &["id"],
         ));
         t.push(tool(
-            "remove_queued_worker",
-            "Remove a worker you queued that has never started, e.g. a duplicate. Refused once it has launched, when the user started it, or while another worker depends on it. Its task text is gone afterwards.",
+            "remove_unstarted_worker",
+            "Remove a worker of yours that never got going: one still queued (e.g. a duplicate), or a cloud launch that ended without a session over 45 minutes ago. Refused when it has a session, when the user started it, or while another worker depends on it. Its task text is gone afterwards.",
+            json!({"id": id}),
+            &["id"],
+        ));
+        t.push(tool(
+            "keep_queued_worker",
+            "Let a queued worker start that Council put on hold because you started newer ones while it was stuck (read_worker's waiting_for says \"overtaken\"). Check first that no newer worker does the same work.",
             json!({"id": id}),
             &["id"],
         ));
@@ -706,6 +712,12 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     ),
                 }
             }
+            // Lost long ago, and a restart already ended the monitor: there is nothing left to stop,
+            // but its files are still reserved.
+            if t.codex_lost_quiet(crate::store::now_ms()) && !projects::is_running(st, &t.id).await && st.store.release_lost_codex(&t)? {
+                projects::note(st, &sink, &t.id, "The coordinator gave up waiting for this Codex task. Other workers may use its files. The task may still be running.");
+                return Ok(format!("Released the files of thread {}. Council had already lost its Codex task, which may still be running. Check its branch before another worker continues.", t.number));
+            }
             projects::stop(st, &t.id).await?;
             if t.cloud && t.backend == "codex" {
                 return Ok(format!("Requested local monitor stop for thread {}. Remote task status unknown. Check chatgpt.com/codex to stop a cloud turn.", t.number));
@@ -721,12 +733,21 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             Ok(out)
         }
-        "remove_queued_worker" => {
+        "remove_unstarted_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
-            let t = projects::remove_queued(st, &t.id).await?;
+            let t = projects::remove_unstarted(st, &t.id).await?;
             sink("history-removed", json!({"kind": "thread", "id": t.id}));
             sink("projects-changed", json!({}));
-            Ok(format!("Removed thread {} ({}) from the queue. It never started.", t.number, t.title))
+            Ok(if t.status == "queued" {
+                format!("Removed thread {} ({}) from the queue. It never started.", t.number, t.title)
+            } else {
+                format!("Removed thread {} ({}). Its launch never got a session, so Council can't rule out that a cloud task was created.", t.number, t.title)
+            })
+        }
+        "keep_queued_worker" => {
+            let t = worker_of(st, g, s(args, "id")?)?;
+            projects::keep_queued(st, &sink, &t)?;
+            Ok(format!("Thread {} ({}) is back in the queue. It starts when there is room.", t.number, t.title))
         }
         "ask_user" => ask_user(st, g, args).await,
         "council_setup" => Ok(super::setup::overview(st, &st.store.project(&g.project_id)?).to_string()),
@@ -1201,11 +1222,11 @@ mod tests {
     fn tool_sets_per_owner() {
         let names = |o| list(o).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let c = names(Owner::Coordinator);
-        for n in ["spawn_worker", "list_workers", "read_worker", "message_worker", "stop_worker", "remove_queued_worker", "ask_user", "create_artifact", "update_artifact", "list_artifacts", "read_artifact", "list_files", "read_file"] {
+        for n in ["spawn_worker", "list_workers", "read_worker", "message_worker", "stop_worker", "remove_unstarted_worker", "keep_queued_worker", "ask_user", "create_artifact", "update_artifact", "list_artifacts", "read_artifact", "list_files", "read_file"] {
             assert!(c.contains(&n.to_string()), "coordinator lacks {n}");
         }
         let w = names(Owner::Worker);
-        for n in ["spawn_worker", "message_worker", "stop_worker", "remove_queued_worker", "list_workers", "read_worker", "github_issue_update", "board_set_status"] {
+        for n in ["spawn_worker", "message_worker", "stop_worker", "remove_unstarted_worker", "keep_queued_worker", "list_workers", "read_worker", "github_issue_update", "board_set_status"] {
             assert!(!w.contains(&n.to_string()), "worker must not have {n}");
         }
         assert!(w.contains(&"ask_user".to_string()) && w.contains(&"create_artifact".to_string()));
