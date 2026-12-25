@@ -235,7 +235,7 @@ case "$1" in
   image) while [ $# -gt 1 ]; do shift; done
          [ -e "$here/../target/$1" ] ;;
   build) case "$NO_BUILD $*" in
-           1*|"direct build --progress plain -t "*)
+           1*|"direct build -t "*)
              echo "#5 2.1 Get:1 something"
              echo "#5 25.2 Err:1 http://unreachable.example noble InRelease"
              echo "#5 25.2 E: Failed to fetch http://unreachable.example"
@@ -280,7 +280,7 @@ class InDocker(Running):
         self.assertEqual([f.read_text() for f in (self.root / "target").glob("council-proof:*")], [proof.IMAGE])
 
     def test_the_machines_proxy_is_only_used_when_a_direct_connection_fails(self):
-        proxy = {"HTTPS_PROXY": "http://someone:secret@127.0.0.1:9", "https_proxy": "", "http_proxy": "", "HTTP_PROXY": "", "no_proxy": "", "NO_PROXY": ""}
+        proxy = {"HTTPS_PROXY": "http://someone:se/cr@et@127.0.0.1:9", "https_proxy": "", "http_proxy": "", "HTTP_PROXY": "", "no_proxy": "", "NO_PROXY": ""}
         self.assertEqual(self.ask("--setup", **proxy).returncode, 0)
         self.assertNotIn("HTTPS_PROXY", self.calls("build")[-1] + self.calls("run")[-1])
 
@@ -297,7 +297,8 @@ class InDocker(Running):
         got = self.ask("--setup", **proxy, NO_BUILD="1")
         self.assertIn("Connecting directly:\n  Err:1 http://unreachable.example", got.stderr)
         self.assertIn("Connecting through this machine's proxy (http://127.0.0.1:9):", got.stderr)
-        self.assertNotIn("secret", got.stdout + got.stderr)
+        for part in ("someone", "se/", "et@"):
+            self.assertNotIn(part, got.stdout + got.stderr)
 
     def test_check_and_setup_answer_from_inside_the_image(self):
         for flag in ("--setup", "--check"):

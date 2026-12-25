@@ -377,7 +377,7 @@ def routes(flag):
     if addresses:
         # A proxy on this machine's own address is only there for programs that share its network.
         local = any(re.search(r"(//|@|^)(localhost|127\.|\[::1\])", a) for a in addresses)
-        shown = ", ".join(re.sub(r"[^/]*@", "", a) for a in addresses)  # never a password
+        shown = ", ".join(re.sub(r"^(\w+://)?.*@", r"\1", a) for a in addresses)  # never a password
         ways.append((f"through this machine's proxy ({shown})",
                      [*(["--network", "host"] if local else []), *(a for k in PROXIES if os.environ.get(k) for a in (flag, k))]))
     return ways
@@ -390,7 +390,8 @@ def build_image():
     failed = []
     for how, options in routes("--build-arg"):
         print(f"Building the Docker image that the proof runs in, connecting {how}. This takes a few minutes.", flush=True)
-        done = subprocess.run(["docker", "build", "--progress", "plain", *options, "-t", TAG, "-"], input=IMAGE, text=True,
+        done = subprocess.run(["docker", "build", *options, "-t", TAG, "-"], input=IMAGE, text=True,
+                              env={**os.environ, "BUILDKIT_PROGRESS": "plain"},  # Docker's older builder refuses the option for this
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if not done.returncode:
             return
