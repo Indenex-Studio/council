@@ -128,12 +128,25 @@ pub async fn install(app: &AppHandle, st: &Shared) -> Result<()> {
     r.map(|_| ())
 }
 
-/// Start the installed (new) copy and quit this one.
+static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Quit this copy, then start the installed (new) one (see `start_after_exit`).
 pub fn restart(app: &AppHandle) -> Result<()> {
-    let exe = exe().context("Can't find Council's executable")?;
-    std::process::Command::new(&exe).spawn().context("Couldn't start the new version; open Council again")?;
+    exe().filter(|e| e.is_file()).context("Can't find Council's executable")?;
+    RESTART.store(true, std::sync::atomic::Ordering::SeqCst);
     app.exit(0);
     Ok(())
+}
+
+/// The last step of quitting: start the new copy if `restart` asked for it. Not sooner, because this
+/// copy keeps the database locked while it syncs on exit, which can outlast the new copy's wait.
+pub fn start_after_exit() {
+    if !RESTART.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if let Some(Err(e)) = exe().map(|e| std::process::Command::new(e).spawn()) {
+        eprintln!("council: could not start the new version; open Council again ({e})");
+    }
 }
 
 fn busy(st: &Shared) -> bool {

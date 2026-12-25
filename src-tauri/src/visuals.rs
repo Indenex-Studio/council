@@ -74,6 +74,9 @@ pub fn share(st: &AppState, project_id: &str, thread_id: Option<&str>, path: &Pa
         bail!("kind must be concept, progress or final");
     }
     let src = allowed(st, path)?;
+    if st.store.is_database(&src) {
+        bail!("That file is Council's own database");
+    }
     let mut head = [0u8; 64];
     let n = std::io::Read::read(&mut std::fs::File::open(&src)?, &mut head)?;
     let (mime, ext) = sniff(&head[..n]).context("That file isn't a supported image (PNG, JPEG, WebP, GIF), video (MP4, MOV, WebM) or 3D model (GLB, binary FBX). For glTF, export a single .glb")?;
