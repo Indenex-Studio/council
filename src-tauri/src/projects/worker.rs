@@ -1650,8 +1650,12 @@ fn detached(ctx: &Ctx, monitor: &mut CloudMonitor, lost: Option<Lost>, item: Opt
     }
     monitor.detach(now);
     publish(ctx, monitor)?;
-    if lost.is_some() {
+    if let Some(lost) = lost {
         announce(ctx, monitor)?;
+        // Without a task the launch error says it. Fixed words, never the launcher's text.
+        if let Some(said) = lost.said.filter(|_| ctx.codex_thread.is_some()) {
+            ctx.add("system", "Council", &format!("{said}. That may be why Council lost sight of this task. Check the account before sending more work."), None, None, None);
+        }
     } else if was_connected {
         ctx.add("system", "Council", &disconnect::notice(None), None, None, None);
     }

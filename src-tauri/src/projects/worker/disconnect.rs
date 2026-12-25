@@ -17,7 +17,7 @@ pub(super) struct Lost {
     /// The provider progress known at that moment.
     pub last_progress: Option<i64>,
     /// A fixed description of the launcher's own diagnostic, if it matched one.
-    /// Shown once in a launch error. Never stored on the monitor.
+    /// Shown once, in a launch error or beside the notice. Never stored on the monitor.
     pub said: Option<&'static str>,
 }
 

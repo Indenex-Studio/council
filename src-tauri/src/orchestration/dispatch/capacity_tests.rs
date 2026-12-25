@@ -496,3 +496,46 @@ fn terminal_states_release_and_interrupted_codex_turns_do_not() {
     let b = w.block(&w.next("next"));
     assert_eq!((&b["capacity"]["uncertain"], &b["capacity"]["confirmed"]), (&json!(1), &json!(0)));
 }
+
+/// A Codex turn whose stream was lost never reports an end. After 45 silent minutes it gives up its
+/// slot, in the project and on its account, but nobody else gets its files.
+#[test]
+fn a_lost_codex_turn_keeps_only_its_files_after_a_while() {
+    use crate::projects::cloud_capacity;
+    let lost = |w: &World, t: &Thread, ago: i64, progress: i64, state: &str| {
+        let (at, last) = (w.now - ago, w.now - progress);
+        let monitor = json!({"state":state,"since":last,"last_activity":last,"last_event":last,"transport_error":at,"disconnected":true,
+            "disconnect":{"cause":"launcher_exit","at":at,"exit_code":1}});
+        w.st.store.conn().execute("UPDATE threads SET cloud_phase='sent',session_id='s',generation=1,started_at=?2,
+            branch='codex/x',base='main',reserved_repo='org/demo',cloud_monitor=?3 WHERE id=?1", params![t.id, last, monitor.to_string()]).unwrap();
+    };
+    for profile in ["edit_in_worktree", "read_only"] {
+        let w = world(1);
+        let t = w.worker(&w.project, "codex", true, "working", "src/a");
+        w.st.store.conn().execute("UPDATE threads SET profile=?2,created_by='autopilot' WHERE id=?1", params![t.id, profile]).unwrap();
+        // Recent progress or a recent loss: it may well still run.
+        for (ago, progress) in [(MIN, 2 * MIN), (44 * MIN, 3 * HOUR)] {
+            lost(&w, &t, ago, progress, "unknown");
+            w.reserved(&t, &w.next("src/a/b"), "recently lost");
+            assert_eq!(cloud_capacity::running(&w.st, &w.codex), 1);
+        }
+        lost(&w, &t, 46 * MIN, 50 * MIN, "unknown");
+        assert_eq!(cloud_capacity::running(&w.st, &w.codex), 0);
+        w.files_only(&t, profile);
+        // A follow-up on its way is work again.
+        let item = w.message(&t, "cloud_sending", 0);
+        assert_eq!(cloud_capacity::running(&w.st, &w.codex), 1);
+        assert_eq!(w.hold(&w.next("elsewhere")).as_deref(), Some("parallel_limit"));
+        w.st.store.conn().execute("UPDATE thread_items SET status='cloud_uncertain' WHERE id=?1", [&item.id]).unwrap();
+        w.files_only(&t, profile);
+    }
+    // A live stream that is only silent still counts: Council will see it end.
+    let w = world(1);
+    let t = w.worker(&w.project, "codex", true, "working", "src/a");
+    let at = w.now - 3 * HOUR;
+    let live = json!({"state":"live","since":at,"last_activity":at,"last_event":at,"stream_generation":1,"disconnected":false});
+    w.st.store.conn().execute("UPDATE threads SET cloud_phase='sent',session_id='s',generation=1,started_at=?2,cloud_monitor=?3 WHERE id=?1",
+        params![t.id, at, live.to_string()]).unwrap();
+    assert_eq!(cloud_capacity::running(&w.st, &w.codex), 1);
+    assert_eq!(w.hold(&w.next("elsewhere")).as_deref(), Some("parallel_limit"));
+}
