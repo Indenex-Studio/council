@@ -714,7 +714,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             // Lost long ago, and a restart already ended the monitor: there is nothing left to stop,
             // but its files are still reserved.
-            if t.codex_lost_quiet(crate::store::now_ms()) && !projects::is_running(st, &t.id).await && st.store.release_lost_codex(&t)? {
+            if projects::cloud_capacity::lost(&st.store, &t, crate::store::now_ms())? && !projects::is_running(st, &t.id).await && st.store.release_lost_codex(&t)? {
                 projects::note(st, &sink, &t.id, "The coordinator gave up waiting for this Codex task. Other workers may use its files. The task may still be running.");
                 return Ok(format!("Released the files of thread {}. Council had already lost its Codex task, which may still be running. Check its branch before another worker continues.", t.number));
             }

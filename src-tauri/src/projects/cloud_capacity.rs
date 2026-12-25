@@ -18,7 +18,7 @@
 //!
 //! The state is per app (`AppState::cloud_capacity`), never a process-wide static.
 use super::{status, AppState, Thread};
-use crate::store::{now_ms, Store};
+use crate::store::{now_ms, CloudMonitor, Store};
 use std::collections::HashMap;
 
 /// Default for `cloud_task_limit`: running Codex cloud tasks per account.
@@ -73,10 +73,20 @@ pub fn running(st: &AppState, account: &str) -> usize {
 }
 
 /// Council can't see this Codex turn any more, for long enough that it no longer keeps other work
-/// from starting (`Thread::codex_lost_quiet`). A follow-up on its way counts as work again.
+/// from starting (`Thread::codex_lost_quiet`). A follow-up on its way counts as work again. One that
+/// was cut off may have arrived, and an earlier loss says nothing about it, so it gets its own time.
 pub(crate) fn lost(store: &Store, t: &Thread, now: i64) -> anyhow::Result<bool> {
-    Ok(t.codex_lost_quiet(now)
-        && !store.cloud_head(&t.id)?.is_some_and(|i| matches!(i.status.as_deref(), Some("cloud_queued" | "cloud_sending" | "cloud_retry"))))
+    if !t.codex_lost_quiet(now) {
+        return Ok(false);
+    }
+    Ok(match store.cloud_head(&t.id)? {
+        Some(i) => match i.status.as_deref() {
+            Some("cloud_queued" | "cloud_sending" | "cloud_retry") => false,
+            Some("cloud_uncertain") => now - i.created_at >= CloudMonitor::QUIET_MS,
+            _ => true,
+        },
+        None => true,
+    })
 }
 
 /// The running-task limit for an account now: the setting, or one below the count Codex last
