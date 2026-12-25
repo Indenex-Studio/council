@@ -8,6 +8,7 @@ mod visuals;
 mod devices;
 mod coordinator_notes;
 mod followups;
+pub mod guard;
 mod knowledge;
 mod parked;
 mod topics;
@@ -31,6 +32,8 @@ use std::sync::Mutex;
 pub struct Store {
     conn: Mutex<Connection>,
     pub(crate) handoffs: std::sync::atomic::AtomicBool,
+    /// The files a locked database was opened with (see `guard`).
+    files: Option<guard::Files>,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -42,6 +45,7 @@ fn now() -> i64 {
 }
 
 impl Store {
+    /// Shared with other connections. The app itself uses `open_locked` (see `guard`).
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         Self::init(conn)
@@ -85,7 +89,7 @@ impl Store {
         }
         crate::projects::throughput::init(&conn)?;
         coordinator_notes::init(&conn)?;
-        Ok(Self { conn: Mutex::new(conn), handoffs: Default::default() })
+        Ok(Self { conn: Mutex::new(conn), handoffs: Default::default(), files: None })
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {

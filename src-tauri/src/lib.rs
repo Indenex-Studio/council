@@ -20,6 +20,7 @@ mod selftest;
 pub mod setup;
 pub mod state;
 pub mod store;
+mod dbguard;
 pub mod backup;
 pub mod runners;
 pub mod devices;
@@ -39,9 +40,16 @@ use std::sync::Arc;
 pub fn run() {
     let paths = paths::Paths::from_env().expect("home directory");
     paths.ensure().expect("creating Council's data folders");
+    // Before a pending restore or sync could swap files another running Council is using.
+    if let Err(e) = store::guard::wait_until_free(&paths.db(), store::guard::WAIT) {
+        return dbguard::cannot_open(&e);
+    }
     let settings = backup::startup_settings(&paths);
     devices::set(&settings.devices, &paths.runtime);
-    let store = store::Store::open(&paths.db()).expect("opening the database");
+    let store = match store::Store::open_locked(&paths.db(), store::guard::WAIT) {
+        Ok(s) => s,
+        Err(e) => return dbguard::cannot_open(&e),
+    };
     let _ = store.mark_interrupted();
     let interrupted = store.mark_threads_interrupted().unwrap_or_default();
     if let Err(e) = projects::throughput::restarted(&store.conn(), settings.max_workers) {
@@ -81,6 +89,7 @@ pub fn run() {
             user_env::warm();
             let _ = state.sink_cell.set(chats::tauri_sink(app.handle().clone()));
             updater::start(app.handle().clone(), state.clone());
+            dbguard::watch(app.handle().clone(), state.clone());
             remote::apply(app.handle(), &state);
             voice::setup_webview(app.handle());
             let st = state.clone();
@@ -262,15 +271,21 @@ pub fn run() {
             commands::remote_pair,
             commands::remote_revoke,
         ])
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while starting Council")
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
                 // Syncing: send what changed since the last sync before quitting.
                 projects::lifecycle::shutdown();
                 backup::sync_on_exit(&exit_state);
+                dbguard::on_exit(&exit_state);
             }
         });
+}
+
+/// The app's configuration and built front end (one copy in the binary, for `run` and `dbguard`).
+fn context() -> tauri::Context {
+    tauri::generate_context!()
 }
 
 /// Serve one artifact version for its token, or 404. Never anything else.
