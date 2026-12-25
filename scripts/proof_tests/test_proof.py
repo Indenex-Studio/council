@@ -95,6 +95,7 @@ def only(name):
 STEPS, COLUMNS, AFTER, HEARTBEAT = {"only": (only, "Only check")}, [["only"]], [], 0.1
 missing = lambda: json.loads(os.environ.get("LACKS", "[]"))
 environment = lambda: "a stand-in"
+root_access = lambda: None if os.environ.get("NO_ROOT") else []
 """
 
 
@@ -111,7 +112,9 @@ class Running(unittest.TestCase):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_text(text)
         (self.root / "bin/npm").chmod(0o755)
-        self.env = {**os.environ, "COUNCIL_PROOF_CLOUD": "1", "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}"}
+        # These tests also run inside the image, and as somebody who can't be root.
+        outside = {k: v for k, v in os.environ.items() if k != "COUNCIL_PROOF_IMAGE"}
+        self.env = {**outside, "HOME": folder.name, "COUNCIL_PROOF_CLOUD": "1", "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}"}
         self.git("init", "-q")
         self.commit("one")
         self.go = self.root / "src-tauri/target/go"
@@ -221,6 +224,72 @@ class Running(unittest.TestCase):
             self.assertIn("- cargo", got.stderr)
         self.assertFalse((self.root / "src-tauri/target/proof").exists(), "nothing started")
         self.assertEqual(self.ask("--result").returncode, 2)
+
+
+# Runs the script itself instead of a container, and writes down how it was called.
+DOCKER = """#!/bin/sh
+here=$(dirname "$0")
+echo "$*" >> "$here/../target/docker-calls"
+case "$1" in
+  version) [ -z "$NO_DOCKER" ] ;;
+  image) [ -e "$here/../target/image" ] ;;
+  build) [ -z "$NO_BUILD" ] || { echo "registry unreachable"; exit 1; }
+         cat > "$here/../target/image" ;;
+  run) case "$*" in *" stat "*) echo 0:0; exit ;; esac
+       while [ "$1" != python3 ]; do shift; done
+       export COUNCIL_PROOF_IMAGE=1 LACKS="$INNER_LACKS"
+       exec "$@" ;;
+esac
+"""
+
+
+class InDocker(Running):
+    """The same promises where nobody can be root and the checks run in the image."""
+
+    def setUp(self):
+        super().setUp()
+        for name, text in (("docker", DOCKER), ("cargo", "#!/bin/sh\necho cargo 9\n")):
+            (self.root / "bin" / name).write_text(text)
+            (self.root / "bin" / name).chmod(0o755)
+        (self.root / "target").mkdir()
+        self.commit("docker")
+        self.env |= {"NO_ROOT": "1", "LACKS": '["WebKitGTK"]', "INNER_LACKS": "[]"}
+
+    def calls(self, verb):
+        return [c for c in (self.root / "target/docker-calls").read_text().splitlines() if c.startswith(verb + " ")]
+
+    def test_the_run_goes_through_the_image_and_builds_it_once(self):
+        self.go.parent.mkdir(parents=True)
+        self.go.write_text("pass")
+        for _ in range(2):
+            got = self.ask()
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn(self.git("rev-parse", "HEAD"), got.stdout)
+        self.assertEqual(len(self.calls("build")), 1)
+        self.assertEqual(len([c for c in self.calls("run") if "--run" in c]), 2)
+        self.assertEqual((self.root / "target/image").read_text(), proof.IMAGE)
+
+    def test_check_and_setup_answer_from_inside_the_image(self):
+        for flag in ("--check", "--setup"):
+            got = self.ask(flag)
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            self.assertIn("This container can run the proof", got.stdout)
+            self.assertIn(f"scripts/proof.py {flag}", self.calls("run")[-1])
+            self.assertEqual(self.ask(flag, INNER_LACKS='["disk space"]').returncode, 2)
+
+    def test_an_image_that_cant_be_built_says_nothing_about_the_commit(self):
+        for args in ((), ("--check",), ("--setup",)):
+            got = self.ask(*args, NO_BUILD="1")
+            self.assertEqual(got.returncode, 2)
+            self.assertIn("registry unreachable", got.stderr)
+            self.assertIn("NOT RUN", got.stderr)
+
+    def test_missing_tools_are_no_failure_of_the_commit(self):
+        for args in ((), ("--check",)):
+            got = self.ask(*args, NO_DOCKER="1")
+            self.assertEqual(got.returncode, 2)
+            self.assertIn("- WebKitGTK", got.stderr)
+        self.assertIn("neither root, sudo nor a working Docker", self.ask("--setup", NO_DOCKER="1").stderr)
 
 
 if __name__ == "__main__":

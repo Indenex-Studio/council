@@ -68,7 +68,17 @@ The result is lost with the container. A reviewer whose container is gone has to
 
 `--check` names everything that is missing: tools, development libraries, a working Rust toolchain, the
 virtual display, disk space and the locked crates. `--setup` installs all of it, Rust included, except
-Node, and needs root or `sudo` and the internet. A manifest or lock file that is wrong in the commit itself
+Node, and needs root or `sudo` and the internet.
+
+Codex cloud gives neither root nor `sudo`, but it does have Docker. There the same commands use a Docker image
+with the system packages and Node in it: `--setup` builds it, and `--check` and the proof run in it on the
+same checkout. The report then says "in Council's Docker image". `--result` and `--landed` work as they do
+elsewhere. When the image isn't there, or `proof.py` asks for other packages than it holds, the next command
+builds it again, which takes a few minutes and needs Docker Hub and Ubuntu's package servers. If they can't be
+reached, the command exits with 2, which says nothing about the commit. Rust and the downloaded crates are
+kept in `~/.council-proof`.
+
+A manifest or lock file that is wrong in the commit itself
 is a failed check, not a missing piece.
 
 A reviewer in Codex cloud needs an environment that is prepared once (chatgpt.com, **Settings → Codex Cloud →
@@ -79,7 +89,9 @@ Environments**), as [OpenAI describes](https://learn.chatgpt.com/docs/environmen
 3. **Environment variable:** `COUNCIL_PROOF_CLOUD` = `1`
 4. **Public internet access:** at least **Enable package manager domains**. A published environment is a copy of
    the files as they were. Codex refreshes the repository but doesn't run the install script again, so
-   packages added since are downloaded when the proof runs.
+   packages added since are downloaded when the proof runs. Not yet seen in Codex: whether a new task still
+   has the Docker image, and whether this access level reaches Docker Hub to build it again. If a reviewer
+   reports that the image can't be built, allow `docker.io`, `docker.com` and `ubuntu.com` as well.
 5. In the setup chat, run the install script and then `python3 scripts/proof.py --check`. Publish once that passes.
 6. Put the environment's ID (`asenvcfg_…`) in the project's settings in Council, under **Codex cloud
    environment**. Left empty, Codex runs in OpenAI's default environment, without this setup, even when an

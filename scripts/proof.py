@@ -465,6 +465,10 @@ def start(base, image=False):
             cannot(f"Another proof is running in this container, for commit {running}. Wait for it with --result.")
         print("A proof of this commit is already running here. Following it.", flush=True)
         return
+    name = "council-proof-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
+    if image:
+        # Nobody holds the lock, so a container left from a run whose `docker` was killed is of no use.
+        answers(["docker", "rm", "-f", name])
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
     held.truncate(0)
@@ -472,9 +476,6 @@ def start(base, image=False):
     held.flush()
     command = [sys.executable, str(Path(__file__).resolve()), "--run", "--base", base]
     if image:
-        # Nobody holds the lock, so a container left from a run whose `docker` was killed is of no use.
-        name = "council-proof-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
-        answers(["docker", "rm", "-f", name])
         command = in_image("--run", "--base", base, name=name)
     with open(RUN_LOG, "w") as log:
         # It inherits the lock, which is free again when that process ends, however it ends.
