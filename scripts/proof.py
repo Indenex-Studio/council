@@ -44,6 +44,22 @@ LIBRARIES = """webkit2gtk-4.1 javascriptcoregtk-4.1 libsoup-3.0 gtk+-3.0 librsvg
 TOOLS = "git cc cmake clang glslc pkg-config node npm npx xvfb-run dbus-run-session import identify".split()
 NODE = 22  # vitest's minimum
 DISK_GB = 15  # a build from scratch
+# Where nobody can be root (Codex cloud), the system packages go into a Docker image and the checks run in it.
+# The limits on compiling are those of the first proof that passed there.
+IMAGE = f"""FROM node:22-bookworm-slim AS node
+FROM ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
+    git python3 ca-certificates curl file procps xauth fonts-dejavu-core libgl1-mesa-dri {" ".join(PACKAGES)} \\
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \\
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+ENV COUNCIL_PROOF_IMAGE=1 COUNCIL_PROOF_CLOUD=1 CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=0
+"""
+TAG = "council-proof:" + hashlib.sha256(IMAGE.encode()).hexdigest()[:12]
+INSIDE = os.environ.get("COUNCIL_PROOF_IMAGE") == "1"
+STATE = Path.home() / ".council-proof"  # the image's home folder: Rust, crates and npm's cache
 RUSTUP = "https://static.rust-lang.org/rustup/dist/{}-unknown-linux-gnu/rustup-init"
 TIMEOUT = 45 * 60
 HEARTBEAT = 60
@@ -261,7 +277,8 @@ def environment():
     system = Path("/etc/os-release").read_text() if Path("/etc/os-release").exists() else ""
     name = re.search(r'^PRETTY_NAME="?([^"\n]*)', system, re.M)
     return ", ".join([name[1] if name else "unknown system", said(["rustc", "--version"]) or "no rustc",
-                      f"node {said(['node', '--version'])}", f"WebKitGTK {said(['pkg-config', '--modversion', 'webkit2gtk-4.1'])}"])
+                      f"node {said(['node', '--version'])}", f"WebKitGTK {said(['pkg-config', '--modversion', 'webkit2gtk-4.1'])}",
+                      *(["in Council's Docker image"] if INSIDE else [])])
 
 
 def note_run(run_id, commit, outcome):
@@ -312,34 +329,122 @@ def install_rust():
         subprocess.run([str(installer), "-y", "--profile", "minimal", "--default-toolchain", "stable"], check=True)
 
 
+def root_access():
+    """What to put before a command that needs root, or None when nobody here can be root."""
+    if not os.geteuid():
+        return []
+    try:
+        return None if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode else ["sudo"]
+    except OSError:
+        return None
+
+
+def answers(command, timeout=60):
+    """A command's output, or None when it fails or can't run."""
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return None if done.returncode else done.stdout.strip()
+
+
+def build_image():
+    """Build the image unless it is here. A new task may start without it, or need a newer one."""
+    if answers(["docker", "image", "inspect", "-f", "{{.Id}}", TAG]) is not None:
+        return
+    print("Building the Docker image that the proof runs in. This takes a few minutes.", flush=True)
+    proxies = [a for k in PROXIES if os.environ.get(k) for a in ("--build-arg", k)]
+    built = subprocess.run(["docker", "build", *network(), *proxies, "-t", TAG, "-"], input=IMAGE, text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if built.returncode:
+        cannot(built.stdout[-3000:] + "\n**Council proof: NOT RUN.** The Docker image that the proof runs in can't be built here.\n"
+               "It needs Docker Hub and Ubuntu's package servers. Run scripts/proof.py --setup where those can be reached (docs/proof.md).")
+
+
+PROXIES = ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+
+
+def network():
+    # A proxy on this machine's own address is only there for programs that share its network.
+    local = any(re.search(r"//(\S*@)?(localhost|127\.|\[::1\])", os.environ.get(k, "")) for k in PROXIES)
+    return ["--network", "host"] if local else []
+
+
+def in_image(*args, name=None):
+    """The command that runs this script in the image, on this same checkout under the same path."""
+    home = STATE / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    folders = {ROOT, STATE}
+    # A linked worktree keeps its commits elsewhere.
+    common = (ROOT / git("rev-parse", "--git-common-dir")).resolve()
+    if ROOT not in common.parents:
+        folders.add(common)
+    mounts = [a for f in sorted(folders) for a in ("-v", f"{f}:{f}")]
+    # Rootless Docker numbers users differently. Be whoever owns the checkout as seen from inside.
+    owner = answers(["docker", "run", "--rm", "--network", "none", *mounts, TAG, "stat", "-c", "%u:%g", str(ROOT)])
+    if not owner:
+        cannot("**Council proof: NOT RUN.** Docker can't run a container on this checkout.")
+    env = {"HOME": str(home)}
+    if not owner.startswith("0:"):
+        users = STATE / "passwd"  # some programs refuse a user without a name
+        text = f"root:x:0:0:root:/root:/bin/bash\ncouncil:x:{owner}::{home}:/bin/bash\n"
+        if not users.exists() or users.read_text() != text:  # a running proof may be reading it
+            users.write_text(text)
+        mounts += ["-v", f"{users}:/etc/passwd:ro"]
+    # A cloud's proxy may sign connections itself: trust whom this machine trusts.
+    trusted = [f for f in (os.environ.get("SSL_CERT_FILE"), "/etc/ssl/certs/ca-certificates.crt") if f and os.access(f, os.R_OK)]
+    if trusted:
+        mounts += ["-v", f"{Path(trusted[0]).resolve()}:/run/ca.pem:ro"]
+        env |= dict.fromkeys(("SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CARGO_HTTP_CAINFO", "GIT_SSL_CAINFO"), "/run/ca.pem")
+    settings = [a for k, v in env.items() for a in ("-e", f"{k}={v}")] + [a for k in PROXIES if os.environ.get(k) for a in ("-e", k)]
+    return ["docker", "run", "--rm", "--init", *(["--name", name] if name else []), *network(), "--user", owner, *mounts, *settings,
+            "-w", str(ROOT), TAG, "python3", "scripts/proof.py", *args]
+
+
+def needs_image():
+    """Whether the checks have to run in the image: something is missing, and only root could install it."""
+    return not INSIDE and root_access() is None and bool(missing()) and answers(["docker", "version", "-f", "{{.Server.Version}}"]) is not None
+
+
 def setup():
     """Everything the proof needs that isn't in the repository, downloads included: some environments
     (Codex cloud) only have the internet while they are being set up."""
-    if os.geteuid() and not shutil.which("sudo"):
-        if missing():
-            cannot("This container has neither root nor sudo, so --setup can't install system packages here.\n"
-                   "Run it from the cloud environment's own install script instead (docs/proof.md).")
-    else:
-        sudo = ["sudo"] if os.geteuid() else []
-        try:
+    if needs_image():
+        build_image()
+        sys.exit(2 if subprocess.run(in_image("--setup")).returncode else 0)
+    sudo = root_access()
+    try:
+        if not INSIDE and sudo is not None:
             # A third-party package source that can't be reached is no reason to stop.
             subprocess.run([*sudo, "apt-get", "update", "-qq"])
             subprocess.run([*sudo, "apt-get", "install", "-y", "-qq", *PACKAGES], check=True)
-            if not said(["cargo", "--version"]):
-                install_rust()
-        except (OSError, subprocess.CalledProcessError) as e:
-            cannot(f"--setup could not install everything: {e}")
+        elif not INSIDE and missing():
+            cannot("This container has neither root, sudo nor a working Docker, so --setup can't install system packages here.\n"
+                   "Run it from the cloud environment's own install script instead (docs/proof.md).")
+        if not said(["cargo", "--version"]):
+            install_rust()
+    except (OSError, subprocess.CalledProcessError) as e:
+        cannot(f"--setup could not install everything: {e}")
     if shutil.which("npm"):
         subprocess.run(["npm", "ci"], cwd=ROOT)
     check()  # names what is still missing, Node included
 
 
 def check():
+    """Stop unless the proof can run here. Returns whether it has to run in the image."""
+    if needs_image():
+        build_image()
+        if subprocess.run(in_image("--check")).returncode:
+            sys.exit(2)
+        return True
     lacks = missing()
     if lacks:
         cannot("**Council proof: NOT RUN.** This container can't run it. Missing:\n" + "\n".join(f"- {m}" for m in lacks)
+               + ("" if INSIDE or root_access() is not None else
+                  "\nNobody can be root here, so the proof would run in Docker, but Docker doesn't answer.")
                + "\nRun scripts/proof.py --setup, or fix the cloud environment (docs/proof.md).")
     print(f"This container can run the proof: {environment()}", flush=True)
+    return False
 
 
 def lock(wait=False):
@@ -354,7 +459,7 @@ def lock(wait=False):
         return None
 
 
-def start(base):
+def start(base, image=False):
     """Run the checks in a process of their own. A lost connection ends this command, not that one."""
     held = lock()
     if not held:
@@ -363,6 +468,13 @@ def start(base):
             cannot(f"Another proof is running in this container, for commit {running}. Wait for it with --result.")
         print("A proof of this commit is already running here. Following it.", flush=True)
         return
+    # Before anything of the last run is cleared: this can still find that the proof can't run.
+    command = [sys.executable, str(Path(__file__).resolve()), "--run", "--base", base]
+    name = "council-proof-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
+    if image:
+        # Nobody holds the lock, so a container left from a run whose `docker` was killed is of no use.
+        answers(["docker", "rm", "-f", name])
+        command = in_image("--run", "--base", base, name=name)
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
     held.truncate(0)
@@ -370,7 +482,7 @@ def start(base):
     held.flush()
     with open(RUN_LOG, "w") as log:
         # It inherits the lock, which is free again when that process ends, however it ends.
-        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--run", "--base", base], cwd=ROOT, stdin=subprocess.DEVNULL,
+        subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL,
                          stdout=log, stderr=subprocess.STDOUT, start_new_session=True, pass_fds=[held.fileno()])
     held.close()
 
@@ -493,7 +605,7 @@ def main():
         reason = refuse_reason(os.environ, "", True, args.base)
         if reason:
             cannot(reason)
-        return follow() if args.result else setup() if args.setup else check()
+        return follow() if args.result else setup() if args.setup else check() and None
     remote = "origin" in git("remote").split()
     if remote and args.base != "origin/main":
         cannot("--base is only for a checkout without an origin remote. Here the proof must be on the latest origin/main.")
@@ -506,8 +618,7 @@ def main():
     reason = refuse_reason(os.environ, git("status", "--porcelain"), has_base, args.base)
     if reason:
         cannot(reason)
-    check()
-    start(args.base)
+    start(args.base, check())
     return follow()
 
 
