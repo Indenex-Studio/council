@@ -987,7 +987,7 @@ exit 1
     if attached {
         eventually("the task's ID", || l.reviewer().session_id.is_some()).await;
     } else {
-        eventually("the stream to be lost", || l.reviewer().cloud_monitor.is_some_and(|m| m.disconnected && m.disconnect.is_some())).await;
+        eventually("the stream to be lost", || l.reviewer().cloud_monitor.is_some_and(|m| m.disconnected && m.disconnect.is_some_and(|x| x.noticed))).await;
     }
     l
 }
@@ -1023,8 +1023,12 @@ impl LostReview {
     /// One pass, until whatever it sent has been answered, refused or held.
     async fn pass(&self) {
         autopilot::reconcile(&self.st, &self.sink).await;
+        // The worker saves its monitor once more after a refusal or a notice. `quiet` must come later.
+        let saved = || self.d.path().join("attached").exists() || self.reviewer().cloud_monitor.is_none_or(|m| {
+            !matches!(m.state.as_str(), "busy" | "connecting") && m.disconnect.as_ref().is_none_or(|x| x.noticed)
+        });
         eventually("the message to settle", || {
-            !matches!(self.waiting().as_deref(), Some("cloud_queued" | "cloud_sending" | "cloud_retry"))
+            !matches!(self.waiting().as_deref(), Some("cloud_queued" | "cloud_sending" | "cloud_retry")) && saved()
         })
         .await;
     }
@@ -1144,4 +1148,37 @@ async fn a_review_that_is_still_attached_is_not_asked() {
     l.touch("go");
     l.reviewed().await;
     assert!(l.asked().is_empty());
+}
+
+/// A restored monitor sends nothing that was held, though Council's question goes. A new message
+/// isn't held by that question either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_monitor_drops_the_question_and_sends_nothing_that_was_held() {
+    let l = lost_review(false).await;
+    l.quiet(6);
+    l.pass().await;
+    assert_eq!(l.waiting().as_deref(), Some("cloud_rejected"));
+    // Written while the question was still being tried, then held with it.
+    let r = l.reviewer();
+    l.st.store.enqueue_codex_followup(&r, "Coordinator", "Held message").unwrap();
+    l.st.store.conn().execute("UPDATE threads SET cloud_monitor=json_set(cloud_monitor,'$.passive',json('true')) WHERE id=?1", [&l.id]).unwrap();
+    autopilot::reconcile(&l.st, &l.sink).await;
+    autopilot::reconcile(&l.st, &l.sink).await;
+    let open = l.st.store.cloud_open(&l.id).unwrap();
+    assert_eq!(open.iter().map(|m| (m.text.as_str(), m.status.as_deref())).collect::<Vec<_>>(), [("Held message", Some("cloud_pending"))]);
+    assert_eq!(l.asked().len(), 4);
+    // Done with something still open: left alone.
+    l.st.store.set_thread_status(&l.id, "done", None).unwrap();
+    autopilot::reconcile(&l.st, &l.sink).await;
+    assert_eq!(l.st.store.cloud_open(&l.id).unwrap().len(), 1);
+
+    let l = lost_review(false).await;
+    l.quiet(6);
+    l.pass().await;
+    l.touch("finished");
+    crate::projects::send(l.st.clone(), l.sink.clone(), &l.id, "Repeat your verdict", "Coordinator").await.unwrap();
+    // Without any pass of Council's.
+    eventually("the answer", || l.reviewer().status != "working").await;
+    l.reviewed().await;
+    assert_eq!(l.asked().len(), 5);
 }

@@ -1373,32 +1373,56 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
     Ok(())
 }
 
+/// Council's question to a lost review, if it is the oldest open message.
+fn own_question(open: &[crate::store::Item]) -> Option<&crate::store::Item> {
+    open.first().filter(|m| m.label == "Council" && m.text == ASK_VERDICT)
+}
+
+/// Refused, held or uncertain: nothing sends it unless someone acts on it.
+fn resting(m: &crate::store::Item) -> bool {
+    matches!(m.status.as_deref(), Some("cloud_rejected" | "cloud_pending" | "cloud_uncertain"))
+}
+
+/// Take back Council's own question while it rests, so that it never stands in the way of someone
+/// else's message. Any other message is left as it is.
+pub(crate) fn withdraw_question(st: &AppState, sink: &Sink, r: &Thread) -> Result<()> {
+    let open = st.store.cloud_open(&r.id)?;
+    if let Some(m) = own_question(&open).filter(|m| resting(m)) {
+        let item = st.store.cloud_transition(&r.id, r.generation, &m.id, m.status.as_deref().unwrap_or_default(), "cloud_acknowledged")?;
+        super::worker::emit(sink, &r.id, "item_updated", json!({"item": item}));
+    }
+    Ok(())
+}
+
 /// Ask a cloud reviewer whose stream was lost for its verdict (see [`ASK_LOST_MS`]). Only while this
 /// process monitors the task and nobody else has a message waiting for it. At most [`ASKS`] times;
 /// then the question is withdrawn and [`escalate_lost_reviews`] reports the review.
 async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<()> {
-    let head = st.store.cloud_head(&r.id)?;
-    let own = head.as_ref().filter(|m| m.label == "Council" && m.text == ASK_VERDICT);
-    if own.is_some_and(|m| !matches!(m.status.as_deref(), Some("cloud_rejected" | "cloud_pending" | "cloud_uncertain"))) {
-        return Ok(()); // on its way
+    if r.status == "done" {
+        return Ok(());
     }
-    let others = st.store.items(&r.id, None)?.into_iter().any(|m| m.kind == "user" && own.is_none_or(|o| o.id != m.id)
-        && matches!(m.status.as_deref(), Some("cloud_pending" | "cloud_queued" | "cloud_sending" | "cloud_retry" | "cloud_rejected" | "cloud_uncertain")));
-    let steps: Vec<_> = history(st, &r.id)?.into_iter().filter(|c| c.action.starts_with("ask-verdict:")).collect();
+    let open = st.store.cloud_open(&r.id)?;
+    let own = own_question(&open);
     // A recorded loss, or a refusal since: a launcher that has only just named its task is neither.
     // A monitor restored after a restart, or by Resume without a message, only looks on.
-    let lost = r.status == "working" && outcome_unknown(r)
-        && r.cloud_monitor.as_ref().is_some_and(|m| !m.passive && m.recovery.is_none() && (m.disconnect.is_some() || m.state == "busy"))
+    let watching = r.cloud_monitor.as_ref().is_some_and(|m| !m.passive && m.recovery.is_none())
         && super::is_running(st, &r.id).await;
+    let lost = watching && r.status == "working" && outcome_unknown(r)
+        && r.cloud_monitor.as_ref().is_some_and(|m| m.disconnect.is_some() || m.state == "busy");
+    if own.is_none() && (!lost || !open.is_empty()) {
+        return Ok(());
+    }
+    if own.is_some_and(|m| !resting(m)) {
+        return Ok(()); // on its way
+    }
+    let steps: Vec<_> = history(st, &r.id)?.into_iter().filter(|c| c.action.starts_with("ask-verdict:")).collect();
     let now = now_ms();
     let last = steps.iter().map(|c| c.created_at).max().unwrap_or(0).max(last_sign(r, now));
     let due = now - last >= ASK_LOST_MS;
-    if !lost || others || (due && steps.len() >= ASKS) {
-        // Council's own question never stands in the way of someone else's message.
-        let Some(m) = own else { return Ok(()) };
-        let done = st.store.cloud_transition(&r.id, r.generation, &m.id, m.status.as_deref().unwrap_or_default(), "cloud_acknowledged")?;
-        super::worker::emit(sink, &r.id, "item_updated", json!({"item": done}));
-        if let Some(next) = st.store.cloud_head(&r.id)?.filter(|n| n.status.as_deref() == Some("cloud_pending")) {
+    if !lost || open.len() > 1 || (due && steps.len() >= ASKS) {
+        withdraw_question(st, sink, r)?;
+        // Held only because the question was refused. A restored monitor sends nothing by itself.
+        if let Some(next) = st.store.cloud_head(&r.id)?.filter(|n| watching && n.status.as_deref() == Some("cloud_pending")) {
             super::recover_cloud(st, sink, &r.id, r.generation, &next.id, "cloud_pending").await?;
         }
         return Ok(());
@@ -1421,7 +1445,9 @@ async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<
         }
     }
     let step = format!("ask-verdict:{}", steps.len() + 1);
-    if !super::same_run(st, r)? || !claim(st, &r.id, "", &step, None)? {
+    // Someone may have written to it during the requests to GitHub: their message goes first.
+    let ids = |rows: &[crate::store::Item]| rows.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+    if !super::same_run(st, r)? || ids(&st.store.cloud_open(&r.id)?) != ids(&open) || !claim(st, &r.id, "", &step, None)? {
         return Ok(());
     }
     let sent = async {

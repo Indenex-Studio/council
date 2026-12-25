@@ -1453,6 +1453,9 @@ async fn send_now(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
                 _ => bail!("Delivery uncertain. Check this conversation before sending again."),
             }
         }
+        if from != "Council" {
+            autopilot::withdraw_question(&st, &sink, &thread)?;
+        }
         queue_codex(st.clone(), sink.clone(), thread.clone(), text, from, Some(&attempt.id)).await?;
     } else {
         let data = (!images.is_empty()).then(|| json!({"images": images}));

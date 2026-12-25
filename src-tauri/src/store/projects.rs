@@ -516,6 +516,14 @@ impl Store {
         ).optional()?)
     }
 
+    /// Every message to a Codex task that is waiting or on its way, oldest first.
+    pub(crate) fn cloud_open(&self, thread: &str) -> Result<Vec<Item>> {
+        let c = self.conn();
+        let mut stmt = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND {CLOUD_OPEN} ORDER BY rowid"))?;
+        let rows = stmt.query_map([thread], item_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub(crate) fn enqueue_codex_followup(&self, t: &Thread, label: &str, text: &str) -> Result<Item> {
         self.enqueue_codex_receipt(t, label, text, None)
     }
