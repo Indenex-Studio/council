@@ -71,15 +71,21 @@ virtual display, disk space and the locked crates. `--setup` installs all of it,
 Node, and needs root or `sudo` and the internet. A manifest or lock file that is wrong in the commit itself
 is a failed check, not a missing piece.
 
-Codex cloud has the internet only while the environment is set up, unless agent internet access is on. So a
-Codex environment needs this once, in its settings:
+A reviewer in Codex cloud needs an environment that is prepared once (chatgpt.com, **Settings → Codex Cloud →
+Environments**), as [OpenAI describes](https://learn.chatgpt.com/docs/environments/cloud-environments):
 
-- Setup script and maintenance script: `COUNCIL_PROOF_CLOUD=1 python3 scripts/proof.py --setup`
-- Environment variable: `COUNCIL_PROOF_CLOUD` = `1`
+1. **Repositories:** this one. With an environment ID, Codex checks out only what the environment lists.
+2. **Install script:** `COUNCIL_PROOF_CLOUD=1 python3 scripts/proof.py --setup`. Leave **Start skill** empty.
+3. **Environment variable:** `COUNCIL_PROOF_CLOUD` = `1`
+4. **Public internet access:** at least **Enable package manager domains**. A published environment is a copy of
+   the files as they were. Codex refreshes the repository but doesn't run the install script again, so
+   packages added since are downloaded when the proof runs.
+5. In the setup chat, run the install script and then `python3 scripts/proof.py --check`. Publish once that passes.
+6. Put the environment's ID (`asenvcfg_…`) in the project's settings in Council, under **Codex cloud
+   environment**. Left empty, Codex runs in OpenAI's default environment, without this setup, even when an
+   environment for the repo exists.
 
-Then put that environment's ID (`asenvcfg_…`) in the project's settings in Council, under **Codex cloud
-environment**. Left empty, Codex runs in OpenAI's default environment, without this setup, even when an
-environment for the repo exists.
+Edit and republish it when `--check` starts to name something missing, such as a new system library.
 
 A reviewer that still can't run the proof ends with `COUNCIL_VERDICT: BLOCKED <sha>`. Council then sends no
 correction to the worker, starts no second reviewer, and tells the user once what is missing.

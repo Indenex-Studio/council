@@ -297,6 +297,8 @@ pub(crate) struct Facts {
     pub blocked_reviewers: Vec<String>,
     /// Correction requests already sent, for any head.
     pub corrections: u32,
+    /// One of them was for this head: it may still be on its way or being answered.
+    pub corrected: bool,
     pub correction_limit: u32,
     /// Distinct passing accounts this worker needs (two for critical work).
     pub required: usize,
@@ -333,7 +335,9 @@ pub(crate) fn decide(f: &Facts) -> Step {
     }
     let failed: Vec<String> = latest.iter().filter(|v| !v.passed).map(|v| v.summary.clone()).collect();
     if !failed.is_empty() {
-        if f.corrections >= f.correction_limit {
+        // The last correction uses up the limit before its turn starts, while this head still stands.
+        // `Correct` can't be claimed twice, and escalates once that turn ends without a new commit.
+        if f.corrections >= f.correction_limit && !f.corrected {
             return Step::Escalate {
                 reason: format!("failed review {} times; the correction limit is {}", f.corrections + 1, f.correction_limit),
             };
@@ -859,6 +863,7 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         // Only this module's own reviewers hold a slot that `reviewers` counts.
         blocked_reviewers: blocked.into_iter().filter(|(id, _)| reviews.iter().any(|c| c.detail.as_deref() == Some(id))).map(|(_, why)| why).collect(),
         corrections: done.iter().filter(|c| c.action == "correct").count() as u32,
+        corrected: done.iter().any(|c| c.action == "correct" && c.sha == head),
         correction_limit,
         required: if critical { 2 } else { 1 },
     })
@@ -1001,7 +1006,7 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     }
 }
 
-fn advance_worker<'a>(st: &'a Arc<AppState>, sink: &'a Sink, t: &'a Thread) -> super::Boxed<'a, Result<()>> {
+pub(super) fn advance_worker<'a>(st: &'a Arc<AppState>, sink: &'a Sink, t: &'a Thread) -> super::Boxed<'a, Result<()>> {
     Box::pin(advance_worker_now(st, sink, t))
 }
 
@@ -1015,7 +1020,14 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
         if !t.worktree_path.as_deref().is_some_and(|w| Path::new(w).exists()) {
             return Ok(());
         }
-        tokio::task::block_in_place(|| local_facts(st, t))?
+        let f = tokio::task::block_in_place(|| local_facts(st, t))?;
+        // Another pass may have started its next turn since this thread was read. The worktree then
+        // shows work in progress, not a finished turn. The end of that turn comes back here.
+        let now = st.store.thread(&t.id)?;
+        if now.status != t.status || now.generation != t.generation || now.updated_at != t.updated_at {
+            return Ok(());
+        }
+        f
     };
     let head = f.head.clone();
     // A finished cloud turn whose branch never reached GitHub: its work is only in the cloud.
@@ -2074,7 +2086,7 @@ mod tests {
     }
 
     fn facts() -> Facts {
-        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], corrections: 0, correction_limit: 2, required: 1 }
+        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], corrections: 0, corrected: false, correction_limit: 2, required: 1 }
     }
 
     #[test]
@@ -2106,6 +2118,9 @@ mod tests {
         assert_eq!(decide(&f), Step::Correct { findings: vec!["r1 says false".into()] });
         f.corrections = 2;
         assert!(matches!(decide(&f), Step::Escalate { .. }));
+        // The second one was for this very head: it hasn't failed review again yet.
+        f.corrected = true;
+        assert_eq!(decide(&f), Step::Correct { findings: vec!["r1 says false".into()] });
     }
 
     #[test]

@@ -1120,6 +1120,24 @@ async fn repeated_failures_escalate_once_and_keep_dependents_held() {
     r.assert_everything_kept();
 }
 
+/// Regression: a pass that read the worker as idle, just before a correction started its next turn,
+/// saw the half-done fix as uncommitted work and asked it to commit, mid-turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_with_an_outdated_worker_ignores_its_unfinished_turn() {
+    // A free slot: without one, the commit request is withdrawn anyway.
+    let mut r = rig(3, 1);
+    let a = r.spawn("Parser", "Implement the parser.", &[]).await;
+    let seen = until("the first turn to end", LIMIT, || Some(r.st().store.thread(&a).unwrap()).filter(|t| t.status == "idle")).await;
+    until("its review", LIMIT, || (!r.reviewers_of(&a).is_empty()).then_some(())).await;
+    // Its next turn has begun and changed a file.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    r.st().store.set_thread_status(&a, "working", None).unwrap();
+    std::fs::write(Path::new(seen.worktree_path.as_deref().unwrap()).join("work.txt"), "half a fix").unwrap();
+    autopilot::advance_worker(r.st(), &r.st().sink(), &seen).await.unwrap();
+    assert!(!r.actions(&a).contains(&"commit".to_string()), "{:?}", r.actions(&a));
+    r.assert_everything_kept();
+}
+
 /// In a project without a GitHub repository, work the queue started proves completion on local
 /// review evidence (there is no publication gate to pass), so its dependents start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

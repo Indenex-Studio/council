@@ -318,7 +318,7 @@ def setup():
     if os.geteuid() and not shutil.which("sudo"):
         if missing():
             cannot("This container has neither root nor sudo, so --setup can't install system packages here.\n"
-                   "Run it from the cloud environment's own setup script instead (docs/proof.md).")
+                   "Run it from the cloud environment's own install script instead (docs/proof.md).")
     else:
         sudo = ["sudo"] if os.geteuid() else []
         try:
@@ -338,7 +338,7 @@ def check():
     lacks = missing()
     if lacks:
         cannot("**Council proof: NOT RUN.** This container can't run it. Missing:\n" + "\n".join(f"- {m}" for m in lacks)
-               + "\nRun scripts/proof.py --setup, or fix the cloud environment's setup script (docs/proof.md).")
+               + "\nRun scripts/proof.py --setup, or fix the cloud environment (docs/proof.md).")
     print(f"This container can run the proof: {environment()}", flush=True)
 
 
