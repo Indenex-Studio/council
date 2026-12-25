@@ -888,3 +888,32 @@ async fn a_silent_session_at_its_base_is_reported() {
     assert!(!autopilot::web_session_active(&st.store, &st.store.thread(&t.id).unwrap()).unwrap(), "slot");
     assert!(st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.contains("keeps its files reserved")), "never told");
 }
+
+/// A message that waits while the worker is being marked done is refused, not sent to a session
+/// whose files are free. Resuming the finished worker with a message still works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_loses_to_done_is_not_sent() {
+    let (d, st, sink, t) = claude_fixture().await;
+    send(st.clone(), sink.clone(), &t.id, "First follow-up", "User").await.unwrap();
+    fs::write(d.path().join("head"), "c".repeat(40)).unwrap();
+    fs::write(d.path().join("message"), claude_cloud::done_line(&t, 1)).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    let seen = st.store.thread(&t.id).unwrap();
+    assert!(crate::projects::web_turns::finished(&st.store, &seen).unwrap());
+
+    let guard = claude_cloud::hold_sends(&st, &t.id).await;
+    let (s, k, id) = (st.clone(), sink.clone(), t.id.clone());
+    let sending = tokio::spawn(async move { send(s, k, &id, "Second follow-up", "User").await });
+    eventually("the message to be recorded", || st.store.items(&t.id, None).unwrap().iter().any(|i| i.text == "Second follow-up")).await;
+    // What marking it done does under this lock.
+    st.store.finish_worker(&t.id, seen.generation, None).unwrap();
+    drop(guard);
+    let e = sending.await.unwrap().unwrap_err();
+    assert!(format!("{e:#}").contains("marked done"), "{e:#}");
+    let sent = || fs::read_to_string(d.path().join("followups")).unwrap();
+    assert!(!sent().contains("Second follow-up"));
+    assert_eq!(crate::projects::web_turns::latest(&st.store, &t.id).unwrap(), (1, 1), "it never took a number");
+
+    crate::projects::resume(st.clone(), sink.clone(), &t.id, Some("Third follow-up".into())).await.unwrap();
+    assert!(sent().contains("Third follow-up"));
+}

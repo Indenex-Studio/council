@@ -1001,7 +1001,11 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     }
 }
 
-async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
+fn advance_worker<'a>(st: &'a Arc<AppState>, sink: &'a Sink, t: &'a Thread) -> super::Boxed<'a, Result<()>> {
+    Box::pin(advance_worker_now(st, sink, t))
+}
+
+async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
     let f = if super::claude_cloud::applies(t) {
         claude_facts(st, sink, t).await?
     } else if t.cloud {

@@ -385,7 +385,11 @@ pub(crate) fn spawn_failed(e: anyhow::Error, left_behind: bool) -> anyhow::Error
     )
 }
 
-pub async fn call(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Result<String> {
+pub fn call<'a>(st: &'a Arc<AppState>, g: &'a Grant, name: &'a str, args: &'a Value) -> projects::Boxed<'a, Result<String>> {
+    Box::pin(call_now(st, g, name, args))
+}
+
+async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Result<String> {
     let Some(tool) = list(g.owner).into_iter().find(|t| t["name"] == name) else {
         bail!("The tool {name:?} isn't available to this session");
     };

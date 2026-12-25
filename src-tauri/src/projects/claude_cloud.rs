@@ -344,6 +344,10 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
     let dir = tempfile::tempdir_in(&st.paths.runtime)?;
     // One message at a time, so that the session gets them in the order of their numbers.
     let _slot = hold_sends(st, &t.id).await;
+    // Finished while this waited: its files are free and nobody would review an answer. Resuming a
+    // thread that was already done is the user's own choice.
+    anyhow::ensure!(t.status == "done" || st.store.thread(&t.id)?.status != "done",
+        "This thread was marked done before the message could be sent; resume it first");
     let turn = web_turns::begin(&st.store, &t.id)?;
     let sent = Client {
         program: &program,

@@ -658,6 +658,11 @@ pub struct NewThread {
     pub start_from: Option<String>,
 }
 
+/// A future kept on the heap. The steps that start, message and finish work call each other, and
+/// each caller's state would otherwise hold a copy of everything below it: tens of kilobytes per
+/// level, several times over on a thread's 2 MiB stack.
+pub(crate) type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 /// Create a thread, give it its own worktree (or scratch folder), and start its worker with the task.
 pub async fn start_thread(st: Arc<AppState>, sink: Sink, n: NewThread) -> Result<Thread> {
     start_configured(st, sink, n, json!({})).await
@@ -735,7 +740,11 @@ pub(crate) fn local_device(
     )))
 }
 
-pub async fn start_configured(st: Arc<AppState>, sink: Sink, mut n: NewThread, mut options: serde_json::Value) -> Result<Thread> {
+pub fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, options: serde_json::Value) -> Boxed<'static, Result<Thread>> {
+    Box::pin(start_configured_now(st, sink, n, options))
+}
+
+async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, mut options: serde_json::Value) -> Result<Thread> {
     crate::orchestration::review_host::prepare(&st, &mut n, &mut options)?;
     let thread=prepare_thread(&st,&n,options)?;
     let project=st.store.project(&n.project_id)?;
@@ -1399,7 +1408,12 @@ pub async fn send_with(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &st
 /// As [send_with], with a marker appended to what the local CLI receives but not to the timeline.
 /// Durable instructions use it to recognize the CLI's echo (see `instructions`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_marked(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String], expected_account: Option<&str>, send_id: Option<&str>, marker: Option<&str>) -> Result<()> {
+pub(crate) fn send_marked<'a>(st: Arc<AppState>, sink: Sink, thread_id: &'a str, text: &'a str, from: &'a str, images: &'a [String], expected_account: Option<&'a str>, send_id: Option<&'a str>, marker: Option<&'a str>) -> Boxed<'a, Result<()>> {
+    Box::pin(send_now(st, sink, thread_id, text, from, images, expected_account, send_id, marker))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_now(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, from: &str, images: &[String], expected_account: Option<&str>, send_id: Option<&str>, marker: Option<&str>) -> Result<()> {
     let mut thread = st.store.thread(thread_id)?;
     if expected_account.is_some() && thread.account_id.as_deref() != expected_account {
         bail!("Worker account changed. Check the recipient before attaching images again.");
@@ -1709,7 +1723,13 @@ pub(crate) async fn mark_done_if(st: &Arc<AppState>, sink: &Sink, seen: &Thread)
     Ok(true)
 }
 
-async fn finish(st: &Arc<AppState>, sink: &Sink, workers: tokio::sync::MutexGuard<'_, std::collections::HashMap<String, worker::Registration>>, t: Thread) -> Result<()> {
+type Workers<'a> = tokio::sync::MutexGuard<'a, std::collections::HashMap<String, worker::Registration>>;
+
+fn finish<'a>(st: &'a Arc<AppState>, sink: &'a Sink, workers: Workers<'a>, t: Thread) -> Boxed<'a, Result<()>> {
+    Box::pin(finish_now(st, sink, workers, t))
+}
+
+async fn finish_now(st: &Arc<AppState>, sink: &Sink, workers: Workers<'_>, t: Thread) -> Result<()> {
     let thread_id = t.id.as_str();
     let proof = crate::optimization::completion::verify(st, &t).await;
     let applied = st.store.finish_worker(thread_id, t.generation, proof.as_ref())?;
