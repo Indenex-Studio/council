@@ -73,13 +73,13 @@ Node, and needs root or `sudo` and the internet.
 Codex cloud gives neither root nor `sudo`, but it does have Docker. There the same commands use a Docker image
 with the system packages and Node in it: `--setup` builds it, and `--check` and the proof run in it on the
 same checkout. The report then says "in Council's Docker image". `--result` and `--landed` work as they do
-elsewhere. When the image isn't there, or `proof.py` asks for other packages than it holds, the next command
-builds it again, which takes a few minutes and needs Docker Hub and Ubuntu's package servers. If they can't be
-reached, the command exits with 2, which says nothing about the commit. Rust and the downloaded crates are
-kept in `~/.council-proof`.
+elsewhere. When the image isn't there, or `proof.py` asks for other packages than it holds, `--check` says so
+and the proof builds it first. That takes a few minutes and needs Docker Hub and Ubuntu's package servers. It
+connects directly, and through the machine's proxy only when that fails. If neither works, the command names
+what failed and exits with 2, which says nothing about the commit. Rust and the downloaded crates are kept in
+`~/.council-proof`.
 
-A manifest or lock file that is wrong in the commit itself
-is a failed check, not a missing piece.
+A manifest or lock file that is wrong in the commit itself is a failed check, not a missing piece.
 
 A reviewer in Codex cloud needs an environment that is prepared once (chatgpt.com, **Settings → Codex Cloud →
 Environments**), as [OpenAI describes](https://learn.chatgpt.com/docs/environments/cloud-environments):

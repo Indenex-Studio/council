@@ -45,10 +45,12 @@ TOOLS = "git cc cmake clang glslc pkg-config node npm npx xvfb-run dbus-run-sess
 NODE = 22  # vitest's minimum
 DISK_GB = 15  # a build from scratch
 # Where nobody can be root (Codex cloud), the system packages go into a Docker image and the checks run in it.
-# The limits on compiling are those of the first proof that passed there.
+# Without Error-Mode, apt takes a server it can't reach for a warning, and then says that every package is unknown.
+# The limits on compiling are those of the first proof that passed in Codex.
 IMAGE = f"""FROM node:22-bookworm-slim AS node
 FROM ubuntu:24.04
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
+RUN apt-get update -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=20 \\
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
     git python3 ca-certificates curl file procps xauth fonts-dejavu-core libgl1-mesa-dri {" ".join(PACKAGES)} \\
     && rm -rf /var/lib/apt/lists/*
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
@@ -348,26 +350,54 @@ def answers(command, timeout=60):
     return None if done.returncode else done.stdout.strip()
 
 
-def build_image():
-    """Build the image unless it is here. A new task may start without it, or need a newer one."""
-    if answers(["docker", "image", "inspect", "-f", "{{.Id}}", TAG]) is not None:
-        return
-    print("Building the Docker image that the proof runs in. This takes a few minutes.", flush=True)
-    proxies = [a for k in PROXIES if os.environ.get(k) for a in ("--build-arg", k)]
-    built = subprocess.run(["docker", "build", *network(), *proxies, "-t", TAG, "-"], input=IMAGE, text=True,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    if built.returncode:
-        cannot(built.stdout[-3000:] + "\n**Council proof: NOT RUN.** The Docker image that the proof runs in can't be built here.\n"
-               "It needs Docker Hub and Ubuntu's package servers. Run scripts/proof.py --setup where those can be reached (docs/proof.md).")
+def built():
+    """Whether the image is here and up to date."""
+    return answers(["docker", "image", "inspect", "-f", "{{.Id}}", TAG]) is not None
+
+
+def why_not_built(output):
+    """The lines of a failed build that name the cause, or its end when none do."""
+    # Docker puts a step number and a time before each line, and repeats the last ones.
+    lines = [re.sub(r"^(#\d+ )?(\d+\.\d+ )?", "", line).strip() for line in output.splitlines()]
+    for kind in (r"Err:|E: ", "ERROR: ", "."):  # apt's own words before Docker's
+        named = list(dict.fromkeys(line for line in lines if re.match(kind, line)))
+        if named:
+            return "\n".join(f"  {line[:300]}" for line in named[-12:])
+    return "  It printed nothing."
 
 
 PROXIES = ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
 
 
-def network():
-    # A proxy on this machine's own address is only there for programs that share its network.
-    local = any(re.search(r"//(\S*@)?(localhost|127\.|\[::1\])", os.environ.get(k, "")) for k in PROXIES)
-    return ["--network", "host"] if local else []
+def routes(flag):
+    """The ways out of a container: name and Docker options. A machine's proxy settings may not hold inside
+    one (in Codex they broke the build), so they come second. `flag` is how the command takes a variable."""
+    ways = [("directly", [])]
+    addresses = sorted({os.environ[k] for k in PROXIES[:2] + PROXIES[3:5] if os.environ.get(k)})
+    if addresses:
+        # A proxy on this machine's own address is only there for programs that share its network.
+        local = any(re.search(r"(//|@|^)(localhost|127\.|\[::1\])", a) for a in addresses)
+        shown = ", ".join(re.sub(r"[^/]*@", "", a) for a in addresses)  # never a password
+        ways.append((f"through this machine's proxy ({shown})",
+                     [*(["--network", "host"] if local else []), *(a for k in PROXIES if os.environ.get(k) for a in (flag, k))]))
+    return ways
+
+
+def build_image():
+    """Build the image unless it is here. A new task may start without it, or need a newer one."""
+    if built():
+        return
+    failed = []
+    for how, options in routes("--build-arg"):
+        print(f"Building the Docker image that the proof runs in, connecting {how}. This takes a few minutes.", flush=True)
+        done = subprocess.run(["docker", "build", "--progress", "plain", *options, "-t", TAG, "-"], input=IMAGE, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if not done.returncode:
+            return
+        failed.append(f"Connecting {how}:\n{why_not_built(done.stdout)}")
+    cannot("**Council proof: NOT RUN.** The Docker image that the proof runs in can't be built here.\n" + "\n".join(failed) + "\n"
+           "It needs Docker Hub (docker.io, docker.com), archive.ubuntu.com and security.ubuntu.com.\n"
+           "Run scripts/proof.py --setup where those can be reached (docs/proof.md).")
 
 
 def in_image(*args, name=None):
@@ -396,8 +426,12 @@ def in_image(*args, name=None):
     if trusted:
         mounts += ["-v", f"{Path(trusted[0]).resolve()}:/run/ca.pem:ro"]
         env |= dict.fromkeys(("SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CARGO_HTTP_CAINFO", "GIT_SSL_CAINFO"), "/run/ca.pem")
-    settings = [a for k, v in env.items() for a in ("-e", f"{k}={v}")] + [a for k in PROXIES if os.environ.get(k) for a in ("-e", k)]
-    return ["docker", "run", "--rm", "--init", *(["--name", name] if name else []), *network(), "--user", owner, *mounts, *settings,
+    settings = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
+    ways = [options for _, options in routes("-e")]
+    # Without the internet either will do: everything was downloaded by --setup.
+    way = next((w for w in ways if answers(["docker", "run", "--rm", *w, *mounts, *settings, TAG, "curl", "-sSf", "-m", "15", "-o", "/dev/null",
+                                            "https://index.crates.io/config.json"]) is not None), ways[0]) if ways[1:] else ways[0]
+    return ["docker", "run", "--rm", "--init", *(["--name", name] if name else []), *way, "--user", owner, *mounts, *settings,
             "-w", str(ROOT), TAG, "python3", "scripts/proof.py", *args]
 
 
@@ -430,10 +464,14 @@ def setup():
     check()  # names what is still missing, Node included
 
 
-def check():
+def check(build=False):
     """Stop unless the proof can run here. Returns whether it has to run in the image."""
     if needs_image():
-        build_image()
+        if build:
+            build_image()
+        elif not built():
+            cannot("**Council proof: NOT RUN.** The Docker image that the proof runs in is missing or out of date.\n"
+                   "Run scripts/proof.py --setup to build it (docs/proof.md).")
         if subprocess.run(in_image("--check")).returncode:
             sys.exit(2)
         return True
@@ -618,7 +656,7 @@ def main():
     reason = refuse_reason(os.environ, git("status", "--porcelain"), has_base, args.base)
     if reason:
         cannot(reason)
-    start(args.base, check())
+    start(args.base, check(build=True))
     return follow()
 
 
