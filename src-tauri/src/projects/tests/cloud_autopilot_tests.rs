@@ -948,6 +948,7 @@ case "$*" in
   "exec resume "*)
     for a in "$@"; do msg="$a"; done
     printf '%.30s\n' "$msg" >> "$dir/asked"
+    for n in $(seq 400); do [ -f "$dir/hold" ] || break; sleep 0.05; done
     if [ -f "$dir/drop" ]; then rm "$dir/drop"; printf '%s\n' "$receipt" '{"type":"turn.started"}'; exit 1; fi
     [ -f "$dir/finished" ] || { echo "Error: remote thread already has an active turn" >&2; exit 1; }
     echo "$receipt"; verdict; exit 0;;
@@ -1191,11 +1192,13 @@ async fn every_message_held_behind_councils_question_goes_out() {
         let l = lost_review(false).await;
         let send = |text: &'static str| crate::projects::send(l.st.clone(), l.sink.clone(), &l.id, text, "Coordinator");
         l.quiet(6);
+        l.touch("hold");
         autopilot::reconcile(&l.st, &l.sink).await;
-        eventually("a try", || matches!(l.waiting().as_deref(), Some("cloud_retry" | "cloud_sending"))).await;
+        eventually("a try", || !l.asked().is_empty()).await;
         for text in during {
             send(text).await.unwrap();
         }
+        fs::remove_file(l.d.path().join("hold")).unwrap();
         eventually("the refusal", || l.waiting().as_deref() == Some("cloud_rejected")).await;
         assert_eq!(l.st.store.cloud_open(&l.id).unwrap().len(), 1 + during.len(), "held behind the question");
         let tries = l.asked().len();
