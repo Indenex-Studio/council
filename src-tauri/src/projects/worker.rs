@@ -30,6 +30,8 @@ mod disconnect;
 pub enum Cmd {
     Send(Prompt),
     CloudWake,
+    /// Take back Council's question to a lost review and send what it held up.
+    CloudRelease,
     /// `remember`: also allow the same thing for the rest of this thread.
     Answer { item_id: String, allow: bool, remember: bool },
     AllowSite { item_id: String, generation: i64, site: String, result: tokio::sync::oneshot::Sender<Result<()>> },
@@ -943,7 +945,7 @@ async fn local_events(
                         ctx.stopping = true;
                         break;
                     }
-                    Some(Cmd::CloudWake) => {}
+                    Some(Cmd::CloudWake | Cmd::CloudRelease) => {}
                     Some(Cmd::Send(text)) => send(ctx, &mut stdin, text).await?,
                     Some(Cmd::Answer { item_id, allow, remember }) => {
                         if ctx.approvals.contains_key(&item_id) {
@@ -1425,6 +1427,10 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
                 }
                 c = rx.recv() => match c {
                     Some(Cmd::CloudWake) => drain = true,
+                    Some(Cmd::CloudRelease) => match super::autopilot::take_back(&st, &sink, &thread_id, ctx.generation, !monitor.passive) {
+                        Ok(()) => drain = !monitor.passive,
+                        Err(e) => eprintln!("thread {thread_id}: Council's question stays: {e:#}"),
+                    },
                     Some(Cmd::Stop) | None => break,
                     Some(Cmd::Interrupt) => {
                         ctx.add("system", "Council", "Open the task in Codex to interrupt it.", None, None, None);
@@ -1743,7 +1749,7 @@ async fn wait_or_cmd(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> bool {
         tokio::select! {
             _ = &mut sleep => return true,
             c = rx.recv() => match c {
-                Some(Cmd::Send(_) | Cmd::CloudWake) => {},
+                Some(Cmd::Send(_) | Cmd::CloudWake | Cmd::CloudRelease) => {},
                 Some(Cmd::Stop) | None => return false,
                 _ => {}
             }
@@ -2156,7 +2162,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
             },
             _ = tokio::time::sleep_until(commit_at), if completion.is_some() => break,
             c = rx.recv() => match c {
-                Some(Cmd::Send(_) | Cmd::CloudWake) => {},
+                Some(Cmd::Send(_) | Cmd::CloudWake | Cmd::CloudRelease) => {},
                 Some(Cmd::Stop) | None => {
                     // A launcher that ignores SIGTERM must not hold the seat.
                     // Dropping the group then kills whatever is left.

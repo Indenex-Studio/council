@@ -917,3 +917,299 @@ async fn a_message_that_loses_to_done_is_not_sent() {
     crate::projects::resume(st.clone(), sink.clone(), &t.id, Some("Third follow-up".into())).await.unwrap();
     assert!(sent().contains("Third follow-up"));
 }
+
+/// A cloud review whose launcher exits (see `lost_review`), on a stand-in for Codex that refuses
+/// messages until the file `finished` exists and loses the stream once when `drop` does.
+struct LostReview {
+    d: tempfile::TempDir,
+    st: Arc<AppState>,
+    sink: Sink,
+    t: Thread,
+    id: String,
+    head: String,
+}
+
+/// `attached`: the launcher has named the task and nothing else, and ends its review on `go`.
+async fn lost_review(attached: bool) -> LostReview {
+    let (d, mut st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let root = d.path();
+    Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
+    let codex = root.join("codex-stream");
+    fs::write(&codex, r#"#!/bin/sh
+dir=$(dirname "$0")
+receipt='{"type":"thread.started","thread_id":"cloud-review-1"}'
+verdict() {
+  printf '%s\n' '{"type":"turn.started"}' \
+    '{"type":"item.completed","item":{"id":"a2","type":"agent_message","text":"Read it all.\nCOUNCIL_VERDICT: PASS '"$(cat "$dir/head")"'"}}' \
+    '{"type":"turn.completed"}'
+}
+case "$*" in
+  "exec --help"|"exec resume --help") echo "--cloud --json"; exit 0;;
+  "exec resume "*)
+    for a in "$@"; do msg="$a"; done
+    printf '%.30s\n' "$msg" >> "$dir/asked"
+    for n in $(seq 400); do [ -f "$dir/hold" ] || break; sleep 0.05; done
+    if [ -f "$dir/drop" ]; then rm "$dir/drop"; printf '%s\n' "$receipt" '{"type":"turn.started"}'; exit 1; fi
+    [ -f "$dir/finished" ] || { echo "Error: remote thread already has an active turn" >&2; exit 1; }
+    echo "$receipt"; verdict; exit 0;;
+esac
+echo "$receipt"
+if [ -f "$dir/attached" ]; then
+  for n in $(seq 400); do [ -f "$dir/go" ] && break; sleep 0.05; done
+  verdict; exit 0
+fi
+printf '%s\n' '{"type":"turn.started"}' '{"type":"item.completed","item":{"id":"a1","type":"agent_message","text":"I will read the diff."}}'
+exit 1
+"#).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut s = st.settings.write().unwrap();
+        s.notifications = false;
+        s.cloud_first = true;
+        s.codex_path = codex.display().to_string();
+    }
+    if attached {
+        fs::write(root.join("attached"), "").unwrap();
+    }
+    fs::write(root.join("comparison"), "1").unwrap();
+    let (repo, origin, work) = (root.join("repo"), root.join("origin.git"), root.join("cloud"));
+    git::git(root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["push", "-q", "origin", "main"]).unwrap();
+    git::git(root, &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["remote", "set-url", "origin", "https://github.com/org/demo.git"]).unwrap();
+    enable_handoffs(&st, &t);
+    let head = push(root, &work, "feature");
+    completed_turn(&st, &t);
+    autopilot::advance(&st, &sink, &t.id).await;
+    let id = reviewers(&st, &t)[0].id.clone();
+    let l = LostReview { d, st, sink, t, id, head };
+    if attached {
+        eventually("the task's ID", || l.reviewer().session_id.is_some()).await;
+    } else {
+        eventually("the stream to be lost", || l.reviewer().cloud_monitor.is_some_and(|m| m.disconnected && m.disconnect.is_some_and(|x| x.noticed))).await;
+    }
+    l
+}
+
+impl LostReview {
+    fn reviewer(&self) -> Thread {
+        self.st.store.thread(&self.id).unwrap()
+    }
+
+    /// The first words of every message the stand-in was given.
+    fn asked(&self) -> Vec<String> {
+        fs::read_to_string(self.d.path().join("asked")).unwrap_or_default().lines().map(String::from).collect()
+    }
+
+    fn touch(&self, file: &str) {
+        fs::write(self.d.path().join(file), "").unwrap();
+    }
+
+    /// `minutes` pass without a sign from the task.
+    fn quiet(&self, minutes: i64) {
+        let mut m = self.reviewer().cloud_monitor.unwrap();
+        let ms = minutes * 60_000;
+        let at = now_ms() - ms;
+        m.since = at;
+        for x in [&mut m.last_event, &mut m.last_activity, &mut m.last_check, &mut m.last_busy, &mut m.transport_error] {
+            *x = x.map(|_| at);
+        }
+        let c = self.st.store.conn();
+        c.execute("UPDATE threads SET cloud_monitor=?2 WHERE id=?1", rusqlite::params![self.id, serde_json::to_string(&m).unwrap()]).unwrap();
+        c.execute("UPDATE autopilot_actions SET created_at=created_at-?2 WHERE thread_id=?1", rusqlite::params![self.id, ms]).unwrap();
+    }
+
+    /// One pass, until whatever it sent has been answered, refused or held.
+    async fn pass(&self) {
+        autopilot::reconcile(&self.st, &self.sink).await;
+        // The worker saves its monitor once more after a refusal or a notice. `quiet` must come later.
+        let saved = || self.d.path().join("attached").exists() || self.reviewer().cloud_monitor.is_none_or(|m| {
+            !matches!(m.state.as_str(), "busy" | "connecting") && m.disconnect.as_ref().is_none_or(|x| x.noticed)
+        });
+        eventually("the message to settle", || {
+            !matches!(self.waiting().as_deref(), Some("cloud_queued" | "cloud_sending" | "cloud_retry")) && saved()
+        })
+        .await;
+    }
+
+    fn waiting(&self) -> Option<String> {
+        self.st.store.cloud_head(&self.id).unwrap().and_then(|m| m.status)
+    }
+
+    fn questions(&self) -> usize {
+        self.st.store.items(&self.id, None).unwrap().iter().filter(|i| i.kind == "user" && i.label == "Council").count()
+    }
+
+    /// The verdict is recorded for the reviewed commit, by the only review there ever was.
+    async fn reviewed(&self) {
+        eventually("the answer", || self.reviewer().status != "working").await;
+        autopilot::reconcile(&self.st, &self.sink).await;
+        eventually("the worker to be done", || self.st.store.thread(&self.t.id).unwrap().status == "done").await;
+        let reviews: Vec<_> = self.st.store.items(&self.t.id, None).unwrap().into_iter().filter(|i| i.kind == "review").collect();
+        assert_eq!((reviews.len(), reviews[0].data.as_ref().unwrap()["expected_sha"].as_str()), (1, Some(self.head.as_str())));
+        assert_eq!(reviewers(&self.st, &self.t).len(), 1, "never a second review");
+    }
+}
+
+/// The Codex launcher gives up on a review that is silent for a few minutes, while its turn goes on in
+/// the cloud. Council asks the task for the verdict: refused while the turn runs, answered afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloud_review_whose_stream_was_lost_is_asked_for_its_verdict() {
+    let l = lost_review(false).await;
+    l.pass().await;
+    assert!(l.asked().is_empty(), "too early");
+    // A monitor restored without a message only looks on.
+    let passive = |on: bool| l.st.store.conn().execute(
+        "UPDATE threads SET cloud_monitor=json_set(cloud_monitor,'$.passive',json(?2)) WHERE id=?1", rusqlite::params![l.id, on.to_string()]).unwrap();
+    l.quiet(6);
+    passive(true);
+    l.pass().await;
+    assert_eq!(l.questions(), 0);
+    passive(false);
+
+    // Still at work: every try is refused, and the same message is kept.
+    l.pass().await;
+    assert_eq!((l.waiting().as_deref(), l.asked().len()), (Some("cloud_rejected"), 4));
+    l.pass().await;
+    assert_eq!(l.asked().len(), 4, "not again at once");
+    assert_eq!(l.st.store.thread(&l.t.id).unwrap().status, "idle");
+
+    l.touch("finished");
+    l.quiet(6);
+    l.pass().await;
+    l.reviewed().await;
+    assert_eq!((l.asked().len(), l.questions()), (5, 1));
+}
+
+/// The stream is lost again on the question itself: acknowledged, and asked once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_whose_stream_is_lost_too_is_asked_again() {
+    let l = lost_review(false).await;
+    l.touch("drop");
+    l.touch("finished");
+    l.quiet(6);
+    l.pass().await;
+    assert_eq!((l.waiting().as_deref(), l.asked().len()), (Some("cloud_uncertain"), 1));
+    l.quiet(6);
+    l.pass().await;
+    l.reviewed().await;
+    assert_eq!((l.asked().len(), l.questions()), (2, 2));
+}
+
+/// Without a free slot the question is held, and it goes out once there is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_held_for_want_of_a_slot_goes_out_later() {
+    let l = lost_review(false).await;
+    let slots = |n: i64| crate::orchestration::ipc::set_state(&l.st, json!({"scope":"project","project_id":l.t.project_id,"policy":{"max_parallel":n}})).unwrap();
+    let busy = l.st.store.insert_thread(&l.t.project_id, "Busy", "x", "codex", l.t.account_id.as_deref().unwrap(), None, "edit_in_worktree", "user", "worker", false).unwrap();
+    l.st.store.set_thread_status(&busy.id, "working", None).unwrap();
+    slots(1);
+    l.touch("finished");
+    l.quiet(6);
+    l.pass().await;
+    assert_eq!((l.waiting().as_deref(), l.asked().len()), (Some("cloud_pending"), 0));
+
+    l.st.store.set_thread_status(&busy.id, "done", None).unwrap();
+    slots(4);
+    l.quiet(6);
+    l.pass().await;
+    l.reviewed().await;
+    assert_eq!(l.questions(), 1);
+}
+
+/// After the last refusal the question is withdrawn, so that the message the report asks for gets
+/// through. Someone else's message goes before it at any time.
+#[tokio::test(flavor = "multi_thread")]
+async fn councils_question_never_stands_in_the_way_of_another_message() {
+    for tries in [1, 9] {
+        let l = lost_review(false).await;
+        for _ in 0..tries {
+            l.quiet(6);
+            l.pass().await;
+        }
+        assert_eq!(l.waiting().as_deref(), (tries == 1).then_some("cloud_rejected"));
+        assert_eq!(l.asked().len(), 4 * tries.min(8));
+        l.touch("finished");
+        crate::projects::send(l.st.clone(), l.sink.clone(), &l.id, "Repeat your verdict", "Coordinator").await.unwrap();
+        l.pass().await;
+        l.reviewed().await;
+        assert!(l.asked().last().unwrap().contains("Repeat your"), "{:?}", l.asked());
+    }
+}
+
+/// A launcher that is still attached is never talked over, however long its task takes to start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_that_is_still_attached_is_not_asked() {
+    let l = lost_review(true).await;
+    l.quiet(6);
+    l.pass().await;
+    assert_eq!(l.questions(), 0);
+    l.touch("go");
+    l.reviewed().await;
+    assert!(l.asked().is_empty());
+}
+
+/// A restored monitor sends nothing that was held, though Council's question goes. A new message
+/// isn't held by that question either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_monitor_drops_the_question_and_sends_nothing_that_was_held() {
+    let l = lost_review(false).await;
+    l.quiet(6);
+    l.pass().await;
+    assert_eq!(l.waiting().as_deref(), Some("cloud_rejected"));
+    // Written while the question was still being tried, then held with it.
+    let r = l.reviewer();
+    l.st.store.enqueue_codex_followup(&r, "Coordinator", "Held message").unwrap();
+    l.st.store.conn().execute("UPDATE threads SET cloud_monitor=json_set(cloud_monitor,'$.passive',json('true')) WHERE id=?1", [&l.id]).unwrap();
+    autopilot::reconcile(&l.st, &l.sink).await;
+    autopilot::reconcile(&l.st, &l.sink).await;
+    let open = l.st.store.cloud_open(&l.id).unwrap();
+    assert_eq!(open.iter().map(|m| (m.text.as_str(), m.status.as_deref())).collect::<Vec<_>>(), [("Held message", Some("cloud_pending"))]);
+    assert_eq!(l.asked().len(), 4);
+    // Done with something still open: left alone.
+    l.st.store.set_thread_status(&l.id, "done", None).unwrap();
+    autopilot::reconcile(&l.st, &l.sink).await;
+    assert_eq!(l.st.store.cloud_open(&l.id).unwrap().len(), 1);
+
+    let l = lost_review(false).await;
+    l.quiet(6);
+    l.pass().await;
+    l.touch("finished");
+    crate::projects::send(l.st.clone(), l.sink.clone(), &l.id, "Repeat your verdict", "Coordinator").await.unwrap();
+    // Without any pass of Council's.
+    eventually("the answer", || l.reviewer().status != "working").await;
+    l.reviewed().await;
+    assert_eq!(l.asked().len(), 5);
+}
+
+/// Messages written while the question is being tried are held with it. All of them go out, in
+/// order, whether a heartbeat or another message comes next.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_message_held_behind_councils_question_goes_out() {
+    for (during, after) in [(&["First", "Second"][..], None), (&["First"][..], Some("Second"))] {
+        let l = lost_review(false).await;
+        let send = |text: &'static str| crate::projects::send(l.st.clone(), l.sink.clone(), &l.id, text, "Coordinator");
+        l.quiet(6);
+        l.touch("hold");
+        autopilot::reconcile(&l.st, &l.sink).await;
+        eventually("a try", || !l.asked().is_empty()).await;
+        for text in during {
+            send(text).await.unwrap();
+        }
+        fs::remove_file(l.d.path().join("hold")).unwrap();
+        eventually("the refusal", || l.waiting().as_deref() == Some("cloud_rejected")).await;
+        assert_eq!(l.st.store.cloud_open(&l.id).unwrap().len(), 1 + during.len(), "held behind the question");
+        let tries = l.asked().len();
+        l.touch("finished");
+        match after {
+            Some(text) => send(text).await.unwrap(),
+            None => autopilot::reconcile(&l.st, &l.sink).await,
+        }
+        eventually("both messages to go out", || l.st.store.cloud_open(&l.id).unwrap().is_empty()).await;
+        let asked = l.asked();
+        assert_eq!(asked.len(), tries + 2, "{asked:?}");
+        assert!(asked[tries].contains("First") && asked[tries + 1].contains("Second"), "{asked:?}");
+    }
+}

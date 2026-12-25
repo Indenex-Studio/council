@@ -516,6 +516,14 @@ impl Store {
         ).optional()?)
     }
 
+    /// Every message to a Codex task that is waiting or on its way, oldest first.
+    pub(crate) fn cloud_open(&self, thread: &str) -> Result<Vec<Item>> {
+        let c = self.conn();
+        let mut stmt = c.prepare(&format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND {CLOUD_OPEN} ORDER BY rowid"))?;
+        let rows = stmt.query_map([thread], item_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub(crate) fn enqueue_codex_followup(&self, t: &Thread, label: &str, text: &str) -> Result<Item> {
         self.enqueue_codex_receipt(t, label, text, None)
     }
@@ -569,6 +577,28 @@ impl Store {
             params![to, id, thread, from, generation],
             item_row,
         ).context("Cloud queue or task changed. Check the oldest pending message.")
+    }
+
+    /// Take back the oldest open message. With `release`, everything held behind it is queued in the
+    /// same step: a message released alone would leave the ones after it held with nothing to free them.
+    pub(crate) fn cloud_withdraw(&self, thread: &str, generation: i64, item: &Item, release: bool) -> Result<Vec<Item>> {
+        let c = self.conn();
+        let tx = c.unchecked_transaction()?;
+        let from = item.status.as_deref().unwrap_or_default();
+        let mut changed = vec![Self::cloud_transition_in(&tx, thread, generation, &item.id, from, "cloud_acknowledged")?];
+        if release {
+            let mut stmt = tx.prepare(&format!(
+                "UPDATE thread_items SET status='cloud_queued' WHERE thread_id=?1 AND kind='user' AND status='cloud_pending'
+                 AND EXISTS (SELECT 1 FROM threads WHERE id=?1 AND generation=?2
+                    AND session_id=json_extract(thread_items.data,'$.session')
+                    AND account_id=json_extract(thread_items.data,'$.account')
+                    AND cloud_env IS json_extract(thread_items.data,'$.env'))
+                 RETURNING {ITEM_COLS}"))?;
+            let rows = stmt.query_map(params![thread, generation], item_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            changed.extend(rows);
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     // A crash between spawn and receipt cannot be distinguished from an

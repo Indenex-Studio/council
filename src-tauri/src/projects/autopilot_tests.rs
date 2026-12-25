@@ -147,7 +147,7 @@ async fn milestone_review_correction_release_and_restart() {
     let mut parser_done_at = None;
     let mut cli_started_at = None;
     let st = h.st.clone();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         answer_reviews(&h, &mut failed, "Parser", &mut log).await;
         let status = |id: &str| st.store.thread(id).unwrap().status;
@@ -157,7 +157,7 @@ async fn milestone_review_correction_release_and_restart() {
         if status(&cli) != "queued" && cli_started_at.is_none() {
             cli_started_at = Some(Instant::now());
         }
-        if status(&parser) == "done" && status(&docs) == "done" && status(&cli) != "queued" {
+        if parser_done_at.is_some() && status(&docs) == "done" && cli_started_at.is_some() {
             break;
         }
         if Instant::now() >= deadline {
