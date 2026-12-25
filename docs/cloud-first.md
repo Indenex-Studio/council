@@ -67,7 +67,8 @@ every Codex account is that low and a Claude account isn't:
    - **other read-only work runs here on Claude**, read-only, because Council can't read a web
      session's reply. So does a review the web can't take (critical work, a Claude model set in
      Settings, a routing policy). A review of cloud work then gets a checkout of the reviewed
-     branch and is told not to build or test on this computer.
+     branch. Nothing that is here only for this reason builds or tests on this computer: its task
+     says so, and Council refuses its `verify` calls.
 
 If Claude is low too, the work waits in the Codex queue as before.
 
@@ -128,7 +129,8 @@ and a Claude account has usage.
 Cloud workers and cloud reviewers build and test in their own cloud environments. With cloud first
 on, the coordinator's `verify` calls for a project on GitHub are refused with a pointer to start a
 cloud worker or reviewer instead. Workers and reviewers that had to run on this computer still use
-`verify`, which builds in Council's clean local copy.
+`verify`, which builds in Council's clean local copy, unless only a lack of Codex usage put them
+here: theirs is refused, and they name the checks nobody has run.
 
 ## Why Codex cloud
 

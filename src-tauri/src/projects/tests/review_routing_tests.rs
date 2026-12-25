@@ -230,7 +230,7 @@ async fn a_review_the_web_cannot_take_runs_here_on_claude() {
         let (r, row) = spawn(&st, &t, review(&t, extra.clone())).await.unwrap();
         assert!(!r.cloud && r.backend == "claude" && r.profile == "read_only", "{extra}: {row}");
         assert_eq!(git::git(Path::new(r.worktree_path.as_deref().unwrap()), &["rev-parse", "HEAD"]).unwrap().trim(), head);
-        assert!(r.task.contains(&head) && r.task.contains("Don't build or test here"), "{}", r.task);
+        assert!(r.task.contains(&head) && r.task.contains("don't build or test here"), "{}", r.task);
         let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: r.id.clone(), project_id: t.project_id.clone() };
         crate::mcp::tools::call(&st, &grant, "record_review", &json!({"id":t.id,"passed":true,"summary":"ok","expected_sha":head})).await.unwrap();
         review_gate(&st, &t).await.unwrap();
@@ -322,4 +322,81 @@ async fn autopilots_reviews_move_to_claude_when_codex_is_nearly_out() {
     assert_eq!(autopilot::reviewer_accounts(&st, &project, &author, 1, &[]).unwrap()[0].id, claude.id);
     weekly_left(&st, &claude, 1.);
     assert_eq!(cloud().unwrap()[0].id, codex.id);
+}
+
+/// A review asked for in the cloud also moves to Claude's web, rather than spend Codex's last percent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_asked_for_in_the_cloud_moves_to_claude_too() {
+    let (_d, st, t, _head) = pushed().await;
+    let project = st.store.project(&t.project_id).unwrap();
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    let mut options = json!({"task":{"review_of":t.id,"task_kind":"review"}});
+    let picked = crate::orchestration::delegate_or_default(&st, &project, &review(&t, json!({"cloud":true})), &mut options).unwrap();
+    assert_eq!(picked.kind, BackendKind::Claude);
+    assert_eq!(options["task"]["routing_fallback"], true);
+}
+
+/// Whatever is here only for lack of Codex usage is told not to build, and `verify` refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_here_for_lack_of_usage_never_builds_here() {
+    let (_d, st, t, head) = pushed().await;
+    st.settings.write().unwrap().claude_model = "opus".into();
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    let verify = |id: String| {
+        let (st, project_id) = (st.clone(), t.project_id.clone());
+        let head = head.clone();
+        async move {
+            let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: id, project_id };
+            crate::mcp::tools::call(&st, &grant, "verify", &json!({"command":"cargo test","commit":head})).await.unwrap_err().to_string()
+        }
+    };
+    let check = json!({"title":"Check","task":"Run the full test suite on main.","permission_profile":"read_only"});
+    let (r, row) = spawn(&st, &t, check).await.unwrap();
+    assert!(!r.cloud && r.backend == "claude", "{row}");
+    assert!(r.task.contains(autopilot::NO_LOCAL_BUILDS));
+    assert!(verify(r.id.clone()).await.contains("Codex is out of usage"));
+    stop_and_wait(&st, &r.id).await;
+
+    // Council's own review of work from this computer.
+    let author = st.store.insert_thread(&t.project_id, "Local", "task", "codex", t.account_id.as_deref().unwrap(), None, "edit_in_worktree", "user", "worker", false).unwrap();
+    let project = st.store.project(&t.project_id).unwrap();
+    let r = autopilot::start_reviewer(&st, &st.sink(), &project, &author, &head, &account(&st, BackendKind::Claude), false, true).await.unwrap();
+    assert!(!r.cloud && autopilot::builds_held(&r));
+    assert!(verify(r.id.clone()).await.contains("Codex is out of usage"));
+    stop_and_wait(&st, &r.id).await;
+}
+
+/// A review named only by its task kind keeps the user's rules for reviewers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_without_a_target_keeps_the_reviewer_policies() {
+    let (_d, st, t, _head) = pushed().await;
+    let args = json!({"title":"Review","task":"Review main","permission_profile":"read_only","task_kind":"review","backend":"codex"});
+    for policy in [json!({"role_defaults":{"reviewer":{"model":"gpt-5"}}}), json!({"cross_provider_review":"require"})] {
+        crate::orchestration::ipc::set_state(&st, json!({"scope":"project","project_id":t.project_id,"policy":policy})).unwrap();
+        let e = spawn(&st, &t, args.clone()).await.unwrap_err();
+        assert!(format!("{e:#}").contains("Routing blocked"), "{policy}: {e:#}");
+    }
+}
+
+/// The pick follows a policy that pins a provider, and the author's account reviews its own work
+/// only when no other has anything left.
+#[tokio::test(flavor = "multi_thread")]
+async fn reviewers_follow_the_policy_and_avoid_the_author() {
+    let (_d, st, t, _head) = pushed().await;
+    let project = st.store.project(&t.project_id).unwrap();
+    let (claude, codex) = (account(&st, BackendKind::Claude), account(&st, BackendKind::Codex));
+    let pick = |t: &Thread| crate::orchestration::delegate_or_default(&st, &project, &review(t, json!({})), &mut json!({"task":{"review_of":t.id,"task_kind":"review"}})).unwrap().id;
+    let policy = |p: serde_json::Value| crate::orchestration::ipc::set_state(&st, json!({"scope":"project","project_id":t.project_id,"policy":p})).unwrap();
+    policy(json!({"provider":"codex","pinned":true}));
+    weekly_left(&st, &codex, 1.);
+    assert_eq!(pick(&t), codex.id);
+    policy(json!({}));
+    assert_eq!(pick(&t), claude.id);
+
+    let own = st.store.insert_thread(&t.project_id, "Web", "task", "claude", &claude.id, None, "edit_in_worktree", "user", "worker", false).unwrap();
+    let auto = || autopilot::reviewer_accounts(&st, &project, &own, 1, &[]).unwrap()[0].id.clone();
+    weekly_left(&st, &codex, 4.);
+    assert_eq!((pick(&own), auto()), (codex.id.clone(), codex.id.clone()));
+    weekly_left(&st, &codex, 0.);
+    assert_eq!((pick(&own), auto()), (claude.id.clone(), claude.id.clone()));
 }

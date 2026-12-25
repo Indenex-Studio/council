@@ -280,7 +280,10 @@ pub(super) fn select(
     // The fallback of a blocked correction (dispatch::set_routing_fallback) or a blocked new worker
     // or review (delegate_or_default): route on the account's defaults, as a reviewer launch
     // without task facts does. Policies and pins still apply.
+    // What makes it a review stays: the reviewer's own defaults and rules are the user's.
     let fallback = facts["routing_fallback"] == true;
+    let review = facts["review_of"].is_string()
+        || matches!(facts["task_kind"].as_str(), Some("review" | "code_review"));
     if fallback {
         if let Some(f) = facts.as_object_mut() {
             for k in ["task_kind", "risk", "complexity", "context_tokens"] {
@@ -288,8 +291,6 @@ pub(super) fn select(
             }
         }
     }
-    let review = facts["review_of"].is_string()
-        || matches!(facts["task_kind"].as_str(), Some("review" | "code_review"));
     let role = if review {
         "reviewer"
     } else {
@@ -379,9 +380,10 @@ pub(super) fn select(
             "Claude web sessions cannot enforce model, effort, speed or routing policy"
         );
     }
-    if let (true, "require", Some(author)) = (fallback, input["cross_provider_review"].as_str().unwrap_or_default(), facts["review_of"].as_str()) {
+    if fallback && review && input["cross_provider_review"] == "require" {
+        let author = facts["review_of"].as_str().map(|id| store.thread(id)).transpose()?;
         ensure!(
-            store.thread(author)?.backend != provider,
+            author.is_some_and(|t| t.backend != provider),
             "Routing blocked: the review policy requires another provider than the author's"
         );
     }
@@ -556,9 +558,10 @@ pub fn delegate_or_default(
         .accounts()?
         .into_iter()
         .filter(|a| a.id != picked.id && !crate::chats::nearly_out(st, &a.id))
-        // Claude on the web can't do read-only work.
-        .filter(|a| a.kind != BackendKind::Claude || args["cloud"] != true || args["permission_profile"] != "read_only")
-        .filter(|a| !critical || author.as_deref() != Some(a.id.as_str()))
+        // Claude on the web can't do read-only work, except a review that isn't critical.
+        .filter(|a| a.kind != BackendKind::Claude || args["cloud"] != true || args["permission_profile"] != "read_only" || (target.is_some() && !critical))
+        // The author's own account only when the picked one has nothing left at all.
+        .filter(|a| author.as_deref() != Some(a.id.as_str()) || (!critical && crate::chats::exhausted(st, &picked.id)))
         .collect();
     others.sort_by_key(|a| (author.as_deref() == Some(a.id.as_str()), a.kind != picked.kind));
     for other in others {
@@ -572,6 +575,10 @@ pub fn delegate_or_default(
             }
         }
         alt["account"] = json!(other.id);
+        // A web session can't enforce a routed model, so its review runs on the defaults.
+        if target.is_some() && args["cloud"] == true && other.kind == BackendKind::Claude {
+            opts["task"]["routing_fallback"] = json!(true);
+        }
         // A choice it can't honor (a model of the other provider, a policy) keeps the first pick.
         if let Ok(a) = delegate_blocked(st, project, &alt, &mut opts) {
             if a.id == other.id {
@@ -612,13 +619,27 @@ fn delegate_blocked(
         return Err(blocked);
     }
     let named = ["backend", "provider", "account"].iter().any(|k| args.get(*k).is_some());
-    if let (Some(t), false) = (&target, named) {
-        let picked = crate::projects::autopilot::reviewer_accounts(st, project, t, 1, &[])?;
-        plain["account"] = json!(picked[0].id);
-    }
     let mut defaults = options.clone();
     defaults["task"]["routing_fallback"] = json!(true);
-    let account = delegate(st, project, &plain, &defaults)?;
+    let account = match &target {
+        Some(t) if !named => {
+            // The best reviewer first. One that a policy rules out gives way to the next.
+            let (mut tried, mut refused) = (vec![], None);
+            loop {
+                let next = match crate::projects::autopilot::reviewer_accounts(st, project, t, 1, &tried) {
+                    Ok(mut picked) => picked.remove(0),
+                    Err(none) => return Err(refused.unwrap_or(none)),
+                };
+                plain["account"] = json!(next.id);
+                match delegate(st, project, &plain, &defaults) {
+                    Ok(a) => break a,
+                    Err(e) => refused = refused.or(Some(e)),
+                }
+                tried.push(next.id);
+            }
+        }
+        _ => delegate(st, project, &plain, &defaults)?,
+    };
     *options = defaults;
     Ok(account)
 }
@@ -780,8 +801,11 @@ fn delegate_once(
         request["author_provider"] = json!(t.backend);
     }
     // Claude on the web can't review (its turns have no end to read a verdict from), so the
-    // project's web setting doesn't apply to an assigned review.
-    let assigned = args["review_of"].is_string() || options["task"]["review_of"].is_string();
+    // project's web setting doesn't apply to an assigned review, nor to other read-only work
+    // that is here for lack of Codex usage.
+    let off_web = args["review_of"].is_string()
+        || options["task"]["review_of"].is_string()
+        || crate::projects::placement::read_only_here(st, args);
     let mut accounts = vec![];
     let mut models = vec![];
     let mut usage = vec![];
@@ -841,7 +865,7 @@ fn delegate_once(
                     task[k] = v.clone();
                 }
             }
-            let cloud = args["cloud"].as_bool().unwrap_or(if provider=="claude" { project.worker_tools.claude_cloud_default && !assigned } else { project.worker_tools.cloud_default });
+            let cloud = args["cloud"].as_bool().unwrap_or(if provider=="claude" { project.worker_tools.claude_cloud_default && !off_web } else { project.worker_tools.cloud_default });
             for k in ["complexity", "context_tokens"] {
                 if let Some(v) = args.get(k) {
                     task[k] = v.clone();

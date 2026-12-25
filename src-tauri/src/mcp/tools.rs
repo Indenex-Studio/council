@@ -450,7 +450,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let (mut cloud, mut placement) = match requested {
                     Some(true) => (true, "cloud: requested".to_string()),
                     Some(false) if !overruled => (false, "local: requested".to_string()),
-                    None if account.kind.as_str() == "claude" && project.worker_tools.claude_cloud_default && !web_graphics && !args["review_of"].is_string() && !(profile == "read_only" && st.settings().cloud_first && projects::placement::codex_nearly_out(st)) => (true, "cloud: project setting".into()),
+                    None if account.kind.as_str() == "claude" && project.worker_tools.claude_cloud_default && !web_graphics && !args["review_of"].is_string() && !projects::placement::read_only_here(st, args) => (true, "cloud: project setting".into()),
                     None if account.kind.as_str() == "codex" && project.worker_tools.cloud_default => (true, "cloud: project setting".into()),
                     _ => match projects::placement::choose(st, &project, args, &task, &account)? {
                         projects::placement::Placement::Cloud(a, note) => {
@@ -519,9 +519,11 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 }
                 let task_text = match (&review_head, &local_review) {
                     (Some(head), _) => format!("{}\n\nReview exactly commit {head} and name it in your COUNCIL_VERDICT line.", s(args, "task")?),
-                    (_, Some((id, head))) => format!("{}\n\nYour folder is a checkout of the reviewed branch. Review exactly commit {head}, then call record_review with id \"{id}\" and expected_sha \"{head}\".{}", s(args, "task")?, if st.settings().cloud_first { format!(" {}", projects::autopilot::NO_LOCAL_BUILDS) } else { String::new() }),
+                    (_, Some((id, head))) => format!("{}\n\nYour folder is a checkout of the reviewed branch. Review exactly commit {head}, then call record_review with id \"{id}\" and expected_sha \"{head}\".", s(args, "task")?),
                     _ => s(args, "task")?.to_string(),
                 };
+                let low = placement.strip_prefix("local: ").is_some_and(|why| why.starts_with(projects::placement::LOW_USAGE));
+                let task_text = if low { format!("{task_text}\n\n{}", projects::autopilot::NO_LOCAL_BUILDS) } else { task_text };
                 let before: Vec<String> = st.store.threads(Some(&g.project_id))?.into_iter().map(|t| t.id).collect();
                 if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
                     bail!("Claude cloud starts only from the configured base");

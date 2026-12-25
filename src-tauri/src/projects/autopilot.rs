@@ -1070,6 +1070,7 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                 },
                 other => other,
             };
+            let light = matches!(&cloud_accounts, Err(why) if why == OUT_OF_CODEX);
             let (accounts, cloud) = match cloud_accounts {
                 Ok(a) => (a, true),
                 Err(why) => {
@@ -1120,7 +1121,7 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                     release(st, &t.id, &head, &action);
                     return Ok(());
                 }
-                match start_reviewer(st, sink, &project, t, &head, &account, cloud).await {
+                match start_reviewer(st, sink, &project, t, &head, &account, cloud, light).await {
                     Ok(reviewer) => {
                         set_detail(st, &t.id, &head, &action, &reviewer.id);
                         complete(st, &t.id, &head, &action);
@@ -1576,9 +1577,13 @@ pub(crate) fn reviewer_accounts(st: &AppState, project: &crate::store::Project, 
     let require = crate::orchestration::dispatch::review_mode(&st.store, author)? == "require";
     let critical = crate::orchestration::dispatch::critical(&st.store, author)?;
     let author_account = author.account_id.clone().unwrap_or_default();
-    // An account that is nearly out would stop mid-review: only when no other can do it.
+    // An account that is nearly out may stop mid-review: only when no other but the author's can do
+    // it. One with nothing left can't review at all.
     let pick = |limited: &[String]| pick_reviewers(&accounts, limited, project.reviewer_account_id.as_deref(), &author.backend, &author_account, require, critical, count, used);
-    pick(&low).or_else(|_| pick(&limited))
+    match pick(&low) {
+        Ok(picked) if picked.iter().all(|a| a.id != author_account) => Ok(picked),
+        _ => pick(&limited),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1606,7 +1611,7 @@ pub(crate) fn pick_reviewers(accounts: &[Account], limited: &[String], preferred
     Ok(picked)
 }
 
-async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Project, t: &Thread, head: &str, account: &Account, cloud: bool) -> Result<Thread> {
+pub(crate) async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store::Project, t: &Thread, head: &str, account: &Account, cloud: bool, light: bool) -> Result<Thread> {
     if cloud {
         return start_cloud_reviewer(st, sink, t, head, account).await;
     }
@@ -1629,8 +1634,7 @@ async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store:
          For a failure, state exactly what must change.",
         number = t.number, title = t.title, id = t.id, task = t.task,
     );
-    // It would build in the cloud if Codex had usage left: that is no reason to build here.
-    let light = st.settings().cloud_first && t.cloud && super::overflow::codex_nearly_out(st).unwrap_or(false);
+    // Local only for lack of usage: that is no reason to build here.
     let task = if light { format!("{task}\n\n{NO_LOCAL_BUILDS}") } else { task };
     let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
     let mut facts = json!({"task_kind":"review","review_of":t.id});
@@ -1689,8 +1693,14 @@ pub(crate) fn correction_route(st: &AppState, t: &Thread) -> Result<()> {
 /// Why a review runs on this computer when only usage keeps it out of the cloud.
 const OUT_OF_CODEX: &str = "Codex has almost none of its usage left, and a Claude web session can't take this review";
 
-/// Added to a review that is on this computer only for lack of Codex usage.
-pub(crate) const NO_LOCAL_BUILDS: &str = "This review runs on the user's computer only because Codex is out of usage. Don't build or test here, with `verify` or otherwise: read the code, and name in your summary the checks nobody has run.";
+/// Ends the task of anything that is on this computer only for lack of Codex usage. `verify` refuses
+/// a thread whose task has it ([`builds_held`]).
+pub(crate) const NO_LOCAL_BUILDS: &str = "Whatever this task says about building or testing: this runs on the user's computer only because Codex is out of usage, so don't build or test here. Read the code, and name in your summary the checks nobody has run.";
+
+/// Whether this thread must not build or test on this computer.
+pub(crate) fn builds_held(t: &Thread) -> bool {
+    !t.cloud && t.task.contains(NO_LOCAL_BUILDS)
+}
 
 /// Claude accounts that can review on the web for `count` cloud reviewers: with usage left, never the
 /// author's when another exists, and not for critical work, which keeps its routing.
@@ -1734,7 +1744,10 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
     let limited: Vec<String> = crate::chats::limits(st).into_iter().filter(|l| l.limited).map(|l| l.account_id).collect();
     let codex: Vec<Account> = st.store.accounts().map_err(|e| format!("{e:#}"))?.into_iter().filter(|a| a.kind == crate::backends::BackendKind::Codex).collect();
     if codex.is_empty() || codex.iter().all(|a| crate::chats::nearly_out(st, &a.id)) {
-        if let Ok(accounts) = web() {
+        // The author's own account only once no Codex account has anything left.
+        let own = |a: &Account| Some(a.id.as_str()) == author.account_id.as_deref();
+        let spent = codex.iter().all(|a| crate::chats::exhausted(st, &a.id));
+        if let Some(accounts) = web().ok().filter(|picked| spent || !picked.iter().any(own)) {
             return Ok(accounts);
         }
     }

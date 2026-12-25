@@ -40,6 +40,9 @@ pub fn web_graphics(st: &AppState, project: &Project, args: &Value) -> bool {
     args["visual"] == true && args["cloud"] != true && project.worker_tools.claude_cloud_default && st.settings().cloud_first
 }
 
+/// Starts the reason for work that would be on Codex if it had usage left.
+pub const LOW_USAGE: &str = "Codex has almost none of its usage left";
+
 pub enum Placement {
     /// Run it in the cloud on this account: a Codex cloud task, or a Claude web session when Codex
     /// is out of usage. The note says what was dropped or changed
@@ -108,6 +111,12 @@ pub(crate) fn codex_nearly_out(st: &AppState) -> bool {
     overflow::codex_nearly_out(st).unwrap_or(false)
 }
 
+/// Read-only work that came to Claude for lack of Codex usage. A web session can't do it, so the
+/// project's "Claude workers run on the web" setting doesn't apply to it.
+pub(crate) fn read_only_here(st: &AppState, args: &Value) -> bool {
+    args["permission_profile"] == "read_only" && st.settings().cloud_first && codex_nearly_out(st)
+}
+
 /// Whether a Claude web session can take this work: it writes on its own branch, and nothing about
 /// it (a policy or task hint) needs what the web session can't enforce.
 fn claude_web_takes(st: &AppState, project: &Project, args: &Value, task: &Value, account: &Account) -> bool {
@@ -163,14 +172,13 @@ fn decide(st: &AppState, project: &Project, args: &Value, task: &Value, delegate
     // Usage is a reason to change provider, not to wait: when Codex is out or nearly out and
     // routing picked a Claude account that isn't, the work goes there.
     if delegated.kind == BackendKind::Claude && args["visual"] != true && overflow::codex_nearly_out(st)? && !crate::chats::nearly_out(st, &delegated.id) {
-        const WHY: &str = "Codex has almost none of its usage left";
         // A web session has no reply Council can read: only a review comes back (as a commit).
         let review = args["review_of"].is_string();
         if (!review && args["permission_profile"] == "read_only") || (review && !claude_web_takes(st, project, args, task, delegated)) {
-            return local(&format!("{WHY} and Claude on the web can't take it, so {} does it here, read-only", delegated.name));
+            return local(&format!("{LOW_USAGE} and Claude on the web can't take it, so {} does it here, read-only", delegated.name));
         }
         if claude_web_takes(st, project, args, task, delegated) {
-            notes.push(format!("{WHY}, so it runs on {} on the web instead", delegated.name));
+            notes.push(format!("{LOW_USAGE}, so it runs on {} on the web instead", delegated.name));
             return Ok(Placement::Cloud(delegated.clone(), Some(notes.join("; "))));
         }
     }
