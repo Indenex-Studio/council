@@ -64,9 +64,29 @@ fn gh_command(st: &AppState, args: &[String]) -> Result<tokio::process::Command>
     Ok(c)
 }
 
+/// The error of a `gh` call that ran out of time.
+pub(crate) const TOO_LONG: &str = "gh took too long";
+
 pub async fn gh(st: &AppState, args: &[String]) -> Result<String> {
+    gh_within(st, args, Duration::from_secs(90)).await
+}
+
+pub(crate) async fn gh_within(st: &AppState, args: &[String], limit: Duration) -> Result<String> {
     let mut c = gh_command(st, args)?;
-    let out = tokio::time::timeout(Duration::from_secs(90), c.output()).await.context("gh took too long")??;
+    // Its own group, so that a `git` it started ends with it when the time is up.
+    c.process_group(0).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let child = c.spawn()?;
+    let group = child.id();
+    let out = match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(out) => out?,
+        Err(e) => {
+            if let Some(id) = group {
+                // SAFETY: a plain signal to the process group created above.
+                unsafe { libc::killpg(id as i32, libc::SIGKILL) };
+            }
+            return Err(e).context(TOO_LONG);
+        }
+    };
     if !out.status.success() {
         bail!("gh {}: {}", args.iter().take(3).cloned().collect::<Vec<_>>().join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }

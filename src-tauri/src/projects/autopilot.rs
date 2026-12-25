@@ -2044,8 +2044,7 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
         Err(e) => {
             // A network failure may pass later: retried on the next passes, a few times. Anything
             // else (a moved head, independence, GitHub off) is a refusal and final.
-            let text = format!("{e:#}").to_lowercase();
-            let transient = ["timed out", "timeout", "connection", "temporarily", "rate limit", "502", "503", "504"].iter().any(|w| text.contains(w));
+            let transient = may_pass(&e);
             let retries = history(st, &r.id)?.into_iter().filter(|c| c.sha == sha && c.action.starts_with("cloud-verdict-retry:")).count();
             if transient && retries < VERDICT_RETRIES {
                 let n = format!("cloud-verdict-retry:{}", retries + 1);
@@ -2157,6 +2156,13 @@ async fn blocked(st: &Arc<AppState>, r: &Thread, t: &Thread, sha: &str, text: &s
         coordinator::note(st, &sink, &r.project_id, format!("[Council] The cloud review by thread {} of thread {} \"{}\" could not run the required checks in its environment, so {} is neither passed nor failed. Don't send the worker a correction for this. Tell the user what the environment is missing, and start another review once it is fixed. The reviewer said: {why}", r.number, t.number, t.title, &sha[..8])).await;
     }
     Ok(())
+}
+
+/// A GitHub failure that may be gone on the next try.
+fn may_pass(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}").to_lowercase();
+    // "gh took too long" is Council's own time limit on `gh` (see `github::gh`).
+    ["timed out", "timeout", "took too long", "connection", "temporarily", "rate limit", "502", "503", "504"].iter().any(|w| text.contains(w))
 }
 
 /// Network failures a cloud verdict is retried through before it counts as refused.
@@ -2344,6 +2350,14 @@ mod tests {
         assert!(matches!(decide(&f), Step::Escalate { .. }));
         f.verdicts = vec![v("h1", false, "r2", "a2")];
         assert!(matches!(decide(&f), Step::Correct { .. }));
+    }
+
+    #[test]
+    fn a_slow_github_call_does_not_refuse_a_verdict_for_good() {
+        // As `github::gh` reports its own time limit.
+        let slow = anyhow::anyhow!("deadline has elapsed").context("gh took too long");
+        assert!(may_pass(&slow));
+        assert!(!may_pass(&anyhow::anyhow!("the reviewed commit is no longer the head")));
     }
 
     #[test]
