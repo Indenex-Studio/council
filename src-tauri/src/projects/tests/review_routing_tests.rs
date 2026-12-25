@@ -141,11 +141,11 @@ async fn a_review_moves_to_claude_on_the_web_when_codex_is_nearly_out() {
         assert!(verdicts(&st, &t).is_empty());
         assert_eq!(st.store.thread(&r.id).unwrap().status, "cloud_pending");
 
-        commit(&d, &branch, &"3".repeat(40), &format!("Review\n\nRead it all.\n\n{}\nCOUNCIL_VERDICT: PASS {head}", claude_cloud::done_line(&r, 0)));
+        commit(&d, &branch, &"3".repeat(40), &format!("Review\n\nRead it all.\n\n{}\nCOUNCIL_VERDICT: PASS {head}\n\nCo-Authored-By: Claude <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_x", claude_cloud::done_line(&r, 0)));
         autopilot::advance(&st, &st.sink(), &r.id).await;
         assert_eq!(verdicts(&st, &t), [("passed".to_string(), r.id.clone())]);
         assert_eq!(st.store.thread(&r.id).unwrap().status, "done");
-        assert!(texts(&st, &r.id).iter().any(|x| x.contains("Read it all.") && !x.contains("Council-Done")));
+        assert!(texts(&st, &r.id).iter().any(|x| x.contains("Read it all.") && !x.contains("Council-Done") && !x.contains("Claude-Session")));
         review_gate(&st, &t).await.unwrap();
     }
 }
