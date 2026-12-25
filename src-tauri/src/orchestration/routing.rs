@@ -371,7 +371,7 @@ pub(super) fn select(
         // effort and speed pins need enforcement by the web session itself.
         ensure!(
             !enabled
-                && !review
+                && (!review || fallback)
                 && explicit.is_none()
                 && s.claude_model.is_empty()
                 && input["speed"] == "standard"

@@ -484,7 +484,7 @@ pub(super) const UNSENT_LAUNCH: &str = "
     kind='worker' AND generation=0 AND session_id IS NULL AND error IS NULL
     AND (visual=0 OR backend='codex') AND cloud_monitor IS NULL
     AND (backend='codex' OR (backend='claude' AND started_at IS NULL))
-    AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review')))
+    AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND created_by IN ('autopilot','cloud-review')))
     AND length(trim(branch))>0 AND length(trim(base))>0
     AND length(trim(account_id))>0 AND length(trim(reserved_repo))>0
     AND NOT EXISTS (SELECT 1 FROM events e WHERE e.owner_kind='thread' AND e.owner_id=threads.id)
@@ -1057,7 +1057,7 @@ impl Store {
         let n = c.execute(
             "UPDATE threads SET cloud_phase='sent'
              WHERE id=?1 AND cloud=1 AND status='starting' AND cloud_phase='configured'
-               AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND backend='codex' AND created_by IN ('autopilot','cloud-review')))
+               AND (profile IN ('edit_in_worktree','edit_and_push') OR (profile='read_only' AND created_by IN ('autopilot','cloud-review')))
                AND started_at IS NOT NULL AND session_id IS NULL AND length(trim(branch))>0
                AND length(trim(base))>0 AND length(trim(account_id))>0 AND length(reserved_repo)>0
                AND (backend='codex' OR (backend='claude' AND cloud_env IS NOT NULL))
@@ -1143,7 +1143,7 @@ impl Store {
             let valid: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM threads t
                  WHERE t.id=?1 AND t.generation=?6 AND t.cloud=1 AND t.cloud_phase='sent' AND t.backend=?2 AND t.session_id IS ?3
-                   AND (t.profile IN ('edit_in_worktree','edit_and_push') OR (t.profile='read_only' AND t.backend='codex' AND t.created_by IN ('autopilot','cloud-review')))
+                   AND (t.profile IN ('edit_in_worktree','edit_and_push') OR (t.profile='read_only' AND t.created_by IN ('autopilot','cloud-review')))
                    AND ((?5 AND t.session_id IS NULL) OR (NOT ?5 AND length(trim(t.session_id))>0))
                    AND length(trim(t.account_id))>0 AND t.started_at IS NOT NULL
                    AND length(trim(t.branch))>0 AND length(trim(t.base))>0 AND length(t.reserved_repo)>0

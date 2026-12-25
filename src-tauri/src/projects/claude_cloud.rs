@@ -121,8 +121,22 @@ pub fn done_line(t: &Thread, turn: i64) -> String {
     }
 }
 
+/// How a reviewer hands in its report. It has no other way back to Council: see [`report`].
+fn review_rule(t: &Thread, turn: i64) -> String {
+    let branch = t.branch.as_deref().unwrap_or_default();
+    format!(
+        "Your reply doesn't reach Council, so hand in the review as one empty commit on your own branch: `git checkout -B {branch} origin/{base}`, `git commit --allow-empty -F <file>`, `git push origin {branch}` (add another empty commit if you already pushed one; never force). Change no files and push nowhere else. The message starts with a subject line and your summary, which everyone who can see the repository can read, so quote no secrets. It ends with exactly these two lines: `{}` and then your `{} PASS|FAIL|BLOCKED <full commit SHA>` line. Push only when the review is finished.",
+        done_line(t, turn),
+        cloud::VERDICT_PREFIX,
+        base = t.base.as_deref().unwrap_or("main"),
+    )
+}
+
 /// What the brief asks of the session about finishing.
 fn finish_rule(t: &Thread) -> String {
+    if t.profile == "read_only" {
+        return review_rule(t, 0);
+    }
     format!(
         "Push often to `{}`; Council treats a push as a checkpoint. Only when the whole assignment is finished and pushed, end the last commit message with the line `{}` (or push an empty commit with that line) so Council knows you are done and starts an independent review. Never add that line to a checkpoint.",
         t.branch.as_deref().unwrap_or_default(),
@@ -133,6 +147,9 @@ fn finish_rule(t: &Thread) -> String {
 /// What every later message asks. Only a line with its own number shows that the session finished
 /// this message and not an earlier one.
 fn follow_up_rule(t: &Thread, turn: i64) -> String {
+    if t.profile == "read_only" {
+        return review_rule(t, turn);
+    }
     format!(
         "Council's finish line changes with every message. When everything you were asked is finished and pushed to `{}`, end the last commit message with the line `{}`, or push an empty commit with that line if nothing needed to change. Don't use an earlier `{DONE_TRAILER}` line again.",
         t.branch.as_deref().unwrap_or_default(),
@@ -152,14 +169,31 @@ pub fn finish_mark(message: &str, t: &Thread) -> Option<i64> {
     }).max()
 }
 
-/// The turn that the commit at `head` on GitHub marks as finished for this worker, if any.
-pub async fn finished(st: &AppState, repo: &str, head: &str, t: &Thread) -> Result<Option<i64>> {
+async fn commit_message(st: &AppState, repo: &str, head: &str) -> Result<String> {
     ensure!(sha(head), "Invalid Claude branch head");
     let path = format!("repos/{repo}/commits/{head}");
-    let message = github::gh(st, &["api", &path, "-q", ".commit.message"].map(String::from)).await?;
-    // A number Council never gave out says nothing about a later message.
+    github::gh(st, &["api", &path, "-q", ".commit.message"].map(String::from)).await
+}
+
+/// The turn a commit message marks as finished, if any. A number Council never gave out says
+/// nothing about a later message.
+fn marked_turn(st: &AppState, message: &str, t: &Thread) -> Result<Option<i64>> {
     let (given, _) = web_turns::latest(&st.store, &t.id)?;
-    Ok(finish_mark(&message, t).map(|n| if n > given { 0 } else { n }))
+    Ok(finish_mark(message, t).map(|n| if n > given { 0 } else { n }))
+}
+
+/// The turn that the commit at `head` on GitHub marks as finished for this worker, if any.
+pub async fn finished(st: &AppState, repo: &str, head: &str, t: &Thread) -> Result<Option<i64>> {
+    marked_turn(st, &commit_message(st, repo, head).await?, t)
+}
+
+/// A reviewer's report from the commit at `head`, without its finish trailer, and the turn it
+/// finishes. None while that commit isn't signed with the trailer only this reviewer was given.
+pub async fn report(st: &AppState, repo: &str, head: &str, t: &Thread) -> Result<Option<(i64, String)>> {
+    let message = commit_message(st, repo, head).await?;
+    let Some(turn) = marked_turn(st, &message, t)? else { return Ok(None) };
+    let text = message.lines().filter(|l| !l.trim().starts_with(DONE_TRAILER)).collect::<Vec<_>>().join("\n");
+    Ok(Some((turn, text.trim().to_string())))
 }
 
 fn sha(s: &str) -> bool {
@@ -250,7 +284,7 @@ pub async fn create(
     brief: &str,
 ) -> Result<String> {
     super::cloud::check_profile(&t.profile)?;
-    anyhow::ensure!(t.profile != "read_only", "Read-only Claude cloud work is unsupported: Council can't tell when its turn ends. Use Codex for cloud reviews.");
+    anyhow::ensure!(t.profile != "read_only" || super::autopilot::is_cloud_reviewer(t), "Read-only Claude cloud work is unsupported: Council can't tell when its turn ends. Only reviews can run there.");
     let (repo, base, branch) = target(p, t)?;
     github::enabled(st)?;
     ensure!(
@@ -334,7 +368,7 @@ pub(crate) async fn hold_sends(st: &AppState, thread: &str) -> tokio::sync::Owne
 
 pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Result<()> {
     super::cloud::check_profile(&t.profile)?;
-    anyhow::ensure!(t.profile != "read_only", "Read-only Claude cloud work is unsupported: Council can't tell when its turn ends. Use Codex for cloud reviews.");
+    anyhow::ensure!(t.profile != "read_only" || super::autopilot::is_cloud_reviewer(t), "Read-only Claude cloud work is unsupported: Council can't tell when its turn ends. Only reviews can run there.");
     pinned(&st.store.project(&t.project_id)?, t)?;
     github::enabled(st)?;
     let account = st

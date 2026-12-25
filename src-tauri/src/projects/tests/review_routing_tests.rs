@@ -97,12 +97,135 @@ async fn an_assigned_review_starts_without_confirmed_coverage() {
     }
 }
 
-/// With Codex nearly out, a review moves to Claude by itself, whoever it was asked for, and its
-/// verdict counts for the pinned commit.
+/// Each branch gets its own head on the fake GitHub, and Claude its web sessions.
+fn web(d: &tempfile::TempDir, st: &AppState, head: &str) {
+    fs::create_dir(d.path().join("branches")).unwrap();
+    fs::create_dir(d.path().join("messages")).unwrap();
+    fs::write(d.path().join("branches/codex+work"), head).unwrap();
+    fs::write(d.path().join("comparison"), "ahead").unwrap();
+    st.settings.write().unwrap().claude_path = d.path().join("fake").display().to_string();
+    st.claude_poll_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The web session pushes a commit with this message to `branch`.
+fn commit(d: &tempfile::TempDir, branch: &str, sha: &str, message: &str) {
+    fs::write(d.path().join("messages").join(sha), message).unwrap();
+    fs::write(d.path().join("branches").join(branch.replace('/', "+")), sha).unwrap();
+}
+
+fn verdicts(st: &AppState, t: &Thread) -> Vec<(String, String)> {
+    st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.kind == "review")
+        .map(|i| (i.status.unwrap(), i.data.unwrap()["by_thread"].as_str().unwrap().to_string())).collect()
+}
+
+/// With Codex nearly out, a review moves to a Claude web session by itself, whoever it was asked
+/// for. Only a commit signed with the reviewer's own trailer is its verdict, and it counts for the
+/// commit the review was started on.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_review_moves_to_claude_when_codex_is_nearly_out() {
+async fn a_review_moves_to_claude_on_the_web_when_codex_is_nearly_out() {
+    for extra in [json!({}), json!({"backend":"codex"}), json!({"backend":"claude"})] {
+        let (d, st, t, head) = pushed().await;
+        web(&d, &st, &head);
+        weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+        let (r, row) = spawn(&st, &t, review(&t, extra.clone())).await.unwrap();
+        assert!(r.cloud && r.backend == "claude" && r.created_by == "cloud-review" && r.status == "cloud_pending", "{extra}: {row} {:?}", r.error);
+        assert!(r.task.contains(&head), "{}", r.task);
+        let branch = r.branch.clone().unwrap();
+
+        // Nothing yet, then a commit that isn't signed, then someone else's trailer.
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+        commit(&d, &branch, &"1".repeat(40), &format!("Review\n\nCOUNCIL_VERDICT: PASS {head}"));
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+        commit(&d, &branch, &"2".repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {head}", claude_cloud::done_line(&t, 0)));
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+        assert!(verdicts(&st, &t).is_empty());
+        assert_eq!(st.store.thread(&r.id).unwrap().status, "cloud_pending");
+
+        commit(&d, &branch, &"3".repeat(40), &format!("Review\n\nRead it all.\n\n{}\nCOUNCIL_VERDICT: PASS {head}", claude_cloud::done_line(&r, 0)));
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+        assert_eq!(verdicts(&st, &t), [("passed".to_string(), r.id.clone())]);
+        assert_eq!(st.store.thread(&r.id).unwrap().status, "done");
+        assert!(texts(&st, &r.id).iter().any(|x| x.contains("Read it all.") && !x.contains("Council-Done")));
+        review_gate(&st, &t).await.unwrap();
+    }
+}
+
+/// A verdict on another commit than the one it was started on is never recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_reviewers_verdict_on_another_commit_does_not_count() {
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+    let moved = "4".repeat(40);
+    commit(&d, "codex/work", &moved, "more");
+    commit(&d, r.branch.as_deref().unwrap(), &"5".repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {moved}", claude_cloud::done_line(&r, 0)));
+    autopilot::advance(&st, &st.sink(), &r.id).await;
+    assert!(verdicts(&st, &t).is_empty());
+}
+
+/// One that finishes without a verdict is asked once, answers with that message's own trailer, and
+/// is retired if it never answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_reviewer_without_a_verdict_is_asked_once_then_retired() {
+    for answers in [true, false] {
+        let (d, st, t, head) = pushed().await;
+        web(&d, &st, &head);
+        weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+        let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+        let branch = r.branch.clone().unwrap();
+        commit(&d, &branch, &"6".repeat(40), &format!("Review\n\n{}", claude_cloud::done_line(&r, 0)));
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+        let sent = fs::read_to_string(d.path().join("followups")).unwrap();
+        assert!(sent.contains("haven't given a verdict") && sent.contains(&claude_cloud::done_line(&r, 1)), "{sent}");
+        // It is working on that: nothing more is sent, and it isn't retired.
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+        assert_eq!(st.store.thread(&r.id).unwrap().status, "cloud_pending");
+        let last = if answers { format!("\nCOUNCIL_VERDICT: FAIL {head}") } else { String::new() };
+        commit(&d, &branch, &"7".repeat(40), &format!("Review\n\n{}{last}", claude_cloud::done_line(&r, 1)));
+        autopilot::advance(&st, &st.sink(), &r.id).await;
+        assert_eq!(st.store.thread(&r.id).unwrap().status, "done");
+        assert_eq!(verdicts(&st, &t).len(), answers as usize);
+        assert_eq!(fs::read_to_string(d.path().join("followups")).unwrap(), sent, "asked once");
+    }
+}
+
+/// Council's own review on the web, from start to a finished worker.
+#[tokio::test(flavor = "multi_thread")]
+async fn autopilot_reviews_on_claude_when_codex_is_nearly_out() {
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+    st.settings.write().unwrap().autonomous_handoffs = true;
+    autopilot::sync_enabled(&st);
+    std::thread::sleep(Duration::from_millis(2));
+    let monitor = crate::store::CloudMonitor { state: "completed".into(), since: crate::store::now_ms(), last_event: Some(crate::store::now_ms()), ..Default::default() };
+    st.store.conn().execute("UPDATE threads SET started_at=?2, cloud_monitor=?3 WHERE id=?1",
+        rusqlite::params![t.id, crate::store::now_ms(), serde_json::to_string(&monitor).unwrap()]).unwrap();
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let of = || st.store.threads(Some(&t.project_id)).unwrap().into_iter().filter(|r| autopilot::is_reviewer(r)).collect::<Vec<_>>();
+    let rs = of();
+    assert_eq!(rs.len(), 1, "{:?}", autopilot::history(&st, &t.id));
+    let r = &rs[0];
+    assert!(r.cloud && r.backend == "claude" && r.status == "cloud_pending", "{r:?}");
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    assert_eq!(of().len(), 1);
+    commit(&d, r.branch.as_deref().unwrap(), &"8".repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {head}", claude_cloud::done_line(r, 0)));
+    autopilot::advance(&st, &st.sink(), &r.id).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while [&r.id, &t.id].iter().any(|id| st.store.thread(id).unwrap().status != "done") {
+        assert!(std::time::Instant::now() < deadline, "{:?}", autopilot::history(&st, &t.id));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Without a web session to take it, the review runs here, read-only, and its verdict counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_the_web_cannot_take_runs_here_on_claude() {
     for extra in [json!({}), json!({"backend":"codex"}), json!({"backend":"claude"})] {
         let (_d, st, t, head) = pushed().await;
+        // A model set for every Claude worker can't be honored on the web.
+        st.settings.write().unwrap().claude_model = "opus".into();
         weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
         let (r, row) = spawn(&st, &t, review(&t, extra.clone())).await.unwrap();
         assert!(!r.cloud && r.backend == "claude" && r.profile == "read_only", "{extra}: {row}");
@@ -169,6 +292,7 @@ async fn critical_work_models_and_policies_stay_blocked() {
     policy(json!({"denied":["fixture"]}));
     let e = spawn(&st, &t, review(&t, json!({}))).await.unwrap_err();
     assert!(format!("{e:#}").contains("Routing blocked"), "{e:#}");
+    st.settings.write().unwrap().claude_model = "opus".into();
     // Codex wrote it, so only Claude may review it.
     policy(json!({"cross_provider_review":"require"}));
     let e = spawn(&st, &t, review(&t, json!({"backend":"codex"}))).await.unwrap_err();
@@ -178,8 +302,8 @@ async fn critical_work_models_and_policies_stay_blocked() {
     stop_and_wait(&st, &r.id).await;
 }
 
-/// Council's own reviews move the same way: in the cloud on Codex while it has usage, else on
-/// Claude, and back in the Codex queue when no account has any left.
+/// Council's own reviews move the same way: on Codex while it has usage, else on Claude's web, here
+/// when the web can't take them, and back in the Codex queue when no account has any left.
 #[tokio::test(flavor = "multi_thread")]
 async fn autopilots_reviews_move_to_claude_when_codex_is_nearly_out() {
     let (_d, st, t, _head) = pushed().await;
@@ -188,6 +312,8 @@ async fn autopilots_reviews_move_to_claude_when_codex_is_nearly_out() {
     let cloud = || autopilot::cloud_reviewer_accounts(&st, &project, &t, 1, &[]);
     assert_eq!(cloud().unwrap()[0].id, codex.id);
     weekly_left(&st, &codex, 1.);
+    assert_eq!(cloud().unwrap()[0].id, claude.id);
+    st.settings.write().unwrap().claude_model = "opus".into();
     assert!(cloud().unwrap_err().contains("almost none of its usage"));
     // Also for work Claude wrote, which would otherwise prefer Codex.
     let mut author = t.clone();

@@ -673,11 +673,12 @@ pub(crate) fn prepare_thread(st:&AppState,n:&NewThread,options:serde_json::Value
     let project = st.store.project(&n.project_id)?;
     let account = st.store.account(&n.account_id)?;
     if n.cloud { cloud::check_profile(&n.profile)?; }
-    if n.cloud && n.profile == "read_only" && account.kind != BackendKind::Codex {
-        bail!("Read-only Claude cloud work is unsupported: Council can't tell when its turn ends to read the verdict. Cloud reviews run on Codex.");
+    let web_review = n.cloud && n.profile == "read_only" && account.kind != BackendKind::Codex;
+    if web_review && !(matches!(n.created_by.as_str(), "autopilot" | "cloud-review") && options["task"]["review_of"].is_string()) {
+        bail!("Read-only Claude cloud work is unsupported: Council can't tell when its turn ends to read the reply. Only a review of a worker (review_of) can run there.");
     }
     if n.cloud && account.kind == BackendKind::Claude {
-        if n.profile != "edit_in_worktree" || n.visual || n.device.is_some() || n.start_from.is_some() || n.model.is_some() {
+        if (n.profile != "edit_in_worktree" && !web_review) || n.visual || n.device.is_some() || n.start_from.is_some() || n.model.is_some() {
             bail!("Claude cloud requires edit_in_worktree, the project base and the web session's model. Omit device, visual work and model overrides.");
         }
         crate::github::enabled(&st)?;
@@ -961,7 +962,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
     let account = st.store.account(thread.account_id.as_deref().context("Missing cloud account")?)?;
     let claude = account.kind == BackendKind::Claude;
     if account.kind.as_str() != thread.backend { bail!("Cloud account changed"); }
-    if claude && (thread.profile != "edit_in_worktree" || thread.model.is_some()
+    if claude && ((thread.profile != "edit_in_worktree" && !autopilot::is_cloud_reviewer(thread)) || thread.model.is_some()
         || crate::chats::exhausted(&st, &account.id)) {
         bail!("Claude cloud profile, model or usage limit prevents launch");
     }
@@ -1717,7 +1718,8 @@ pub(crate) async fn mark_done_if(st: &Arc<AppState>, sink: &Sink, seen: &Thread)
     // Stopping changes its status and monitor, but not its run.
     if workers.contains_key(&seen.id) || t.generation != seen.generation || t.session_id != seen.session_id
         || status::RUNNING.contains(&t.status.as_str()) || message_underway(st, &seen.id)?
-        || (web && !autopilot::web_session_settled(&st.store, &t)?) {
+        // A reviewer writes nothing, so an unfinished one loses nothing.
+        || (web && t.profile != "read_only" && !autopilot::web_session_settled(&st.store, &t)?) {
         return Ok(false);
     }
     finish(st, sink, workers, t).await?;

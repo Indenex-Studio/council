@@ -111,8 +111,14 @@ pub(crate) fn codex_nearly_out(st: &AppState) -> bool {
 /// Whether a Claude web session can take this work: it writes on its own branch, and nothing about
 /// it (a policy or task hint) needs what the web session can't enforce.
 fn claude_web_takes(st: &AppState, project: &Project, args: &Value, task: &Value, account: &Account) -> bool {
-    let options = serde_json::json!({"cloud": true, "task": task});
-    args.get("permission_profile").is_none_or(|p| p == "edit_in_worktree")
+    let mut options = serde_json::json!({"cloud": true, "task": task});
+    let profile = if args["review_of"].is_string() {
+        options["task"]["routing_fallback"] = serde_json::json!(true);
+        "read_only"
+    } else {
+        "edit_in_worktree"
+    };
+    args.get("permission_profile").map_or(profile == "edit_in_worktree", |p| p == profile)
         && st.settings().github_enabled
         && crate::orchestration::launch(&st.store, &st.settings(), account, Some(&project.id), None, None, Some(&options)).is_ok()
 }
@@ -158,9 +164,10 @@ fn decide(st: &AppState, project: &Project, args: &Value, task: &Value, delegate
     // routing picked a Claude account that isn't, the work goes there.
     if delegated.kind == BackendKind::Claude && args["visual"] != true && overflow::codex_nearly_out(st)? && !crate::chats::nearly_out(st, &delegated.id) {
         const WHY: &str = "Codex has almost none of its usage left";
-        // Only Codex does read-only work in the cloud, so Claude does it here.
-        if args["review_of"].is_string() || args["permission_profile"] == "read_only" {
-            return local(&format!("{WHY}, and only Codex does reviews and read-only work in the cloud, so {} does it here, read-only", delegated.name));
+        // A web session has no reply Council can read: only a review comes back (as a commit).
+        let review = args["review_of"].is_string();
+        if (!review && args["permission_profile"] == "read_only") || (review && !claude_web_takes(st, project, args, task, delegated)) {
+            return local(&format!("{WHY} and Claude on the web can't take it, so {} does it here, read-only", delegated.name));
         }
         if claude_web_takes(st, project, args, task, delegated) {
             notes.push(format!("{WHY}, so it runs on {} on the web instead", delegated.name));

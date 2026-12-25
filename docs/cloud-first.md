@@ -63,9 +63,11 @@ worker's thread says so). A model or effort only the first provider has, a routi
 independence rules for reviews still hold, so work they tie to the low account stays on it. When
 every Codex account is that low and a Claude account isn't:
    - ordinary work runs as a **Claude web session**, so it stays in the cloud;
-   - **reviews and read-only work run here on Claude**, read-only, because only Codex does them in
-     the cloud. A review of cloud work gets a checkout of the reviewed branch and is told not to
-     build or test on this computer.
+   - **reviews run as Claude web sessions** too (see [Reviews on Claude's web](#reviews-on-claudes-web));
+   - **other read-only work runs here on Claude**, read-only, because Council can't read a web
+     session's reply. So does a review the web can't take (critical work, a Claude model set in
+     Settings, a routing policy). A review of cloud work then gets a checkout of the reviewed
+     branch and is told not to build or test on this computer.
 
 If Claude is low too, the work waits in the Codex queue as before.
 
@@ -92,7 +94,19 @@ once, then replaced or escalated as before. The coordinator's own reviews (`spaw
 Neither cloud CLI can enforce a read-only sandbox remotely, so a cloud reviewer is read-only by
 what Council does with it: Council never reviews, publishes or merges anything from a read-only
 worker's branch, and a push to the reviewed branch makes the verdict stale. Claude Code on the web
-has no reliable end of turn, so read-only Claude cloud work stays unsupported.
+has no reliable end of turn, so read-only Claude cloud work stays unsupported, except reviews.
+
+### Reviews on Claude's web
+
+When every Codex account is out or nearly out of usage, none is set up, or the review policy wants
+another provider than Codex, a review runs as a Claude web session. Council can't read the session's
+reply, so the reviewer hands its report in as one **empty commit on its own branch**: the message
+holds the summary, the reviewer's `Council-Done: <thread id>` trailer and, last, the
+`COUNCIL_VERDICT` line. Council reads that branch at the same pace as other web sessions. Only the
+reviewer's brief has its trailer, so a commit without it is never taken for a verdict, and the
+checks above still apply. The report is visible to everyone who can see the repository, and the
+branch stays on GitHub. A reviewer that finishes without a verdict, or pushes nothing for three
+hours, is asked once, then retired and replaced or escalated.
 
 Work that ran on this computer is reviewed in the cloud too: Council first pushes the exact
 reviewed commit to the worker's own branch on GitHub, through the same checked, isolated push
@@ -106,7 +120,8 @@ A review runs on this computer only when the cloud can't do it, and Council logs
 (`local-review` in the worker's handoff history): cloud first is off, the work is on another
 computer, GitHub writes need your confirmation, the push was refused (the branch on GitHub moved elsewhere), the review policy requires
 a provider other than Codex (`cross_provider_review = "require"`), no Codex account is set up, or
-Codex has almost no usage left and a Claude account has.
+Codex has almost no usage left; the last three only when a Claude web session can't take the review
+and a Claude account has usage.
 
 ## Builds and tests
 

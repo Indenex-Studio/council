@@ -129,8 +129,16 @@ elif a[:2]==['api',f'repos/{canonical}/pulls']:
 elif a[0]=='api':
     assert a[1].startswith((f'repos/{configured}/', f'repos/{canonical}/'))
     if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))
+    elif '/compare/' in a[1] and (root/'branches').is_dir(): print('ahead' if '.status' in a else 1)
     elif '/compare/' in a[1]: print((root/'comparison').read_text())
+    elif '/commits/' in a[1] and (root/'messages'/a[1].split('/')[-1]).exists():
+        print((root/'messages'/a[1].split('/')[-1]).read_text())
     elif '/commits/' in a[1]: print((root/'message').read_text() if (root/'message').exists() else 'checkpoint')
+    # With "branches" (branch name, "/" as "+"), each branch has its own head instead of one for all.
+    elif (root/'branches').is_dir():
+        branch = a[1].split('/branches/')[1].replace('%2F','/').replace('/','+')
+        if not (root/'branches'/branch).exists(): sys.exit('Branch not found')
+        print((root/'branches'/branch).read_text())
     elif (root/'head').exists():
         print((root/'head').read_text())
         # A push that lands right after this read.
