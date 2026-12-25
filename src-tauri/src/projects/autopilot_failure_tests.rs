@@ -1124,7 +1124,8 @@ async fn repeated_failures_escalate_once_and_keep_dependents_held() {
 /// saw the half-done fix as uncommitted work and asked it to commit, mid-turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pass_with_an_outdated_worker_ignores_its_unfinished_turn() {
-    let mut r = rig(1, 1);
+    // A free slot: without one, the commit request is withdrawn anyway.
+    let mut r = rig(3, 1);
     let a = r.spawn("Parser", "Implement the parser.", &[]).await;
     let seen = until("the first turn to end", LIMIT, || Some(r.st().store.thread(&a).unwrap()).filter(|t| t.status == "idle")).await;
     until("its review", LIMIT, || (!r.reviewers_of(&a).is_empty()).then_some(())).await;
