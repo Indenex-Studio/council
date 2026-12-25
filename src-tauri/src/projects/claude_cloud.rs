@@ -31,6 +31,9 @@ fn launcher_key(account: &Account, repo: &str) -> String {
     format!("{:x}", key.finalize())
 }
 
+/// A large repository takes minutes to download, even at depth 1.
+const CLONE_LIMIT: Duration = Duration::from_secs(300);
+
 /// Trust belongs to a path. Serialize only the local launch, across processes,
 /// leaving each web session independent after its launcher exits.
 struct LaunchSlot {
@@ -58,7 +61,7 @@ impl LaunchSlot {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&slot)?;
-        tokio::time::timeout(Duration::from_secs(180), async {
+        tokio::time::timeout(Duration::from_secs(900), async {
             loop {
                 // SAFETY: the directory descriptor remains open for the lifetime of the slot.
                 if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -276,6 +279,23 @@ fn clean(dir: &Path, repo: &str, base: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
+/// A fresh checkout of the base on GitHub to launch from, and its commit. Only reads GitHub.
+async fn checkout(st: &AppState, slot: &LaunchSlot, repo: &str, base: &str, branch: &str) -> Result<(tempfile::TempDir, String)> {
+    let dir = slot.fresh()?;
+    let path = dir.path().to_str().context("Invalid launcher path")?;
+    let clone = ["repo", "clone", repo, path, "--", "--depth", "1", "--single-branch", "--branch", base].map(String::from);
+    github::gh_within(st, &clone, CLONE_LIMIT).await?;
+    let expected = github::branch_head(st, repo, base)
+        .await?
+        .filter(|v| sha(v))
+        .context("Missing GitHub base commit")?;
+    ensure!(
+        github::branch_head(st, repo, branch).await?.is_none(),
+        "Claude worker branch already exists on GitHub"
+    );
+    Ok((dir, expected))
+}
+
 pub async fn create(
     st: &AppState,
     p: &Project,
@@ -294,33 +314,12 @@ pub async fn create(
     st.store.check_branch_owner(p, &t.id, branch)?;
     let program = crate::setup::find_cli(BackendKind::Claude, &st.settings(), &st.paths.home)?;
     let slot = LaunchSlot::acquire(&st.paths.data, account, repo).await?;
-    let dir = slot.fresh()?;
+    // Nothing has been asked of Claude yet, so a slow GitHub is worth a second try.
+    let (dir, expected) = match checkout(st, &slot, repo, base, branch).await {
+        Err(e) if format!("{e:#}").contains(github::TOO_LONG) => checkout(st, &slot, repo, base, branch).await?,
+        done => done?,
+    };
     let cwd = dir.path();
-    github::gh(
-        st,
-        &[
-            "repo",
-            "clone",
-            repo,
-            cwd.to_str().context("Invalid launcher path")?,
-            "--",
-            "--depth",
-            "1",
-            "--single-branch",
-            "--branch",
-            base,
-        ]
-        .map(String::from),
-    )
-    .await?;
-    let expected = github::branch_head(st, repo, base)
-        .await?
-        .filter(|v| sha(v))
-        .context("Missing GitHub base commit")?;
-    ensure!(
-        github::branch_head(st, repo, branch).await?.is_none(),
-        "Claude worker branch already exists on GitHub"
-    );
     git::valid_branch(cwd, branch)?;
     clean(cwd, repo, base, &expected)?;
     // The launcher path is fixed per account and repo, so accept its trust and

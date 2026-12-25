@@ -53,6 +53,11 @@ elif a[:2]==['exec','--cloud']:
     with (root/'launches').open('a') as log: print('cloud-thread-1',file=log)
     print(json.dumps(dict(type='thread.started',thread_id='cloud-thread-1',model=model)))
     print('{"type":"turn.completed","usage":{}}')
+elif a[:2]==['repo','clone'] and (root/'slow-clones').exists() and int((root/'slow-clones').read_text()):
+    # A download that runs out of time leaves a partial checkout behind.
+    (root/'slow-clones').write_text(str(int((root/'slow-clones').read_text())-1))
+    (pathlib.Path(a[3])/'partial').write_text('x')
+    sys.exit('gh took too long')
 elif a[:2]==['repo','clone']:
     git('clone','-q',str(root/'repo'),a[3])
     git('-C',a[3],'remote','set-url','origin','https://github.com/org/demo.git')
