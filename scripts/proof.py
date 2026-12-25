@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -61,7 +62,9 @@ ENV COUNCIL_PROOF_IMAGE=1 COUNCIL_PROOF_CLOUD=1 CARGO_BUILD_JOBS=4 CARGO_PROFILE
 """
 TAG = "council-proof:" + hashlib.sha256(IMAGE.encode()).hexdigest()[:12]
 INSIDE = os.environ.get("COUNCIL_PROOF_IMAGE") == "1"
-STATE = Path.home() / ".council-proof"  # the image's home folder: Rust, crates and npm's cache
+# The image's home folder: Rust, crates and npm's cache. In Codex the real home folder is read-only, but the one
+# that holds the checkout isn't. It must not be in the checkout, except where git ignores it.
+STATE = ROOT.parent / ".council-proof" if os.access(ROOT.parent, os.W_OK) else ROOT / "src-tauri/target/council-proof"
 RUSTUP = "https://static.rust-lang.org/rustup/dist/{}-unknown-linux-gnu/rustup-init"
 TIMEOUT = 45 * 60
 HEARTBEAT = 60
@@ -378,8 +381,14 @@ def routes(flag):
         # A proxy on this machine's own address is only there for programs that share its network.
         local = any(re.search(r"(//|@|^)(localhost|127\.|\[::1\])", a) for a in addresses)
         shown = ", ".join(re.sub(r"^(\w+://)?.*@", r"\1", a) for a in addresses)  # never a password
+        reach = ["--network", "host"] if local else []
+        for host in [] if local else sorted({re.sub(r"^(\w+://)?(.*@)?", "", a).split("/")[0].rsplit(":", 1)[0] for a in addresses}):
+            try:  # a container doesn't read this machine's /etc/hosts
+                reach += ["--add-host", f"{host}:{socket.gethostbyname(host)}"]
+            except (OSError, UnicodeError):
+                pass  # it may still know the name itself
         ways.append((f"through this machine's proxy ({shown})",
-                     [*(["--network", "host"] if local else []), *(a for k in PROXIES if os.environ.get(k) for a in (flag, k))]))
+                     [*reach, *(a for k in PROXIES if os.environ.get(k) for a in (flag, k))]))
     return ways
 
 
@@ -388,10 +397,15 @@ def build_image():
     if built():
         return
     failed = []
+    STATE.mkdir(parents=True, exist_ok=True)
+    # Docker keeps files in the home folder, which may be read-only. Settings and logins that are there still count.
+    env = {"BUILDX_CONFIG": str(STATE / "buildx"), **os.environ, "BUILDKIT_PROGRESS": "plain"}
+    if not (Path.home() / ".docker").exists():
+        env.setdefault("DOCKER_CONFIG", str(STATE / "docker"))
     for how, options in routes("--build-arg"):
         print(f"Building the Docker image that the proof runs in, connecting {how}. This takes a few minutes.", flush=True)
         done = subprocess.run(["docker", "build", *options, "-t", TAG, "-"], input=IMAGE, text=True,
-                              env={**os.environ, "BUILDKIT_PROGRESS": "plain"},  # Docker's older builder refuses the option for this
+                              env=env,  # plain output by variable: Docker's older builder refuses the option
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if not done.returncode:
             return
@@ -412,9 +426,11 @@ def in_image(*args, name=None):
         folders.add(common)
     mounts = [a for f in sorted(folders) for a in ("-v", f"{f}:{f}")]
     # Rootless Docker numbers users differently. Be whoever owns the checkout as seen from inside.
-    owner = answers(["docker", "run", "--rm", "--network", "none", *mounts, TAG, "stat", "-c", "%u:%g", str(ROOT)])
-    if not owner:
-        cannot("**Council proof: NOT RUN.** Docker can't run a container on this checkout.")
+    asked = subprocess.run(["docker", "run", "--rm", "--network", "none", *mounts, TAG, "stat", "-c", "%u:%g", str(ROOT)],
+                           capture_output=True, text=True)
+    owner = asked.stdout.strip()
+    if asked.returncode or not owner:
+        cannot(f"**Council proof: NOT RUN.** Docker can't run a container on this checkout: {asked.stderr.strip()[-1000:]}")
     env = {"HOME": str(home)}
     if not owner.startswith("0:"):
         users = STATE / "passwd"  # some programs refuse a user without a name
@@ -428,10 +444,19 @@ def in_image(*args, name=None):
         mounts += ["-v", f"{Path(trusted[0]).resolve()}:/run/ca.pem:ro"]
         env |= dict.fromkeys(("SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CARGO_HTTP_CAINFO", "GIT_SSL_CAINFO"), "/run/ca.pem")
     settings = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
-    ways = [options for _, options in routes("-e")]
-    # Without the internet either will do: everything was downloaded by --setup.
-    way = next((w for w in ways if answers(["docker", "run", "--rm", *w, *mounts, *settings, TAG, "curl", "-sSf", "-m", "15", "-o", "/dev/null",
-                                            "https://index.crates.io/config.json"]) is not None), ways[0]) if ways[1:] else ways[0]
+    ways, failed = routes("-e"), []
+    way = ways[0][1]
+    for how, options in ways if ways[1:] else []:
+        tried = subprocess.run(["docker", "run", "--rm", *options, "--user", owner, *mounts, *settings, TAG, "curl", "-sSf", "-m", "15", "-o", "/dev/null",
+                                "https://index.crates.io/config.json"], capture_output=True, text=True)
+        if not tried.returncode:
+            way = options
+            break
+        failed.append(f"  {how}: {tried.stderr.strip()[-300:]}")
+    else:
+        # After --setup that is no problem: everything has been downloaded.
+        if failed:
+            print("The Docker container can't reach crates.io:\n" + "\n".join(failed), flush=True)
     return ["docker", "run", "--rm", "--init", *(["--name", name] if name else []), *way, "--user", owner, *mounts, *settings,
             "-w", str(ROOT), TAG, "python3", "scripts/proof.py", *args]
 
@@ -653,6 +678,8 @@ def main():
     elif args.base == "origin/main":
         # Codex cloud checkouts have no remote. The merger's --landed check still compares with the real main.
         cannot("This checkout has no origin remote. Pass --base with the origin/main commit named in the author's report.")
+    if subprocess.run(["git", "cat-file", "-e", f"{args.base}^{{commit}}"], cwd=ROOT, capture_output=True).returncode:
+        cannot(f"This checkout doesn't have the commit {args.base}. Fetch it first.")
     has_base = subprocess.run(["git", "merge-base", "--is-ancestor", args.base, "HEAD"], cwd=ROOT).returncode == 0
     reason = refuse_reason(os.environ, git("status", "--porcelain"), has_base, args.base)
     if reason:
