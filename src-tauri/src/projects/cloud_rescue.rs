@@ -57,6 +57,8 @@ pub(super) async fn requeue_refused(st: &Arc<AppState>, sink: &Sink) {
             let told = items.iter().enumerate().any(|(n, i)| Some(n) > last_refusal && i.text.starts_with(GAVE_UP));
             if !told {
                 super::note(st, sink, &t.id, &format!("{GAVE_UP} ({refusals} times), so Council stopped retrying it. Resume or restart it when Codex has room."));
+                // Its coordinator waits for this work: without a word it would wait for good.
+                super::coordinator::note(st, sink, &t.project_id, format!("[Council] {GAVE_UP}: thread {} \"{}\" was refused {refusals} times and Council stopped retrying it. Start its work again another way, for example on another account.", t.number, t.title)).await;
             }
             continue;
         }
@@ -72,6 +74,11 @@ pub(super) async fn requeue_refused(st: &Arc<AppState>, sink: &Sink) {
             // (stranded again) so the next pass tries the whole move once more.
             eprintln!("council: could not return refused cloud launch {} to the queue: {e:#}", t.number);
             let _ = st.store.unrequeue_refused_cloud(&t.id, t.error.as_deref());
+            const STUCK: &str = "Council can't put this refused cloud task back in its queue";
+            if !items.iter().any(|i| i.text.starts_with(STUCK)) {
+                super::note(st, sink, &t.id, &format!("{STUCK}: {e:#}"));
+                super::coordinator::note(st, sink, &t.project_id, format!("[Council] {STUCK}: thread {} \"{}\" ({e:#}). If it doesn't start soon, start its work again in a new worker.", t.number, t.title)).await;
+            }
             continue;
         }
         // A fresh launch starts again at generation 0: let the app forget the dead run first.

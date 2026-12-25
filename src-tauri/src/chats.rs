@@ -52,6 +52,22 @@ pub struct AccountLimit {
     pub usage_resets_at: Option<i64>,
     #[serde(default)]
     pub checked_at: Option<i64>,
+    /// When Council learned of the limit (unix ms).
+    #[serde(default)]
+    pub limited_at: Option<i64>,
+}
+
+impl AccountLimit {
+    /// Whether the limit still holds at `now` (unix ms). A dated one ends at its reset. An undated
+    /// one, or one that was hit after the reset it names, ends after an hour. Nothing runs on a held
+    /// account, so the newer reading that would clear it may never come.
+    fn holds(&self, now: i64) -> bool {
+        let Some(at) = self.limited_at.filter(|_| self.limited) else { return self.limited };
+        match self.resets_at.map(|r| r.saturating_mul(1000)).filter(|r| *r > at) {
+            Some(reset) => now < reset,
+            None => now < at + crate::orchestration::UNDATED_HOLD_MS,
+        }
+    }
 }
 
 /// Where events go: the Tauri window in the app, a collector in tests.
@@ -252,7 +268,7 @@ pub(crate) fn set_limit(st: &AppState, app: &Sink, account_id: &str, limited: bo
         None => resets_at.filter(|r| *r > 0),
     };
     let changed = prev.as_ref().map(|x| (x.limited, x.resets_at)) != Some((limited, resets_at));
-    let info = AccountLimit { account_id: account_id.to_string(), limited, resets_at, used_pct: prev.as_ref().and_then(|p| p.used_pct), usage_resets_at: prev.as_ref().and_then(|p| p.usage_resets_at), checked_at: prev.and_then(|p| p.checked_at) };
+    let info = AccountLimit { account_id: account_id.to_string(), limited, resets_at, used_pct: prev.as_ref().and_then(|p| p.used_pct), usage_resets_at: prev.as_ref().and_then(|p| p.usage_resets_at), checked_at: prev.and_then(|p| p.checked_at), limited_at: limited.then(crate::store::now_ms) };
     l.insert(account_id.to_string(), info.clone());
     if changed {
         send(app, "account-limit", info);
@@ -266,12 +282,13 @@ pub(crate) fn set_usage(st: &AppState, app: &Sink, account_id: &str, used_pct: f
     let now = crate::store::now_ms();
     let renewed = used_pct < 100.0 && resets_at.is_some_and(|r| r > now / 1000);
     let mut l = st.limits.lock().unwrap_or_else(|p| p.into_inner());
-    let e = l.entry(account_id.to_string()).or_insert_with(|| AccountLimit { account_id: account_id.to_string(), limited: false, resets_at: None, used_pct: None, usage_resets_at: None, checked_at: None });
+    let e = l.entry(account_id.to_string()).or_insert_with(|| AccountLimit { account_id: account_id.to_string(), limited: false, resets_at: None, used_pct: None, usage_resets_at: None, checked_at: None, limited_at: None });
     // A clock tick, token sample or undated balance cannot establish recovery.
     if renewed && e.limited && e.resets_at.is_some_and(|r| r > 0 && r <= now / 1000)
         && matches!(crate::orchestration::has_exhausted_window(&st.store, account_id), Ok(false)) {
         e.limited = false;
         e.resets_at = None;
+        e.limited_at = None;
     }
     e.used_pct = Some(used_pct);
     e.usage_resets_at = resets_at;
@@ -377,8 +394,25 @@ pub(crate) fn nearly_out(st: &AppState, account_id: &str) -> bool {
     exhausted(st, account_id) || crate::orchestration::nearly_exhausted(&st.store, account_id)
 }
 
+/// What each account's CLI last said about its usage. A limit that is over is dropped here, and the
+/// window is told.
 pub fn limits(st: &AppState) -> Vec<AccountLimit> {
-    st.limits.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect()
+    let now = crate::store::now_ms();
+    let (all, over) = {
+        let mut l = st.limits.lock().unwrap_or_else(|p| p.into_inner());
+        let mut over = vec![];
+        for e in l.values_mut().filter(|e| e.limited && !e.holds(now)) {
+            e.limited = false;
+            e.resets_at = None;
+            e.limited_at = None;
+            over.push(e.clone());
+        }
+        (l.values().cloned().collect(), over)
+    };
+    for info in over {
+        send(&st.sink(), "account-limit", info);
+    }
+    all
 }
 
 // ---- Ask ------------------------------------------------------------------------------------------

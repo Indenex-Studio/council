@@ -17,9 +17,10 @@
 //!   computer: local is a last resort, for work that has no cloud path at all.
 //!
 //! The state is per app (`AppState::cloud_capacity`), never a process-wide static.
-use super::{status, AppState, Thread};
+use super::{status, AppState, Sink, Thread};
 use crate::store::{now_ms, CloudMonitor, Store};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Default for `cloud_task_limit`: running Codex cloud tasks per account.
 pub const DEFAULT_LIMIT: u32 = 12;
@@ -111,6 +112,52 @@ pub fn hold(st: &AppState, t: &Thread) -> Option<String> {
         return None;
     }
     account_hold(st, t.account_id.as_deref()?)
+}
+
+/// Launches of one worker that may fail before the provider is asked, over about five hours.
+const UNSENT_TRIES: u32 = 12;
+
+/// When a worker whose launch never reached the provider may try again, if that is still to come.
+pub fn waits_until(st: &AppState, t: &Thread) -> Option<i64> {
+    let waits = st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner());
+    waits.get(&t.id).map(|(_, until)| *until).filter(|until| *until > now_ms())
+}
+
+/// The worker's launch went through: forget its earlier failures.
+pub(super) fn launched(st: &AppState, id: &str) {
+    st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+}
+
+/// A launch failed with `e`. True when the provider was never asked for anything and the cause can
+/// pass: the worker is back in the cloud queue and starts again after a wait.
+pub(super) async fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &anyhow::Error) -> bool {
+    // A lock file that a killed git left in the launcher checkout goes away too (`prepare_launcher`).
+    if !super::autopilot::may_pass(e) && !format!("{e:#}").contains(".lock': File exists") {
+        return false;
+    }
+    // The thread and its queue entry change together: a queue pass that saw only one of the two
+    // would take the launch for a lost one, and the worker would wait for good.
+    let queue = st.queue_lock.lock().await;
+    let tries = st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).get(&t.id).map_or(0, |(n, _)| *n) + 1;
+    if tries > UNSENT_TRIES || !st.store.requeue_unsent_cloud(t).unwrap_or(false) {
+        st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).remove(&t.id);
+        return false;
+    }
+    let wait = backoff(tries);
+    st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).insert(t.id.clone(), (tries, now_ms() + wait));
+    // Its queue entry follows it. A worker launched directly gets its first one here.
+    if let Err(e) = crate::optimization::admission::never_launched(st, t) {
+        eprintln!("council: could not return cloud launch {} to the queue: {e:#}", t.number);
+    }
+    if !super::queue::stage(st, sink, t).unwrap_or(false) {
+        return true;
+    }
+    drop(queue);
+    super::note(st, sink, &t.id, &format!("This cloud launch failed before anything was sent ({e:#}). It tries again in {} min.", (wait + 59_999) / 60_000));
+    super::worker::emit(sink, &t.id, "status", serde_json::json!({"status":"queued","generation":t.generation,"project_id":t.project_id}));
+    super::status_changed(st, &t.id, "starting", "queued");
+    super::queue::recheck_after(st.clone(), sink.clone(), wait as u64 + 50);
+    true
 }
 
 /// Why this account can't take a new Codex cloud task now (a cooldown after a refusal, or its

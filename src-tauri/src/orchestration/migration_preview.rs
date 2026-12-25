@@ -584,6 +584,7 @@ mod tests {
                 used_pct: None,
                 usage_resets_at: None,
                 checked_at: None,
+                limited_at: None,
             },
         );
     }

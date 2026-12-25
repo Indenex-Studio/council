@@ -587,13 +587,18 @@ async fn hold_note(st: &Arc<AppState>, sink: &Sink, project_id: &str, note: Pend
     }
 }
 
+/// Its last turn was cut off by its account's usage limit, and that limit is over.
+fn limit_over(st: &AppState, t: &Thread) -> bool {
+    t.status == "usage_limit" && t.account_id.as_deref().is_some_and(|a| !crate::chats::exhausted(st, a))
+}
+
 /// Bring the coordinator to its waiting notes: flush them now if it's running and idle; start it
 /// with them if it isn't running, provided the user has used it before (it has a session), the
 /// heartbeat is on, and it isn't at a usage limit.
 pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     if super::is_running(st, &c.id).await {
         if let Ok(t) = st.store.thread(&c.id) {
-            if t.status == "idle" {
+            if t.status == "idle" || limit_over(st, &t) {
                 flush_notes(st, sink, &t).await;
             } else if has_notes(st, &t.project_id) {
                 // Delivered when its turn ends (see on_status). A turn that never ends is reported.
@@ -630,10 +635,11 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
         }
         return;
     }
-    if !(legacy_start || matches!(t.status.as_str(), "idle" | "stopped") || (restart_failed && failed_restarts < FAILED_RESTARTS)) {
+    if !(legacy_start || matches!(t.status.as_str(), "idle" | "stopped") || limit_over(st, &t) || (restart_failed && failed_restarts < FAILED_RESTARTS)) {
         if waiting {
             let why = match t.status.as_str() {
                 "failed" => format!("it failed ({}) and Council already restarted it {FAILED_RESTARTS} times", t.error.as_deref().unwrap_or("no error recorded")),
+                "usage_limit" => "its account is at its usage limit. It takes them once that is over".to_string(),
                 s => format!("it is {s}"),
             };
             blocked(st, sink, &t, &why, false, Some(ESCALATE_AFTER_MS));
@@ -697,7 +703,7 @@ async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
         }
         return;
     };
-    if !st.store.thread(&coordinator.id).is_ok_and(|t| t.generation == coordinator.generation && t.status == "idle") {
+    if !st.store.thread(&coordinator.id).is_ok_and(|t| t.generation == coordinator.generation && (t.status == "idle" || limit_over(st, &t))) {
         return;
     }
     let notes = take_notes(st, &coordinator.project_id);
@@ -870,6 +876,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                     Some(format!("{outcome}: {}", last_said(st, &t.id)))
                 }
                 "failed" => Some(format!("failed: {}", t.error.clone().unwrap_or_else(|| last_said(st, &t.id)))),
+                "usage_limit" if super::autopilot::continues_after_limit(st, &t) => Some("hit its account's usage limit. Council moves it to another account, or continues it once the limit is over. No action needed.".to_string()),
                 "usage_limit" => Some("hit its account's usage limit. Switch it to another account, or wait.".to_string()),
                 "stopped" if was_running => Some("was stopped.".into()),
                 _ => None,
@@ -893,6 +900,11 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                     notify_desktop(st, head, &format!("{}: {}", t.title, t.last_activity.clone().unwrap_or_default()));
                 }
             }
+        }
+        // Nobody else continues its work: it takes this note, like any other, once the limit is over
+        // (see `wake`).
+        "coordinator" if ch.new == "usage_limit" => {
+            hold_plain(st, &t.project_id, "[Council] Your last turn was cut off by your account's usage limit, which is over now. Check where the work stands (list_workers) and continue where you left off.".into());
         }
         "coordinator" if ch.new == "idle" => {
             if was_running {

@@ -27,11 +27,14 @@ pub fn after_event(cur: &str, e: &BackendEvent, interrupting: bool) -> Option<&'
 }
 
 /// Status when the process exits. `stopping` = the user or coordinator asked for it.
-pub fn after_exit(cur: &str, stopping: bool) -> &'static str {
+/// `finished_turn` = it ended a turn before: its work stands, whatever ended the idle process, and
+/// "stopped" would keep that work from its review.
+pub fn after_exit(cur: &str, stopping: bool, finished_turn: bool) -> &'static str {
     if stopping {
         return "stopped";
     }
     match cur {
+        "idle" if finished_turn => "idle",
         "idle" => "stopped",
         "usage_limit" => "usage_limit",
         "done" => "done",
@@ -66,9 +69,11 @@ mod tests {
 
     #[test]
     fn exits() {
-        assert_eq!(after_exit("working", true), "stopped");
-        assert_eq!(after_exit("working", false), "failed");
-        assert_eq!(after_exit("idle", false), "stopped");
-        assert_eq!(after_exit("usage_limit", false), "usage_limit");
+        assert_eq!(after_exit("working", true, true), "stopped");
+        assert_eq!(after_exit("working", false, true), "failed");
+        assert_eq!(after_exit("idle", false, true), "idle", "finished work still gets its review");
+        assert_eq!(after_exit("idle", true, true), "stopped");
+        assert_eq!(after_exit("idle", false, false), "stopped", "it never did anything");
+        assert_eq!(after_exit("usage_limit", false, false), "usage_limit");
     }
 }

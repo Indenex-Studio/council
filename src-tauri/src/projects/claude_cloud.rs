@@ -83,20 +83,23 @@ impl LaunchSlot {
     }
 
     fn fresh(&self) -> Result<tempfile::TempDir> {
-        // Only remove an empty placeholder. Never adopt or clear a stale clone,
-        // symlink, or files left behind by an owner or interrupted launch.
+        // Remove only an empty placeholder. Files here come from a launch that Council's exit cut
+        // off, or from the owner's setup of this folder, and nothing says which. Never adopt or
+        // delete them, but move them aside: left in place they would refuse every later launch of
+        // this account and repository. The lock is held, so no launch is using them.
+        let parent = self.path.parent().context("Missing launcher directory")?;
         if let Err(e) = fs::remove_dir(&self.path) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                anyhow::bail!(
-                    "Inspect the nonempty or unsafe Claude launch path {} manually before retrying",
-                    self.path.display()
-                );
+                let real = fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_dir() && !m.is_symlink());
+                ensure!(real, "Inspect the unsafe Claude launch path {} manually before retrying", self.path.display());
+                let aside = parent.join(format!("leftover-{}", crate::store::now_ms()));
+                ensure!(fs::symlink_metadata(&aside).is_err(), "Cannot move the files left in {} aside", self.path.display());
+                fs::rename(&self.path, &aside)
+                    .with_context(|| format!("Cannot move the files left in {} aside", self.path.display()))?;
+                eprintln!("council: moved what an earlier Claude launch left in {} to {}", self.path.display(), aside.display());
             }
         }
-        Ok(tempfile::Builder::new()
-            .prefix("repo")
-            .rand_bytes(0)
-            .tempdir_in(self.path.parent().context("Missing launcher directory")?)?)
+        Ok(tempfile::Builder::new().prefix("repo").rand_bytes(0).tempdir_in(parent)?)
     }
 }
 
@@ -511,8 +514,18 @@ mod launcher_tests {
         assert_eq!(second.path, path);
         assert!(fs::read_dir(&path).unwrap().next().is_none());
         fs::write(path.join("owner-file"), "keep").unwrap();
+        // Files left behind (a launch cut off by a crash, or the owner's own) are neither adopted
+        // nor deleted, and don't refuse this launch or any later one.
+        let clone = second.fresh().unwrap();
+        assert!(fs::read_dir(&path).unwrap().next().is_none());
+        let aside = fs::read_dir(path.parent().unwrap()).unwrap().flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("leftover-")).unwrap().path();
+        assert_eq!(fs::read_to_string(aside.join("owner-file")).unwrap(), "keep");
+        // A symlink is never followed or moved.
+        drop(clone);
+        std::os::unix::fs::symlink(&aside, &path).unwrap();
         assert!(second.fresh().is_err());
-        assert_eq!(fs::read_to_string(path.join("owner-file")).unwrap(), "keep");
+        assert!(aside.join("owner-file").exists());
     }
 
     #[test]

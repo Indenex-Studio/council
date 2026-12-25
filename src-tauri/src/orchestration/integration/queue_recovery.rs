@@ -924,6 +924,7 @@ async fn busy_coordinator_recovers_a_single_batch_after_restart() {
             used_pct: None,
             usage_resets_at: None,
             checked_at: None,
+            limited_at: None,
         },
     );
     coordinator::wake(&st, &st.sink(), &c).await;

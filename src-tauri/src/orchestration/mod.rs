@@ -15,7 +15,7 @@ pub mod subscription;
 use crate::{backends::BackendKind, settings::Settings, store::Store};
 use anyhow::{bail, ensure, Context, Result};
 pub use routing::{delegate, delegate_or_default, rerouted_from};
-pub(crate) use routing::{exhausted_window, has_exhausted_window, nearly_exhausted};
+pub(crate) use routing::{exhausted_window, has_exhausted_window, nearly_exhausted, UNDATED_HOLD_MS};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 

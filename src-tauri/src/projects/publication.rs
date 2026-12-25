@@ -335,7 +335,11 @@ pub(crate) async fn publish_reviewed(
     }
     .await;
     if let Err(e) = &result {
-        invalidate(st, sink, &approved.review)?;
+        // A GitHub that is slow or away says nothing about the review. It keeps counting for its
+        // commit, and every check above runs again on the next try.
+        if !super::autopilot::may_pass(e) {
+            invalidate(st, sink, &approved.review)?;
+        }
         note(
             st,
             sink,

@@ -244,3 +244,101 @@ async fn finished_cloud_work_that_cant_push_reaches_github_from_its_patch() {
     autopilot::advance(&st, &sink, &t.id).await;
     assert_eq!(git::git(&origin, &["rev-parse", "refs/heads/codex/work"]).unwrap().trim(), pushed);
 }
+
+/// Every start used to wait for a cloud launch's download from GitHub, and a second cloud launch
+/// kept its coordinator waiting too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_cloud_launch_holds_up_no_other_start() {
+    let (d, st, sink, proj) = web_fixture();
+    fs::write(d.path().join("pause"), "repo clone").unwrap();
+    let start = |title: &str, cloud: bool| {
+        let mut req = new(&proj, &st, BackendKind::Claude, title);
+        req.cloud = cloud;
+        start_thread(st.clone(), sink.clone(), req)
+    };
+    let slow = tokio::spawn(start("slow", true));
+    until("the download to start", || d.path().join("waiting").exists()).await;
+    let soon = Duration::from_secs(5);
+    let second = tokio::time::timeout(soon, start("second", true)).await.expect("queued at once").unwrap();
+    assert_eq!(second.status, "queued");
+    drop(tokio::time::timeout(soon, st.queue_lock.lock()).await.expect("the queue is free"));
+    tokio::time::timeout(soon, queue::recheck(&st, &sink)).await.expect("a pass goes by the launch");
+    assert_eq!(st.store.thread(&second.id).unwrap().status, "queued", "one cloud launch at a time");
+    assert!(!slow.is_finished());
+    fs::write(d.path().join("release"), "").unwrap();
+    assert_eq!(slow.await.unwrap().unwrap().status, "cloud_pending");
+    until("the second launch", || st.store.thread(&second.id).unwrap().status == "cloud_pending").await;
+    assert_eq!(fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), 2);
+}
+
+/// GitHub being away for a few minutes used to fail every cloud launch of that time for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloud_launch_that_github_held_up_starts_again_by_itself() {
+    let (d, st, sink, proj) = web_fixture();
+    // The launch tries the download twice each time: two launches fail, the third goes through.
+    fs::write(d.path().join("slow-clones"), "4").unwrap();
+    let mut req = new(&proj, &st, BackendKind::Claude, "later");
+    req.cloud = true;
+    let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+    until("the launch to go through", || st.store.thread(&t.id).unwrap().status == "cloud_pending").await;
+    let waits = texts(&st, &t.id).iter().filter(|x| x.contains("failed before anything was sent")).count();
+    assert_eq!(waits, 2, "{:?}", texts(&st, &t.id));
+    assert_eq!(fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), 1, "one session");
+    assert!(st.cloud_waits.lock().unwrap().is_empty());
+
+    // It gives up in the end, and says so.
+    fs::write(d.path().join("slow-clones"), "1000").unwrap();
+    st.cloud_waits.lock().unwrap().clear();
+    let mut req = new(&proj, &st, BackendKind::Claude, "never");
+    req.cloud = true;
+    let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+    st.cloud_waits.lock().unwrap().insert(t.id.clone(), (12, 0));
+    until("the launch to be given up", || st.store.thread(&t.id).unwrap().status == "failed").await;
+    let error = st.store.thread(&t.id).unwrap().error.unwrap();
+    assert!(error.contains("took too long"), "{error}");
+    assert_eq!(fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), 1);
+}
+
+/// Codex refused a task for the last time: whoever waits for its work is told.
+#[tokio::test]
+async fn a_cloud_task_given_up_after_refusals_is_reported_to_the_coordinator() {
+    let (_d, st, sink, proj) = web_fixture();
+    let (th, _) = new_cloud_worker(&st, &proj, "codex/dm-1-cloud-fix");
+    let seat = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap();
+    st.store.insert_thread(&proj.id, "Coordinator", "coordinate", "claude", &seat.id, None, "read_only", "user", "coordinator", false).unwrap();
+    st.store.set_thread_status(&th.id, "failed", Some(cloud_capacity::REFUSED)).unwrap();
+    for _ in 0..cloud_rescue::MAX_REFUSALS {
+        st.store.add_item(&th.id, "error", "Council", cloud_capacity::REFUSED, None, None, None).unwrap();
+    }
+    for _ in 0..2 {
+        cloud_rescue::requeue_refused(&st, &sink).await;
+    }
+    let notes = st.pending_notes.lock().unwrap();
+    let told = notes.values().flatten().filter(|n| format!("{n:?}").contains("Codex kept refusing")).count();
+    assert_eq!(told, 1, "once");
+}
+
+/// A queue pass between the two steps of a return to the queue took the launch for a lost one, and
+/// the worker waited for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_goes_back_to_the_queue_in_one_step() {
+    let (_d, st, sink, proj) = web_fixture();
+    let one = st.cloud_start.clone().try_lock_owned().unwrap();
+    let mut req = new(&proj, &st, BackendKind::Claude, "x");
+    req.cloud = true;
+    let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+    let pass = st.queue_lock.lock().await;
+    assert!(crate::optimization::admission::claim(&st, &t).unwrap());
+    let claimed = claim_cloud_launch(&st, &t).unwrap().unwrap().thread;
+    // Git's own words for a lock that a killed fetch left behind.
+    let e = anyhow::anyhow!("git fetch failed: fatal: Unable to create '/x/.git/shallow.lock': File exists.");
+    let (st2, sink2) = (st.clone(), sink.clone());
+    let back = tokio::spawn(async move { cloud_capacity::try_later(&st2, &sink2, &claimed, &e).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "starting", "not while a pass runs");
+    crate::optimization::admission::recover(&st).unwrap();
+    drop(pass);
+    assert!(back.await.unwrap());
+    drop(one);
+    until("the launch", || st.store.thread(&t.id).unwrap().status == "cloud_pending").await;
+}
