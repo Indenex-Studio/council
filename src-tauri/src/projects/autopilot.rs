@@ -1375,44 +1375,69 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
 
 /// Ask a cloud reviewer whose stream was lost for its verdict (see [`ASK_LOST_MS`]). Only while this
 /// process monitors the task and nobody else has a message waiting for it. At most [`ASKS`] times;
-/// then [`escalate_lost_reviews`] reports it.
+/// then the question is withdrawn and [`escalate_lost_reviews`] reports the review.
 async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<()> {
+    let head = st.store.cloud_head(&r.id)?;
+    let own = head.as_ref().filter(|m| m.label == "Council" && m.text == ASK_VERDICT);
+    if own.is_some_and(|m| !matches!(m.status.as_deref(), Some("cloud_rejected" | "cloud_pending" | "cloud_uncertain"))) {
+        return Ok(()); // on its way
+    }
+    let others = st.store.items(&r.id, None)?.into_iter().any(|m| m.kind == "user" && own.is_none_or(|o| o.id != m.id)
+        && matches!(m.status.as_deref(), Some("cloud_pending" | "cloud_queued" | "cloud_sending" | "cloud_retry" | "cloud_rejected" | "cloud_uncertain")));
+    let steps: Vec<_> = history(st, &r.id)?.into_iter().filter(|c| c.action.starts_with("ask-verdict:")).collect();
+    // A recorded loss, or a refusal since: a launcher that has only just named its task is neither.
+    // A monitor restored after a restart, or by Resume without a message, only looks on.
+    let lost = r.status == "working" && outcome_unknown(r)
+        && r.cloud_monitor.as_ref().is_some_and(|m| !m.passive && m.recovery.is_none() && (m.disconnect.is_some() || m.state == "busy"))
+        && super::is_running(st, &r.id).await;
     let now = now_ms();
-    if !is_cloud_reviewer(r) || r.status != "working" || !outcome_unknown(r) || now - last_sign(r, now) < ASK_LOST_MS
-        || crate::orchestration::archive::is_archived(&st.store.conn(), &r.id)
-        || r.account_id.as_deref().is_none_or(|a| crate::chats::exhausted(st, a))
-        || !super::is_running(st, &r.id).await
-    {
+    let last = steps.iter().map(|c| c.created_at).max().unwrap_or(0).max(last_sign(r, now));
+    let due = now - last >= ASK_LOST_MS;
+    if !lost || others || (due && steps.len() >= ASKS) {
+        // Council's own question never stands in the way of someone else's message.
+        let Some(m) = own else { return Ok(()) };
+        let done = st.store.cloud_transition(&r.id, r.generation, &m.id, m.status.as_deref().unwrap_or_default(), "cloud_acknowledged")?;
+        super::worker::emit(sink, &r.id, "item_updated", json!({"item": done}));
+        if let Some(next) = st.store.cloud_head(&r.id)?.filter(|n| n.status.as_deref() == Some("cloud_pending")) {
+            super::recover_cloud(st, sink, &r.id, r.generation, &next.id, "cloud_pending").await?;
+        }
         return Ok(());
     }
-    let waiting = st.store.cloud_head(&r.id)?;
-    if waiting.as_ref().is_some_and(|m| m.text != ASK_VERDICT) {
+    if !due || crate::orchestration::archive::is_archived(&st.store.conn(), &r.id)
+        || r.account_id.as_deref().is_none_or(|a| crate::chats::exhausted(st, a))
+    {
         return Ok(());
     }
     let Some(target) = review_target(st, r).or_else(|| cloud_reviewer_target(st, r)) else { return Ok(()) };
     let answered = verdicts(&st.store.items(&target, None)?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, &target, &r.id);
-    if answered || st.store.thread(&target)?.status == "done" || superseded(st, r, &target).await? {
+    let t = st.store.thread(&target)?;
+    if answered || t.status == "done" || superseded(st, r, &target).await? {
         return Ok(());
     }
-    let asked = history(st, &r.id)?.iter().filter(|c| c.action.starts_with("ask-verdict:")).count();
-    if asked >= ASKS || !super::same_turn(st, r)? || !claim(st, &r.id, "", &format!("ask-verdict:{}", asked + 1), None)? {
+    // A coordinator's reviewer keeps the commit it was started on in its own history.
+    if let Some(started) = history(st, &r.id)?.into_iter().find(|c| c.action == "review-head") {
+        if super::current_head(st, &t).await? != started.sha {
+            return Ok(());
+        }
+    }
+    let step = format!("ask-verdict:{}", steps.len() + 1);
+    if !super::same_run(st, r)? || !claim(st, &r.id, "", &step, None)? {
         return Ok(());
     }
     let sent = async {
-        match waiting.as_ref().and_then(|m| m.status.as_deref().map(|s| (m, s))) {
-            // Refused as busy before: the same message again.
-            Some((m, s @ ("cloud_rejected" | "cloud_pending"))) => super::recover_cloud(st, sink, &r.id, r.generation, &m.id, s).await,
+        match own.and_then(|m| m.status.as_deref().map(|s| (m, s))) {
             // The stream was lost again on the question, which is safe to ask twice.
             Some((m, s @ "cloud_uncertain")) => {
                 super::recover_cloud(st, sink, &r.id, r.generation, &m.id, s).await?;
                 super::send(st.clone(), sink.clone(), &r.id, ASK_VERDICT, "Council").await
             }
-            Some(_) => Ok(()), // on its way
+            // Refused as busy, or held for want of a slot: the same message again.
+            Some((m, s)) => super::recover_cloud(st, sink, &r.id, r.generation, &m.id, s).await,
             None => super::send(st.clone(), sink.clone(), &r.id, ASK_VERDICT, "Council").await,
         }
     }
     .await;
-    complete(st, &r.id, "", &format!("ask-verdict:{}", asked + 1));
+    complete(st, &r.id, "", &step);
     sent
 }
 

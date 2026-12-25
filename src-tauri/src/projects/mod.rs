@@ -1685,10 +1685,15 @@ pub async fn mark_done(st: &Arc<AppState>, sink: &Sink, thread_id: &str) -> Resu
 /// decides something from a snapshot checks this before acting on it: anyone may have started
 /// another turn while a branch or a verdict was being read.
 pub(crate) fn same_turn(st: &AppState, seen: &Thread) -> Result<bool> {
+    Ok(same_run(st, seen)? && !message_underway(st, &seen.id)?)
+}
+
+/// [`same_turn`], whatever message is waiting.
+pub(crate) fn same_run(st: &AppState, seen: &Thread) -> Result<bool> {
     let turn = |t: &Thread| t.cloud_monitor.as_ref().map(|m| (m.since, m.last_event));
     let now = st.store.thread(&seen.id)?;
     Ok(now.generation == seen.generation && now.session_id == seen.session_id && now.status == seen.status
-        && turn(&now) == turn(seen) && !message_underway(st, &seen.id)?)
+        && turn(&now) == turn(seen))
 }
 
 fn message_underway(st: &AppState, thread_id: &str) -> Result<bool> {
