@@ -289,6 +289,7 @@ class InDocker(Running):
             got = self.ask(*args, NO_DOCKER="1")
             self.assertEqual(got.returncode, 2)
             self.assertIn("- WebKitGTK", got.stderr)
+            self.assertIn("Docker doesn't answer", got.stderr)
         self.assertIn("neither root, sudo nor a working Docker", self.ask("--setup", NO_DOCKER="1").stderr)
 
 

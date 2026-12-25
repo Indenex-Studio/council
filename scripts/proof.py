@@ -439,6 +439,8 @@ def check():
     lacks = missing()
     if lacks:
         cannot("**Council proof: NOT RUN.** This container can't run it. Missing:\n" + "\n".join(f"- {m}" for m in lacks)
+               + ("" if INSIDE or root_access() is not None else
+                  "\nNobody can be root here, so the proof would run in Docker, but Docker doesn't answer.")
                + "\nRun scripts/proof.py --setup, or fix the cloud environment (docs/proof.md).")
     print(f"This container can run the proof: {environment()}", flush=True)
     return False
