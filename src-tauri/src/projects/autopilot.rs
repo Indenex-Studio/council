@@ -40,7 +40,8 @@
 //! GitHub, and Council says why. Corrections go back to the same cloud session.
 //!
 //! Claude Code cloud (web) sessions report no end of turn. Their brief asks them to end the commit
-//! that finishes the assignment with a `Council-Done: <thread id>` trailer (`claude_cloud::finish_rule`).
+//! that finishes the assignment with a `Council-Done: <thread id>` trailer. Each later message asks for
+//! the same trailer with its own number, so an old finish never stands for new work (`web_turns`).
 //! Council polls the assigned branch on GitHub (`claude_facts`, at most every `CLAUDE_POLL_MS`):
 //! a head carrying that trailer is finished at once. A head that stays unchanged for
 //! `CLAUDE_QUIET_MS` (sessions launched before the trailer existed) or `CLAUDE_QUIET_MARKED_MS`
@@ -48,13 +49,18 @@
 //! lifecycle is the Codex cloud one: a cloud reviewer, corrections sent to the same web session as
 //! a follow-up, and done on a pass. A later push moves the head, so a review never covers a commit
 //! the session has since replaced.
+//!
+//! A cloud reviewer whose stream was lost has an unknown outcome: its remote turn may still run, and
+//! Council can't look passively. It stays outstanding (never done, passed, messaged, resumed or
+//! replaced by itself), and after `LOST_REVIEW_MS` without a sign from it Council tells the
+//! coordinator and the user once (`escalate_lost_reviews`). A verdict that arrives later counts.
 use super::cloud::Outcome;
 use super::{coordinator, git, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
-use crate::store::{now_ms, Item, Store, Thread};
+use crate::store::{now_ms, CloudMonitor, Item, Store, Thread};
 use anyhow::{Context, Result};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -68,6 +74,8 @@ pub const DEFAULT_CORRECTIONS: u32 = 2;
 const STALE_CLAIM_MS: i64 = 5 * 60_000;
 /// A reviewer still waiting on someone (a question, a usage limit) this long counts as silent.
 const STUCK_REVIEWER_MS: i64 = 30 * 60_000;
+/// A cloud reviewer without a live stream or a known outcome is reported this long after its last sign.
+const LOST_REVIEW_MS: i64 = CloudMonitor::QUIET_MS;
 /// Times Council resumes a crashed worker by itself at one commit before it escalates. A new commit
 /// is progress, so it starts a new budget, up to `CRASH_RESUMES_TOTAL` for the worker's lifetime.
 pub const CRASH_RESUMES: u32 = 2;
@@ -282,6 +290,8 @@ pub(crate) struct Facts {
     pub reviewers: usize,
     /// Reviewers started for this head that ended without a verdict.
     pub silent_reviewers: usize,
+    /// Cloud reviewers started for this head without a verdict whose outcome is unknown.
+    pub unknown_reviewers: usize,
     /// Reviewers started for this head whose environment couldn't run the required checks, by what
     /// they said. Neither a verdict nor silence: another reviewer would miss the same tools.
     pub blocked_reviewers: Vec<String>,
@@ -336,7 +346,8 @@ pub(crate) fn decide(f: &Facts) -> Step {
     if accounts.len() >= f.required {
         return Step::Done;
     }
-    let outstanding = f.reviewers.saturating_sub(latest.len() + f.silent_reviewers + f.blocked_reviewers.len());
+    // Someone else's verdict never stands in for a review that may still be running.
+    let outstanding = f.reviewers.saturating_sub(latest.len() + f.silent_reviewers + f.blocked_reviewers.len()).max(f.unknown_reviewers);
     if outstanding > 0 {
         return Step::Wait;
     }
@@ -478,7 +489,7 @@ pub(crate) fn web_session_messaged(store: &Store, thread: &str) -> Result<()> {
 }
 
 /// Its branch was just read on GitHub, with this pushed head if any. A head is `seen` from the
-/// first read that finds it.
+/// first read that finds it, and `read` names the newest one.
 pub(crate) fn web_session_read(store: &Store, thread: &str, head: Option<&str>) -> Result<()> {
     if let Some(head) = head {
         let c = store.conn();
@@ -488,7 +499,50 @@ pub(crate) fn web_session_read(store: &Store, thread: &str, head: Option<&str>) 
             params![thread, head, now_ms()],
         )?;
     }
-    web_session_event(store, thread, "read")
+    web_session_event(store, thread, "read")?;
+    store.conn().execute("UPDATE autopilot_actions SET detail=?2 WHERE thread_id=?1 AND sha='' AND action='read'", params![thread, head])?;
+    Ok(())
+}
+
+/// The branch head that was read last, if anything was pushed.
+fn head_read(store: &Store, thread: &str) -> Result<Option<String>> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row("SELECT detail FROM autopilot_actions WHERE thread_id=?1 AND sha='' AND action='read'", [thread], |r| r.get(0))
+        .optional()?.flatten())
+}
+
+/// When Council last decided that this web session head is over: it went quiet, or its review began.
+fn judged_at(store: &Store, thread: &str, head: &str) -> Result<Option<i64>> {
+    Ok(store.conn().query_row(
+        "SELECT max(created_at) FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND completed=1 AND (action='quiet' OR action LIKE 'review:%')",
+        params![thread, head],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether the web session's head read last still answers everything it was sent: it carries the
+/// newest message's mark, or was judged over after that message.
+pub(crate) fn web_session_settled(store: &Store, t: &Thread) -> Result<bool> {
+    if super::web_turns::finished(store, t)? {
+        return Ok(true);
+    }
+    let Some(head) = head_read(store, &t.id)? else { return Ok(false) };
+    Ok(judged_at(store, &t.id, &head)? > last_message(store, &t.id)?)
+}
+
+/// The turn that the head read last marks as finished (see `web_turns`), if it is marked.
+pub(crate) fn head_marked(store: &Store, thread: &str) -> Result<Option<i64>> {
+    let c = store.conn();
+    init(&c)?;
+    let turn: Option<Option<String>> = c.query_row(
+        "SELECT m.detail FROM autopilot_actions r JOIN autopilot_actions m ON m.thread_id=r.thread_id AND m.sha=r.detail
+         WHERE r.thread_id=? AND r.sha='' AND r.action='read' AND m.action='marked' AND m.completed=1",
+        [thread],
+        |r| r.get(0),
+    ).optional()?;
+    // Marks from before messages were numbered have no detail.
+    Ok(turn.map(|n| n.and_then(|n| n.parse().ok()).unwrap_or(0)))
 }
 
 /// When this Claude web session was last sent a message. A failed one never arrived; a retry of it
@@ -505,20 +559,28 @@ fn last_message(store: &Store, thread: &str) -> Result<Option<i64>> {
     )?)
 }
 
-/// Whether a Claude web session may still be working, so that it keeps its planner slot and files.
+/// Whether a Claude web session is likely still working, so that it keeps its planner slot.
 /// It is `cloud_pending` from launch until it is marked done, which says nothing by itself. It
-/// stops counting once its latest push was judged finished or handed to the user, or when a read
-/// of its branch finds nothing new `CLAUDE_SILENT_MS` after its launch, last push or last message.
-/// Time while Council was closed or GitHub couldn't be read is not silence. A new push or a message
-/// to it counts as work again.
+/// stops counting once it marked its latest message finished, once its latest push went quiet or
+/// was handed to the user, or when a read of its branch finds nothing new `CLAUDE_SILENT_MS` after
+/// its launch, last push or last message. Time while Council was closed or GitHub couldn't be read
+/// is not silence. A new push or a message to it counts as work again.
+///
+/// Only the first of these proves an end. A session that merely went silent keeps its files
+/// (`dispatch::Reservation::Quiet`).
 pub(crate) fn web_session_active(store: &Store, t: &Thread) -> Result<bool> {
+    if super::web_turns::finished(store, t)? {
+        return Ok(false);
+    }
     let messaged = last_message(store, &t.id)?;
+    // A push that was already there when the last message went out can't end that message's work.
     let (pushed, over, read): (Option<i64>, Option<i64>, Option<i64>) = store.conn().query_row(
-        "SELECT max(CASE WHEN action='seen' THEN created_at END),
-                max(CASE WHEN action IN ('marked','quiet','escalate') THEN created_at END),
-                max(CASE WHEN action='read' THEN created_at END)
-         FROM autopilot_actions WHERE thread_id=? AND completed=1",
-        [&t.id],
+        "SELECT max(CASE WHEN a.action='seen' THEN a.created_at END),
+                max(CASE WHEN a.action='quiet' OR a.action='escalate' AND s.created_at>coalesce(?2,0) THEN a.created_at END),
+                max(CASE WHEN a.action='read' THEN a.created_at END)
+         FROM autopilot_actions a LEFT JOIN autopilot_actions s ON s.thread_id=a.thread_id AND s.sha=a.sha AND s.action='seen'
+         WHERE a.thread_id=?1 AND a.completed=1",
+        params![t.id, messaged],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let Some(last) = [t.started_at, pushed, messaged].into_iter().flatten().max() else {
@@ -538,7 +600,17 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
         return wait();
     }
     let project = st.store.project(&t.project_id)?;
-    let Some(head) = super::claude_cloud::delivery(st, &project, t).await? else {
+    let head = match super::claude_cloud::delivery(st, &project, t).await {
+        Ok(head) => head,
+        // A branch still at its base, or not ahead of it, has nothing to review. Its session can be
+        // as silent as any other, and nothing else would say so.
+        Err(e) => {
+            report_kept_files(st, sink, t, head_read(&st.store, &t.id)?.as_deref(), false)?;
+            return Err(e);
+        }
+    };
+    report_kept_files(st, sink, t, head.as_deref(), true)?;
+    let Some(head) = head else {
         return wait();
     };
     let now = now_ms();
@@ -552,30 +624,61 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
         return wait();
     }
     // A commit message never changes: read it until the head is marked, quiet or under review.
-    let handled = history(st, &t.id)?.iter().any(|c| c.sha == head && (c.action == "quiet" || c.action.starts_with("review:")));
-    let marked = if completed_at(st, &t.id, &head, "marked").is_some() {
-        true
-    } else if handled {
-        false
-    } else {
+    // Being quiet or under review stands only until the next message.
+    let handled = judged_at(&st.store, &t.id, &head)?.is_some_and(|at| at > messaged);
+    if completed_at(st, &t.id, &head, "marked").is_none() && !handled {
         let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
         let marked = super::claude_cloud::finished(st, repo, &head, t).await?;
-        if marked && claim(st, &t.id, &head, "marked", None)? {
-            complete(st, &t.id, &head, "marked");
+        if let Some(turn) = marked {
+            if claim(st, &t.id, &head, "marked", Some(&turn.to_string()))? {
+                complete(st, &t.id, &head, "marked");
+            }
         }
-        marked
-    };
+    }
+    // A mark that answers an older message says nothing about the newest one. Without its own mark
+    // the head has to stay quiet for the full time again.
+    let marked = super::web_turns::finished(&st.store, t)?;
     let seen = completed_at(st, &t.id, &head, "seen").unwrap_or(now).max(messaged);
     let quiet = if promised_finish_marker(st, &t.id) { CLAUDE_QUIET_MARKED_MS } else { CLAUDE_QUIET_MS };
     if !marked && !handled && now - seen < quiet {
         return wait();
     }
-    if !marked && claim(st, &t.id, &head, "quiet", None)? {
+    if !marked && !handled {
+        // Quiet before the newest message too: this is a new decision.
+        release(st, &t.id, &head, "quiet");
+        if !claim(st, &t.id, &head, "quiet", None)? {
+            return wait();
+        }
         complete(st, &t.id, &head, "quiet");
         super::note(st, sink, &t.id, &format!("No new push to this branch for {} minutes, so Council treats {} as finished and sends it for review.", quiet / 60_000, &head[..8]));
     }
     // A push since the read above replaces this head; the next poll sees it.
     facts_at(st, t, true, head, true, false)
+}
+
+/// A web session that went silent, or was handed to the user, without marking its finish no longer
+/// takes a slot, but nobody else may write its files. Nothing else would ever clear that, so say
+/// it once per message to the session and head. A quiet push under review clears it by itself;
+/// one that can't be `reviewable` never gets there.
+fn report_kept_files(st: &AppState, sink: &Sink, t: &Thread, head: Option<&str>, reviewable: bool) -> Result<()> {
+    if t.profile == "read_only" || super::web_turns::finished(&st.store, t)? || web_session_active(&st.store, t)? {
+        return Ok(());
+    }
+    let sha = head.unwrap_or_default();
+    let done = history(st, &t.id)?;
+    let has = |a: &str| done.iter().any(|c| c.sha == sha && c.action.starts_with(a));
+    if head.is_some() && !has("escalate") && !has("correct") && (reviewable || has("quiet")) {
+        return Ok(());
+    }
+    let (_, turn) = super::web_turns::latest(&st.store, &t.id)?;
+    let text = format!(
+        "Thread {} \"{}\" has shown nothing new for a while and never confirmed that it finished. It no longer takes a worker slot, but Council keeps its files reserved, so work on the same files waits. Check its session on claude.ai/code. If it has ended, mark the thread done to free its files.",
+        t.number, t.title,
+    );
+    if report_once(st, sink, t, sha, &format!("files-kept:{turn}"), &text)? {
+        coordinator::notify_desktop(st, "A web session keeps its files", &text);
+    }
+    Ok(())
 }
 
 fn codex_cloud(t: &Thread) -> bool {
@@ -588,15 +691,52 @@ fn cloud_turn_completed(t: &Thread) -> bool {
     t.cloud_monitor.as_ref().is_some_and(|m| m.state == "completed" && m.recovery.is_none())
 }
 
+/// A confirmed cloud reviewer with no live stream and no recorded outcome. The remote turn may be
+/// running, finished or gone; nothing here says which, and neither does its local status: `failed`
+/// may only be its monitor. A connected stream is never lost, however long its turn takes.
+fn outcome_unknown(r: &Thread) -> bool {
+    codex_cloud(r)
+        && !matches!(r.status.as_str(), "queued" | "starting" | "done")
+        && r.cloud_monitor.as_ref().is_none_or(|m| m.disconnected && !matches!(m.state.as_str(), "completed" | "failed"))
+}
+
+/// [`outcome_unknown`], or its launch was cut off or failed after the request went out: a review may
+/// be running in a task that Council never got the ID of.
+fn review_unknown(st: &AppState, r: &Thread) -> bool {
+    outcome_unknown(r) || st.store.cloud_launch_unconfirmed(r).unwrap_or(true)
+}
+
+/// The last thing Council saw of a cloud task or tried with it. Restoring its monitor after a
+/// restart is neither, so that never moves this.
+fn last_sign(r: &Thread, now: i64) -> i64 {
+    let Some(m) = &r.cloud_monitor else { return 0 };
+    [Some(m.since), m.last_event, m.last_activity, m.last_check, m.last_busy, m.transport_error]
+        .into_iter()
+        .flatten()
+        .filter(|at| *at <= now)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Whether a review started at `started` has been without a stream or an outcome for too long.
+fn lost_review(r: &Thread, started: i64, now: i64) -> bool {
+    // Someone just stopped its local monitor, or a restored one still has its recovery window.
+    // Council's own stops (a restart, the end of that window) are no sign from anyone.
+    let retired = r.codex_interrupted() || r.cloud_monitor.as_ref().and_then(|m| m.recovery.as_ref()).is_some_and(|x| x.timed_out);
+    let stopped = r.updated_at.filter(|at| r.status == "stopped" && !retired && *at <= now).unwrap_or(0);
+    let recovering = r.cloud_monitor.as_ref().and_then(|m| m.deadline()).is_some_and(|at| now < at);
+    outcome_unknown(r) && !recovering && now - last_sign(r, now).max(started).max(stopped) >= LOST_REVIEW_MS
+}
+
 /// The cloud task is still settled in the same completed turn as `seen`: idle, completed, the
 /// same generation and turn, and no follow-up queued or in flight (a completed turn drains the
 /// next queued message at once, which would start a new turn on top of the reviewed head).
 fn cloud_settled(st: &AppState, seen: &Thread) -> Result<bool> {
     let now = st.store.thread(&seen.id)?;
     // A Claude web session has no turns to compare. Its head is pinned by every later step
-    // (reviewer, completion gate), so only check that nobody stopped or relaunched it.
+    // (reviewer, completion gate), so check that nobody stopped, relaunched or messaged it.
     if super::claude_cloud::applies(seen) {
-        return Ok(now.status == "cloud_pending" && now.generation == seen.generation);
+        return Ok(now.status == "cloud_pending" && now.generation == seen.generation && web_session_settled(&st.store, &now)?);
     }
     let turn = |t: &Thread| t.cloud_monitor.as_ref().map(|m| (m.since, m.last_event));
     Ok(now.status == "idle"
@@ -679,15 +819,21 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         .filter_map(|c| Some((c.action.strip_prefix(BLOCKED)?, c.detail.clone().unwrap_or_default())))
         .filter(|(id, _)| !verdicts.iter().any(|v| v.by_thread == *id && v.sha == head))
         .collect();
-    let silent_reviewers = reviews
+    let unanswered: Vec<(Option<Thread>, i64)> = reviews
         .iter()
         .filter_map(|c| c.detail.as_deref().map(|id| (id, c.created_at)))
         .filter(|(id, _)| !verdicts.iter().any(|v| v.by_thread == *id && v.sha == head))
         .filter(|(id, _)| !blocked.iter().any(|(b, _)| b == id))
-        .filter(|(id, at)| match st.store.thread(id) {
-            Ok(r) => matches!(r.status.as_str(), "done" | "failed")
+        .map(|(id, at)| (st.store.thread(id).ok(), at))
+        .collect();
+    let unknown_reviewers = unanswered.iter().filter(|(r, _)| r.as_ref().is_some_and(|r| review_unknown(st, r))).count();
+    let silent_reviewers = unanswered
+        .iter()
+        .filter(|(r, at)| match r {
+            Some(r) if review_unknown(st, r) => false,
+            Some(r) => matches!(r.status.as_str(), "done" | "failed")
                 || (!matches!(r.status.as_str(), "working" | "starting" | "idle" | "queued" | "stopped") && *at < now - STUCK_REVIEWER_MS),
-            Err(_) => true,
+            None => true,
         })
         .count();
     let facts = crate::orchestration::dispatch::facts(&st.store, &t.id).unwrap_or(Value::Null);
@@ -709,6 +855,7 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         verdicts,
         reviewers: reviews.len(),
         silent_reviewers,
+        unknown_reviewers,
         // Only this module's own reviewers hold a slot that `reviewers` counts.
         blocked_reviewers: blocked.into_iter().filter(|(id, _)| reviews.iter().any(|c| c.detail.as_deref() == Some(id))).map(|(_, why)| why).collect(),
         corrections: done.iter().filter(|c| c.action == "correct").count() as u32,
@@ -854,7 +1001,11 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     }
 }
 
-async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
+fn advance_worker<'a>(st: &'a Arc<AppState>, sink: &'a Sink, t: &'a Thread) -> super::Boxed<'a, Result<()>> {
+    Box::pin(advance_worker_now(st, sink, t))
+}
+
+async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
     let f = if super::claude_cloud::applies(t) {
         claude_facts(st, sink, t).await?
     } else if t.cloud {
@@ -872,6 +1023,7 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
         return publish_cloud(st, sink, t).await;
     }
     match decide(&f) {
+        Step::Wait if f.idle && f.ahead => escalate_lost_reviews(st, sink, t, &f).await?,
         Step::Wait => {}
         Step::Commit => {
             if claim(st, &t.id, &head, "commit", None)? {
@@ -980,10 +1132,9 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                 };
                 let mut text = if super::claude_cloud::applies(t) {
                     format!(
-                        "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, commit, and push to `{}`. Council will send the pushed commit for review again. {}\n",
+                        "An independent review of your commit {} failed. Fix the findings below, run the relevant checks, commit, and push to `{}`. Council will send the pushed commit for review again.\n",
                         &head[..8],
                         t.branch.as_deref().unwrap_or_default(),
-                        super::claude_cloud::finish_rule(t),
                     )
                 } else if t.cloud {
                     format!(
@@ -1035,9 +1186,17 @@ async fn advance_worker(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<(
                     }
                     return escalate(st, sink, t, &head, &format!("it passed review but its completion gate failed: {e:#}")).await;
                 }
-                if let Err(e) = super::mark_done(st, sink, &t.id).await {
-                    release(st, &t.id, &head, "done");
-                    return escalate(st, sink, t, &head, &format!("it passed review but could not be marked done: {e:#}")).await;
+                match super::mark_done_if(st, sink, t).await {
+                    Ok(true) => {}
+                    // Given more work during the gate: its next commit is reviewed in turn.
+                    Ok(false) => {
+                        release(st, &t.id, &head, "done");
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        release(st, &t.id, &head, "done");
+                        return escalate(st, sink, t, &head, &format!("it passed review but could not be marked done: {e:#}")).await;
+                    }
                 }
                 complete(st, &t.id, &head, "done");
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" passed independent review at {} and is done. Work that depends on it can start.", t.number, t.title, &head[..8])).await;
@@ -1145,6 +1304,100 @@ async fn escalate(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, reaso
     Ok(())
 }
 
+/// The current head waits for a cloud reviewer whose stream was lost: tell the coordinator and the
+/// user, once per head, reviewer and monitor generation. Only a report. The reviewer stays
+/// outstanding and untouched, and the worker keeps its slot, files and branch: this is not an
+/// `escalate` step, which `web_session_active` reads as the end of a web session's work.
+async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &Facts) -> Result<()> {
+    let done = history(st, &t.id)?;
+    for review in done.iter().filter(|c| c.sha == f.head && c.action.starts_with("review:") && c.completed) {
+        let Some(r) = review.detail.as_deref().and_then(|id| st.store.thread(id).ok()) else { continue };
+        let now = now_ms();
+        // Nothing more can ever arrive from a launch without a task ID, so there's no point waiting.
+        let unlaunched = st.store.cloud_launch_unconfirmed(&r)?;
+        if !(unlaunched || lost_review(&r, review.created_at, now)) || f.verdicts.iter().any(|v| v.by_thread == r.id && v.sha == f.head) {
+            continue;
+        }
+        // Hidden from the board by the user: Council leaves it exactly as it is.
+        if crate::orchestration::archive::is_archived(&st.store.conn(), &r.id) {
+            continue;
+        }
+        // A restored monitor has a new generation but follows the same lost turn: that was already
+        // reported unless something happened with the task since.
+        let reviewer = format!("lost-review:{}:", r.id);
+        if done.iter().any(|c| c.sha == f.head && c.action.starts_with(&reviewer) && c.created_at >= last_sign(&r, now)) {
+            continue;
+        }
+        // The head may have moved on since it was read.
+        if super::current_head(st, t).await? != f.head || (t.cloud && !cloud_settled(st, t)?) || !super::same_turn(st, t)? {
+            return Ok(());
+        }
+        let action = format!("{reviewer}{}", r.generation);
+        let text = if unlaunched { format!(
+            "Council started a cloud review of thread {} \"{}\" at {} (thread {}), but never got a task it can trust back from Codex. A review may be running there without Council seeing it, so its outcome is unknown: this is neither a pass nor a fail, and Council has not started another one. It needs a decision: check chatgpt.com/codex for the task. Once you know that no review is running there, mark thread {} done and Council starts a new one.",
+            t.number, t.title, &f.head[..8.min(f.head.len())], r.number, r.number,
+        ) } else { format!(
+            "The cloud review of thread {} \"{}\" at {} by thread {} (Codex task {}) has had no live stream or verdict for {} minutes. Its outcome is unknown: it may still be running, so this is neither a pass nor a fail. Council keeps waiting and has not messaged, stopped or replaced it. It needs a decision: check the task on chatgpt.com/codex. If it finished, ask thread {} to repeat its COUNCIL_VERDICT line so Council can record it. Start another review only once you know this one has ended.",
+            t.number, t.title, &f.head[..8.min(f.head.len())], r.number, r.session_id.as_deref().unwrap_or_default(), LOST_REVIEW_MS / 60_000, r.number,
+        ) };
+        if !report_once(st, sink, t, &f.head, &action, &text)? {
+            continue;
+        }
+        coordinator::notify_desktop(st, "A cloud review needs a decision", &text);
+    }
+    Ok(())
+}
+
+/// Record a step together with its notes for the thread and the coordinator, in one transaction: an
+/// exit at any point leaves either all of them or none, so nothing is ever said twice or lost.
+/// False when the step was recorded before. The coordinator takes its note when its turn ends or
+/// on the heartbeat, which also restores notes left by an exit. Without a coordinator the note
+/// waits for the first one: this is said only once, so it can't be dropped as other notes are.
+fn report_once(st: &AppState, sink: &Sink, t: &Thread, sha: &str, action: &str, text: &str) -> Result<bool> {
+    let id = uuid::Uuid::new_v4().to_string();
+    {
+        // Every coordinator note is stored under this lock, so the newest one below is this one.
+        let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let c = st.store.conn();
+            init(&c)?;
+            let tx = c.unchecked_transaction()?;
+            let now = now_ms();
+            if tx.execute(
+                "INSERT OR IGNORE INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,?3,?4,1)",
+                params![t.id, sha, action, now],
+            )? == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO thread_items(id,thread_id,kind,label,text,created_at) VALUES(?1,?2,'system','Council',?3,?4)",
+                params![id, t.id, text, now],
+            )?;
+            tx.execute(
+                "INSERT INTO coordinator_notes(project_id,text,created_at) VALUES(?1,?2,?3)",
+                params![t.project_id, format!("[Council] {text}"), now],
+            )?;
+            tx.commit()?;
+        }
+        if let Some(note) = coordinator::restore(&st.store).remove(&t.project_id).and_then(|mut notes| notes.pop()) {
+            pending.entry(t.project_id.clone()).or_default().push(note);
+        }
+    }
+    if let Ok(item) = st.store.item(&id) {
+        super::emit_item(sink, &item);
+    }
+    Ok(true)
+}
+
+/// Whether the worker has moved on from the commit this reviewer was started on, so its verdict no
+/// longer matters. An error means the current head couldn't be read.
+async fn superseded(st: &AppState, r: &Thread, target: &str) -> Result<bool> {
+    let started = history(st, target)?.into_iter().find(|c| c.action.starts_with("review:") && c.detail.as_deref() == Some(r.id.as_str()));
+    let Some(started) = started else { return Ok(false) };
+    let t = st.store.thread(target)?;
+    Ok(t.status == "done" || super::current_head(st, &t).await? != started.sha)
+}
+
 /// A request already went out for this head and the worker has since ended a turn without
 /// changing it. (Its status bumps `updated_at` when the request starts and ends that turn.)
 fn answered_without_change(st: &AppState, t: &Thread, head: &str, action: &str) -> bool {
@@ -1164,7 +1417,7 @@ fn orphan_reviewer(st: &AppState, t: &Thread, head: &str) -> Result<Option<Strin
 }
 
 /// A reviewer's turn ended. With a verdict it is done; without one it gets one reminder.
-async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: &str) {
+pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: &str) {
     if r.cloud {
         // Its stream can end while the remote turn goes on: only a completed turn has a verdict.
         if r.status == "idle" && !cloud_turn_completed(r) {
@@ -1173,6 +1426,11 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
         if let Err(e) = cloud_verdict(st, r, target).await {
             eprintln!("council: cloud review by thread {} not recorded: {e:#}", r.number);
         }
+    }
+    // Reading the branch and the verdict takes GitHub requests. If someone gave the reviewer another
+    // turn meanwhile, nothing below is about that one: the end of that turn comes back here.
+    if !super::same_turn(st, r).unwrap_or(false) {
+        return;
     }
     let Ok(items) = st.store.items(target, None) else { return };
     // Retiring a silent reviewer stops it before marking it done, so a heartbeat pass can find it
@@ -1184,13 +1442,39 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
         if running || (!c.completed && !claim(st, &r.id, "", "silent", None).unwrap_or(false)) {
             return;
         }
-        if super::mark_done(st, sink, &r.id).await.is_ok() {
+        if matches!(super::mark_done_if(st, sink, r).await, Ok(true)) {
             complete(st, &r.id, "", "silent");
             Box::pin(advance(st, sink, target)).await;
         }
         return;
     }
     let answered = verdicts(&items).iter().any(|v| v.by_thread == r.id) || is_blocked(st, target, &r.id);
+    // Its remote turn may still be running: a message could repeat the review, and giving up on it
+    // would start a second one. It stays outstanding (see `escalate_lost_reviews`).
+    if r.status == "stopped" && outcome_unknown(r) {
+        return;
+    }
+    // An obsolete review is never reminded or continued. Its turn is over, so it is just finished.
+    // While the head can't be read, nothing is sent either; the next heartbeat looks again.
+    if matches!(r.status.as_str(), "idle" | "stopped") && !answered {
+        match superseded(st, r, target).await {
+            Ok(false) => {
+                if !super::same_turn(st, r).unwrap_or(false) {
+                    return;
+                }
+            }
+            Ok(true) => {
+                if let Err(e) = super::mark_done_if(st, sink, r).await {
+                    eprintln!("council: obsolete reviewer thread {} could not be marked done: {e:#}", r.number);
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("council: reviewer thread {} waits: its worker's head can't be read: {e:#}", r.number);
+                return;
+            }
+        }
+    }
     if r.status == "stopped" && !answered {
         // A restart cut the review off: continue it once instead of counting it as silent.
         if claim(st, &r.id, "", "resume", None).unwrap_or(false) {
@@ -1206,8 +1490,14 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
             if super::resume(st.clone(), sink.clone(), &r.id, Some(message.into())).await.is_ok() {
                 complete(st, &r.id, "", "resume");
             } else {
-                let _ = super::mark_done(st, sink, &r.id).await;
                 complete(st, &r.id, "", "resume");
+                // The user or the coordinator may have resumed it first: that run goes on.
+                if super::is_running(st, &r.id).await {
+                    return;
+                }
+                if let Ok(now) = st.store.thread(&r.id) {
+                    let _ = super::mark_done_if(st, sink, &now).await;
+                }
                 Box::pin(advance(st, sink, target)).await;
             }
         }
@@ -1218,11 +1508,13 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     }
     if answered {
         if claim(st, &r.id, "", "done", None).unwrap_or(false) {
-            if let Err(e) = super::mark_done(st, sink, &r.id).await {
-                release(st, &r.id, "", "done");
-                eprintln!("council: reviewer thread {} could not be marked done: {e:#}", r.number);
-            } else {
-                complete(st, &r.id, "", "done");
+            match super::mark_done_if(st, sink, r).await {
+                Ok(true) => complete(st, &r.id, "", "done"),
+                Ok(false) => release(st, &r.id, "", "done"),
+                Err(e) => {
+                    release(st, &r.id, "", "done");
+                    eprintln!("council: reviewer thread {} could not be marked done: {e:#}", r.number);
+                }
             }
         }
         Box::pin(advance(st, sink, target)).await;
@@ -1245,7 +1537,11 @@ async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
         && claim(st, &r.id, "", "silent", None).unwrap_or(false)
     {
         // Stop it, so the target sees a silent reviewer and gets another or escalates.
-        let _ = super::mark_done(st, sink, &r.id).await;
+        if matches!(super::mark_done_if(st, sink, r).await, Ok(false)) {
+            // It is working again after all.
+            release(st, &r.id, "", "silent");
+            return;
+        }
         complete(st, &r.id, "", "silent");
         Box::pin(advance(st, sink, target)).await;
     }
@@ -1656,7 +1952,7 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
             complete(st, &r.id, &sha, "cloud-verdict");
             // Autopilot's reviewers are finished by `reviewer_finished`; the coordinator's here.
             if r.created_by != ORIGIN {
-                let _ = super::mark_done(st, &st.sink(), &r.id).await;
+                let _ = super::mark_done_if(st, &st.sink(), r).await;
             }
             Ok(())
         }
@@ -1778,7 +2074,7 @@ mod tests {
     }
 
     fn facts() -> Facts {
-        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, blocked_reviewers: vec![], corrections: 0, correction_limit: 2, required: 1 }
+        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], corrections: 0, correction_limit: 2, required: 1 }
     }
 
     #[test]
@@ -1845,6 +2141,19 @@ mod tests {
         f.verdicts.push(v("h1", true, "r3", "a3"));
         f.reviewers = 3;
         assert_eq!(decide(&f), Step::Done);
+    }
+
+    #[test]
+    fn a_review_of_unknown_outcome_is_never_replaced() {
+        let mut f = facts();
+        f.required = 2;
+        f.reviewers = 2;
+        f.unknown_reviewers = 1;
+        // The other reviewer and an outside one passed on the same account: still one pass.
+        f.verdicts = vec![v("h1", true, "r2", "a2"), v("h1", true, "manual", "a2")];
+        assert_eq!(decide(&f), Step::Wait);
+        f.verdicts.push(v("h1", true, "other", "a3"));
+        assert_eq!(decide(&f), Step::Done, "enough independent passes need no answer from it");
     }
 
     #[test]
@@ -1978,6 +2287,75 @@ mod tests {
         st.settings.write().unwrap().autonomous_handoffs = true;
         sync_enabled(&st);
         assert!(enabled_since(&st).unwrap() >= since, "turning it off and on again starts a new window");
+    }
+
+    fn cloud_review(status: &str, monitor: CloudMonitor) -> Thread {
+        let st = state();
+        let p = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+        let mut r = st.store.insert_thread(&p.id, "Review", "task", "codex", "x", None, "read_only", ORIGIN, "worker", true).unwrap();
+        r.session_id = Some("task-1".into());
+        r.status = status.into();
+        r.updated_at = None;
+        r.cloud_monitor = Some(monitor);
+        r
+    }
+
+    #[test]
+    fn a_lost_review_is_due_exactly_at_its_bound() {
+        let at = 1_000_000_000;
+        let lost = |m: CloudMonitor| CloudMonitor { state: "unknown".into(), disconnected: true, ..m };
+        let due = |r: &Thread, started: i64, when: i64| lost_review(r, started, when);
+        // T497: locally working, acknowledged, stream gone, outcome unknown. The latest sign counts.
+        for m in [
+            CloudMonitor { since: at, ..Default::default() },
+            CloudMonitor { last_event: Some(at), ..Default::default() },
+            CloudMonitor { last_activity: Some(at), last_event: Some(at - 9), ..Default::default() },
+            CloudMonitor { transport_error: Some(at), last_activity: Some(at - LOST_REVIEW_MS), ..Default::default() },
+            CloudMonitor { last_check: Some(at), ..Default::default() },
+            CloudMonitor { last_busy: Some(at), ..Default::default() },
+        ] {
+            for status in ["working", "idle", "stopped", "failed"] {
+                let r = cloud_review(status, lost(m.clone()));
+                assert!(!due(&r, 0, at + LOST_REVIEW_MS - 1), "{status} {m:?}");
+                assert!(due(&r, 0, at + LOST_REVIEW_MS), "{status} {m:?}");
+            }
+        }
+        // Without usable times, the launch bounds it. A time in the future never postpones it.
+        let r = cloud_review("working", lost(CloudMonitor { last_event: Some(i64::MAX), ..Default::default() }));
+        assert!(!due(&r, at, at + LOST_REVIEW_MS - 1));
+        assert!(due(&r, at, at + LOST_REVIEW_MS));
+        let mut r = cloud_review("working", Default::default());
+        r.cloud_monitor = None;
+        assert!(due(&r, at, at + LOST_REVIEW_MS));
+        // Someone who just stopped it gets the full time too.
+        let mut r = cloud_review("stopped", lost(CloudMonitor { since: at - LOST_REVIEW_MS, ..Default::default() }));
+        r.updated_at = Some(at);
+        assert!(!due(&r, 0, at + LOST_REVIEW_MS - 1));
+        assert!(due(&r, 0, at + LOST_REVIEW_MS));
+    }
+
+    #[test]
+    fn only_a_confirmed_cloud_review_without_a_stream_or_outcome_is_lost() {
+        let late = 100 * LOST_REVIEW_MS;
+        let unknown = CloudMonitor { state: "unknown".into(), disconnected: true, since: 1, ..Default::default() };
+        assert!(lost_review(&cloud_review("working", unknown.clone()), 1, late));
+        // A connected turn may take as long as it needs.
+        for state in ["live", "stale"] {
+            let m = CloudMonitor { state: state.into(), disconnected: false, ..unknown.clone() };
+            assert!(!lost_review(&cloud_review("working", m), 1, late), "{state}");
+        }
+        for state in ["completed", "failed"] {
+            assert!(!lost_review(&cloud_review("idle", CloudMonitor { state: state.into(), ..unknown.clone() }), 1, late), "{state}");
+        }
+        for status in ["queued", "starting", "done"] {
+            assert!(!lost_review(&cloud_review(status, unknown.clone()), 1, late), "{status}");
+        }
+        let mut r = cloud_review("working", unknown.clone());
+        r.session_id = None;
+        assert!(!lost_review(&r, 1, late), "never acknowledged");
+        let mut r = cloud_review("working", unknown);
+        r.cloud = false;
+        assert!(!lost_review(&r, 1, late), "a local reviewer has a process to watch");
     }
 
     #[test]

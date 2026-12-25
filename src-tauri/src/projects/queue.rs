@@ -11,10 +11,12 @@ const STARTS: usize = 8;
 const PAGES: usize = 8;
 
 /// Startup and slot releases always start with the oldest waiter.
-pub async fn start_queued(st: &Arc<AppState>, sink: &Sink) {
-    // Council's own waiting turns (corrections, reminders) take freed slots first.
-    super::autopilot::run_waiting(st, sink).await;
-    drain(st, sink, false).await;
+pub fn start_queued<'a>(st: &'a Arc<AppState>, sink: &'a Sink) -> super::Boxed<'a, ()> {
+    Box::pin(async move {
+        // Council's own waiting turns (corrections, reminders) take freed slots first.
+        super::autopilot::run_waiting(st, sink).await;
+        drain(st, sink, false).await;
+    })
 }
 
 /// Only the queue's own pass, without waiting Council turns. For a start that was just put back in

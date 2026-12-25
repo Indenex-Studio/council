@@ -105,6 +105,9 @@ pub struct CloudMonitor {
     pub receipt_turn: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt_item: Option<String>,
+    /// The worker, task and account that this receipt came from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_binding: Option<ReceiptBinding>,
     /// Passive describes the local observer only. An interrupted remote
     /// turn can still hold a reservation even after its observer stops.
     pub passive: bool,
@@ -123,6 +126,23 @@ pub struct CloudMonitor {
     pub disconnect: Option<CloudDisconnect>,
     pub warned: bool,
     pub disconnected: bool,
+}
+
+/// Whose exec stream answered with a receipt. Saved with it, because the worker's own fields may
+/// have changed by the time anyone reads it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReceiptBinding {
+    pub generation: i64,
+    pub session: String,
+    pub account: String,
+    pub env: Option<String>,
+}
+
+impl ReceiptBinding {
+    pub(crate) fn matches(&self, t: &Thread) -> bool {
+        self.generation == t.generation && Some(&self.session) == t.session_id.as_ref()
+            && Some(&self.account) == t.account_id.as_ref() && self.env == t.cloud_env
+    }
 }
 
 /// What Council itself saw when a cloud turn's local stream was lost. It is a
@@ -242,6 +262,13 @@ impl CloudMonitor {
 
     pub(crate) fn deadline(&self) -> Option<i64> {
         self.recovery.as_ref().filter(|r| !r.timed_out && !r.manual).map(|r| r.deadline_ms)
+    }
+
+    /// Its turn has an outcome, was rejected, or was written to the timeline.
+    pub(crate) fn clear_receipt(&mut self) {
+        self.receipt_turn = None;
+        self.receipt_item = None;
+        self.receipt_binding = None;
     }
 
     pub(crate) fn stop_recovery(&mut self) {
@@ -442,8 +469,25 @@ pub(super) const UNSENT_LAUNCH: &str = "
         AND (i.kind IN ('assistant','tool') OR (i.kind='user' AND i.status GLOB 'cloud_*')))";
 
 impl Store {
-    pub(crate) fn cloud_head(&self, thread: &str) -> Result<Option<Item>> {
+    /// A cloud launch that may have created a task Council has no trusted session for (the same test
+    /// as `optimization::holds`). A launch that never got that far, or that Codex refused, did not.
+    pub(crate) fn cloud_launch_unconfirmed(&self, t: &Thread) -> Result<bool> {
+        if !t.cloud || t.backend != "codex" || !matches!(t.status.as_str(), "failed" | "stopped")
+            || crate::projects::cloud_capacity::never_created(t.error.as_deref())
+            || t.error.as_deref().is_some_and(|e| e.contains("No prompt sent.")) {
+            return Ok(false);
+        }
         Ok(self.conn().query_row(
+            "SELECT cloud_phase='conflict' OR (cloud_phase='sent' AND length(trim(coalesce(session_id,'')))=0) FROM threads WHERE id=?",
+            [&t.id], |r| r.get(0))?)
+    }
+
+    pub(crate) fn cloud_head(&self, thread: &str) -> Result<Option<Item>> {
+        Self::cloud_head_in(&self.conn(), thread)
+    }
+
+    pub(crate) fn cloud_head_in(c: &rusqlite::Connection, thread: &str) -> Result<Option<Item>> {
+        Ok(c.query_row(
             &format!("SELECT {ITEM_COLS} FROM thread_items WHERE thread_id=?1 AND {CLOUD_OPEN} ORDER BY rowid LIMIT 1"),
             [thread], item_row,
         ).optional()?)
@@ -1222,7 +1266,10 @@ impl Store {
         recovery: Option<&Thread>, now: i64) -> Result<Thread> {
         if generation < 0 || generation == i64::MAX { bail!("Invalid Codex cloud generation"); }
         let mut c = self.conn();
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // The claim replaces the monitor. A turn it still owes a result for goes to the timeline
+        // first, or the claim fails.
+        if !create { crate::projects::recovery::receipt::keep_in(&tx, id)?; }
         let mut t = Self::claim_run(&tx, id, account, generation)?;
         if !t.cloud || t.backend != "codex" { bail!("Expected a Codex cloud worker"); }
         if t.codex_history_only() { bail!("Read-only Codex history cannot start a worker"); }
@@ -1268,8 +1315,7 @@ impl Store {
             let saved = t.cloud_monitor.take();
             let mut monitor = retained_monitor(&tx, &t, saved, now)?.context("Conflicting Codex history")?;
             monitor.restore_clock(t.started_at, now);
-            monitor.receipt_turn = None;
-            monitor.receipt_item = None;
+            monitor.clear_receipt();
             monitor.passive = true;
             if let Some(r) = &mut monitor.recovery {
                 if r.generation != generation || r.account != account || Some(&r.session) != t.session_id.as_ref()
@@ -1295,6 +1341,16 @@ impl Store {
                 // Arm before publishing the sender. A crash here must leave
                 // an interrupted worker for the next startup scan.
                 tx.execute("UPDATE threads SET status='working',error=NULL WHERE id=?1", [id])?;
+            }
+            // Someone restored the monitor of an interrupted turn by hand. That isn't on a deadline,
+            // but it says no more about the turn, which keeps its reservation until Codex answers.
+            if recovery.is_none() && t.codex_interrupted() && monitor.recovery.is_none()
+                && !matches!(monitor.state.as_str(), "completed" | "failed") {
+                monitor.recovery = Some(CloudRecovery {
+                    deadline_ms: now.saturating_add(CloudMonitor::RECOVERY_MS),
+                    generation: t.generation, account: account.into(), env: t.cloud_env.clone(),
+                    session: t.session_id.clone().context("Missing Codex session")?, timed_out: false, manual: true,
+                });
             }
             if monitor.recovery.is_none() && monitor.state == "completed" && monitor.last_event.is_some_and(|at| at > 0 && at <= now) {
                 monitor.stream_generation = None;
@@ -1375,10 +1431,18 @@ impl Store {
             let current: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND generation=?2 AND account_id=?3
                     AND session_id=?4 AND cloud_env IS ?5 AND project_id=?6 AND status='stopped' AND error=?7
-                    AND kind='worker' AND cloud=1 AND backend='codex' AND profile!='read_only')",
+                    AND kind='worker' AND cloud=1 AND backend='codex'
+                    AND (profile!='read_only' OR created_by IN ('autopilot','cloud-review')))",
                 params![t.id, t.generation, t.account_id, t.session_id, t.cloud_env, t.project_id, CODEX_INTERRUPTED],
                 |row| row.get(0))?;
-            if current {
+            // Every start fails the same way while Codex can't be reached. Say it once per
+            // interruption: only a restored monitor advances the generation.
+            let told: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM thread_items i JOIN threads h ON h.id=i.thread_id
+                    JOIN json_each(CASE WHEN json_valid(i.data) THEN i.data ELSE '{}' END,'$.codex_unavailable') u
+                    WHERE h.project_id=?1 AND i.kind='note' AND u.key=?2 AND u.value=?3)",
+                params![t.project_id, t.id, t.generation], |row| row.get(0))?;
+            if current && !told {
                 groups.entry(t.project_id.clone()).or_default().insert(t.number, (t.id.clone(), false));
             }
         }
@@ -1399,10 +1463,14 @@ impl Store {
                 }
             }
             message.push_str("Remote state unknown. Tasks may still be running. No cancellation or check-in was sent. Check chatgpt.com/codex before taking action.");
+            let failed: serde_json::Map<_, _> = unavailable.iter()
+                .filter(|t| workers.get(&t.number).is_some_and(|(id, expired)| *id == t.id && !expired))
+                .map(|t| (t.id.clone(), t.generation.into())).collect();
+            let data = (!failed.is_empty()).then(|| serde_json::json!({"codex_unavailable": failed}).to_string());
             items.push(tx.query_row(&format!(
-                "INSERT INTO thread_items(id,thread_id,kind,label,text,created_at)
-                 VALUES(?1,?2,'note','Council',?3,?4) RETURNING {ITEM_COLS}"),
-                params![uuid::Uuid::new_v4().to_string(), target.as_ref().unwrap_or(fallback), message, now_ms()], item_row)?);
+                "INSERT INTO thread_items(id,thread_id,kind,label,text,data,created_at)
+                 VALUES(?1,?2,'note','Council',?3,?5,?4) RETURNING {ITEM_COLS}"),
+                params![uuid::Uuid::new_v4().to_string(), target.as_ref().unwrap_or(fallback), message, now_ms(), data], item_row)?);
         }
         tx.commit()?;
         Ok(items)
@@ -1577,6 +1645,11 @@ impl Store {
         c.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?"), [id], thread_row)
     }
 
+    /// The same worker as `thread` returns: its monitor is checked against its saved stream.
+    pub(crate) fn thread_with_history_in(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Thread> {
+        c.query_row(&format!("SELECT {THREAD_COLS}, cloud_phase FROM threads WHERE id=?"), [id], |r| thread_with_history(c, r))
+    }
+
     fn status_write(&self, id: &str, turn: Option<&str>,
         write: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<usize>) -> Result<usize> {
         let mut c = self.conn();
@@ -1650,8 +1723,7 @@ impl Store {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut settled = monitor.clone();
-        settled.receipt_turn = None;
-        settled.receipt_item = None;
+        settled.clear_receipt();
         let t = tx.query_row(&format!(
             "UPDATE threads SET status=?7,error=?8,updated_at=?9,last_activity=NULL,cloud_monitor=?10
              WHERE id=?1 AND generation=?2 AND account_id=?3 AND session_id=?4 AND cloud_env IS ?5
@@ -1972,7 +2044,8 @@ impl Store {
         let ids = c.prepare("SELECT id FROM threads WHERE status IN ('starting', 'working', 'waiting_for_you')")?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         c.execute(
             "UPDATE threads SET status = 'stopped', error = CASE
-               WHEN cloud=1 AND backend='codex' AND profile='read_only' THEN NULL
+               WHEN cloud=1 AND backend='codex' AND profile='read_only'
+                    AND created_by NOT IN ('autopilot','cloud-review') THEN NULL
                WHEN cloud=1 AND backend='codex' THEN ?1
                ELSE 'Council was closed while this worker was running. Resume to continue.' END
              WHERE status IN ('starting', 'working', 'waiting_for_you')",

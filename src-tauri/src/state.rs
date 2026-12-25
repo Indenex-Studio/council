@@ -42,6 +42,8 @@ pub struct AppState {
     /// Threads whose autonomous handoff message found no free worker slot. Advanced again on
     /// the next slot release, ahead of the queue.
     pub(crate) autopilot_held: Mutex<crate::projects::autopilot::Held>,
+    /// Held while a Claude web session is sent a message, one per thread.
+    pub(crate) web_sends: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     /// When each Claude cloud worker's branch was last read from GitHub (autopilot polling).
     pub(crate) claude_polls: Mutex<std::collections::HashMap<String, i64>>,
     /// Least time between two of those reads. Fixed, except in tests.
@@ -99,6 +101,7 @@ impl AppState {
             sink_cell: Default::default(),
             status_tx: Default::default(),
             autopilot_held: Default::default(),
+            web_sends: Default::default(),
             claude_polls: Default::default(),
             claude_poll_ms: crate::projects::autopilot::CLAUDE_POLL_MS.into(),
             heartbeat_wake: Default::default(),

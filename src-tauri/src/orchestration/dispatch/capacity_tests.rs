@@ -1,0 +1,498 @@
+//! Which saved worker states hold planner slots and files, and how a block explains itself.
+//! Everything is a stored record at a fixed time: no provider, process, network or waiting.
+use super::*;
+use crate::{
+    backends::BackendKind,
+    paths::Paths,
+    projects::{autopilot, web_turns},
+    settings::Settings,
+    store::{now_ms, ProjectInput},
+};
+
+const MIN: i64 = 60_000;
+const HOUR: i64 = 60 * MIN;
+
+struct World {
+    _dir: tempfile::TempDir,
+    st: AppState,
+    project: String,
+    claude: String,
+    codex: String,
+    now: i64,
+}
+
+fn world(limit: u64) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::in_memory().unwrap();
+    let claude = store.add_account(BackendKind::Claude, "a", None).unwrap().id;
+    let codex = store.add_account(BackendKind::Codex, "b", None).unwrap().id;
+    let project = store.create_project(&ProjectInput { name: "One".into(), short: "one".into(), ..Default::default() }).unwrap().id;
+    let st = AppState::new(Paths::under(dir.path()), store, Settings { max_workers: 4, ..Default::default() });
+    let w = World { _dir: dir, st, project, claude, codex, now: now_ms() };
+    w.policy(json!({"max_parallel": limit}));
+    w
+}
+
+impl World {
+    fn policy(&self, policy: Value) {
+        ipc::set_state(&self.st, json!({"scope":"project","project_id":self.project,"policy":policy})).unwrap();
+    }
+
+    fn worker(&self, project: &str, backend: &str, cloud: bool, status: &str, files: &str) -> Thread {
+        let account = if backend == "claude" { &self.claude } else { &self.codex };
+        let t = self.st.store.insert_thread(project, "Secret title", "Secret task", backend, account, None,
+            "edit_in_worktree", "user", "worker", cloud).unwrap();
+        attach(&self.st.store, &t, &json!({"files":[files]})).unwrap();
+        self.st.store.conn().execute("UPDATE threads SET status=?2 WHERE id=?1", params![t.id, status]).unwrap();
+        self.st.store.thread(&t.id).unwrap()
+    }
+
+    /// A Claude web session that was launched `ago` before now.
+    fn web(&self, files: &str, ago: i64) -> Thread {
+        let t = self.worker(&self.project, "claude", true, "cloud_pending", files);
+        self.st.store.conn().execute("UPDATE threads SET started_at=?2,session_id='session_secret' WHERE id=?1",
+            params![t.id, self.now - ago]).unwrap();
+        // Creates the table, then leaves only the rows a test writes.
+        autopilot::web_session_read(&self.st.store, &t.id, None).unwrap();
+        self.st.store.conn().execute("DELETE FROM autopilot_actions WHERE thread_id=?", [&t.id]).unwrap();
+        self.st.store.thread(&t.id).unwrap()
+    }
+
+    fn action(&self, t: &Thread, sha: &str, action: &str, ago: i64) {
+        self.st.store.conn().execute(
+            "INSERT OR REPLACE INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,?3,?4,1)",
+            params![t.id, sha, action, self.now - ago]).unwrap();
+    }
+
+    fn message(&self, t: &Thread, status: &str, ago: i64) -> crate::store::Item {
+        let i = self.st.store.add_item(&t.id, "user", "Council", "Secret message", None, Some(status), None).unwrap();
+        self.st.store.conn().execute("UPDATE thread_items SET created_at=?2 WHERE id=?1", params![i.id, self.now - ago]).unwrap();
+        i
+    }
+
+    fn verdict(&self, t: &Thread, sha: &str, passed: bool) {
+        self.st.store.add_item(&t.id, "review", "Reviewer", "Secret finding",
+            Some(&json!({"passed":passed,"commit":sha,"expected_sha":sha,"by_thread":"r"})),
+            Some(if passed { "passed" } else { "failed" }), None).unwrap();
+    }
+
+    /// The branch was just read with this head, first seen `ago`. Its commit marks `turn` finished.
+    fn push(&self, t: &Thread, sha: &str, turn: Option<i64>, ago: i64) {
+        self.action(t, sha, "seen", ago);
+        if let Some(turn) = turn {
+            self.action(t, sha, "marked", ago);
+            self.st.store.conn().execute("UPDATE autopilot_actions SET detail=?3 WHERE thread_id=?1 AND sha=?2 AND action='marked'",
+                params![t.id, sha, turn.to_string()]).unwrap();
+        }
+        self.read(t, Some(sha), 0);
+    }
+
+    fn read(&self, t: &Thread, sha: Option<&str>, ago: i64) {
+        self.action(t, "", "read", ago);
+        self.st.store.conn().execute("UPDATE autopilot_actions SET detail=?2 WHERE thread_id=?1 AND action='read'", params![t.id, sha]).unwrap();
+    }
+
+    /// The records of a message to a web session: `sent`, `failed`, or `sending` when nobody knows.
+    fn send(&self, t: &Thread, status: &str, ago: i64) -> i64 {
+        self.message(t, status, ago);
+        let turn = web_turns::begin(&self.st.store, &t.id).unwrap();
+        match status {
+            "failed" => web_turns::fail(&self.st.store, &t.id, turn).unwrap(),
+            _ => self.action(t, "", "messaged", ago),
+        }
+        turn
+    }
+
+    /// A web session whose push `x` marked its launch finished an hour ago.
+    fn finished(&self, files: &str) -> Thread {
+        let t = self.web(files, 5 * HOUR);
+        self.push(&t, "x", Some(0), HOUR);
+        t
+    }
+
+    /// `t` takes no slot any more, but nobody else gets its files.
+    fn files_only(&self, t: &Thread, what: &str) {
+        self.policy(json!({"max_parallel": 1}));
+        assert_eq!(self.hold(&self.next("elsewhere")), None, "{what}: its slot is free");
+        let b = self.block(&self.next("src/a/b"));
+        assert_eq!((&b["reason"], &b["capacity"]["owner_state"], &b["capacity"]["owner_number"]),
+            (&json!("file_conflict"), &json!("files_only"), &json!(t.number)), "{what}");
+        assert_eq!((&b["capacity"]["files_only"], &b["capacity"]["uncertain"]), (&json!(1), &json!(0)), "{what}");
+    }
+
+    /// Council closed while this Codex cloud turn ran.
+    fn interrupt(&self, t: &Thread) {
+        self.st.store.conn().execute("UPDATE threads SET cloud_phase='sent',session_id='s',generation=1,started_at=?2,
+            branch='codex/x',base='main',reserved_repo='org/demo' WHERE id=?1", params![t.id, self.now]).unwrap();
+        self.st.store.mark_threads_interrupted().unwrap();
+        assert!(self.st.store.thread(&t.id).unwrap().codex_interrupted());
+    }
+
+    /// The queued candidate, on files nobody else declares unless said otherwise.
+    fn next(&self, files: &str) -> Thread {
+        self.worker(&self.project, "claude", true, "queued", files)
+    }
+
+    fn hold(&self, t: &Thread) -> Option<String> {
+        hold(&self.st, t).unwrap()
+    }
+
+    fn plan(&self, t: &Thread) -> Value {
+        snapshot(&self.st, t).unwrap().unwrap()
+    }
+
+    /// `t` alone keeps the only slot, and with a second slot it still keeps its files.
+    fn reserved(&self, t: &Thread, next: &Thread, what: &str) {
+        self.policy(json!({"max_parallel": 1}));
+        let b = self.block(next);
+        assert_eq!(b["reason"], "parallel_limit", "{what}");
+        assert_eq!((&b["capacity"]["limit"], &b["capacity"]["uncertain_workers"]), (&json!("project_cap"), &json!([t.number])), "{what}");
+        self.policy(json!({"max_parallel": 2}));
+        let b = self.block(next);
+        assert_eq!((&b["reason"], &b["capacity"]["owner_state"], &b["capacity"]["owner_number"]),
+            (&json!("file_conflict"), &json!("uncertain"), &json!(t.number)), "{what}");
+        self.policy(json!({"max_parallel": 1}));
+    }
+
+    fn block(&self, t: &Thread) -> Value {
+        self.plan(t)["blocked"].as_array().unwrap().iter().find(|b| b["id"] == t.id).unwrap().clone()
+    }
+}
+
+/// The incident: a queued worker met `parallel_limit` beside 14 `cloud_pending` records whose work
+/// was reviewed, escalated, or had a correction refused before it reached the session.
+#[test]
+fn fourteen_finished_web_sessions_hold_no_slot() {
+    let w = world(1);
+    for n in 0..14 {
+        let t = w.finished(&format!("done/{n}"));
+        match n % 3 {
+            0 => w.verdict(&t, "x", true),
+            1 => {
+                w.verdict(&t, "x", false);
+                w.message(&t, "failed", MIN);
+            }
+            _ => w.action(&t, "x", "escalate", MIN),
+        }
+    }
+    let next = w.next("next");
+    assert_eq!(w.hold(&next), None);
+    let c = &w.plan(&next)["capacity"];
+    assert_eq!((&c["released_finished"], &c["uncertain"], &c["confirmed"]), (&json!(14), &json!(0), &json!(0)));
+}
+
+/// Only the latest message's own number ends a session's work, however pushes, reads and
+/// deliveries were timed.
+#[test]
+fn only_the_latest_messages_finish_releases_a_session() {
+    type Change = fn(&World, &Thread);
+    let cases: [(&str, bool, Change); 12] = [
+        ("finished its only task", true, |_, _| {}),
+        ("a newer unmarked push", false, |w, t| w.push(t, "y", None, 30 * MIN)),
+        ("a message after the finish", false, |w, t| { w.send(t, "sent", 30 * MIN); }),
+        ("the launch's trailer again after a message", false, |w, t| {
+            w.send(t, "sent", 30 * MIN);
+            w.push(t, "y", Some(0), 20 * MIN);
+        }),
+        ("one message, answered", true, |w, t| {
+            w.send(t, "sent", 30 * MIN);
+            w.push(t, "y", Some(1), 20 * MIN);
+        }),
+        ("two messages, one finish", false, |w, t| {
+            w.send(t, "sent", 40 * MIN);
+            w.send(t, "sent", 30 * MIN);
+            w.push(t, "y", Some(1), 20 * MIN);
+        }),
+        ("two messages, the last one answered", true, |w, t| {
+            w.send(t, "sent", 40 * MIN);
+            w.send(t, "sent", 30 * MIN);
+            w.push(t, "y", Some(2), 20 * MIN);
+        }),
+        // The push was read before the CLI returned, so its times look older than the delivery.
+        ("an answer that was read before its delivery was recorded", true, |w, t| {
+            w.send(t, "sent", 10 * MIN);
+            w.push(t, "y", Some(1), 20 * MIN);
+        }),
+        ("a failed message, then its retry", false, |w, t| {
+            w.send(t, "failed", 40 * MIN);
+            w.send(t, "sent", 30 * MIN);
+            w.push(t, "y", Some(1), 20 * MIN);
+        }),
+        ("a failed message, then its answered retry", true, |w, t| {
+            w.send(t, "failed", 40 * MIN);
+            w.send(t, "sent", 30 * MIN);
+            w.push(t, "y", Some(2), 20 * MIN);
+        }),
+        ("only failed messages", true, |w, t| {
+            w.send(t, "failed", 40 * MIN);
+            w.send(t, "failed", 30 * MIN);
+        }),
+        ("a branch reset to an older marked head after a message", false, |w, t| {
+            w.send(t, "sent", 40 * MIN);
+            w.push(t, "y", Some(1), 30 * MIN);
+            w.read(t, Some("x"), 0);
+        }),
+    ];
+    for (what, ends, change) in cases {
+        let w = world(1);
+        let t = w.finished("src/a");
+        change(&w, &t);
+        let next = w.next("src/a");
+        if ends {
+            assert_eq!(w.hold(&next), None, "{what}");
+        } else {
+            w.reserved(&t, &next, what);
+        }
+    }
+}
+
+/// Nobody knows whether a cut-off send arrived. An answer to it, or to a later message, settles it.
+#[test]
+fn an_unresolved_send_holds_until_it_is_answered() {
+    let w = world(1);
+    let t = w.finished("src/a");
+    let next = w.next("src/a");
+    let turn = w.send(&t, "sending", 50 * MIN);
+    w.reserved(&t, &next, "cut off");
+    w.push(&t, "y", Some(0), 30 * MIN);
+    w.reserved(&t, &next, "an older finish");
+    w.push(&t, "z", Some(turn), 20 * MIN);
+    assert_eq!(w.hold(&next), None, "it arrived and was finished");
+    let later = w.send(&t, "sent", 10 * MIN);
+    w.reserved(&t, &next, "new work");
+    w.push(&t, "v", Some(later), 5 * MIN);
+    assert_eq!(w.hold(&next), None);
+    // The owner's own word always settles it.
+    w.send(&t, "sending", MIN);
+    w.reserved(&t, &next, "cut off again");
+    w.st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?", [&t.id]).unwrap();
+    assert_eq!(w.hold(&next), None);
+}
+
+/// Before messages were numbered, every one asked for the launch's trailer again. Such a finish
+/// may answer any of them.
+#[test]
+fn a_finish_after_an_unnumbered_message_proves_nothing() {
+    for (status, ends) in [("sent", false), ("sending", false), ("failed", true)] {
+        let w = world(1);
+        let t = w.finished("src/a");
+        w.message(&t, status, 90 * MIN);
+        let next = w.next("src/a");
+        if ends {
+            assert_eq!(w.hold(&next), None, "{status}");
+        } else {
+            w.reserved(&t, &next, status);
+            let turn = w.send(&t, "sent", 30 * MIN);
+            w.push(&t, "y", Some(turn), 20 * MIN);
+            assert_eq!(w.hold(&next), None, "a numbered finish covers everything before it");
+        }
+    }
+}
+
+/// Without a finish trailer, a session that may still be working keeps its slot and files.
+#[test]
+fn unknown_web_sessions_keep_slots_and_files() {
+    let unknown: [(&str, fn(&World, &Thread)); 5] = [
+        ("launched days ago, never read", |_, _| {}),
+        ("pushed only", |w, t| w.push(t, "x", None, 2 * HOUR)),
+        ("pushed long ago and not read since", |w, t| {
+            w.push(t, "x", None, 40 * HOUR);
+            w.read(t, Some("x"), 40 * HOUR);
+        }),
+        ("a message, then an escalation of the push before it", |w, t| {
+            w.push(t, "x", None, 2 * HOUR);
+            w.send(t, "sent", HOUR);
+            w.action(t, "x", "escalate", 30 * MIN);
+        }),
+        ("finish claim cut off before it was recorded", |w, t| {
+            w.push(t, "x", Some(0), HOUR);
+            w.st.store.conn().execute("UPDATE autopilot_actions SET completed=0 WHERE action='marked'", []).unwrap();
+        }),
+    ];
+    for (what, change) in unknown {
+        let w = world(1);
+        let t = w.web("src/a", 72 * HOUR);
+        change(&w, &t);
+        w.reserved(&t, &w.next("src/a"), what);
+    }
+}
+
+/// Hours of silence, a quiet push or an escalation free the slot for other work (PR 87), but they
+/// never prove an end: the files stay with the session until someone confirms it.
+#[test]
+fn silent_web_sessions_keep_only_their_files() {
+    let silent: [(&str, fn(&World, &Thread)); 5] = [
+        ("silent for days with the branch read just now", |w, t| w.read(t, None, 0)),
+        ("silent for hours after a push", |w, t| w.push(t, "x", None, 9 * HOUR)),
+        ("silent for hours after a cut-off send", |w, t| {
+            w.send(t, "sending", 9 * HOUR);
+            w.read(t, None, 0);
+        }),
+        ("a quiet checkpoint", |w, t| {
+            w.push(t, "x", None, 4 * HOUR);
+            w.action(t, "x", "quiet", HOUR);
+        }),
+        ("reviewed and escalated", |w, t| {
+            w.push(t, "x", None, 2 * HOUR);
+            w.verdict(t, "x", false);
+            w.action(t, "x", "escalate", HOUR);
+        }),
+    ];
+    for (what, change) in silent {
+        let w = world(1);
+        let t = w.web("src/a", 72 * HOUR);
+        change(&w, &t);
+        w.files_only(&t, what);
+        // A message to it is work again.
+        w.send(&t, "sent", 0);
+        w.reserved(&t, &w.next("src/a"), what);
+    }
+}
+
+/// When every slot is genuinely reserved the block says so, without anything private in it.
+#[test]
+fn a_full_project_explains_its_reservations() {
+    let w = world(14);
+    let mut numbers: Vec<_> = (0..13).map(|n| w.web(&format!("secret/{n}"), HOUR).number).collect();
+    numbers.sort_unstable();
+    numbers.truncate(LISTED);
+    w.worker(&w.project, "codex", true, "working", "secret/codex");
+    w.finished("secret/finished");
+    let next = w.next("next");
+    let b = w.block(&next);
+    let c = &b["capacity"];
+    assert_eq!((&b["reason"], &c["limit"], &c["max_parallel"]), (&json!("parallel_limit"), &json!("project_cap"), &json!(14)));
+    assert_eq!((&c["confirmed"], &c["uncertain"], &c["released_finished"]), (&json!(1), &json!(13), &json!(1)));
+    assert_eq!(c["uncertain_workers"], json!(numbers));
+    assert!(c["action"].as_str().unwrap().contains("mark the finished ones done"));
+    let text = c.to_string();
+    for private in ["Secret", "secret", w.claude.as_str(), w.codex.as_str(), w.project.as_str()] {
+        assert!(!text.contains(private), "{text}");
+    }
+    // The reason codes and the error that callers match on are unchanged.
+    assert_eq!(w.hold(&next).as_deref(), Some("parallel_limit"));
+    let e = check(&w.plan(&next), &next).unwrap_err();
+    assert!(held(&e));
+    let blocks: Value = serde_json::from_str(&e.downcast_ref::<Held>().unwrap().0).unwrap();
+    assert!(blocks.as_array().unwrap().iter().any(|b| b["id"] == next.id && b["reason"] == "parallel_limit" && b["capacity"] == *c));
+}
+
+#[test]
+fn each_cap_is_named_and_enforced() {
+    // The project's own limit, met by turns Council can see.
+    let w = world(2);
+    for n in 0..2 {
+        w.worker(&w.project, "claude", false, "working", &format!("local/{n}"));
+    }
+    let next = w.next("next");
+    let c = &w.block(&next)["capacity"];
+    assert_eq!((&c["limit"], &c["confirmed"], &c["uncertain"]), (&json!("project_cap"), &json!(2), &json!(0)));
+    assert_eq!(c["action"], "Wait for a running worker to finish.");
+    w.policy(json!({"max_parallel": 3}));
+    assert_eq!(w.hold(&next), None);
+    // An owner's pause holds with nothing running.
+    let w = world(0);
+    let next = w.next("next");
+    assert_eq!(w.block(&next)["capacity"]["limit"], "paused");
+    // The profile's default counts when no limit is set.
+    let w = world(1);
+    w.policy(json!({"profile": "quality"}));
+    let next = w.next("next");
+    assert_eq!(w.plan(&next)["capacity"]["max_parallel"], 2);
+}
+
+/// A provider's limit is explained by that provider's own work and cap.
+#[test]
+fn a_provider_limit_counts_only_that_provider() {
+    let w = world(5);
+    w.policy(json!({"max_parallel": 5, "provider_caps": {"claude": 1, "codex": 3}}));
+    let claude = w.next("next");
+    // An uncertain Codex turn doesn't explain a Claude limit met by visible work.
+    let t = w.worker(&w.project, "codex", true, "working", "src/codex");
+    w.interrupt(&t);
+    assert_eq!(w.hold(&claude), None);
+    w.worker(&w.project, "claude", false, "working", "src/a");
+    let b = w.block(&claude);
+    let c = &b["capacity"];
+    assert_eq!((&b["reason"], &c["limit"], &c["provider"], &c["provider_cap"]), (&json!("provider_limit"), &json!("provider_cap"), &json!("claude"), &json!(1)));
+    assert_eq!((&c["confirmed"], &c["uncertain"], &c["uncertain_workers"]), (&json!(1), &json!(0), &json!([])));
+    assert_eq!(c["action"], "Wait for a running worker to finish.");
+    // The plan's own summary still covers the whole project.
+    assert_eq!(w.plan(&claude)["capacity"]["uncertain"], 1);
+    // Its own uncertain work does.
+    let w = world(5);
+    w.policy(json!({"max_parallel": 5, "provider_caps": {"claude": 1, "codex": 3}}));
+    let t = w.web("src/a", HOUR);
+    let c = &w.block(&w.next("next"))["capacity"];
+    assert_eq!((&c["uncertain_workers"], &c["limit"]), (&json!([t.number]), &json!("provider_cap")));
+    assert!(c["action"].as_str().unwrap().contains("mark the finished ones done"));
+    // No slots at all, set or left out of the map: nothing to wait for, whatever else runs.
+    for caps in [json!({"claude": 0, "codex": 3}), json!({"codex": 3})] {
+        for busy in [false, true] {
+            let w = world(5);
+            w.policy(json!({"max_parallel": 5, "provider_caps": caps}));
+            if busy {
+                w.worker(&w.project, "codex", true, "working", "src/codex");
+                w.web("src/a", HOUR);
+            }
+            let b = w.block(&w.next("next"));
+            let c = &b["capacity"];
+            assert_eq!((&b["reason"], &c["limit"], &c["provider_cap"]), (&json!("provider_limit"), &json!("provider_paused"), &json!(0)));
+            assert!(c["action"].as_str().unwrap().contains("waiting won't start it"));
+        }
+    }
+}
+
+/// Another project's cloud work never counts here. Its local work counts only against this
+/// computer, and only for a local candidate.
+#[test]
+fn unrelated_cloud_and_local_work_uses_only_the_local_limit() {
+    let w = world(1);
+    let other = w.st.store.create_project(&ProjectInput { name: "Two".into(), short: "two".into(), ..Default::default() }).unwrap().id;
+    for _ in 0..14 {
+        w.worker(&other, "claude", true, "cloud_pending", "next");
+    }
+    let cloud = w.next("next");
+    let local = w.worker(&w.project, "claude", false, "queued", "next");
+    assert_eq!((w.hold(&cloud), w.hold(&local)), (None, None));
+    for _ in 0..4 {
+        w.worker(&other, "codex", false, "working", "next");
+    }
+    assert_eq!(w.hold(&cloud), None);
+    let b = w.block(&local);
+    let c = &b["capacity"];
+    assert_eq!((&b["reason"], &c["limit"]), (&json!("parallel_limit"), &json!("local_workers")));
+    assert_eq!((&c["local_running"], &c["max_workers"], &c["max_parallel"], &c["confirmed"], &c["uncertain"]),
+        (&json!(4), &json!(4), &json!(1), &json!(0), &json!(0)));
+}
+
+#[test]
+fn a_conflict_names_a_running_owner() {
+    let w = world(3);
+    let owner = w.worker(&w.project, "claude", false, "waiting_for_you", "src/a");
+    w.web("docs", HOUR);
+    let b = w.block(&w.next("src/a/b"));
+    let c = &b["capacity"];
+    assert_eq!((&b["reason"], &b["owner"], &c["limit"]), (&json!("file_conflict"), &json!(owner.id), &json!("files")));
+    assert_eq!((&c["owner_number"], &c["owner_state"]), (&json!(owner.number), &json!("confirmed")));
+    assert_eq!(c["action"], "Wait for a running worker to finish.");
+    assert_eq!(w.hold(&w.next("other")), None);
+}
+
+/// Ended turns hold nothing. An unconfirmed Codex turn does, whatever its local status says.
+#[test]
+fn terminal_states_release_and_interrupted_codex_turns_do_not() {
+    for (backend, cloud) in [("claude", false), ("claude", true), ("codex", true)] {
+        let w = world(1);
+        for status in ["done", "failed", "stopped", "idle", "queued"] {
+            w.worker(&w.project, backend, cloud, status, "src/a");
+        }
+        let next = w.next("src/a");
+        assert_eq!(w.hold(&next), None, "{backend} {cloud}");
+    }
+    let w = world(1);
+    let t = w.worker(&w.project, "codex", true, "working", "src/a");
+    w.interrupt(&t);
+    let b = w.block(&w.next("next"));
+    assert_eq!((&b["capacity"]["uncertain"], &b["capacity"]["confirmed"]), (&json!(1), &json!(0)));
+}

@@ -1,6 +1,6 @@
 //! The owner can give up one unconfirmed cloud reservation. Nothing else can.
 //! Fixture rows only. No provider or worker process is started.
-use super::reservation_release::{phase, refused, running, tombstone, writer};
+use super::reservation_release::{phase, refused, running, tombstone, writer, writer_of};
 use super::*;
 use crate::optimization::holds::{self, Hold};
 use std::sync::Barrier;
@@ -103,6 +103,31 @@ async fn a_removed_workers_hold_waits_for_one_explicit_acknowledgement() {
     assert_eq!(st.store.change_count(), before);
     assert!(admission::stage(&st, &first).is_err(), "no second send right");
     assert!(admission::claim(&st, &conflict).unwrap());
+}
+
+/// The planner's own snapshot counts the same launches as this list, so a start that doesn't go
+/// through the queue can't take their slot or files either.
+#[tokio::test]
+async fn the_planner_reserves_what_the_owner_has_not_acknowledged() {
+    use crate::orchestration::dispatch;
+    for (removed, limit, reason) in [(false, 1, "parallel_limit"), (true, 1, "parallel_limit"), (false, 3, "file_conflict"), (true, 3, "file_conflict")] {
+        let root = tempfile::tempdir().unwrap();
+        let (st, projects, account) = host(root.path());
+        let first = unconfirmed(&st, &projects[0], &account, "fixture/first");
+        let next = queued_web(&st, &projects[0], &account, "fixture/second");
+        let other = queued_web(&st, &projects[1], &account, "fixture/other");
+        if removed {
+            st.store.delete_thread(&first.id).unwrap();
+        }
+        // Without any planner setting it still counts.
+        assert!(dispatch::hold(&st, &next).unwrap().is_some(), "removed {removed}");
+        crate::orchestration::ipc::set_state(&st, json!({"scope":"project","project_id":projects[0],"policy":{"max_parallel":limit}})).unwrap();
+        assert_eq!(dispatch::hold(&st, &next).unwrap().as_deref(), Some(reason), "removed {removed}");
+        assert_eq!(dispatch::snapshot(&st, &next).unwrap().unwrap()["capacity"]["uncertain"], 1);
+        assert_eq!(dispatch::hold(&st, &other).unwrap(), None, "another project");
+        acknowledge(&st, &inspected(&st).remove(0)).await.unwrap();
+        assert_eq!(dispatch::hold(&st, &next).unwrap(), None, "removed {removed}");
+    }
 }
 
 /// T262: marking an unconfirmed cloud worker done must not release its files. Completion is
@@ -307,7 +332,8 @@ async fn concurrent_acknowledgements_and_removal_have_one_winner() {
 async fn a_full_queue_frees_one_place_per_acknowledgement() {
     let root = tempfile::tempdir().unwrap();
     let (st, projects, _) = host(root.path());
-    let t = writer(&st, &projects[0]);
+    // Its own files, so that only the queue's limit holds it.
+    let t = writer_of(&st, &projects[0], json!({"files":["own"]}));
     // The same worker key in both projects, then 254 more in the second.
     for (project, from, to) in [(&projects[0], 1, 1), (&projects[1], 1, 255)] {
         for table in ["optimization_work_queue", "optimization_retired"] {
@@ -360,4 +386,23 @@ async fn a_full_queue_frees_one_place_per_acknowledgement() {
         .unwrap()
         .iter()
         .any(|h| h["hold"]["id"] == "gone-1" && h["hold"]["project"] == projects[1]));
+}
+
+/// A reviewer whose launch was never confirmed holds its slot until it is marked done, which is how
+/// Council's report asks for a new one.
+#[tokio::test]
+async fn marking_a_lost_reviewer_done_lets_a_new_one_start() {
+    use crate::orchestration::dispatch;
+    for done in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (st, projects, account) = host(root.path());
+        let first = unconfirmed(&st, &projects[0], &account, "fixture/first");
+        st.store.conn().execute("UPDATE threads SET profile='read_only',backend='codex',created_by='autopilot' WHERE id=?1", [&first.id]).unwrap();
+        let next = queued_web(&st, &projects[0], &account, "fixture/second");
+        crate::orchestration::ipc::set_state(&st, json!({"scope":"project","project_id":projects[0],"policy":{"max_parallel":1}})).unwrap();
+        let t = st.store.thread(&first.id).unwrap();
+        assert!(st.store.cloud_launch_unconfirmed(&t).unwrap());
+        if done { st.store.finish_worker(&t.id, t.generation, None).unwrap(); }
+        assert_eq!(dispatch::hold(&st, &next).unwrap().as_deref(), (!done).then_some("parallel_limit"));
+    }
 }

@@ -5,6 +5,10 @@ use rusqlite::OptionalExtension;
 
 /// A queued local writer without a file scope, which reserves ".".
 pub(super) fn writer(st: &AppState, project: &str) -> Thread {
+    writer_of(st, project, json!({}))
+}
+
+pub(super) fn writer_of(st: &AppState, project: &str, task: Value) -> Thread {
     let p = st.store.project(project).unwrap();
     let author = p.coordinator_account_id.unwrap();
     let t = st
@@ -19,7 +23,7 @@ pub(super) fn writer(st: &AppState, project: &str) -> Thread {
             "edit_in_worktree",
             "user",
             "worker",
-            &json!({}),
+            &task,
             &json!({}),
             true,
             false,
