@@ -37,6 +37,19 @@ pub(super) fn check_launcher(dir: &std::path::Path, repo: &str) -> Result<()> {
     Ok(())
 }
 
+/// A git that was killed (a crash of the computer, or of Council) leaves its lock files, and with one
+/// in place every later launch of the project fails. Only Council uses this checkout and no git of
+/// its own runs longer than `NETWORK_LIMIT`, so an older lock has no owner.
+fn clear_stale_locks(git_dir: &std::path::Path) {
+    for name in ["index.lock", "shallow.lock", "HEAD.lock", "config.lock", "packed-refs.lock"] {
+        let lock = git_dir.join(name);
+        let age = std::fs::symlink_metadata(&lock).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|a| a > super::git::NETWORK_LIMIT * 2) && std::fs::remove_file(&lock).is_ok() {
+            eprintln!("council: removed the stale lock {}", lock.display());
+        }
+    }
+}
+
 pub(super) fn gh_helper(st: &AppState) -> Result<String> {
     let gh = crate::github::gh_program(st)?;
     Ok(format!("credential.helper=!{} auth git-credential", gh.display()))
@@ -52,8 +65,12 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
     let repo = project.github_repo.clone().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let dir = launcher_dir(st, &project.id, &repo, &base);
+    // One launch at a time prepares a checkout: two would refuse each other over its lock files.
+    static PREPARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = PREPARING.lock().await;
     if dir.join(".git").exists() {
         check_launcher(&dir, &repo)?;
+        clear_stale_locks(&dir.join(".git"));
     }
     let helper = gh_helper(st)?;
     let run = |args: Vec<String>, cwd: Option<PathBuf>| async move {
@@ -61,7 +78,9 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
         if let Some(d) = &cwd {
             c.arg("-C").arg(d);
         }
-        let out = c.args(&args).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).output().await?;
+        let out = c.args(&args).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).kill_on_drop(true).output();
+        // The queue waits for this: a connection that never answers must end.
+        let out = tokio::time::timeout(super::git::NETWORK_LIMIT, out).await.context("git timed out")??;
         if !out.status.success() {
             bail!("git {} failed: {}", args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).cloned().unwrap_or_default(), String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -205,4 +224,21 @@ pub fn check_cloud_ok(project: &Project) -> Result<()> {
         bail!("Cloud workers need the project's GitHub repo (Project → Settings)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod launcher_lock_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_lock_without_an_owner_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, age) in [("shallow.lock", 3600), ("index.lock", 5)] {
+            let f = std::fs::File::create(dir.path().join(name)).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        }
+        clear_stale_locks(dir.path());
+        assert!(!dir.path().join("shallow.lock").exists());
+        assert!(dir.path().join("index.lock").exists(), "a git may still hold it");
+    }
 }

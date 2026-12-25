@@ -83,6 +83,9 @@ pub(crate) fn waiting_for(st: &AppState, t: &Thread) -> Option<serde_json::Value
     let Some(account) = t.account_id.as_deref() else {
         return because("It has no account");
     };
+    if let Some(until) = super::cloud_capacity::waits_until(st, t) {
+        return because(&format!("Its last launch failed before anything was sent; it tries again in {} min", (until - crate::store::now_ms() + 59_999) / 60_000));
+    }
     // A new Codex cloud task waits for room on its account (see cloud_capacity).
     if let Some(reason) = super::cloud_capacity::hold(st, t) {
         return because(&reason);
@@ -135,7 +138,36 @@ pub(crate) async fn probe(
     }
 }
 
+/// Start what can start now. A new cloud worker is launched after the pass, without the queue lock:
+/// it downloads from GitHub first, and nothing else has to wait for that. Then the queue is read
+/// again, because the next cloud worker waited for it.
 async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Pass> {
+    let mut launch = None;
+    let pass = start_ready(st, sink, heartbeat, &mut launch).await;
+    if heartbeat {
+        if let Some(first) = launch {
+            let (st, sink) = (st.clone(), sink.clone());
+            tokio::spawn(async move { launch_waiting(&st, &sink, first).await });
+        }
+    } else if let Some(first) = launch {
+        launch_waiting(st, sink, first).await;
+    }
+    pass
+}
+
+type CloudStart = (super::CloudClaim, tokio::sync::OwnedMutexGuard<()>);
+
+async fn launch_waiting(st: &Arc<AppState>, sink: &Sink, first: CloudStart) {
+    let mut launch = Some(first);
+    while let Some((claimed, one)) = launch.take() {
+        let _ = super::run_cloud_launch(st, sink, claimed).await;
+        drop(one);
+        start_ready(st, sink, false, &mut launch).await;
+    }
+}
+
+/// One pass over the queue, under its lock. Puts the cloud worker it claimed, if any, in `launch`.
+async fn start_ready(st: &Arc<AppState>, sink: &Sink, heartbeat: bool, launch: &mut Option<CloudStart>) -> Option<Pass> {
     let mut cursor = st.queue_lock.lock().await;
     let enabled = st.settings().heartbeat_minutes > 0;
     if heartbeat && !enabled {
@@ -207,6 +239,12 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Pass>
             // Replan after every reservation, including those made by another
             // project. The launch paths revalidate placement, billing and generation.
             if eligible(st, &t) {
+                // One cloud launch at a time. The pass after it takes the next one.
+                let one = match t.cloud.then(|| st.cloud_start.clone().try_lock_owned()) {
+                    Some(Err(_)) => continue,
+                    Some(Ok(one)) => Some(one),
+                    None => None,
+                };
                 // Preserve T208's definitive local preflight failure path. No
                 // external launch is possible on a rejected route.
                 if !t.cloud && enabled && !review {
@@ -262,8 +300,10 @@ async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Pass>
                         }
                     }
                 };
-                if t.cloud {
-                    let _ = super::dispatch_cloud_queue(st, sink, &t).await;
+                if let Some(one) = one {
+                    if let Ok(Some(claimed)) = super::claim_cloud_launch(st, &t) {
+                        *launch = Some((claimed, one));
+                    }
                 } else {
                     start_local(st, sink, &t, intent).await;
                 }

@@ -433,6 +433,12 @@ fn folder_of(t: &Thread) -> Option<PathBuf> {
 pub async fn worker_spec(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     if thread.cloud { bail!("Cloud workers cannot run locally"); }
     if thread.branch.is_some() { st.store.check_worker_target(thread, None)?; }
+    spec_for(st, thread).await
+}
+
+/// [`worker_spec`] for a thread whose reservation the caller has checked: a switch describes the
+/// worker on an account that isn't saved yet.
+async fn spec_for(st: &AppState, thread: &Thread) -> Result<LaunchSpec> {
     let project = st.store.project(&thread.project_id)?;
     let account: Account = st.store.account(thread.account_id.as_deref().unwrap_or("")).context("This worker's account was removed in Settings")?;
     let s = st.settings();
@@ -915,7 +921,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     let branch = git::branch_name(pattern, &project.short, thread.number, thread.issue, &thread.title);
     let env = project.worker_tools.codex_cloud_env.trim();
     let label = if created_by == "user" { settings.user_name } else { "Coordinator".into() };
-    let _guard = st.queue_lock.lock().await;
+    let guard = st.queue_lock.lock().await;
     let item = match st.store.queue_cloud_launch(&thread, project, &branch, &base, (!claude && !env.is_empty()).then_some(env), &label) {
         Ok(item) => item,
         Err(e) => return fail(e),
@@ -926,33 +932,66 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
         Some(reason) => Some(reason),
         None => cloud_capacity::hold(&st, &thread),
     };
+    // One new cloud worker launches at a time. Another waits in the queue, where the pass after
+    // that launch finds it, so its coordinator isn't kept waiting for someone else's download.
+    let one = st.cloud_start.clone().try_lock_owned();
+    let hold = hold.or_else(|| one.is_err().then(|| "another cloud worker is being launched".into()));
     if let Some(reason) = hold {
         if !queue::stage(&st, &sink, &thread)? { return st.store.thread(&thread.id); }
         note(&st, &sink, &thread.id, &format!("Queued: {reason} (when it was queued)"));
         emit(&sink, &thread.id, "status", json!({"status":"queued","generation":thread.generation,"project_id":thread.project_id}));
         return Ok(thread);
     }
-    dispatch_cloud_queue(&st, &sink, &thread).await?;
+    let claimed = claim_cloud_launch(&st, &thread)?;
+    drop(guard);
+    let result = match claimed {
+        Some(claimed) => run_cloud_launch(&st, &sink, claimed).await,
+        None => Ok(()),
+    };
+    drop(one);
+    // Another cloud worker may have been queued because of this launch.
+    if st.store.threads(None)?.iter().any(|t| t.cloud && t.status == "queued") {
+        queue::recheck_after(st.clone(), sink.clone(), 0);
+    }
+    result?;
     st.store.thread(&thread.id)
 }
 
+/// A new cloud worker that left the queue and is now to be launched, once.
+struct CloudClaim {
+    thread: Thread,
+    claim_issue: bool,
+}
+
 /// Only a durable, unconsumed queue entry can start a new cloud task.
-/// The queue lock spans capacity checks and registration for both providers.
-async fn dispatch_cloud_queue(st: &Arc<AppState>, sink: &Sink, queued: &Thread) -> Result<()> {
-    let id = &queued.id;
+/// The queue lock spans the capacity checks and this claim. From here on the worker counts as
+/// starting everywhere, so its launch runs without the lock (but with `cloud_start`).
+fn claim_cloud_launch(st: &AppState, queued: &Thread) -> Result<Option<CloudClaim>> {
     // Older Codex starts stamped started_at and claimed the issue before
     // checking capacity. Never repeat that external write on upgrade.
     let claim_issue = queued.started_at.is_none();
-    let Some(thread) = st.store.claim_cloud_queue(id)? else { return Ok(()) };
+    let Some(thread) = st.store.claim_cloud_queue(&queued.id)? else { return Ok(None) };
     // The claim moves the row to starting without a status change report.
     throughput::observe(st, &thread, "queued", "starting");
+    Ok(Some(CloudClaim { thread, claim_issue }))
+}
+
+/// Launch a claimed cloud worker. A failure that can pass (GitHub is slow or unreachable) before
+/// the provider was asked for anything puts it back in the queue instead of failing it for good.
+async fn run_cloud_launch(st: &Arc<AppState>, sink: &Sink, claimed: CloudClaim) -> Result<()> {
+    let CloudClaim { thread, claim_issue } = claimed;
+    let id = &thread.id;
     let result = launch_cloud_queue(st.clone(), sink.clone(), &thread, claim_issue).await;
     if let Err(e) = &result {
+        if cloud_capacity::try_later(st, sink, &thread, e) { return Ok(()); }
         let msg = format!("Cloud launch failed: {e:#}");
         if st.store.fail_cloud_start(&thread, &msg)? {
             emit(sink,id,"status",json!({"status":"failed","error":msg,"generation":thread.generation,"project_id":thread.project_id}));
             status_changed(st,id,"starting","failed");
         }
+    }
+    if result.is_ok() {
+        cloud_capacity::launched(st, id);
     }
     result
 }
@@ -978,6 +1017,11 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
         // adapter verifies it again immediately before provider dispatch.
         crate::orchestration::launch(&st.store, &st.settings(), &account, Some(&project.id), Some(&thread.id), thread.model.as_deref(), None)?;
         let result = claude_cloud::create(&st, &project, thread, &account, &brief).await;
+        // Nothing was asked of Claude yet and the cause can pass: `run_cloud_launch` decides.
+        if result.as_ref().is_err_and(autopilot::may_pass) && st.store.cloud_unsent(&thread.id)? {
+            result?;
+            return Ok(());
+        }
         let status = if result.is_ok() { "cloud_pending" } else { "failed" };
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         st.store.finish_cloud_launch(&thread.id, result.as_ref().ok().map(String::as_str), error.as_deref())?;
@@ -1609,7 +1653,8 @@ pub async fn switch(st: Arc<AppState>, sink: Sink, thread_id: &str, account_id: 
     target.model = model;
     if target.account_id != before.account_id { target.session_id=None; }
     dispatch::require_ready(&st, &target)?;
-    let spec=worker_spec(&st,&target).await?;
+    if before.branch.is_some() { st.store.check_worker_target(&before, None)?; }
+    let spec=spec_for(&st,&target).await?;
     confirm_stopped(&st, thread_id, STOP_CONFIRM).await?;
     let thread = st.store.thread(thread_id)?;
     let old = thread.account_id.as_deref().and_then(|a| st.store.account(a).ok()).map(|a| a.name).unwrap_or_else(|| "another assistant".into());
@@ -2874,6 +2919,71 @@ done
         let _ = stop(&st, &c.id).await;
     }
 
+    /// A coordinator cut off by its usage limit used to wait for the user to write to it, with every
+    /// worker's news waiting behind it.
+    #[tokio::test]
+    async fn a_coordinator_at_its_usage_limit_goes_on_after_the_reset() {
+        let (_t, st, sink, _ev, proj) = setup(false);
+        let claude = st.store.accounts().unwrap().into_iter().find(|a| a.kind == BackendKind::Claude).unwrap();
+        let mut input = project_input(&proj);
+        input.coordinator_account_id = Some(claude.id.clone());
+        let proj = update_project(&st, &proj.id, input).unwrap();
+        let c = coordinator::seat(&st, &proj, "coordinator").unwrap();
+        st.store.set_thread_session(&c.id, Some("sess-1")).unwrap();
+        st.store.set_thread_status(&c.id, "usage_limit", None).unwrap();
+        crate::chats::set_limit(&st, &sink, &claude.id, true, Some(crate::store::now_ms() / 1000 + 3600));
+        coordinator::on_status(&st, &sink, &StatusChange { thread_id: c.id.clone(), old: "working".into(), new: "usage_limit".into(), request: None }).await;
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        assert!(!is_running(&st, &c.id).await, "nothing starts on an account at its limit");
+        assert_eq!(st.store.coordinator_notes().unwrap().len(), 1, "it still has to be told to go on");
+        // The reset passes. No new reading comes, because nothing runs on this account.
+        {
+            let mut l = st.limits.lock().unwrap();
+            let e = l.get_mut(&claude.id).unwrap();
+            e.limited_at = Some(crate::store::now_ms() - 7_200_000);
+            e.resets_at = Some(crate::store::now_ms() / 1000 - 1);
+        }
+        heartbeat::tick(&st, &sink, crate::store::now_ms(), false).await;
+        let items = st.store.items(&c.id, None).unwrap();
+        assert!(items.iter().any(|i| i.kind == "note" && i.text.contains("continue where you left off")));
+        assert!(st.store.coordinator_notes().unwrap().is_empty());
+        wait_status(&st, &c.id, &["idle", "waiting_for_you"]).await;
+        let _ = stop(&st, &c.id).await;
+    }
+
+    #[test]
+    fn a_limit_ends_at_its_reset_without_a_new_reading() {
+        let (_t, st, sink, _ev, _proj) = setup(false);
+        let id = st.store.accounts().unwrap()[0].id.clone();
+        let now = crate::store::now_ms();
+        let at = |limited_at: i64, resets_at: Option<i64>| {
+            crate::chats::set_limit(&st, &sink, &id, true, None);
+            let mut l = st.limits.lock().unwrap();
+            let e = l.get_mut(&id).unwrap();
+            e.limited_at = Some(limited_at);
+            e.resets_at = resets_at;
+        };
+        let held = || crate::chats::exhausted(&st, &id);
+        at(now - 7_200_000, Some(now / 1000 + 60));
+        assert!(held(), "until its reset");
+        at(now - 7_200_000, Some(now / 1000 - 1));
+        assert!(!held());
+        at(now - 60_000, None);
+        assert!(held(), "an undated one for an hour");
+        at(now - 7_200_000, None);
+        assert!(!held());
+        at(now - 60_000, Some(now / 1000 - 600));
+        assert!(held(), "hit after the reset it names: that date says nothing");
+        // The stored reading behaves the same, also for the queue (`has_exhausted_window`).
+        crate::chats::set_limit(&st, &sink, &id, false, None);
+        let kind = st.store.account(&id).unwrap().kind;
+        let row = |seen: i64| serde_json::json!({"account_id": id, "provider": kind.as_str(), "observed_at_ms": seen, "remaining_pct": 0.0}).to_string();
+        st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", rusqlite::params![id, row(now - 7_200_000)]).unwrap();
+        assert!(!crate::orchestration::has_exhausted_window(&st.store, &id).unwrap());
+        st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", rusqlite::params![id, row(now - 1)]).unwrap();
+        assert!(crate::orchestration::has_exhausted_window(&st.store, &id).unwrap());
+    }
+
     fn fake_launcher(dir: &std::path::Path) {
         std::fs::create_dir_all(dir).unwrap();
         git::git(dir, &["init", "-q", "-b", "main"]).unwrap();
@@ -3734,7 +3844,15 @@ done
         assert!(start_thread(st.clone(), sink.clone(), disallowed).await.is_err());
         assert!(!d.path().join("launches").exists());
         let (one, two) = tokio::join!(launch("one"), launch("two"));
-        let (one, two) = (one.unwrap(), two.unwrap());
+        let (one, mut two) = (one.unwrap(), two.unwrap());
+        // One cloud launch at a time: the second waits in the queue and follows by itself.
+        assert_eq!(two.status, "queued");
+        for _ in 0..200 {
+            two = st.store.thread(&two.id).unwrap();
+            if two.status == "cloud_pending" { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(two.status, "cloud_pending", "{:?}", two.error);
         assert_ne!(one.session_id, two.session_id);
         let before = st.store.items(&one.id, None).unwrap().len();
         let (image, _) = crate::visuals::add_chat_image(&st, b"GIF89a1").unwrap();

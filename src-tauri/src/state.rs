@@ -60,6 +60,12 @@ pub struct AppState {
     pub interrupted: Mutex<Vec<String>>,
     /// Serializes admission. A heartbeat can continue past a page of held workers.
     pub(crate) queue_lock: tokio::sync::Mutex<crate::optimization::admission::Cursor>,
+    /// Held while one new cloud worker is launched, which downloads from GitHub first and can take
+    /// minutes. Never waited for with `queue_lock` held, so a slow launch holds up no other start.
+    pub(crate) cloud_start: Arc<tokio::sync::Mutex<()>>,
+    /// New cloud workers whose launch failed before anything was asked of the provider: how often,
+    /// and when each may try again.
+    pub(crate) cloud_waits: Mutex<HashMap<String, (u32, i64)>>,
     pub(crate) recovery_after: Mutex<Option<i64>>,
     /// Workers whose next Council turn (a correction, a commit request, a reminder) waits for a
     /// free local slot, oldest first. They take the next slots ahead of new work.
@@ -110,6 +116,8 @@ impl AppState {
             notice_timers: Default::default(),
             interrupted: Default::default(),
             queue_lock: Default::default(),
+            cloud_start: Default::default(),
+            cloud_waits: Default::default(),
             recovery_after: Default::default(),
             slot_waiters: Default::default(),
             dispatch_health: Default::default(),

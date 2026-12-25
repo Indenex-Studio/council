@@ -1603,6 +1603,26 @@ impl Store {
         ))? == 1)
     }
 
+    /// This launch hasn't asked its provider for anything yet.
+    pub(crate) fn cloud_unsent(&self, id: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT status='starting' AND cloud_phase IN ('','configured') AND session_id IS NULL FROM threads WHERE id=?1",
+            [id], |r| r.get(0))?)
+    }
+
+    /// Put a new cloud worker whose launch failed before the provider was asked for anything back in
+    /// the cloud queue. `cloud_phase` proves it: `consume_dispatch` moves it to 'sent' first.
+    pub(crate) fn requeue_unsent_cloud(&self, t: &Thread) -> Result<bool> {
+        Ok(self.status_write(&t.id, None, |c| c.execute(
+            "UPDATE threads SET status='queued', cloud_phase='pending', started_at=NULL, error=NULL, updated_at=?3,
+                cloud_env=CASE backend WHEN 'claude' THEN NULL ELSE cloud_env END
+             WHERE id=?1 AND generation=?2 AND generation=0 AND kind='worker' AND cloud=1
+               AND status='starting' AND cloud_phase IN ('','configured') AND session_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM orchestration_runs WHERE id=?1)",
+            params![t.id, t.generation, now_ms()],
+        ))? == 1)
+    }
+
     /// Put a Codex cloud worker whose task Codex never created back in the cloud queue as a new,
     /// unsent launch: same thread, branch, task and dependencies. Only while nothing has changed it
     /// since `t` was read, it has no session, and no run of it ever confirmed a model. Its old run

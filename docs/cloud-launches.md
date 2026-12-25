@@ -33,7 +33,7 @@ and dependencies, so dependents keep waiting on it): the thread returns to an un
 its durable queue entry goes back to `queued` (WorkerDied, then RetryCleared). The ordinary
 admission pass launches it again once its account has room. Only workers that nothing ever
 arrived from Codex for (no reply, tool call or confirmed run) qualify. After 12 refusals of the
-same worker it stays failed for the user to retry. Workers that older builds failed with "No
+same worker it stays failed for the user to retry, and the coordinator is told. Workers that older builds failed with "No
 cloud task ID received" may exist in Codex and are left for the user.
 
 ## Work that can't push

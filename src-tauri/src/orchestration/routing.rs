@@ -36,6 +36,14 @@ pub(super) fn layers_on(
         } else {
             read(c, &k)?
         };
+        // The account a request named for its worker is where the worker starts, not where it has to
+        // stay: the worker records its own account, and may move when that one runs out. Only
+        // `pinned` keeps it there. Global and project policies always hold.
+        let stored = replace_key.as_deref() != Some(&k);
+        if let (true, "agent", "", Some(o)) = (stored && value["pinned"] != true, scope, p, value.as_object_mut()) {
+            o.remove("account_id");
+            o.remove("provider");
+        }
         standard_policy(Some(provider), &mut value);
         if value["provider"].as_str().is_some_and(|p| p != provider) {
             bail!("Provider restriction conflicts with account");
@@ -128,28 +136,15 @@ fn windows(
     Ok(usage)
 }
 
-// Only a new balance can release an expired hold. An independent exhausted
-// window still blocks recovery, even if the latest event omitted that window.
+/// [`exhausted_window`] for callers that must not go on without a readable balance. An independent
+/// exhausted window still holds the account, even if the latest event omitted that window.
 pub(crate) fn has_exhausted_window(store: &Store, account: &str) -> Result<bool> {
-    let kind = store.account(account)?.kind;
-    let now = crate::store::now_ms();
-    Ok(windows(&store.conn(), kind.as_str(), account, true)?
-        .iter()
-        .any(|u| {
-            [
-                ("remaining_pct", "reset_at_ms"),
-                ("weekly_remaining_pct", "weekly_reset_at_ms"),
-            ]
-            .iter()
-            .any(|(pct, reset)| {
-                u[*pct].as_f64() == Some(0.) && u[*reset].as_i64().is_none_or(|r| r <= 0 || r > now)
-            })
-        }))
+    window_left(store, account, 0.)
 }
 
 /// How long an undated exhausted reading holds an account in the checks that also survive a
 /// restart (`exhausted_window`). A dated one holds until its reset.
-const UNDATED_HOLD_MS: i64 = 3_600_000;
+pub(crate) const UNDATED_HOLD_MS: i64 = 3_600_000;
 
 /// The stored balance says the account is used up right now: a window at 0% that resets in the
 /// future, or an undated one seen within the last hour (nothing launches on a held account, so a
@@ -167,26 +162,27 @@ pub(crate) fn nearly_exhausted(store: &Store, account: &str) -> bool {
 }
 
 fn window_at_most(store: &Store, account: &str, left: f64) -> bool {
-    let read = || -> Result<bool> {
-        let kind = store.account(account)?.kind;
-        let now = crate::store::now_ms();
-        Ok(windows(&store.conn(), kind.as_str(), account, true)?.iter().any(|u| {
-            let fresh = u["observed_at_ms"].as_i64().is_some_and(|at| at >= now - UNDATED_HOLD_MS);
-            [("remaining_pct", "reset_at_ms"), ("weekly_remaining_pct", "weekly_reset_at_ms")]
-                .iter()
-                .any(|(pct, reset)| {
-                    u[*pct].as_f64().is_some_and(|p| p <= left)
-                        && match u[*reset].as_i64().filter(|r| *r > 0) {
-                            Some(r) => r > now,
-                            None => fresh,
-                        }
-                })
-        }))
-    };
-    read().unwrap_or_else(|e| {
+    window_left(store, account, left).unwrap_or_else(|e| {
         eprintln!("council: couldn't read the stored usage of account {account}: {e:#}");
         false
     })
+}
+
+fn window_left(store: &Store, account: &str, left: f64) -> Result<bool> {
+    let kind = store.account(account)?.kind;
+    let now = crate::store::now_ms();
+    Ok(windows(&store.conn(), kind.as_str(), account, true)?.iter().any(|u| {
+        let fresh = u["observed_at_ms"].as_i64().is_some_and(|at| at >= now - UNDATED_HOLD_MS);
+        [("remaining_pct", "reset_at_ms"), ("weekly_remaining_pct", "weekly_reset_at_ms")]
+            .iter()
+            .any(|(pct, reset)| {
+                u[*pct].as_f64().is_some_and(|p| p <= left)
+                    && match u[*reset].as_i64().filter(|r| *r > 0) {
+                        Some(r) => r > now,
+                        None => fresh,
+                    }
+            })
+    }))
 }
 
 // Ask the planner to apply its task-kind and visual risk floors before

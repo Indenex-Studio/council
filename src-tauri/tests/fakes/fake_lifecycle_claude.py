@@ -17,6 +17,8 @@ Failure modes, chosen by a marker in the implementer's first prompt (its task):
 * `[dirty]`: the first turn leaves its work uncommitted. Asked to commit, it commits.
 * `[approve]`: the turn asks Council's permission (`can_use_tool`, Bash) and waits for the
   answer. It writes the answer to CONTROL_DIR/approval.PID and commits only when allowed.
+* `[limit]`: the first turn in this worktree writes partial work and hits the account's weekly
+  usage limit, which resets at the unix time in CONTROL_DIR/reset. Later turns finish normally.
 * `[hang]`: the turn makes no progress until CONTROL_DIR/unhang exists (a stalled worker).
 
 Every process appends "PID CWD" to CONTROL_DIR/launches.log when it starts.
@@ -124,6 +126,18 @@ while True:
             f.write("partial\n")
         send(type="assistant", parent_tool_use_id=None, message={"content": [{"type": "text", "text": "Halfway..."}]})
         os._exit(3)
+    elif "[limit]" in text and not os.path.exists(crashed + ".limit"):
+        open(crashed + ".limit", "w").close()
+        with open("work.txt", "a") as f:
+            f.write("partial\n")
+        with open(os.path.join(control, "reset")) as f:
+            reset = int(f.read())
+        send(type="rate_limit_event", rate_limit_info={
+            "status": "rejected", "rateLimitType": "seven_day", "resetsAt": reset,
+            "unifiedWindows": {"seven_day": {"utilization": 1.0, "resetsAt": reset}}})
+        send(type="result", subtype="success", is_error=True, result="You've hit your weekly limit",
+             api_error_status=429, permission_denials=[])
+        continue
     elif "[dirty]" in text:
         with open("work.txt", "a") as f:
             f.write(f"uncommitted (turn {turn})\n")
