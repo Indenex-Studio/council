@@ -382,6 +382,12 @@ pub(crate) fn hold_plain(st: &AppState, project_id: &str, text: String) {
     hold(st, project_id, PendingNote::plain(text));
 }
 
+/// Offer a note that `insert_coordinator_note` stored, once its transaction has committed.
+pub(crate) fn hold_stored(st: &AppState, project_id: &str, seq: i64, text: String) {
+    st.pending_notes.lock().unwrap_or_else(|p| p.into_inner()).entry(project_id.to_string()).or_default()
+        .push(PendingNote { seq: Some(seq), ..PendingNote::plain(text) });
+}
+
 /// Hold a due follow-up. It stays pending (unfired) until the coordinator takes the note.
 pub(crate) fn hold_followup(st: &AppState, f: &crate::store::Followup) {
     // Read as due before another path delivered it (a tool result, the other heartbeat path).

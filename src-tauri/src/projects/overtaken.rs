@@ -21,9 +21,25 @@ fn exists(c: &Connection, table: &str) -> Result<bool> {
     Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)", [table], |r| r.get(0))?)
 }
 
+fn numbers(rows: &[(String, i64, String)], project: &str) -> String {
+    rows.iter().filter(|r| r.0 == project).map(|r| r.1.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// What the coordinator is asked, given the held workers and the launches that never got a session.
+fn request(held: &str, failed: &str) -> String {
+    let mut text = format!(
+        "[Council] A Council bug kept this project's queue shut. It is fixed, and queued workers start again. \
+         On hold, because you started newer workers after them: threads {held}. Read each task. If newer work covers it, remove it with remove_unstarted_worker. \
+         If its work is still needed, start it with keep_queued_worker.");
+    if !failed.is_empty() {
+        text.push_str(&format!(" Launches that were cut off and never got a session: threads {failed}. Remove them the same way once you don't need their task text."));
+    }
+    text
+}
+
 /// Call once at startup, before anything can start from the queue. The table marks that it ran.
 pub fn hold_once(st: &AppState) -> Result<()> {
-    let (held, failed) = {
+    let (held, notes) = {
         let mut c = st.store.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if exists(&tx, "queue_overtaken")? {
@@ -36,7 +52,8 @@ pub fn hold_once(st: &AppState) -> Result<()> {
                 "INSERT INTO queue_overtaken(id) SELECT w.id FROM threads w
                  WHERE w.kind='worker' AND w.status='queued' AND w.generation=0 AND w.session_id IS NULL AND w.created_by='coordinator'
                    AND EXISTS(SELECT 1 FROM threads n WHERE n.project_id=w.project_id AND n.kind='worker'
-                        AND n.created_by='coordinator' AND n.number>w.number AND n.started_at IS NOT NULL)
+                        AND n.created_by='coordinator' AND n.number>w.number AND n.started_at IS NOT NULL
+                        AND n.status<>'queued')
                    AND EXISTS(SELECT 1 FROM optimization_work_queue q JOIN threads t ON t.id=q.id AND t.project_id=q.project
                         WHERE q.project=w.project_id AND {LEFTOVER})"), [])?;
             let list = |sql: &str| -> Result<Vec<(String, i64, String)>> {
@@ -46,27 +63,22 @@ pub fn hold_once(st: &AppState) -> Result<()> {
             found.1 = list(&format!("SELECT t.project_id,t.number,t.id FROM optimization_work_queue q JOIN threads t ON t.id=q.id AND t.project_id=q.project
                 WHERE {LEFTOVER} AND t.status<>'done' AND t.created_by='coordinator' AND trim(coalesce(t.session_id,''))='' ORDER BY t.number"))?;
         }
+        // The notes commit with the hold: a crash can't leave workers on hold without a word.
+        let mut notes = vec![];
+        let mut projects: Vec<&str> = found.0.iter().map(|r| r.0.as_str()).collect();
+        projects.dedup();
+        for project in projects {
+            let text = request(&numbers(&found.0, project), &numbers(&found.1, project));
+            notes.push((project.to_owned(), crate::store::insert_coordinator_note(&tx, project, &text)?, text));
+        }
         tx.commit()?;
-        found
+        (found.0, notes)
     };
-    let numbers = |rows: &[(String, i64, String)], project: &str| {
-        rows.iter().filter(|r| r.0 == project).map(|r| r.1.to_string()).collect::<Vec<_>>().join(", ")
-    };
+    for (project, seq, text) in notes {
+        coordinator::hold_stored(st, &project, seq, text);
+    }
     for (_, _, id) in &held {
         super::note(st, &st.sink(), id, "On hold: newer workers were started while this one was stuck in the queue. The coordinator decides whether it still starts.");
-    }
-    let mut projects: Vec<&str> = held.iter().map(|r| r.0.as_str()).collect();
-    projects.dedup();
-    for project in projects {
-        let mut text = format!(
-            "[Council] A Council bug kept this project's queue shut. It is fixed, and queued workers start again. \
-             On hold, because you started newer workers after them: threads {}. Read each task. If newer work covers it, remove it with remove_unstarted_worker. \
-             If its work is still needed, start it with keep_queued_worker.", numbers(&held, project));
-        let failed = numbers(&failed, project);
-        if !failed.is_empty() {
-            text.push_str(&format!(" Launches that were cut off and never got a session: threads {failed}. Remove them the same way once you don't need their task text."));
-        }
-        coordinator::hold_plain(st, project, text);
     }
     Ok(())
 }

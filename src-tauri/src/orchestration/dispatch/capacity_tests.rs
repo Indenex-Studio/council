@@ -526,7 +526,11 @@ fn a_lost_codex_turn_keeps_only_its_files_after_a_while() {
         let item = w.message(&t, "cloud_sending", 0);
         assert_eq!(cloud_capacity::running(&w.st, &w.codex), 1);
         assert_eq!(w.hold(&w.next("elsewhere")).as_deref(), Some("parallel_limit"));
+        // Cut off by a restart, it may have arrived: the earlier loss doesn't free the slot.
         w.st.store.conn().execute("UPDATE thread_items SET status='cloud_uncertain' WHERE id=?1", [&item.id]).unwrap();
+        assert_eq!(cloud_capacity::running(&w.st, &w.codex), 1);
+        assert_eq!(w.hold(&w.next("elsewhere")).as_deref(), Some("parallel_limit"));
+        w.st.store.conn().execute("UPDATE thread_items SET created_at=?2 WHERE id=?1", params![item.id, w.now - 46 * MIN]).unwrap();
         w.files_only(&t, profile);
     }
     // A live stream that is only silent still counts: Council will see it end.
