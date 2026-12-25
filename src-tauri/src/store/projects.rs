@@ -411,6 +411,20 @@ impl Thread {
                 || self.cloud_monitor.as_ref().is_some_and(|m| m.recovery.is_some()))
     }
 
+    /// Council lost sight of this Codex turn, and `QUIET_MS` have passed since both its last
+    /// progress and the loss. It may still run, but nothing will ever report its end here. After a
+    /// restart or a local stop of an interrupted turn, the time runs from the restored monitor.
+    pub(crate) fn codex_lost_quiet(&self, now: i64) -> bool {
+        let Some(m) = self.cloud_monitor.as_ref().filter(|_| self.cloud && self.backend == "codex" && self.kind == "worker") else {
+            return false;
+        };
+        if !m.disconnected || matches!(m.state.as_str(), "completed" | "failed") || (m.recovery.is_none() && m.disconnect.is_none()) {
+            return false;
+        }
+        [Some(m.since), m.last_activity, m.last_event, m.transport_error, m.disconnect.as_ref().map(|d| d.at), m.recovery.as_ref().map(|r| r.deadline_ms)]
+            .into_iter().flatten().max().is_some_and(|at| now - at >= CloudMonitor::QUIET_MS)
+    }
+
     pub(crate) fn original_repo(&self, current: &str) -> Option<&str> {
         self.owner_rename.as_ref()?.original_for(self, current)
     }

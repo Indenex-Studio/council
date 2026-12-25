@@ -32,14 +32,15 @@ struct Acknowledgement {
     remote_may_continue: bool,
 }
 
-// The same ambiguity test as work_queue::retire. A worker that is still
+// The same ambiguity test as work_queue::retire, plus launches whose worker
+// went missing: a restart can cut one off after it first counted as running. A worker that is still
 // listed must have ended here without a trusted session. Its launch holds
 // 'starting' for as long as a sender can exist.
 const HELD: &str = "FROM optimization_work_queue q INDEXED BY optimization_work_reserved
     LEFT JOIN threads t ON t.id=q.id AND t.project_id=q.project
     LEFT JOIN optimization_retired r ON r.project=q.project AND r.id=q.id
     LEFT JOIN projects p ON p.id=q.project
-    WHERE q.phase NOT IN ('queued','done') AND q.phase IN ('uncertain','launch_unknown')
+    WHERE q.phase NOT IN ('queued','done') AND q.phase IN ('uncertain','launch_unknown','worker_missing')
       AND ((t.id IS NULL AND r.held=1 AND r.generation=q.generation AND r.definition=q.definition)
         OR (r.id IS NULL AND t.kind='worker' AND t.cloud=1 AND t.status IN ('failed','stopped','done')
           AND (t.cloud_phase='conflict' OR

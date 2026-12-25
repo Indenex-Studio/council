@@ -377,10 +377,13 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
     // workers. Reject overflow instead of using incomplete resource evidence.
     // A removed worker was stopped or never registered, so it uses no local
     // slot in any project. A held one still reserves its files.
+    // What a worker that is still listed holds is the planner's decision
+    // (dispatch::planner_input), the same one a start outside the queue gets.
+    // Its queue row can stay open long after its work ended or its launch
+    // failed, so that row alone reserves nothing here.
     let reservations = st.store.conn().prepare(
         "SELECT q.id, coalesce(t.cloud,1),
            t.id IS NULL OR (t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown'))
-            OR (t.cloud=1 AND q.phase IN ('uncertain','running','launch_unknown','worker_missing') AND t.status IN ('failed','stopped','done'))
          FROM optimization_work_queue q INDEXED BY optimization_work_reserved
          LEFT JOIN threads t ON t.id=q.id AND t.project_id=q.project
          WHERE q.phase NOT IN ('queued','done') AND NOT (q.project=? AND q.id=?)

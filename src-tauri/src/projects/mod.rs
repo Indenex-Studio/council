@@ -856,7 +856,7 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
         let reason = if crate::orchestration::review_host::assigned(&thread) {
             "waiting for verified completion and local review authorization"
         } else { hold.as_deref().unwrap_or("worker limit reached") };
-        note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
+        note(&st, &sink, &thread.id, &format!("Queued: {reason} (when it was queued)"));
         emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
         if st.settings().cloud_overflow {
             // Offer it to cloud overflow now rather than at the next slot release or heartbeat.
@@ -878,7 +878,7 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
         if dispatch::held(&e) && st.store.requeue_unlaunched(&thread)? {
             if !queue::stage(&st, &sink, &thread)? { return st.store.thread(&thread.id); }
             let reason = dispatch::hold(&st, &thread)?.unwrap_or_else(|| "worker limit reached".into());
-            note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
+            note(&st, &sink, &thread.id, &format!("Queued: {reason} (when it was queued)"));
             emit(&sink, &thread.id, "status", json!({"status": "queued", "generation": thread.generation, "project_id": thread.project_id}));
             // The slot may have been released while this launch was preparing, before the entry
             // existed. Check again once this start lets go of the queue lock.
@@ -926,7 +926,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
     };
     if let Some(reason) = hold {
         if !queue::stage(&st, &sink, &thread)? { return st.store.thread(&thread.id); }
-        note(&st, &sink, &thread.id, &format!("Queued: {reason}"));
+        note(&st, &sink, &thread.id, &format!("Queued: {reason} (when it was queued)"));
         emit(&sink, &thread.id, "status", json!({"status":"queued","generation":thread.generation,"project_id":thread.project_id}));
         return Ok(thread);
     }
@@ -1778,6 +1778,34 @@ pub async fn rerun_denied(st: Arc<AppState>, sink: Sink, thread_id: &str, item_i
     confirm_stopped(&st, thread_id, STOP_CONFIRM).await?;
     let what = cmd.unwrap_or(tool);
     resume(st, sink, thread_id, Some(format!("I approved this action, which was blocked before: `{what}`. Please run it now and continue."))).await
+}
+
+/// Remove a worker that is still queued and was never launched, for a coordinator that queued the
+/// same work twice. Anything that may have run, or that the user started, stays the user's to remove.
+pub async fn remove_queued(st: &AppState, thread_id: &str) -> Result<Thread> {
+    // Every start from the queue holds this lock from its check to its claim.
+    let _queue = st.queue_lock.lock().await;
+    let _removal = worker::claim_removal(st, thread_id).await?;
+    let t = st.store.thread(thread_id)?;
+    if t.kind != "worker" || t.status != "queued" || t.generation != 0 || t.session_id.is_some() || st.workers.lock().await.contains_key(thread_id) {
+        bail!("Not removed: thread {} ({}) isn't waiting for its first start", t.number, t.title);
+    }
+    if !matches!(t.created_by.as_str(), "coordinator" | "cloud-review") {
+        bail!("Not removed: a coordinator didn't start thread {} ({}). Only the user can remove it", t.number, t.title);
+    }
+    let mut waiting = vec![];
+    for other in st.store.threads(Some(&t.project_id))? {
+        let needs = other.kind == "worker" && other.id != t.id && other.status != "done"
+            && dispatch::facts(&st.store, &other.id)?["dependencies"].as_array().is_some_and(|d| d.iter().any(|d| d == &t.id));
+        if needs {
+            waiting.push(other.number.to_string());
+        }
+    }
+    if !waiting.is_empty() {
+        bail!("Not removed: thread {} depends on thread {} ({}) and would wait forever", waiting.join(", "), t.number, t.title);
+    }
+    st.store.delete_thread(&t.id)?;
+    Ok(t)
 }
 
 /// Remove a thread. Its worktree is deleted only if `delete_worktree` (and only if clean, unless

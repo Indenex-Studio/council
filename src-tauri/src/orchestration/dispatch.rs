@@ -11,7 +11,7 @@ pub fn facts(store: &Store, id: &str) -> Result<Value> {
     Ok(serde_json::from_str(body.as_deref().unwrap_or("{}"))?)
 }
 
-use crate::{projects::{status::RUNNING, web_turns}, state::AppState, store::Thread};
+use crate::{projects::{cloud_capacity::lost, status::RUNNING, web_turns}, state::AppState, store::{now_ms, Thread}};
 use std::collections::HashMap;
 
 pub fn validate_task(
@@ -113,8 +113,9 @@ enum Reservation {
     Confirmed,
     /// It may still be working, but Council can't see the turn. It keeps its reservation.
     Uncertain,
-    /// A web session that has shown nothing new for hours. That proves no end, so nobody else may
-    /// write its files, but it no longer keeps other work from starting.
+    /// A web session that has shown nothing new for hours, or a Codex turn whose stream was lost a
+    /// while ago. That proves no end, so nobody else may write its files, but it no longer keeps
+    /// other work from starting.
     Quiet,
     /// A web session that marked its latest message finished (see [`web_turns`]).
     Finished,
@@ -161,7 +162,9 @@ fn reservation(store: &Store, peer: &Thread, candidate: &Thread, unconfirmed: &H
     let lost_reviewer = peer.profile == "read_only" && matches!(peer.status.as_str(), "stopped" | "done");
     if candidate.session_id.is_none() && !lost_reviewer
         && (peer.codex_recovery_held() || unconfirmed.contains_key(&peer.id)) {
-        return Ok(Reservation::Uncertain);
+        // A launch that waits for the owner's decision keeps its slot, however long it is silent.
+        let quiet = !unconfirmed.contains_key(&peer.id) && lost(store, peer, now_ms())?;
+        return Ok(if quiet { Reservation::Quiet } else { Reservation::Uncertain });
     }
     let monitor = peer.cloud_monitor.as_ref().filter(|_| peer.cloud && peer.backend == "codex");
     if peer.status == "working" && monitor.is_some_and(|m| m.passive) {
@@ -173,7 +176,7 @@ fn reservation(store: &Store, peer: &Thread, candidate: &Thread, unconfirmed: &H
     Ok(if !RUNNING.contains(&peer.status.as_str()) {
         Reservation::Free
     } else if monitor.is_some_and(|m| m.disconnected || m.recovery.is_some()) {
-        Reservation::Uncertain
+        if lost(store, peer, now_ms())? { Reservation::Quiet } else { Reservation::Uncertain }
     } else {
         Reservation::Confirmed
     })

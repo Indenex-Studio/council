@@ -63,18 +63,25 @@ pub(super) fn stage(st: &AppState, sink: &Sink, t: &Thread) -> anyhow::Result<bo
 }
 
 pub(crate) fn eligible(st: &AppState, t: &Thread) -> bool {
+    waiting_for(st, t).is_none()
+}
+
+/// What holds this queued worker back right now, or None when it may start. The note on its
+/// timeline only says what held it when it was queued.
+pub(crate) fn waiting_for(st: &AppState, t: &Thread) -> Option<serde_json::Value> {
+    let because = |reason: &str| Some(json!({"reason": reason}));
     if t.codex_history_only() {
-        return false;
+        return because("history only");
     }
     if !t.cloud && coordinator::running_workers(st, None) + super::autopilot::reserved_slots(st) >= st.settings().max_workers as usize {
-        return false;
+        return because("Every local worker slot on this computer is in use");
     }
     let Some(account) = t.account_id.as_deref() else {
-        return false;
+        return because("It has no account");
     };
     // A new Codex cloud task waits for room on its account (see cloud_capacity).
-    if super::cloud_capacity::hold(st, t).is_some() {
-        return false;
+    if let Some(reason) = super::cloud_capacity::hold(st, t) {
+        return because(&reason);
     }
     if crate::chats::limits(st)
         .iter()
@@ -84,9 +91,15 @@ pub(crate) fn eligible(st: &AppState, t: &Thread) -> bool {
             Ok(false)
         )
     {
-        return false;
+        return because("Its account is at a usage limit, or its usage can't be read");
     }
-    matches!(dispatch::hold(st, t), Ok(None))
+    match dispatch::snapshot(st, t) {
+        Ok(None) => None,
+        Ok(Some(plan)) if dispatch::check(&plan, t).is_ok() => None,
+        Ok(Some(plan)) => plan["blocked"].as_array().into_iter().flatten().find(|b| b["id"] == t.id).cloned()
+            .or_else(|| because("not ready")),
+        Err(_) => because("The planner couldn't check it"),
+    }
 }
 
 /// A refused admission is a hold. Unreadable evidence says nothing either way.

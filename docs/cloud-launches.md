@@ -7,7 +7,8 @@ Cloud work stays in the cloud. Local is a last resort for work that has no cloud
 
 - A new Codex cloud task starts only while its account runs fewer than `cloud_task_limit`
   (Settings → Workers, default 12) Codex cloud tasks. Idle tasks have finished their turn and
-  don't count. The rest wait in the queue.
+  don't count, nor do tasks whose stream was lost at least 45 silent minutes ago. The rest wait in the
+  queue.
 - Codex reports its own concurrent-task limit only on stderr, with nothing on stdout. A launch
   counts as refused only when its CLI exited with an empty stdout *and* its stderr names a
   capacity or rate limit ("too many", "concurrent", "rate limit", "429", "try again later"…).
