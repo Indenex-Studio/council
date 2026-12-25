@@ -56,6 +56,22 @@ and local hardware.
      the work waits in the cloud queue for an account instead of running here. Accounts with room
      come first, then the least busy.
 
+**When usage runs low, work moves instead of waiting.** An account at a usage limit, or with 5% or
+less left in its 5-hour or weekly window, gives way to one with more left: another account of the
+same provider first, then the other provider, even when the request named the first one (the
+worker's thread says so). A model or effort only the first provider has, a routing policy and the
+independence rules for reviews still hold, so work they tie to the low account stays on it. When
+every Codex account is that low and a Claude account isn't:
+   - ordinary work runs as a **Claude web session**, so it stays in the cloud;
+   - **reviews run as Claude web sessions** too (see [Reviews on Claude's web](#reviews-on-claudes-web));
+   - **other read-only work runs here on Claude**, read-only, because Council can't read a web
+     session's reply. So does a review the web can't take (critical work, a Claude model set in
+     Settings, a routing policy). A review of cloud work then gets a checkout of the reviewed
+     branch. Nothing that is here only for this reason builds or tests on this computer: its task
+     says so, and Council refuses its `verify` calls.
+
+If Claude is low too, the work waits in the Codex queue as before.
+
 The reply's `placement` says where the work went and why (`cloud: cloud first`,
 `cloud: cloud first (Codex is busy, so it waits in the cloud queue)`,
 `local: it needs a GPU ("cuda")`, …), and the worker's thread gets a one-line note.
@@ -79,7 +95,19 @@ once, then replaced or escalated as before. The coordinator's own reviews (`spaw
 Neither cloud CLI can enforce a read-only sandbox remotely, so a cloud reviewer is read-only by
 what Council does with it: Council never reviews, publishes or merges anything from a read-only
 worker's branch, and a push to the reviewed branch makes the verdict stale. Claude Code on the web
-has no reliable end of turn, so read-only Claude cloud work stays unsupported.
+has no reliable end of turn, so read-only Claude cloud work stays unsupported, except reviews.
+
+### Reviews on Claude's web
+
+When every Codex account is out or nearly out of usage, none is set up, or the review policy wants
+another provider than Codex, a review runs as a Claude web session. Council can't read the session's
+reply, so the reviewer hands its report in as one **empty commit on its own branch**: the message
+holds the summary, the reviewer's `Council-Done: <thread id>` trailer and, last, the
+`COUNCIL_VERDICT` line. Council reads that branch at the same pace as other web sessions. Only the
+reviewer's brief has its trailer, so a commit without it is never taken for a verdict, and the
+checks above still apply. The report is visible to everyone who can see the repository, and the
+branch stays on GitHub. A reviewer that finishes without a verdict, or pushes nothing for three
+hours, is asked once, then retired and replaced or escalated.
 
 Work that ran on this computer is reviewed in the cloud too: Council first pushes the exact
 reviewed commit to the worker's own branch on GitHub, through the same checked, isolated push
@@ -92,20 +120,23 @@ the review stays local.
 A review runs on this computer only when the cloud can't do it, and Council logs why
 (`local-review` in the worker's handoff history): cloud first is off, the work is on another
 computer, GitHub writes need your confirmation, the push was refused (the branch on GitHub moved elsewhere), the review policy requires
-a provider other than Codex (`cross_provider_review = "require"`), or no Codex account is set up.
+a provider other than Codex (`cross_provider_review = "require"`), no Codex account is set up, or
+Codex has almost no usage left; the last three only when a Claude web session can't take the review
+and a Claude account has usage.
 
 ## Builds and tests
 
 Cloud workers and cloud reviewers build and test in their own cloud environments. With cloud first
 on, the coordinator's `verify` calls for a project on GitHub are refused with a pointer to start a
 cloud worker or reviewer instead. Workers and reviewers that had to run on this computer still use
-`verify`, which builds in Council's clean local copy.
+`verify`, which builds in Council's clean local copy, unless only a lack of Codex usage put them
+here: theirs is refused, and they name the checks nobody has run.
 
 ## Why Codex cloud
 
 Codex cloud tasks report when a turn ends, so autonomous handoffs review and complete them by
-themselves. Claude Code on the web has no end-of-turn signal, so Council never picks it by itself;
-it is still used when the project's Claude cloud setting is on or a request says
+themselves. Claude Code on the web has no end-of-turn signal, so Council picks it by itself only when Codex is
+almost out of usage; it is also used when the project's Claude cloud setting is on or a request says
 `backend=claude, cloud=true`. Those workers mark their finished commit with a
 `Council-Done: <thread id>` trailer (or go quiet long enough), and are then reviewed and completed
 like Codex cloud work (see the orchestration contract).

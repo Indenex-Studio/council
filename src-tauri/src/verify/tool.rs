@@ -144,6 +144,9 @@ fn source_for(st: &AppState, g: &Grant, args: &Value) -> Result<Source> {
 /// reviewer) builds and tests the pushed commit in its own environment. Workers that had to run
 /// here (GPU or desktop work) and reviewers that had to run here still use verify.
 fn cloud_first_check(st: &AppState, g: &Grant) -> Result<()> {
+    if g.owner == Owner::Worker && crate::projects::autopilot::builds_held(&st.store.thread(&g.thread_id)?) {
+        bail!("This runs on the user's computer only because Codex is out of usage, so Council doesn't build or test here. Judge what you can read, and name the checks nobody has run");
+    }
     if g.owner != Owner::Coordinator || !st.settings().cloud_first {
         return Ok(());
     }

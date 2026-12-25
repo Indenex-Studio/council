@@ -111,6 +111,12 @@ pub(super) fn codex_account(st: &AppState, project_id: &str, facts: &serde_json:
     pick_codex(st, project_id, facts, prefer, only, true)
 }
 
+/// Every Codex account is at a usage limit or close to one.
+pub(super) fn codex_nearly_out(st: &AppState) -> Result<bool> {
+    let codex: Vec<Account> = st.store.accounts()?.into_iter().filter(|a| a.kind == BackendKind::Codex).collect();
+    Ok(!codex.is_empty() && codex.iter().all(|a| crate::chats::nearly_out(st, &a.id)))
+}
+
 /// Like `codex_account`, but past the cloud task limit and usage limits too: cloud first work
 /// waits in the cloud queue for an account instead of running on this computer. Accounts with room
 /// and no usage limit still come first, then the least busy. Only routing policy can refuse.
