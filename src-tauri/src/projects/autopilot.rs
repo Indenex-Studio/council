@@ -1396,7 +1396,11 @@ async fn continue_after_limit(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Re
             super::note(st, sink, &t.id, &msg);
             coordinator::note(st, sink, &t.project_id, format!("[Council] {msg} No action needed.")).await;
         }
-        Err(e) => super::note(st, sink, &t.id, &format!("Council could not continue this worker after its usage limit: {e:#}")),
+        Err(e) => {
+            let why = format!("Council could not continue this worker after its usage limit: {e:#}");
+            super::note(st, sink, &t.id, &why);
+            coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\": {why}", t.number, t.title)).await;
+        }
     }
     Ok(())
 }

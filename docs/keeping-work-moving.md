@@ -19,10 +19,12 @@ on. Another cloud worker waits in the queue and follows as soon as that launch e
 A launch that fails for a passing reason before the provider was asked for anything goes back to the
 queue (`cloud_capacity::try_later`). `cloud_phase` proves it: it becomes `sent` just before the
 request. The wait doubles from 1 to 30 minutes, and after 12 tries the worker fails as before.
+The thread and its queue entry change together under `queue_lock`.
 
 Git commands that use the network end after 10 minutes with their whole process group
-(`git::output`). Lock files that a killed Git left in Council's own launcher checkout are removed
-after 20 minutes, and a leftover Claude launcher folder is moved aside.
+(`git::output`). When that happens in Council's own launcher checkout, the locks that Git left are
+removed at once. Locks from a crash are removed after 20 minutes, and launches try again until then. A
+leftover Claude launcher folder is moved aside.
 
 ## Usage limits
 

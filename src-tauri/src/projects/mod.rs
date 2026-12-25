@@ -270,7 +270,9 @@ fn cleanup_scoped_launchers(dir: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(pinned)? {
         let entry = entry?;
         let name = entry.file_name();
+        // A clone that a crash cut off keeps its `.partial` name (`cloud::prepare_launcher`).
         let key = name.as_encoded_bytes();
+        let key = key.strip_suffix(b".partial").unwrap_or(key);
         let scoped = key.len() == 64 && key.iter().all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         if scoped && entry.file_type()?.is_dir() {
             fs::remove_dir_all(entry.path())?;
@@ -983,7 +985,7 @@ async fn run_cloud_launch(st: &Arc<AppState>, sink: &Sink, claimed: CloudClaim) 
     let id = &thread.id;
     let result = launch_cloud_queue(st.clone(), sink.clone(), &thread, claim_issue).await;
     if let Err(e) = &result {
-        if cloud_capacity::try_later(st, sink, &thread, e) { return Ok(()); }
+        if cloud_capacity::try_later(st, sink, &thread, e).await { return Ok(()); }
         let msg = format!("Cloud launch failed: {e:#}");
         if st.store.fail_cloud_start(&thread, &msg)? {
             emit(sink,id,"status",json!({"status":"failed","error":msg,"generation":thread.generation,"project_id":thread.project_id}));
@@ -2081,6 +2083,7 @@ mod tests {
             root.join("cloud-launcher"),
             cloud::launcher_dir(&st, "demo", "org/demo", "main"),
             cloud::launcher_dir(&st, "demo", "org/demo", "next"),
+            cloud::launcher_dir(&st, "demo", "org/demo", "next").with_extension("partial"),
         ] {
             fs::create_dir_all(cache.join(".git"))?;
             std::os::unix::fs::symlink(&other, cache.join("link"))?;

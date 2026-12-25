@@ -317,3 +317,28 @@ async fn a_cloud_task_given_up_after_refusals_is_reported_to_the_coordinator() {
     let told = notes.values().flatten().filter(|n| format!("{n:?}").contains("Codex kept refusing")).count();
     assert_eq!(told, 1, "once");
 }
+
+/// A queue pass between the two steps of a return to the queue took the launch for a lost one, and
+/// the worker waited for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_goes_back_to_the_queue_in_one_step() {
+    let (_d, st, sink, proj) = web_fixture();
+    let one = st.cloud_start.clone().try_lock_owned().unwrap();
+    let mut req = new(&proj, &st, BackendKind::Claude, "x");
+    req.cloud = true;
+    let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+    let pass = st.queue_lock.lock().await;
+    assert!(crate::optimization::admission::claim(&st, &t).unwrap());
+    let claimed = claim_cloud_launch(&st, &t).unwrap().unwrap().thread;
+    // Git's own words for a lock that a killed fetch left behind.
+    let e = anyhow::anyhow!("git fetch failed: fatal: Unable to create '/x/.git/shallow.lock': File exists.");
+    let (st2, sink2) = (st.clone(), sink.clone());
+    let back = tokio::spawn(async move { cloud_capacity::try_later(&st2, &sink2, &claimed, &e).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "starting", "not while a pass runs");
+    crate::optimization::admission::recover(&st).unwrap();
+    drop(pass);
+    assert!(back.await.unwrap());
+    drop(one);
+    until("the launch", || st.store.thread(&t.id).unwrap().status == "cloud_pending").await;
+}

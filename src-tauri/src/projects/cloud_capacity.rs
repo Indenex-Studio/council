@@ -130,10 +130,14 @@ pub(super) fn launched(st: &AppState, id: &str) {
 
 /// A launch failed with `e`. True when the provider was never asked for anything and the cause can
 /// pass: the worker is back in the cloud queue and starts again after a wait.
-pub(super) fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &anyhow::Error) -> bool {
-    if !super::autopilot::may_pass(e) {
+pub(super) async fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &anyhow::Error) -> bool {
+    // A lock file that a killed git left in the launcher checkout goes away too (`prepare_launcher`).
+    if !super::autopilot::may_pass(e) && !format!("{e:#}").contains(".lock': File exists") {
         return false;
     }
+    // The thread and its queue entry change together: a queue pass that saw only one of the two
+    // would take the launch for a lost one, and the worker would wait for good.
+    let queue = st.queue_lock.lock().await;
     let tries = st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).get(&t.id).map_or(0, |(n, _)| *n) + 1;
     if tries > UNSENT_TRIES || !st.store.requeue_unsent_cloud(t).unwrap_or(false) {
         st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).remove(&t.id);
@@ -148,6 +152,7 @@ pub(super) fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &anyhow:
     if !super::queue::stage(st, sink, t).unwrap_or(false) {
         return true;
     }
+    drop(queue);
     super::note(st, sink, &t.id, &format!("This cloud launch failed before anything was sent ({e:#}). It tries again in {} min.", (wait + 59_999) / 60_000));
     super::worker::emit(sink, &t.id, "status", serde_json::json!({"status":"queued","generation":t.generation,"project_id":t.project_id}));
     super::status_changed(st, &t.id, "starting", "queued");
