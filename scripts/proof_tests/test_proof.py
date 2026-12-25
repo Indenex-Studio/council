@@ -232,10 +232,20 @@ here=$(dirname "$0")
 echo "$*" >> "$here/../target/docker-calls"
 case "$1" in
   version) [ -z "$NO_DOCKER" ] ;;
-  image) [ -e "$here/../target/image" ] ;;
-  build) [ -z "$NO_BUILD" ] || { echo "registry unreachable"; exit 1; }
-         cat > "$here/../target/image" ;;
-  run) case "$*" in *" stat "*) [ -z "$NO_STAT" ] && echo 0:0; exit ;; *"${DIES:-no such call}"*) exit 137 ;; esac
+  image) while [ $# -gt 1 ]; do shift; done
+         [ -e "$here/../target/$1" ] ;;
+  build) case "$NO_BUILD $*" in
+           1*|"direct build -t "*)
+             echo "#5 2.1 Get:1 something"
+             echo "#5 25.2 Err:1 http://unreachable.example noble InRelease"
+             echo "#5 25.2 E: Failed to fetch http://unreachable.example"
+             echo "ERROR: failed to solve"
+             exit 1 ;;
+         esac
+         while [ "$1" != -t ]; do shift; done
+         cat > "$here/../target/$2" ;;
+  run) case "$*" in *" stat "*) [ -z "$NO_STAT" ] && echo 0:0; exit ;;
+         "run --rm -v "*" curl "*) [ -z "$NO_DIRECT" ]; exit ;; *" curl "*) exit ;; *"${DIES:-no such call}"*) exit 137 ;; esac
        while [ "$1" != python3 ]; do shift; done
        export COUNCIL_PROOF_IMAGE=1 LACKS="$INNER_LACKS"
        exec "$@" ;;
@@ -267,10 +277,31 @@ class InDocker(Running):
         self.assertIn(self.git("rev-parse", "HEAD"), got.stdout)
         self.assertEqual(len(self.calls("build")), 1)
         self.assertEqual(len([c for c in self.calls("run") if "--run" in c]), 2)
-        self.assertEqual((self.root / "target/image").read_text(), proof.IMAGE)
+        self.assertEqual([f.read_text() for f in (self.root / "target").glob("council-proof:*")], [proof.IMAGE])
+
+    def test_the_machines_proxy_is_only_used_when_a_direct_connection_fails(self):
+        proxy = {"HTTPS_PROXY": "http://someone:se/cr@et@127.0.0.1:9", "https_proxy": "", "http_proxy": "", "HTTP_PROXY": "", "no_proxy": "", "NO_PROXY": ""}
+        self.assertEqual(self.ask("--setup", **proxy).returncode, 0)
+        self.assertNotIn("HTTPS_PROXY", self.calls("build")[-1] + self.calls("run")[-1])
+
+        for image in (self.root / "target").glob("council-proof:*"):
+            image.unlink()
+        got = self.ask("--setup", **proxy, NO_BUILD="direct", NO_DIRECT="1")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("--network host", self.calls("build")[-1])
+        self.assertIn("--build-arg HTTPS_PROXY", self.calls("build")[-1])
+        self.assertIn("--network host -e HTTPS_PROXY", self.calls("run")[-1])
+
+        for image in (self.root / "target").glob("council-proof:*"):
+            image.unlink()
+        got = self.ask("--setup", **proxy, NO_BUILD="1")
+        self.assertIn("Connecting directly:\n  Err:1 http://unreachable.example", got.stderr)
+        self.assertIn("Connecting through this machine's proxy (http://127.0.0.1:9):", got.stderr)
+        for part in ("someone", "se/", "et@"):
+            self.assertNotIn(part, got.stdout + got.stderr)
 
     def test_check_and_setup_answer_from_inside_the_image(self):
-        for flag in ("--check", "--setup"):
+        for flag in ("--setup", "--check"):
             got = self.ask(flag)
             self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
             self.assertIn("This container can run the proof", got.stdout)
@@ -278,7 +309,7 @@ class InDocker(Running):
             self.assertEqual(self.ask(flag, INNER_LACKS='["disk space"]').returncode, 2)
 
     def test_a_container_that_dies_says_nothing_about_the_commit(self):
-        for flag in ("--check", "--setup"):
+        for flag in ("--setup", "--check"):
             self.assertEqual(self.ask(flag, DIES=flag).returncode, 2)
         self.assertEqual(self.ask(DIES="--run").returncode, 2)
 
@@ -287,7 +318,7 @@ class InDocker(Running):
         self.go.write_text("pass")
         self.assertEqual(self.ask().returncode, 0)
         # Whether --check could still run or not, `start` is what finds that the container can't.
-        broken = "import proof, sys; proof.check = lambda: True; sys.argv[1:] = ['--base', 'HEAD']; proof.main()"
+        broken = "import proof, sys; proof.check = lambda build: True; sys.argv[1:] = ['--base', 'HEAD']; proof.main()"
         got = subprocess.run([sys.executable, "-B", "-c", broken], cwd=self.root, text=True, capture_output=True, timeout=60,
                              env={**self.env, "NO_STAT": "1", "PYTHONPATH": str(self.root / "scripts")})
         self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
@@ -296,11 +327,18 @@ class InDocker(Running):
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
 
     def test_an_image_that_cant_be_built_says_nothing_about_the_commit(self):
-        for args in ((), ("--check",), ("--setup",)):
+        for args in ((), ("--setup",)):
             got = self.ask(*args, NO_BUILD="1")
             self.assertEqual(got.returncode, 2)
-            self.assertIn("registry unreachable", got.stderr)
+            self.assertIn("E: Failed to fetch http://unreachable.example", got.stderr)
+            self.assertNotIn("Get:1", got.stderr)
             self.assertIn("NOT RUN", got.stderr)
+
+    def test_check_reports_a_missing_image_and_builds_nothing(self):
+        got = self.ask("--check")
+        self.assertEqual(got.returncode, 2)
+        self.assertIn("Run scripts/proof.py --setup to build it", got.stderr)
+        self.assertEqual(self.calls("build"), [])
 
     def test_missing_tools_are_no_failure_of_the_commit(self):
         for args in ((), ("--check",)):
