@@ -1225,11 +1225,8 @@ impl CloudLaunch {
     pub fn args(&self, remote: Option<&str>, msg: &str) -> Vec<String> {
         let mut a: Vec<String> = vec!["exec".into()];
         if let Some(id) = remote {
-            a.extend(["resume".into(), "--cloud".into(), "--json".into()]);
-            if let Some(e) = &self.env {
-                a.extend(["--env".into(), e.clone()]);
-            }
-            a.push(id.into());
+            // The task keeps the environment and model it started with. Codex refuses either flag here.
+            a.extend(["resume".into(), "--cloud".into(), "--json".into(), id.into()]);
         } else {
             a.extend(["--cloud".into(), "--json".into()]);
             if let Some(e) = &self.env {

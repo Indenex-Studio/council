@@ -92,7 +92,7 @@ Both clouds use provider-managed effort. An explicit, inherited or applicable ro
 {"title":"Fix parser","task":"Fix the parser and run its regression tests.","backend":"codex","cloud":true,"model":"DISCOVERED_ID"}
 ```
 
-An explicit follow-up uses `codex exec resume --cloud --json [--env ENV] ID MESSAGE`. Council retains the original requested model or provider default. It rechecks the account, binding, route and applicable cloud coverage before dispatch, including retries. Resume takes no model override. A reported model cannot replace the original request.
+An explicit follow-up uses `codex exec resume --cloud --json ID MESSAGE`. Codex refuses `--env` and `-m` here: the task keeps the environment and model it started with. Council retains the original requested model or provider default. It rechecks the account, binding, route and applicable cloud coverage before dispatch, including retries. Resume takes no model override. A reported model cannot replace the original request.
 
 **Claude cloud** (Claude Code on the web) supports branch work from the configured GitHub base with `edit_in_worktree` only. It needs GitHub features enabled, a signed-in Claude subscription account below its usage limit, CLI support and web access to the repository. Omit `device`, `start_from_branch`, `model`, `effort` and `speed` (even explicit `standard`). Leave the Claude model setting empty. A provider or account pin is allowed. A speed pin is rejected. Model routing policies, including worker model or effort defaults and allow or deny lists, block this path. So do task fields that trigger routing, including `task_kind`, `risk`, `complexity` and `context_tokens`.
 

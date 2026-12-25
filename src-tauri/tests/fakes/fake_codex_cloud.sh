@@ -4,6 +4,10 @@ case "$*" in
   "exec --help"|"exec resume --help") echo "--cloud --json"; exit 0;;
 esac
 echo "$*" >> calls
+# As codex-cli 0.178.0 does: a follow-up can't choose the environment.
+case "$*" in
+  "exec resume "*" --env "*) echo "Error: Cloud resume uses the thread's saved environment and model" >&2; exit 1;;
+esac
 msg=""; for a in "$@"; do msg="$a"; done
 case " $* " in *" resume "*) id=$(for a in "$@"; do echo "$a"; done | grep -m1 '^cloud-thread-');; *) id="cloud-thread-1";; esac
 case "$msg" in
