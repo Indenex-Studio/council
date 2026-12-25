@@ -387,12 +387,14 @@ def in_image(*args, name=None):
     env = {"HOME": str(home)}
     if not owner.startswith("0:"):
         users = STATE / "passwd"  # some programs refuse a user without a name
-        users.write_text(f"root:x:0:0:root:/root:/bin/bash\ncouncil:x:{owner}::{home}:/bin/bash\n")
+        text = f"root:x:0:0:root:/root:/bin/bash\ncouncil:x:{owner}::{home}:/bin/bash\n"
+        if not users.exists() or users.read_text() != text:  # a running proof may be reading it
+            users.write_text(text)
         mounts += ["-v", f"{users}:/etc/passwd:ro"]
     # A cloud's proxy may sign connections itself: trust whom this machine trusts.
-    trusted = Path(os.environ.get("SSL_CERT_FILE") or "/etc/ssl/certs/ca-certificates.crt")
-    if trusted.is_file():
-        mounts += ["-v", f"{trusted.resolve()}:/run/ca.pem:ro"]
+    trusted = [f for f in (os.environ.get("SSL_CERT_FILE"), "/etc/ssl/certs/ca-certificates.crt") if f and os.access(f, os.R_OK)]
+    if trusted:
+        mounts += ["-v", f"{Path(trusted[0]).resolve()}:/run/ca.pem:ro"]
         env |= dict.fromkeys(("SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CARGO_HTTP_CAINFO", "GIT_SSL_CAINFO"), "/run/ca.pem")
     settings = [a for k, v in env.items() for a in ("-e", f"{k}={v}")] + [a for k in PROXIES if os.environ.get(k) for a in ("-e", k)]
     return ["docker", "run", "--rm", "--init", *(["--name", name] if name else []), *network(), "--user", owner, *mounts, *settings,
@@ -409,7 +411,7 @@ def setup():
     (Codex cloud) only have the internet while they are being set up."""
     if needs_image():
         build_image()
-        sys.exit(subprocess.run(in_image("--setup")).returncode)
+        sys.exit(2 if subprocess.run(in_image("--setup")).returncode else 0)
     sudo = root_access()
     try:
         if not INSIDE and sudo is not None:
@@ -432,8 +434,7 @@ def check():
     """Stop unless the proof can run here. Returns whether it has to run in the image."""
     if needs_image():
         build_image()
-        code = subprocess.run(in_image("--check")).returncode
-        if code:
+        if subprocess.run(in_image("--check")).returncode:
             sys.exit(2)
         return True
     lacks = missing()
@@ -467,18 +468,18 @@ def start(base, image=False):
             cannot(f"Another proof is running in this container, for commit {running}. Wait for it with --result.")
         print("A proof of this commit is already running here. Following it.", flush=True)
         return
+    # Before anything of the last run is cleared: this can still find that the proof can't run.
+    command = [sys.executable, str(Path(__file__).resolve()), "--run", "--base", base]
     name = "council-proof-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
     if image:
         # Nobody holds the lock, so a container left from a run whose `docker` was killed is of no use.
         answers(["docker", "rm", "-f", name])
+        command = in_image("--run", "--base", base, name=name)
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
     held.truncate(0)
     held.write(git("rev-parse", "HEAD") + "\n")
     held.flush()
-    command = [sys.executable, str(Path(__file__).resolve()), "--run", "--base", base]
-    if image:
-        command = in_image("--run", "--base", base, name=name)
     with open(RUN_LOG, "w") as log:
         # It inherits the lock, which is free again when that process ends, however it ends.
         subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL,

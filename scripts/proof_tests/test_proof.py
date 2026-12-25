@@ -235,7 +235,7 @@ case "$1" in
   image) [ -e "$here/../target/image" ] ;;
   build) [ -z "$NO_BUILD" ] || { echo "registry unreachable"; exit 1; }
          cat > "$here/../target/image" ;;
-  run) case "$*" in *" stat "*) echo 0:0; exit ;; esac
+  run) case "$*" in *" stat "*) [ -z "$NO_STAT" ] && echo 0:0; exit ;; *"${DIES:-no such call}"*) exit 137 ;; esac
        while [ "$1" != python3 ]; do shift; done
        export COUNCIL_PROOF_IMAGE=1 LACKS="$INNER_LACKS"
        exec "$@" ;;
@@ -276,6 +276,24 @@ class InDocker(Running):
             self.assertIn("This container can run the proof", got.stdout)
             self.assertIn(f"scripts/proof.py {flag}", self.calls("run")[-1])
             self.assertEqual(self.ask(flag, INNER_LACKS='["disk space"]').returncode, 2)
+
+    def test_a_container_that_dies_says_nothing_about_the_commit(self):
+        for flag in ("--check", "--setup"):
+            self.assertEqual(self.ask(flag, DIES=flag).returncode, 2)
+        self.assertEqual(self.ask(DIES="--run").returncode, 2)
+
+    def test_a_run_that_cant_start_leaves_the_last_result_alone(self):
+        self.go.parent.mkdir(parents=True)
+        self.go.write_text("pass")
+        self.assertEqual(self.ask().returncode, 0)
+        # Whether --check could still run or not, `start` is what finds that the container can't.
+        broken = "import proof, sys; proof.check = lambda: True; sys.argv[1:] = ['--base', 'HEAD']; proof.main()"
+        got = subprocess.run([sys.executable, "-B", "-c", broken], cwd=self.root, text=True, capture_output=True, timeout=60,
+                             env={**self.env, "NO_STAT": "1", "PYTHONPATH": str(self.root / "scripts")})
+        self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
+        self.assertIn("Docker can't run a container", got.stderr)
+        got = self.ask("--result")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
 
     def test_an_image_that_cant_be_built_says_nothing_about_the_commit(self):
         for args in ((), ("--check",), ("--setup",)):
