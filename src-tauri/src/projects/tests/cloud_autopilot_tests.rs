@@ -917,3 +917,87 @@ async fn a_message_that_loses_to_done_is_not_sent() {
     crate::projects::resume(st.clone(), sink.clone(), &t.id, Some("Third follow-up".into())).await.unwrap();
     assert!(sent().contains("Third follow-up"));
 }
+
+/// The Codex launcher gives up on a review that is silent for a few minutes, while its turn goes on in
+/// the cloud. Council asks the task for the verdict: refused while the turn runs, answered afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloud_review_whose_stream_was_lost_is_asked_for_its_verdict() {
+    let (d, mut st, sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let root = d.path();
+    Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
+    let codex = root.join("codex-stream");
+    fs::write(&codex, r#"#!/bin/sh
+dir=$(dirname "$0")
+case "$*" in
+  "exec --help"|"exec resume --help") echo "--cloud --json"; exit 0;;
+  "exec resume "*)
+    echo asked >> "$dir/asked"
+    [ -f "$dir/finished" ] || { echo "Error: remote thread already has an active turn" >&2; exit 1; }
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-review-1"}' '{"type":"turn.started"}' \
+      '{"type":"item.completed","item":{"id":"a2","type":"agent_message","text":"Read it all.\nCOUNCIL_VERDICT: PASS '"$(cat "$dir/head")"'"}}' \
+      '{"type":"turn.completed"}'
+    exit 0;;
+esac
+printf '%s\n' '{"type":"thread.started","thread_id":"cloud-review-1"}' '{"type":"turn.started"}' \
+  '{"type":"item.completed","item":{"id":"a1","type":"agent_message","text":"I will read the diff."}}'
+exit 1
+"#).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut s = st.settings.write().unwrap();
+        s.notifications = false;
+        s.cloud_first = true;
+        s.codex_path = codex.display().to_string();
+    }
+    fs::write(root.join("comparison"), "1").unwrap();
+    let (repo, origin, work) = (root.join("repo"), root.join("origin.git"), root.join("cloud"));
+    git::git(root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["push", "-q", "origin", "main"]).unwrap();
+    git::git(root, &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["remote", "set-url", "origin", "https://github.com/org/demo.git"]).unwrap();
+    enable_handoffs(&st, &t);
+    let head = push(root, &work, "feature");
+    completed_turn(&st, &t);
+    autopilot::advance(&st, &sink, &t.id).await;
+    let id = reviewers(&st, &t)[0].id.clone();
+    let lost = || st.store.thread(&id).unwrap().cloud_monitor.is_some_and(|m| m.disconnected && m.disconnect.is_some());
+    eventually("the stream to be lost", lost).await;
+    let asked = || fs::read_to_string(root.join("asked")).unwrap_or_default().lines().count();
+    // Minutes pass without a sign from the task.
+    let quiet = || {
+        let mut m = st.store.thread(&id).unwrap().cloud_monitor.unwrap();
+        let at = now_ms() - 6 * 60_000;
+        m.since = at;
+        for x in [&mut m.last_event, &mut m.last_activity, &mut m.last_check, &mut m.last_busy, &mut m.transport_error] {
+            *x = x.map(|_| at);
+        }
+        st.store.conn().execute("UPDATE threads SET cloud_monitor=?2 WHERE id=?1", rusqlite::params![id, serde_json::to_string(&m).unwrap()]).unwrap();
+    };
+    autopilot::reconcile(&st, &sink).await;
+    assert_eq!(asked(), 0, "too early");
+
+    // Still at work: every try is refused, and the same message is kept.
+    quiet();
+    autopilot::reconcile(&st, &sink).await;
+    let waiting = || st.store.cloud_head(&id).unwrap().and_then(|m| m.status);
+    eventually("the question to be refused", || waiting().as_deref() == Some("cloud_rejected")).await;
+    assert_eq!(asked(), 4);
+    autopilot::reconcile(&st, &sink).await;
+    assert_eq!(asked(), 4, "not again at once");
+    assert_eq!(st.store.thread(&t.id).unwrap().status, "idle");
+
+    fs::write(root.join("finished"), "").unwrap();
+    quiet();
+    autopilot::reconcile(&st, &sink).await;
+    eventually("the answer", || st.store.thread(&id).unwrap().status == "idle").await;
+    autopilot::reconcile(&st, &sink).await;
+    eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
+    assert_eq!(asked(), 5);
+    let items = st.store.items(&id, None).unwrap();
+    assert_eq!(items.iter().filter(|i| i.kind == "user" && i.label == "Council").count(), 1, "one question");
+    let reviews: Vec<_> = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.kind == "review").collect();
+    assert_eq!((reviews.len(), reviews[0].data.as_ref().unwrap()["expected_sha"].as_str()), (1, Some(head.as_str())));
+    assert_eq!(reviewers(&st, &t).len(), 1, "never a second review");
+}

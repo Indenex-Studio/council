@@ -51,7 +51,8 @@
 //! the session has since replaced.
 //!
 //! A cloud reviewer whose stream was lost has an unknown outcome: its remote turn may still run, and
-//! Council can't look passively. It stays outstanding (never done, passed, messaged, resumed or
+//! Council can't look passively. While Council still monitors the task it asks for the verdict a few
+//! times (`ask_lost_review`). Otherwise the review stays outstanding (never done, passed, resumed or
 //! replaced by itself), and after `LOST_REVIEW_MS` without a sign from it Council tells the
 //! coordinator and the user once (`escalate_lost_reviews`). A verdict that arrives later counts.
 use super::cloud::Outcome;
@@ -76,6 +77,13 @@ const STALE_CLAIM_MS: i64 = 5 * 60_000;
 const STUCK_REVIEWER_MS: i64 = 30 * 60_000;
 /// A cloud reviewer without a live stream or a known outcome is reported this long after its last sign.
 const LOST_REVIEW_MS: i64 = CloudMonitor::QUIET_MS;
+/// How long after the last sign of a cloud review whose stream was lost Council asks for its verdict,
+/// and how often. The Codex launcher gives up on a turn that says nothing for a few minutes (a long
+/// build, say) while the turn goes on in the cloud. Codex refuses a message while a turn runs, so
+/// asking can't disturb the review, and a refusal says that it is still at work.
+const ASK_LOST_MS: i64 = 5 * 60_000;
+const ASKS: usize = 8;
+const ASK_VERDICT: &str = "Council lost the connection to this task before your review ended. If you have finished the review, don't repeat it: reply with your summary and end with the same COUNCIL_VERDICT line as before. If you haven't, finish it first and then reply that way.";
 /// Times Council resumes a crashed worker by itself at one commit before it escalates. A new commit
 /// is progress, so it starts a new budget, up to `CRASH_RESUMES_TOTAL` for the worker's lifetime.
 pub const CRASH_RESUMES: u32 = 2;
@@ -1354,7 +1362,7 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
             "Council started a cloud review of thread {} \"{}\" at {} (thread {}), but never got a task it can trust back from Codex. A review may be running there without Council seeing it, so its outcome is unknown: this is neither a pass nor a fail, and Council has not started another one. It needs a decision: check chatgpt.com/codex for the task. Once you know that no review is running there, mark thread {} done and Council starts a new one.",
             t.number, t.title, &f.head[..8.min(f.head.len())], r.number, r.number,
         ) } else { format!(
-            "The cloud review of thread {} \"{}\" at {} by thread {} (Codex task {}) has had no live stream or verdict for {} minutes. Its outcome is unknown: it may still be running, so this is neither a pass nor a fail. Council keeps waiting and has not messaged, stopped or replaced it. It needs a decision: check the task on chatgpt.com/codex. If it finished, ask thread {} to repeat its COUNCIL_VERDICT line so Council can record it. Start another review only once you know this one has ended.",
+            "The cloud review of thread {} \"{}\" at {} by thread {} (Codex task {}) has had no live stream or verdict for {} minutes. Its outcome is unknown: it may still be running, so this is neither a pass nor a fail. Council keeps waiting and has not stopped or replaced it. It needs a decision: check the task on chatgpt.com/codex. If it finished, ask thread {} to repeat its COUNCIL_VERDICT line so Council can record it. Start another review only once you know this one has ended.",
             t.number, t.title, &f.head[..8.min(f.head.len())], r.number, r.session_id.as_deref().unwrap_or_default(), LOST_REVIEW_MS / 60_000, r.number,
         ) };
         if !report_once(st, sink, t, &f.head, &action, &text)? {
@@ -1363,6 +1371,49 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
         coordinator::notify_desktop(st, "A cloud review needs a decision", &text);
     }
     Ok(())
+}
+
+/// Ask a cloud reviewer whose stream was lost for its verdict (see [`ASK_LOST_MS`]). Only while this
+/// process monitors the task and nobody else has a message waiting for it. At most [`ASKS`] times;
+/// then [`escalate_lost_reviews`] reports it.
+async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<()> {
+    let now = now_ms();
+    if !is_cloud_reviewer(r) || r.status != "working" || !outcome_unknown(r) || now - last_sign(r, now) < ASK_LOST_MS
+        || crate::orchestration::archive::is_archived(&st.store.conn(), &r.id)
+        || r.account_id.as_deref().is_none_or(|a| crate::chats::exhausted(st, a))
+        || !super::is_running(st, &r.id).await
+    {
+        return Ok(());
+    }
+    let waiting = st.store.cloud_head(&r.id)?;
+    if waiting.as_ref().is_some_and(|m| m.text != ASK_VERDICT) {
+        return Ok(());
+    }
+    let Some(target) = review_target(st, r).or_else(|| cloud_reviewer_target(st, r)) else { return Ok(()) };
+    let answered = verdicts(&st.store.items(&target, None)?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, &target, &r.id);
+    if answered || st.store.thread(&target)?.status == "done" || superseded(st, r, &target).await? {
+        return Ok(());
+    }
+    let asked = history(st, &r.id)?.iter().filter(|c| c.action.starts_with("ask-verdict:")).count();
+    if asked >= ASKS || !super::same_turn(st, r)? || !claim(st, &r.id, "", &format!("ask-verdict:{}", asked + 1), None)? {
+        return Ok(());
+    }
+    let sent = async {
+        match waiting.as_ref().and_then(|m| m.status.as_deref().map(|s| (m, s))) {
+            // Refused as busy before: the same message again.
+            Some((m, s @ ("cloud_rejected" | "cloud_pending"))) => super::recover_cloud(st, sink, &r.id, r.generation, &m.id, s).await,
+            // The stream was lost again on the question, which is safe to ask twice.
+            Some((m, s @ "cloud_uncertain")) => {
+                super::recover_cloud(st, sink, &r.id, r.generation, &m.id, s).await?;
+                super::send(st.clone(), sink.clone(), &r.id, ASK_VERDICT, "Council").await
+            }
+            Some(_) => Ok(()), // on its way
+            None => super::send(st.clone(), sink.clone(), &r.id, ASK_VERDICT, "Council").await,
+        }
+    }
+    .await;
+    complete(st, &r.id, "", &format!("ask-verdict:{}", asked + 1));
+    sent
 }
 
 /// Record a step together with its notes for the thread and the coordinator, in one transaction: an
@@ -2196,6 +2247,14 @@ fn fetch_cloud_commit(repo: &Path, t: &Thread, head: &str) -> Result<String> {
 /// One pass over every non-done worker. Runs on each heartbeat tick, so the lifecycle continues
 /// after a restart or a missed status event.
 pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
+    for r in st.store.threads(None).unwrap_or_default() {
+        // Autopilot's own reviewers only while it is on; the coordinator's always.
+        if is_cloud_reviewer(&r) && codex_cloud(&r) && (r.created_by != ORIGIN || enabled(st)) {
+            if let Err(e) = ask_lost_review(st, sink, &r).await {
+                eprintln!("council: couldn't ask reviewer thread {} for its verdict: {e:#}", r.number);
+            }
+        }
+    }
     if !enabled(st) {
         disabled(st);
         // Coordinator cloud reviews are recorded with handoffs off too.
