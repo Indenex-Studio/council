@@ -34,6 +34,12 @@ pub struct CoordinatorNote {
     pub created_at: i64,
 }
 
+/// A plain note, in the caller's transaction.
+pub(crate) fn insert_coordinator_note(c: &Connection, project_id: &str, text: &str) -> Result<i64> {
+    c.execute("INSERT INTO coordinator_notes(project_id, text, created_at) VALUES (?1, ?2, ?3)", params![project_id, text, now_ms()])?;
+    Ok(c.last_insert_rowid())
+}
+
 impl Store {
     /// Keep a note until the coordinator takes it. None when the follow-up is already waiting.
     pub fn add_coordinator_note(&self, project_id: &str, text: &str, followup_id: Option<&str>, request: Option<&str>) -> Result<Option<i64>> {

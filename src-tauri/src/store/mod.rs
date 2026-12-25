@@ -18,6 +18,7 @@ pub use projects::{CloudDisconnect, CloudDisconnectCause, CloudMonitor, validate
 pub use visuals::{NewVisual, Visual};
 pub use devices::Device;
 pub use coordinator_notes::CoordinatorNote;
+pub(crate) use coordinator_notes::insert_coordinator_note;
 pub use followups::Followup;
 pub use knowledge::{Entry, Hit, NewEntry};
 pub use parked::{NewParked, Parked, PARK_STATUSES};

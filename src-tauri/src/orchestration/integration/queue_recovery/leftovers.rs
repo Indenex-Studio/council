@@ -325,3 +325,33 @@ async fn removing_a_queued_local_worker_removes_its_folder() {
     projects::remove_unstarted(&st, &t.id).await.unwrap();
     assert!(!dir.exists() && st.store.thread(&t.id).is_err());
 }
+
+/// A local worker gets its start time before it is queued. That isn't a newer worker that started.
+#[tokio::test]
+async fn only_a_newer_worker_that_left_the_queue_overtakes() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let left = queued_web(&st, &projects[0], &account, "fixture/left");
+    set(&st, "UPDATE threads SET status='failed',cloud_phase='configured' WHERE id=?", &left.id);
+    set(&st, "UPDATE optimization_work_queue SET phase='launch_unknown',generation=1 WHERE id=?", &left.id);
+    let ids: Vec<_> = (0..2).map(|_| {
+        let t = writer(&st, &projects[0]);
+        set(&st, "UPDATE threads SET created_by='coordinator' WHERE id=?", &t.id);
+        st.store.set_thread_started(&t.id).unwrap();
+        t.id
+    }).collect();
+    let held = || ids.iter().map(|id| projects::overtaken::held(&st, id).unwrap()).collect::<Vec<_>>();
+    projects::overtaken::hold_once(&st).unwrap();
+    assert_eq!(held(), [false, false]);
+
+    // The second one did start. If the note can't be stored, nothing is held and the next start tries again.
+    st.store.conn().execute_batch("DROP TABLE queue_overtaken; CREATE TEMP TRIGGER no_note BEFORE INSERT ON coordinator_notes BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    set(&st, "UPDATE threads SET status='working' WHERE id=?", &ids[1]);
+    assert!(projects::overtaken::hold_once(&st).is_err());
+    assert_eq!(held(), [false, false]);
+    st.store.conn().execute_batch("DROP TRIGGER temp.no_note").unwrap();
+    projects::overtaken::hold_once(&st).unwrap();
+    assert_eq!(held(), [true, false]);
+    assert_eq!(st.store.coordinator_notes().unwrap().len(), 1);
+    assert_eq!(st.pending_notes.lock().unwrap()[&projects[0]].len(), 1);
+}
