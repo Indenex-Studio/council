@@ -155,6 +155,18 @@ const UNDATED_HOLD_MS: i64 = 3_600_000;
 /// future, or an undated one seen within the last hour (nothing launches on a held account, so a
 /// newer reading might never come). An unreadable balance is logged and doesn't hold it.
 pub(crate) fn exhausted_window(store: &Store, account: &str) -> bool {
+    window_at_most(store, account, 0.)
+}
+
+/// A window with at most this much left runs out in the middle of most tasks.
+const NEARLY_OUT_PCT: f64 = 5.;
+
+/// [`exhausted_window`], or so little left that a task would likely be cut off.
+pub(crate) fn nearly_exhausted(store: &Store, account: &str) -> bool {
+    window_at_most(store, account, NEARLY_OUT_PCT)
+}
+
+fn window_at_most(store: &Store, account: &str, left: f64) -> bool {
     let read = || -> Result<bool> {
         let kind = store.account(account)?.kind;
         let now = crate::store::now_ms();
@@ -163,7 +175,7 @@ pub(crate) fn exhausted_window(store: &Store, account: &str) -> bool {
             [("remaining_pct", "reset_at_ms"), ("weekly_remaining_pct", "weekly_reset_at_ms")]
                 .iter()
                 .any(|(pct, reset)| {
-                    u[*pct].as_f64() == Some(0.)
+                    u[*pct].as_f64().is_some_and(|p| p <= left)
                         && match u[*reset].as_i64().filter(|r| *r > 0) {
                             Some(r) => r > now,
                             None => fresh,
@@ -265,9 +277,11 @@ pub(super) fn select(
     } else {
         options.map(|o| o["task"].clone()).unwrap_or_default()
     };
-    // A blocked correction's fallback (dispatch::set_routing_fallback): route on the account's
-    // defaults, as a reviewer launch without task facts does. Policies and pins still apply.
-    if facts["routing_fallback"] == true && facts["review_of"].is_null() {
+    // The fallback of a blocked correction (dispatch::set_routing_fallback) or a blocked new worker
+    // or review (delegate_or_default): route on the account's defaults, as a reviewer launch
+    // without task facts does. Policies and pins still apply.
+    let fallback = facts["routing_fallback"] == true;
+    if fallback {
         if let Some(f) = facts.as_object_mut() {
             for k in ["task_kind", "risk", "complexity", "context_tokens"] {
                 f.remove(k);
@@ -318,7 +332,7 @@ pub(super) fn select(
         || facts.get("context_tokens").is_some()
         || facts["task_kind"].is_string()
         || facts["risk"].is_string()
-        || review
+        || (review && !fallback)
         || explicit.is_some() && (!existing || previously_routed);
     for p in &policies {
         enabled |=
@@ -339,7 +353,7 @@ pub(super) fn select(
                     }
                     input[k] = layer[k].clone();
                     enabled |= matches!(k, "profile" | "model" | "preferred" | "fallbacks")
-                        || (k == "cross_provider_review" && role == "reviewer")
+                        || (k == "cross_provider_review" && role == "reviewer" && !fallback)
                         || (k == "effort" && layer != p);
                 }
             }
@@ -363,6 +377,12 @@ pub(super) fn select(
                 && input["speed"] == "standard"
                 && pin["pinned"] != true,
             "Claude web sessions cannot enforce model, effort, speed or routing policy"
+        );
+    }
+    if let (true, "require", Some(author)) = (fallback, input["cross_provider_review"].as_str().unwrap_or_default(), facts["review_of"].as_str()) {
+        ensure!(
+            store.thread(author)?.backend != provider,
+            "Routing blocked: the review policy requires another provider than the author's"
         );
     }
     if !enabled {
@@ -507,6 +527,100 @@ pub fn delegate(
     }
     // A choice the other provider can't honor (a Claude model, say) keeps the original error.
     delegate_once(st, project, &alt, options, &mut None).map_err(|_| e)
+}
+
+/// `delegate`, and when the router has no confirmed model for the task, the account's defaults.
+/// The hints a coordinator gives (`review_of`, `task_kind`, `risk`, `complexity`,
+/// `context_tokens`) ask the router for models whose subscription coverage the owner confirmed.
+/// Nobody has confirmed any on a new installation, and then no such worker or review could ever
+/// start. As for a correction, the work keeps its assignment and is marked `routing_fallback` in
+/// `options`. An explicit model or effort, a policy and critical work are never dropped.
+///
+/// An account that is out of usage, or nearly, then gives way to one that isn't: another account
+/// of the same provider first, else the other provider, whatever the request named.
+pub fn delegate_or_default(
+    st: &crate::state::AppState,
+    project: &crate::store::Project,
+    args: &Value,
+    options: &mut Value,
+) -> Result<crate::backends::Account> {
+    let picked = delegate_blocked(st, project, args, options)?;
+    if !crate::chats::nearly_out(st, &picked.id) {
+        return Ok(picked);
+    }
+    let target = args["review_of"].as_str().map(|id| st.store.thread(id)).transpose()?;
+    let critical = target.as_ref().map(|t| dispatch::critical(&st.store, t)).transpose()?.unwrap_or(false);
+    let author = target.as_ref().and_then(|t| t.account_id.clone());
+    let mut others: Vec<_> = st
+        .store
+        .accounts()?
+        .into_iter()
+        .filter(|a| a.id != picked.id && !crate::chats::nearly_out(st, &a.id))
+        // Claude on the web can't do read-only work.
+        .filter(|a| a.kind != BackendKind::Claude || args["cloud"] != true || args["permission_profile"] != "read_only")
+        .filter(|a| !critical || author.as_deref() != Some(a.id.as_str()))
+        .collect();
+    others.sort_by_key(|a| (author.as_deref() == Some(a.id.as_str()), a.kind != picked.kind));
+    for other in others {
+        let mut alt = args.clone();
+        let mut opts = options.clone();
+        for v in [&mut alt, &mut opts] {
+            if let Some(o) = v.as_object_mut() {
+                for k in ["backend", "provider", "account", "account_id"] {
+                    o.remove(k);
+                }
+            }
+        }
+        alt["account"] = json!(other.id);
+        // A choice it can't honor (a model of the other provider, a policy) keeps the first pick.
+        if let Ok(a) = delegate_blocked(st, project, &alt, &mut opts) {
+            if a.id == other.id {
+                *options = opts;
+                return Ok(a);
+            }
+        }
+    }
+    Ok(picked)
+}
+
+/// [`delegate`], else the account's defaults (see [`delegate_or_default`]).
+fn delegate_blocked(
+    st: &crate::state::AppState,
+    project: &crate::store::Project,
+    args: &Value,
+    options: &mut Value,
+) -> Result<crate::backends::Account> {
+    let blocked = match delegate(st, project, args, options) {
+        Err(e) if e.to_string().contains("Routing blocked") => e,
+        other => return other,
+    };
+    let mut plain = args.clone();
+    let hints = plain.as_object_mut().context("Expected worker arguments")?;
+    let hinted = ["task_kind", "risk", "complexity", "context_tokens", "review_of"]
+        .iter()
+        .filter(|k| hints.remove(**k).is_some())
+        .count();
+    let target = args["review_of"].as_str().map(|id| st.store.thread(id)).transpose()?;
+    let critical = dispatch::critical_facts(&options["task"], args["visual"] == true)?
+        || target.as_ref().map(|t| dispatch::critical(&st.store, t)).transpose()?.unwrap_or(false);
+    if critical {
+        return Err(blocked.context(
+            "Critical work and its reviews run only on a model with confirmed coverage. The user can confirm one in Settings → Model routing → Model subscription coverage",
+        ));
+    }
+    if hinted == 0 || ["model", "effort"].iter().any(|k| args.get(*k).is_some()) {
+        return Err(blocked);
+    }
+    let named = ["backend", "provider", "account"].iter().any(|k| args.get(*k).is_some());
+    if let (Some(t), false) = (&target, named) {
+        let picked = crate::projects::autopilot::reviewer_accounts(st, project, t, 1, &[])?;
+        plain["account"] = json!(picked[0].id);
+    }
+    let mut defaults = options.clone();
+    defaults["task"]["routing_fallback"] = json!(true);
+    let account = delegate(st, project, &plain, &defaults)?;
+    *options = defaults;
+    Ok(account)
 }
 
 /// The provider to use instead when everything the request was held to is at a usage limit:
@@ -665,6 +779,9 @@ fn delegate_once(
         );
         request["author_provider"] = json!(t.backend);
     }
+    // Claude on the web can't review (its turns have no end to read a verdict from), so the
+    // project's web setting doesn't apply to an assigned review.
+    let assigned = args["review_of"].is_string() || options["task"]["review_of"].is_string();
     let mut accounts = vec![];
     let mut models = vec![];
     let mut usage = vec![];
@@ -724,7 +841,7 @@ fn delegate_once(
                     task[k] = v.clone();
                 }
             }
-            let cloud = args["cloud"].as_bool().unwrap_or(if provider=="claude" { project.worker_tools.claude_cloud_default } else { project.worker_tools.cloud_default });
+            let cloud = args["cloud"].as_bool().unwrap_or(if provider=="claude" { project.worker_tools.claude_cloud_default && !assigned } else { project.worker_tools.cloud_default });
             for k in ["complexity", "context_tokens"] {
                 if let Some(v) = args.get(k) {
                     task[k] = v.clone();

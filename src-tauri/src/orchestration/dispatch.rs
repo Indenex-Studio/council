@@ -36,9 +36,13 @@ pub fn validate_task(
                     | "context_tokens"
                     | "blocking"
                     | "max_retries"
+                    | "routing_fallback"
             ),
             "Unsupported task field {k}"
         );
+    }
+    if let Some(v) = v.get("routing_fallback") {
+        ensure!(v == true, "Invalid routing fallback");
     }
     if v == &json!({}) {
         return Ok(());
@@ -543,12 +547,16 @@ pub fn set_routing_fallback(store: &Store, id: &str) -> Result<()> {
 
 /// Recompute from persisted facts, independent of queue state or availability.
 pub fn critical(store: &Store, t: &Thread) -> Result<bool> {
-    let task = facts(store, &t.id)?;
-    if task == json!({}) {
+    critical_facts(&facts(store, &t.id)?, t.visual)
+}
+
+/// [`critical`] for a worker that doesn't exist yet.
+pub(super) fn critical_facts(task: &Value, visual: bool) -> Result<bool> {
+    if task == &json!({}) {
         return Ok(false);
     }
     let plan = planner::plan(
-        &json!({"tasks":[{"id":"candidate","risk":task["risk"],"task_kind":task["task_kind"],"visual":t.visual}]}),
+        &json!({"tasks":[{"id":"candidate","risk":task["risk"],"task_kind":task["task_kind"],"visual":visual}]}),
     );
     match plan["reviews"][0]["independent_reviews"].as_u64() {
         Some(1) => Ok(false),

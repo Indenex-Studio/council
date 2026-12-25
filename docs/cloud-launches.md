@@ -58,5 +58,5 @@ A correction resumes the worker on its route. When policy routing now blocks tha
 work isn't critical, Council records `routing_fallback` on the task (routing then ignores
 `task_kind`, `risk`, `complexity` and `context_tokens`, as a reviewer launch without task facts
 does) and sends the correction on the account's defaults. The flag stays for the worker's later
-turns. Critical work keeps its routing and
+turns. New workers and reviews fall back the same way (see the orchestration contract). Critical work keeps its routing and
 escalates instead of failing the worker.

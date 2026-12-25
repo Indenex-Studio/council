@@ -41,7 +41,8 @@ pub fn web_graphics(st: &AppState, project: &Project, args: &Value) -> bool {
 }
 
 pub enum Placement {
-    /// Run it as a Codex cloud task on this account. The note says what was dropped or changed
+    /// Run it in the cloud on this account: a Codex cloud task, or a Claude web session when Codex
+    /// is out of usage. The note says what was dropped or changed
     /// to get it there (a model or Claude choice, local commits GitHub doesn't have), if anything.
     Cloud(Account, Option<String>),
     /// Run it on this computer (or the device the request named), and why. Logged.
@@ -102,6 +103,20 @@ pub fn local_only(args: &Value) -> Option<String> {
     None
 }
 
+/// Every Codex account is at a usage limit or close to one, so work moves to Claude.
+pub(crate) fn codex_nearly_out(st: &AppState) -> bool {
+    overflow::codex_nearly_out(st).unwrap_or(false)
+}
+
+/// Whether a Claude web session can take this work: it writes on its own branch, and nothing about
+/// it (a policy or task hint) needs what the web session can't enforce.
+fn claude_web_takes(st: &AppState, project: &Project, args: &Value, task: &Value, account: &Account) -> bool {
+    let options = serde_json::json!({"cloud": true, "task": task});
+    args.get("permission_profile").is_none_or(|p| p == "edit_in_worktree")
+        && st.settings().github_enabled
+        && crate::orchestration::launch(&st.store, &st.settings(), account, Some(&project.id), None, None, Some(&options)).is_ok()
+}
+
 /// Where a coordinator's new worker runs when its request has no `cloud` and the project's
 /// own cloud default for that backend is off. `delegated` is the account routing picked.
 pub fn choose(st: &AppState, project: &Project, args: &Value, task: &Value, delegated: &Account) -> Result<Placement> {
@@ -135,10 +150,23 @@ fn decide(st: &AppState, project: &Project, args: &Value, task: &Value, delegate
         return local("the project isn't on GitHub");
     }
     let mut notes = vec![];
+    let claude_named = delegated.kind != BackendKind::Codex && (args.get("backend").is_some() || args.get("provider").is_some() || args.get("account").is_some());
     if ["model", "effort", "speed"].iter().any(|k| args.get(*k).is_some()) {
         notes.push("its model, effort or speed choice was dropped, because cloud tasks can't honor it".to_string());
     }
-    let claude_named = delegated.kind != BackendKind::Codex && (args.get("backend").is_some() || args.get("provider").is_some() || args.get("account").is_some());
+    // Usage is a reason to change provider, not to wait: when Codex is out or nearly out and
+    // routing picked a Claude account that isn't, the work goes there.
+    if delegated.kind == BackendKind::Claude && args["visual"] != true && overflow::codex_nearly_out(st)? && !crate::chats::nearly_out(st, &delegated.id) {
+        const WHY: &str = "Codex has almost none of its usage left";
+        // Only Codex does read-only work in the cloud, so Claude does it here.
+        if args["review_of"].is_string() || args["permission_profile"] == "read_only" {
+            return local(&format!("{WHY}, and only Codex does reviews and read-only work in the cloud, so {} does it here, read-only", delegated.name));
+        }
+        if claude_web_takes(st, project, args, task, delegated) {
+            notes.push(format!("{WHY}, so it runs on {} on the web instead", delegated.name));
+            return Ok(Placement::Cloud(delegated.clone(), Some(notes.join("; "))));
+        }
+    }
     if claude_named && args["visual"] == true {
         notes.push(format!("it runs on Codex, not the Claude account chosen for it. {NO_WEB_GRAPHICS}").trim_end_matches('.').to_string());
     } else if claude_named {

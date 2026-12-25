@@ -432,7 +432,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 for key in ["effort","speed","pinned","model"] {
                     if let Some(v) = args.get(key) { options[key] = v.clone(); }
                 }
-                let mut account = crate::orchestration::delegate(st,&project,args,&options)?;
+                let mut account = crate::orchestration::delegate_or_default(st,&project,args,&mut options)?;
+                let defaults = options["task"]["routing_fallback"] == true;
+                let task = options["task"].clone();
                 let rerouted = crate::orchestration::rerouted_from(args, &account);
                 if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"]=json!(account.kind.as_str()); }
                 if args.get("account").is_some() { options["account_id"]=json!(account.id); }
@@ -448,7 +450,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let (mut cloud, mut placement) = match requested {
                     Some(true) => (true, "cloud: requested".to_string()),
                     Some(false) if !overruled => (false, "local: requested".to_string()),
-                    None if account.kind.as_str() == "claude" && project.worker_tools.claude_cloud_default && !web_graphics => (true, "cloud: project setting".into()),
+                    None if account.kind.as_str() == "claude" && project.worker_tools.claude_cloud_default && !web_graphics && !args["review_of"].is_string() && !(profile == "read_only" && st.settings().cloud_first && projects::placement::codex_nearly_out(st)) => (true, "cloud: project setting".into()),
                     None if account.kind.as_str() == "codex" && project.worker_tools.cloud_default => (true, "cloud: project setting".into()),
                     _ => match projects::placement::choose(st, &project, args, &task, &account)? {
                         projects::placement::Placement::Cloud(a, note) => {
@@ -456,11 +458,11 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                                 (true, n) => Some(format!("{}{}", projects::placement::OVERRULED, n.map(|n| format!("; {n}")).unwrap_or_default())),
                                 (false, n) => n,
                             };
-                            // A Codex cloud task can't honor a model, effort, speed or Claude choice.
+                            // A cloud task can't honor a model, effort or speed, nor a choice of the other provider.
                             for key in ["effort", "speed", "model", "provider", "account_id"] {
                                 if let Some(o) = options.as_object_mut() { o.remove(key); }
                             }
-                            if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"] = json!("codex"); }
+                            if args.get("backend").is_some() || args.get("provider").is_some() { options["provider"] = json!(a.kind.as_str()); }
                             if args.get("account").is_some() { options["account_id"] = json!(a.id); }
                             account = a;
                             (true, note.map_or_else(|| "cloud: cloud first".to_string(), |n| format!("cloud: cloud first ({n})")))
@@ -501,9 +503,22 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                         }
                     }
                 }
-                let task_text = match &review_head {
-                    Some(head) => format!("{}\n\nReview exactly commit {head} and name it in your COUNCIL_VERDICT line.", s(args, "task")?),
-                    None => s(args, "task")?.to_string(),
+                // A review on this computer of work that is only on GitHub starts from its branch:
+                // a reviewer can't fetch it, and its folder would otherwise hold just the base.
+                let mut start_from = args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from);
+                let mut local_review = None;
+                if let (false, None, Some(id)) = (cloud, &start_from, args["review_of"].as_str()) {
+                    let target = worker_of(st, g, id)?;
+                    if target.cloud {
+                        let head = projects::current_head(st, &target).await.context("Council couldn't read the reviewed branch's head on GitHub, so it can't start this review now")?;
+                        start_from = target.branch.clone();
+                        local_review = Some((target.id, head));
+                    }
+                }
+                let task_text = match (&review_head, &local_review) {
+                    (Some(head), _) => format!("{}\n\nReview exactly commit {head} and name it in your COUNCIL_VERDICT line.", s(args, "task")?),
+                    (_, Some((id, head))) => format!("{}\n\nYour folder is a checkout of the reviewed branch. Review exactly commit {head}, then call record_review with id \"{id}\" and expected_sha \"{head}\".{}", s(args, "task")?, if st.settings().cloud_first { format!(" {}", projects::autopilot::NO_LOCAL_BUILDS) } else { String::new() }),
+                    _ => s(args, "task")?.to_string(),
                 };
                 let before: Vec<String> = st.store.threads(Some(&g.project_id))?.into_iter().map(|t| t.id).collect();
                 if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
@@ -512,7 +527,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let t = projects::start_configured(
                     st.clone(),
                     sink.clone(),
-                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().filter(|_| !cloud || requested == Some(true)).map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from: args["start_from_branch"].as_str().filter(|b| !b.trim().is_empty() && !b.starts_with('-')).map(String::from) },
+                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().filter(|_| !cloud || requested == Some(true)).map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from },
                     options,
                 )
                 .await
@@ -532,13 +547,16 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if let (true, Some(head)) = (t.cloud, &review_head) {
                     projects::autopilot::pin_review_head(st, &t.id, head);
                 }
+                if defaults {
+                    projects::note(st, &sink, &t.id, "No model has confirmed subscription coverage for this kind of task, so Council started it on the account's default model.");
+                }
                 if let Some(from) = &rerouted {
-                    projects::note(st, &sink, &t.id, &format!("{from} is at its usage limit, so Council started this on {} instead.", account.name));
+                    projects::note(st, &sink, &t.id, &format!("{from} is at or near its usage limit, so Council started this on {} instead.", account.name));
                 }
                 if let Some(rest) = placement.strip_prefix("cloud: cloud first") {
                     let why = rest.trim().trim_start_matches('(').trim_end_matches(')');
                     let why = if why.is_empty() { String::new() } else { format!(" Note: {why}.") };
-                    projects::note(st, &sink, &t.id, &format!("Cloud first: runs as a Codex cloud task on {}.{why}", account.name));
+                    projects::note(st, &sink, &t.id, &format!("Cloud first: runs as a {} on {}.{why}", if backend == "claude" { "Claude web session" } else { "Codex cloud task" }, account.name));
                 } else if let Some(why) = placement.strip_prefix("local: ").filter(|w| !["requested", "cloud first is off", "the project isn't on GitHub"].contains(w)) {
                     projects::note(st, &sink, &t.id, &format!("Runs locally, not in the cloud: {why}."));
                 }

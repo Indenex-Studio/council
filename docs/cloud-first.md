@@ -56,6 +56,19 @@ and local hardware.
      the work waits in the cloud queue for an account instead of running here. Accounts with room
      come first, then the least busy.
 
+**When usage runs low, work moves instead of waiting.** An account at a usage limit, or with 5% or
+less left in its 5-hour or weekly window, gives way to one with more left: another account of the
+same provider first, then the other provider, even when the request named the first one (the
+worker's thread says so). A model or effort only the first provider has, a routing policy and the
+independence rules for reviews still hold, so work they tie to the low account stays on it. When
+every Codex account is that low and a Claude account isn't:
+   - ordinary work runs as a **Claude web session**, so it stays in the cloud;
+   - **reviews and read-only work run here on Claude**, read-only, because only Codex does them in
+     the cloud. A review of cloud work gets a checkout of the reviewed branch and is told not to
+     build or test on this computer.
+
+If Claude is low too, the work waits in the Codex queue as before.
+
 The reply's `placement` says where the work went and why (`cloud: cloud first`,
 `cloud: cloud first (Codex is busy, so it waits in the cloud queue)`,
 `local: it needs a GPU ("cuda")`, …), and the worker's thread gets a one-line note.
@@ -92,7 +105,8 @@ the review stays local.
 A review runs on this computer only when the cloud can't do it, and Council logs why
 (`local-review` in the worker's handoff history): cloud first is off, the work is on another
 computer, GitHub writes need your confirmation, the push was refused (the branch on GitHub moved elsewhere), the review policy requires
-a provider other than Codex (`cross_provider_review = "require"`), or no Codex account is set up.
+a provider other than Codex (`cross_provider_review = "require"`), no Codex account is set up, or
+Codex has almost no usage left and a Claude account has.
 
 ## Builds and tests
 
@@ -104,8 +118,8 @@ cloud worker or reviewer instead. Workers and reviewers that had to run on this 
 ## Why Codex cloud
 
 Codex cloud tasks report when a turn ends, so autonomous handoffs review and complete them by
-themselves. Claude Code on the web has no end-of-turn signal, so Council never picks it by itself;
-it is still used when the project's Claude cloud setting is on or a request says
+themselves. Claude Code on the web has no end-of-turn signal, so Council picks it by itself only when Codex is
+almost out of usage; it is also used when the project's Claude cloud setting is on or a request says
 `backend=claude, cloud=true`. Those workers mark their finished commit with a
 `Council-Done: <thread id>` trailer (or go quiet long enough), and are then reviewed and completed
 like Codex cloud work (see the orchestration contract).

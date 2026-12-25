@@ -1562,12 +1562,16 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
 /// Independent accounts for `count` more reviewers. Prefers the project's reviewer account, then
 /// another provider, then another account; never the author's account when it can be avoided.
 pub(crate) fn reviewer_accounts(st: &AppState, project: &crate::store::Project, author: &Thread, count: usize, used: &[String]) -> Result<Vec<Account>> {
-    let limited: Vec<String> = crate::chats::limits(st).into_iter().filter(|l| l.limited).map(|l| l.account_id).collect();
     let accounts = st.store.accounts()?;
+    let having = |held: &dyn Fn(&str) -> bool| accounts.iter().filter(|a| held(&a.id)).map(|a| a.id.clone()).collect::<Vec<_>>();
+    let limited = having(&|id| crate::chats::exhausted(st, id));
+    let low = having(&|id| crate::chats::nearly_out(st, id));
     let require = crate::orchestration::dispatch::review_mode(&st.store, author)? == "require";
     let critical = crate::orchestration::dispatch::critical(&st.store, author)?;
     let author_account = author.account_id.clone().unwrap_or_default();
-    pick_reviewers(&accounts, &limited, project.reviewer_account_id.as_deref(), &author.backend, &author_account, require, critical, count, used)
+    // An account that is nearly out would stop mid-review: only when no other can do it.
+    let pick = |limited: &[String]| pick_reviewers(&accounts, limited, project.reviewer_account_id.as_deref(), &author.backend, &author_account, require, critical, count, used);
+    pick(&low).or_else(|_| pick(&limited))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1618,6 +1622,9 @@ async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &crate::store:
          For a failure, state exactly what must change.",
         number = t.number, title = t.title, id = t.id, task = t.task,
     );
+    // It would build in the cloud if Codex had usage left: that is no reason to build here.
+    let light = st.settings().cloud_first && t.cloud && super::overflow::codex_nearly_out(st).unwrap_or(false);
+    let task = if light { format!("{task}\n\n{NO_LOCAL_BUILDS}") } else { task };
     let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
     let mut facts = json!({"task_kind":"review","review_of":t.id});
     if let Some(risk) = risk {
@@ -1672,6 +1679,12 @@ pub(crate) fn correction_route(st: &AppState, t: &Thread) -> Result<()> {
     }
 }
 
+/// Why a review runs on this computer when only usage keeps it out of the cloud.
+const OUT_OF_CODEX: &str = "Codex has almost none of its usage left, and only Codex reviews in the cloud";
+
+/// Added to a review that is on this computer only for lack of Codex usage.
+pub(crate) const NO_LOCAL_BUILDS: &str = "This review runs on the user's computer only because Codex is out of usage. Don't build or test here, with `verify` or otherwise: read the code, and name in your summary the checks nobody has run.";
+
 /// Codex accounts for `count` cloud reviewers of `author`, or why the review can't run in the
 /// cloud. Cloud reviews need cloud first on, a cloud author (its commit is already on GitHub) or
 /// local work Council can push, and Codex accounts that independence rules allow: never the author's account when
@@ -1695,6 +1708,12 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
     let codex: Vec<Account> = st.store.accounts().map_err(|e| format!("{e:#}"))?.into_iter().filter(|a| a.kind == crate::backends::BackendKind::Codex).collect();
     if codex.is_empty() {
         return Err("no Codex account is set up".into());
+    }
+    // Waiting there would hold the work until Codex resets. A Claude account with usage reviews here.
+    if super::overflow::codex_nearly_out(st).map_err(|e| format!("{e:#}"))?
+        && reviewer_accounts(st, project, author, count, used).is_ok_and(|picked| picked.iter().all(|a| !crate::chats::nearly_out(st, &a.id)))
+    {
+        return Err(OUT_OF_CODEX.into());
     }
     let critical = crate::orchestration::dispatch::critical(&st.store, author).unwrap_or(false);
     let author_account = author.account_id.clone().unwrap_or_default();

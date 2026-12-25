@@ -372,6 +372,11 @@ pub(crate) fn exhausted(st: &AppState, account_id: &str) -> bool {
         || crate::orchestration::exhausted_window(&st.store, account_id)
 }
 
+/// [`exhausted`], or with so little left that new work would likely be cut off.
+pub(crate) fn nearly_out(st: &AppState, account_id: &str) -> bool {
+    exhausted(st, account_id) || crate::orchestration::nearly_exhausted(&st.store, account_id)
+}
+
 pub fn limits(st: &AppState) -> Vec<AccountLimit> {
     st.limits.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect()
 }

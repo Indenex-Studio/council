@@ -2009,6 +2009,7 @@ impl Account {
 #[cfg(test)]
 mod tests {
     mod publication_tests;
+    mod review_routing_tests;
     mod cloud_autopilot_tests;
     mod cloud_launch_tests;
     mod dispatch_tests;
