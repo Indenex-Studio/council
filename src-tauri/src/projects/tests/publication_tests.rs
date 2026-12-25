@@ -424,6 +424,27 @@ async fn stale_before_first_write_updates_only_the_captured_verdict() {
     );
 }
 
+/// A GitHub outage while a pull request is being opened used to throw the passed review away, and
+/// the work then waited for a new one.
+#[tokio::test]
+async fn a_review_survives_a_github_that_is_away() {
+    use std::os::unix::fs::PermissionsExt;
+    for (says, kept) in [("HTTP 503: Service Unavailable", true), ("HTTP 404: Not Found", false)] {
+        let (d, st, sink, t, _) = local_fixture();
+        let review = st.store.items(&t.id, None).unwrap().pop().unwrap();
+        st.settings.write().unwrap().github_enabled = true;
+        let approved = review_gate(&st, &t).await.unwrap();
+        let destination = Destination::for_worker(&st, &t, &approved.repo).await.unwrap();
+        let away = d.path().join("away");
+        fs::write(&away, format!("#!/bin/sh\necho '{says}' >&2\nexit 1\n")).unwrap();
+        fs::set_permissions(&away, fs::Permissions::from_mode(0o700)).unwrap();
+        st.settings.write().unwrap().gh_path = away.display().to_string();
+        let err = super::super::publish_reviewed(&st, &sink, &t, &approved, &destination, "", false, None).await.unwrap_err();
+        let status = st.store.item(&review.id).unwrap().status;
+        assert_eq!(status.as_deref() == Some("passed"), kept, "{says}: {err:#}");
+    }
+}
+
 fn scratch_fixture() -> (
     tempfile::TempDir,
     Arc<AppState>,

@@ -2,7 +2,7 @@
 //! Every few minutes (Settings → Workers), Council also looks at each project
 //! with a coordinator. It needs no model for that. It only wakes the coordinator when there is
 //! something to say:
-//! * a running worker has made no progress for the stall time;
+//! * a running worker (or one whose CLI never got going) has made no progress for the stall time;
 //! * a worker that has stopped has work that isn't on GitHub (uncommitted changes, unpushed commits);
 //! * a follow-up the coordinator scheduled is due;
 //! * notes are waiting while the coordinator isn't running (e.g. a worker finished after a restart).
@@ -95,7 +95,7 @@ pub fn findings(workers: &[(Thread, i64)], now: i64, stall_minutes: u32) -> Vec<
     let mut out = vec![];
     for (t, last_progress) in workers {
         let idle_for = (now - last_progress) / 60_000;
-        if t.status == "working" && !t.cloud && idle_for >= stall_minutes as i64 {
+        if matches!(t.status.as_str(), "working" | "starting") && !t.cloud && idle_for >= stall_minutes as i64 {
             out.push((
                 t.id.clone(),
                 format!("stall:{last_progress}"),
@@ -156,7 +156,7 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
                 .filter(|t| t.kind == "worker" && t.status != "done" && !(t.cloud && t.backend == "codex"))
                 .map(|t| {
                     observe_delivery(st, &t);
-                    if t.status != "working" || t.cloud {
+                    if !matches!(t.status.as_str(), "working" | "starting") || t.cloud {
                         return (t, 0);
                     }
                     let last_item = st.store.items(&t.id, None).ok().and_then(|i| i.last().map(|i| i.created_at)).unwrap_or(0);
@@ -234,10 +234,12 @@ mod tests {
             (th("b", "working", false), now - 5 * 60_000),
             (th("c", "working", true), 0),
             (th("d", "idle", false), now),
+            // Its CLI never got going, and it holds a slot all the same.
+            (th("e", "starting", false), now - 25 * 60_000),
         ];
         let f = findings(&w, now, 20);
         let ids: Vec<(&str, &str)> = f.iter().map(|(i, k, _)| (i.as_str(), k.split(':').next().unwrap())).collect();
-        assert_eq!(ids, [("a", "stall")], "cloud workers don't stall");
+        assert_eq!(ids, [("a", "stall"), ("e", "stall")], "cloud workers don't stall");
         for (status, cloud, eligible) in [
             ("idle", false, true), ("failed", false, true), ("usage_limit", false, true),
             ("stopped", false, true), ("working", false, false), ("queued", false, false),

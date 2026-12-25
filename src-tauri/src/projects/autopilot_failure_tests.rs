@@ -576,6 +576,83 @@ async fn a_reviewer_that_crashes_is_replaced_on_the_next_reconcile() {
     r.assert_everything_kept();
 }
 
+/// A usage limit used to end a worker's work until someone noticed: nothing moved it to another
+/// account, and nothing continued it after the reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_at_its_usage_limit_goes_on_with_another_account() {
+    let mut r = rig(3, 2);
+    let reset = crate::store::now_ms() / 1000 + 86_400;
+    std::fs::write(r.control().join("reset"), reset.to_string()).unwrap();
+    let a = r.spawn("Parser", "Implement the parser. [limit]", &[]).await;
+    until("the limit", LIMIT, || (r.status(&a) == "usage_limit").then_some(())).await;
+    // The request named its account. Only a pinned one keeps the worker there.
+    let pin = |on: bool| {
+        let changed = r.st().store.conn().execute(
+            "UPDATE orchestration_policy SET body=json_set(body,'$.pinned',json(?2)) WHERE scope=json_array('agent',?1,'') AND json_extract(body,'$.account_id') IS NOT NULL",
+            rusqlite::params![a, if on { "true" } else { "false" }]).unwrap();
+        assert_eq!(changed, 1);
+    };
+    pin(true);
+    let sink = r.st().sink();
+    heartbeat::tick(r.st(), &sink, crate::store::now_ms(), false).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.status(&a), "usage_limit");
+    pin(false);
+    let log = Mutex::new(vec![]);
+    r.drive("the moved work to finish", true, &mut pass, &log, |r| r.status(&a) == "done").await;
+    let t = r.st().store.thread(&a).unwrap();
+    assert_ne!(t.account_id.as_deref(), Some(r.author.id.as_str()));
+    assert_eq!(r.launches_in(&a), 2, "one launch, one move");
+    let log = log.lock().unwrap();
+    assert!(log.iter().all(|e| Some(e.account.as_str()) != t.account_id.as_deref()), "reviewed by another account");
+    r.assert_everything_kept();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_at_its_usage_limit_continues_by_itself_after_the_reset() {
+    let mut r = rig(3, 1);
+    let reset = crate::store::now_ms() / 1000 + 4;
+    std::fs::write(r.control().join("reset"), reset.to_string()).unwrap();
+    let a = r.spawn("Parser", "Implement the parser. [limit]", &[]).await;
+    until("the limit", LIMIT, || (r.status(&a) == "usage_limit").then_some(())).await;
+    let sink = r.st().sink();
+    heartbeat::tick(r.st(), &sink, crate::store::now_ms(), false).await;
+    assert_eq!(r.status(&a), "usage_limit", "a reset this close is waited out");
+    let log = Mutex::new(vec![]);
+    r.drive("the continued work to finish", true, &mut pass, &log, |r| r.status(&a) == "done").await;
+    assert!(crate::store::now_ms() / 1000 >= reset);
+    assert_eq!(r.st().store.thread(&a).unwrap().account_id.as_deref(), Some(r.author.id.as_str()));
+    let limited = r.actions(&a).iter().filter(|x| x.starts_with("limit:")).count();
+    assert_eq!(limited, 1, "continued once");
+    r.assert_everything_kept();
+}
+
+/// A crashed worker that found no free slot within ten minutes used to be forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_that_waits_long_for_a_slot_is_still_resumed() {
+    let mut r = rig(1, 1);
+    let a = r.spawn("Parser", "Implement the parser. [crash-once]", &[]).await;
+    let b = r.spawn("Lexer", "Write the lexer. [hang]", &[]).await;
+    until("the crash", LIMIT, || (r.status(&a) == "failed").then_some(())).await;
+    let sink = r.st().sink();
+    until("the only slot to be taken", LIMIT, || (r.status(&b) == "working").then_some(())).await;
+    until("the crash to be seen", LIMIT, || r.actions(&a).iter().any(|x| x.starts_with("crash:")).then_some(())).await;
+    heartbeat::tick(r.st(), &sink, crate::store::now_ms(), false).await;
+    assert_eq!(r.status(&a), "failed");
+    // Twenty minutes pass.
+    {
+        let c = r.st().store.conn();
+        let was: i64 = c.query_row("SELECT updated_at FROM threads WHERE id=?1", [&a], |x| x.get(0)).unwrap();
+        let old = was - 20 * MINUTE;
+        c.execute("UPDATE threads SET updated_at=?2 WHERE id=?1", rusqlite::params![a, old]).unwrap();
+        c.execute("UPDATE autopilot_actions SET action=?2 WHERE thread_id=?1 AND action=?3", rusqlite::params![a, format!("crash:{old}"), format!("crash:{was}")]).unwrap();
+    }
+    std::fs::write(r.control().join("unhang"), "").unwrap();
+    let log = Mutex::new(vec![]);
+    r.drive("both to finish", true, &mut pass, &log, |r| r.status(&a) == "done" && r.status(&b) == "done").await;
+    r.assert_everything_kept();
+}
+
 const MINUTE: i64 = 60_000;
 
 /// A finished worker whose head waits for a Codex cloud reviewer. The provider is only a stored

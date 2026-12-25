@@ -502,8 +502,8 @@ pub(crate) async fn push_branch(
             &plan.url,
             &plan.refspec,
         ])
-        .output()
-        .await?;
+        .output();
+    let out = tokio::time::timeout(crate::projects::git::NETWORK_LIMIT, out).await.context("git push timed out")??;
     if !out.status.success() {
         bail!("Git refused to push the approved commit")
     }

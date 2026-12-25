@@ -37,6 +37,55 @@ pub(super) fn check_launcher(dir: &std::path::Path, repo: &str) -> Result<()> {
     Ok(())
 }
 
+/// A git that was killed (a crash of the computer, or of Council) leaves its lock files, and with one
+/// in place every later launch of the project fails. Only Council uses this checkout and no git of
+/// its own runs longer than `NETWORK_LIMIT`, so an older lock has no owner.
+fn clear_stale_locks(git_dir: &std::path::Path, older_than: std::time::Duration) {
+    for name in ["index.lock", "shallow.lock", "HEAD.lock", "config.lock", "packed-refs.lock"] {
+        let lock = git_dir.join(name);
+        let age = std::fs::symlink_metadata(&lock).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|a| a >= older_than) && std::fs::remove_file(&lock).is_ok() {
+            eprintln!("council: removed the leftover lock {}", lock.display());
+        }
+    }
+}
+
+/// The command's output, or None when it ran out of time. By then it and its helpers are gone.
+async fn output_within(mut command: tokio::process::Command, limit: std::time::Duration) -> Result<Option<std::process::Output>> {
+    use std::process::Stdio;
+    let child = command.process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+    let group = child.id().context("git did not start")? as libc::pid_t;
+    let mut output = Box::pin(child.wait_with_output());
+    if let Ok(out) = tokio::time::timeout(limit, &mut output).await {
+        return Ok(Some(out?));
+    }
+    // SAFETY: a plain signal to the group created for this child, which isn't reaped yet.
+    unsafe { libc::killpg(group, libc::SIGKILL) };
+    output.await?;
+    Ok(None)
+}
+
+/// One git command of `prepare_launcher`, which holds `PREPARING`.
+async fn run_git(args: Vec<String>, cwd: Option<PathBuf>, limit: std::time::Duration) -> Result<String> {
+    let mut c = tokio::process::Command::new("git");
+    if let Some(d) = &cwd {
+        c.arg("-C").arg(d);
+    }
+    c.args(&args).env("GIT_TERMINAL_PROMPT", "0");
+    // Other cloud launches wait for this: a connection that never answers must end.
+    let Some(out) = output_within(c, limit).await? else {
+        // That git is gone and nobody else uses the checkout, so its locks have no owner.
+        if let Some(d) = &cwd {
+            clear_stale_locks(&d.join(".git"), std::time::Duration::ZERO);
+        }
+        bail!("git timed out");
+    };
+    if !out.status.success() {
+        bail!("git {} failed: {}", args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).cloned().unwrap_or_default(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 pub(super) fn gh_helper(st: &AppState) -> Result<String> {
     let gh = crate::github::gh_program(st)?;
     Ok(format!("credential.helper=!{} auth git-credential", gh.display()))
@@ -52,28 +101,31 @@ pub async fn prepare_launcher(st: &AppState, project: &Project) -> Result<PathBu
     let repo = project.github_repo.clone().context("Cloud workers need the project's GitHub repo (Project → Settings)")?;
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let dir = launcher_dir(st, &project.id, &repo, &base);
+    // One launch at a time prepares a checkout: two would refuse each other over its lock files.
+    static PREPARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = PREPARING.lock().await;
     if dir.join(".git").exists() {
         check_launcher(&dir, &repo)?;
+        clear_stale_locks(&dir.join(".git"), super::git::NETWORK_LIMIT * 2);
     }
     let helper = gh_helper(st)?;
-    let run = |args: Vec<String>, cwd: Option<PathBuf>| async move {
-        let mut c = tokio::process::Command::new("git");
-        if let Some(d) = &cwd {
-            c.arg("-C").arg(d);
-        }
-        let out = c.args(&args).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).output().await?;
-        if !out.status.success() {
-            bail!("git {} failed: {}", args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).cloned().unwrap_or_default(), String::from_utf8_lossy(&out.stderr).trim());
-        }
-        Ok::<_, anyhow::Error>(String::from_utf8_lossy(&out.stdout).into_owned())
-    };
+    let run = |args: Vec<String>, cwd: Option<PathBuf>| run_git(args, cwd, super::git::NETWORK_LIMIT);
     if !dir.join(".git").exists() {
         std::fs::create_dir_all(dir.parent().unwrap())?;
-        run(
-            vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper.clone(), "clone".into(), "--quiet".into(), "--depth".into(), "1".into(), "--filter=blob:none".into(), "--sparse".into(), "--branch".into(), base.clone(), format!("https://github.com/{repo}.git"), dir.to_string_lossy().into_owned()],
+        // Cloned beside its place: a clone that was killed must not pass for the checkout later.
+        let partial = dir.with_extension("partial");
+        let clear = || if partial.exists() { std::fs::remove_dir_all(&partial) } else { Ok(()) };
+        clear()?;
+        let cloned = run(
+            vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper.clone(), "clone".into(), "--quiet".into(), "--depth".into(), "1".into(), "--filter=blob:none".into(), "--sparse".into(), "--branch".into(), base.clone(), format!("https://github.com/{repo}.git"), partial.to_string_lossy().into_owned()],
             None,
         )
-        .await?;
+        .await;
+        if let Err(e) = cloned {
+            let _ = clear();
+            return Err(e);
+        }
+        std::fs::rename(&partial, &dir)?;
     } else {
         run(vec!["-c".into(), "credential.helper=".into(), "-c".into(), helper.clone(), "fetch".into(), "--quiet".into(), "--depth".into(), "1".into(), "origin".into(), base.clone()], Some(dir.clone())).await?;
         run(vec!["checkout".into(), "--quiet".into(), "-B".into(), base.clone(), "FETCH_HEAD".into()], Some(dir.clone())).await?;
@@ -205,4 +257,36 @@ pub fn check_cloud_ok(project: &Project) -> Result<()> {
         bail!("Cloud workers need the project's GitHub repo (Project → Settings)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod launcher_lock_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_lock_without_an_owner_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, age) in [("shallow.lock", 3600), ("index.lock", 5)] {
+            let f = std::fs::File::create(dir.path().join(name)).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        }
+        clear_stale_locks(dir.path(), crate::projects::git::NETWORK_LIMIT * 2);
+        assert!(!dir.path().join("shallow.lock").exists());
+        assert!(dir.path().join("index.lock").exists(), "a git may still hold it");
+    }
+
+    /// A fetch killed for taking too long left a lock that failed every launch of the next minutes.
+    #[tokio::test]
+    async fn a_git_that_ran_out_of_time_leaves_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::projects::git::git(dir.path(), &["init", "-q"]).unwrap();
+        let lock = dir.path().join(".git/shallow.lock");
+        let hang = format!("alias.hang=!touch '{0}'; sleep 60; touch '{0}.late'", lock.display());
+        let args = ["-c", &hang, "hang"].map(String::from).to_vec();
+        let began = std::time::Instant::now();
+        let e = run_git(args, Some(dir.path().into()), std::time::Duration::from_secs(2)).await.unwrap_err();
+        assert!(crate::projects::autopilot::may_pass(&e), "{e:#}");
+        assert!(began.elapsed().as_secs() < 30, "its helpers ended with it");
+        assert!(!lock.exists());
+    }
 }

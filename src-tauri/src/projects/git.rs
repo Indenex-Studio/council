@@ -4,14 +4,73 @@
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// How long a git command that talks to another computer may take. A server that accepts the
+/// connection and never answers would otherwise hold its caller forever, and callers include the
+/// heartbeat and the queue, which every project waits for.
+pub(crate) const NETWORK_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// Whether these arguments (after any `-c key=value`) name a command that uses the network.
+fn uses_network(args: &[&str]) -> bool {
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        match *a {
+            "-c" => {
+                args.next();
+            }
+            a if a.starts_with('-') => {}
+            a => return matches!(a, "fetch" | "push" | "clone" | "pull" | "ls-remote"),
+        }
+    }
+    false
+}
+
+/// `command.output()`, ended after [`NETWORK_LIMIT`] when `args` use the network.
+pub(super) fn output(command: &mut Command, args: &[&str]) -> std::io::Result<Output> {
+    if uses_network(args) { output_within(command, NETWORK_LIMIT) } else { command.output() }
+}
+
+fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    // Its own process group: git leaves the connection to a helper, which must end with it.
+    let mut child = command.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut out = vec![];
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut out);
+            }
+            out
+        })
+    };
+    let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            // SAFETY: a plain signal to the group created for this child, which isn't reaped yet.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = child.wait();
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("git timed out after {} seconds", limit.as_secs())));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() })
+}
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     // A worker's folder on another computer ("@laptop:~/…"): run git there.
     if let Some((device, path)) = dir.to_str().and_then(crate::devices::split) {
         return crate::devices::git(device, path, args);
     }
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -19,9 +78,8 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
         // Council's background status checks must not take index.lock: a worker's own
         // `git add` or commit at that moment would fail.
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .context("could not run git")?;
+        .stdin(Stdio::null());
+    let out = output(&mut command, args).context("could not run git")?;
     if !out.status.success() {
         bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -225,6 +283,20 @@ pub(crate) mod tests {
         git(r, &["add", "."]).unwrap();
         git(r, &["commit", "-qm", "init"]).unwrap();
         t
+    }
+
+    #[test]
+    fn a_server_that_never_answers_is_given_up() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("git://{}/repo", server.local_addr().unwrap());
+        let args = ["-c", "a.b=c", "ls-remote", &url];
+        assert!(uses_network(&args) && !uses_network(&["status", "fetch"]));
+        let started = Instant::now();
+        let e = output_within(Command::new("git").args(args).stdin(Stdio::null()), Duration::from_secs(1)).unwrap_err();
+        assert!(e.to_string().contains("timed out"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let ok = output_within(Command::new("git").arg("--version"), Duration::from_secs(20)).unwrap();
+        assert!(ok.status.success() && ok.stdout.starts_with(b"git version"));
     }
 
     #[test]

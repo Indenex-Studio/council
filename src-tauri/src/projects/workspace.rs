@@ -156,10 +156,12 @@ pub(crate) fn check_destination(dir: &Path) -> Result<()> {
 }
 
 pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = std::process::Command::new("git").current_dir(dir).args(args)
+    let mut command = std::process::Command::new("git");
+    command.current_dir(dir).args(args)
         .env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE").stdin(std::process::Stdio::null()).output()?;
+        .env_remove("GIT_INDEX_FILE").stdin(std::process::Stdio::null());
+    let out = super::git::output(&mut command, args)?;
     ensure!(out.status.success(), "checking {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr).trim());
     Ok(String::from_utf8(out.stdout)?.trim_end_matches('\n').to_owned())
 }

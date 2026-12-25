@@ -346,7 +346,16 @@ async fn finish(st: &AppState, sink: &Sink, id: &str, generation: i64, result: R
     if let Err(e) = result {
         let msg = format!("{e:#}");
         let old = st.store.thread(id).map(|t| t.status).unwrap_or_default();
-        if !st.store.set_run_status(id, generation, "failed", Some(&msg)).unwrap_or(false) {
+        // Nothing else ends this run's status before the next restart, so a write that failed (a busy
+        // or full disk) is tried again rather than leaving a dead worker "working" in its slot.
+        let mut saved = st.store.set_run_status(id, generation, "failed", Some(&msg));
+        for wait in [1, 5, 25] {
+            let Err(e) = &saved else { break };
+            eprintln!("council: couldn't record that a worker failed, trying again: {e:#}");
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            saved = st.store.set_run_status(id, generation, "failed", Some(&msg));
+        }
+        if !saved.unwrap_or(false) {
             unregister(&st.workers, sink, id, generation).await;
             return;
         }
@@ -400,6 +409,8 @@ struct Ctx {
     /// can start its own turn before we read the result of the one before.
     turns_due: u32,
     retired: bool,
+    /// This process ended a turn normally.
+    finished_turn: bool,
     starts_pending: std::collections::HashSet<u64>,
     spec: LaunchSpec,
 }
@@ -475,6 +486,7 @@ impl Ctx {
             codex_inputs: HashMap::new(),
             starts_pending: Default::default(),
             retired: false,
+            finished_turn: false,
             turns_due: 0,
             spec: spec.clone(),
         }
@@ -721,6 +733,7 @@ impl Ctx {
                 self.add("error", &self.label.clone(), &message, None, None, None);
             }
             BackendEvent::TurnDone { ok, message, error, .. } => {
+                self.finished_turn |= ok;
                 if !ok && !self.interrupting {
                     let m = message.unwrap_or_else(|| "The turn failed".into());
                     self.add("error", &self.label.clone(), &m, Some(json!({"error": error})), None, None);
@@ -864,7 +877,7 @@ async fn run(st: Arc<AppState>, sink: Sink, thread: Thread, spec: LaunchSpec, mu
             }
         }
 
-        let final_status = status::after_exit(&ctx.status, ctx.stopping);
+        let final_status = status::after_exit(&ctx.status, ctx.stopping, ctx.finished_turn);
         let why = if final_status == "failed" {
             let last = err_text.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.contains("codex_mcp") && !l.starts_with("WARNING")).unwrap_or("The program exited unexpectedly");
             Some(format!("The {} process ended: {last}", account.kind.as_str()))
@@ -1368,6 +1381,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         codex_inputs: HashMap::new(),
         starts_pending: Default::default(),
         retired: false,
+            finished_turn: false,
         turns_due: 0,
         spec: crate::backends::LaunchSpec::chat_seat(launch.program.clone(), launch.account.clone(), launch.cwd.clone()),
     };
@@ -2385,7 +2399,7 @@ mod registry_tests {
         let first = register(&st, &sink, &id, "a", 0, tx.clone()).await.unwrap().generation;
         assert!(register(&st, &sink, &id, "a", first, tx).await.is_err());
         assert_eq!(st.store.thread(&id).unwrap().generation, first);
-        assert_eq!(status::after_exit("usage_limit", false), "usage_limit");
+        assert_eq!(status::after_exit("usage_limit", false, false), "usage_limit");
         unregister(&st.workers, &sink, &id, first).await;
         let (tx, _rx) = mpsc::unbounded_channel();
         assert!(register(&st, &sink, &id, "a", 0, tx.clone()).await.is_err());

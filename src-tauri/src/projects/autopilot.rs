@@ -784,6 +784,11 @@ fn crashed(t: &Thread, last_resume: i64, now: i64) -> bool {
     t.status == "failed" && t.session_id.is_some() && t.updated_at.unwrap_or(0).max(last_resume) >= now - RESUME_WINDOW_MS
 }
 
+/// The step that records this failure of a worker as one Council resumes by itself.
+fn crash_seen(t: &Thread) -> String {
+    format!("crash:{}", t.updated_at.unwrap_or(0))
+}
+
 fn local_facts(st: &AppState, t: &Thread) -> Result<Facts> {
     let wt = Path::new(t.worktree_path.as_deref().context("Missing worktree")?);
     let base = t.base.as_deref().context("Missing base")?;
@@ -843,7 +848,8 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         .iter()
         .filter(|(r, at)| match r {
             Some(r) if review_unknown(st, r) => false,
-            Some(r) => matches!(r.status.as_str(), "done" | "failed")
+            // Cut off by its account's limit: another account takes the review now.
+            Some(r) => matches!(r.status.as_str(), "done" | "failed" | "usage_limit")
                 || (!matches!(r.status.as_str(), "working" | "starting" | "idle" | "queued" | "stopped" | "cloud_pending") && *at < now - STUCK_REVIEWER_MS),
             None => true,
         })
@@ -858,7 +864,8 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
     Ok(Facts {
         idle,
         // Cloud workers report their own failures; only a local CLI is resumed here.
-        failed: !t.cloud && crashed(t, last_resume, now),
+        // A crash seen in time stays due until it is resumed, however long that waits for a slot.
+        failed: !t.cloud && (crashed(t, last_resume, now) || (t.status == "failed" && t.session_id.is_some() && done.iter().any(|c| c.action == crash_seen(t)))),
         resumes: resumes(true),
         resumes_total: resumes(false),
         head: head.clone(),
@@ -1023,6 +1030,9 @@ pub(super) fn advance_worker<'a>(st: &'a Arc<AppState>, sink: &'a Sink, t: &'a T
 }
 
 async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
+    if !t.cloud && t.status == "usage_limit" {
+        return continue_after_limit(st, sink, t).await;
+    }
     let f = if super::claude_cloud::applies(t) {
         claude_facts(st, sink, t).await?
     } else if t.cloud {
@@ -1239,6 +1249,9 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
 /// step finds it running and does nothing.
 async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, attempt: u32) -> Result<()> {
     let action = format!("resume:{attempt}");
+    if claim(st, &t.id, "", &crash_seen(t), None)? {
+        complete(st, &t.id, "", &crash_seen(t));
+    }
     let last = history(st, &t.id)?.into_iter().filter(|c| c.action.starts_with("resume:")).map(|c| c.created_at).max().unwrap_or(0);
     let due = t.updated_at.unwrap_or(0).max(last) + (RESUME_BACKOFF_MS << (attempt - 1).min(6));
     let now = now_ms();
@@ -1253,7 +1266,11 @@ async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str,
             return escalate(st, sink, t, head, "its process stopped unexpectedly again and its retry budget (max_retries) is used up").await;
         }
         // Held for now (a dependency, a file reservation, the parallel limit): a later pass retries.
-        Ok(Some(_)) => return Ok(()),
+        Ok(Some(reason)) => {
+            let text = format!("Thread {} \"{}\" stopped unexpectedly. Council resumes it as soon as it can: it waits for {}.", t.number, t.title, hold_words(&reason));
+            report_once(st, sink, t, "", &format!("crash-held:{}", t.updated_at.unwrap_or(0)), &text)?;
+            return Ok(());
+        }
         _ => {}
     }
     if !claim(st, &t.id, head, &action, t.error.as_deref())? {
@@ -1291,6 +1308,114 @@ async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str,
         }
     }
     Ok(())
+}
+
+fn hold_words(reason: &str) -> &'static str {
+    match reason {
+        "parallel_limit" | "provider_limit" => "a free worker slot",
+        "file_conflict" => "files another worker is using",
+        _ => "work it depends on",
+    }
+}
+
+/// A usage limit that resets this soon is waited out: a move to another account starts a new
+/// session, which has only a summary of the work so far.
+const LIMIT_WAIT_MS: i64 = 30 * 60_000;
+/// Times one hit limit's turn is tried again before the coordinator and the user decide.
+const LIMIT_TRIES: usize = 3;
+
+/// The account a worker cut off by its usage limit can go on with, or None to wait for the reset.
+/// An account that is nearly out too is no help. Critical work, work on another computer (its own
+/// sign-in) and a model the other provider doesn't have stay where they are.
+fn limit_fallback(st: &AppState, t: &Thread, account: &str) -> Result<Option<Account>> {
+    let elsewhere = t.worktree_path.as_deref().is_some_and(|w| crate::devices::split(w).is_some());
+    if elsewhere || crate::orchestration::dispatch::critical(&st.store, t)? {
+        return Ok(None);
+    }
+    let now = now_ms();
+    let reset = crate::chats::limits(st).into_iter().find(|l| l.account_id == account && l.limited).and_then(|l| l.resets_at).map(|r| r.saturating_mul(1000));
+    if reset.is_some_and(|r| r > now && r - now <= LIMIT_WAIT_MS) {
+        return Ok(None);
+    }
+    let mut others: Vec<Account> = st.store.accounts()?.into_iter()
+        .filter(|a| a.id != account && !crate::chats::nearly_out(st, &a.id))
+        .filter(|a| t.model.is_none() || a.kind.as_str() == t.backend)
+        // A route the policies, a pinned account or routing refuse for this work is no way out.
+        .filter(|a| crate::orchestration::launch(&st.store, &st.settings(), a, Some(&t.project_id), Some(&t.id), t.model.as_deref(), None).is_ok())
+        .collect();
+    others.sort_by_key(|a| a.kind.as_str() != t.backend);
+    Ok(others.into_iter().next())
+}
+
+/// A local worker whose turn was cut off by its account's usage limit: move it to an account with
+/// usage left, or else go on in the same session once the limit is over. Nobody has to notice.
+async fn continue_after_limit(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
+    let account = t.account_id.as_deref().context("Missing account")?;
+    let hit = t.updated_at.unwrap_or(0);
+    let remote = t.worktree_path.as_deref().is_some_and(|w| crate::devices::split(w).is_some());
+    let held = crate::chats::exhausted(st, account)
+        // Another computer's own sign-in has a limit that isn't recorded here.
+        || (remote && now_ms() < hit + crate::orchestration::UNDATED_HOLD_MS);
+    let prefix = format!("limit:{hit}:");
+    let tries = history(st, &t.id)?.iter().filter(|c| c.action.starts_with(&prefix) && c.completed).count();
+    let other = if held { limit_fallback(st, t, account)? } else { None };
+    if held && (other.is_none() || tries > 0) {
+        return Ok(());
+    }
+    if tries >= LIMIT_TRIES {
+        return escalate(st, sink, t, "", "it hit its account's usage limit and Council couldn't continue it").await;
+    }
+    match crate::orchestration::dispatch::hold(st, t) {
+        Ok(Some(reason)) if reason == "retries_exhausted" => {
+            return escalate(st, sink, t, "", "it hit its account's usage limit and its retry budget (max_retries) is used up").await;
+        }
+        Ok(None) => {}
+        // Held for now, or unreadable: a later pass tries again.
+        _ => return Ok(()),
+    }
+    let action = format!("{prefix}{}", tries + 1);
+    if !claim(st, &t.id, "", &action, None)? {
+        return Ok(());
+    }
+    let Some(_slot) = take_slot(st, sink, t).await else {
+        release(st, &t.id, "", &action);
+        return Ok(());
+    };
+    // Resumed, switched or stopped since this pass read it.
+    let current = st.store.thread(&t.id)?;
+    if current.status != "usage_limit" || current.generation != t.generation || current.updated_at != t.updated_at {
+        release(st, &t.id, "", &action);
+        return Ok(());
+    }
+    let (sent, how) = match &other {
+        Some(a) => {
+            let moved: super::Boxed<'_, Result<()>> = Box::pin(super::switch(st.clone(), sink.clone(), &t.id, &a.id, t.model.clone()));
+            (moved.await, format!("moved it to {}", a.name))
+        }
+        None => {
+            let text = "Your previous turn was cut off by the account's usage limit, which is over now. Continue the task where you left off. Check `git status` first: partial changes may be uncommitted. Commit the finished work when you are done.";
+            (super::send(st.clone(), sink.clone(), &t.id, text, "Council").await, "continued it now that the limit is over".into())
+        }
+    };
+    complete(st, &t.id, "", &action);
+    match sent {
+        Ok(()) => {
+            let msg = format!("Thread {} \"{}\" was cut off by its account's usage limit. Council {how}.", t.number, t.title);
+            super::note(st, sink, &t.id, &msg);
+            coordinator::note(st, sink, &t.project_id, format!("[Council] {msg} No action needed.")).await;
+        }
+        Err(e) => {
+            let why = format!("Council could not continue this worker after its usage limit: {e:#}");
+            super::note(st, sink, &t.id, &why);
+            coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\": {why}", t.number, t.title)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Whether Council continues this worker by itself after a usage limit.
+pub(crate) fn continues_after_limit(st: &AppState, t: &Thread) -> bool {
+    enabled(st) && !t.cloud && t.status == "usage_limit" && enabled_since(st).is_ok_and(|since| eligible(t, since))
 }
 
 /// Run one pass for a worker in the background. Type-erased, so a step that records a verdict
@@ -2275,10 +2400,11 @@ async fn blocked(st: &Arc<AppState>, r: &Thread, t: &Thread, sha: &str, text: &s
 }
 
 /// A GitHub failure that may be gone on the next try.
-fn may_pass(e: &anyhow::Error) -> bool {
+pub(super) fn may_pass(e: &anyhow::Error) -> bool {
     let text = format!("{e:#}").to_lowercase();
     // "gh took too long" is Council's own time limit on `gh` (see `github::gh`).
-    ["timed out", "timeout", "took too long", "connection", "temporarily", "rate limit", "502", "503", "504"].iter().any(|w| text.contains(w))
+    ["timed out", "timeout", "took too long", "connection", "temporarily", "rate limit", "502", "503", "504",
+        "could not resolve", "error connecting", "unreachable", "early eof"].iter().any(|w| text.contains(w))
 }
 
 /// Network failures a cloud verdict is retried through before it counts as refused.
@@ -2333,10 +2459,11 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
     for p in projects {
         let Ok(threads) = st.store.threads(Some(&p.id)) else { continue };
         // Claude cloud workers are polled on GitHub (see `claude_facts`); crashed local workers to be
-        // resumed (see `resume_crashed`).
+        // resumed (see `resume_crashed`), and ones cut off by a usage limit continued
+        // (see `continue_after_limit`).
         let visit = |t: &Thread| {
             t.status == "idle" || (t.status == "stopped" && is_reviewer(t)) || (super::claude_cloud::applies(t) && t.status == "cloud_pending")
-                || (t.status == "failed" && !t.cloud)
+                || (matches!(t.status.as_str(), "failed" | "usage_limit") && !t.cloud)
         };
         for t in threads.into_iter().filter(|t| t.kind == "worker" && visit(t)) {
             advance(st, sink, &t.id).await;
