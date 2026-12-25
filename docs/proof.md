@@ -77,7 +77,7 @@ elsewhere. When the image isn't there, or `proof.py` asks for other packages tha
 and the proof builds it first. That takes a few minutes and needs Docker Hub and Ubuntu's package servers. It
 connects directly, and through the machine's proxy only when that fails. If neither works, the command names
 what failed and exits with 2, which says nothing about the commit. Rust and the downloaded crates are kept in
-`~/.council-proof`.
+`.council-proof` beside the checkout, because Codex's home folder is read-only.
 
 A manifest or lock file that is wrong in the commit itself is a failed check, not a missing piece.
 

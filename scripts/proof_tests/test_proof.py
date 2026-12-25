@@ -209,6 +209,11 @@ class Running(unittest.TestCase):
         self.assertEqual(got.returncode, 2)
         self.assertIn("The proof script itself failed", got.stderr)
 
+    def test_a_base_that_isnt_here_is_named(self):
+        got = self.ask("--base", "1" * 40)
+        self.assertEqual(got.returncode, 2)
+        self.assertIn("doesn't have the commit 1111", got.stderr)
+
     def test_a_result_is_only_for_its_own_commit(self):
         self.go.parent.mkdir(parents=True)
         self.go.write_text("pass")
@@ -234,7 +239,8 @@ case "$1" in
   version) [ -z "$NO_DOCKER" ] ;;
   image) while [ $# -gt 1 ]; do shift; done
          [ -e "$here/../target/$1" ] ;;
-  build) case "$NO_BUILD $*" in
+  build) echo "config $BUILDX_CONFIG $DOCKER_CONFIG" >> "$here/../target/docker-calls"
+         case "$NO_BUILD $*" in
            1*|"direct build -t "*)
              echo "#5 2.1 Get:1 something"
              echo "#5 25.2 Err:1 http://unreachable.example noble InRelease"
@@ -245,7 +251,7 @@ case "$1" in
          while [ "$1" != -t ]; do shift; done
          cat > "$here/../target/$2" ;;
   run) case "$*" in *" stat "*) [ -z "$NO_STAT" ] && echo 0:0; exit ;;
-         "run --rm -v "*" curl "*) [ -z "$NO_DIRECT" ]; exit ;; *" curl "*) exit ;; *"${DIES:-no such call}"*) exit 137 ;; esac
+         "run --rm --user "*" curl "*) [ -z "$NO_DIRECT" ]; exit ;; *" curl "*) exit ;; *"${DIES:-no such call}"*) exit 137 ;; esac
        while [ "$1" != python3 ]; do shift; done
        export COUNCIL_PROOF_IMAGE=1 LACKS="$INNER_LACKS"
        exec "$@" ;;
@@ -292,6 +298,12 @@ class InDocker(Running):
         self.assertIn("--build-arg HTTPS_PROXY", self.calls("build")[-1])
         self.assertIn("--network host -e HTTPS_PROXY", self.calls("run")[-1])
 
+        # A proxy with a name: the container is told its address.
+        named = {**proxy, "HTTPS_PROXY": "http://someone:secret@0.0.0.7:8080"}
+        self.assertEqual(self.ask("--check", **named, NO_DIRECT="1").returncode, 0)
+        self.assertIn("--add-host 0.0.0.7:0.0.0.7 -e HTTPS_PROXY", self.calls("run")[-1])
+        self.assertNotIn("--network host", self.calls("run")[-1])
+
         for image in (self.root / "target").glob("council-proof:*"):
             image.unlink()
         got = self.ask("--setup", **proxy, NO_BUILD="1")
@@ -307,6 +319,15 @@ class InDocker(Running):
             self.assertIn("This container can run the proof", got.stdout)
             self.assertIn(f"scripts/proof.py {flag}", self.calls("run")[-1])
             self.assertEqual(self.ask(flag, INNER_LACKS='["disk space"]').returncode, 2)
+
+    def test_nothing_is_kept_in_the_home_folder_or_the_checkout(self):
+        home = self.root / "target/home"
+        home.mkdir()
+        self.assertEqual(self.ask("--setup", HOME=str(home)).returncode, 0)
+        self.assertEqual(list(home.iterdir()), [])
+        self.assertEqual(self.calls("config"), ["config {0}/buildx {0}/docker".format(self.root.parent / ".council-proof")])
+        self.assertIn(f"-e HOME={self.root.parent}/.council-proof/home", self.calls("run")[-1])
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_a_container_that_dies_says_nothing_about_the_commit(self):
         for flag in ("--setup", "--check"):
