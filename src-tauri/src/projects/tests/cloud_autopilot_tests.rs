@@ -1182,3 +1182,31 @@ async fn a_restored_monitor_drops_the_question_and_sends_nothing_that_was_held()
     l.reviewed().await;
     assert_eq!(l.asked().len(), 5);
 }
+
+/// Messages written while the question is being tried are held with it. All of them go out, in
+/// order, whether a heartbeat or another message comes next.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_message_held_behind_councils_question_goes_out() {
+    for (during, after) in [(&["First", "Second"][..], None), (&["First"][..], Some("Second"))] {
+        let l = lost_review(false).await;
+        let send = |text: &'static str| crate::projects::send(l.st.clone(), l.sink.clone(), &l.id, text, "Coordinator");
+        l.quiet(6);
+        autopilot::reconcile(&l.st, &l.sink).await;
+        eventually("a try", || matches!(l.waiting().as_deref(), Some("cloud_retry" | "cloud_sending"))).await;
+        for text in during {
+            send(text).await.unwrap();
+        }
+        eventually("the refusal", || l.waiting().as_deref() == Some("cloud_rejected")).await;
+        assert_eq!(l.st.store.cloud_open(&l.id).unwrap().len(), 1 + during.len(), "held behind the question");
+        let tries = l.asked().len();
+        l.touch("finished");
+        match after {
+            Some(text) => send(text).await.unwrap(),
+            None => autopilot::reconcile(&l.st, &l.sink).await,
+        }
+        eventually("both messages to go out", || l.st.store.cloud_open(&l.id).unwrap().is_empty()).await;
+        let asked = l.asked();
+        assert_eq!(asked.len(), tries + 2, "{asked:?}");
+        assert!(asked[tries].contains("First") && asked[tries + 1].contains("Second"), "{asked:?}");
+    }
+}

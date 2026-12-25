@@ -1454,7 +1454,7 @@ async fn send_now(st: Arc<AppState>, sink: Sink, thread_id: &str, text: &str, fr
             }
         }
         if from != "Council" {
-            autopilot::withdraw_question(&st, &sink, &thread)?;
+            autopilot::withdraw_question(&st, &sink, &thread).await?;
         }
         queue_codex(st.clone(), sink.clone(), thread.clone(), text, from, Some(&attempt.id)).await?;
     } else {

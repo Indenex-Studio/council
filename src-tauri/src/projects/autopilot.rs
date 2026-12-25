@@ -1383,13 +1383,35 @@ fn resting(m: &crate::store::Item) -> bool {
     matches!(m.status.as_deref(), Some("cloud_rejected" | "cloud_pending" | "cloud_uncertain"))
 }
 
+/// This process watches the task. A monitor restored after a restart, or by Resume without a
+/// message, only looks on.
+fn active(r: &Thread) -> bool {
+    r.cloud_monitor.as_ref().is_some_and(|m| !m.passive && m.recovery.is_none())
+}
+
 /// Take back Council's own question while it rests, so that it never stands in the way of someone
-/// else's message. Any other message is left as it is.
-pub(crate) fn withdraw_question(st: &AppState, sink: &Sink, r: &Thread) -> Result<()> {
-    let open = st.store.cloud_open(&r.id)?;
-    if let Some(m) = own_question(&open).filter(|m| resting(m)) {
-        let item = st.store.cloud_transition(&r.id, r.generation, &m.id, m.status.as_deref().unwrap_or_default(), "cloud_acknowledged")?;
-        super::worker::emit(sink, &r.id, "item_updated", json!({"item": item}));
+/// else's message. What was held behind it goes out in order, unless the monitor only looks on:
+/// that one sends nothing by itself. An active monitor does it itself (`Cmd::CloudRelease`): it
+/// holds the queue in a separate step after a refusal, which would hold the released messages again.
+pub(crate) async fn withdraw_question(st: &AppState, sink: &Sink, r: &Thread) -> Result<()> {
+    let workers = st.workers.lock().await;
+    if !own_question(&st.store.cloud_open(&r.id)?).is_some_and(resting) {
+        return Ok(());
+    }
+    if let Some(entry) = workers.get(&r.id).filter(|_| active(r)) {
+        // A monitor that is ending can't take it. The question then stays until the next heartbeat.
+        let _ = entry.send_for_generation(r.generation, super::worker::Cmd::CloudRelease);
+        return Ok(());
+    }
+    take_back(st, sink, &r.id, r.generation, false)
+}
+
+/// See [`withdraw_question`]. `release` sends what was held behind the question.
+pub(crate) fn take_back(st: &AppState, sink: &Sink, id: &str, generation: i64, release: bool) -> Result<()> {
+    let open = st.store.cloud_open(id)?;
+    let Some(m) = own_question(&open).filter(|m| resting(m)) else { return Ok(()) };
+    for item in st.store.cloud_withdraw(id, generation, m, release)? {
+        super::worker::emit(sink, id, "item_updated", json!({"item": item}));
     }
     Ok(())
 }
@@ -1404,10 +1426,7 @@ async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<
     let open = st.store.cloud_open(&r.id)?;
     let own = own_question(&open);
     // A recorded loss, or a refusal since: a launcher that has only just named its task is neither.
-    // A monitor restored after a restart, or by Resume without a message, only looks on.
-    let watching = r.cloud_monitor.as_ref().is_some_and(|m| !m.passive && m.recovery.is_none())
-        && super::is_running(st, &r.id).await;
-    let lost = watching && r.status == "working" && outcome_unknown(r)
+    let lost = active(r) && super::is_running(st, &r.id).await && r.status == "working" && outcome_unknown(r)
         && r.cloud_monitor.as_ref().is_some_and(|m| m.disconnect.is_some() || m.state == "busy");
     if own.is_none() && (!lost || !open.is_empty()) {
         return Ok(());
@@ -1420,12 +1439,7 @@ async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<
     let last = steps.iter().map(|c| c.created_at).max().unwrap_or(0).max(last_sign(r, now));
     let due = now - last >= ASK_LOST_MS;
     if !lost || open.len() > 1 || (due && steps.len() >= ASKS) {
-        withdraw_question(st, sink, r)?;
-        // Held only because the question was refused. A restored monitor sends nothing by itself.
-        if let Some(next) = st.store.cloud_head(&r.id)?.filter(|n| watching && n.status.as_deref() == Some("cloud_pending")) {
-            super::recover_cloud(st, sink, &r.id, r.generation, &next.id, "cloud_pending").await?;
-        }
-        return Ok(());
+        return withdraw_question(st, sink, r).await;
     }
     if !due || crate::orchestration::archive::is_archived(&st.store.conn(), &r.id)
         || r.account_id.as_deref().is_none_or(|a| crate::chats::exhausted(st, a))
