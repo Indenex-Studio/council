@@ -151,11 +151,15 @@ fn a_replaced_log_is_noticed_and_everything_is_in_the_copy() {
 }
 
 #[test]
-fn a_replaced_database_is_noticed() {
+fn a_removed_or_replaced_database_is_noticed_and_still_saved() {
     let t = tempfile::tempdir().unwrap();
     let db = t.path().join("council.db");
     let s = Store::open_locked(&db, Duration::ZERO).unwrap();
-    std::fs::rename(&db, t.path().join("aside.db")).unwrap();
+    s.add_account(BackendKind::Claude, "Newest", None).unwrap();
+    std::fs::remove_file(&db).unwrap();
+    assert_eq!(s.log_state(), Some(LogState::Replaced));
+    let copy = s.rescue_to(&t.path().join("rescue")).unwrap();
+    assert_eq!(Store::open(&copy).unwrap().accounts().unwrap()[0].name, "Newest");
     std::fs::write(&db, b"").unwrap();
     assert_eq!(s.log_state(), Some(LogState::Replaced));
 }

@@ -43,7 +43,7 @@ pub enum LogState {
     Ours,
     /// Deleted. The database file is still ours, so writing everything into it loses nothing.
     Missing,
-    /// The log or the database is now another file.
+    /// The log is now another file, or the database is another file or gone.
     Replaced,
 }
 
@@ -128,8 +128,11 @@ impl Store {
     /// None when it can't be told (no locked file, or the folder can't be read just now).
     pub fn log_state(&self) -> Option<LogState> {
         let f = self.files.as_ref()?;
-        if id(&f.db).ok()? != f.db_id {
-            return Some(LogState::Replaced);
+        match id(&f.db) {
+            Ok(now) if now == f.db_id => {}
+            Ok(_) => return Some(LogState::Replaced),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Some(LogState::Replaced),
+            Err(_) => return None,
         }
         match id(&f.log) {
             Ok(now) if now == f.log_id => Some(LogState::Ours),
