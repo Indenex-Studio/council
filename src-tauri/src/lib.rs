@@ -97,6 +97,10 @@ pub fn run() {
                 if optimization::admission::recover(&st).is_err() {
                     eprintln!("council: could not reconcile pending launch rights");
                 }
+                // Before the coordinators, the heartbeat or the queue can start anything.
+                if let Err(e) = projects::overtaken::hold_once(&st) {
+                    eprintln!("council: could not check for overtaken workers: {e:#}");
+                }
                 if let Err(e) = mcp::serve(st.clone()) {
                     eprintln!("council: MCP socket unavailable ({e}); coordinators and workers won't have Council's tools");
                 }

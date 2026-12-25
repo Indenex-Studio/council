@@ -5,7 +5,8 @@
 //! worker at once, so past that limit each launch failed for good ("No cloud task ID received").
 //!
 //! * A new cloud task starts only while its account runs fewer than `cloud_task_limit` Codex
-//!   cloud tasks (Settings → Workers). The rest wait in the queue, as local work does for a slot.
+//!   cloud tasks (Settings → Workers). A task whose stream was lost stops counting after 45 silent
+//!   minutes, because nothing would ever report its end. The rest wait in the queue, as local work does for a slot.
 //! * A launch that Codex refused outright (no output on stdout and an explicit concurrency or
 //!   rate-limit error, so nothing was created) puts its account in a cooldown that doubles with
 //!   each further refusal (1, 2, 4 … 30 min). New launches on that account wait until it ends.
@@ -17,7 +18,7 @@
 //!
 //! The state is per app (`AppState::cloud_capacity`), never a process-wide static.
 use super::{status, AppState, Thread};
-use crate::store::now_ms;
+use crate::store::{now_ms, Store};
 use std::collections::HashMap;
 
 /// Default for `cloud_task_limit`: running Codex cloud tasks per account.
@@ -61,13 +62,21 @@ pub fn backoff(strikes: u32) -> i64 {
 }
 
 /// Codex cloud tasks on this account that are starting or running now. Idle tasks have finished
-/// their turn in Codex, and queued ones haven't started.
+/// their turn in Codex, and queued ones haven't started. A task whose stream was lost counts only
+/// until it is `lost`: Codex refuses a launch past its own limit, and that is handled.
 pub fn running(st: &AppState, account: &str) -> usize {
-    let sql = format!(
-        "SELECT count(*) FROM threads WHERE kind='worker' AND cloud=1 AND backend='codex' AND account_id=?1 AND status IN ({})",
-        status::RUNNING.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(",")
-    );
-    st.store.conn().query_row(&sql, [account], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize
+    let now = now_ms();
+    st.store.threads(None).unwrap_or_default().iter()
+        .filter(|t| t.kind == "worker" && t.cloud && t.backend == "codex" && t.account_id.as_deref() == Some(account)
+            && status::RUNNING.contains(&t.status.as_str()) && !lost(&st.store, t, now).unwrap_or(false))
+        .count()
+}
+
+/// Council can't see this Codex turn any more, for long enough that it no longer keeps other work
+/// from starting (`Thread::codex_lost_quiet`). A follow-up on its way counts as work again.
+pub(crate) fn lost(store: &Store, t: &Thread, now: i64) -> anyhow::Result<bool> {
+    Ok(t.codex_lost_quiet(now)
+        && !store.cloud_head(&t.id)?.is_some_and(|i| matches!(i.status.as_deref(), Some("cloud_queued" | "cloud_sending" | "cloud_retry"))))
 }
 
 /// The running-task limit for an account now: the setting, or one below the count Codex last

@@ -411,6 +411,29 @@ impl Thread {
                 || self.cloud_monitor.as_ref().is_some_and(|m| m.recovery.is_some()))
     }
 
+    /// Council lost sight of this Codex turn, and `QUIET_MS` have passed since both its last
+    /// progress and the loss. It may still run, but nothing will ever report its end here. A turn
+    /// that a restart cut off counts from the restored monitor's deadline. One that was lost
+    /// before that keeps its own time: the restart only watches, and sends nothing.
+    pub(crate) fn codex_lost_quiet(&self, now: i64) -> bool {
+        let Some(m) = self.cloud_monitor.as_ref().filter(|_| self.cloud && self.backend == "codex" && self.kind == "worker") else {
+            return false;
+        };
+        if !m.disconnected || matches!(m.state.as_str(), "completed" | "failed") || (m.recovery.is_none() && m.disconnect.is_none()) {
+            return false;
+        }
+        let lost = m.disconnect.as_ref().map(|d| d.at).or(m.recovery.as_ref().map(|r| r.deadline_ms));
+        [Some(m.since), m.last_activity, m.last_event, m.transport_error, lost]
+            .into_iter().flatten().max().is_some_and(|at| now - at >= CloudMonitor::QUIET_MS)
+    }
+
+    /// A cloud launch ended here without a confirmed session, and nothing about it changed for `QUIET_MS`.
+    pub(crate) fn launch_quiet(&self, now: i64) -> bool {
+        self.cloud && self.kind == "worker" && matches!(self.status.as_str(), "failed" | "stopped" | "done")
+            && self.session_id.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.started_at.max(self.updated_at).is_some_and(|at| now - at >= CloudMonitor::QUIET_MS)
+    }
+
     pub(crate) fn original_repo(&self, current: &str) -> Option<&str> {
         self.owner_rename.as_ref()?.original_for(self, current)
     }
@@ -2052,6 +2075,18 @@ impl Store {
             [CODEX_INTERRUPTED],
         )?;
         Ok(ids)
+    }
+
+    /// Give up a Codex turn that Council lost and then stopped watching, as a local Stop does while
+    /// it still watches: no files stay reserved. The task itself may still run.
+    pub(crate) fn release_lost_codex(&self, t: &Thread) -> Result<bool> {
+        let Some(mut monitor) = t.cloud_monitor.clone().filter(|_| t.status == "stopped" && t.profile != "read_only" && t.codex_recovery_held()) else { return Ok(false) };
+        monitor.recovery = None;
+        Ok(self.conn().execute(
+            "UPDATE threads SET cloud_monitor=?3,error='Council stopped waiting for this Codex task. It may still be running. Check chatgpt.com/codex.',updated_at=?4
+             WHERE id=?1 AND generation=?2 AND status='stopped' AND kind='worker' AND cloud=1 AND backend='codex'",
+            params![t.id, t.generation, serde_json::to_string(&monitor)?, now_ms()],
+        )? == 1)
     }
 
     // Recovery may crash after the interruption scan, before registration.

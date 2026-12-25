@@ -32,16 +32,19 @@ struct Acknowledgement {
     remote_may_continue: bool,
 }
 
-// The same ambiguity test as work_queue::retire. A worker that is still
-// listed must have ended here without a trusted session. Its launch holds
-// 'starting' for as long as a sender can exist.
+// The same ambiguity test as work_queue::retire, plus launches whose worker
+// went missing: a restart can cut one off after it first counted as running, and recovery may
+// reach its row only passes later. A worker that is still listed must have ended here without a
+// trusted session. Its launch holds 'starting' for as long as a sender can exist. A launch that
+// was refused or never sent (the same words as Store::cloud_launch_unconfirmed) created nothing.
 const HELD: &str = "FROM optimization_work_queue q INDEXED BY optimization_work_reserved
     LEFT JOIN threads t ON t.id=q.id AND t.project_id=q.project
     LEFT JOIN optimization_retired r ON r.project=q.project AND r.id=q.id
     LEFT JOIN projects p ON p.id=q.project
-    WHERE q.phase NOT IN ('queued','done') AND q.phase IN ('uncertain','launch_unknown')
+    WHERE q.phase NOT IN ('queued','done') AND q.phase IN ('uncertain','running','launch_unknown','worker_missing')
       AND ((t.id IS NULL AND r.held=1 AND r.generation=q.generation AND r.definition=q.definition)
         OR (r.id IS NULL AND t.kind='worker' AND t.cloud=1 AND t.status IN ('failed','stopped','done')
+          AND coalesce(t.error,'') NOT LIKE 'Codex did not accept the cloud task%' AND instr(coalesce(t.error,''),'No prompt sent.')=0
           AND (t.cloud_phase='conflict' OR
             (t.cloud_phase='sent' AND length(trim(coalesce(t.session_id,'')))=0))))";
 
@@ -110,8 +113,18 @@ pub(crate) fn list(st: &AppState, after: Option<i64>) -> Result<Value> {
     Ok(json!({"total":total,"holds":holds,"next":next}))
 }
 
+/// Would removing this worker leave a reservation that only the owner can clear? The same test as
+/// work_queue::retire, which keeps one for a launch that may have reached its provider.
+pub(crate) fn outlives_removal(c: &Connection, id: &str) -> Result<bool> {
+    Ok(installed(c)? && c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM optimization_work_queue q JOIN threads t ON t.id=q.id AND t.project_id=q.project
+         WHERE q.id=? AND q.phase IN ('uncertain','launch_unknown') AND t.cloud=1 AND (t.cloud_phase='conflict'
+            OR (t.cloud_phase='sent' AND length(trim(coalesce(t.session_id,'')))=0)))", [id], |r| r.get(0))?)
+}
+
 /// Launches of this project that only the owner can clear, as `(worker id, assignment facts)`.
-/// The planner counts exactly what [`list`] shows, so the two can't disagree.
+/// The planner starts from exactly what [`list`] shows. How long it holds a slot and files is
+/// `dispatch::reservation`'s decision.
 pub(crate) fn reserved(c: &Connection, project: &str) -> Result<Vec<(String, Value)>> {
     if !installed(c)? {
         return Ok(vec![]);

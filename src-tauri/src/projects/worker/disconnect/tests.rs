@@ -1363,3 +1363,17 @@ async fn the_earliest_sign_across_output_and_diagnostic_is_stored_and_noticed() 
         f.stop().await;
     }
 }
+
+/// A lost follow-up whose launcher named a usage limit says so once, in Council's own words.
+#[tokio::test]
+async fn a_lost_turn_says_when_codex_reported_a_limit() {
+    let f = Fixture::new();
+    std::fs::write(f.dir.path().join("stderr-payload"), "Error: usage limit reached. token=fixture-secret\n").unwrap();
+    f.monitor(Some("d498-payload-bound")).await;
+    f.delivered("d498-payload-bound", "cloud_uncertain").await;
+    let told = |f: &Fixture| f.items().iter().filter(|i| i.text.starts_with("Codex reported a usage or rate limit. That may be why")).count();
+    f.until("told", |f| told(f) == 1).await;
+    assert!(!f.exposed().contains("fixture-secret"));
+    f.stop().await;
+    assert_eq!(told(&f), 1);
+}
