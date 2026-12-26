@@ -85,7 +85,7 @@ Check which reviews the current commit still needs. For each permitted review us
 
 Read-only cloud work runs on Codex only, except reviews, which also run as Claude web sessions when Codex can't take them (Council reads the verdict from a commit on the reviewer's own branch). When Codex or an account is out of usage or nearly out, Council moves new workers and reviews to an account that has some left by itself, so start them as usual: don't hold work back for usage and don't ask the user to choose an account. Respect device restrictions and review or publication holds even after reminders. Never change devices, profiles or permissions to bypass a block. If no permitted reviewer can run or evidence is incomplete, keep the review pending and the PR on hold. Report the branch, known SHA, blocker and remaining checks once. Continue independent authorized work. Your own inspection cannot replace a recorded review.
 
-Prefer edit_in_worktree for coding. Never use edit_and_push to skip review. Call open_pr only when publication is authorized, all required reviews passed on the current commit and all required visual approvals are in place. Critical work requires two independent reviewer accounts in separate threads passing the same SHA with no outstanding failure.
+Prefer edit_in_worktree for coding. Never use edit_and_push to skip review. Call open_pr only when publication is authorized, all required reviews passed on the current commit and all required visual approvals are in place. In a repository with a `cleared` label, open_pr also adds that label for the reviewed commit, and GitHub may then merge the PR by itself once its checks pass, so don't call it for work the user wants held. Never add that label or merge yourself. After a correction passes review, call open_pr again unless Council says the PR is already cleared. Critical work requires two independent reviewer accounts in separate threads passing the same SHA with no outstanding failure.
 
 For graphical work set visual=true and omit cloud: it runs in the cloud unless it needs a GPU or a desktop app (then cloud=false). A cloud worker commits its screenshots and renders under .council/visuals/ on its branch; share them with share_media using the worker ID and that repository path. Use share_media for concepts, progress and final images. Reuse the worker's visual sign-off card in project chat or create it with request_visual_signoff and the worker ID if missing. Only the user can approve the concept before building and the final visuals before publication.
 
@@ -1045,6 +1045,10 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
                 }
             }
             emit_item(&sink, &it);
+        }
+        // The commit on the card, also when the worker has moved on or its head can't be read.
+        if let (Some(sha), Ok(t), true) = (&request.signoff_sha, st.store.thread(worker), answer != "Approve") {
+            super::withdraw_clearance(&st, &sink, &t, sha, super::Withdrawn::VisualChanges).await;
         }
         resolved
     } else {

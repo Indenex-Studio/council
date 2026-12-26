@@ -328,14 +328,28 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         crate::orchestration::dispatch::review_mode(&st.store,reviewer)? == "require") {
         bail!("This review requires an independent provider");
     }
-    crate::github::reservation::verify(st, t).await?;
-    let head = projects::current_head(st, t).await?;
-    projects::verify_review_sha(Some(expected), &head)?;
-    if crate::orchestration::dispatch::critical(&st.store,t)? {
-        crate::orchestration::dispatch::eligible_reviewer(&st.store,t,reviewer)?;
+    let current: Result<()> = async {
+        crate::github::reservation::verify(st, t).await?;
+        let head = projects::current_head(st, t).await?;
+        projects::verify_review_sha(Some(expected), &head)?;
+        if crate::orchestration::dispatch::critical(&st.store,t)? {
+            crate::orchestration::dispatch::eligible_reviewer(&st.store,t,reviewer)?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = current {
+        // Too late to count for the worker's next commit, but its pull request may still be at this one.
+        if !passed {
+            projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
+        }
+        return Err(e);
     }
     let it = st.store.add_item(&t.id, "review", by, summary, Some(&json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
     emit(&sink, &t.id, "item", json!({"item": it}));
+    if !passed {
+        projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
+    }
     crate::knowledge::review_recorded(st, t, by, passed, summary, expected);
     projects::coordinator::note(st, &sink, &t.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &expected[..8], summary)).await;
     if projects::autopilot::enabled(st) {
@@ -873,7 +887,13 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             } else {
                 crate::github::reservation::verify(st, &mut t).await?;
                 let head = projects::current_head(st, &t).await.context("Cannot request visual approval without a known commit")?;
-                st.store.request_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id, &head)?
+                let d = st.store.request_signoff(&g.project_id, &g.thread_id, &label, &question, &images, &t.id, &head)?;
+                // Beside the question, so a slow GitHub doesn't hold up the wait for the user's answer.
+                let (st, sink, t) = (st.clone(), sink.clone(), t.clone());
+                tokio::spawn(async move {
+                    projects::withdraw_clearance(&st, &sink, &t, &head, projects::Withdrawn::VisualRequest).await;
+                });
+                d
             };
             wait_decision(st, g, d, &question).await
         }
@@ -918,11 +938,11 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 }
                 if pr.state == "OPEN" {
                     let action = if t.cloud { "Verify the cloud PR" } else { "Push the reviewed commit" };
-                    if !confirm_publication(st, g, &destination, &format!("{action} {url} in {repo} at {sha} ({branch} into {base})?")).await? {
+                    if !confirm_publication(st, g, &destination, &format!("{action} {url} in {repo} at {sha} ({branch} into {base})?{CLEARING}")).await? {
                         bail!("The user declined");
                     }
-                    let url = projects::publish_reviewed(st, &sink, &t, &approved, &destination, "", false, Some(saved)).await?;
-                    return Ok(format!("Verified the reviewed commit {sha} on {url}; it's ready for review."));
+                    let done = projects::publish_reviewed(st, &sink, &t, &approved, &destination, "", false, Some(saved)).await?;
+                    return Ok(format!("Verified the reviewed commit {sha} on {}. {}", done.url, done.merging).trim_end().to_string());
                 }
             }
             let title = args["title"].as_str().unwrap_or("");
@@ -934,12 +954,12 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 None => String::new(),
             };
             let action = if t.cloud { "Open a PR" } else { "Push the reviewed commit and open a PR (ready for review)" };
-            let question = format!("{action} in {repo} from {branch} at {sha} into {base}?{issue} Title: {subject}");
+            let question = format!("{action} in {repo} from {branch} at {sha} into {base}?{issue}{CLEARING} Title: {subject}");
             if !confirm_publication(st, g, &destination, &question).await? {
                 bail!("The user declined");
             }
-            let url = projects::publish_reviewed(st, &sink, &t, &approved, &destination, title, closes, None).await?;
-            Ok(format!("Opened {url}, verified at the reviewed commit and marked ready for review."))
+            let done = projects::publish_reviewed(st, &sink, &t, &approved, &destination, title, closes, None).await?;
+            Ok(format!("Opened {}, verified at the reviewed commit. {}", done.url, done.merging).trim_end().to_string())
         }
         "approve_worker_request" => {
             let t = worker_of(st, g, s(args, "id")?)?;
@@ -1164,6 +1184,9 @@ async fn confirm(st: &Arc<AppState>, g: &Grant, what: &str) -> Result<bool> {
     let (_, who) = author(st, g);
     ask_allow(st, g, &format!("{who} wants to change GitHub. {what}")).await
 }
+
+/// Part of the publication question: the user's Allow covers the label too.
+const CLEARING: &str = " If the repository uses a `cleared` label, Council adds it, and GitHub may then merge it once its checks pass.";
 
 /// Turning write confirmations off accepts the configured repository, not whatever GitHub
 /// redirects it to. After a move, or with a worker's transfer proof, always ask.

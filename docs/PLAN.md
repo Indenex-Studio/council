@@ -318,11 +318,13 @@ Concurrency cap (default 3): counted over threads in `starting|working|waiting_f
 * GitHub (off by default): `gh issue edit --add-label claimed --add-label "lane: claude" --add-assignee @me`,
   `gh issue comment --body "CLAIM lane:claude branch:<b> next:<line>"`; Release reverses and comments
   `RELEASE …`. PRs: `gh pr create` with `Part of #N`/`Closes #N`, lane label, "Built by Claude/Codex" first
-  line. No merge command exists anywhere in the code; a test asserts `gh pr merge` and `cleared` never
-  appear in any built command.
+  line. No merge command exists anywhere in the code; tests assert that `gh pr merge` never appears in a
+  built command and that only `github/clearance.rs` can add `cleared`.
 * **As built in milestone 7**: `src-tauri/src/github/` runs the user's `gh` (Settings → gh path, off unless
   GitHub features are on). Every command passes `check_args`, which refuses `gh pr merge`, GraphQL merge
-  mutations and adding a `cleared` label. Claim on worker start (issue set + GitHub on): create missing
+  mutations and adding a `cleared` label, except the one command of `github/clearance.rs`: in a repository
+  that has that label, publication adds it for the reviewed commit, checks the head and review again, and
+  takes it off if either moved. Claim on worker start (issue set + GitHub on): create missing
   labels, `--add-label claimed --add-label "lane: <backend>" --add-assignee @me`, comment
   `CLAIM lane:<backend> branch:<b> next:<title>`. Release: remove both labels, comment `RELEASE <where>`.
   "Push and open PR": `git push -u origin <branch>` with `gh auth git-credential` as a one-off helper,
@@ -400,7 +402,8 @@ Claude worker + one fake Codex worker, message one, create artifact, assert stat
   worker; it's stored on that worker with the reviewed commit. `open_pr` (coordinator: any worker;
   worker: only its own) pushes and opens the PR through Council only when the latest review passed on
   the current commit and the worktree is clean, after the usual GitHub Allow/Deny unless that's off.
-  The user's repo may auto-merge PRs when CI passes; Council itself never merges.
+  The user's repo may auto-merge PRs when CI passes, by the `cleared` label Council adds to a reviewed
+  commit; Council itself never merges.
 - **Project group chats:** "Group chat" in the project chat opens a group chat between the coordinator's
   and the second seat's models, seeded with the last 20 project-chat messages. Each turn gets the
   project's instructions and shared text files in its prompt, and seats run in the project's repo with

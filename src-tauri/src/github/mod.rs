@@ -1,8 +1,10 @@
 //! GitHub through the user's signed-in `gh` (argument lists, no shell). Off unless Settings → GitHub
-//! features is on. Council never merges a PR and never adds a `cleared` label: there is no code path
-//! for either, and a test checks every command built here.
+//! features is on. Council never merges a PR: there is no code path for it, and `check_args` checks every
+//! command built here. The `cleared` label, which lets a repository merge by itself, is added only by
+//! `clearance`, for a commit whose review passed.
 
 pub mod board;
+pub(crate) mod clearance;
 pub(crate) mod publication;
 pub(crate) mod reservation;
 
@@ -15,7 +17,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Labels and words Council must never apply or run.
+/// Labels no one can ask Council for. `cleared` comes only from `clearance::add`.
 const FORBIDDEN: &[&str] = &["cleared", "merge"];
 
 pub fn gh_program(st: &AppState) -> Result<PathBuf> {
@@ -33,15 +35,34 @@ pub fn enabled(st: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// Refuse any `gh` command that would merge or add the `cleared` label.
+/// One plain label that may be asked for. `gh` reads label arguments as CSV, so a quote, comma or
+/// line break could hide a second or a forbidden one.
+fn check_label(label: &str) -> Result<()> {
+    if label.contains(['"', ',']) || label.chars().any(char::is_control) {
+        bail!("A label can't contain quotes, commas or line breaks");
+    }
+    if FORBIDDEN.contains(&label.trim().to_lowercase().as_str()) {
+        bail!("Council never adds the `{}` label on request: it adds `cleared` itself when a review passes", label.trim());
+    }
+    Ok(())
+}
+
+/// Refuse any `gh` command that would merge, or add the `cleared` label outside `clearance::add`.
 fn check_args(args: &[String]) -> Result<()> {
     let joined = args.join(" ").to_lowercase();
     if args.first().map(String::as_str) == Some("pr") && args.get(1).map(String::as_str) == Some("merge") {
         bail!("Council never merges pull requests");
     }
-    for w in args.windows(2) {
-        if (w[0] == "--add-label" || w[0] == "--label") && FORBIDDEN.contains(&w[1].to_lowercase().as_str()) {
-            bail!("Council never adds the `{}` label", w[1]);
+    if args.len() > 2 && args[0] == "label" && args[1] == "create" {
+        check_label(&args[2])?;
+    }
+    // `gh` reads a label argument as CSV, and also takes `--flag=value`.
+    let flags = ["--add-label", "--label"];
+    let labels = args.windows(2).filter(|w| flags.contains(&w[0].as_str())).map(|w| w[1].as_str())
+        .chain(args.iter().filter_map(|x| x.split_once('=')).filter(|(k, _)| flags.contains(k) || (args[0] == "api" && k.starts_with("labels"))).map(|(_, v)| v));
+    if !clearance::is_add(args) {
+        for l in labels {
+            check_label(l)?;
         }
     }
     if joined.contains("mergepullrequest") || joined.contains("enablepullrequestautomerge") {
@@ -259,6 +280,8 @@ pub(crate) async fn update_issue_checked(st: &AppState, repo: &str, number: i64,
     enabled(st)?;
     check_repo(repo)?;
     let n = number.to_string();
+    // Before the first write: a refused label must not have been created in the repository.
+    ch.add_labels.iter().try_for_each(|l| check_label(l))?;
     if !ch.add_labels.is_empty() {
         ensure_labels(st, repo, &ch.add_labels, None, check).await?;
     }
