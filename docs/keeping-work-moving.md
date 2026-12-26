@@ -40,13 +40,16 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
 - **Silence.** A session owes an answer when it never pushed, or when its push failed review and it
   was sent something since. After 45 minutes without a push or check-in Council asks once. After 45
   more it starts a fresh session on the same thread and branch, from the last pushed commit and with
-  the unanswered messages and findings. A session that waits for an answer isn't silent.
+  the unanswered messages and findings. Only a finish line answers a message: a checkpoint pushed after
+  it doesn't. A session that waits for an answer isn't silent, and what it pushed isn't reviewed yet.
 - **No double work.** The new session starts at a new message number, so a finish line or check-in of
   the old one doesn't count. The old one is told to stop. Nobody force-pushes, so neither can overwrite
   the other. A launch that never reached Claude puts the old session back and is tried again. One that
   may have reached it counts as made.
 - **The end.** Council gives up after two fresh sessions at one commit, four launches that never went
-  out, or silence of a day, and when newer work says that it continues or replaces the thread. It then
+  out, or silence of a day, and when the pushed work is gone from the branch (most likely merged). It
+  also does when the title or brief of newer work says "continues T12" or "replaces T12" (or names the
+  branch that way) and the session didn't answer when asked. Any other mention changes nothing. It then
   frees slot and files and tells the coordinator, who has `restart_worker` and `mark_worker_done`.
 - **Account.** The fresh session moves to another Claude account when its own is nearly out, or when
   another session there was replaced in the last six hours. Critical work stays.

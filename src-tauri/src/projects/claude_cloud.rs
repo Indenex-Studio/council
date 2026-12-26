@@ -420,6 +420,7 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
     anyhow::ensure!(t.status == "done" || st.store.thread(&t.id)?.status != "done",
         "This thread was marked done before the message could be sent; resume it first");
     let turn = web_turns::begin(&st.store, &t.id)?;
+    web_turns::keep(&st.store, &t.id, turn, message)?;
     let sent = Client {
         program: &program,
         account: &account,

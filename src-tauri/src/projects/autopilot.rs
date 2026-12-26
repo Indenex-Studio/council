@@ -313,9 +313,30 @@ pub(crate) struct Verdict {
     pub summary: String,
 }
 
-/// Whether the newest verdict on this worker is a pass.
-pub(crate) fn passed(st: &AppState, t: &Thread) -> Result<bool> {
-    Ok(verdicts(&st.store.items(&t.id, None)?).last().is_some_and(|v| v.passed))
+/// Whether an independent review passed what this worker has now: its newest commit, and nothing
+/// asked of it since that the commit doesn't answer. A worker on another machine is read there.
+pub(crate) async fn passed(st: &AppState, t: &Thread) -> Result<bool> {
+    let web = super::claude_cloud::applies(t);
+    let head = if web {
+        // A branch that is gone was most likely merged: then its last commit counts.
+        match super::claude_cloud::delivery(st, &st.store.project(&t.project_id)?, t).await? {
+            Some(head) => head,
+            None => match last_seen(&st.store, &t.id)? { Some(head) => head, None => return Ok(false) },
+        }
+    } else {
+        super::current_head(st, t).await?
+    };
+    let items = st.store.items(&t.id, None)?;
+    let last = items.iter().rev().find_map(|i| verdicts(std::slice::from_ref(i)).pop().filter(|v| v.sha == head).map(|v| (i.created_at, v.passed)));
+    let Some((at, true)) = last else { return Ok(false) };
+    Ok(!web || super::web_turns::finished(&st.store, t)? || last_message(&st.store, &t.id)?.is_none_or(|m| m <= at))
+}
+
+/// The newest commit Council ever saw on this worker's branch.
+fn last_seen(store: &Store, thread: &str) -> Result<Option<String>> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row("SELECT sha FROM autopilot_actions WHERE thread_id=?1 AND action='seen' AND completed=1 ORDER BY created_at DESC,rowid DESC LIMIT 1", [thread], |r| r.get(0)).optional()?)
 }
 
 /// Whether this review entry is a verdict that turned `head` down.

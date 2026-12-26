@@ -110,7 +110,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
         ));
         t.push(tool(
             "mark_worker_done",
-            "Mark a worker done yourself: it finished, other work covers it, or it isn't needed any more. That ends its reservations, so work waiting for its files or slot starts. Its branch stays on GitHub, and message_worker can still send it more work. Nothing is merged and no review is recorded. Refused while it runs on this computer, and unless force is true while work depends on it that no passing review covers, or while it has uncommitted changes.",
+            "Mark a worker done yourself: it finished, other work covers it, or it isn't needed any more. That ends its reservations, so work waiting for its files or slot starts. Its branch stays on GitHub, and message_worker can still send it more work. Nothing is merged and no review is recorded. Refused while it runs on this computer, and unless force is true while work depends on it and no review passed its newest commit, or while it has uncommitted changes.",
             json!({
                 "id": id,
                 "reason": {"type": "string", "description": "Why, in one short sentence. Shown on the worker's timeline."},
@@ -815,8 +815,8 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     .filter(|o| o.kind == "worker" && o.id != t.id && o.status != "done")
                     .filter(|o| crate::orchestration::dispatch::facts(&st.store, &o.id).is_ok_and(|f| f["dependencies"].as_array().is_some_and(|d| d.iter().any(|d| d == &t.id))))
                     .map(|o| o.number.to_string()).collect();
-                if !waiting.is_empty() && !projects::autopilot::passed(st, &t)? {
-                    bail!("Not marked done: thread {} depends on thread {} ({}), whose last review didn't pass. It would start on unreviewed work. Pass force if that is right", waiting.join(", "), t.number, t.title);
+                if !waiting.is_empty() && !projects::autopilot::passed(st, &t).await.with_context(|| format!("Not marked done: thread {} depends on thread {} ({}), and Council couldn't read its newest commit. Try again, or pass force", waiting.join(", "), t.number, t.title))? {
+                    bail!("Not marked done: thread {} depends on thread {} ({}), and no review passed its newest commit and messages. It would start on unreviewed work. Pass force if that is right", waiting.join(", "), t.number, t.title);
                 }
             }
             projects::mark_done(st, &sink, &t.id).await?;

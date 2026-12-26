@@ -246,3 +246,96 @@ async fn silence_of_days_is_left_to_the_coordinator_who_can_settle_it() {
     assert_eq!(said(st, t, "The coordinator marked this done: covered"), 1);
     eventually("the check-in branch to go", || !root.join("report").exists()).await;
 }
+
+/// A message the session never answered, sent before its last checkpoint push.
+#[tokio::test(flavor = "multi_thread")]
+async fn message_before_a_checkpoint_survives() {
+    let f = started().await;
+    let (root, st, t) = (f.0.path(), &f.1, &f.3);
+    send(st.clone(), f.2.clone(), &t.id, "ALSO ADD THE EXPORT BUTTON", "Coordinator").await.unwrap();
+    after(&f, 20).await;
+    fs::write(root.join("head"), "c".repeat(40)).unwrap();
+    fs::write(root.join("message"), "checkpoint, without a finish line").unwrap();
+    after(&f, 1).await;
+    after(&f, 5).await;
+    web_watch::restart_now(st, &f.2, &st.store.thread(&t.id).unwrap()).await.unwrap();
+    assert_eq!(lines(root, "launches"), 2);
+    let brief = fs::read_to_string(root.join("briefs")).unwrap();
+    assert!(brief.rsplit("Council requires").next().unwrap().contains("ALSO ADD THE EXPORT BUTTON"), "MESSAGE LOST: {brief}");
+}
+
+/// Its branch had work, was merged and deleted. Nothing may be started over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_branch_is_not_started_over() {
+    let (f, _) = corrected().await;
+    let (root, st, t) = (f.0.path(), &f.1, &f.3);
+    fs::remove_file(root.join("head")).unwrap();
+    after(&f, 50).await;
+    after(&f, 50).await;
+    let brief = fs::read_to_string(root.join("briefs")).unwrap_or_default();
+    assert_eq!(lines(root, "launches"), 1, "STARTED OVER: {} {:?}", brief.rsplit("Council requires").next().unwrap(), said(st, t, "nothing had been pushed"));
+}
+
+/// A later worker that only mentions the branch (to merge it once it is ready) replaces nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mention_of_the_branch_is_no_successor() {
+    let (f, _) = corrected().await;
+    let (st, t) = (&f.1, &f.3);
+    let next = queued_behind(st, t);
+    st.store.conn().execute("UPDATE threads SET task=?2 WHERE id=?1", [&next.id, &format!("Write the notes. Don't touch `{}`: that worker is still busy with the parser.", t.branch.as_deref().unwrap())]).unwrap();
+    after(&f, 50).await;
+    assert_eq!((notes(st, t, "continues its work"), said(st, t, "Council has seen no push")), (0, 1), "ABANDONED WITHOUT BEING ASKED: {:?}", fs::read_to_string(f.0.path().join("followups")));
+}
+
+/// The same with an issue in common and the number in a "don't touch" sentence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mention_of_the_number_is_no_successor() {
+    let (f, _) = corrected().await;
+    let (st, t) = (&f.1, &f.3);
+    let next = queued_behind(st, t);
+    st.store.conn().execute("UPDATE threads SET issue=7 WHERE id IN (?1,?2)", [&next.id, &t.id]).unwrap();
+    st.store.conn().execute("UPDATE threads SET task=?2 WHERE id=?1", [&next.id, &format!("Second half of the issue. T{} does the first half, leave that alone.", t.number)]).unwrap();
+    after(&f, 50).await;
+    assert_eq!(notes(st, t, "continues its work"), 0, "ABANDONED");
+}
+
+/// A pass of an older commit doesn't cover what was pushed after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn mark_done_needs_a_pass_of_the_newest_push() {
+    let (d, st, sink, t) = started().await;
+    let old = "c".repeat(40);
+    fs::write(d.path().join("head"), &old).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    st.store.add_item(&t.id, "review", "Reviewer", "ok", Some(&json!({"expected_sha": old, "commit": old, "passed": true, "by_thread": "r"})), None, None).unwrap();
+    fs::write(d.path().join("head"), "d".repeat(40)).unwrap();
+    minutes_pass(&st, &t, 5);
+    autopilot::advance(&st, &sink, &t.id).await;
+    let next = queued_behind(&st, &t);
+    st.store.conn().execute("UPDATE orchestration_tasks SET body=json_set(body,'$.dependencies',json_array(?2)) WHERE id=?1", [&next.id, &t.id]).unwrap();
+    let coordinator = st.store.seat_thread(&t.project_id, "coordinator").unwrap().unwrap();
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, thread_id: coordinator.id, project_id: t.project_id.clone() };
+    let before = crate::orchestration::dispatch::hold(&st, &next).unwrap();
+    let r = crate::mcp::tools::call(&st, &grant, "mark_worker_done", &json!({"id": t.id, "reason": "ready"})).await;
+    let after = crate::orchestration::dispatch::hold(&st, &next).unwrap();
+    assert!(r.is_err(), "MARKED DONE: {r:?}, dependent held before by {before:?}, after by {after:?}");
+}
+
+/// A message and a mark-done while the replacement launches.
+#[tokio::test(flavor = "multi_thread")]
+async fn mark_done_and_message_during_a_replacement() {
+    let (f, _) = corrected().await;
+    let (root, st, t) = (f.0.path().to_path_buf(), f.1.clone(), f.3.clone());
+    fs::write(root.join("pause"), "").unwrap();
+    let (s, k, w) = (st.clone(), f.2.clone(), st.store.thread(&t.id).unwrap());
+    let job = tokio::spawn(async move { web_watch::restart_now(&s, &k, &w).await });
+    eventually("the launch", || root.join("entered").exists()).await;
+    let sent = send(st.clone(), f.2.clone(), &t.id, "MIDWAY", "Coordinator").await;
+    let done = mark_done(&st, &f.2, &t.id).await;
+    let _ = fs::write(root.join("release"), "");
+    let _ = fs::remove_file(root.join("pause"));
+    job.await.unwrap().unwrap();
+    let now = st.store.thread(&t.id).unwrap();
+    assert!(sent.is_err() && done.is_err(), "{sent:?} {done:?}");
+    assert_eq!(now.status, "cloud_pending");
+    assert_ne!(now.session_id, t.session_id);
+}

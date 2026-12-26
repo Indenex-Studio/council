@@ -223,31 +223,37 @@ fn escalated(st: &AppState, t: &Thread, head: Option<&str>) -> bool {
     head.is_some_and(|h| autopilot::completed_at(st, &t.id, h, "escalate").is_some())
 }
 
-/// Whether `text` names thread `n` ("T12", "thread 12") as a word of its own.
-fn names(text: &str, n: i64) -> bool {
+/// Whether `text` says that it continues or replaces thread `n` or its branch, as in "(replaces T12
+/// and T14)". Only what directly follows the verb counts: anything else may just mention it.
+fn continues(text: &str, n: i64, branch: Option<&str>) -> bool {
+    const LINKS: [&str; 13] = ["and", "the", "thread", "threads", "worker", "workers", "work", "branch", "of", "on", "from", "silent", "stalled"];
     let text = text.to_lowercase();
-    [format!("t{n}"), format!("thread {n}")].iter().any(|w| {
-        text.match_indices(w.as_str()).any(|(i, _)| {
-            !text[..i].chars().next_back().is_some_and(char::is_alphanumeric)
-                && !text[i + w.len()..].chars().next().is_some_and(char::is_alphanumeric)
-        })
-    })
-}
-
-/// Whether `text` says that it continues or replaces thread `n`, as in "(replaces T12 and T14)".
-fn continues(text: &str, n: i64) -> bool {
-    let text = text.to_lowercase();
-    ["continues ", "replaces "].iter().any(|verb| {
-        text.split(verb).skip(1).any(|rest| names(rest.split(['\n', ')', '.', ';']).next().unwrap_or(""), n))
-    })
+    let branch = branch.map(str::to_lowercase);
+    ["continues", "replaces"].iter().any(|verb| text.match_indices(verb).any(|(i, _)| {
+        if text[..i].chars().next_back().is_some_and(char::is_alphanumeric) {
+            return false;
+        }
+        let mut before = "";
+        for raw in text[i + verb.len()..].split([' ', '\n', ',', '&', '+']).filter(|w| !w.is_empty()) {
+            let word = raw.trim_matches(|c: char| !c.is_alphanumeric());
+            let word = word.strip_suffix("'s").unwrap_or(word);
+            let number = word.strip_prefix('t').or(Some(word).filter(|_| before.starts_with("thread") || before.starts_with("worker") || before == "and"))
+                .and_then(|w| w.parse::<i64>().ok());
+            if number == Some(n) || branch.as_deref() == Some(word) {
+                return true;
+            }
+            if (number.is_none() && !LINKS.contains(&word)) || raw.ends_with(['.', ';', ':', ')']) {
+                return false;
+            }
+            before = word;
+        }
+        false
+    }))
 }
 
 /// Newer work that already continues this thread, started by the coordinator or the user. Starting
 /// another session here too would do it twice.
 fn successor(store: &Store, t: &Thread) -> Result<Option<Thread>> {
-    use crate::orchestration::dispatch::facts;
-    let files = |v: &Value| -> Vec<String> { v["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect() };
-    let own = files(&facts(store, &t.id)?);
     for w in store.threads(Some(&t.project_id))? {
         if w.kind != "worker" || w.number <= t.number || w.profile == "read_only" || w.status == "failed" {
             continue;
@@ -256,16 +262,11 @@ fn successor(store: &Store, t: &Thread) -> Result<Option<Thread>> {
         if w.status == "done" && w.started_at.is_none() {
             continue;
         }
-        let task = facts(store, &w.id)?;
         // Work that waits for this thread isn't work that replaces it.
-        if task["dependencies"].as_array().is_some_and(|d| d.iter().any(|d| d == &t.id)) {
+        if crate::orchestration::dispatch::facts(store, &w.id)?["dependencies"].as_array().is_some_and(|d| d.iter().any(|d| d == &t.id)) {
             continue;
         }
-        let text = format!("{}\n{}", w.title, w.task);
-        let branch = t.branch.as_deref().is_some_and(|b| text.contains(b));
-        let continues = continues(&text, t.number);
-        let shared = (t.issue.is_some() && w.issue == t.issue) || files(&task).iter().any(|f| own.contains(f));
-        if branch || continues || (shared && names(&text, t.number)) {
+        if continues(&format!("{}\n{}", w.title, w.task), t.number, t.branch.as_deref()) {
             return Ok(Some(w));
         }
     }
@@ -301,21 +302,28 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
     if now - last < SILENT_MS {
         return Ok(owed);
     }
-    if let Some(w) = successor(&st.store, t)? {
+    let next = successor(&st.store, t)?;
+    if !owed && next.is_none() {
+        return Ok(false);
+    }
+    // Its branch had work and is gone, most likely merged. Starting over would do it all again.
+    if head.is_none() && pushed_at(&st.store, &t.id)?.is_some() {
+        give_up(st, sink, t, "The work it had pushed is no longer on its branch, most likely because it was merged, so Council starts nothing over").await?;
+        return Ok(true);
+    }
+    // Asked already, and nothing has happened since (the question itself is the last message).
+    let asked = event_at(&st.store, &t.id, "nudged")?.is_some_and(|at| at >= last);
+    let spent = t.account_id.as_deref().is_none_or(|a| crate::chats::exhausted(st, a));
+    let stale = !asked && now - last >= STALE_MS;
+    if let Some(w) = next.filter(|_| asked || spent || stale) {
         give_up(st, sink, t, &format!("Thread {} \"{}\" continues its work, so Council starts no new session here", w.number, w.title)).await?;
         dismiss(st, t).await;
         return Ok(true);
     }
-    if !owed {
-        return Ok(false);
-    }
-    // Asked already, and nothing has happened since (the question itself is the last message).
-    let asked = event_at(&st.store, &t.id, "nudged")?.is_some_and(|at| at >= last);
-    if !asked && now - last >= STALE_MS {
+    if stale {
         give_up(st, sink, t, "That was over a day ago, so Council didn't start a new session by itself").await?;
         return Ok(true);
     }
-    let spent = t.account_id.as_deref().is_none_or(|a| crate::chats::exhausted(st, a));
     if !asked && !spent {
         let sent = autopilot::send_step(st, sink, &t.id, NUDGE, || {}).await;
         // Held for a slot or files: it goes out later. Any other failure is no answer either.
@@ -382,9 +390,9 @@ async fn tell(st: &Arc<AppState>, sink: &Sink, t: &Thread, text: &str, how: &str
 async fn give_up(st: &Arc<AppState>, sink: &Sink, t: &Thread, why: &str) -> Result<()> {
     let silent = (now_ms() - last_sign(&st.store, t)?) / 60_000;
     autopilot::web_session_event(&st.store, &t.id, "gave-up")?;
-    let text = format!("Thread {} \"{}\" has shown nothing for {silent} minutes. {why}. It holds no slot and no files any more, and its pushed work stays on `{}`.", t.number, t.title, t.branch.as_deref().unwrap_or_default());
+    let text = format!("Thread {} \"{}\" has shown nothing for {silent} minutes. {why}. It holds no slot and no files any more. Council never deletes its branch `{}`.", t.number, t.title, t.branch.as_deref().unwrap_or_default());
     note(st, sink, &t.id, &text);
-    tell(st, sink, t, &text, "Settle it yourself: mark_worker_done when other work covers it or it isn't needed any more, restart_worker for a fresh session that goes on from its last push. The user has nothing to check or stop.").await?;
+    tell(st, sink, t, &text, "Settle it yourself: mark_worker_done when it was merged, other work covers it or it isn't needed any more, restart_worker for a fresh session that goes on from its last push. The user has nothing to check or stop.").await?;
     super::queue::recheck_after(st.clone(), sink.clone(), 0);
     Ok(())
 }
@@ -430,6 +438,8 @@ pub(crate) async fn restart_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> 
         Err(_) if at_base(&st.store, &t.id, read)? => None,
         Err(e) => return Err(e),
     };
+    ensure!(head.is_some() || pushed_at(&st.store, &t.id)?.is_none(),
+        "The work thread {} had pushed is no longer on its branch, most likely because it was merged. A fresh session would start over. Use mark_worker_done if it was merged, or spawn_worker for what is left", t.number);
     let account = next_account(st, t)?.context("Every Claude account that could take it is out of usage. Try again after the reset")?;
     Box::pin(restart(st, sink, t, &account, head.as_deref().unwrap_or_default(), "The coordinator asked for a fresh session")).await
 }
@@ -563,20 +573,13 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// Everything the old session was asked since its last push, and findings nobody has sent yet.
+/// Everything the old session was asked and never reported finished, and findings nobody has sent yet.
 fn unanswered(st: &AppState, t: &Thread, head: &str) -> Result<String> {
-    // Council sees a push a little later than it happens, so a message may be from just before.
-    let since = match autopilot::completed_at(st, &t.id, head, "seen").filter(|_| !head.is_empty()) {
-        Some(at) => at - 10 * 60_000,
-        None => t.started_at.unwrap_or(0),
-    };
-    let items = st.store.items(&t.id, None)?;
     let mut parts: Vec<String> = vec![];
     if !head.is_empty() && autopilot::completed_at(st, &t.id, head, "correct").is_none() {
-        parts.extend(items.iter().filter(|i| i.kind == "review" && autopilot::failed_at(i, head)).map(|i| format!("An independent review of commit {} failed:\n{}", &head[..8], i.text)));
+        parts.extend(st.store.items(&t.id, None)?.iter().filter(|i| i.kind == "review" && autopilot::failed_at(i, head)).map(|i| format!("An independent review of commit {} failed:\n{}", &head[..8], i.text)));
     }
-    parts.extend(items.iter().filter(|i| i.kind == "user" && i.created_at > since && i.status.as_deref() != Some("failed")
-        && i.text != NUDGE && i.text != autopilot::ASK_FINISH).map(|i| i.text.clone()));
+    parts.extend(web_turns::unanswered(&st.store, t)?.into_iter().filter(|m| m != NUDGE && m != autopilot::ASK_FINISH));
     if parts.is_empty() {
         return Ok(String::new());
     }
@@ -691,12 +694,16 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_is_named_only_as_a_word() {
-        for (text, yes) in [("CI (continues T32)", true), ("see thread 32.", true), ("T323", false), ("thread 321", false), ("GT32", false)] {
-            assert_eq!(names(text, 32), yes, "{text}");
-        }
-        for (text, yes) in [("CI (continues T32)", true), ("CI (replaces T9 and T32)", true), ("Continues the parser. T32 stays.", false), ("after T32", false)] {
-            assert_eq!(continues(text, 32), yes, "{text}");
+    fn only_work_that_says_so_continues_a_thread() {
+        for (text, yes) in [
+            ("CI (continues T32)", true), ("CI (replaces T9 and T32)", true), ("CI (replaces T9, T32)", true),
+            ("Replaces threads 9 and 32.", true), ("Continues the work of the stalled worker T32: go on.", true),
+            ("This continues `council/t32-ci`.", true), ("Continues T32's branch", true),
+            ("Continues the parser. T32 stays.", false), ("Replaces the parser, T32 keeps the lexer", false),
+            ("Continues T9. T32 is busy", false), ("(continues T9) T32", false), ("after T32", false), ("replaces T323", false),
+            ("Don't touch `council/t32-ci`", false), ("discontinues T32", false), ("replaces 32 icons", false),
+        ] {
+            assert_eq!(continues(text, 32, Some("council/t32-ci")), yes, "{text}");
         }
     }
 }
