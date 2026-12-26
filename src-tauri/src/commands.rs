@@ -32,25 +32,15 @@ pub fn settings_get(st: State<'_, Shared>) -> Settings {
     st.settings()
 }
 
-/// No renderer arguments. Tauri supplies the caller and the local owner state.
+/// The Optimization page: every project, this computer and every account. Read-only, off the main
+/// thread. It names projects, so only the main window may ask.
 #[tauri::command]
-pub async fn optimization_snapshot(
-    window: tauri::WebviewWindow,
-    st: State<'_, Shared>,
-) -> R<Option<crate::optimization::OptimizationSnapshot>> {
-    use crate::optimization::{desktop, resources};
-    let label = window.label().to_owned();
-    let state = st.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        desktop::capture(
-            &label,
-            || desktop::metadata(&state.store.conn(), projects::status::RUNNING),
-            resources::sample,
-            crate::store::now_ms,
-        )
-    })
-    .await
-    .map_err(|_| "Optimization snapshot unavailable.".to_string())?
+pub async fn optimization_snapshot(window: tauri::WebviewWindow, st: State<'_, Shared>) -> R<crate::orchestration::overview::Overview> {
+    if window.label() != "main" {
+        return Err("Open Optimization in the main desktop window.".into());
+    }
+    let st = st.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || crate::orchestration::overview::read(&st)).await.map_err(err)?.map_err(err)
 }
 
 #[tauri::command]

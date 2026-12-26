@@ -863,14 +863,41 @@ export interface OrchestrationDashboard {
   actions: { thread_id: string; action: string; sha: string; detail: string | null; at: number }[];
 }
 
+/** Settings → Optimization (orchestration/overview.rs). Null means Council couldn't measure it. */
+export interface Overview {
+  generated_at: number;
+  /** Start of the measured time, at most 24 hours ago. Null when Council has no records yet. */
+  measured_from: number | null;
+  projects: OverviewProject[];
+  computer: {
+    supported: boolean; cpu_used_pct: number | null; memory_used_pct: number | null; memory_total_bytes: number | null;
+    slots_used: number; slots: number;
+    /** 0 to 1. */
+    slot_use: number | null;
+    idle_while_ready_ms: number; builds: number; builds_waiting: number;
+  };
+  devices: { name: string; running: number }[];
+  accounts: OverviewAccount[];
+}
+export interface OverviewProject {
+  id: string; name: string; local: number; cloud: number; needs_you: number; quiet: number; queued: number;
+  waiting: { reason: string; workers: { id: string; number: number }[] }[];
+  unchecked: number; finished: number; median_wait_ms: number | null;
+}
+export interface OverviewAccount {
+  id: string; name: string; kind: BackendKind; running: number;
+  models: { name: string; workers: number; confirmed: boolean }[];
+  limited: boolean; limited_until: number | null;
+  short_used_pct: number | null; short_resets_at: number | null;
+  weekly_used_pct: number | null; weekly_resets_at: number | null; usage_read_at: number | null;
+}
+
 export const api = {
   orchestrationHolds: (after: number | null) =>
     isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<{ total: number; holds: DispatchHold[]; next: number | null }>("orchestration_holds", { after }),
   orchestrationHoldAcknowledge: (input: { hold: DispatchHold["hold"]; remote_may_continue: true }) =>
     inTauri ? tauriInvoke<{ acknowledged: DispatchHold["hold"] }>("orchestration_hold_acknowledge", { input }) : Promise.reject(DESKTOP_ONLY),
-  optimizationSnapshot: () => inTauri
-    ? tauriInvoke<import("./optimization/types").OptimizationSnapshot | null>("optimization_snapshot")
-    : Promise.reject(DESKTOP_ONLY),
+  optimizationSnapshot: () => isRemote ? Promise.reject(DESKTOP_ONLY) : invoke<Overview>("optimization_snapshot"),
   orchestrationMigrationPreview: (projectId: string) =>
     inTauri ? tauriInvoke<MigrationPreview>("orchestration_migration_preview", { projectId }) : Promise.reject(DESKTOP_ONLY),
   orchestrationSubscription: (input: { account_id: string; provider: Provider; model: string; transport: "local" | "cloud" } &

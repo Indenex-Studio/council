@@ -2,7 +2,7 @@
 //! Store bindings verified against a9df37bc431aa19351099d81f505859add44f72c.
 //! Input is a bounded projection of orchestration_runs.body (agents) and
 //! orchestration_usage.body (usage, newest rowid first) from events.rs.
-//! desktop_routing supplies current worker bindings, scoped account aliases
+//! The host supplies current worker bindings, scoped account aliases
 //! and independently listed IDs from the same authorized read.
 //! The T208 TypeScript interface omits agent project_id and the optional
 //! usage thread_id/generation. Preserve those fields from the store bodies.

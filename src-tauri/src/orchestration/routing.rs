@@ -185,6 +185,28 @@ fn window_left(store: &Store, account: &str, left: f64) -> Result<bool> {
     }))
 }
 
+/// The last known balance of each usage window that is still open, for showing to the user. None
+/// when nothing usable was recorded, for example on an account whose work all runs in the cloud,
+/// where no command-line tool reports a balance to Council.
+pub(crate) fn open_windows(store: &Store, account: &crate::backends::Account) -> Result<Option<Value>> {
+    let now = crate::store::now_ms();
+    let Some(mut u) = windows(&store.conn(), account.kind.as_str(), &account.id, true)?.pop() else { return Ok(None) };
+    let old = u["observed_at_ms"].as_i64().is_none_or(|at| at < now - UNDATED_HOLD_MS);
+    let mut open = false;
+    for (pct, reset) in [("remaining_pct", "reset_at_ms"), ("weekly_remaining_pct", "weekly_reset_at_ms")] {
+        let over = match u[reset].as_i64().filter(|r| *r > 0) {
+            Some(r) => r <= now,
+            None => old,
+        };
+        if over {
+            u[pct] = Value::Null;
+            u[reset] = Value::Null;
+        }
+        open |= u[pct].is_number();
+    }
+    Ok(open.then_some(u))
+}
+
 // Ask the planner to apply its task-kind and visual risk floors before
 // translating its vocabulary. Never reinterpret unknown levels as routine.
 fn risk(facts: &Value, visual: bool) -> Result<Value> {
