@@ -38,13 +38,13 @@ pub(super) fn enable_handoffs(st: &AppState, t: &Thread) {
     st.store.conn().execute("UPDATE threads SET started_at=?2 WHERE id=?1", rusqlite::params![t.id, now_ms()]).unwrap();
 }
 
-fn reviewers(st: &AppState, t: &Thread) -> Vec<Thread> {
+pub(super) fn reviewers(st: &AppState, t: &Thread) -> Vec<Thread> {
     st.store.threads(Some(&t.project_id)).unwrap().into_iter().filter(|r| autopilot::review_target(st, r).as_deref() == Some(t.id.as_str())).collect()
 }
 
 /// `record_review` also hands the verdict on in the background, so a step may finish just after
 /// the test's own pass returns.
-async fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
+pub(super) async fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !ready() {
         assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
@@ -249,7 +249,7 @@ async fn codex_cloud_worker_is_reviewed_corrected_and_completed() {
 
 /// A delivered Claude cloud worker with handoffs and cloud first on, a Codex account to review it
 /// in the cloud through the fake launcher, and a pushed head on the fake GitHub.
-async fn claude_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread) {
+pub(super) async fn claude_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread) {
     let (d, mut st, sink, t) = delivered_cloud_fixture(BackendKind::Claude).await;
     Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
     let p = st.store.project(&t.project_id).unwrap();
@@ -270,7 +270,7 @@ async fn claude_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread) {
 }
 
 /// Pin a cloud reviewer's task as a real launch would and give it a verdict line for `sha`.
-async fn cloud_verdict(st: &Arc<AppState>, sink: &Sink, r: &Thread, sha: &str, passed: bool) {
+pub(super) async fn cloud_verdict(st: &Arc<AppState>, sink: &Sink, r: &Thread, sha: &str, passed: bool) {
     cloud_says(st, sink, r, sha, if passed { "PASS" } else { "FAIL" }, "Checked it.").await;
 }
 
@@ -434,7 +434,7 @@ async fn a_blocked_reviewer_found_stopped_is_not_resumed() {
 }
 
 /// A queued worker with its own files, in a project where three workers may run at once.
-fn queued_behind(st: &Arc<AppState>, t: &Thread) -> Thread {
+pub(super) fn queued_behind(st: &Arc<AppState>, t: &Thread) -> Thread {
     use crate::orchestration::dispatch;
     let w = st.store.create_thread(&t.project_id, "Next", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
     dispatch::attach(&st.store, &w, &serde_json::json!({"files": ["docs/next.md"]})).unwrap();
@@ -452,7 +452,7 @@ fn hours_pass(st: &AppState, t: &Thread, hours: i64) {
     minutes_pass(st, t, hours * 60);
 }
 
-fn minutes_pass(st: &AppState, t: &Thread, minutes: i64) {
+pub(super) fn minutes_pass(st: &AppState, t: &Thread, minutes: i64) {
     let c = st.store.conn();
     let by = minutes * 60_000;
     c.execute("UPDATE autopilot_actions SET created_at=created_at-?2 WHERE thread_id IN (?1,'')", rusqlite::params![t.id, by]).unwrap();
@@ -524,14 +524,14 @@ async fn a_claude_session_is_silent_only_after_its_branch_was_read() {
     parallel(&st, &t, 1);
     assert_eq!(hold().as_deref(), Some("file_conflict"));
 
-    // Nothing else would ever clear that, so it is said, once.
+    // It owes work, so nobody is asked to clear that.
     let said = || st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains("keeps its files reserved")).count();
     assert_eq!(said(), 0);
     fs::remove_file(d.path().join("head")).unwrap();
     for _ in 0..3 {
         autopilot::advance(&st, &sink, &t.id).await;
     }
-    assert_eq!(said(), 1);
+    assert_eq!(said(), 0, "it is asked and replaced instead (see web_watch_tests)");
 }
 
 /// A finished session often forgets the finish line. Council asks it once, and reviews the push an
@@ -925,17 +925,17 @@ async fn an_old_finish_is_not_reviewed_while_newer_work_runs() {
 }
 
 /// The branch exists at its base and its session has been silent for hours: there is nothing to
-/// review, but its files stay reserved, so the user is told.
+/// review, so the session is asked for a sign, once.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_silent_session_at_its_base_is_reported() {
+async fn a_silent_session_at_its_base_is_asked() {
     let (d, st, sink, t) = claude_fixture().await;
     let base = t.cloud_env.as_deref().unwrap().split_once('@').unwrap().1.to_owned();
     fs::write(d.path().join("head"), &base).unwrap();
     autopilot::advance(&st, &sink, &t.id).await;
     hours_pass(&st, &t, 5);
     for _ in 0..3 { autopilot::advance(&st, &sink, &t.id).await; }
-    assert!(!autopilot::web_session_active(&st.store, &st.store.thread(&t.id).unwrap()).unwrap(), "slot");
-    assert!(st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.contains("keeps its files reserved")), "never told");
+    let asked = st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains("Council has seen no push")).count();
+    assert_eq!(asked, 1);
 }
 
 /// A message that waits while the worker is being marked done is refused, not sent to a session

@@ -159,6 +159,21 @@ elif a[:2]==['api',f'repos/{canonical}/pulls']:
         print('[]')
 elif a[0]=='api':
     assert a[1].startswith((f'repos/{configured}/', f'repos/{canonical}/'))
+    # A worker's check-ins: "report" holds the message of the newest one, on a branch of its own.
+    if '/branches/council-status-' in a[1]:
+        import hashlib
+        if not (root/'report').exists(): sys.exit('Branch not found')
+        print(hashlib.sha1((root/'report').read_bytes()).hexdigest())
+        sys.exit(0)
+    if '/refs/heads/council-status-' in a[1]:
+        assert a[2:]==['--method','DELETE']
+        (root/'report').unlink()
+        sys.exit(0)
+    if '/commits/' in a[1] and (root/'report').exists():
+        import hashlib
+        if a[1].endswith(hashlib.sha1((root/'report').read_bytes()).hexdigest()):
+            print((root/'report').read_text())
+            sys.exit(0)
     if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))
     elif '/compare/' in a[1] and (root/'branches').is_dir(): print('ahead' if '.status' in a else 1)
     elif '/compare/' in a[1]: print((root/'comparison').read_text())
@@ -191,6 +206,8 @@ elif '--cloud' in a:
     # Pad the PID: a short one (after PID wraparound) would make an ID too short for valid_id.
     sid=f'session_{os.getpid():08d}'
     with open(root/'launches','a') as f: print(sid,file=f)
+    with open(root/'briefs','a') as f: print(a[-1],file=f)
+    if (root/'refuse-launch').exists(): sys.exit('Your organization does not allow cloud sessions')
     if (root/'pause').exists():
         import time
         (root/'entered').touch()

@@ -658,7 +658,11 @@ pub async fn thread_switch(st: State<'_, Shared>, app: AppHandle, id: String, ac
 
 #[tauri::command]
 pub async fn thread_mark_done(st: State<'_, Shared>, app: AppHandle, id: String) -> R<()> {
-    projects::mark_done(&st, &chats::tauri_sink(app), &id).await.map_err(err)
+    let t = st.store.thread(&id).map_err(err)?;
+    projects::mark_done(&st, &chats::tauri_sink(app), &id).await.map_err(err)?;
+    let st = st.inner().clone();
+    tokio::spawn(async move { projects::web_watch::dismiss(&st, &t).await });
+    Ok(())
 }
 
 #[tauri::command]

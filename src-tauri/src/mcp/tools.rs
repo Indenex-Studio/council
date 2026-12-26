@@ -103,6 +103,22 @@ pub fn list(owner: Owner) -> Vec<Value> {
             &["id"],
         ));
         t.push(tool(
+            "restart_worker",
+            "Give a Claude web worker a fresh session now, on the same thread and branch. It goes on from the last pushed commit and gets the task plus everything the old session never answered. Council does this by itself for a session that went silent, so use it only when Council gave up on one, or when a session is clearly stuck. The old session is told to stop.",
+            json!({"id": id}),
+            &["id"],
+        ));
+        t.push(tool(
+            "mark_worker_done",
+            "Mark a worker done yourself: it finished, other work covers it, or it isn't needed any more. That ends its reservations, so work waiting for its files or slot starts. Its branch stays on GitHub, and message_worker can still send it more work. Nothing is merged and no review is recorded. Refused while it runs on this computer, and unless force is true while work depends on it and no review passed its newest commit, or while it has uncommitted changes.",
+            json!({
+                "id": id,
+                "reason": {"type": "string", "description": "Why, in one short sentence. Shown on the worker's timeline."},
+                "force": {"type": "boolean", "description": "Go ahead although other work depends on it without a passing review, or it has uncommitted changes. Default false."}
+            }),
+            &["id", "reason"],
+        ));
+        t.push(tool(
             "remove_unstarted_worker",
             "Remove a worker of yours that never got going: one still queued (e.g. a duplicate), or a cloud launch that ended without a session over 45 minutes ago. Refused when it has a session, when the user started it, or while another worker depends on it. Its task text is gone afterwards.",
             json!({"id": id}),
@@ -593,7 +609,8 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 .filter(|t| t.kind == "worker")
                 .map(|t| {
                     let d = projects::delivery_of(&t);
-                    with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url,
+                    let session = (projects::claude_cloud::applies(&t) && t.status == "cloud_pending").then(|| projects::web_watch::summary(&st.store, &t).ok()).flatten();
+                    with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url, "web_session": session,
                         "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))}))
                 })
                 .collect();
@@ -608,8 +625,8 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     Err(e) => Err(e),
                 };
                 match head {
-                    Ok(sha) => json!({"verified_head":sha, "completion":"unknown; check claude.ai/code for replies, progress and stop"}),
-                    Err(e) => json!({"unverified":e.to_string()}),
+                    Ok(sha) => json!({"verified_head":sha, "session": projects::web_watch::summary(&st.store, &t)?}),
+                    Err(e) => json!({"unverified":e.to_string(), "session": projects::web_watch::summary(&st.store, &t)?}),
                 }
             } else { Value::Null };
             let items = st.store.items(&t.id, args["since"].as_i64())?;
@@ -756,7 +773,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             }
             projects::stop(st, &t.id).await?;
             if t.cloud && t.backend == "codex" {
-                return Ok(format!("Requested local monitor stop for thread {}. Remote task status unknown. Check chatgpt.com/codex to stop a cloud turn.", t.number));
+                return Ok(format!("Requested local monitor stop for thread {}. Its files are released. Council can't stop the task itself: it may finish its turn and push to its own branch.", t.number));
             }
             let for_resources = args["reason"].as_str().is_some_and(projects::resource_pause::is_resource_reason);
             let remembered = !t.cloud && projects::resource_pause::stopped(st, &t, for_resources);
@@ -768,6 +785,44 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 out.push_str(" Stopped for resources: Council tells you when memory and swap recover, so you can resume it.");
             }
             Ok(out)
+        }
+        "restart_worker" => {
+            let t = worker_of(st, g, s(args, "id")?)?;
+            // On its own, so that a caller who stops waiting can't cut the launch off halfway.
+            let (state, events, worker) = (st.clone(), sink.clone(), t.clone());
+            tokio::spawn(async move { projects::web_watch::restart_now(&state, &events, &worker).await }).await??;
+            Ok(format!("Asked Claude for a fresh session for thread {} ({}). Its timeline shows whether it started. Council follows it from here.", t.number, t.title))
+        }
+        "mark_worker_done" => {
+            let t = worker_of(st, g, s(args, "id")?)?;
+            let reason = s(args, "reason")?.trim().chars().take(300).collect::<String>();
+            if t.status == "done" {
+                return Ok(format!("Thread {} ({}) is already done.", t.number, t.title));
+            }
+            if matches!(t.status.as_str(), "queued" | "starting") {
+                bail!("Not marked done: thread {} ({}) is {}. A queued worker can be taken back with remove_unstarted_worker", t.number, t.title, t.status);
+            }
+            if !t.cloud && projects::is_running(st, &t.id).await && t.status != "idle" {
+                bail!("Not marked done: thread {} ({}) is running on this computer. Stop it with stop_worker first", t.number, t.title);
+            }
+            if !args["force"].as_bool().unwrap_or(false) {
+                if let Some(wt) = t.worktree_path.as_deref().filter(|w| t.branch.is_some() && !t.cloud && crate::devices::split(w).is_none() && std::path::Path::new(w).exists()) {
+                    if projects::git::has_uncommitted_work(std::path::Path::new(wt))? {
+                        bail!("Not marked done: thread {} ({}) has uncommitted changes. Ask it to commit first with message_worker, or pass force", t.number, t.title);
+                    }
+                }
+                let waiting: Vec<String> = st.store.threads(Some(&g.project_id))?.into_iter()
+                    .filter(|o| o.kind == "worker" && o.id != t.id && o.status != "done")
+                    .filter(|o| crate::orchestration::dispatch::facts(&st.store, &o.id).is_ok_and(|f| f["dependencies"].as_array().is_some_and(|d| d.iter().any(|d| d == &t.id))))
+                    .map(|o| o.number.to_string()).collect();
+                if !waiting.is_empty() && !projects::autopilot::passed(st, &t).await.with_context(|| format!("Not marked done: thread {} depends on thread {} ({}), and Council couldn't read its newest commit. Try again, or pass force", waiting.join(", "), t.number, t.title))? {
+                    bail!("Not marked done: thread {} depends on thread {} ({}), and no review passed its newest commit and messages. It would start on unreviewed work. Pass force if that is right", waiting.join(", "), t.number, t.title);
+                }
+            }
+            projects::mark_done(st, &sink, &t.id).await?;
+            projects::note(st, &sink, &t.id, &format!("The coordinator marked this done: {reason}"));
+            projects::web_watch::dismiss(st, &t).await;
+            Ok(format!("Marked thread {} ({}) done. Its files and slot are free, and its branch stays on GitHub.", t.number, t.title))
         }
         "remove_unstarted_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
@@ -1267,11 +1322,11 @@ mod tests {
     fn tool_sets_per_owner() {
         let names = |o| list(o).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let c = names(Owner::Coordinator);
-        for n in ["spawn_worker", "list_workers", "read_worker", "message_worker", "stop_worker", "remove_unstarted_worker", "keep_queued_worker", "ask_user", "create_artifact", "update_artifact", "list_artifacts", "read_artifact", "list_files", "read_file"] {
+        for n in ["spawn_worker", "list_workers", "read_worker", "message_worker", "stop_worker", "restart_worker", "mark_worker_done", "remove_unstarted_worker", "keep_queued_worker", "ask_user", "create_artifact", "update_artifact", "list_artifacts", "read_artifact", "list_files", "read_file"] {
             assert!(c.contains(&n.to_string()), "coordinator lacks {n}");
         }
         let w = names(Owner::Worker);
-        for n in ["spawn_worker", "message_worker", "stop_worker", "remove_unstarted_worker", "keep_queued_worker", "list_workers", "read_worker", "github_issue_update", "board_set_status"] {
+        for n in ["spawn_worker", "message_worker", "stop_worker", "restart_worker", "mark_worker_done", "remove_unstarted_worker", "keep_queued_worker", "list_workers", "read_worker", "github_issue_update", "board_set_status"] {
             assert!(!w.contains(&n.to_string()), "worker must not have {n}");
         }
         assert!(w.contains(&"ask_user".to_string()) && w.contains(&"create_artifact".to_string()));

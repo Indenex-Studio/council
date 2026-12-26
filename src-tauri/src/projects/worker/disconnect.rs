@@ -403,7 +403,7 @@ pub(super) fn no_task_id(lost: Lost) -> String {
 /// The disconnect notice.
 pub(super) fn notice(disconnect: Option<&CloudDisconnect>) -> String {
     let why = disconnect.and_then(|d| phrase(d.cause, d.exit_code)).map(|p| format!(": {p}")).unwrap_or_default();
-    format!("No live cloud stream{why}. Task status unknown. Council cannot passively reconnect or replay missed messages and logs. Check chatgpt.com/codex. Sending a message starts a follow-up turn.")
+    format!("No live cloud stream{why}. Task status unknown. Council cannot passively reconnect or replay missed messages and logs. It goes by what the task pushes. Sending a message starts a follow-up turn.")
 }
 
 #[cfg(test)]

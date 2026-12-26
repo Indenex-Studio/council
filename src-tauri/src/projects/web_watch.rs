@@ -1,0 +1,709 @@
+//! Staying in touch with a Claude web session, and replacing one that went silent.
+//!
+//! The CLI only queues a message for a web session. It can't read the session, say whether it is
+//! alive, or stop it, so "accepted" proves nothing. Two things make up for that:
+//!
+//! * Check-ins. Every message asks the session to say on a small branch of its own
+//!   (`council-status-…`, empty commits, no files) that it read the message, what it is doing and
+//!   what it waits for. Council reads that branch with the worker's branch (`listen`).
+//! * Replacement. A session that owes work and shows nothing (no push, no check-in) for `SILENT_MS`
+//!   is asked once. When that brings nothing for `SILENT_MS` either, Council starts a fresh session
+//!   on the same thread and branch, from the last pushed commit and with everything the old one
+//!   never answered (`mind`, `restart`). Nobody has to look for the old session.
+//!
+//! The new session keeps the branch, so its pull request, reviews and dependents stay valid. An old
+//! session that wakes can't end the new one's work: finish lines and check-ins carry the number of
+//! the message they answer, and the new session starts with a new number. Nor can it overwrite
+//! anything: nobody force-pushes, so the later push is refused until it has merged the earlier one.
+use super::{autopilot, claude_cloud, cloud, coordinator, note, web_turns, Sink};
+use crate::{backends::{Account, BackendKind}, github, state::AppState, store::{now_ms, Store, Thread}};
+use anyhow::{ensure, Context, Result};
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+/// A session that owes an answer is silent after this long without a push or a check-in.
+pub(crate) const SILENT_MS: i64 = 45 * 60_000;
+/// Fresh sessions for one pushed commit before the coordinator decides.
+const RESTARTS: usize = 2;
+/// Launches that never left this computer, tried again this often and this many times.
+const RETRY_MS: i64 = 10 * 60_000;
+const RETRIES: usize = 4;
+/// Work nobody has heard of for this long may be overtaken: the coordinator decides about it.
+const STALE_MS: i64 = 24 * 60 * 60_000;
+/// Another session that went silent this recently makes its account a poor place for the next one.
+const TROUBLED_MS: i64 = 6 * 60 * 60_000;
+/// What a fresh session gets of the messages its predecessor never answered.
+const BACKLOG: usize = 16_000;
+
+const REPORT: &str = "Council-Report";
+const NUDGE: &str = "Council has seen no push and no check-in from you since its last message. Check in now with the command below, even if you are in the middle of something, and then carry on. If Council hears nothing, it hands this work to a new session.";
+
+fn init(c: &rusqlite::Connection) -> Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS web_restarts(
+            thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, turn INTEGER NOT NULL,
+            sha TEXT NOT NULL, session TEXT NOT NULL, account_id TEXT NOT NULL,
+            at INTEGER NOT NULL, outcome TEXT NOT NULL DEFAULT 'starting',
+            PRIMARY KEY(thread_id, turn))",
+    )?;
+    Ok(())
+}
+
+// ---- check-ins ----
+
+/// The branch this worker's sessions check in on. It never holds files.
+pub(crate) fn status_branch(t: &Thread) -> String {
+    format!("council-status-{}", t.id.chars().filter(char::is_ascii_alphanumeric).take(12).collect::<String>())
+}
+
+/// How the session tells Council that it is alive and what it is doing.
+pub(super) fn check_in_rule(t: &Thread, turn: i64) -> String {
+    let b = status_branch(t);
+    format!(
+        "Council can't read this session: only what you push reaches it. So check in with this one command, which changes no files and leaves your work alone (`{b}` is the only other branch you may push): \
+         `p=; git fetch -q origin {b} 2>/dev/null && p=\"-p FETCH_HEAD\"; git push -q origin \"$(git commit-tree $(git mktree </dev/null) $p -m \"{REPORT}: {} {turn} working: WHAT YOU ARE DOING\")\":refs/heads/{b}`. \
+         Do it right after you read this, before anything that takes longer than 20 minutes, and at least every 30 minutes while you work. If you need an answer, check in with `waiting:` and your question instead of `working:`, then end your turn: Council passes it on and sends you the answer. Everyone who can see the repository can read a check-in, so put no secrets in it. If the command fails, carry on without it. \
+         Run builds and tests in the foreground, and never end your turn while something still runs in the background: nothing wakes you when it ends.",
+        t.id,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Report {
+    turn: i64,
+    waiting: bool,
+    text: String,
+}
+
+fn parse(message: &str, t: &Thread) -> Option<Report> {
+    let line = message.lines().next()?.strip_prefix(REPORT)?.strip_prefix(": ")?.strip_prefix(t.id.as_str())?;
+    let (turn, rest) = line.strip_prefix(' ')?.split_once(' ')?;
+    let (state, first) = rest.split_once(':').unwrap_or((rest, ""));
+    let waiting = match state.trim() {
+        "waiting" => true,
+        "working" => false,
+        _ => return None,
+    };
+    let more: String = message.lines().skip(1).map(|l| format!("\n{l}")).collect();
+    let text: String = format!("{first}{more}").trim().chars().take(600).collect();
+    Some(Report { turn: turn.parse().ok()?, waiting, text })
+}
+
+/// The newest check-in of the session that has the work now, and when Council first saw it.
+fn last_report(store: &Store, thread: &str) -> Result<Option<(i64, Report)>> {
+    let row: Option<(i64, String)> = {
+        let c = store.conn();
+        autopilot::init(&c)?;
+        c.query_row(
+            "SELECT created_at,detail FROM autopilot_actions WHERE thread_id=?1 AND action='report' AND completed=1 ORDER BY created_at DESC,rowid DESC LIMIT 1",
+            [thread], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?
+    };
+    Ok(row.and_then(|(at, d)| {
+        let v: Value = serde_json::from_str(&d).ok()?;
+        Some((at, Report { turn: v["turn"].as_i64()?, waiting: v["waiting"].as_bool()?, text: v["text"].as_str()?.into() }))
+    }))
+}
+
+/// When the session that has the work now last checked in.
+pub(super) fn checked_in(store: &Store, thread: &str) -> Result<Option<i64>> {
+    Ok(last_report(store, thread)?.map(|(at, _)| at))
+}
+
+/// The first message number that belongs to the session that has the work now.
+fn first_turn(store: &Store, thread: &str) -> Result<i64> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row("SELECT coalesce(max(turn),0) FROM web_restarts WHERE thread_id=?1 AND outcome<>'unsent'", [thread], |r| r.get(0))?)
+}
+
+/// Read a new check-in from GitHub, if there is one, and pass on a question.
+async fn listen(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
+    let project = st.store.project(&t.project_id)?;
+    let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
+    let Some(sha) = github::branch_head(st, repo, &status_branch(t)).await? else { return Ok(()) };
+    let read = {
+        let c = st.store.conn();
+        c.query_row("SELECT EXISTS(SELECT 1 FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action IN ('report','no-report'))", params![t.id, sha], |r| r.get::<_, bool>(0))?
+    };
+    if read {
+        return Ok(());
+    }
+    let message = claude_cloud::commit_message(st, repo, &sha).await?;
+    let (given, _) = web_turns::latest(&st.store, &t.id)?;
+    // A session that was replaced may wake and check in too. It says nothing about the new one.
+    let report = parse(&message, t).filter(|r| r.turn <= given && first_turn(&st.store, &t.id).is_ok_and(|n| r.turn >= n));
+    let (action, detail) = match &report {
+        Some(r) => ("report", json!({"turn": r.turn, "waiting": r.waiting, "text": r.text}).to_string()),
+        None => ("no-report", String::new()),
+    };
+    st.store.conn().execute(
+        "INSERT OR IGNORE INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,?3,?4,?5,1)",
+        params![t.id, sha, action, detail, now_ms()],
+    )?;
+    let Some(r) = report else { return Ok(()) };
+    note(st, sink, &t.id, &format!("{}: {}", if r.waiting { "The worker is waiting for an answer" } else { "The worker checked in" }, r.text));
+    if r.waiting {
+        let text = format!("Thread {} \"{}\" stopped and waits for an answer: {}", t.number, t.title, r.text);
+        tell(st, sink, t, &text, "Answer it with message_worker. Ask the user only when the decision is really theirs.").await?;
+    }
+    Ok(())
+}
+
+/// What Council knows about the session, for the coordinator and other tools.
+pub(crate) fn summary(store: &Store, t: &Thread) -> Result<Value> {
+    let ago = |at: Option<i64>| at.map(|at| (now_ms() - at).max(0) / 60_000);
+    let (_, turn) = web_turns::latest(store, &t.id)?;
+    let report = last_report(store, &t.id)?;
+    let marked = autopilot::head_marked(store, &t.id)?.unwrap_or(-1);
+    let read = report.as_ref().is_some_and(|(_, r)| r.turn >= turn) || marked >= turn;
+    Ok(json!({
+        "last_message_minutes_ago": ago(autopilot::last_message(store, &t.id)?),
+        "last_message_read": if read { json!(true) } else { json!("not confirmed") },
+        "last_push_seen_minutes_ago": ago(pushed_at(store, &t.id)?),
+        "last_check_in": report.map(|(at, r)| json!({"minutes_ago": ago(Some(at)), "state": if r.waiting { "waiting for an answer" } else { "working" }, "text": r.text})),
+        "finished": web_turns::finished(store, t)?,
+        "sessions_replaced": replaced(store, &t.id)?,
+        "given_up": given_up(store, t)?,
+    }))
+}
+
+fn replaced(store: &Store, thread: &str) -> Result<i64> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row("SELECT count(*) FROM web_restarts WHERE thread_id=?1 AND outcome='started'", [thread], |r| r.get(0))?)
+}
+
+fn pushed_at(store: &Store, thread: &str) -> Result<Option<i64>> {
+    let c = store.conn();
+    autopilot::init(&c)?;
+    Ok(c.query_row("SELECT max(created_at) FROM autopilot_actions WHERE thread_id=?1 AND action='seen' AND completed=1", [thread], |r| r.get(0))?)
+}
+
+fn event_at(store: &Store, thread: &str, action: &str) -> Result<Option<i64>> {
+    let c = store.conn();
+    autopilot::init(&c)?;
+    Ok(c.query_row("SELECT created_at FROM autopilot_actions WHERE thread_id=?1 AND sha='' AND action=?2 AND completed=1", params![thread, action], |r| r.get(0)).optional()?)
+}
+
+/// The last time the session did something, or was sent something.
+fn last_event(store: &Store, t: &Thread) -> Result<i64> {
+    Ok([t.started_at, pushed_at(store, &t.id)?, autopilot::last_message(store, &t.id)?, last_report(store, &t.id)?.map(|(at, _)| at)]
+        .into_iter().flatten().max().unwrap_or(0))
+}
+
+/// Council stopped waiting for this session, and nothing has happened with it since. It takes no
+/// slot and no files: all it could still write is its own branch.
+pub(crate) fn given_up(store: &Store, t: &Thread) -> Result<bool> {
+    Ok(match event_at(store, &t.id, "gave-up")? {
+        Some(at) => at >= last_event(store, t)?,
+        None => false,
+    })
+}
+
+// ---- silence ----
+
+/// Whether the session owes work that no other step takes care of: it never pushed, or its push
+/// failed review and it was sent something since. A push without a verdict is reviewed instead.
+fn owes(st: &AppState, t: &Thread, head: Option<&str>) -> Result<bool> {
+    if web_turns::finished(&st.store, t)? {
+        return Ok(false);
+    }
+    let Some(head) = head else { return Ok(true) };
+    if autopilot::completed_at(st, &t.id, head, "correct").is_some() {
+        return Ok(true);
+    }
+    let failed = st.store.items(&t.id, None)?.iter().rev()
+        .find(|i| i.kind == "review" && autopilot::failed_at(i, head)).map(|i| i.created_at);
+    Ok(failed.is_some_and(|at| autopilot::last_message(&st.store, &t.id).ok().flatten().is_some_and(|m| m > at)))
+}
+
+fn escalated(st: &AppState, t: &Thread, head: Option<&str>) -> bool {
+    head.is_some_and(|h| autopilot::completed_at(st, &t.id, h, "escalate").is_some())
+}
+
+/// Whether `text` says that it continues or replaces thread `n` or its branch, as in "(replaces T12
+/// and T14)". Only what directly follows the verb counts: anything else may just mention it.
+fn continues(text: &str, n: i64, branch: Option<&str>) -> bool {
+    const LINKS: [&str; 13] = ["and", "the", "thread", "threads", "worker", "workers", "work", "branch", "of", "on", "from", "silent", "stalled"];
+    let text = text.to_lowercase();
+    let branch = branch.map(str::to_lowercase);
+    ["continues", "replaces"].iter().any(|verb| text.match_indices(verb).any(|(i, _)| {
+        if text[..i].chars().next_back().is_some_and(char::is_alphanumeric) {
+            return false;
+        }
+        let mut before = "";
+        for raw in text[i + verb.len()..].split([' ', '\n', ',', '&', '+']).filter(|w| !w.is_empty()) {
+            let word = raw.trim_matches(|c: char| !c.is_alphanumeric());
+            let word = word.strip_suffix("'s").unwrap_or(word);
+            let number = word.strip_prefix('t').or(Some(word).filter(|_| before.starts_with("thread") || before.starts_with("worker") || before == "and"))
+                .and_then(|w| w.parse::<i64>().ok());
+            if number == Some(n) || branch.as_deref() == Some(word) {
+                return true;
+            }
+            if (number.is_none() && !LINKS.contains(&word)) || raw.ends_with(['.', ';', ':', ')']) {
+                return false;
+            }
+            before = word;
+        }
+        false
+    }))
+}
+
+/// Newer work that already continues this thread, started by the coordinator or the user. Starting
+/// another session here too would do it twice.
+fn successor(store: &Store, t: &Thread) -> Result<Option<Thread>> {
+    for w in store.threads(Some(&t.project_id))? {
+        if w.kind != "worker" || w.number <= t.number || w.profile == "read_only" || w.status == "failed" {
+            continue;
+        }
+        // Taken off the queue before it ever started: nobody did the work there.
+        if w.status == "done" && w.started_at.is_none() {
+            continue;
+        }
+        // Work that waits for this thread isn't work that replaces it.
+        if crate::orchestration::dispatch::facts(store, &w.id)?["dependencies"].as_array().is_some_and(|d| d.iter().any(|d| d == &t.id)) {
+            continue;
+        }
+        if continues(&format!("{}\n{}", w.title, w.task), t.number, t.branch.as_deref()) {
+            return Ok(Some(w));
+        }
+    }
+    Ok(None)
+}
+
+/// Look after a session whose branch was just read: `head` is its pushed commit, if any. True when
+/// the session owes work, so that nothing else has to happen with this commit now.
+pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Option<&str>) -> Result<bool> {
+    // Nothing is expected of it: don't ask GitHub.
+    if web_turns::finished(&st.store, t)? {
+        return Ok(false);
+    }
+    // Without its check-ins nothing says that the session is silent.
+    if let Err(e) = listen(st, sink, t).await {
+        eprintln!("council: couldn't read the check-ins of thread {}: {e:#}", t.number);
+        return owes(st, t, head);
+    }
+    let last = last_event(&st.store, t)?;
+    // Its question waits for the coordinator, not for the session. What it pushed so far is no
+    // finished work either, so nobody reviews it meanwhile.
+    if last_report(&st.store, &t.id)?.is_some_and(|(at, r)| r.waiting && at >= last) {
+        return Ok(true);
+    }
+    let owed = owes(st, t, head)?;
+    if !owed && !escalated(st, t, head) {
+        return Ok(false);
+    }
+    if given_up(&st.store, t)? {
+        return Ok(true);
+    }
+    let now = now_ms();
+    if now - last < SILENT_MS {
+        return Ok(owed);
+    }
+    let next = successor(&st.store, t)?;
+    if !owed && next.is_none() {
+        return Ok(false);
+    }
+    // Its branch had work and is gone, most likely merged. Starting over would do it all again.
+    if head.is_none() && pushed_at(&st.store, &t.id)?.is_some() {
+        give_up(st, sink, t, "The work it had pushed is no longer on its branch, most likely because it was merged, so Council starts nothing over").await?;
+        return Ok(true);
+    }
+    // Asked already, and nothing has happened since (the question itself is the last message).
+    let asked = event_at(&st.store, &t.id, "nudged")?.is_some_and(|at| at >= last);
+    let spent = t.account_id.as_deref().is_none_or(|a| crate::chats::exhausted(st, a));
+    let stale = !asked && now - last >= STALE_MS;
+    if let Some(w) = next.filter(|_| asked || spent || stale) {
+        give_up(st, sink, t, &format!("Thread {} \"{}\" continues its work, so Council starts no new session here", w.number, w.title)).await?;
+        dismiss(st, t).await;
+        return Ok(true);
+    }
+    if stale {
+        give_up(st, sink, t, "That was over a day ago, so Council didn't start a new session by itself").await?;
+        return Ok(true);
+    }
+    if !asked && !spent {
+        let sent = autopilot::send_step(st, sink, &t.id, NUDGE, || {}).await;
+        // Held for a slot or files: it goes out later. Any other failure is no answer either.
+        if sent.as_ref().is_err_and(|e| e.chain().any(|c| c.is::<crate::orchestration::dispatch::Held>())) {
+            return Ok(true);
+        }
+        autopilot::web_session_event(&st.store, &t.id, "nudged")?;
+        if let Err(e) = sent {
+            eprintln!("council: couldn't ask thread {} for a sign: {e:#}", t.number);
+        }
+        return Ok(true);
+    }
+    let sha = head.unwrap_or_default();
+    let (started, unsent, tried) = tries(&st.store, &t.id, sha)?;
+    if started >= RESTARTS {
+        give_up(st, sink, t, &format!("Council already replaced its session {started} times at this point")).await?;
+        return Ok(true);
+    }
+    if unsent >= RETRIES {
+        give_up(st, sink, t, "Council couldn't start a new session for it (its timeline says why)").await?;
+        return Ok(true);
+    }
+    if tried.is_some_and(|at| now - at < RETRY_MS) {
+        return Ok(true);
+    }
+    // With its account's usage gone and nowhere else to go, it waits for the reset.
+    let Some(account) = next_account(st, t)? else { return Ok(true) };
+    let why = format!("The session has shown nothing for {} minutes", (now - last_sign(&st.store, t)?) / 60_000);
+    if let Err(e) = Box::pin(restart(st, sink, t, &account, sha, &why)).await {
+        eprintln!("council: no new session for thread {} yet: {e:#}", t.number);
+    }
+    Ok(true)
+}
+
+/// The last time the session itself did something.
+fn last_sign(store: &Store, t: &Thread) -> Result<i64> {
+    Ok([t.started_at, pushed_at(store, &t.id)?, last_report(store, &t.id)?.map(|(at, _)| at)].into_iter().flatten().max().unwrap_or(0))
+}
+
+/// At this pushed commit: sessions started, launches that never left this computer since the last
+/// of them, and when the newest of those was tried.
+fn tries(store: &Store, thread: &str, sha: &str) -> Result<(usize, usize, Option<i64>)> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row(
+        "WITH s AS (SELECT coalesce(max(turn),0) AS turn, count(*) AS n FROM web_restarts WHERE thread_id=?1 AND sha=?2 AND outcome<>'unsent')
+         SELECT (SELECT n FROM s), count(*), max(at) FROM web_restarts WHERE thread_id=?1 AND sha=?2 AND outcome='unsent' AND turn>(SELECT turn FROM s)",
+        params![thread, sha],
+        |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize, r.get(2)?)),
+    )?)
+}
+
+/// Something the coordinator has to settle, and how. Without a coordinator only the user can.
+async fn tell(st: &Arc<AppState>, sink: &Sink, t: &Thread, text: &str, how: &str) -> Result<()> {
+    if st.store.seat_thread(&t.project_id, "coordinator")?.is_some() {
+        coordinator::note(st, sink, &t.project_id, format!("[Council] {text}\n{how}")).await;
+    } else {
+        coordinator::notify_desktop(st, "A worker needs attention", text);
+    }
+    Ok(())
+}
+
+/// Stop waiting: its slot and files go to other work, and the coordinator hears it once.
+async fn give_up(st: &Arc<AppState>, sink: &Sink, t: &Thread, why: &str) -> Result<()> {
+    let silent = (now_ms() - last_sign(&st.store, t)?) / 60_000;
+    autopilot::web_session_event(&st.store, &t.id, "gave-up")?;
+    let text = format!("Thread {} \"{}\" has shown nothing for {silent} minutes. {why}. It holds no slot and no files any more. Council never deletes its branch `{}`.", t.number, t.title, t.branch.as_deref().unwrap_or_default());
+    note(st, sink, &t.id, &text);
+    tell(st, sink, t, &text, "Settle it yourself: mark_worker_done when it was merged, other work covers it or it isn't needed any more, restart_worker for a fresh session that goes on from its last push. The user has nothing to check or stop.").await?;
+    super::queue::recheck_after(st.clone(), sink.clone(), 0);
+    Ok(())
+}
+
+/// Where a fresh session goes. The same account, unless it is out of usage or other sessions went
+/// silent there too: the cause isn't visible, and it may be the account.
+fn next_account(st: &AppState, t: &Thread) -> Result<Option<Account>> {
+    let own = t.account_id.as_deref().context("Missing Claude account")?;
+    let troubled: bool = {
+        let c = st.store.conn();
+        init(&c)?;
+        c.query_row("SELECT EXISTS(SELECT 1 FROM web_restarts WHERE account_id=?1 AND at>?2 AND outcome<>'unsent')", params![own, now_ms() - TROUBLED_MS], |r| r.get(0))?
+    };
+    let spent = crate::chats::exhausted(st, own);
+    if troubled || crate::chats::nearly_out(st, own) {
+        // Critical work keeps the route it was given.
+        if !crate::orchestration::dispatch::critical(&st.store, t)? {
+            let other = st.store.accounts()?.into_iter().find(|a| a.id != own && a.kind == BackendKind::Claude
+                && !crate::chats::nearly_out(st, &a.id) && allowed(st, t, a).is_ok());
+            if other.is_some() {
+                return Ok(other);
+            }
+        }
+    }
+    if spent { Ok(None) } else { Ok(Some(st.store.account(own)?)) }
+}
+
+fn allowed(st: &AppState, t: &Thread, a: &Account) -> Result<()> {
+    crate::orchestration::launch(&st.store, &st.settings(), a, Some(&t.project_id), Some(&t.id), t.model.as_deref(), None).map(|_| ())
+}
+
+// ---- replacement ----
+
+/// For the coordinator: replace the session now, whatever Council has tried.
+pub(crate) async fn restart_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<()> {
+    ensure!(claude_cloud::applies(t) && t.profile != "read_only", "Only a Claude web worker that edits can get a fresh session. Use message_worker for thread {}", t.number);
+    ensure!(t.status == "cloud_pending", "Thread {} is {}. Only one whose session is still open can get a fresh one", t.number, t.status);
+    let project = st.store.project(&t.project_id)?;
+    // A branch still at its base has nothing to continue from.
+    let read = now_ms();
+    let head = match claude_cloud::delivery(st, &project, t).await {
+        Ok(head) => head,
+        Err(_) if at_base(&st.store, &t.id, read)? => None,
+        Err(e) => return Err(e),
+    };
+    ensure!(head.is_some() || pushed_at(&st.store, &t.id)?.is_none(),
+        "The work thread {} had pushed is no longer on its branch, most likely because it was merged. A fresh session would start over. Use mark_worker_done if it was merged, or spawn_worker for what is left", t.number);
+    let account = next_account(st, t)?.context("Every Claude account that could take it is out of usage. Try again after the reset")?;
+    Box::pin(restart(st, sink, t, &account, head.as_deref().unwrap_or_default(), "The coordinator asked for a fresh session")).await
+}
+
+/// The branch was read since `began`, and has nothing beyond its base.
+pub(super) fn at_base(store: &Store, thread: &str, began: i64) -> Result<bool> {
+    Ok(event_at(store, thread, "read")?.is_some_and(|at| at >= began) && autopilot::head_read(store, thread)?.is_none())
+}
+
+/// Start a fresh session for this thread from `head`, its last pushed commit ("" for none), on
+/// `account`. Until Claude is asked for one, any failure puts the old session back. After that the
+/// launch counts as made: it is never repeated blindly, and if it went through unnoticed, its
+/// check-ins and pushes still count.
+async fn restart(st: &Arc<AppState>, sink: &Sink, t: &Thread, account: &Account, head: &str, why: &str) -> Result<()> {
+    github::enabled(st)?;
+    let project = st.store.project(&t.project_id)?;
+    // One new cloud session launches at a time (see `start_cloud_thread`).
+    let _one = st.cloud_start.clone().try_lock_owned().ok().context("another cloud worker is being launched")?;
+    let _sends = claude_cloud::hold_sends(st, &t.id).await;
+    let missed = unanswered(st, t, head)?;
+    let old = t.session_id.clone().context("No Claude session to replace")?;
+    let own = t.account_id.clone().context("Missing Claude account")?;
+    let turn;
+    let fresh = {
+        let _queue = st.queue_lock.lock().await;
+        let mut next = t.clone();
+        next.session_id = None;
+        next.account_id = Some(account.id.clone());
+        crate::orchestration::dispatch::require_ready(st, &next)?;
+        allowed(st, t, account)?;
+        turn = web_turns::begin(&st.store, &t.id)?;
+        if let Err(e) = begin(&st.store, t, turn, head, &account.id) {
+            web_turns::fail(&st.store, &t.id, turn)?;
+            return Err(e);
+        }
+        st.store.thread(&t.id)?
+    };
+    let show = |t: &Thread| super::emit(sink, &t.id, "status", json!({"status": t.status, "generation": t.generation, "project_id": t.project_id, "account_id": t.account_id, "session_id": t.session_id}));
+    show(&fresh);
+    let launched = async {
+        let rules = super::house_rules(&st.settings(), &fresh);
+        let brief = cloud::brief_from(&project, &fresh, &rules, Some(head))?;
+        claude_cloud::launch(st, &project, &fresh, account, &format!("{brief}{missed}"), Some(turn)).await
+    }.await;
+    let outcome = settle(&st.store, &t.id, turn)?;
+    let now = st.store.thread(&t.id)?;
+    show(&now);
+    let from = if head.is_empty() { "from the start: nothing had been pushed".into() } else { format!("from commit {}", &head[..8]) };
+    match (outcome, launched) {
+        ("started", _) => {
+            autopilot::web_session_messaged(&st.store, &t.id)?;
+            let text = format!("{why}, so Council gave the work to a fresh session on {} ({from}, on the same branch). It has the task and everything the old session never answered.", account.name);
+            note(st, sink, &t.id, &text);
+            coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\": {text} No action needed.", t.number, t.title)).await;
+            dismiss_session(st, &old, &own).await;
+            Ok(())
+        }
+        ("unsure", e) => {
+            autopilot::web_session_messaged(&st.store, &t.id)?;
+            note(st, sink, &t.id, &format!("{why}. Council asked Claude for a fresh session but got no confirmation: {}. If it did start, its check-ins and pushes count as usual. If not, Council tries again when nothing arrives.", e.err().map(|e| format!("{e:#}")).unwrap_or_default()));
+            Ok(())
+        }
+        (_, e) => {
+            web_turns::fail(&st.store, &t.id, turn)?;
+            let e = e.err().unwrap_or_else(|| anyhow::anyhow!("the launch ended without a session"));
+            note(st, sink, &t.id, &format!("Council couldn't start a fresh session for this work: {e:#}"));
+            Err(e)
+        }
+    }
+}
+
+/// Take the old session off the thread and make it launchable once more. The old one is kept in
+/// `web_restarts` until the launch has settled.
+pub(super) fn begin(store: &Store, t: &Thread, turn: i64, sha: &str, account: &str) -> Result<()> {
+    let mut c = store.conn();
+    init(&c)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let n = tx.execute(
+        "UPDATE threads SET status='starting',session_id=NULL,cloud_phase='configured',account_id=?5,error=NULL,updated_at=?6
+         WHERE id=?1 AND generation=?2 AND session_id=?3 AND account_id=?4 AND status='cloud_pending'
+           AND cloud=1 AND backend='claude' AND kind='worker' AND profile<>'read_only' AND cloud_phase='sent' AND cloud_env IS NOT NULL",
+        params![t.id, t.generation, t.session_id, t.account_id, account, now_ms()],
+    )?;
+    ensure!(n == 1, "The thread changed before its session could be replaced");
+    tx.execute(
+        "INSERT INTO web_restarts(thread_id,turn,sha,session,account_id,at) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![t.id, turn, sha, t.session_id, t.account_id, now_ms()],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The launch is over: keep the new session, or put the old one back. "unsent" when Claude was
+/// never asked, "unsure" when it was and nothing came back.
+fn settle(store: &Store, thread: &str, turn: i64) -> Result<&'static str> {
+    let mut c = store.conn();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (session, phase): (Option<String>, String) = tx.query_row("SELECT session_id,cloud_phase FROM threads WHERE id=?1", [thread], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let outcome = match (&session, phase.as_str()) {
+        (Some(_), _) => "started",
+        (None, "sent") => "unsure",
+        _ => "unsent",
+    };
+    if session.is_none() {
+        tx.execute(
+            "UPDATE threads SET (session_id,account_id)=(SELECT session,account_id FROM web_restarts WHERE thread_id=?1 AND turn=?2) WHERE id=?1",
+            params![thread, turn],
+        )?;
+    }
+    tx.execute("UPDATE threads SET status='cloud_pending',cloud_phase='sent',error=NULL,updated_at=?2 WHERE id=?1", params![thread, now_ms()])?;
+    tx.execute("UPDATE web_restarts SET outcome=?3 WHERE thread_id=?1 AND turn=?2", params![thread, turn, outcome])?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+/// Settle replacements that Council's exit cut off, before anything else judges those threads.
+pub(crate) fn recover(store: &Store) -> Result<()> {
+    let open: Vec<(String, i64)> = {
+        let c = store.conn();
+        init(&c)?;
+        let mut q = c.prepare("SELECT r.thread_id,r.turn FROM web_restarts r JOIN threads t ON t.id=r.thread_id WHERE r.outcome='starting' AND t.status='starting'")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    for (thread, turn) in open {
+        match settle(store, &thread, turn)? {
+            "unsent" => web_turns::fail(store, &thread, turn)?,
+            _ => autopilot::web_session_messaged(store, &thread)?,
+        }
+    }
+    Ok(())
+}
+
+/// Everything the old session was asked and never reported finished, and findings nobody has sent yet.
+fn unanswered(st: &AppState, t: &Thread, head: &str) -> Result<String> {
+    let mut parts: Vec<String> = vec![];
+    if !head.is_empty() && autopilot::completed_at(st, &t.id, head, "correct").is_none() {
+        parts.extend(st.store.items(&t.id, None)?.iter().filter(|i| i.kind == "review" && autopilot::failed_at(i, head)).map(|i| format!("An independent review of commit {} failed:\n{}", &head[..8], i.text)));
+    }
+    parts.extend(web_turns::unanswered(&st.store, t)?.into_iter().filter(|m| m != NUDGE && m != autopilot::ASK_FINISH));
+    if parts.is_empty() {
+        return Ok(String::new());
+    }
+    // The newest matter most.
+    let mut left = BACKLOG;
+    let mut kept: Vec<String> = vec![];
+    for p in parts.into_iter().rev() {
+        let p: String = p.chars().take(left).collect();
+        left -= p.chars().count();
+        kept.push(p);
+        if left == 0 {
+            break;
+        }
+    }
+    kept.reverse();
+    Ok(format!("\n\nThe earlier session was also sent the following and never answered. Do all of it, unless the pushed work already covers it:\n\n{}", kept.join("\n\n---\n\n")))
+}
+
+/// Tell a session that its work is over, in case it ever wakes. It can't be stopped from here, and
+/// nothing depends on whether this arrives.
+async fn dismiss_session(st: &AppState, session: &str, account: &str) {
+    let told = async {
+        let account = st.store.account(account)?;
+        if crate::chats::exhausted(st, &account.id) {
+            return Ok(());
+        }
+        let program = crate::setup::find_cli(BackendKind::Claude, &st.settings(), &st.paths.home)?;
+        let dir = tempfile::tempdir_in(&st.paths.runtime)?;
+        crate::backends::claude::cloud::Client { program: &program, account: &account, cwd: dir.path(), before_dispatch: &|| Ok(()) }
+            .send(session, "Council has handed this work to another session. Stop now: ignore every earlier message you haven't handled, push nothing more, start nothing, and end your turn.").await
+    }.await;
+    if let Err(e) = told {
+        eprintln!("council: couldn't tell a replaced session to stop: {e:#}");
+    }
+}
+
+/// [`dismiss_session`] for the session a thread has now, unless it finished by itself.
+pub(crate) async fn dismiss(st: &AppState, t: &Thread) {
+    if let (true, Some(session), Some(account)) = (claude_cloud::applies(t) && !web_turns::finished(&st.store, t).unwrap_or(true), &t.session_id, &t.account_id) {
+        dismiss_session(st, session, account).await;
+    }
+}
+
+/// The worker is done: remove its check-in branch, which only Council and its sessions write.
+pub(super) fn clean_up(st: &Arc<AppState>, t: &Thread) {
+    if !claude_cloud::applies(t) || last_report(&st.store, &t.id).ok().flatten().is_none() {
+        return;
+    }
+    let (st, t) = (st.clone(), t.clone());
+    tokio::spawn(async move {
+        let removed = async {
+            github::enabled(&st)?;
+            let repo = st.store.project(&t.project_id)?.github_repo.context("Missing cloud repository")?;
+            github::check_repo(&repo)?;
+            let path = format!("repos/{repo}/git/refs/heads/{}", status_branch(&t));
+            github::gh(&st, &["api", &path, "--method", "DELETE"].map(String::from)).await
+        }.await;
+        if let Err(e) = removed {
+            eprintln!("council: couldn't remove the check-in branch of thread {}: {e:#}", t.number);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::projects::git;
+
+    fn worker(store: &Store) -> Thread {
+        store.add_account(BackendKind::Claude, "a", None).unwrap();
+        let p = store.create_project(&crate::store::ProjectInput { name: "One".into(), short: "one".into(), ..Default::default() }).unwrap();
+        store.create_thread(&p.id, "Web", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap()
+    }
+
+    #[test]
+    fn a_check_in_names_its_worker_and_message() {
+        let t = worker(&Store::in_memory().unwrap());
+        let line = |rest: &str| format!("{REPORT}: {} {rest}", t.id);
+        assert_eq!(parse(&line("3 working: building: step 2"), &t), Some(Report { turn: 3, waiting: false, text: "building: step 2".into() }));
+        assert_eq!(parse(&line("0 waiting: Which one?\nA or B"), &t), Some(Report { turn: 0, waiting: true, text: "Which one?\nA or B".into() }));
+        for bad in [line("x working: a"), line("1 done: a"), line("working: a"), format!("{REPORT}: other 1 working: a"), format!("a\n{}", line("1 working: a"))] {
+            assert_eq!(parse(&bad, &t), None, "{bad}");
+        }
+    }
+
+    /// The command from the brief, run as a session would run it.
+    #[test]
+    fn the_check_in_command_works_in_a_real_repository() {
+        let t = worker(&Store::in_memory().unwrap());
+        let d = tempfile::tempdir().unwrap();
+        let (origin, work) = (d.path().join("origin"), d.path().join("work"));
+        git::git(d.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]).unwrap();
+        git::git(d.path(), &["init", "-q", work.to_str().unwrap()]).unwrap();
+        for a in [["config", "user.name", "x"], ["config", "user.email", "x@example.com"], ["remote", "add", "origin"]] {
+            let mut a = a.to_vec();
+            if a[0] == "remote" { a.push(origin.to_str().unwrap()); }
+            git::git(&work, &a).unwrap();
+        }
+        std::fs::write(work.join("wip"), "unfinished").unwrap();
+        let rule = check_in_rule(&t, 4);
+        let command = rule.split('`').find(|p| p.starts_with("p=;")).unwrap();
+        for what in ["reading", "it's building"] {
+            let out = std::process::Command::new("bash").arg("-c").arg(command.replace("WHAT YOU ARE DOING", what)).current_dir(&work).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        let b = status_branch(&t);
+        assert_eq!(git::git(&origin, &["rev-list", "--count", &b]).unwrap().trim(), "2", "the second one adds to the first");
+        assert!(git::git(&origin, &["ls-tree", "-r", &b]).unwrap().is_empty());
+        let message = git::git(&origin, &["log", "-1", "--format=%B", &b]).unwrap();
+        assert_eq!(parse(&message, &t), Some(Report { turn: 4, waiting: false, text: "it's building".into() }));
+        assert_eq!(git::git(&work, &["status", "--porcelain"]).unwrap().trim(), "?? wip");
+    }
+
+    #[test]
+    fn only_work_that_says_so_continues_a_thread() {
+        for (text, yes) in [
+            ("CI (continues T32)", true), ("CI (replaces T9 and T32)", true), ("CI (replaces T9, T32)", true),
+            ("Replaces threads 9 and 32.", true), ("Continues the work of the stalled worker T32: go on.", true),
+            ("This continues `council/t32-ci`.", true), ("Continues T32's branch", true),
+            ("Continues the parser. T32 stays.", false), ("Replaces the parser, T32 keeps the lexer", false),
+            ("Continues T9. T32 is busy", false), ("(continues T9) T32", false), ("after T32", false), ("replaces T323", false),
+            ("Don't touch `council/t32-ci`", false), ("discontinues T32", false), ("replaces 32 icons", false),
+        ] {
+            assert_eq!(continues(text, 32, Some("council/t32-ci")), yes, "{text}");
+        }
+    }
+}

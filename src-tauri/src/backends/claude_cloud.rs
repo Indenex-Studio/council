@@ -226,7 +226,7 @@ impl Receipts {
         ensure!(!self.unexpected && tail.is_empty() && (self.resume.is_none() || self.resume == self.first),
             "Unexpected Claude prompt or launch output.{} Check permissions and recovery links manually.",
             self.excerpt().unwrap_or_default());
-        self.first.context("Claude launch unconfirmed. Check permissions, sign-in and claude.ai/code before creating another worker.")
+        self.first.context("Claude launch unconfirmed. Check permissions and sign-in before creating another worker.")
     }
 }
 
@@ -375,7 +375,7 @@ impl Client<'_> {
     pub async fn send(&self, id: &str, msg: &str) -> Result<()> {
         ensure!(
             valid_id(id),
-            "Missing or invalid Claude session. Check claude.ai/code manually."
+            "Missing or invalid Claude session."
         );
         self.check().await?;
         (self.before_dispatch)()?;

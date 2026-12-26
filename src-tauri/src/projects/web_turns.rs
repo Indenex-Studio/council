@@ -15,7 +15,10 @@ fn init(c: &rusqlite::Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS web_turns(
             thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, turn INTEGER NOT NULL,
             sent_at INTEGER NOT NULL, failed INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(thread_id, turn))",
+            PRIMARY KEY(thread_id, turn));
+         CREATE TABLE IF NOT EXISTS web_messages(
+            thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, turn INTEGER NOT NULL,
+            text TEXT NOT NULL, PRIMARY KEY(thread_id, turn))",
     )?;
     Ok(())
 }
@@ -32,6 +35,37 @@ pub(crate) fn begin(store: &Store, thread: &str) -> Result<i64> {
         params![thread, now_ms()],
         |r| r.get(0),
     )?)
+}
+
+/// Keep what message `turn` says, for a session that may have to take over.
+pub(super) fn keep(store: &Store, thread: &str, turn: i64, text: &str) -> Result<()> {
+    store.conn().execute("INSERT OR REPLACE INTO web_messages(thread_id,turn,text) VALUES(?1,?2,?3)", params![thread, turn, text])?;
+    Ok(())
+}
+
+/// Every message that no finish line answers, oldest first. Only a finish line counts: a push
+/// without one may be a checkpoint from before the message was read.
+pub(super) fn unanswered(store: &Store, t: &Thread) -> Result<Vec<String>> {
+    let c = store.conn();
+    init(&c)?;
+    autopilot::init(&c)?;
+    let marked: i64 = c.query_row(
+        "SELECT coalesce(max(CAST(detail AS INTEGER)),0) FROM autopilot_actions WHERE thread_id=?1 AND action='marked' AND completed=1",
+        [&t.id], |r| r.get(0))?;
+    let since: i64 = c.query_row(
+        "SELECT coalesce(max(sent_at),?3) FROM web_turns WHERE thread_id=?1 AND turn=?2",
+        params![t.id, marked, t.started_at.unwrap_or(0)], |r| r.get(0))?;
+    let mut q = c.prepare(
+        "SELECT w.sent_at, m.text, m.turn>?2 AND w.failed=0 FROM web_messages m JOIN web_turns w USING(thread_id,turn) WHERE m.thread_id=?1 ORDER BY m.turn")?;
+    let kept: Vec<(i64, String, bool)> = q.query_map(params![t.id, marked], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    // Messages from before their text was kept with their number.
+    let mut q = c.prepare(
+        "SELECT created_at, text FROM thread_items WHERE thread_id=?1 AND kind='user' AND coalesce(status,'')<>'failed' AND created_at>?2 ORDER BY created_at,rowid")?;
+    let older: Vec<(i64, String)> = q.query_map(params![t.id, since], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut open: Vec<(i64, String)> = older.into_iter().filter(|(_, text)| !kept.iter().any(|(_, k, _)| k.contains(text.as_str()))).collect();
+    open.extend(kept.into_iter().filter(|k| k.2).map(|(at, text, _)| (at, text)));
+    open.sort_by_key(|m| m.0);
+    Ok(open.into_iter().map(|m| m.1).collect())
 }
 
 /// This message certainly never reached the session.
@@ -85,5 +119,29 @@ mod tests {
         fail(&store, &t.id, 2).unwrap();
         assert_eq!(latest(&store, &t.id).unwrap(), (2, 1));
         assert_eq!(begin(&store, &t.id).unwrap(), 3);
+    }
+
+    /// Two messages that wait for each other: a finish line for the first says nothing about the
+    /// second, whenever each was written down.
+    #[test]
+    fn only_a_finish_line_for_it_answers_a_message() {
+        let store = Store::in_memory().unwrap();
+        store.add_account(crate::backends::BackendKind::Claude, "a", None).unwrap();
+        let p = store.create_project(&crate::store::ProjectInput { name: "One".into(), short: "one".into(), ..Default::default() }).unwrap();
+        let t = store.create_thread(&p.id, "Web", "task", "claude", "a", None, "edit_in_worktree", "user").unwrap();
+        for text in ["from before numbers", "first", "second", "third"] {
+            store.add_item(&t.id, "user", "Coordinator", text, None, None, None).unwrap();
+        }
+        store.conn().execute("UPDATE thread_items SET created_at=created_at-1000", []).unwrap();
+        for text in ["first", "second", "third"] {
+            let turn = begin(&store, &t.id).unwrap();
+            keep(&store, &t.id, turn, text).unwrap();
+        }
+        fail(&store, &t.id, 3).unwrap();
+        assert_eq!(unanswered(&store, &t).unwrap(), ["from before numbers", "first", "second"]);
+        autopilot::web_session_read(&store, &t.id, Some("c")).unwrap();
+        assert_eq!(unanswered(&store, &t).unwrap().len(), 3, "a push alone answers nothing");
+        store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,'c','marked','1',0,1)", [&t.id]).unwrap();
+        assert_eq!(unanswered(&store, &t).unwrap(), ["second"]);
     }
 }

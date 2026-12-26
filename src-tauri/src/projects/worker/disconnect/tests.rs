@@ -183,7 +183,7 @@ async fn each_stream_loss_records_its_own_cause_time_and_turn_without_cli_text()
         let notices = f.notices();
         assert_eq!(notices.len(), 1, "{prompt}");
         assert_eq!(notices[0].text, format!("No live cloud stream: {phrase}. Task status unknown. Council cannot \
-            passively reconnect or replay missed messages and logs. Check chatgpt.com/codex. Sending a message \
+            passively reconnect or replay missed messages and logs. It goes by what the task pushes. Sending a message \
             starts a follow-up turn."), "{prompt}");
         assert_eq!(notices[0].data, Some(json!({"disconnect": d})), "{prompt}");
         assert!(!f.items().iter().any(|i| i.kind == "error"), "{prompt}");
