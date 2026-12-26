@@ -19,6 +19,7 @@
   import { api, type Item, type Project, type ProjectInput } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
+  import ThreadText from "../lib/ThreadText.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
   import RoutingDialog from "../lib/RoutingDialog.svelte";
   import ChatIndex from "../lib/ChatIndex.svelte";
@@ -327,18 +328,18 @@
       {:else}
       {@const i = b.item}
       {#if i.kind === "user"}
-        <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><DeliveryStatus item={i} /><MessageImages ids={i.data?.images} />{#if i.text.trim()}<Markdown text={i.text} />{/if}</div>
+        <div class="user" data-item={i.id}><div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div><DeliveryStatus item={i} /><MessageImages ids={i.data?.images} />{#if i.text.trim()}<Markdown text={i.text} projectId={project.id} />{/if}</div>
       {:else if i.kind === "assistant"}
         <div class="assistant" data-item={i.id} data-seat={i.thread_id}>
           {@render replyHeader(i.thread_id, i)}
-          <Markdown text={i.text} />
+          <Markdown text={i.text} projectId={project.id} />
           {#if i.id === lastReply && currentSeat(i.thread_id)}
             {@const opts = questionOptions(i.text)}
             {#if opts.length}<div class="picks">{#each opts as o (o)}<button disabled={!timeline.canAct} class="pick" onclick={() => pickOption(o)}>{o}</button>{/each}<span class="small muted">or type your own answer below</span></div>{/if}
           {/if}
         </div>
       {:else if i.kind === "note"}
-        <div class="note small muted">{i.text.replace(/^\[Council\]\s*/, "")}</div>
+        <div class="note small muted"><ThreadText text={i.text.replace(/^\[Council\]\s*/, "")} projectId={project.id} /></div>
       {:else if i.kind === "tool"}
         <button class="ghost tool small row" onclick={() => (expanded[i.id] = !expanded[i.id])}>
           <span class="mono ell grow">{i.label === "mcp" ? "⚙ " : "$ "}{i.text}</span><span class="muted">{i.status === "running" ? "…" : i.status === "error" ? "failed" : ""}</span>
@@ -356,9 +357,9 @@
           {:else}<span class="small muted">{i.status}</span>{/if}
         </div>
       {:else if i.kind === "error"}
-        <div class="error-box small">{i.text}</div>
+        <div class="error-box small"><ThreadText text={i.text} projectId={project.id} /></div>
       {:else if i.kind === "system"}
-        <div class="note small muted">{i.text}</div>
+        <div class="note small muted"><ThreadText text={i.text} projectId={project.id} /></div>
       {/if}
       {/if}
     {/each}
@@ -366,7 +367,7 @@
       {#if th && timeline.live[th.id]}
         <div class="assistant live" data-seat={th.id}>
           {@render replyHeader(th.id)}
-          <Markdown streaming text={timeline.live[th.id]} />
+          <Markdown streaming text={timeline.live[th.id]} projectId={project.id} />
         </div>
       {:else if th && th.status === "working"}
         <div class="small muted working"><span class="dot work"></span> {th.kind === "reviewer" ? "Reviewer" : "Coordinator"}: {th.last_activity ?? "thinking…"}</div>

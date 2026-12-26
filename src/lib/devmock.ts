@@ -19,7 +19,7 @@ const mockBoard = {
   cards: [card(5671, "Weapon grip and thumbs along the haft per race", "Todo", ["art"]), card(5605, "Dwarf man playable", "Todo", ["gameplay"], ["Indenex"]), card(5606, "Starter outfits and skin hidden under clothes", "In Progress", ["art", "clothing"]), card(5777, "Draft shared coordination rules", "In Progress", ["process"]), card(5500, "Fix login bug", "Done", ["bug"])],
   fetched_at: 0,
 };
-const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now() }];
+const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs (T2) go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now() }];
 const item = (id: string, kind: string, label: string, text: string, extra: object = {}) => ({ id, thread_id: "t1", kind, label, text, data: null, status: null, ref: null, created_at: Date.now(), ...extra }) as Item;
 const mockItems: Item[] = [
   item("i0", "system", "Council", "Started Claude on Claude on branch `claude/hw-t1-fix-login-bug`, profile: edit in worktree."),
@@ -368,6 +368,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
           { ...item("c0", "user", "You", "Fix the login bug and document the save system.", { created_at: Date.now() - 26 * 3_600_000 }), thread_id: "c1" },
           { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok", created_at: Date.now() - 26 * 3_600_000 + 40_000 }), thread_id: "c1" },
           { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish.", { created_at: Date.now() - 26 * 3_600_000 + 60_000 }), thread_id: "c1" },
+          { ...item("c3a", "assistant", "Claude", "**The login fix (T1) needs you:** open it and answer its request. The docs (T2) carry on, and threads 2 and 3 don't wait for it.", { created_at: Date.now() - 26 * 3_600_000 + 80_000 }), thread_id: "c1" },
           { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
           ...mockItems.filter(i => i.thread_id === "c1"),
           { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
