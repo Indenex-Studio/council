@@ -54,9 +54,9 @@
 //! A cloud reviewer whose stream was lost has an unknown outcome: its remote turn may still run, and
 //! Council can't look passively. While Council still monitors the task it asks for the verdict a few
 //! times (`ask_lost_review`). When that brings nothing, Council starts one other review of that head
-//! with another provider (`replace_lost`): a review only reads, so a second one can't do harm. If none
-//! can take it, the review stays outstanding (never done, passed or resumed by itself), and after
-//! `LOST_REVIEW_MS` without a sign from it Council tells the coordinator and the user once
+//! with another provider, or wherever one can run after `LOST_REVIEW_MS` without a sign
+//! (`replace_lost`): a review only reads, so a second one can't do harm. When that one is lost too,
+//! or a launch never returned a task ID, Council tells the coordinator and the user once
 //! (`escalate_lost_reviews`). A verdict that arrives later counts.
 use super::cloud::Outcome;
 use super::{coordinator, git, Sink};
@@ -1339,16 +1339,19 @@ fn given_up(st: &AppState, r: &Thread, started: i64, now: i64) -> Result<bool> {
     Ok(lost_review(r, started, now) || (outcome_unknown(r) && asked >= LOST_QUESTIONS))
 }
 
-/// Start one other review in place of a lost one, with another provider. It only reads, so the worst
-/// a second one costs is usage, and the lost one's verdict still counts if it arrives. False when no
-/// other provider can take it, or a review of this head was replaced before.
-async fn replace_lost(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, r: &Thread) -> Result<bool> {
+/// Give up on a lost review, so that one other takes its place: with another provider, or wherever
+/// a review can run once the lost one had its full [`LOST_REVIEW_MS`]. It only reads, so the worst a
+/// second one costs is usage, and the lost one's verdict still counts if it arrives. False when it
+/// is too early for that, or a review of this head was replaced before.
+async fn replace_lost(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, r: &Thread, started: i64) -> Result<bool> {
     let project = st.store.project(&t.project_id)?;
-    if !enabled(st) || lost_at(st, &t.id, head)? || other_provider(st, &project, t, 1, &[]).is_none() {
+    if !enabled(st) || lost_at(st, &t.id, head)?
+        || (other_provider(st, &project, t, 1, &[]).is_none() && !lost_review(r, started, now_ms()))
+    {
         return Ok(false);
     }
     let text = format!(
-        "Council lost the connection to the cloud review of thread {} \"{}\" at {} by thread {}, and Codex didn't return its verdict. Council starts another review with Claude by itself. No action needed. If the first verdict still arrives, it counts too.",
+        "Council lost the connection to the cloud review of thread {} \"{}\" at {} by thread {}, and Codex didn't return its verdict. Council starts another review by itself, with Claude if it can take it. No action needed. If the first verdict still arrives, it counts too.",
         t.number, t.title, &head[..8.min(head.len())], r.number,
     );
     report_once(st, sink, t, head, &lost_step(&r.id), &text)
@@ -1373,7 +1376,7 @@ async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Re
     if reviewed || t.status == "done" || t.visual || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
         || super::current_head(st, &t).await? != head
         // An earlier pass may have ended between giving up and starting the next review.
-        || !(given_up_on || replace_lost(st, sink, &t, &head, r).await?)
+        || !(given_up_on || replace_lost(st, sink, &t, &head, r, pinned.created_at).await?)
     {
         return Ok(());
     }
@@ -1620,8 +1623,12 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
             return Ok(());
         }
         // Not for a launch without a task ID: what that one still holds is the user's to settle.
-        if !unlaunched && replace_lost(st, sink, t, &f.head, &r).await? {
+        if !unlaunched && replace_lost(st, sink, t, &f.head, &r, review.created_at).await? {
             return advance_worker(st, sink, t).await;
+        }
+        // Replaced, maybe by another pass just now: nobody has to decide anything about this one.
+        if history(st, &t.id)?.iter().any(|c| c.sha == f.head && c.action == lost_step(&r.id)) {
+            continue;
         }
         // Asking goes on until then.
         if !(unlaunched || lost_review(&r, review.created_at, now)) {

@@ -485,14 +485,17 @@ async fn a_lost_review_the_coordinator_asked_for_is_replaced_by_claude() {
     autopilot::reconcile(&st, &st.sink()).await;
     assert!(replacements().is_empty(), "it may still answer");
 
+    // Council, or the version before this one, was closed since: that changes nothing.
     lost(50);
+    st.store.mark_threads_interrupted().unwrap();
+    st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&t.id]).unwrap();
     for _ in 0..3 {
         autopilot::reconcile(&st, &st.sink()).await;
     }
     let new = replacements();
     assert_eq!(new.len(), 1, "{:?}", autopilot::history(&st, &t.id));
     assert!(new[0].cloud && new[0].backend == "claude" && new[0].task.contains(&head), "{:?}", new[0]);
-    assert_eq!(st.store.coordinator_notes().unwrap().iter().filter(|n| n.text.contains("starts another review with Claude")).count(), 1);
+    assert_eq!(st.store.coordinator_notes().unwrap().iter().filter(|n| n.text.contains("starts another review by itself")).count(), 1);
 
     commit(&d, new[0].branch.as_deref().unwrap(), &"3".repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {head}", claude_cloud::done_line(&new[0], 0)));
     autopilot::reconcile(&st, &st.sink()).await;

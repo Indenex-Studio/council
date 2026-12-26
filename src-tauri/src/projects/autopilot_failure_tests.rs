@@ -656,7 +656,8 @@ async fn a_crash_that_waits_long_for_a_slot_is_still_resumed() {
 const MINUTE: i64 = 60_000;
 
 /// A finished worker whose head waits for a Codex cloud reviewer. The provider is only a stored
-/// monitor record: nothing here launches a cloud task.
+/// monitor record: nothing here launches a cloud task. An earlier review of this head was replaced
+/// already, so this one is only reported (see [`CloudReview::first`]).
 struct CloudReview {
     r: Rig,
     worker: String,
@@ -695,6 +696,11 @@ impl CloudReview {
             )
             .unwrap();
             c.execute(
+                "INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,'lost:earlier',?3,1)",
+                rusqlite::params![worker, head, old],
+            )
+            .unwrap();
+            c.execute(
                 "UPDATE threads SET generation=1,started_at=?2,updated_at=?2 WHERE id=?1",
                 rusqlite::params![review.id, old],
             )
@@ -707,6 +713,13 @@ impl CloudReview {
         }
         let f = CloudReview { r, worker, head, reviewer: review.id };
         f.lost(1, 60);
+        f
+    }
+
+    /// The first lost review of this head.
+    async fn first() -> Self {
+        let f = Self::new().await;
+        f.r.st().store.conn().execute("DELETE FROM autopilot_actions WHERE action='lost:earlier'", []).unwrap();
         f
     }
 
@@ -764,6 +777,27 @@ impl CloudReview {
         self.r.st().store.add_item(&self.reviewer, "assistant", "Codex", &format!("Checked it.\nCOUNCIL_VERDICT: {verdict} {}", self.head), None, None, None).unwrap();
         self.set("idle", 1, json!({"state":"completed","disconnected":true,"since":now,"last_event":now,"last_activity":now}));
         autopilot::advance(self.r.st(), &self.r.st().sink(), &self.reviewer).await;
+    }
+}
+
+/// A lost review never leaves its worker waiting for someone: another one takes its place, here
+/// without a Claude web account, and also when Council (0.1.63 or this version) was closed since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_review_is_replaced_wherever_one_can_run() {
+    for restarted in [false, true] {
+        let f = CloudReview::first().await;
+        f.lost(1, 40);
+        f.tick().await;
+        assert_eq!(f.r.reviewers_of(&f.worker).len(), 1, "still within its time");
+        f.lost(1, 60);
+        if restarted {
+            f.r.st().store.mark_threads_interrupted().unwrap();
+        }
+        tokio::join!(f.tick(), f.tick());
+        f.r.drive("the other review to pass", false, &mut |_, _| Act::Pass, &Mutex::new(vec![]), |r| r.status(&f.worker) == "done").await;
+        assert_eq!(f.r.reviewers_of(&f.worker).len(), 2, "restarted={restarted}");
+        assert!(f.told().is_empty(), "nobody has to decide anything: {:?}", f.told());
+        assert!(f.r.st().store.items(&f.reviewer, None).unwrap().is_empty(), "the lost one is left alone");
     }
 }
 

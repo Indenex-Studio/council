@@ -302,7 +302,7 @@ async fn a_lost_review_of_a_replaced_web_session_commit_is_not_reported() {
         rusqlite::params![r.id, serde_json::to_string(&monitor).unwrap(), old],
     ).unwrap();
     st.store.conn().execute("UPDATE autopilot_actions SET created_at=?2 WHERE thread_id=?1 AND action LIKE 'review:%'", rusqlite::params![t.id, old]).unwrap();
-    let reported = || autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action.starts_with("lost-review:"));
+    let reported = || autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action.starts_with("lost"));
 
     fs::write(root.join("next-head"), "d".repeat(40)).unwrap();
     fs::write(root.join("message"), "checkpoint").unwrap();
@@ -310,7 +310,7 @@ async fn a_lost_review_of_a_replaced_web_session_commit_is_not_reported() {
     assert!(!root.join("next-head").exists(), "the push landed after the first read");
     assert!(!reported(), "{:?}", autopilot::history(&st, &t.id));
 
-    // The same lost review is reported while its commit is still the head.
+    // The same lost review is given up while its commit is still the head.
     fs::write(root.join("head"), "c".repeat(40)).unwrap();
     autopilot::advance(&st, &sink, &t.id).await;
     assert!(reported(), "{:?}", autopilot::history(&st, &t.id));
@@ -1161,6 +1161,13 @@ async fn a_review_whose_answers_are_lost_too_is_replaced_by_claude() {
     assert_eq!(new.len(), 1, "{:?}", autopilot::history(&l.st, &l.t.id));
     assert!(new[0].cloud && new[0].backend == "claude", "{:?}", new[0]);
     launch_settled(&l.st, &new[0]).await;
+    // The old one stays lost. Nobody is asked to decide anything about it.
+    l.quiet(50);
+    for _ in 0..3 {
+        autopilot::reconcile(&l.st, &l.sink).await;
+    }
+    assert!(autopilot::history(&l.st, &l.t.id).unwrap().iter().all(|c| !c.action.starts_with("lost-review:")));
+    assert_eq!(reviewers(&l.st, &l.t).len(), 2);
     let sha = "3".repeat(40);
     fs::write(root.join("messages").join(&sha), format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {}", claude_cloud::done_line(&new[0], 0), l.head)).unwrap();
     fs::write(root.join("branches").join(new[0].branch.as_deref().unwrap().replace('/', "+")), sha).unwrap();
