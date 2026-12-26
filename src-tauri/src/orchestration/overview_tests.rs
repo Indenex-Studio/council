@@ -116,6 +116,33 @@ fn every_account_is_listed_with_its_workers_models_and_usage() {
 }
 
 #[test]
+fn a_reading_without_a_reset_time_shows_while_it_is_recent() {
+    let f = fixture();
+    let now = now_ms();
+    let shown = || {
+        let a = read(&f.st).unwrap().accounts.remove(0);
+        (a.short_used_pct, a.weekly_used_pct, a.usage_read_at)
+    };
+    f.usage(&f.codex, json!({"provider":"codex","observed_at_ms":now - 2 * HOUR,"remaining_pct":90.}));
+    assert_eq!(shown(), (None, None, None));
+    f.usage(&f.codex, json!({"provider":"codex","observed_at_ms":now - 1_000,"remaining_pct":55.}));
+    f.usage(&f.codex, json!({"provider":"codex","observed_at_ms":now - 60_000,"remaining_pct":70.,"reset_at_ms":now + HOUR}));
+    assert_eq!(shown(), (Some(45.), None, Some(now - 1_000)), "the newest reading wins over an older dated one");
+}
+
+#[test]
+fn slot_use_covers_only_the_time_with_records() {
+    let f = fixture();
+    let now = now_ms();
+    f.st.store.conn().execute(
+        "INSERT INTO throughput_events(at,project,thread,generation,kind,local,capacity) VALUES(?,?,'a',1,'busy',1,1)",
+        rusqlite::params![now - HOUR, f.project],
+    ).unwrap();
+    let o = read(&f.st).unwrap();
+    assert_eq!((o.measured_from, o.computer.slot_use), (Some(now - HOUR), Some(1.)));
+}
+
+#[test]
 fn queued_workers_say_what_holds_them() {
     let f = fixture();
     let base = f.worker("claude", "working", true);

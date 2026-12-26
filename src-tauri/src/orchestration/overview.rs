@@ -150,7 +150,9 @@ pub fn read(st: &AppState) -> Result<Overview> {
         .collect();
 
     let events = throughput::events(&st.store.conn(), now)?;
-    let from = now - WINDOW_MS;
+    // Never before the first record: time without records would count as unused slots.
+    let measured_from = events.first().map(|e| e.at.max(now - WINDOW_MS));
+    let from = measured_from.unwrap_or(now);
     let mut budget = MAX_EXPLAINED;
     let mut projects = Vec::new();
     for p in st.store.projects()? {
@@ -210,7 +212,7 @@ pub fn read(st: &AppState) -> Result<Overview> {
     let accounts = accounts(st, &workers)?;
     Ok(Overview {
         generated_at: now,
-        measured_from: events.first().map(|e| e.at.max(from)),
+        measured_from,
         projects,
         computer,
         devices,
