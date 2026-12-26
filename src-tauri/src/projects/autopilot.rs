@@ -2552,8 +2552,10 @@ async fn blocked(st: &Arc<AppState>, r: &Thread, t: &Thread, sha: &str, text: &s
 pub(super) fn may_pass(e: &anyhow::Error) -> bool {
     let text = format!("{e:#}").to_lowercase();
     // "gh took too long" is Council's own time limit on `gh` (see `github::gh`).
-    ["timed out", "timeout", "took too long", "connection", "temporarily", "rate limit", "502", "503", "504",
-        "could not resolve", "error connecting", "unreachable", "early eof"].iter().any(|w| text.contains(w))
+    // A status code only as a word of its own: paths and commits in an error are full of digits.
+    text.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "502" | "503" | "504"))
+        || ["timed out", "timeout", "took too long", "connection", "temporarily", "rate limit",
+            "could not resolve", "error connecting", "unreachable", "early eof"].iter().any(|w| text.contains(w))
 }
 
 /// Network failures a cloud verdict is retried through before it counts as refused.
@@ -2647,6 +2649,14 @@ mod tests {
 
     fn facts() -> Facts {
         Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], corrections: 0, corrected: false, correction_limit: 2, required: 1 }
+    }
+
+    #[test]
+    fn only_a_status_code_of_its_own_may_pass() {
+        for (text, passes) in [("HTTP 502: Bad Gateway", true), ("gh: Server Error (HTTP 503)", true), ("error: 504", true),
+            ("refused in /x/b23e620d3d504c8d/repo", false), ("commit 5029a1 differs", false)] {
+            assert_eq!(may_pass(&anyhow::anyhow!(text)), passes, "{text}");
+        }
     }
 
     #[test]
