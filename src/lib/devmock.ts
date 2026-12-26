@@ -11,6 +11,10 @@ const mockThreads: Thread[] = [
   { ...baseThread, id: "cloud", number: 3, title: "Cloud build", task: "Check the build", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "cloud_pending", cloud: true, session_id: "session_mock1234", worktree_path: null, branch: "claude/hw-t3-cloud-build", started_at: Date.now(), last_activity: "Check the web session", plan: null },
   { ...baseThread, issue: 5500, id: "t1", number: 1, title: "Fix login bug", task: "Fix the login bug in src/login.rs", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "waiting_for_you", worktree_path: "/w/1", branch: "claude/hw-t1-fix-login-bug", started_at: Date.now() - 340000, last_activity: "Waiting for you: Run the test suite", plan: [{ text: "Read login.rs", status: "completed" }, { text: "Fix the check", status: "in_progress" }, { text: "Run tests", status: "pending" }] },
   { ...baseThread, id: "t2", number: 2, title: "Write save-system docs", task: "Document the save system", backend: "codex", account_id: "a3", profile: "read_only", status: "working", worktree_path: "/w/2", branch: "codex/hw-t2-write-save-system-docs", started_at: Date.now() - 90000, last_activity: "rg -n SaveGame src/", plan: null },
+  { ...baseThread, id: "t4", number: 4, title: "Review: Fix login bug, second pass after the session fixes", task: "Review T1", backend: "claude", account_id: "a1", profile: "read_only", status: "queued", cloud: true, worktree_path: null, branch: "claude/hw-t4-review-fix-login-bug", started_at: null, last_activity: null, plan: null },
+  { ...baseThread, id: "t5", number: 5, title: "Review: Fix login bug", task: "Review T1", backend: "codex", account_id: "a3", profile: "read_only", status: "failed", cloud: true, worktree_path: null, branch: "codex/hw-t5-review-fix-login-bug", started_at: Date.now() - 9_000_000, last_activity: null, plan: null },
+  { ...baseThread, id: "t6", number: 6, title: "CI migration · cloud check runner with real exit codes", task: "Move CI", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "idle", worktree_path: "/w/6", branch: "claude/hw-t6-ci-migration", started_at: Date.now() - 900_000, last_activity: null, plan: null },
+  { ...baseThread, id: "t7", number: 7, title: "CI migration · verify proof reports", task: "Move CI", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "done", worktree_path: "/w/7", branch: "claude/hw-t7-ci-migration-proof", started_at: Date.now() - 9_900_000, last_activity: null, plan: null },
 ];
 const card = (n: number, title: string, status: string, labels: string[] = [], assignees: string[] = []) => ({ id: `PVTI_${n}`, kind: "issue" as const, number: n, title, state: "OPEN", url: `https://github.com/Indenex-Studio/Hearthwood/issues/${n}`, repo: "Indenex-Studio/Hearthwood", assignees, labels, status, updated_at: "2026-12-1" + (n % 9) });
 const mockBoard = {
@@ -19,7 +23,7 @@ const mockBoard = {
   cards: [card(5671, "Weapon grip and thumbs along the haft per race", "Todo", ["art"]), card(5605, "Dwarf man playable", "Todo", ["gameplay"], ["Indenex"]), card(5606, "Starter outfits and skin hidden under clothes", "In Progress", ["art", "clothing"]), card(5777, "Draft shared coordination rules", "In Progress", ["process"]), card(5500, "Fix login bug", "Done", ["bug"])],
   fetched_at: 0,
 };
-const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now() }];
+const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs (T2) go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now() }];
 const item = (id: string, kind: string, label: string, text: string, extra: object = {}) => ({ id, thread_id: "t1", kind, label, text, data: null, status: null, ref: null, created_at: Date.now(), ...extra }) as Item;
 const mockItems: Item[] = [
   item("i0", "system", "Council", "Started Claude on Claude on branch `claude/hw-t1-fix-login-bug`, profile: edit in worktree."),
@@ -368,6 +372,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
           { ...item("c0", "user", "You", "Fix the login bug and document the save system.", { created_at: Date.now() - 26 * 3_600_000 }), thread_id: "c1" },
           { ...item("c2", "tool", "mcp", "council.spawn_worker", { status: "ok", created_at: Date.now() - 26 * 3_600_000 + 40_000 }), thread_id: "c1" },
           { ...item("c3", "assistant", "Claude", "Started two workers: **Fix login bug** (Claude) and **Write save-system docs** (Codex). I'll report back when they finish.", { created_at: Date.now() - 26 * 3_600_000 + 60_000 }), thread_id: "c1" },
+          { ...item("c3a", "assistant", "Claude", "**The login fix (T1) needs you:** open it and answer its request. The docs (T2) carry on, and threads 2 and 3 don't wait for it.", { created_at: Date.now() - 26 * 3_600_000 + 80_000 }), thread_id: "c1" },
           { ...item("c4", "note", "Council", "[Council] Thread 1 \"Fix login bug\" is waiting for the user: Run the full test suite"), thread_id: "c1" },
           ...mockItems.filter(i => i.thread_id === "c1"),
           { ...item("c5", "assistant", "ChatGPT", "Agree with the split. The docs worker should also cover the autosave timer."), thread_id: "r1" },
@@ -401,7 +406,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_pr_state": return null;
       case "repo_check": return "/home/user/Hearthwood · on main";
       case "thread_running": return mockThreads.some(t => t.id === args.id && ["working", "waiting_for_you"].includes(t.status));
-      case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status) }));
+      case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status), review_of: ["t4", "t5"].includes(t.id) ? "t1" : null }));
       case "thread_get": {
         const thread = mockThreads.find(t => t.id === args.id)!;
         const ids = Array.isArray(args.messageIds) ? args.messageIds : args.messageId ? [args.messageId] : null;

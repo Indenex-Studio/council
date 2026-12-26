@@ -1057,6 +1057,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every reviewer's thread, with the worker it was started to review.
+    pub fn review_targets(&self) -> Result<std::collections::HashMap<String, String>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT id, target FROM (SELECT id, CASE WHEN json_valid(body) THEN json_extract(body, '$.review_of') END AS target FROM orchestration_tasks)
+             WHERE typeof(target) = 'text'",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Set one column on a thread. `col` comes from this module's callers only.
     fn set_thread(&self, id: &str, col: &str, v: &dyn rusqlite::ToSql) -> Result<()> {
         debug_assert!(col.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
