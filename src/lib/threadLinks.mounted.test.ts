@@ -45,7 +45,7 @@ it("finds the ways a message names threads and keeps the text whole", () => {
   expect(found("The CI runner (T323), T376's fix and T1/T2.")).toEqual([["T323", 323], ["T376", 376], ["T1", 1], ["T2", 2]]);
   expect(found("Thread 323 \"x\" waits on thread #4.")).toEqual([["Thread 323", 323], ["thread #4", 4]]);
   expect(found("mark threads 323, 376 and 387 done")).toEqual([["323", 323], ["376", 376], ["387", 387]]);
-  for (const no of ["t12", "AT12", "T12b", "T12.5", "T12-old", "hw-T12", "#T12", "threading 3", "thread 3.5", "T", "12"])
+  for (const no of ["t12", "AT12", "T12b", "T12.5", "T12-old", "hw-T12", "#T12", "threading 3", "thread 3.5", "T", "12", "https://x.y/T1", "https://x.y/?t=T1", "src/T1.rs", "docs/T1/T2"])
     expect(found(no), no).toEqual([]);
 });
 

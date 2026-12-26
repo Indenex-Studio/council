@@ -7,7 +7,7 @@ export interface ThreadTarget { id: string; title: string }
 export interface Part { text: string; number?: number }
 
 // No lookbehind: an older phone browser would refuse to load the whole script.
-const NAMED = /(^|[^\w.#-])(?:(T(\d{1,7}))(?![\w-]|\.\d)|(threads )(#?\d{1,7}(?:(?:, and |, or |, | and | or | & |\/)#?\d{1,7})*)(?![\w-]|\.\d)|(thread #?(\d{1,7}))(?![\w-]|\.\d))/gi;
+const NAMED = /(^|[^\w.#=-])(?:(T(\d{1,7}))(?![\w-]|\.\w)|(threads )(#?\d{1,7}(?:(?:, and |, or |, | and | or | & |\/)#?\d{1,7})*)(?![\w-]|\.\w)|(thread #?(\d{1,7}))(?![\w-]|\.\w))/gi;
 
 /** Split text into plain parts and parts that name a thread. Joined, they give the text back. */
 export function threadParts(text: string): Part[] {
@@ -19,6 +19,8 @@ export function threadParts(text: string): Part[] {
     at = start + label.length;
   };
   for (const m of text.matchAll(NAMED)) {
+    // After a slash only as in "T1/T2": not in an address or a path.
+    if (m[1] === "/" && !(at === m.index && parts.at(-1)?.number !== undefined)) continue;
     const start = m.index + m[1].length;
     if (m[2]) {
       if (m[2][0] === "T") add(start, m[2], m[3]);

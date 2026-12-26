@@ -70,11 +70,10 @@
       {#if deviceOf(t.worktree_path)}<span class="devtag small" title="Runs on {deviceOf(t.worktree_path)}">{deviceOf(t.worktree_path)}</span>{/if}
       <span class="dot {status?.dot}" title={status?.label}></span>
     </div>
-    <div class="row small muted">
+    <div class="row small muted meta">
       <span class="tag" class:review>{review ? "Reviewer" : "Worker"}{of ? ` of T${of}` : ""}</span>
       <span class="grow ell">{w.account_name}{openProject !== t.project_id ? ` · ${w.project_name}` : ""}</span>
-      <span>{status?.label}</span>
-      {#if !isCodexHistory(t) && !t.cloud_monitor?.passive && t.started_at && t.status !== "done"}<span>· {elapsed(t.started_at, chat.now)}</span>{/if}
+      <span>{status?.label}{#if !isCodexHistory(t) && !t.cloud_monitor?.passive && t.started_at && t.status !== "done"}{" · "}{elapsed(t.started_at, chat.now)}{/if}</span>
     </div>
     {#if t.cloud && t.backend === "codex"}
       <div class="small muted act">{cloudListDetail(t, chat.now)}</div>
@@ -115,6 +114,9 @@
   .tag.review { border-color: var(--accent); color: var(--accent); }
   .name { overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
   .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* A long state moves to its own line before it squeezes the account's name away. */
+  .meta { flex-wrap: wrap; row-gap: 2px; }
+  .meta .ell { flex: 1 0 auto; max-width: 100%; }
   .act { font-style: italic; }
   .br { color: var(--muted); font-size: 11.5px; }
   .whereto { gap: 6px; margin-bottom: 8px; }

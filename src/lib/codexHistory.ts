@@ -4,11 +4,13 @@ export function isCodexHistory(t?: Thread): boolean {
   return !!t && t.kind === "worker" && t.cloud && t.backend === "codex" && t.profile === "read_only";
 }
 
-/** History only: not a review that still waits to start or has a live stream. */
+/** History only: nothing runs or waits here any more. A review whose launch made no Codex task has
+    no history, and a working one is over only once Council has lost its stream. */
 export function isSavedHistory(t: Thread): boolean {
+  if (!isCodexHistory(t) || ["queued", "starting"].includes(t.status)) return false;
+  if (t.status !== "working") return !!t.session_id || ["idle", "done"].includes(t.status);
   const m = t.cloud_monitor;
-  return isCodexHistory(t) && !["queued", "starting"].includes(t.status) &&
-    !(t.status === "working" && m?.state === "live" && !m.passive && m.disconnected === false);
+  return !!m && (m.passive || (m.disconnected === true && m.state !== "connecting" && m.state !== "busy"));
 }
 
 export function lastCodexTurn(t: Thread): string {
