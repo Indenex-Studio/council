@@ -605,6 +605,8 @@ export interface WorkerRow {
   running: boolean;
   /** Hidden from the board and thread lists; still reachable by link. */
   archived?: boolean;
+  /** The worker this one was started to review. */
+  review_of?: string | null;
 }
 
 export type ThreadEvent = { generation?: number; project_id?: string; account_id?: string | null; thread_kind?: Thread["kind"] } & (

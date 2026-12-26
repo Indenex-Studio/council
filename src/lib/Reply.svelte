@@ -86,7 +86,7 @@
 
   <div class="body">
     {#if text}
-      <Markdown streaming={running} {text} />
+      <Markdown streaming={running} {text} {projectId} />
     {:else if running}
       <p class="muted small">{chat.activity[m.id] ? `Working: ${chat.activity[m.id]}` : "Thinking…"}</p>
     {/if}

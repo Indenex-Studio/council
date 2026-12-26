@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, type Decision } from "./api.svelte";
   import { projects } from "./projects.svelte";
+  import ThreadText from "./ThreadText.svelte";
   import VisualThumb from "./VisualThumb.svelte";
 
   let { d, canAnswer = () => true }: { d: Decision; canAnswer?: () => boolean } = $props();
@@ -17,7 +18,7 @@
 
 <div class="card decision" class:open={!d.answer}>
   <div class="small muted">{d.asked_by} asks</div>
-  <div class="q">{d.question}</div>
+  <div class="q"><ThreadText text={d.question} projectId={d.project_id} /></div>
   {#if d.concept_only}
     <div class="small">Concept approval only. Publication requires separate approval of the final visuals.</div>
   {:else if d.signoff_sha}

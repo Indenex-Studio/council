@@ -1,7 +1,10 @@
 <script lang="ts">
   import { renderMarkdown } from "./markdown";
-  let { text, streaming = false }: { text: string; streaming?: boolean } = $props();
-  const html = $derived(renderMarkdown(text, !streaming));
+  import { linkThreads, openWorker, threadsNamed } from "./threadLinks";
+  // With a project, the worker threads the text names link to them.
+  let { text, streaming = false, projectId = null }: { text: string; streaming?: boolean; projectId?: string | null } = $props();
+  const named = $derived(threadsNamed(text, projectId));
+  const html = $derived(linkThreads(renderMarkdown(text, !streaming), named));
   let root: HTMLDivElement | undefined = $state();
 
   // A Copy button on each code block (added after each render).
@@ -49,6 +52,7 @@
     const a = (e.target as HTMLElement).closest("a");
     if (!a) return;
     e.preventDefault();
+    if (a.dataset.thread && projectId) return openWorker(a.dataset.thread, projectId);
     const href = a.getAttribute("href");
     if (href && !href.startsWith("#")) {
       void navigator.clipboard?.writeText(href);
@@ -86,4 +90,5 @@
   .md :global(h1), .md :global(h2) { font-size: 1.15em; padding-bottom: 0.2em; border-bottom: 1px solid var(--border); }
   .md :global(hr) { border: 0; border-top: 1px solid var(--border); margin: 1em 0; }
   .md :global(a) { color: var(--accent); cursor: copy; }
+  .md :global(a.thread-link) { cursor: pointer; }
 </style>

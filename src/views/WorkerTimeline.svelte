@@ -20,6 +20,7 @@
   import { api, type FileChange, type Item } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import Markdown from "../lib/Markdown.svelte";
+  import ThreadText from "../lib/ThreadText.svelte";
   import DecisionCard from "../lib/DecisionCard.svelte";
   import VisualThumb from "../lib/VisualThumb.svelte";
   import RoutingDialog from "../lib/RoutingDialog.svelte";
@@ -226,6 +227,7 @@
     <header>
       <div class="row">
         <BackendMark kind={t.backend} size={20} />
+        <span class="muted" title="Thread number">T{t.number}</span>
         <h1 class="grow title">{t.title}</h1>
         {#if t.cloud}<span class="chip cloud">☁ {claudeWeb ? "Claude web" : "Codex cloud"}</span>{/if}
         <span class="status row small"><span class="dot {status?.dot}"></span>{status?.label ?? t.status}</span>
@@ -363,7 +365,7 @@
               <div class="who small muted row"><span class="grow">{i.label}</span><span class="hov"><CopyButton text={i.text} /></span></div>
               {#if !i.status?.startsWith("cloud_")}<DeliveryStatus item={i} />{/if}
               <MessageImages ids={i.data?.images} />
-              <Markdown text={i.text} />
+              <Markdown text={i.text} projectId={t.project_id} />
               {#if t.cloud && i.status && deliveryLabels[i.status]}
                 <div class="small muted">{deliveryLabels[i.status]}
                   {#if outbox[0]?.id === i.id && recovery[i.status] && t.generation !== undefined &&
@@ -374,7 +376,7 @@
               {/if}
             </div>
           {:else if i.kind === "assistant"}
-            <div class="assistant" data-item={i.id} data-seat={i.thread_id}><Markdown text={i.text} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={!timeline.canAct || parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
+            <div class="assistant" data-item={i.id} data-seat={i.thread_id}><Markdown text={i.text} projectId={t.project_id} /><div class="mact"><CopyButton text={i.text} /><button class="ghost tiny" onclick={() => park(i)} disabled={!timeline.canAct || parked[i.id]} title="Put this on the parking lot">{parked[i.id] ? "Parked" : "Park"}</button></div></div>
           {:else if i.kind === "tool"}
             <div class="tool" class:err={i.status === "error"}>
               <button class="ghost line row" onclick={() => (expanded[i.id] = !expanded[i.id])} aria-expanded={!!expanded[i.id]}>
@@ -426,19 +428,19 @@
           {:else if i.kind === "review"}
             <div class="approval card review" class:passed={i.status === "passed"} class:failed={i.status === "failed"}>
               <div class="small muted">Review by {i.label} · {i.status === "stale" ? "stale" : i.status === "passed" ? "passed" : "failed"} at <span class="mono">{String(i.data?.commit ?? "").slice(0, 8)}</span></div>
-              <Markdown text={i.text} />
+              <Markdown text={i.text} projectId={t.project_id} />
             </div>
           {:else if i.kind === "note"}
-            <div class="system small muted">{i.text.replace(/^\[Council\]\s*/, "")}</div>
+            <div class="system small muted"><ThreadText text={i.text.replace(/^\[Council\]\s*/, "")} projectId={t.project_id} /></div>
           {:else if i.kind === "error"}
-            <div class="error-box small">{i.text}</div>
+            <div class="error-box small"><ThreadText text={i.text} projectId={t.project_id} /></div>
           {:else if i.kind === "system"}
-            <div class="system small muted">{i.text}</div>
+            <div class="system small muted"><ThreadText text={i.text} projectId={t.project_id} /></div>
           {/if}
           {/if}
         {/each}
         {#if (timeline.live[id] ?? "")}
-          <div class="assistant live" data-seat={id}><Markdown streaming text={(timeline.live[id] ?? "")} /><div class="mact" inert><CopyButton text="" /><button class="ghost tiny" disabled>Park</button></div></div>
+          <div class="assistant live" data-seat={id}><Markdown streaming text={(timeline.live[id] ?? "")} projectId={t.project_id} /><div class="mact" inert><CopyButton text="" /><button class="ghost tiny" disabled>Park</button></div></div>
         {:else if t.status === "working" && !(t.cloud && t.backend === "codex")}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}
