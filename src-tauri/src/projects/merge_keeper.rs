@@ -48,6 +48,8 @@ fn table(c: &rusqlite::Connection) -> Result<()> {
 struct Book<'a> {
     st: &'a AppState,
     repo: &'a str,
+    /// The name the project has for it, which GitHub may redirect.
+    configured: &'a str,
     now: i64,
 }
 
@@ -140,7 +142,10 @@ pub(super) async fn run_at(st: &Arc<AppState>, sink: &Sink, now: i64) {
         return;
     }
     let mut done = std::collections::HashSet::new();
-    for p in st.store.projects().unwrap_or_default() {
+    let mut projects = st.store.projects().unwrap_or_default();
+    // Of several projects with one repository, one with a coordinator hears about it.
+    projects.sort_by_key(|p| !matches!(st.store.seat_thread(&p.id, "coordinator"), Ok(Some(_))));
+    for p in projects {
         let Some(repo) = p.github_repo.clone() else { continue };
         if !done.insert(repo.to_lowercase()) || !due(st, &repo, now) {
             continue;
@@ -166,7 +171,7 @@ async fn keep(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, now: i64
     let destination = Destination::resolve(st, repo).await?;
     let repo = destination.canonical();
     let base = robot::default_branch(st, repo).await?;
-    let book = Book { st, repo, now };
+    let book = Book { st, repo, configured: destination.configured(), now };
     let mut waiting = vec![];
     for (number, url, head) in robot::cleared(st, repo, &base).await? {
         if book.at(number, &head, "reported")?.is_none() {
@@ -195,7 +200,12 @@ async fn keep(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, now: i64
 async fn look(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, base: &str, robot: bool, url: &str) -> Result<bool> {
     let Some(pr) = robot::read(st, book.repo, base, url).await? else { return Ok(false) };
     let seen = book.seen(pr.number, &pr.head)?;
-    let workers: Vec<Thread> = st.store.threads(Some(&p.id))?.into_iter().filter(|t| t.kind == "worker" && t.pr_url.as_deref() == Some(url)).collect();
+    // Its worker can belong to another project with the same repository, and know that by an older name.
+    let saved = [url.to_owned(), format!("https://github.com/{}/pull/{}", book.configured, pr.number)];
+    let workers: Vec<Thread> = st.store.threads(None)?.into_iter()
+        .filter(|t| t.kind == "worker" && t.pr_url.as_ref().is_some_and(|u| saved.iter().any(|s| s.eq_ignore_ascii_case(u)))).collect();
+    let owner = workers.last().and_then(|t| st.store.project(&t.project_id).ok());
+    let p = owner.as_ref().unwrap_or(p);
     match decide(&pr, robot, seen, book.updated(pr.number)?, book.now) {
         Step::Wait => Ok(false),
         Step::Pass => Ok(true),

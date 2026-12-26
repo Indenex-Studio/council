@@ -216,3 +216,23 @@ async fn an_update_github_refuses_is_reported_and_one_it_missed_is_tried_again()
     x.at(150).await;
     assert_eq!(x.writes().len(), 2);
 }
+
+#[tokio::test]
+async fn a_worker_of_another_project_with_the_same_repository_counts() {
+    let x = demo(vec![pr(7, "FAILURE")]);
+    let mut input = project_input(&x.project);
+    input.name = "Second".into();
+    input.short = "second".into();
+    let second = x.st.store.create_project(&input).unwrap();
+    x.st.store.insert_thread(&second.id, "Coordinator", "coordinate", "claude", "a", None, "read_only", "user", "coordinator", false).unwrap();
+    let t = x.st.store.create_thread(&second.id, "Work", "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+    x.st.store.conn().execute("UPDATE threads SET status='working', pr_url='https://github.com/org/demo/pull/7' WHERE id=?1", [&t.id]).unwrap();
+    x.at(0).await;
+    x.at(130).await;
+    assert!(x.writes().is_empty());
+    x.st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+    x.at(140).await;
+    assert_eq!(x.writes(), [update(7)]);
+    let told: i64 = x.st.store.conn().query_row("SELECT count(*) FROM coordinator_notes WHERE project_id=?1", [&second.id], |r| r.get(0)).unwrap();
+    assert!(told == 1 && x.notes().is_empty(), "its own coordinator hears about it");
+}
