@@ -1010,25 +1010,30 @@ async fn failed_stage_cannot_dispatch_as_legacy_work() {
 /// Every cloud review that ended was announced as "blocked" to its coordinator.
 #[tokio::test]
 async fn a_finished_cloud_review_is_not_called_blocked() {
-    let root = tempfile::tempdir().unwrap();
-    let (st, projects, account) = host(root.path());
-    let c = seat(&st, &projects[0]);
-    st.store.set_run_status(&c.id, 0, "idle", None).unwrap();
-    for status in ["idle", "done", "failed"] {
+    // Backend, status, whether it reviews a worker, and what the coordinator is told.
+    let cases = [
+        ("codex", "idle", true, "finished its review turn. Council records the verdict"),
+        ("codex", "failed", true, "Current remote status unknown"),
+        ("claude", "failed", true, "stopped before it finished"),
+        // An investigation has no verdict that Council could record: its result needs a reader.
+        ("claude", "idle", false, "finished a turn. Check its result with read_worker"),
+    ];
+    for (backend, status, review, expected) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let (st, projects, account) = host(root.path());
+        let c = seat(&st, &projects[0]);
+        st.store.set_run_status(&c.id, 0, "idle", None).unwrap();
         let t = worker_row(&st, &projects[0], &account);
-        st.store.conn().execute("UPDATE threads SET cloud=1,profile='read_only',created_by='cloud-review' WHERE id=?", [&t.id]).unwrap();
-        if status == "done" {
-            st.store.set_turn_status(&t.id, 0, "idle", None, Some("fixture-turn")).unwrap();
-            st.store.mark_worker_done(&t.id, 0).unwrap();
-        } else {
-            st.store.set_turn_status(&t.id, 0, status, None, Some("fixture-turn")).unwrap();
-        }
+        let facts = if review { json!({"review_of":"reviewed"}) } else { json!({}) };
+        let origin = if review { "cloud-review" } else { "coordinator" };
+        st.store.conn().execute("UPDATE threads SET cloud=1,profile='read_only',backend=?2,created_by=?3 WHERE id=?1", [t.id.as_str(), backend, origin]).unwrap();
+        st.store.conn().execute("INSERT OR REPLACE INTO orchestration_tasks(id,body) VALUES(?1,?2)", [&t.id, &facts.to_string()]).unwrap();
+        st.store.set_turn_status(&t.id, 0, status, None, Some("fixture-turn")).unwrap();
+        assert!(notices::take(&st, &st.sink(), &c).is_some(), "{backend} {status} {review}");
+        let notes: String = st.store.items(&c.id, None).unwrap().into_iter().map(|i| i.text).collect();
+        assert!(notes.contains(expected), "{backend} {status} {review}: {notes}");
+        assert!(!notes.contains("blocked"), "{notes}");
     }
-    assert!(notices::take(&st, &st.sink(), &c).is_some());
-    let notes: String = st.store.items(&c.id, None).unwrap().into_iter().map(|i| i.text).collect();
-    assert_eq!(notes.matches("finished its review turn").count(), 1, "{notes}");
-    assert_eq!(notes.matches("stopped before its review ended").count(), 1, "{notes}");
-    assert!(!notes.contains("blocked"), "{notes}");
 }
 
 #[tokio::test]

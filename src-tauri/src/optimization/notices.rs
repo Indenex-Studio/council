@@ -175,6 +175,16 @@ pub(super) fn interrupted(
     Ok(())
 }
 
+/// Whether this worker was started to review another one.
+fn reviews_a_worker(tx: &rusqlite::Connection, id: &str) -> Result<bool> {
+    let body: Option<String> = tx
+        .query_row("SELECT body FROM orchestration_tasks WHERE id=?", [id], |r| r.get(0))
+        .optional()?;
+    // Unreadable facts name no review. They must not hold back every later notice.
+    let body: serde_json::Value = body.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default();
+    Ok(body["review_of"].is_string())
+}
+
 fn observation<'a>(
     t: &'a Thread,
     seq: u64,
@@ -400,11 +410,18 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<Dispatch>> {
         );
         let codex_cloud = t.cloud && t.backend == "codex";
         let action = match proposal.transition {
-            // `handoff` drives no cloud reviewer and calls each one blocked, whatever it did.
-            // Its verdict is recorded on the worker it reviewed (`projects::autopilot`).
+            // `handoff` calls each cloud read-only worker blocked, whatever it did. Council records
+            // the verdict only of one that reviews a worker (`projects::autopilot`).
             h::Transition::Blocked(h::Block::CloudReadOnly) => match status.as_str() {
-                "idle" | "done" => "finished its review turn. Council records the verdict on the reviewed worker",
-                "failed" | "usage_limit" => "stopped before its review ended. Check it with read_worker",
+                "idle" | "done" if reviews_a_worker(&tx, &t.id)? => {
+                    "finished its review turn. Council records the verdict on the reviewed worker"
+                }
+                "idle" | "done" => "finished a turn. Check its result with read_worker",
+                // The task may still run: this can be only the end of its local monitor.
+                "failed" | "usage_limit" if codex_cloud => {
+                    "reported a Codex cloud error. Current remote status unknown. Check it with read_worker"
+                }
+                "failed" | "usage_limit" => "stopped before it finished. Check it with read_worker",
                 _ => continue,
             },
             h::Transition::TurnFinished if codex_cloud => "reported a completed Codex turn. Check its result with read_worker",
