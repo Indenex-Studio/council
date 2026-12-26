@@ -239,6 +239,10 @@ fn continues(text: &str, n: i64, branch: Option<&str>) -> bool {
             let word = word.strip_suffix("'s").unwrap_or(word);
             let number = word.strip_prefix('t').or(Some(word).filter(|_| before.starts_with("thread") || before.starts_with("worker") || before == "and"))
                 .and_then(|w| w.parse::<i64>().ok());
+            // The colon of "replaces: T12".
+            if word.is_empty() && before.is_empty() && raw == ":" {
+                continue;
+            }
             if number == Some(n) || branch.as_deref() == Some(word) {
                 return true;
             }
@@ -698,7 +702,7 @@ mod tests {
         for (text, yes) in [
             ("CI (continues T32)", true), ("CI (replaces T9 and T32)", true), ("CI (replaces T9, T32)", true),
             ("Replaces threads 9 and 32.", true), ("Continues the work of the stalled worker T32: go on.", true),
-            ("This continues `council/t32-ci`.", true), ("Continues T32's branch", true),
+            ("This continues `council/t32-ci`.", true), ("Continues T32's branch", true), ("CI (replaces: T32)", true),
             ("Continues the parser. T32 stays.", false), ("Replaces the parser, T32 keeps the lexer", false),
             ("Continues T9. T32 is busy", false), ("(continues T9) T32", false), ("after T32", false), ("replaces T323", false),
             ("Don't touch `council/t32-ci`", false), ("discontinues T32", false), ("replaces 32 icons", false),
