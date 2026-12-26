@@ -58,7 +58,7 @@ fn checkout_at(t: &Thread, head: &str) -> Result<()> {
 }
 
 /// A Claude web session keeps the status `cloud_pending` while it works and after it.
-fn at_work(st: &AppState, t: &Thread) -> bool {
+pub(super) fn at_work(st: &AppState, t: &Thread) -> bool {
     t.status == "queued"
         || status::RUNNING.contains(&t.status.as_str())
         || t.status == "cloud_pending" && autopilot::web_session_active(&st.store, t).unwrap_or(true)
@@ -74,10 +74,14 @@ fn due(st: &AppState, key: String) -> bool {
     true
 }
 
-pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
+/// Council's own writes: only with handoffs on and without "Ask before changing GitHub".
+pub(super) fn allowed(st: &AppState) -> bool {
     let s = st.settings();
-    // Council's own writes: only with handoffs on and without "Ask before changing GitHub".
-    if !autopilot::enabled(st) || !s.github_enabled || s.github_confirm_writes {
+    autopilot::enabled(st) && s.github_enabled && !s.github_confirm_writes
+}
+
+pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
+    if !allowed(st) {
         return;
     }
     let mut read = 0;

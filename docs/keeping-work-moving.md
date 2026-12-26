@@ -85,6 +85,24 @@ After more than half an hour of that the user is told once. A request the servic
 that died, doesn't count as a lost connection. Nothing is sent once the user has written to it or stopped it, or when the failure is a day old. After
 any other failure it gets its waiting notes at most three times in a row, also while its process lives on.
 
+## Merging
+
+Council clears pull requests and the repository's own workflow merges them. That robot can stop short:
+GitHub drops most runs of its timer, and it gives up on checks that failed long ago. `projects/merge_keeper.rs`
+looks at each repository's cleared pull requests every five minutes and never merges one itself.
+
+- A pull request whose checks ended over 20 minutes ago gets a pass of the robot, at most one per
+  repository in half an hour, whoever started the last one.
+- Failed checks that stay for two hours, or a green pull request that stays for three, get the main branch
+  merged in by GitHub (`update-branch`, pinned to the commit that was read). That costs a full run of the checks, so only
+  two in half an hour and one per pull request in a day. A worker that is still at work keeps its branch to itself.
+- Stuck again on the new commit, or a clash with main for two hours: the coordinator is told once and that commit
+  is left alone. The table `merge_keeper` remembers this across restarts.
+- A robot whose pass hangs for an hour, that failed three times in a row or that can't be started is
+  reported too.
+
+`update-branch` makes a new commit. Where a check or proof belongs to one exact commit, it has to run again there.
+
 ## Publishing
 
 A passed review stays valid when GitHub is away while the pull request is opened. Every check runs

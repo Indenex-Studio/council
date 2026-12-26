@@ -1,0 +1,218 @@
+//! The merge robot's upkeep against a stand-in for GitHub that keeps its state in one JSON file.
+use super::*;
+use crate::projects::merge_keeper::run_at;
+use serde_json::{json, Value};
+use std::fs;
+
+const GH: &str = r##"#!/usr/bin/env python3
+import json, os, sys
+d = os.path.dirname(os.path.abspath(__file__))
+s = json.load(open(d + "/github.json"))
+a = sys.argv[1:]
+def write(line):
+    open(d + "/writes", "a").write(line + "\n")
+if a[:2] == ["pr", "list"]:
+    assert a[a.index("--search") + 1] == "label:cleared"
+    print(json.dumps(s["prs"]))
+elif a[:2] == ["pr", "view"]:
+    print(json.dumps(next(p for p in s["prs"] if p["url"] == a[2])))
+elif a[0] == "api":
+    method = a[a.index("--method") + 1]
+    if method != "GET":
+        write(method + " " + a[1] + " " + a[-1])
+        if s.get("refuse"):
+            sys.exit(s["refuse"])
+    elif a[1] == "repos/org/demo":
+        print(json.dumps({"full_name": "org/demo", "id": 1, "owner": {"login": "org"}, "default_branch": "main"}))
+    elif a[1].startswith("repos/org/demo/actions/workflows?"):
+        print(json.dumps({"workflows": s["workflows"]}))
+    elif "event=schedule" in a[1]:
+        print(json.dumps({"workflow_runs": s["runs"]}))
+    else:
+        print(json.dumps({"workflow_runs": []}))
+else:
+    sys.exit("unexpected " + " ".join(a))
+"##;
+
+const MINUTE: i64 = 60_000;
+/// 2026-12-26T12:00:00Z, when the checks of `pr` ended.
+const NOON: i64 = 1_798_286_400_000;
+
+fn pr(number: i64, conclusion: &str) -> Value {
+    json!({"number": number, "url": format!("https://github.com/org/demo/pull/{number}"), "title": "Work", "state": "OPEN", "isDraft": false,
+        "baseRefName": "main", "headRefOid": format!("{number:040}"), "labels": [{"name": "cleared"}], "mergeable": "MERGEABLE",
+        "statusCheckRollup": [{"__typename": "CheckRun", "workflowName": "Build", "name": "Build and test", "status": "COMPLETED", "conclusion": conclusion,
+            "startedAt": "2026-12-26T11:00:00Z", "completedAt": "2026-12-26T12:00:00Z"}]})
+}
+
+struct Demo {
+    d: tempfile::TempDir,
+    st: Arc<AppState>,
+    sink: Sink,
+    project: Project,
+    github: Value,
+}
+
+fn demo(prs: Vec<Value>) -> Demo {
+    let (d, st, sink, project) = web_fixture();
+    fs::write(d.path().join("fake"), GH).unwrap();
+    {
+        let mut s = st.settings.write().unwrap();
+        s.github_confirm_writes = false;
+        s.autonomous_handoffs = true;
+    }
+    if st.store.seat_thread(&project.id, "coordinator").unwrap().is_none() {
+        st.store.insert_thread(&project.id, "Coordinator", "coordinate", "claude", "a", None, "read_only", "user", "coordinator", false).unwrap();
+    }
+    let github = json!({"prs": prs, "runs": [], "workflows": [{"id": 5, "state": "active", "path": ".github/workflows/auto-merge.yml"}]});
+    Demo { d, st, sink, project, github }
+}
+
+impl Demo {
+    async fn at(&self, minutes: i64) {
+        fs::write(self.d.path().join("github.json"), self.github.to_string()).unwrap();
+        run_at(&self.st, &self.sink, NOON + minutes * MINUTE).await;
+    }
+
+    fn writes(&self) -> Vec<String> {
+        fs::read_to_string(self.d.path().join("writes")).unwrap_or_default().lines().map(String::from).collect()
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let c = self.st.store.conn();
+        let mut q = c.prepare("SELECT text FROM coordinator_notes WHERE project_id=?1 ORDER BY rowid").unwrap();
+        let found = q.query_map([&self.project.id], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        found
+    }
+}
+
+const PASS: &str = "POST repos/org/demo/actions/workflows/5/dispatches ref=main";
+
+fn update(number: i64) -> String {
+    format!("PUT repos/org/demo/pulls/{number}/update-branch expected_head_sha={number:040}")
+}
+
+#[tokio::test]
+async fn a_stuck_pull_request_gets_passes_then_main_then_one_report() {
+    let mut x = demo(vec![pr(7, "FAILURE")]);
+    x.at(0).await;
+    assert!(x.writes().is_empty());
+    x.at(20).await;
+    assert_eq!(x.writes(), [PASS]);
+    x.at(40).await;
+    assert_eq!(x.writes().len(), 1, "one pass in half an hour");
+    x.at(50).await;
+    assert_eq!(x.writes(), [PASS, PASS]);
+    x.at(120).await;
+    assert_eq!(x.writes()[2..], [update(7)]);
+    assert!(x.notes()[0].contains("merge main into") && x.notes()[0].contains("Build and test"), "{:?}", x.notes());
+    // The new commit fails the same way.
+    x.github["prs"][0]["headRefOid"] = json!("b".repeat(40));
+    x.at(130).await;
+    x.at(400).await;
+    assert!(x.notes().len() == 2 && x.notes()[1].contains("also after the main branch was merged in"), "{:?}", x.notes());
+    let writes = x.writes().len();
+    // A restart changes nothing: this commit is settled.
+    x.st.claude_polls.lock().unwrap().clear();
+    x.at(3000).await;
+    assert_eq!((x.writes().len(), x.notes().len()), (writes, 2));
+}
+
+#[tokio::test]
+async fn pull_requests_that_dont_wait_for_the_robot_are_left_alone() {
+    let with = |key: &str, value: Value| { let mut p = pr(7, "FAILURE"); p[key] = value; p };
+    let running = json!([{"__typename": "CheckRun", "workflowName": "Build", "name": "Build and test", "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-12-26T11:00:00Z"}]);
+    for p in [
+        with("labels", json!([{"name": "cleared"}, {"name": "hold"}])), with("labels", json!([])), with("title", json!("DO NOT MERGE: work")),
+        with("isDraft", json!(true)), with("baseRefName", json!("feature")), with("state", json!("MERGED")), with("statusCheckRollup", running),
+    ] {
+        let x = demo(vec![p.clone()]);
+        for m in [0, 30, 200, 400] {
+            x.at(m).await;
+        }
+        assert!(x.writes().is_empty() && x.notes().is_empty(), "{p}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_written_when_council_has_to_ask_first() {
+    let turn: [fn(&mut crate::settings::Settings); 3] = [|s| s.github_confirm_writes = true, |s| s.autonomous_handoffs = false, |s| s.github_enabled = false];
+    for change in turn {
+        let x = demo(vec![pr(7, "FAILURE")]);
+        change(&mut x.st.settings.write().unwrap());
+        for m in [0, 30, 200] {
+            x.at(m).await;
+        }
+        assert!(x.writes().is_empty() && x.notes().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn only_two_pull_requests_get_main_at_a_time() {
+    let x = demo((1..=5).map(|n| pr(n, "FAILURE")).collect());
+    x.at(0).await;
+    x.at(130).await;
+    assert_eq!(x.writes(), [update(1), update(2)]);
+    x.at(165).await;
+    assert_eq!(x.writes()[2..], [update(3), update(4)]);
+}
+
+#[tokio::test]
+async fn a_working_worker_keeps_its_branch_to_itself() {
+    let x = demo(vec![pr(7, "FAILURE")]);
+    let t = x.st.store.create_thread(&x.project.id, "Work", "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+    x.st.store.conn().execute("UPDATE threads SET status='working', pr_url='https://github.com/org/demo/pull/7' WHERE id=?1", [&t.id]).unwrap();
+    x.at(0).await;
+    x.at(130).await;
+    assert!(x.writes().is_empty());
+    x.st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+    x.at(140).await;
+    assert_eq!(x.writes(), [update(7)]);
+}
+
+#[tokio::test]
+async fn a_robot_that_is_running_or_missing_or_broken() {
+    // Its own pass a moment ago.
+    let mut x = demo(vec![pr(7, "SUCCESS")]);
+    let run = |id: i64, at: &str, status: &str, conclusion: &str| json!({"id": id, "created_at": at, "status": status, "conclusion": conclusion, "html_url": format!("run-{id}")});
+    x.at(0).await;
+    x.github["runs"] = json!([run(1, "2026-12-26T12:15:00Z", "completed", "success")]);
+    x.at(30).await;
+    assert!(x.writes().is_empty());
+    // One that no runner takes is said once, and no other is started.
+    x.github["runs"] = json!([run(2, "2026-12-26T12:40:00Z", "queued", "")]);
+    x.at(60).await;
+    assert!(x.notes().is_empty());
+    x.at(110).await;
+    x.at(120).await;
+    assert!(x.writes().is_empty() && x.notes().len() == 1 && x.notes()[0].contains("run-2"), "{:?}", x.notes());
+    // Failing ones are said once, and it is still tried.
+    x.github["runs"] = json!([run(5, "2026-12-26T12:50:00Z", "completed", "failure"), run(4, "2026-12-26T12:45:00Z", "completed", "failure"), run(3, "2026-12-26T12:44:00Z", "completed", "failure")]);
+    x.at(130).await;
+    x.at(165).await;
+    assert_eq!((x.writes(), x.notes().len()), (vec![PASS.to_owned(), PASS.to_owned()], 2));
+
+    // No active robot: the coordinator is told that nothing merges it.
+    let mut x = demo(vec![pr(7, "SUCCESS")]);
+    x.github["workflows"][0]["state"] = json!("disabled_manually");
+    x.at(0).await;
+    x.at(60).await;
+    x.at(180).await;
+    x.at(190).await;
+    assert!(x.writes().is_empty() && x.notes().len() == 1 && x.notes()[0].contains("no active auto-merge workflow"), "{:?}", x.notes());
+}
+
+#[tokio::test]
+async fn an_update_github_refuses_is_reported_and_one_it_missed_is_tried_again() {
+    let mut x = demo(vec![pr(7, "FAILURE")]);
+    x.at(0).await;
+    x.github["refuse"] = json!("HTTP 503");
+    x.at(130).await;
+    assert!(x.notes().is_empty());
+    x.github["refuse"] = json!("merge conflict between base and head (HTTP 422)");
+    x.at(140).await;
+    assert_eq!(x.writes(), [update(7), update(7)]);
+    assert!(x.notes().len() == 1 && x.notes()[0].contains("merge conflict"), "{:?}", x.notes());
+    x.at(150).await;
+    assert_eq!(x.writes().len(), 2);
+}
