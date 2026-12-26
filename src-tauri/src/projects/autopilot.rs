@@ -625,6 +625,29 @@ pub(super) fn head_read(store: &Store, thread: &str) -> Result<Option<String>> {
         .optional()?.flatten())
 }
 
+/// The files a web worker's branch changed at `head`, once GitHub listed them.
+pub(super) fn files_at(store: &Store, thread: &str, head: &str) -> Result<Option<Vec<String>>> {
+    let c = store.conn();
+    init(&c)?;
+    let list: Option<String> = c.query_row(
+        "SELECT detail FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action='files' AND completed=1",
+        params![thread, head], |r| r.get(0)).optional()?;
+    Ok(list.map(|l| serde_json::from_str(&l)).transpose()?)
+}
+
+pub(super) fn record_files(store: &Store, thread: &str, head: &str, files: &std::collections::BTreeSet<String>) -> Result<()> {
+    store.conn().execute(
+        "INSERT OR REPLACE INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'files',?3,?4,1)",
+        params![thread, head, serde_json::to_string(files)?, now_ms()])?;
+    Ok(())
+}
+
+/// [`files_at`] the head that was read last. None when nothing was pushed, or not known.
+pub(crate) fn changed_files(store: &Store, thread: &str) -> Result<Option<Vec<String>>> {
+    let Some(head) = head_read(store, thread)? else { return Ok(None) };
+    files_at(store, thread, &head)
+}
+
 /// When Council last decided that this web session head is over: it went quiet, or its review began.
 fn judged_at(store: &Store, thread: &str, head: &str) -> Result<Option<i64>> {
     Ok(store.conn().query_row(
@@ -679,8 +702,8 @@ pub(super) fn last_message(store: &Store, thread: &str) -> Result<Option<i64>> {
 /// its launch, last push or last message. Time while Council was closed or GitHub couldn't be read
 /// is not silence. A new push or a message to it counts as work again.
 ///
-/// Only the first of these proves an end. A session that merely went silent keeps its files
-/// (`dispatch::Reservation::Quiet`).
+/// Only the first of these proves an end. A session that merely went silent keeps the files it is
+/// known to write for a day (`dispatch::Reservation::Quiet`).
 pub(crate) fn web_session_active(store: &Store, t: &Thread) -> Result<bool> {
     if super::web_turns::finished(store, t)? {
         return Ok(false);
@@ -787,11 +810,13 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
 }
 
 /// A web session that went silent, or was handed to the user, without marking its finish no longer
-/// takes a slot, but nobody else may write its files. Nothing else would ever clear that, so say
-/// it once per message to the session and head. A quiet push under review clears it by itself;
+/// takes a slot, but for a day nobody else gets its files. Say it once per message to the session and head. A quiet push under review clears it by itself;
 /// one that can't be `reviewable` never gets there.
 fn report_kept_files(st: &AppState, sink: &Sink, t: &Thread, head: Option<&str>, reviewable: bool) -> Result<()> {
     if t.profile == "read_only" || super::web_turns::finished(&st.store, t)? || web_session_active(&st.store, t)? {
+        return Ok(());
+    }
+    if !crate::orchestration::dispatch::keeps_files(&st.store, t)? {
         return Ok(());
     }
     let sha = head.unwrap_or_default();
@@ -802,7 +827,7 @@ fn report_kept_files(st: &AppState, sink: &Sink, t: &Thread, head: Option<&str>,
     }
     let (_, turn) = super::web_turns::latest(&st.store, &t.id)?;
     let text = format!(
-        "Thread {} \"{}\" has shown nothing new for a while and never confirmed that it finished. It no longer takes a worker slot, but Council keeps its files reserved, so work on the same files waits until its coordinator sends it on, gives it a fresh session (restart_worker) or marks it done (mark_worker_done).",
+        "Thread {} \"{}\" has shown nothing new for a while and never confirmed that it finished. It no longer takes a worker slot, but Council keeps its files reserved for a day after its last sign, so work on the same files waits until then, or until its coordinator sends it on, gives it a fresh session (restart_worker) or marks it done (mark_worker_done).",
         t.number, t.title,
     );
     if report_once(st, sink, t, sha, &format!("files-kept:{turn}"), &text)? {

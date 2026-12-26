@@ -193,6 +193,11 @@ fn last_event(store: &Store, t: &Thread) -> Result<i64> {
         .into_iter().flatten().max().unwrap_or(0))
 }
 
+/// How long the session has shown nothing and was sent nothing, as far as Council knows.
+pub(crate) fn silence(store: &Store, t: &Thread) -> Result<i64> {
+    Ok(now_ms() - last_event(store, t)?)
+}
+
 /// Council stopped waiting for this session, and nothing has happened with it since. It takes no
 /// slot and no files: all it could still write is its own branch.
 pub(crate) fn given_up(store: &Store, t: &Thread) -> Result<bool> {

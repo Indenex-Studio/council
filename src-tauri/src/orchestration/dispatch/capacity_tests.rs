@@ -87,6 +87,25 @@ impl World {
         self.read(t, Some(sha), 0);
     }
 
+    /// Everything recorded about this session happened `by` earlier.
+    fn ages(&self, t: &Thread, by: i64) {
+        let c = self.st.store.conn();
+        c.execute("UPDATE threads SET started_at=started_at-?2 WHERE id=?1", params![t.id, by]).unwrap();
+        c.execute("UPDATE thread_items SET created_at=created_at-?2 WHERE thread_id=?1", params![t.id, by]).unwrap();
+        c.execute("UPDATE autopilot_actions SET created_at=created_at-?2 WHERE thread_id=?1 AND action<>'read'", params![t.id, by]).unwrap();
+    }
+
+    fn declares(&self, t: &Thread, facts: Value) {
+        self.st.store.conn().execute("UPDATE orchestration_tasks SET body=?2 WHERE id=?1", params![t.id, facts.to_string()]).unwrap();
+    }
+
+    /// What GitHub listed as changed on the branch at `sha`.
+    fn changed(&self, t: &Thread, sha: &str, files: &[&str]) {
+        self.action(t, sha, "files", 0);
+        self.st.store.conn().execute("UPDATE autopilot_actions SET detail=?3 WHERE thread_id=?1 AND sha=?2 AND action='files'",
+            params![t.id, sha, json!(files).to_string()]).unwrap();
+    }
+
     fn read(&self, t: &Thread, sha: Option<&str>, ago: i64) {
         self.action(t, "", "read", ago);
         self.st.store.conn().execute("UPDATE autopilot_actions SET detail=?2 WHERE thread_id=?1 AND action='read'", params![t.id, sha]).unwrap();
@@ -318,11 +337,11 @@ fn unknown_web_sessions_keep_slots_and_files() {
 }
 
 /// Hours of silence, a quiet push or an escalation free the slot for other work (PR 87), but they
-/// never prove an end: the files stay with the session until someone confirms it.
+/// never prove an end: for a day the files stay with the session.
 #[test]
 fn silent_web_sessions_keep_only_their_files() {
     let silent: [(&str, fn(&World, &Thread)); 5] = [
-        ("silent for days with the branch read just now", |w, t| w.read(t, None, 0)),
+        ("silent for hours with the branch read just now", |w, t| w.read(t, None, 0)),
         ("silent for hours after a push", |w, t| w.push(t, "x", None, 9 * HOUR)),
         ("silent for hours after a cut-off send", |w, t| {
             w.send(t, "sending", 9 * HOUR);
@@ -340,13 +359,87 @@ fn silent_web_sessions_keep_only_their_files() {
     ];
     for (what, change) in silent {
         let w = world(1);
-        let t = w.web("src/a", 72 * HOUR);
+        let t = w.web("src/a", 12 * HOUR);
         change(&w, &t);
         w.files_only(&t, what);
+        // A day after its last sign it holds nothing, whether or not it ever finished.
+        w.ages(&t, 24 * HOUR);
+        assert_eq!(w.hold(&w.next("src/a")), None, "{what}");
         // A message to it is work again.
         w.send(&t, "sent", 0);
         w.reserved(&t, &w.next("src/a"), what);
     }
+}
+
+/// Dec 26 2026: 0 of 3 slots in use, and T438, which declared no files, kept four queued workers
+/// waiting for days. It had pushed three files, then got messages without a number.
+#[test]
+fn silent_work_never_holds_the_whole_project() {
+    for (passed, declared) in [(None, json!({})), (Some(true), json!({})), (Some(false), json!({})), (None, json!({"files": ["."]}))] {
+        let w = world(3);
+        let t = w.web("-", 6 * HOUR);
+        w.declares(&t, declared);
+        w.message(&t, "sent", 6 * HOUR - MIN);
+        w.push(&t, "x", Some(0), 5 * HOUR);
+        if let Some(p) = passed { w.verdict(&t, "x", p); }
+        let (same, other, folder) = (w.next("pilot/rust_cases.py"), w.next("scripts/proof.py"), w.next("pilot"));
+        let whole = w.next("-");
+        w.declares(&whole, json!({"risk": "routine"}));
+        // Not listed yet: nothing says what it wrote.
+        for n in [&same, &other, &folder, &whole] {
+            assert_eq!(w.hold(n), None, "{passed:?}");
+        }
+        w.changed(&t, "x", &["pilot/rust_cases.py", "pilot/evidence/rust.json"]);
+        assert_eq!(w.hold(&same).as_deref(), Some("file_conflict"));
+        assert_eq!(w.hold(&folder).as_deref(), Some("file_conflict"));
+        assert_eq!(w.block(&same)["capacity"]["owner_state"], "files_only");
+        // Unrelated work goes on, and so does work that can't say what it writes.
+        assert_eq!((w.hold(&other), w.hold(&whole)), (None, None));
+        w.ages(&t, 24 * HOUR);
+        assert_eq!((w.hold(&same), w.hold(&folder)), (None, None), "{passed:?}");
+        // While it works, it holds the project again: nobody knows what it writes next.
+        w.send(&t, "sent", 0);
+        for n in [&same, &other, &whole] {
+            assert_eq!(w.hold(n).as_deref(), Some("file_conflict"));
+        }
+    }
+}
+
+/// What the branch really changed counts, not what was declared, and only at the newest head.
+#[test]
+fn silent_work_holds_what_its_branch_changed() {
+    let w = world(3);
+    let t = w.web("src", 9 * HOUR);
+    w.push(&t, "x", None, 8 * HOUR);
+    let (a, b) = (w.next("src/a.rs"), w.next("src/b.rs"));
+    let held = || (w.hold(&a).is_some(), w.hold(&b).is_some());
+    assert_eq!(held(), (true, true), "not listed: what it declared");
+    w.changed(&t, "x", &["src/a.rs"]);
+    assert_eq!(held(), (true, false));
+    w.push(&t, "y", None, 7 * HOUR);
+    assert_eq!(held(), (true, true), "a newer head that is not listed yet");
+    w.changed(&t, "y", &["src/b.rs"]);
+    assert_eq!(held(), (false, true));
+}
+
+/// Work that Council can take for running keeps everything it reserved, and the conflict says
+/// which side left its files out.
+#[test]
+fn running_work_keeps_the_project_and_the_conflict_says_why() {
+    let w = world(3);
+    let t = w.web("-", HOUR);
+    w.declares(&t, json!({}));
+    w.push(&t, "x", None, HOUR / 2);
+    w.changed(&t, "x", &["src/a.rs"]);
+    let next = w.next("docs");
+    let b = w.block(&next);
+    assert_eq!((&b["reason"], &b["capacity"]["owner_state"]), (&json!("file_conflict"), &json!("uncertain")));
+    assert!(b["capacity"]["action"].as_str().unwrap().contains("reserves the whole project"), "{b}");
+    w.declares(&t, json!({"files": ["src"]}));
+    assert_eq!(w.hold(&next), None);
+    w.declares(&next, json!({"risk": "routine"}));
+    let b = w.block(&next);
+    assert!(b["capacity"]["action"].as_str().unwrap().contains("This worker declared no files"), "{b}");
 }
 
 /// When every slot is genuinely reserved the block says so, without anything private in it.
@@ -532,6 +625,12 @@ fn a_lost_codex_turn_keeps_only_its_files_after_a_while() {
         assert_eq!(w.hold(&w.next("elsewhere")).as_deref(), Some("parallel_limit"));
         w.st.store.conn().execute("UPDATE thread_items SET created_at=?2 WHERE id=?1", params![item.id, w.now - 46 * MIN]).unwrap();
         w.files_only(&t, profile);
+        // Nothing for a day: it holds no files either, however the monitor was restored.
+        w.st.store.conn().execute("UPDATE thread_items SET created_at=?2 WHERE id=?1", params![item.id, w.now - 25 * HOUR]).unwrap();
+        lost(&w, &t, 24 * HOUR, 25 * HOUR, "unknown");
+        w.files_only(&t, profile);
+        lost(&w, &t, 25 * HOUR, 26 * HOUR, "unknown");
+        assert_eq!(w.hold(&w.next("src/a/b")), None);
     }
     // A live stream that is only silent still counts: Council will see it end.
     let w = world(1);

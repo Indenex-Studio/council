@@ -56,6 +56,25 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
 
 The user is never sent to claude.ai to look for a session.
 
+## Files of silent work
+
+A writer reserves the files it declared, or the whole project when it declared none, while Council can
+take it for running. Cloud work that went silent (a web session without a finish line, a Codex turn
+whose stream was lost, a launch that was never confirmed) gives up its slot and then holds less
+(`dispatch::quiet`):
+
+- Only the files its branch changed at the head that was read last, or else the ones it declared.
+  Declaring none no longer holds the project.
+- Nothing against a writer that declared no files itself, because nothing says that both touch the same one.
+- Nothing at all a day after its last sign, message or push.
+
+Each cloud worker writes only its own branch, so letting go too early costs a merge conflict, never
+work. A message to the worker makes it count as running again. Whether it finished stays open: its
+review, its dependents and an unconfirmed launch's entry for the owner don't change.
+
+Coordinators are asked to give every writer its `files`. `spawn_worker` says so when they are missing,
+and a `file_conflict` names the side that declared none.
+
 ## Usage limits
 
 A limit ends at its reset, without waiting for a new reading. One without a date holds for an hour.

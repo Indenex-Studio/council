@@ -175,6 +175,9 @@ elif a[0]=='api':
             print((root/'report').read_text())
             sys.exit(0)
     if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))
+    # The files a branch changed, one per line in "files".
+    elif '/compare/' in a[1] and a[-1].startswith('.files[]'):
+        print((root/'files').read_text() if (root/'files').exists() else '')
     elif '/compare/' in a[1] and (root/'branches').is_dir(): print('ahead' if '.status' in a else 1)
     elif '/compare/' in a[1]: print((root/'comparison').read_text())
     elif '/commits/' in a[1] and (root/'messages'/a[1].split('/')[-1]).exists():
