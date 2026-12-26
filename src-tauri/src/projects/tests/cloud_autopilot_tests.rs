@@ -897,6 +897,10 @@ async fn a_message_restarts_the_wait_of_a_quiet_push_under_review() {
     autopilot::advance(&st, &sink, &t.id).await;
     assert_eq!(st.store.thread(&t.id).unwrap().status, "cloud_pending", "{:?}", autopilot::history(&st, &t.id));
     // Asked for its finish line meanwhile, which restarts the wait once more.
+    // The pass after the verdict may be the one that asks, and still be sending it.
+    eventually("the question to arrive", || {
+        autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action == "ask-finish" && c.completed)
+    }).await;
     minutes_pass(&st, &t, 70);
     autopilot::advance(&st, &sink, &t.id).await;
     eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
