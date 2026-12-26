@@ -173,7 +173,8 @@ Find boards).
   its older open pull requests, a few at a time, where the review still covers the latest commit, and tells the
   coordinator once what the others lack. It leaves alone those labelled `hold` or `do-not-merge`, those somebody put
   back to draft, those of archived workers, and those whose worker was asked for more after the review. If you take
-  the label off a commit that Council cleared, it stays off that commit; to keep any other pull request from being
+  the label off a commit that Council cleared, it stays off that commit and the coordinator is told once, so that a
+  hold that has ended isn't forgotten; to keep any other pull request from being
   cleared, label it `hold`.
 * **Merge robot**: with the same two settings, Council looks after the workflow in your repository that merges
   cleared pull requests (`.github/workflows/auto-merge.yml` or `automerge.yml`). When a cleared pull request sits

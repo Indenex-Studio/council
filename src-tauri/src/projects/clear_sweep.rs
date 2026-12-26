@@ -120,6 +120,16 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     let head = pr.head.as_str();
     // Settled for this commit only: one pushed later still needs its own review.
     if autopilot::settled(st, &t.id, head) {
+        // Somebody took the label off. That may have been a hold that has since ended, and nobody
+        // else would notice that the pull request waits for good.
+        let gone = !pr.labelled && !pr.held && !pr.draft && !autopilot::turned_down(st, &t.id, head) && !crate::orchestration::archive::is_archived(&st.store.conn(), &t.id);
+        if gone {
+            let text = format!(
+                "Somebody took `cleared` off {url} of thread {} \"{}\" after Council had cleared its commit {head}, so GitHub doesn't merge it. Council doesn't put it back by itself. Check the pull request's comments for the reason. Once nothing holds it back any more, call open_pr for that thread: that clears it again without a new review.",
+                t.number, t.title,
+            );
+            autopilot::report_once(st, sink, &t, head, "label-taken-off", &text)?;
+        }
         return Ok(false);
     }
     // Looked at again later: a repository can start to use the label, and a hold can end.

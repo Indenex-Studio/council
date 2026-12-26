@@ -1724,11 +1724,16 @@ async fn an_old_pull_request_is_cleared_once_while_its_review_covers_its_head() 
     assert!(cleared(root) && root.join("readied").exists(), "{:?}", st.store.items(&t.id, None).unwrap());
     assert_eq!(label_writes(root), [format!("POST {sha}")]);
     assert!(said(&st, &t, "its earlier review still covers"));
-    // Somebody takes it off: it stays off, also after a restart.
+    // Somebody takes it off: it stays off, also after a restart, and that is said once.
+    assert!(!said(&st, &t, "Somebody took `cleared` off"));
     fs::remove_file(root.join("labels")).unwrap();
-    st.claude_polls.lock().unwrap().clear();
-    clear_sweep::run(&st, &sink).await;
+    for _ in 0..2 {
+        st.claude_polls.lock().unwrap().clear();
+        clear_sweep::run(&st, &sink).await;
+    }
     assert!(!cleared(root));
+    let told = st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains("Somebody took `cleared` off")).count();
+    assert_eq!(told, 1);
     // That holds for this commit only. A later one was never reviewed, which is said once.
     assert!(!said(&st, &t, "is open without `cleared`"));
     let new = "b".repeat(40);
