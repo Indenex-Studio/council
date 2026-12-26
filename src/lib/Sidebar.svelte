@@ -3,7 +3,8 @@
   import AccountStrip from "./AccountStrip.svelte";
   import { chat } from "./chat.svelte";
   import { projects, workerStatus, cloudListDetail } from "./projects.svelte";
-  import { groupThreads } from "./threadGroups";
+  import { groupThreads, titleIn } from "./threadGroups";
+  import { isReviewer, reviewTitle } from "./reviewers";
   import type { Thread } from "./api.svelte";
 
   const openProject = $derived(app.view.kind === "project" ? app.view.id : app.view.kind === "thread" ? app.view.projectId : null);
@@ -121,10 +122,11 @@
         {#snippet thr(t: Thread, inner: boolean, prefix = "")}
           {@const status = workerStatus(t, chat.now)}
           {@const codexCloud = t.cloud && t.backend === "codex"}
-          {@const summary = `${t.title}: ${status?.label}` + (codexCloud ? " · " + cloudListDetail(t, chat.now) : "")}
+          {@const review = isReviewer(t)}
+          {@const summary = `T${t.number} ${t.title}: ${status?.label}` + (codexCloud ? " · " + cloudListDetail(t, chat.now) : "")}
           <button class="thr" class:inner aria-current={app.view.kind === "thread" && app.view.id === t.id ? "page" : undefined} class:active={app.view.kind === "thread" && app.view.id === t.id} onclick={() => (app.view = { kind: "thread", id: t.id, projectId: p.id })} title={summary} aria-label={codexCloud ? summary : undefined}>
-            <span class="dot {status?.dot}"></span><span class="t grow">{prefix && t.title.toLowerCase().startsWith(prefix.toLowerCase() + " ") ? t.title.slice(prefix.length + 1) : t.title}</span>
-            <span class="status {status?.dot}">{status?.label ?? t.status}</span>
+            <span class="dot {status?.dot}"></span><span class="num">T{t.number}</span><span class="t">{review ? reviewTitle(t.title) : titleIn(t.title, prefix)}</span>
+            <span class="status {status?.dot}">{review ? "Review · " : ""}{status?.label ?? t.status}</span>
           </button>
         {/snippet}
         {#each groups.active as t (t.id)}{@render thr(t, false)}{/each}
@@ -232,6 +234,12 @@
   .threads button, .menu button { width: 100%; }
   .threads button.active { box-shadow: inset 3px 0 var(--accent); }
   .thr.inner { padding-left: 18px; }
+  /* The title gets the full width and a second line, so long names stay tellable apart; the state goes below. */
+  .thr { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 0 6px; padding-block: 4px; }
+  .thr .dot { align-self: start; margin-top: 7px; }
+  .thr .num { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .thr .t { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; line-height: 1.3; }
+  .thr .status { grid-column: 2 / -1; max-width: none; text-align: left; }
   .dot { width: 6px; height: 6px; }
   .status, .count { font-size: 11px; color: var(--muted); flex: none; }
   .status { max-width: 50%; overflow-wrap: anywhere; text-align: right; font-weight: 500; }

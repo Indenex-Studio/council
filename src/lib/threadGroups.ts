@@ -1,6 +1,7 @@
 // Sidebar: threads that need you or are working stay on top; the rest fold into groups (reviews,
 // titles that start the same way, everything else).
 import type { Thread } from "./api.svelte";
+import { isSavedHistory } from "./codexHistory";
 
 export interface ThreadGroup {
   key: string;
@@ -8,8 +9,8 @@ export interface ThreadGroup {
   threads: Thread[];
 }
 
-const ACTIVE = ["waiting_for_you", "failed", "usage_limit", "queued", "starting", "working"];
-const RANK: Record<string, number> = { waiting_for_you: 0, failed: 1, usage_limit: 2, working: 3, starting: 4, queued: 5 };
+const ACTIVE = ["waiting_for_you", "failed", "usage_limit", "queued", "starting", "working", "cloud_pending"];
+const RANK: Record<string, number> = { waiting_for_you: 0, failed: 1, usage_limit: 2, working: 3, starting: 4, cloud_pending: 4, queued: 5 };
 
 const words = (t: string) => t.trim().split(/\s+/);
 function commonPrefix(titles: string[]): string {
@@ -20,12 +21,21 @@ function commonPrefix(titles: string[]): string {
     if (!w || ws.some((x) => x[i]?.toLowerCase() !== w.toLowerCase()) || out.length >= 3) break;
     out.push(w);
   }
-  return out.join(" ");
+  return out.join(" ").replace(/[\s·:–—-]+$/, "");
+}
+
+/** A thread's title inside its group, without the start the group's label already says. */
+export function titleIn(title: string, label: string): string {
+  if (!label || !title.toLowerCase().startsWith(label.toLowerCase())) return title;
+  const rest = title.slice(label.length);
+  return (/^[\s·:–—-]/.test(rest) && rest.replace(/^[\s·:–—-]+/, "")) || title;
 }
 
 export function groupThreads(list: Thread[]): { active: Thread[]; groups: ThreadGroup[] } {
-  const active = list.filter((t) => ACTIVE.includes(t.status)).sort((a, b) => (RANK[a.status] ?? 9) - (RANK[b.status] ?? 9));
-  const rest = list.filter((t) => !ACTIVE.includes(t.status));
+  // A cloud review that lost its connection keeps its last status, but nothing is happening in it.
+  const isActive = (t: Thread) => ACTIVE.includes(t.status) && !isSavedHistory(t);
+  const active = list.filter(isActive).sort((a, b) => (RANK[a.status] ?? 9) - (RANK[b.status] ?? 9));
+  const rest = list.filter((t) => !isActive(t));
   const groups: ThreadGroup[] = [];
   const reviews = rest.filter((t) => t.profile === "read_only" || t.kind === "reviewer");
   const work = rest.filter((t) => !reviews.includes(t));

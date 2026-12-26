@@ -449,6 +449,7 @@ mod tests {
         let elsewhere = task(&store, &other.id, &a, "Elsewhere", "edit_in_worktree");
         facts(&store, &next, json!({"dependencies":[base]}));
         facts(&store, &review, json!({"review_of":base,"task_kind":"review"}));
+        assert_eq!(store.review_targets().unwrap(), HashMap::from([(review.clone(), base.clone())]), "the thread lists tag reviewers by this");
         status(&store, &base, "idle");
         status(&store, &next, "queued");
         status(&store, &free, "queued");

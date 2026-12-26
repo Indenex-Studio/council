@@ -129,6 +129,10 @@ beforeAll(async () => {
   await projects.loadWorkers();
   lists.push(mount(Sidebar, { target: root }), mount(WorkersPane, { target: root }));
   flushSync();
+  // Saved reviews fold away in both lists until they're asked for.
+  expect(buttons(".wrow")).toHaveLength(8);
+  buttons(".fin")[0].click();
+  flushSync();
   expect(buttons(".wrow")).toHaveLength(11);
   expect(buttons(".thr")).toHaveLength(8);
   buttons(".grp").find(b => text(b).includes("Reviews & research"))!.click();
