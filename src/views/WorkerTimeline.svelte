@@ -284,7 +284,7 @@
             <button disabled={!timeline.canAct} onclick={() => timeline.mutate(() => api.openClaudeCloud(t.session_id!))}>Read replies or stop on Claude ↗</button>
             <button disabled={!timeline.canAct || busy} onclick={() => timeline.mutate(() => api.threadResume(id, null))}>Check GitHub delivery</button>
           {:else}
-            <span class="small muted">No verified session. Check claude.ai/code before starting another worker.</span>
+            <span class="small muted">No confirmed session. Mark this done and start a new worker.</span>
           {/if}
         {:else if busy}
           {#if !cloud?.passive}

@@ -107,9 +107,7 @@ const CLAUDE_QUIET_MS: i64 = 45 * 60_000;
 const CLAUDE_QUIET_MARKED_MS: i64 = 60 * 60_000;
 /// Council asks such a session once per head whether it is finished, this long after its last push.
 const CLAUDE_ASK_FINISH_MS: i64 = 20 * 60_000;
-const ASK_FINISH: &str = "Council sees no finish line on your last pushed commit, so its review hasn't started. If you have finished everything you were asked, push that line now. If you are still working, carry on and add it when you finish.";
-/// A Claude cloud worker that pushes nothing new this long after a correction request is escalated.
-const CLAUDE_CORRECTION_WAIT_MS: i64 = 3 * 60 * 60_000;
+pub(super) const ASK_FINISH: &str = "Council sees no finish line on your last pushed commit, so its review hasn't started. If you have finished everything you were asked, push that line now. If you are still working, carry on and add it when you finish.";
 /// A Claude cloud worker whose branch shows nothing new this long after its launch, last push or last
 /// message no longer counts as working.
 const CLAUDE_SILENT_MS: i64 = 3 * 60 * 60_000;
@@ -126,7 +124,7 @@ pub fn enabled(st: &AppState) -> bool {
     st.settings().autonomous_handoffs
 }
 
-fn init(c: &rusqlite::Connection) -> Result<()> {
+pub(super) fn init(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS autopilot_actions(
             thread_id TEXT NOT NULL, sha TEXT NOT NULL, action TEXT NOT NULL,
@@ -227,7 +225,7 @@ pub(super) fn drives(st: &AppState, t: &Thread) -> bool {
 }
 
 /// When a completed step was claimed, if it was.
-fn completed_at(st: &AppState, thread: &str, sha: &str, action: &str) -> Option<i64> {
+pub(super) fn completed_at(st: &AppState, thread: &str, sha: &str, action: &str) -> Option<i64> {
     st.store.conn().query_row(
         "SELECT created_at FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action=?3 AND completed=1",
         params![thread, sha, action],
@@ -313,6 +311,16 @@ pub(crate) struct Verdict {
     pub by_thread: String,
     pub by_account: Option<String>,
     pub summary: String,
+}
+
+/// Whether the newest verdict on this worker is a pass.
+pub(crate) fn passed(st: &AppState, t: &Thread) -> Result<bool> {
+    Ok(verdicts(&st.store.items(&t.id, None)?).last().is_some_and(|v| v.passed))
+}
+
+/// Whether this review entry is a verdict that turned `head` down.
+pub(super) fn failed_at(item: &Item, head: &str) -> bool {
+    verdicts(std::slice::from_ref(item)).iter().any(|v| !v.passed && v.sha == head)
 }
 
 fn verdicts(items: &[Item]) -> Vec<Verdict> {
@@ -556,7 +564,7 @@ fn held_read_due(st: &AppState, t: &Thread) -> Result<bool> {
 }
 
 /// Record something that happened to a Claude web session now, replacing the last time it did.
-fn web_session_event(store: &Store, thread: &str, action: &str) -> Result<()> {
+pub(super) fn web_session_event(store: &Store, thread: &str, action: &str) -> Result<()> {
     let c = store.conn();
     init(&c)?;
     c.execute(
@@ -589,7 +597,7 @@ pub(crate) fn web_session_read(store: &Store, thread: &str, head: Option<&str>) 
 }
 
 /// The branch head that was read last, if anything was pushed.
-fn head_read(store: &Store, thread: &str) -> Result<Option<String>> {
+pub(super) fn head_read(store: &Store, thread: &str) -> Result<Option<String>> {
     let c = store.conn();
     init(&c)?;
     Ok(c.query_row("SELECT detail FROM autopilot_actions WHERE thread_id=?1 AND sha='' AND action='read'", [thread], |r| r.get(0))
@@ -645,7 +653,7 @@ pub(super) fn last_message(store: &Store, thread: &str) -> Result<Option<i64>> {
 
 /// Whether a Claude web session is likely still working, so that it keeps its planner slot.
 /// It is `cloud_pending` from launch until it is marked done, which says nothing by itself. It
-/// stops counting once it marked its latest message finished, once its latest push went quiet or
+/// stops counting once it marked its latest message finished, once its latest push or check-in went quiet or
 /// was handed to the user, or when a read of its branch finds nothing new `CLAUDE_SILENT_MS` after
 /// its launch, last push or last message. Time while Council was closed or GitHub couldn't be read
 /// is not silence. A new push or a message to it counts as work again.
@@ -659,7 +667,7 @@ pub(crate) fn web_session_active(store: &Store, t: &Thread) -> Result<bool> {
     let messaged = last_message(store, &t.id)?;
     // A push that was already there when the last message went out can't end that message's work.
     let (pushed, over, read): (Option<i64>, Option<i64>, Option<i64>) = store.conn().query_row(
-        "SELECT max(CASE WHEN a.action='seen' THEN a.created_at END),
+        "SELECT max(CASE WHEN a.action IN ('seen','report') THEN a.created_at END),
                 max(CASE WHEN a.action='quiet' OR a.action='escalate' AND s.created_at>coalesce(?2,0) THEN a.created_at END),
                 max(CASE WHEN a.action='read' THEN a.created_at END)
          FROM autopilot_actions a LEFT JOIN autopilot_actions s ON s.thread_id=a.thread_id AND s.sha=a.sha AND s.action='seen'
@@ -684,15 +692,23 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
         return wait();
     }
     let project = st.store.project(&t.project_id)?;
+    let began = now_ms();
     let head = match super::claude_cloud::delivery(st, &project, t).await {
         Ok(head) => head,
         // A branch still at its base, or not ahead of it, has nothing to review. Its session can be
-        // as silent as any other, and nothing else would say so.
+        // as silent as any other.
         Err(e) => {
+            if super::web_watch::at_base(&st.store, &t.id, began)? && super::web_watch::mind(st, sink, t, None).await? {
+                return wait();
+            }
             report_kept_files(st, sink, t, head_read(&st.store, &t.id)?.as_deref(), false)?;
             return Err(e);
         }
     };
+    // It owes an answer: Council waits for it, asks, and replaces the session when nothing comes.
+    if super::web_watch::mind(st, sink, t, head.as_deref()).await? {
+        return wait();
+    }
     report_kept_files(st, sink, t, head.as_deref(), true)?;
     let Some(head) = head else {
         return wait();
@@ -700,13 +716,6 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
     let now = now_ms();
     // Someone may have written to the session since: it gets the full time to answer that too.
     let messaged = last_message(&st.store, &t.id)?.unwrap_or(0);
-    if let Some(asked) = completed_at(st, &t.id, &head, "correct") {
-        if now - asked.max(messaged) >= CLAUDE_CORRECTION_WAIT_MS {
-            let hours = CLAUDE_CORRECTION_WAIT_MS / 3_600_000;
-            escalate(st, sink, t, &head, &format!("it pushed nothing new in {hours} hours after the correction request")).await?;
-        }
-        return wait();
-    }
     // A commit message never changes: read it until the head is marked, quiet or under review.
     // Being quiet or under review stands only until the next message.
     let handled = judged_at(&st.store, &t.id, &head)?.is_some_and(|at| at > messaged);
@@ -722,7 +731,9 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
     // A mark that answers an older message says nothing about the newest one. Without its own mark
     // the head has to stay quiet for the full time again.
     let marked = super::web_turns::finished(&st.store, t)?;
-    let seen = completed_at(st, &t.id, &head, "seen").unwrap_or(now).max(messaged);
+    // A check-in shows that it is still at work.
+    let checked_in = super::web_watch::checked_in(&st.store, &t.id)?.unwrap_or(0);
+    let seen = completed_at(st, &t.id, &head, "seen").unwrap_or(now).max(messaged).max(checked_in);
     let quiet = if promised_finish_marker(st, &t.id) { CLAUDE_QUIET_MARKED_MS } else { CLAUDE_QUIET_MS };
     if !marked && !handled && now - seen < quiet {
         if promised_finish_marker(st, &t.id) && now - seen >= CLAUDE_ASK_FINISH_MS
@@ -770,7 +781,7 @@ fn report_kept_files(st: &AppState, sink: &Sink, t: &Thread, head: Option<&str>,
     }
     let (_, turn) = super::web_turns::latest(&st.store, &t.id)?;
     let text = format!(
-        "Thread {} \"{}\" has shown nothing new for a while and never confirmed that it finished. It no longer takes a worker slot, but Council keeps its files reserved, so work on the same files waits. Check its session on claude.ai/code. If it has ended, mark the thread done to free its files.",
+        "Thread {} \"{}\" has shown nothing new for a while and never confirmed that it finished. It no longer takes a worker slot, but Council keeps its files reserved, so work on the same files waits until its coordinator sends it on, gives it a fresh session (restart_worker) or marks it done (mark_worker_done).",
         t.number, t.title,
     );
     if report_once(st, sink, t, sha, &format!("files-kept:{turn}"), &text)? {
@@ -978,7 +989,7 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
 /// once the caller's claim is released (`undo`, so a retry can claim again), the thread is
 /// remembered and advanced again on the next slot release (`take_held`), instead of waiting for
 /// a heartbeat reconcile. Other refusals keep the old path (the heartbeat).
-async fn send_step(st: &Arc<AppState>, sink: &Sink, id: &str, text: &str, undo: impl FnOnce()) -> Result<()> {
+pub(super) async fn send_step(st: &Arc<AppState>, sink: &Sink, id: &str, text: &str, undo: impl FnOnce()) -> Result<()> {
     // Ask the planner first: a refused send still leaves a failed copy of the message in the
     // thread, and a parked step may be retried on several releases before a slot is free.
     let thread = st.store.thread(id)?;
@@ -1705,10 +1716,10 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
         }
         let action = format!("{reviewer}{}", r.generation);
         let text = if unlaunched { format!(
-            "Council started a cloud review of thread {} \"{}\" at {} (thread {}), but never got a task it can trust back from Codex. A review may be running there without Council seeing it, so its outcome is unknown: this is neither a pass nor a fail, and Council has not started another one. It needs a decision: check chatgpt.com/codex for the task. Once you know that no review is running there, mark thread {} done and Council starts a new one.",
+            "Council started a cloud review of thread {} \"{}\" at {} (thread {}), but never got a task it can trust back from Codex. A review may be running there without Council seeing it, so its outcome is unknown: this is neither a pass nor a fail, and Council has not started another one. A review changes nothing, so a second one does no harm: mark thread {} done (the coordinator can do it with mark_worker_done) and Council starts a new one.",
             t.number, t.title, &f.head[..8.min(f.head.len())], r.number, r.number,
         ) } else { format!(
-            "The cloud review of thread {} \"{}\" at {} by thread {} (Codex task {}) has had no live stream or verdict for {} minutes. Its outcome is unknown: it may still be running, so this is neither a pass nor a fail. Council keeps waiting and has not stopped or replaced it. It needs a decision: check the task on chatgpt.com/codex. If it finished, ask thread {} to repeat its COUNCIL_VERDICT line so Council can record it. Start another review only once you know this one has ended.",
+            "The cloud review of thread {} \"{}\" at {} by thread {} (Codex task {}) has had no live stream or verdict for {} minutes. Its outcome is unknown: it may still be running, so this is neither a pass nor a fail. Council keeps waiting and has not stopped or replaced it. A review changes nothing, so a second one does no harm: the coordinator can mark thread {} done with mark_worker_done and start another review of this commit.",
             t.number, t.title, &f.head[..8.min(f.head.len())], r.number, r.session_id.as_deref().unwrap_or_default(), LOST_REVIEW_MS / 60_000, r.number,
         ) };
         if !report_once(st, sink, t, &f.head, &action, &text)? {

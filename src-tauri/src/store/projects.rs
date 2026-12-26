@@ -2106,6 +2106,8 @@ impl Store {
     /// Mark threads that were running when Council closed as stopped. Returns their ids.
     pub fn mark_threads_interrupted(&self) -> Result<Vec<String>> {
         self.pause_cloud(None)?;
+        // A replaced web session is put back before its thread can count as a failed launch.
+        crate::projects::web_watch::recover(self)?;
         let c = self.conn();
         c.execute("UPDATE threads SET status='failed', error='Cloud launch interrupted. Check the provider manually. No automatic retry.'
                    WHERE cloud=1 AND status IN ('starting','working','waiting_for_you')

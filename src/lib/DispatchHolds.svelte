@@ -18,7 +18,6 @@
   const project = (h: DispatchHold) => h.project_name ?? "Removed project";
   const name = (h: DispatchHold) => h.title ?? h.next_action.replace(/^Start authorized thread /, "Worker ");
   const account = (h: DispatchHold) => app.accounts.find(a => a.id === h.account_id)?.name ?? h.account_id;
-  const site = (h: DispatchHold) => h.provider === "claude" ? "claude.ai/code" : "chatgpt.com/codex";
 
   function inspect(h: DispatchHold | null) {
     selected = h;
@@ -82,7 +81,7 @@
             <div class="small">{backendLabel(h.provider)} cloud · {account(h)} · {h.hold.phase === "launch_unknown" ? "Launch result unknown" : "Delivery unconfirmed"}</div>
             <div class="small">Reserved files · {h.files?.length ? h.files.map(f => f === "." ? "whole project" : f).join(", ") : "none"}</div>
             <div class="small muted mono">Worker {h.hold.id} · row {h.hold.row} · attempt {h.hold.attempt} · revision {h.hold.revision}</div>
-            <p class="small"><strong>The remote work may still be running.</strong> Check {site(h)} first and stop it there if you don't want it. Releasing the reservation lets other workers use these files, so their changes could conflict. It doesn't cancel or resend anything, and it doesn't prove the launch arrived or finished. Workers waiting on this one stay held.</p>
+            <p class="small"><strong>The remote work may still be running.</strong> Council can't stop it from here. Releasing the reservation lets other workers use these files, so their changes could conflict. It doesn't cancel or resend anything, and it doesn't prove the launch arrived or finished. Workers waiting on this one stay held.</p>
             <label class="check"><input type="checkbox" bind:checked={understood} /> I understand the remote work may continue, and I want to release this reservation.</label>
             <button type="button" disabled={!understood || loading} onclick={acknowledge}>Acknowledge and release</button>
           </div>

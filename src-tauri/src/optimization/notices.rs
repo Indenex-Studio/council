@@ -425,7 +425,7 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<Dispatch>> {
                 _ => continue,
             },
             h::Transition::TurnFinished if codex_cloud => "reported a completed Codex turn. Check its result with read_worker",
-            h::Transition::Failed if codex_cloud => "reported a Codex cloud error. Current remote status unknown. Check chatgpt.com/codex before taking action",
+            h::Transition::Failed if codex_cloud => "reported a Codex cloud error. Council can't see whether the task still runs. Check what it pushed with read_worker",
             h::Transition::CheckOutput => "needs output verification. Check the branch and review before marking it done again",
             h::Transition::TurnFinished => "finished a turn. Check its result with read_worker",
             h::Transition::Failed => {

@@ -1,5 +1,5 @@
 //! Only create() may start a session. All other paths require its persisted receipt.
-use super::{cloud, git, note, web_turns, AppState, Project, Sink, Thread};
+use super::{cloud, git, note, web_turns, web_watch, AppState, Project, Sink, Thread};
 use crate::{
     backends::{
         claude::cloud::{seed_folder, valid_id, Client},
@@ -144,9 +144,10 @@ fn finish_rule(t: &Thread) -> String {
         return review_rule(t, 0);
     }
     format!(
-        "Push often to `{}`; Council treats a push as a checkpoint. Only when the whole assignment is finished and pushed, end the last commit message with the line `{}` (or push an empty commit with that line) so Council knows you are done and starts an independent review. Never add that line to a checkpoint.",
+        "Push often to `{}`; Council treats a push as a checkpoint. Only when the whole assignment is finished and pushed, end the last commit message with the line `{}` (or push an empty commit with that line) so Council knows you are done and starts an independent review. Never add that line to a checkpoint. {}",
         t.branch.as_deref().unwrap_or_default(),
-        done_line(t, 0)
+        done_line(t, 0),
+        web_watch::check_in_rule(t, 0),
     )
 }
 
@@ -157,9 +158,10 @@ fn follow_up_rule(t: &Thread, turn: i64) -> String {
         return review_rule(t, turn);
     }
     format!(
-        "Council's finish line changes with every message. When everything you were asked is finished and pushed to `{}`, end the last commit message with the line `{}`, or push an empty commit with that line if nothing needed to change. Don't use an earlier `{DONE_TRAILER}` line again.",
+        "Council's finish line changes with every message. When everything you were asked is finished and pushed to `{}`, end the last commit message with the line `{}`, or push an empty commit with that line if nothing needed to change. Don't use an earlier `{DONE_TRAILER}` line again. {}",
         t.branch.as_deref().unwrap_or_default(),
-        done_line(t, turn)
+        done_line(t, turn),
+        web_watch::check_in_rule(t, turn),
     )
 }
 
@@ -175,7 +177,7 @@ pub fn finish_mark(message: &str, t: &Thread) -> Option<i64> {
     }).max()
 }
 
-async fn commit_message(st: &AppState, repo: &str, head: &str) -> Result<String> {
+pub(super) async fn commit_message(st: &AppState, repo: &str, head: &str) -> Result<String> {
     ensure!(sha(head), "Invalid Claude branch head");
     let path = format!("repos/{repo}/commits/{head}");
     github::gh(st, &["api", &path, "-q", ".commit.message"].map(String::from)).await
@@ -271,7 +273,7 @@ fn pinned<'a>(p: &Project, t: &'a Thread) -> Result<&'a str> {
 }
 
 pub fn session(t: &Thread) -> Result<&str> {
-    t.session_id.as_deref().filter(|s|valid_id(s)).context("No verified Claude session. Check https://claude.ai/code manually. Council won't launch again.")
+    t.session_id.as_deref().filter(|s|valid_id(s)).context("No verified Claude session. Council won't launch again by itself. Start a new worker for this task.")
 }
 
 fn clean(dir: &Path, repo: &str, base: &str, expected: &str) -> Result<()> {
@@ -301,7 +303,7 @@ fn clean(dir: &Path, repo: &str, base: &str, expected: &str) -> Result<()> {
 }
 
 /// A fresh checkout of the base on GitHub to launch from, and its commit. Only reads GitHub.
-async fn checkout(st: &AppState, slot: &LaunchSlot, repo: &str, base: &str, branch: &str) -> Result<(tempfile::TempDir, String)> {
+async fn checkout(st: &AppState, slot: &LaunchSlot, repo: &str, base: &str, branch: &str, continues: bool) -> Result<(tempfile::TempDir, String)> {
     let dir = slot.fresh()?;
     let path = dir.path().to_str().context("Invalid launcher path")?;
     let clone = ["repo", "clone", repo, path, "--", "--depth", "1", "--single-branch", "--branch", base].map(String::from);
@@ -311,7 +313,7 @@ async fn checkout(st: &AppState, slot: &LaunchSlot, repo: &str, base: &str, bran
         .filter(|v| sha(v))
         .context("Missing GitHub base commit")?;
     ensure!(
-        github::branch_head(st, repo, branch).await?.is_none(),
+        continues || github::branch_head(st, repo, branch).await?.is_none(),
         "Claude worker branch already exists on GitHub"
     );
     Ok((dir, expected))
@@ -324,20 +326,33 @@ pub async fn create(
     account: &Account,
     brief: &str,
 ) -> Result<String> {
+    launch(st, p, t, account, brief, None).await
+}
+
+/// Start a session for `t`. `takeover` is the message number that a fresh session on a branch with
+/// earlier work starts at (see `web_watch::restart`); the worker's first session has none.
+pub(super) async fn launch(
+    st: &AppState,
+    p: &Project,
+    t: &Thread,
+    account: &Account,
+    brief: &str,
+    takeover: Option<i64>,
+) -> Result<String> {
     super::cloud::check_profile(&t.profile)?;
     anyhow::ensure!(t.profile != "read_only" || super::autopilot::is_cloud_reviewer(t), "Read-only Claude cloud work is unsupported: Council can't tell when its turn ends. Only reviews can run there.");
     let (repo, base, branch) = target(p, t)?;
     github::enabled(st)?;
     ensure!(
-        t.session_id.is_none() && t.cloud_env.is_none() && t.status == "starting",
+        t.session_id.is_none() && t.cloud_env.is_none() == takeover.is_none() && t.status == "starting",
         "Refusing to repeat a Claude launch"
     );
     st.store.check_branch_owner(p, &t.id, branch)?;
     let program = crate::setup::find_cli(BackendKind::Claude, &st.settings(), &st.paths.home)?;
     let slot = LaunchSlot::acquire(&st.paths.data, account, repo).await?;
     // Nothing has been asked of Claude yet, so a slow GitHub is worth a second try.
-    let (dir, expected) = match checkout(st, &slot, repo, base, branch).await {
-        Err(e) if format!("{e:#}").contains(github::TOO_LONG) => checkout(st, &slot, repo, base, branch).await?,
+    let (dir, expected) = match checkout(st, &slot, repo, base, branch, takeover.is_some()).await {
+        Err(e) if format!("{e:#}").contains(github::TOO_LONG) => checkout(st, &slot, repo, base, branch, takeover.is_some()).await?,
         done => done?,
     };
     let cwd = dir.path();
@@ -346,10 +361,12 @@ pub async fn create(
     // The launcher path is fixed per account and repo, so accept its trust and
     // onboarding here, as the owner would by opening Claude Code in it once.
     seed_folder(account, &st.paths.home, cwd)?;
-    // Pin the repository and commit before crossing the launch boundary.
-    st.store
-        .set_thread_cloud(&t.id, Some(&format!("{repo}@{expected}")), branch, base)?;
-    let task = format!("Council requires {repo} at {base} commit {expected}. Check HEAD before editing. Stop on mismatch. Push only the assigned branch, never open a PR. {}\n{brief}", finish_rule(t));
+    // Pin the repository and commit before crossing the launch boundary. A takeover keeps the pin
+    // that the work on its branch started from.
+    if takeover.is_none() {
+        st.store.set_thread_cloud(&t.id, Some(&format!("{repo}@{expected}")), branch, base)?;
+    }
+    let task = format!("Council requires {repo} at {base} commit {expected}. Check HEAD before editing. Stop on mismatch. Push only the assigned branch, never open a PR. {}\n{brief}", takeover.map_or_else(|| finish_rule(t), |turn| follow_up_rule(t, turn)));
     // From here on the session has been asked to mark its finish, so silence is no longer the
     // only evidence of completion (see autopilot::claude_facts).
     if let Err(e) = super::autopilot::promise_finish_marker(st, &t.id) {
@@ -370,14 +387,14 @@ pub async fn create(
     .launch(
         &task,
         |id| {
-            let text = format!("Unconfirmed Claude recovery link: https://claude.ai/code/{id}. Check manually if launch fails.");
+            let text = format!("Claude named the session https://claude.ai/code/{id}, not confirmed yet.");
             st.store.add_item(&t.id, "system", "Council", &text, None, None, None)?;
             Ok(())
         },
         |id| st.store.save_cloud_receipt(&t.id, id),
     )
     .await
-    .map_err(|e| anyhow::anyhow!("{e:#} Check claude.ai/code before retrying. For manual folder setup, open Claude Code as account {} in {} while idle. Council pre-accepts folder trust but never answers a prompt.", account.name, cwd.display()))
+    .map_err(|e| anyhow::anyhow!("{e:#} For manual folder setup, open Claude Code as account {} in {} while idle. Council pre-accepts folder trust but never answers a prompt.", account.name, cwd.display()))
 }
 
 /// Nothing is sent to this session while the guard lives.
@@ -429,7 +446,7 @@ pub async fn send(st: &AppState, sink: &Sink, t: &Thread, message: &str) -> Resu
         st,
         sink,
         &t.id,
-        "Claude accepted the message. Check the web session for replies and progress.",
+        "Claude took the message for the session. The session's next check-in or push shows that it read it.",
     );
     Ok(())
 }
@@ -463,7 +480,7 @@ pub async fn refresh(st: &AppState, sink: &Sink, t: &Thread) -> Result<()> {
     let head = cloud::remote_head(st, &st.store.project(&t.project_id)?, t).await?;
     let text = match head {
         Some(head) => format!("Verified {} at {head} on GitHub. {}", t.branch.as_deref().unwrap_or_default(), super::autopilot::claude_push_note(st)),
-        None => "No pushed branch yet. Check the Claude web session for progress or pending prompts.".into()
+        None => "No pushed branch yet. Council keeps reading the branch and the session's check-ins.".into()
     };
     if t.status == "stopped" && st.store.restore_cloud_pending(t)? {
         super::emit(

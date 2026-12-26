@@ -36,6 +36,7 @@ mod steps;
 pub(crate) mod throughput;
 pub mod worker;
 pub(crate) mod web_turns;
+pub(crate) mod web_watch;
 pub(crate) mod lifecycle;
 mod review;
 pub(crate) mod review_gate;
@@ -1036,7 +1037,7 @@ async fn launch_cloud_queue(st: Arc<AppState>, sink: Sink, thread: &Thread, clai
         }));
         status_changed(&st, &thread.id, "starting", status);
         let id = result?;
-        note(&st, &sink, &thread.id, &format!("Claude session created at https://claude.ai/code/{id}. Delivery unverified. Read replies, handle prompts and stop manually there."));
+        note(&st, &sink, &thread.id, &format!("Claude session created at https://claude.ai/code/{id}. Council follows its pushes and check-ins, and replaces it when it goes silent."));
     } else {
         start_codex_cloud(st.clone(), sink.clone(), thread, Some(brief), worker::CloudStart::Create).await?;
     }
@@ -1326,7 +1327,7 @@ pub(crate) async fn command(st: &AppState, thread_id: &str, cmd: Cmd) -> Result<
         bail!("A single-use review cannot receive another turn or additional permissions");
     }
     if claude_cloud::applies(&target) {
-        bail!("Stop or interrupt Claude manually at https://claude.ai/code. Council cannot cancel web sessions.");
+        bail!("A Claude web session can't be stopped or interrupted from Council. Mark the thread done to end its work here: Council then tells the session to stop.");
     }
     if matches!(&cmd, Cmd::Send(_)) {
         crate::github::reservation::verify(st, &mut target).await?;
@@ -1795,6 +1796,7 @@ async fn finish_now(st: &Arc<AppState>, sink: &Sink, workers: Workers<'_>, t: Th
     let applied = st.store.finish_worker(thread_id, t.generation, proof.as_ref())?;
     // Released before anything below can start a worker (which takes the same lock).
     drop(workers);
+    web_watch::clean_up(st, &t);
     emit(sink, thread_id, "status", json!({"status": "done", "generation": t.generation, "project_id": t.project_id}));
     if applied {
         if t.status == "done" {
@@ -2070,6 +2072,7 @@ mod tests {
     mod publication_tests;
     mod review_routing_tests;
     mod cloud_autopilot_tests;
+    mod web_watch_tests;
     mod cloud_launch_tests;
     mod dispatch_tests;
     mod overflow_tests;

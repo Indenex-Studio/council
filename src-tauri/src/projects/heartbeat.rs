@@ -96,7 +96,7 @@ pub(super) fn cloud_silence(monitor: &crate::store::CloudMonitor, generation: i6
         _ => "Time of last cloud progress unknown.".to_string(),
     };
     let busy = status.busy_age_minutes.map(|mins| format!(" Last busy rejection {mins} minutes ago. It gives no evidence of progress.")).unwrap_or_default();
-    format!("{progress}{busy} Provider connectivity {}. Current task status unknown. Passive status checks are unavailable. Check chatgpt.com/codex. Do not send a check-in or relaunch.", status.connectivity)
+    format!("{progress}{busy} Provider connectivity {}. Current task status unknown. Passive status checks are unavailable, so Council goes by what the task pushes. Do not send a check-in or relaunch.", status.connectivity)
 }
 
 /// Stall findings remain transient. Git observations use the worker journal.

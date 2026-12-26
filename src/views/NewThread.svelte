@@ -99,7 +99,7 @@
     </div>
     <span>Runs</span>
     <div class="accts">
-      <label class="check"><input type="radio" name="where" value={true} bind:group={cloud} /> <span><b>In the cloud</b> <span class="small muted">{isCodex ? "Codex cloud task" : "Claude Code on the web · sends your brief, project instructions and house rules. Read replies and stop on claude.ai/code."}</span></span></label>
+      <label class="check"><input type="radio" name="where" value={true} bind:group={cloud} /> <span><b>In the cloud</b> <span class="small muted">{isCodex ? "Codex cloud task" : "Claude Code on the web · sends your brief, project instructions and house rules. Council follows its pushes and check-ins, and replaces a session that goes silent."}</span></span></label>
       <label class="check"><input type="radio" name="where" value={false} bind:group={cloud} /> <span><b>On this computer</b> <span class="small muted">its own worktree; can use your apps and Council's image tools</span></span></label>
       {#if cloud && cloudError}<span class="small warn-text">{cloudError}</span>{/if}
       {#if !cloud && (app.settings?.devices ?? []).length}

@@ -7,7 +7,8 @@ that stopped until someone noticed.
    again. It never decides anything for good.
 2. Nothing slow runs while others wait for its lock.
 3. Whatever Council gives up on, it tells the coordinator, once.
-4. A launch that may have reached Claude or Codex is never repeated by itself.
+4. A launch that may have reached Claude or Codex is never repeated by itself, except for a review
+   and for a Claude web session that stays silent (below).
 
 ## Cloud launches
 
@@ -25,6 +26,32 @@ Git commands that use the network end after 10 minutes with their whole process 
 (`git::output`). When that happens in Council's own launcher checkout, the locks that Git left are
 removed at once. Locks from a crash are removed after 20 minutes, and launches try again until then. A
 leftover Claude launcher folder is moved aside.
+
+## Claude web sessions
+
+The Claude CLI can only queue a message for a web session. It can't read the session, say whether it
+is alive, or stop it, so a delivered message proves nothing. `projects/web_watch.rs` makes up for it.
+
+- **Check-ins.** Every brief and message asks the session to push an empty commit to
+  `council-status-<id>` right after reading it, every 30 minutes and before long steps. The commit has no
+  files and doesn't touch the work branch. `Council-Report: <thread id> <n> working: ...` proves that
+  message `n` was read. `waiting:` carries a question, which goes to the coordinator. Council reads the
+  branch with each read of the work branch and deletes it when the worker is done.
+- **Silence.** A session owes an answer when it never pushed, or when its push failed review and it
+  was sent something since. After 45 minutes without a push or check-in Council asks once. After 45
+  more it starts a fresh session on the same thread and branch, from the last pushed commit and with
+  the unanswered messages and findings. A session that waits for an answer isn't silent.
+- **No double work.** The new session starts at a new message number, so a finish line or check-in of
+  the old one doesn't count. The old one is told to stop. Nobody force-pushes, so neither can overwrite
+  the other. A launch that never reached Claude puts the old session back and is tried again. One that
+  may have reached it counts as made.
+- **The end.** Council gives up after two fresh sessions at one commit, four launches that never went
+  out, or silence of a day, and when newer work says that it continues or replaces the thread. It then
+  frees slot and files and tells the coordinator, who has `restart_worker` and `mark_worker_done`.
+- **Account.** The fresh session moves to another Claude account when its own is nearly out, or when
+  another session there was replaced in the last six hours. Critical work stays.
+
+The user is never sent to claude.ai to look for a session.
 
 ## Usage limits
 

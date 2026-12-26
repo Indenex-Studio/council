@@ -121,7 +121,8 @@ enum Reservation {
     /// while ago, or a launch that was never confirmed. That proves no end, so nobody else may write its files, but it no longer keeps
     /// other work from starting.
     Quiet,
-    /// A web session that marked its latest message finished (see [`web_turns`]).
+    /// A web session that marked its latest message finished (see [`web_turns`]), or that Council
+    /// gave up on after it stayed silent (see `web_watch`): it can write only its own branch.
     Finished,
     /// No turn of its own.
     Free,
@@ -143,7 +144,7 @@ impl Reservation {
 fn web_session(store: &Store, t: &Thread) -> Result<Reservation> {
     Ok(if t.started_at.is_none() {
         Reservation::Uncertain
-    } else if web_turns::finished(store, t)? {
+    } else if web_turns::finished(store, t)? || crate::projects::web_watch::given_up(store, t)? {
         Reservation::Finished
     } else if crate::projects::autopilot::web_session_active(store, t)? {
         Reservation::Uncertain
@@ -272,7 +273,7 @@ impl Capacity {
             "paused" => "max_parallel is 0, which pauses new work. Raise it to start work.",
             "provider_paused" => "provider_caps gives this provider no slots, so waiting won't start it. Raise its cap, or use a provider that has slots.",
             "local_workers" => "Every local worker slot on this computer is in use. Wait for one to finish.",
-            _ if unsure => "Council can't see whether the uncertain workers finished. Check their own sessions and mark the finished ones done. The rest keep their reservations.",
+            _ if unsure => "Council can't see whether the uncertain workers finished. It replaces silent Claude web sessions by itself. Use read_worker on the others, and mark_worker_done on those that are finished or no longer needed. The rest keep their reservations.",
             _ => "Wait for a running worker to finish.",
         };
         v["limit"] = json!(limit);

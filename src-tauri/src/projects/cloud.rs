@@ -200,6 +200,12 @@ fn review_brief(project: &Project, thread: &Thread, rules: &str) -> String {
 
 /// What a cloud worker is told (its first message, before the task).
 pub fn brief(project: &Project, thread: &Thread, rules: &str) -> Result<String> {
+    brief_from(project, thread, rules, None)
+}
+
+/// The brief of a session that takes over from one that went silent has that session's last pushed
+/// commit in `takeover`, or "" when it pushed nothing.
+pub(super) fn brief_from(project: &Project, thread: &Thread, rules: &str, takeover: Option<&str>) -> Result<String> {
     check_profile(&thread.profile)?;
     if thread.profile == "read_only" {
         anyhow::ensure!(thread.backend == "codex" || super::autopilot::is_cloud_reviewer(thread), "Read-only Claude cloud work is unsupported, except reviews.");
@@ -212,8 +218,13 @@ pub fn brief(project: &Project, thread: &Thread, rules: &str) -> Result<String> 
     if !project.instructions.trim().is_empty() {
         s.push_str(&format!("\nProject instructions:\n{}\n", project.instructions.trim()));
     }
+    let start = match takeover {
+        None => format!("Start from `{base}`. Do all your work on a new branch named exactly `{branch}`."),
+        Some("") => format!("An earlier session had this task, stopped answering and pushed nothing. Start from `{base}`. Do all your work on a new branch named exactly `{branch}`. If GitHub refuses your push because that session pushed after all, fetch the branch and merge its commits."),
+        Some(head) => format!("An earlier session did part of this task and stopped answering. Its work is on the branch `{branch}`, at commit {head} when it was last read. Go on from there instead of starting over: `git fetch --unshallow origin 2>/dev/null; git fetch origin {branch} && git checkout -B {branch} FETCH_HEAD`, and read `git log` and the diff against `{base}` first. Do all your work on that branch. If GitHub refuses your push because that session pushed again, fetch the branch and merge its commits."),
+    };
     s.push_str(&format!(
-        "\nHow to work:\n- Start from `{base}`. Do all your work on a new branch named exactly `{branch}`.\n- Commit as you finish each step, run the project's builds and tests in your environment, and push the branch to GitHub (`git push origin {branch}`) when you're done (and whenever you have a useful checkpoint).\n- Don't open a pull request: Council opens it after a review. Never merge, never force-push, never push to other branches.\n- Follow the repository's own rules (AGENTS.md, CLAUDE.md or COORDINATION.md) if it has them.\n"
+        "\nHow to work:\n- {start}\n- Commit as you finish each step, run the project's builds and tests in your environment, and push the branch to GitHub (`git push origin {branch}`) when you're done (and whenever you have a useful checkpoint).\n- Don't open a pull request: Council opens it after a review. Never merge, never force-push, never push to other branches.\n- Follow the repository's own rules (AGENTS.md, CLAUDE.md or COORDINATION.md) if it has them.\n"
     ));
     if thread.backend == "codex" {
         s.push_str(&format!("- {}\n", super::cloud_rescue::patch_help(&format!("<the {base} commit you started from>..HEAD"))));
@@ -224,7 +235,12 @@ pub fn brief(project: &Project, thread: &Thread, rules: &str) -> Result<String> 
     if thread.visual {
         s.push_str("- This is graphical work that the user signs off. Capture what it looks like headlessly in your environment (for example Playwright screenshots, or CPU rendering), and commit the images (PNG or JPEG, under 20 MB each) under `.council/visuals/` on your branch, then push. Start with concept images only, push them, and stop so the user can approve the concept before you build. List each image's path in your summary.\n");
     }
-    s.push_str("- If you need a decision from the user, ask one short question and stop.\n- Finish with a short summary: what changed, how you checked it, the branch you pushed and its last commit.\n\nTask:\n");
+    s.push_str(if thread.backend == "claude" {
+        "- If you need a decision from the user, check in as `waiting:` with one short question and end your turn. A question asked only in this session reaches nobody.\n"
+    } else {
+        "- If you need a decision from the user, ask one short question and stop.\n"
+    });
+    s.push_str("- Finish with a short summary: what changed, how you checked it, the branch you pushed and its last commit.\n\nTask:\n");
     s.push_str(&thread.task);
     Ok(s)
 }
