@@ -284,6 +284,12 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
         eprintln!("council: couldn't read the check-ins of thread {}: {e:#}", t.number);
         return owes(st, t, head);
     }
+    let last = last_event(&st.store, t)?;
+    // Its question waits for the coordinator, not for the session. What it pushed so far is no
+    // finished work either, so nobody reviews it meanwhile.
+    if last_report(&st.store, &t.id)?.is_some_and(|(at, r)| r.waiting && at >= last) {
+        return Ok(true);
+    }
     let owed = owes(st, t, head)?;
     if !owed && !escalated(st, t, head) {
         return Ok(false);
@@ -292,12 +298,6 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
         return Ok(true);
     }
     let now = now_ms();
-    let last = last_event(&st.store, t)?;
-    let messaged = autopilot::last_message(&st.store, &t.id)?.unwrap_or(0);
-    // Its question waits for the coordinator, not for the session.
-    if last_report(&st.store, &t.id)?.is_some_and(|(at, r)| r.waiting && at >= messaged && at >= last) {
-        return Ok(owed);
-    }
     if now - last < SILENT_MS {
         return Ok(owed);
     }

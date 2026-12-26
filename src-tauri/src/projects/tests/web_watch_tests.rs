@@ -126,6 +126,22 @@ async fn a_check_in_is_a_sign_of_life_and_a_question_reaches_the_coordinator() {
     assert_eq!(said(st, t, "Council has seen no push"), 1);
 }
 
+/// A checkpoint of a session that waits for an answer is neither asked about nor reviewed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_is_not_reviewed_while_its_question_is_open() {
+    let f = started().await;
+    let (root, st, t) = (f.0.path(), &f.1, &f.3);
+    fs::write(root.join("head"), "c".repeat(40)).unwrap();
+    check_in(&f, 0, "waiting: Which format?");
+    after(&f, 0).await;
+    after(&f, 25).await;
+    after(&f, 300).await;
+    assert_eq!((notes(st, t, "Which format?"), said(st, t, "no finish line"), reviewers(st, t).len()), (1, 0, 0));
+    send(st.clone(), f.2.clone(), &t.id, "The new one", "Coordinator").await.unwrap();
+    after(&f, 25).await;
+    assert_eq!(said(st, t, "no finish line"), 1, "the answer starts the clock again");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_that_never_pushed_starts_over_and_replacements_end() {
     let f = started().await;
