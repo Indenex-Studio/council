@@ -81,7 +81,8 @@ exits by itself stays idle, so its work is reviewed.
 A coordinator whose turn ends on a lost connection, or because the service is down, is sent on by
 itself: after 30 seconds, then at growing distances up to 10 minutes, until it works. It gets a short
 note in the same session, not its last message again, and is told that what the turn already did stands.
-Nothing is sent once the user has written to it or stopped it, or when the failure is a day old. After
+After more than half an hour of that the user is told once. A request the service refused, or a process
+that died, doesn't count as a lost connection. Nothing is sent once the user has written to it or stopped it, or when the failure is a day old. After
 any other failure it gets its waiting notes at most three times in a row, also while its process lives on.
 
 ## Publishing

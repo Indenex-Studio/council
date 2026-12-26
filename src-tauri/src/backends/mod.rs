@@ -411,15 +411,26 @@ pub fn classify_error_text(msg: &str) -> BackendError {
 }
 
 /// Whether a turn that ended with this message only lost its connection, or found the service down.
-/// Nothing is wrong with the turn itself, so going on later is safe and likely to work.
+/// Nothing is wrong with the turn itself, so going on later is safe and likely to work. A request the
+/// service refused (4xx) fails the same way every time, and the last words of a process that died
+/// can be about anything.
 pub fn connection_lost(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
+    let code = ["error: ", "error ", "status ", "status: "].iter()
+        .flat_map(|k| m.match_indices(k).map(|(i, _)| &m[i + k.len()..]))
+        .find_map(|rest| {
+            let digits = rest.chars().take_while(char::is_ascii_digit).count();
+            rest[..digits].parse::<u16>().ok().filter(|n| (400..600).contains(n))
+        });
+    if m.contains(" process ended: ") || code.is_some_and(|n| n < 500) {
+        return false;
+    }
     classify_error_text(msg) == BackendError::Other
-        && ["no internet route", "check your connection", "connection error", "unable to connect", "network is unreachable",
+        && (code.is_some() || ["no internet route", "check your connection", "connection error", "unable to connect", "network is unreachable",
             "waiting for network", "ehostunreach", "enetunreach", "enotfound", "eai_again", "econnrefused", "econnreset", "etimedout",
             "socket hang up", "fetch failed", "connection reset", "connection closed", "request timed out", "stream disconnected",
-            "stream closed before", "api error: 5", "overloaded", "service unavailable"]
-            .iter().any(|k| m.contains(k))
+            "stream closed before", "overloaded", "service unavailable"]
+            .iter().any(|k| m.contains(k)))
 }
 
 #[cfg(test)]
@@ -429,10 +440,13 @@ mod tests {
     #[test]
     fn a_lost_connection_is_told_from_other_errors() {
         for m in ["API Error: No internet route — check your connection or VPN (EHOSTUNREACH)", "API Error: Connection error.",
+            "API Error: 503 Service Unavailable", "API Error: Request timed out.", "unexpected status 502 Bad Gateway: x", "TypeError: fetch failed",
             "API Error: 529 {\"type\":\"overloaded_error\"}", "stream disconnected before completion: error sending request"] {
             assert!(connection_lost(m), "{m}");
         }
-        for m in ["API Error: 400 prompt is too long", "You've hit your weekly limit", "Please run /login · API Error: 401 unauthorized", "The turn failed", "interrupted"] {
+        for m in ["API Error: 400 prompt is too long", "You've hit your weekly limit", "Please run /login · API Error: 401 unauthorized", "The turn failed", "interrupted",
+            "API Error: 400 {\"message\":\"Unable to download image: request timed out\"}", "unexpected status 404 Not Found: connection closed", "API Error: 5 tools failed",
+            "The claude process ended: Error: MCP server failed to start: connection closed", "The codex process ended: ECONNREFUSED /run/council.sock"] {
             assert!(!connection_lost(m), "{m}");
         }
     }
