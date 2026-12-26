@@ -288,42 +288,85 @@ pub(super) async fn clear_reviewed(st: &AppState, sink: &Sink, t: &Thread) -> Re
     Ok(clear(st, sink, &t, destination.canonical(), &url, &approved.commit, &check).await)
 }
 
-/// `sha` no longer has the evidence it was cleared on (`why`): take `cleared` off a pull request that
-/// is still at that commit, before GitHub merges it. This only ever holds a merge back, so it doesn't
-/// wait for "Ask before changing GitHub". When GitHub can't be reached it goes on in the background.
-pub(crate) async fn withdraw_clearance(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str, why: &str) {
-    if t.pr_url.is_none() || !st.settings().github_enabled || withdraw(st, sink, t, sha, why, false).await {
+/// Why a commit no longer has the evidence it was cleared on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Withdrawn {
+    FailedReview,
+    VisualChanges,
+    VisualRequest,
+}
+
+impl Withdrawn {
+    fn why(self) -> &'static str {
+        match self {
+            Self::FailedReview => "a review of it failed",
+            Self::VisualChanges => "the user asked for changes to its visuals",
+            Self::VisualRequest => "it waits for the user's visual approval",
+        }
+    }
+
+    /// The timeline entry that has to be a new one before the commit counts as passed again.
+    fn evidence(self) -> &'static str {
+        if self == Self::FailedReview { "review" } else { "signoff" }
+    }
+}
+
+/// `sha` lost its evidence: take `cleared` off a pull request that is still at that commit, before
+/// GitHub merges it. This only ever holds a merge back, so it doesn't wait for "Ask before changing
+/// GitHub". When GitHub can't be reached it says so and goes on in the background.
+pub(crate) async fn withdraw_clearance(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str, why: Withdrawn) {
+    if t.pr_url.is_none() || !st.settings().github_enabled {
         return;
     }
-    let (st, sink, t, sha, why) = (st.clone(), sink.clone(), t.clone(), sha.to_owned(), why.to_owned());
+    let latest = move |st: &AppState, id: &str| -> Result<Option<String>> {
+        Ok(st.store.items(id, None)?.into_iter().rev().find(|i| i.kind == why.evidence()).map(|i| i.id))
+    };
+    let before = latest(st, &t.id);
+    if withdraw(st, sink, t, sha, why, Try::First).await {
+        return;
+    }
+    let (st, sink, t, sha) = (st.clone(), sink.clone(), t.clone(), sha.to_owned());
     tokio::spawn(async move {
         for (n, wait) in WITHDRAW_WAITS.iter().enumerate() {
             tokio::time::sleep(*wait).await;
-            // Passed again in the meantime, so the label may be a new and valid one.
+            // Passed again in the meantime, so the label may be a new and valid one. Only on newer
+            // evidence: with GitHub away the failed verdict may not have been recorded, and the
+            // pass it overrules still stands.
+            let newer = matches!((&before, latest(&st, &t.id)), (Ok(old), Ok(new)) if *old != new);
             let mut now = t.clone();
-            if github::reservation::verify(&st, &mut now).await.is_ok() && capture(&st, &sink, &now).await.is_ok_and(|a| a.commit == sha) {
+            if newer && github::reservation::verify(&st, &mut now).await.is_ok() && capture(&st, &sink, &now).await.is_ok_and(|a| a.commit == sha) {
                 return;
             }
-            if withdraw(&st, &sink, &t, &sha, &why, n + 1 == WITHDRAW_WAITS.len()).await {
+            let turn = if n + 1 == WITHDRAW_WAITS.len() { Try::Last } else { Try::Again };
+            if withdraw(&st, &sink, &t, &sha, why, turn).await {
                 return;
             }
         }
     });
 }
 
+#[derive(PartialEq)]
+enum Try {
+    First,
+    Again,
+    Last,
+}
+
 #[cfg(not(test))]
 const WITHDRAW_WAITS: [Duration; 4] = [Duration::from_secs(3), Duration::from_secs(15), Duration::from_secs(60), Duration::from_secs(180)];
 #[cfg(test)]
-const WITHDRAW_WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
+const WITHDRAW_WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_secs(3)];
 
-/// One try. False when it isn't known whether the label is off; the `last` try reports that.
-async fn withdraw(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str, why: &str, last: bool) -> bool {
+/// One try. False when it isn't known whether the label is off: the first and last try report that.
+async fn withdraw(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str, why: Withdrawn, turn: Try) -> bool {
+    let why = why.why();
     let url = t.pr_url.as_deref().unwrap_or_default();
     let repo = url.strip_prefix("https://github.com/").and_then(|r| r.split_once("/pull/")).map(|(r, _)| r).unwrap_or_default();
     let (settled, text) = match github::clearance::remove_at(st, repo, url, sha).await {
         Ok(false) => return true,
         Ok(true) => (true, format!("Took `cleared` off {url} at {sha}: {why}. Once that commit or a newer one has passed everything, call open_pr again.")),
-        Err(_) if !last => return false,
+        Err(_) if turn == Try::Again => return false,
+        Err(e) if turn == Try::First => (false, format!("GitHub couldn't be reached ({e:#}), so `cleared` may still be on {url} at {sha}, though {why}. Council keeps trying for about 4 minutes and reports back. If Council is closed before that, check it on GitHub.")),
         Err(e) => (false, format!("Council couldn't check that `cleared` is off {url} at {sha}, though {why} ({e:#}). Check it now: GitHub may merge it.")),
     };
     note(st, sink, &t.id, &text);

@@ -1302,3 +1302,38 @@ async fn every_message_held_behind_councils_question_goes_out() {
         assert!(asked[tries].contains("First") && asked[tries + 1].contains("Second"), "{asked:?}");
     }
 }
+
+/// GitHub is away while a failed review of a cloud worker's cleared commit comes in, then returns.
+/// The verdict can't be recorded, so the old pass still stands when the background retry looks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_review_that_cannot_be_recorded_still_takes_the_label_off() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, _sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    let root = d.path();
+    st.settings.write().unwrap().notifications = false;
+    let sha = "a".repeat(40);
+    for (file, content) in [("race", "stable"), ("created", t.branch.as_deref().unwrap()), ("uses-cleared", ""), ("readied", ""), ("labels", "cleared"), ("head", sha.as_str()), ("comparison", "1")] {
+        fs::write(root.join(file), content).unwrap();
+    }
+    st.store.conn().execute("UPDATE threads SET pr_url='https://github.com/org/demo/pull/7' WHERE id=?1", [&t.id]).unwrap();
+    st.store.add_item(&t.id, "review", "Reviewer", "ok", Some(&json!({"passed":true,"branch":t.branch,"expected_sha":sha,"commit":sha})), Some("passed"), None).unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    let cleared = |root: &std::path::Path| root.join("labels").exists();
+    crate::projects::review_gate(&st, &t).await.map(|a| a.commit).unwrap();
+    let real = st.settings().gh_path.clone();
+    let down = d.path().join("down");
+    // The fake finds its folder from its own path, so keep it beside the original.
+    let wrap = d.path().join("gh-down");
+    fs::write(&wrap, format!("#!/bin/sh\n[ -e {} ] && {{ echo 'error connecting to api.github.com' >&2; exit 1; }}\nexec {real} \"$@\"\n", down.display())).unwrap();
+    fs::set_permissions(&wrap, fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = wrap.display().to_string();
+    assert!(crate::projects::review_gate(&st, &t).await.is_ok(), "wrapper works");
+    fs::write(&down, "").unwrap();
+    let reviewer = st.store.create_thread(&t.project_id, "Review", "task", "claude", "a", None, "read_only", "user").unwrap();
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: reviewer.id, project_id: t.project_id.clone() };
+    let out = crate::mcp::tools::call(&st, &grant, "record_review", &json!({"id":t.id,"passed":false,"summary":"broken","expected_sha":sha})).await;
+    println!("verdict: {out:?}");
+    assert!(out.is_err());
+    fs::remove_file(&down).unwrap();
+    eventually("the label to come off", || !cleared(root)).await;
+}

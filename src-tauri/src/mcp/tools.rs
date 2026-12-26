@@ -341,14 +341,14 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
     if let Err(e) = current {
         // Too late to count for the worker's next commit, but its pull request may still be at this one.
         if !passed {
-            projects::withdraw_clearance(st, &sink, t, expected, "a review of it failed").await;
+            projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
         }
         return Err(e);
     }
     let it = st.store.add_item(&t.id, "review", by, summary, Some(&json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
     emit(&sink, &t.id, "item", json!({"item": it}));
     if !passed {
-        projects::withdraw_clearance(st, &sink, t, expected, "a review of it failed").await;
+        projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
     }
     crate::knowledge::review_recorded(st, t, by, passed, summary, expected);
     projects::coordinator::note(st, &sink, &t.project_id, format!("[Council] {by} {} thread {} \"{}\" at {}: {}", if passed { "passed" } else { "failed" }, t.number, t.title, &expected[..8], summary)).await;
@@ -891,7 +891,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 // Beside the question, so a slow GitHub doesn't hold up the wait for the user's answer.
                 let (st, sink, t) = (st.clone(), sink.clone(), t.clone());
                 tokio::spawn(async move {
-                    projects::withdraw_clearance(&st, &sink, &t, &head, "it waits for the user's visual approval").await;
+                    projects::withdraw_clearance(&st, &sink, &t, &head, projects::Withdrawn::VisualRequest).await;
                 });
                 d
             };

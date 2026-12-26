@@ -1048,7 +1048,7 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
         }
         // The commit on the card, also when the worker has moved on or its head can't be read.
         if let (Some(sha), Ok(t), true) = (&request.signoff_sha, st.store.thread(worker), answer != "Approve") {
-            super::withdraw_clearance(&st, &sink, &t, sha, "the user asked for changes to its visuals").await;
+            super::withdraw_clearance(&st, &sink, &t, sha, super::Withdrawn::VisualChanges).await;
         }
         resolved
     } else {

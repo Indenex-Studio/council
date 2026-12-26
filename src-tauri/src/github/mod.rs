@@ -59,7 +59,7 @@ fn check_args(args: &[String]) -> Result<()> {
     // `gh` reads a label argument as CSV, and also takes `--flag=value`.
     let flags = ["--add-label", "--label"];
     let labels = args.windows(2).filter(|w| flags.contains(&w[0].as_str())).map(|w| w[1].as_str())
-        .chain(args.iter().filter_map(|x| x.split_once('=')).filter(|(k, _)| flags.contains(k) || k.starts_with("labels")).map(|(_, v)| v));
+        .chain(args.iter().filter_map(|x| x.split_once('=')).filter(|(k, _)| flags.contains(k) || (args[0] == "api" && k.starts_with("labels"))).map(|(_, v)| v));
     if !clearance::is_add(args) {
         for l in labels {
             check_label(l)?;

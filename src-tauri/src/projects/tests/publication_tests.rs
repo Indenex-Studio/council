@@ -1471,7 +1471,7 @@ async fn a_later_failed_review_takes_the_label_off_the_same_commit_only() {
     publish(&st, &sink, &t).await.unwrap();
     let t = st.store.thread(&t.id).unwrap();
     // Another commit was turned down: the cleared one still holds.
-    publication::withdraw_clearance(&st, &sink, &t, &"c".repeat(40), "a review of it failed").await;
+    publication::withdraw_clearance(&st, &sink, &t, &"c".repeat(40), publication::Withdrawn::FailedReview).await;
     assert!(cleared(root));
     let reviewer = st.store.create_thread(&t.project_id, "Review", "task", "claude", "a", None, "read_only", "user").unwrap();
     let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: reviewer.id, project_id: t.project_id.clone() };
@@ -1622,8 +1622,8 @@ async fn a_failed_review_takes_the_label_off_once_github_is_back() {
         let t = st.store.thread(&t.id).unwrap();
         fs::write(d.path().join("fail-views"), failures).unwrap();
         verdict(&st, &t, &sha, false);
-        publication::withdraw_clearance(&st, &sink, &t, &sha, "a review of it failed").await;
-        assert!(cleared(d.path()));
+        publication::withdraw_clearance(&st, &sink, &t, &sha, publication::Withdrawn::FailedReview).await;
+        assert!(cleared(d.path()) && said(&st, &t, "Council keeps trying"));
         let text = if ends_off { "Took `cleared` off" } else { "Council couldn't check that `cleared` is off" };
         for _ in 0..800 {
             if said(&st, &t, text) { break }
@@ -1657,4 +1657,43 @@ async fn a_label_already_on_comes_off_when_verification_fails() {
     let e = crate::github::clearance::add(&st, "org/demo", URL, t.branch.as_deref().unwrap(), "main", &sha, &|| Ok(())).await;
     println!("{e:?}; cleared: {}", cleared(root));
     assert!(e.is_err() && !cleared(root), "the caller now says GitHub won't merge it by itself");
+}
+
+/// GitHub is away for a moment while the user turns the visuals down.
+#[tokio::test]
+async fn requested_visual_changes_count_with_github_away() {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    signoff(&st, &t, &sha);
+    publish(&st, &sink, &t).await.unwrap();
+    let card = request_final(&st, &t, &sha);
+    fs::write(d.path().join("fail-views"), "1").unwrap();
+    let _ = coordinator::answer_decision(st.clone(), sink, &card, "Request changes").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!cleared(d.path()));
+}
+
+/// A retry must not take off a label that a new pass has earned.
+#[tokio::test]
+async fn a_retry_leaves_a_newly_passed_commit_alone() {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    publish(&st, &sink, &t).await.unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    verdict(&st, &t, &sha, false);
+    fs::write(d.path().join("fail-views"), "1").unwrap();
+    publication::withdraw_clearance(&st, &sink, &t, &sha, publication::Withdrawn::FailedReview).await;
+    verdict(&st, &t, &sha, true);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(cleared(d.path()));
+}
+
+/// A comment that merely starts with "labels" and has "=" and a comma.
+#[tokio::test]
+async fn an_ordinary_comment_is_not_a_label() {
+    let (_d, st, _sink, _t, _) = clearing_fixture();
+    st.settings.write().unwrap().github_confirm_writes = false;
+    let ch = crate::github::IssueChange { comment: Some("labels = bug, ui are both fine here".into()), ..Default::default() };
+    let out = crate::github::update_issue(&st, "org/demo", 7, &ch).await;
+    println!("{out:?}");
+    let e = format!("{:#}", out.err().map(|e| e.to_string()).unwrap_or_default());
+    assert!(!e.contains("A label can't contain"), "{e}");
 }
