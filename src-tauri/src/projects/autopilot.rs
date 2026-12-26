@@ -172,15 +172,43 @@ pub(super) fn settled(st: &AppState, thread: &str, sha: &str) -> bool {
     completed_at(st, thread, sha, "clear").is_some() || turned_down(st, thread, sha)
 }
 
-/// This commit lost its evidence. Kept apart from `settle`: a commit cleared by somebody else in the
-/// meantime is no reason to take its label off.
-pub(super) fn turn_down(st: &AppState, thread: &str, sha: &str) {
-    let _ = claim(st, thread, sha, "clear-refused", None);
-    complete(st, thread, sha, "clear-refused");
+/// The worker's newest timeline entry of this kind.
+pub(super) fn newest(st: &AppState, thread: &str, kind: &str) -> Result<Option<String>> {
+    Ok(st.store.items(thread, None)?.into_iter().rev().find(|i| i.kind == kind).map(|i| i.id))
+}
+
+/// What a commit is judged by: its reviews and the user's decisions on its visuals.
+const EVIDENCE: [&str; 2] = ["review", "signoff"];
+
+/// This commit lost its evidence of `kind`, until there is a newer entry of that kind: the verdict
+/// that turned it down may not have been recorded. Kept apart from `settle`: a commit cleared by
+/// somebody else in the meantime is no reason to take its label off.
+pub(super) fn turn_down(st: &AppState, thread: &str, sha: &str, kind: &str) {
+    let entry = newest(st, thread, kind).ok().flatten();
+    let c = st.store.conn();
+    let _ = init(&c);
+    let _ = c.execute(
+        "INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,?3,?4,?5,1)
+         ON CONFLICT(thread_id,sha,action) DO UPDATE SET detail=excluded.detail, created_at=excluded.created_at, completed=1",
+        params![thread, sha, format!("clear-refused:{kind}"), entry, now_ms()],
+    );
+    // Council takes its own label off, so once the commit has passed again it can go back on.
+    let _ = c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action='clear'", params![thread, sha]);
 }
 
 pub(super) fn turned_down(st: &AppState, thread: &str, sha: &str) -> bool {
-    completed_at(st, thread, sha, "clear-refused").is_some()
+    EVIDENCE.iter().any(|kind| {
+        let at: rusqlite::Result<Option<Option<String>>> = st.store.conn().query_row(
+            "SELECT detail FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action=?3 AND completed=1",
+            params![thread, sha, format!("clear-refused:{kind}")],
+            |r| r.get(0),
+        ).optional();
+        match at {
+            Ok(None) => false,
+            Ok(Some(entry)) => newest(st, thread, kind).map_or(true, |now| now == entry),
+            Err(_) => true,
+        }
+    })
 }
 
 /// The pull request was merged or closed, so the sweep needn't read it again until a new review.

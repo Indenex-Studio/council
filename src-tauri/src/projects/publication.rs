@@ -360,12 +360,9 @@ pub(crate) async fn withdraw_clearance(st: &Arc<AppState>, sink: &Sink, t: &Thre
     if t.pr_url.is_none() || !st.settings().github_enabled {
         return;
     }
-    // From here on only a new decision clears this commit, never `clear_sweep`: the verdict that
-    // turned it down may not have been recorded.
-    super::autopilot::turn_down(st, &t.id, sha);
-    let latest = move |st: &AppState, id: &str| -> Result<Option<String>> {
-        Ok(st.store.items(id, None)?.into_iter().rev().find(|i| i.kind == why.evidence()).map(|i| i.id))
-    };
+    // From here on `clear_sweep` needs newer evidence to clear this commit.
+    super::autopilot::turn_down(st, &t.id, sha, why.evidence());
+    let latest = move |st: &AppState, id: &str| super::autopilot::newest(st, id, why.evidence());
     let before = latest(st, &t.id);
     if withdraw(st, sink, t, sha, why, Try::First).await {
         return;

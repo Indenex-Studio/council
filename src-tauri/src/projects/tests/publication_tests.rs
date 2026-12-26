@@ -1868,3 +1868,69 @@ async fn two_clearings_at_once_leave_the_label_on() {
     tokio::join!(sweep, other);
     assert!(cleared(d.path()), "the sweep took off the label that the other one had just added, and it won't come back");
 }
+
+/// The coordinator does what the sweep's note asks for: it gets the missing visual approval.
+#[tokio::test]
+async fn an_old_pull_request_is_cleared_after_its_visual_approval() {
+    let (d, st, sink, t, _) = old_pull_request().await;
+    let root = d.path();
+    git::git(&root.join("repo"), &["worktree", "prune"]).unwrap();
+    git::git(&root.join("repo"), &["worktree", "add", "-q", root.join("worker").to_str().unwrap(), "codex/task"]).unwrap();
+    st.store.set_thread_visual(&t.id, true).unwrap();
+    clear_sweep::run(&st, &sink).await;
+    assert!(!cleared(root) && said(&st, &t, "hasn't signed off the visuals yet"));
+    assert!(said(&st, &t, "Council adds the label by itself once everything has passed"));
+    st.store.add_visual(crate::store::NewVisual {
+        id: "new", project_id: &t.project_id, thread_id: Some(&t.id), kind: "final",
+        caption: "New", file: "new", mime: "image/png", by_label: "Worker", by_backend: "claude",
+    }).unwrap();
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: t.id.clone(), project_id: t.project_id.clone() };
+    let args = json!({"question":"Approve?", "images":["new"]});
+    let request = crate::mcp::tools::call(&st, &grant, "request_visual_signoff", &args);
+    let answer = async {
+        let card = next_card(&st).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        coordinator::answer_decision(st.clone(), sink.clone(), &card.id, "Approve").await.unwrap();
+    };
+    let (reply, _) = tokio::join!(request, answer);
+    reply.unwrap();
+    // Its turn ends. The new sign-off is looked at right away.
+    st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+    clear_sweep::run(&st, &sink).await;
+    assert!(cleared(root), "everything has passed for this commit");
+}
+
+/// A review fails, a later one passes the same commit.
+#[tokio::test]
+async fn an_old_pull_request_is_cleared_when_it_passes_after_a_failure() {
+    let (d, st, sink, t, sha) = old_pull_request().await;
+    let root = d.path();
+    git::git(&root.join("repo"), &["worktree", "prune"]).unwrap();
+    git::git(&root.join("repo"), &["worktree", "add", "-q", root.join("worker").to_str().unwrap(), "codex/task"]).unwrap();
+    let reviewer = st.store.create_thread(&t.project_id, "Review", "task", "claude", "a", None, "read_only", "user").unwrap();
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: reviewer.id, project_id: t.project_id.clone() };
+    // Twice: the second time the label was on, and Council took it off itself.
+    for round in 0..2 {
+        for passed in [false, true] {
+            st.settings.write().unwrap().autonomous_handoffs = false;
+            // Without leave to write, the pass itself clears nothing: that is left to the sweep.
+            st.settings.write().unwrap().github_confirm_writes = true;
+            crate::mcp::tools::call(&st, &grant, "record_review", &json!({"id":t.id,"passed":passed,"summary":"checked","expected_sha":sha})).await.unwrap();
+            st.settings.write().unwrap().autonomous_handoffs = true;
+            st.settings.write().unwrap().github_confirm_writes = false;
+            assert!(!cleared(root));
+            clear_sweep::run(&st, &sink).await;
+            assert_eq!(cleared(root), passed, "round {round}");
+        }
+    }
+}
+
+/// The label is on, and the worker was sent a message since.
+#[tokio::test]
+async fn a_labelled_pull_request_is_not_reported_as_uncleared() {
+    let (d, st, sink, t, _) = old_pull_request().await;
+    fs::write(d.path().join("labels"), "cleared").unwrap();
+    st.store.add_item(&t.id, "user", "You", "Fix the jump first", None, None, None).unwrap();
+    clear_sweep::run(&st, &sink).await;
+    assert!(!said(&st, &t, "is open without `cleared`"), "it has the label");
+}

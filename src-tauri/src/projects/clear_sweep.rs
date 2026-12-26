@@ -9,21 +9,23 @@
 //! A commit is settled once. If somebody takes the label off again, it stays off.
 use super::{autopilot, coordinator, git, instructions, note, publication, status, AppState, Sink};
 use crate::github::{self, clearance, publication::Destination};
-use crate::store::{now_ms, Thread};
+use crate::store::{now_ms, Item, Thread};
 use anyhow::{ensure, Context, Result};
 use std::{path::Path, sync::Arc};
 
 /// Pull requests read from GitHub in one heartbeat pass (every 30 seconds).
 const PER_PASS: usize = 5;
-/// When one that wasn't settled is read again. A new review is looked at right away.
+/// When one that wasn't settled is read again. A new review or sign-off is looked at right away.
 const AGAIN_MS: i64 = 30 * 60_000;
 
-/// The worker's latest review and its commit, or nothing.
+/// The worker's latest evidence, and the commit of its latest review.
 fn reviewed(st: &AppState, t: &Thread) -> Result<(String, String)> {
     let items = st.store.items(&t.id, None)?;
     let review = items.iter().rev().find(|i| i.kind == "review");
     let sha = review.and_then(|i| i.data.as_ref()).and_then(|d| d["commit"].as_str()).unwrap_or_default();
-    Ok((review.map(|i| i.id.clone()).unwrap_or_default(), sha.to_owned()))
+    let signoff = items.iter().rev().find(|i| i.kind == "signoff");
+    let id = |i: Option<&Item>| i.map(|i| i.id.clone()).unwrap_or_default();
+    Ok((format!("{}:{}", id(review), id(signoff)), sha.to_owned()))
 }
 
 /// A worker that was asked for more after its latest review is about to replace that commit, or has
@@ -83,8 +85,8 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
         if t.kind != "worker" || t.pr_url.is_none() || at_work(st, &t) {
             continue;
         }
-        let Ok((review, sha)) = reviewed(st, &t) else { continue };
-        if autopilot::closed(st, &t.id, &sha) || !due(st, format!("clear:{}:{review}", t.id)) {
+        let Ok((evidence, sha)) = reviewed(st, &t) else { continue };
+        if autopilot::closed(st, &t.id, &sha) || !due(st, format!("clear:{}:{evidence}", t.id)) {
             continue;
         }
         match look(st, sink, &t).await {
@@ -132,12 +134,12 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     } else {
         checkout_at(&t, head).and_then(|_| publication::published(st, &t, head))
     };
-    let lacks = |e: anyhow::Error| -> Result<bool> {
+    let lacks = |step: &str, e: anyhow::Error| -> Result<bool> {
         let text = format!(
             "Pull request {url} of thread {} \"{}\" is open without `cleared`, so GitHub doesn't merge it: {e:#} Its current commit is {head}. If it should still merge, settle that: for a review, start one of that commit with spawn_worker and review_of, at most two such reviews at a time. Council adds the label by itself once everything has passed for that commit.",
             t.number, t.title,
         );
-        autopilot::report_once(st, sink, &t, head, "not-cleared", &text)?;
+        autopilot::report_once(st, sink, &t, head, step, &text)?;
         Ok(false)
     };
     let approved = match missing {
@@ -146,11 +148,11 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
         Err(_) if pr.labelled => return Ok(false),
         // Work still under way is told about by its own reviews and corrections.
         Err(_) if t.status != "done" && autopilot::drives(st, &t) => return Ok(false),
-        Err(e) => return lacks(e),
+        Err(e) => return lacks("not-cleared", e),
     };
     // Handoffs don't review an unchanged commit again, so this is told about for their workers too.
     if let Err(e) = asked_for_more(st, &t) {
-        return lacks(e);
+        return if pr.labelled { Ok(false) } else { lacks("not-cleared:asked", e) };
     }
     let check = || {
         // Turned down meanwhile. If somebody else cleared it meanwhile, the label is right.
