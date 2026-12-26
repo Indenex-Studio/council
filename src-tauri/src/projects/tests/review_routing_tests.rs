@@ -85,7 +85,7 @@ fn texts(st: &AppState, id: &str) -> Vec<String> {
 /// starts on the account's defaults, keeps its assignment and is pinned to the commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_assigned_review_starts_without_confirmed_coverage() {
-    for extra in [json!({}), json!({"backend":"codex"}), json!({"backend":"claude"}), json!({"backend":"claude","cloud":false})] {
+    for extra in [json!({}), json!({"backend":"codex"})] {
         let (_d, st, t, head) = pushed().await;
         let (r, row) = spawn(&st, &t, review(&t, extra.clone())).await.unwrap();
         assert!(r.cloud && r.backend == "codex" && r.created_by == "cloud-review", "{extra}: {row}");
@@ -147,6 +147,23 @@ async fn a_review_moves_to_claude_on_the_web_when_codex_is_nearly_out() {
         assert_eq!(st.store.thread(&r.id).unwrap().status, "done");
         assert!(texts(&st, &r.id).iter().any(|x| x.contains("Read it all.") && !x.contains("Council-Done") && !x.contains("Claude-Session")));
         review_gate(&st, &t).await.unwrap();
+    }
+}
+
+/// A review asked of Claude goes there while Codex has usage left too, by provider or by account.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_asked_of_claude_runs_on_claude() {
+    for extra in [json!({"backend":"claude"}), json!({"provider":"claude"}), json!({"account":"Claude"}), json!({"backend":"claude","cloud":false})] {
+        let (d, st, t, head) = pushed().await;
+        web(&d, &st, &head);
+        weekly_left(&st, &account(&st, BackendKind::Codex), 99.);
+        let mut args = extra.clone();
+        if args["account"].is_string() {
+            args["account"] = json!(account(&st, BackendKind::Claude).name);
+        }
+        let (r, row) = spawn(&st, &t, review(&t, args)).await.unwrap();
+        assert!(r.cloud && r.backend == "claude" && r.created_by == "cloud-review" && r.status == "cloud_pending", "{extra}: {row} {:?}", r.error);
+        assert!(!row.to_string().contains("not the Claude account"), "{row}");
     }
 }
 
@@ -442,4 +459,80 @@ async fn a_slow_download_does_not_fail_a_claude_web_launch() {
     let (r, row) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
     assert!(r.cloud && r.backend == "claude" && r.status == "cloud_pending", "{row} {:?}", r.error);
     assert_eq!(fs::read_to_string(&slow).unwrap(), "0");
+}
+
+/// The coordinator's Codex review loses its connection for good: Council starts one Claude review of the
+/// same commit by itself, once, and its verdict counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_review_the_coordinator_asked_for_is_replaced_by_claude() {
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    cloud_autopilot_tests::enable_handoffs(&st, &t);
+    let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+    assert_eq!(r.backend, "codex");
+    stop_and_wait(&st, &r.id).await;
+    // Only this module's reviewers are driven here, not the worker itself.
+    st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&t.id]).unwrap();
+    let lost = |minutes: i64| {
+        let at = crate::store::now_ms() - minutes * 60_000;
+        let m = crate::store::CloudMonitor { state: "unknown".into(), disconnected: true, since: at, last_event: Some(at), ..Default::default() };
+        st.store.conn().execute("UPDATE threads SET status='working',session_id='cloud-review-1',updated_at=?3,cloud_monitor=?2 WHERE id=?1",
+            rusqlite::params![r.id, serde_json::to_string(&m).unwrap(), at]).unwrap();
+        st.store.conn().execute("UPDATE autopilot_actions SET created_at=?2 WHERE thread_id=?1", rusqlite::params![r.id, at]).unwrap();
+    };
+    let replacements = || st.store.threads(Some(&t.project_id)).unwrap().into_iter().filter(|x| x.created_by == "autopilot").collect::<Vec<_>>();
+    lost(10);
+    autopilot::reconcile(&st, &st.sink()).await;
+    assert!(replacements().is_empty(), "it may still answer");
+
+    lost(50);
+    for _ in 0..3 {
+        autopilot::reconcile(&st, &st.sink()).await;
+    }
+    let new = replacements();
+    assert_eq!(new.len(), 1, "{:?}", autopilot::history(&st, &t.id));
+    assert!(new[0].cloud && new[0].backend == "claude" && new[0].task.contains(&head), "{:?}", new[0]);
+    assert_eq!(st.store.coordinator_notes().unwrap().iter().filter(|n| n.text.contains("starts another review with Claude")).count(), 1);
+
+    commit(&d, new[0].branch.as_deref().unwrap(), &"3".repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {head}", claude_cloud::done_line(&new[0], 0)));
+    autopilot::reconcile(&st, &st.sink()).await;
+    assert_eq!(verdicts(&st, &t), [("passed".to_string(), new[0].id.clone())]);
+}
+
+/// A reviewed commit that was replaced meanwhile gets no second review, and neither does one that
+/// has a verdict from someone else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_review_that_no_longer_matters_is_not_replaced() {
+    for moved in [true, false] {
+        let (d, st, t, head) = pushed().await;
+        web(&d, &st, &head);
+        cloud_autopilot_tests::enable_handoffs(&st, &t);
+        let (r, _) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+        stop_and_wait(&st, &r.id).await;
+        st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&t.id]).unwrap();
+        let m = crate::store::CloudMonitor { state: "unknown".into(), disconnected: true, since: 1, last_event: Some(1), ..Default::default() };
+        st.store.conn().execute("UPDATE threads SET status='working',session_id='cloud-review-1',updated_at=1,cloud_monitor=?2 WHERE id=?1",
+            rusqlite::params![r.id, serde_json::to_string(&m).unwrap()]).unwrap();
+        st.store.conn().execute("UPDATE autopilot_actions SET created_at=1 WHERE thread_id=?1", [&r.id]).unwrap();
+        if moved {
+            commit(&d, "codex/work", &"7".repeat(40), "more");
+        } else {
+            st.store.add_item(&t.id, "review", "Other", "Read it", None, Some("passed"), None).map(|i| st.store.conn().execute(
+                "UPDATE thread_items SET data=?2 WHERE id=?1", rusqlite::params![i.id, json!({"expected_sha":head,"by_thread":"other","passed":true}).to_string()]).unwrap()).unwrap();
+        }
+        autopilot::reconcile(&st, &st.sink()).await;
+        assert!(st.store.threads(Some(&t.project_id)).unwrap().iter().all(|x| x.created_by != "autopilot"), "moved={moved}");
+    }
+}
+
+/// A thread whose pass never came back is reported once, and the others go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_check_is_reported_once() {
+    let (_d, st, t, _head) = pushed().await;
+    let told = || st.store.coordinator_notes().unwrap().iter().filter(|n| n.text.contains("hasn't come back")).count();
+    for (at, expected) in [(crate::store::now_ms() - 30 * 60_000, 0), (1, 1), (1, 1)] {
+        st.steps.lock().unwrap().insert(format!("handoff:{}", t.id), at);
+        autopilot::step(&st, &st.sink(), &t.id).await;
+        assert_eq!(told(), expected);
+    }
 }

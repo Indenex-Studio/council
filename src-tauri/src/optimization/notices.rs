@@ -400,6 +400,13 @@ fn consume(st: &AppState, c: &Thread) -> Result<Option<Dispatch>> {
         );
         let codex_cloud = t.cloud && t.backend == "codex";
         let action = match proposal.transition {
+            // `handoff` drives no cloud reviewer and calls each one blocked, whatever it did.
+            // Its verdict is recorded on the worker it reviewed (`projects::autopilot`).
+            h::Transition::Blocked(h::Block::CloudReadOnly) => match status.as_str() {
+                "idle" | "done" => "finished its review turn. Council records the verdict on the reviewed worker",
+                "failed" | "usage_limit" => "stopped before its review ended. Check it with read_worker",
+                _ => continue,
+            },
             h::Transition::TurnFinished if codex_cloud => "reported a completed Codex turn. Check its result with read_worker",
             h::Transition::Failed if codex_cloud => "reported a Codex cloud error. Current remote status unknown. Check chatgpt.com/codex before taking action",
             h::Transition::CheckOutput => "needs output verification. Check the branch and review before marking it done again",

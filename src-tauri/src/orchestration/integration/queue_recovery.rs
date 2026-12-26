@@ -1007,6 +1007,30 @@ async fn failed_stage_cannot_dispatch_as_legacy_work() {
     assert_eq!(current.generation, 0);
 }
 
+/// Every cloud review that ended was announced as "blocked" to its coordinator.
+#[tokio::test]
+async fn a_finished_cloud_review_is_not_called_blocked() {
+    let root = tempfile::tempdir().unwrap();
+    let (st, projects, account) = host(root.path());
+    let c = seat(&st, &projects[0]);
+    st.store.set_run_status(&c.id, 0, "idle", None).unwrap();
+    for status in ["idle", "done", "failed"] {
+        let t = worker_row(&st, &projects[0], &account);
+        st.store.conn().execute("UPDATE threads SET cloud=1,profile='read_only',created_by='cloud-review' WHERE id=?", [&t.id]).unwrap();
+        if status == "done" {
+            st.store.set_turn_status(&t.id, 0, "idle", None, Some("fixture-turn")).unwrap();
+            st.store.mark_worker_done(&t.id, 0).unwrap();
+        } else {
+            st.store.set_turn_status(&t.id, 0, status, None, Some("fixture-turn")).unwrap();
+        }
+    }
+    assert!(notices::take(&st, &st.sink(), &c).is_some());
+    let notes: String = st.store.items(&c.id, None).unwrap().into_iter().map(|i| i.text).collect();
+    assert_eq!(notes.matches("finished its review turn").count(), 1, "{notes}");
+    assert_eq!(notes.matches("stopped before its review ended").count(), 1, "{notes}");
+    assert!(!notes.contains("blocked"), "{notes}");
+}
+
 #[tokio::test]
 async fn journal_ack_is_bounded_and_rolls_back_with_the_coordinator_note() {
     let root = tempfile::tempdir().unwrap();

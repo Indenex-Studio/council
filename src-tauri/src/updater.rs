@@ -13,6 +13,7 @@ use crate::state::Shared;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -144,7 +145,9 @@ pub fn start_after_exit() {
     if !RESTART.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    if let Some(Err(e)) = exe().map(|e| std::process::Command::new(e).spawn()) {
+    // Not on this copy's output: whatever reads that may go away with it.
+    let start = |e| std::process::Command::new(e).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    if let Some(Err(e)) = exe().map(start) {
         eprintln!("council: could not start the new version; open Council again ({e})");
     }
 }
