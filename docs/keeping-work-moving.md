@@ -78,12 +78,28 @@ A crashed worker that waits for a free slot or for files is still resumed when t
 than ten minutes, and the coordinator is told what it waits for. A worker whose finished process
 exits by itself stays idle, so its work is reviewed.
 
-A coordinator whose turn ends on a lost connection, or because the service is down, is sent on by
-itself: after 30 seconds, then at growing distances up to 10 minutes, until it works. It gets a short
-note in the same session, not its last message again, and is told that what the turn already did stands.
-After more than half an hour of that the user is told once. A request the service refused, or a process
-that died, doesn't count as a lost connection. Nothing is sent once the user has written to it or stopped it, or when the failure is a day old. After
-any other failure it gets its waiting notes at most three times in a row, also while its process lives on.
+A coordinator that failed for any reason but a lost connection gets its waiting notes at most three times
+in a row, also while its process lives on.
+
+## Lost connections
+
+A turn that ends on a lost connection, or because the service is down, is continued until it works. The
+thread gets a short note in the same session, not its last message again, and is told that what the turn
+already did stands. A request the service refused, or a process that died, doesn't count as a lost
+connection. Nothing is sent once someone has written to the thread or stopped it, or when the failure is
+a day old.
+
+- **When.** While anything waits for the connection, `projects/net.rs` looks every five seconds whether
+  it can connect to Anthropic, OpenAI or GitHub. It sends nothing. Once it can again, everything that
+  waits goes on at once, in every project. While it can't, a turn is tried only every ten minutes, in
+  case the look is wrong. Otherwise (behind a proxy, or when only the service is down) it is tried right
+  away, after 30 seconds, then at growing distances up to ten minutes.
+- **Coordinators.** After half an hour, or eight tries, the user is told once.
+- **Local workers and reviewers**, while handoffs are on. A drop uses up neither the crash budget nor
+  `max_retries`. A cut-off review stays that reviewer's, so no second one starts. A worker waits for its
+  slot and files like any other start, and is left alone when newer work replaces it. After eight tries
+  within two hours the coordinator is told once.
+- **Cloud launches** that wait for GitHub start again at once, and aren't given up during a drop.
 
 ## Publishing
 

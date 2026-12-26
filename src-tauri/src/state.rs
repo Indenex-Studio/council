@@ -55,6 +55,8 @@ pub struct AppState {
     pub pending_notes: Mutex<HashMap<String, Vec<crate::projects::coordinator::PendingNote>>>,
     /// Per project, why notes aren't reaching its coordinator: retry backoff and the one escalation.
     pub(crate) note_delivery: Mutex<HashMap<String, crate::projects::coordinator::Delivery>>,
+    /// Whether the network works, as far as Council looked (projects::net).
+    pub(crate) link: Mutex<crate::projects::net::Link>,
     pub(crate) notice_timers: Mutex<std::collections::HashSet<String>>,
     /// Threads that were running when Council last closed (resumed at start-up when the user asks).
     pub interrupted: Mutex<Vec<String>>,
@@ -113,6 +115,7 @@ impl AppState {
             steps: Default::default(),
             pending_notes,
             note_delivery: Default::default(),
+            link: Default::default(),
             notice_timers: Default::default(),
             interrupted: Default::default(),
             queue_lock: Default::default(),

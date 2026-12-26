@@ -299,6 +299,27 @@ async fn a_cloud_launch_that_github_held_up_starts_again_by_itself() {
     assert_eq!(fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), 1);
 }
 
+/// The connection being away for longer than all its tries is no reason to give a launch up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloud_launch_waits_out_a_lost_connection_and_starts_when_it_is_back() {
+    let (d, st, sink, proj) = web_fixture();
+    net::seen(&st, &sink, true).await;
+    net::seen(&st, &sink, false).await;
+    fs::write(d.path().join("slow-clones"), "1000").unwrap();
+    let mut req = new(&proj, &st, BackendKind::Claude, "later");
+    req.cloud = true;
+    let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+    st.cloud_waits.lock().unwrap().insert(t.id.clone(), (12, 0));
+    until("a try after its last one", || st.cloud_waits.lock().unwrap().get(&t.id).is_some_and(|(n, at)| *n == 12 && *at > 0)).await;
+    assert_ne!(st.store.thread(&t.id).unwrap().status, "failed");
+    // Its next try would be due much later.
+    fs::write(d.path().join("slow-clones"), "0").unwrap();
+    st.cloud_waits.lock().unwrap().insert(t.id.clone(), (12, i64::MAX));
+    net::seen(&st, &sink, true).await;
+    until("the launch to go through", || st.store.thread(&t.id).unwrap().status == "cloud_pending").await;
+    assert_eq!(fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), 1, "one session");
+}
+
 /// Codex refused a task for the last time: whoever waits for its work is told.
 #[tokio::test]
 async fn a_cloud_task_given_up_after_refusals_is_reported_to_the_coordinator() {

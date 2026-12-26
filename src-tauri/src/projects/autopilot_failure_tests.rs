@@ -627,6 +627,65 @@ async fn a_worker_at_its_usage_limit_continues_by_itself_after_the_reset() {
     r.assert_everything_kept();
 }
 
+const GONE: &str = "No internet route";
+
+/// A drop longer than the crash budget used to stop a worker for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_cut_off_by_lost_connections_goes_on_whenever_they_are_back() {
+    let mut r = rig(3, 1);
+    let sink = r.st().sink();
+    let offline = r.control().join("offline");
+    std::fs::write(&offline, "").unwrap();
+    let a = r.spawn("Parser", "Implement the parser.", &[]).await;
+    let tries = |r: &Rig| r.actions(&a).iter().filter(|x| x.starts_with("reconnect:")).count();
+    let failed = |r: &Rig, n: usize| tries(r) == n && r.status(&a) == "failed"
+        && r.st().store.items(&a, None).unwrap().iter().filter(|i| i.kind == "error" && i.text.contains(GONE)).count() == n + 1;
+    // The connection comes back for a moment, again and again.
+    for n in 1..=5 {
+        until("the drop", LIMIT, || failed(&r, n).then_some(())).await;
+        net::seen(r.st(), &sink, false).await;
+        heartbeat::tick(r.st(), &sink, crate::store::now_ms(), false).await;
+        assert!(failed(&r, n), "known to be away: nothing is tried");
+        if n == 5 {
+            std::fs::remove_file(&offline).unwrap();
+        }
+        net::seen(r.st(), &sink, true).await;
+    }
+    let log = Mutex::new(vec![]);
+    r.drive("the continued work to finish", true, &mut pass, &log, |r| r.status(&a) == "done").await;
+    let actions = r.actions(&a);
+    assert!(!actions.iter().any(|x| x == "escalate" || x.starts_with("resume:")), "{actions:?}");
+    assert_eq!((r.launches_in(&a), tries(&r), r.reviewers_of(&a).len()), (1, 6, 1), "the same session, once per drop");
+    let attempts: i64 = r.st().store.conn().query_row("SELECT attempts FROM orchestration_tasks WHERE id=?", [&a], |x| x.get(0)).unwrap();
+    assert_eq!(attempts, 0, "a drop is no failed attempt");
+    r.assert_everything_kept();
+}
+
+/// Its review used to be given to another reviewer, and after that to nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_cut_off_by_a_lost_connection_goes_on_and_is_not_replaced() {
+    let mut r = rig(3, 2);
+    let sink = r.st().sink();
+    let offline = r.control().join("offline");
+    let a = r.spawn("Parser", "Implement the parser.", &[]).await;
+    let reviewer = until("the review", LIMIT, || r.reviewers_of(&a).into_iter().find(|t| t.status == "working")).await;
+    let errors = |r: &Rig| r.st().store.items(&reviewer.id, None).unwrap().iter().filter(|i| i.kind == "error" && i.text.contains(GONE)).count();
+    until("the reviewer's turn", LIMIT, || std::fs::read_dir(r.control()).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("ready.")).then_some(())).await;
+    std::fs::write(&offline, "").unwrap();
+    until("the drop and one more try", LIMIT, || (errors(&r) == 2 && r.status(&reviewer.id) == "failed").then_some(())).await;
+    net::seen(r.st(), &sink, false).await;
+    for _ in 0..3 {
+        heartbeat::tick(r.st(), &sink, crate::store::now_ms(), false).await;
+    }
+    assert_eq!((r.reviewers_of(&a).len(), errors(&r)), (1, 2), "it waits, and nobody else reviews");
+    std::fs::remove_file(&offline).unwrap();
+    net::seen(r.st(), &sink, true).await;
+    let log = Mutex::new(vec![]);
+    r.drive("the review", true, &mut pass, &log, |r| r.status(&a) == "done").await;
+    assert_eq!((r.reviewers_of(&a).len(), r.launches_in(&reviewer.id)), (1, 1), "the same review");
+    r.assert_everything_kept();
+}
+
 /// A crashed worker that found no free slot within ten minutes used to be forgotten.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_that_waits_long_for_a_slot_is_still_resumed() {

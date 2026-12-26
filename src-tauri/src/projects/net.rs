@@ -1,0 +1,179 @@
+//! Going on as soon as a lost connection is back.
+//!
+//! A turn that loses its connection ends "failed" ([`cut_off`]), and so does the next one while the
+//! connection is still away. While such a coordinator, local worker or local review waits, or a cloud
+//! launch waits for GitHub, Council looks every few seconds whether it can connect to anything, and
+//! continues them all the moment it can again (`watch`). Nothing is asked and nothing is sent, so a
+//! look costs next to nothing.
+//!
+//! The look can be wrong: behind a proxy a direct connection never works, and a service can be down
+//! while the network is fine. So it only decides how soon a waiting turn is tried again ([`due`]),
+//! never whether.
+use super::{autopilot, coordinator, heartbeat, queue, Sink};
+use crate::state::AppState;
+use crate::store::{now_ms, Thread};
+use rusqlite::OptionalExtension;
+use std::sync::Arc;
+use std::time::Duration;
+
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+const LOOK_FOR: Duration = Duration::from_secs(3);
+/// Any one of them answering means that the network works.
+const PLACES: [&str; 3] = ["api.anthropic.com:443", "api.openai.com:443", "github.com:443"];
+/// A look older than this says nothing any more.
+const FRESH_MS: i64 = 30_000;
+/// First wait before another try. Doubles per try, capped at [`MAX_RETRY_MS`].
+const RETRY_MS: i64 = 30_000;
+const MAX_RETRY_MS: i64 = 10 * 60_000;
+/// An older failure isn't picked up any more: the user has moved on.
+pub(super) const CUT_OFF_MS: i64 = 24 * 60 * 60_000;
+
+/// What the looks have shown.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Link {
+    /// The newest look: when, and whether anything answered.
+    last: Option<(i64, bool)>,
+    /// A look worked before, so one that doesn't means something.
+    worked: bool,
+    /// When the connection was last seen to come back.
+    back_at: i64,
+}
+
+impl Link {
+    /// Record a look. True when the connection has just come back.
+    pub(crate) fn saw(&mut self, up: bool, now: i64) -> bool {
+        let back = up && self.last.is_some_and(|(_, up)| !up);
+        if back {
+            self.back_at = now;
+        }
+        self.last = Some((now, up));
+        self.worked |= up;
+        back
+    }
+
+    pub(crate) fn away(&self, now: i64) -> bool {
+        self.worked && self.last.is_some_and(|(at, up)| !up && now - at < FRESH_MS)
+    }
+}
+
+pub(crate) fn link(st: &AppState) -> Link {
+    *st.link.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The wait after the `n`th try in a row.
+pub(super) fn backoff(n: u32) -> i64 {
+    RETRY_MS.saturating_mul(1 << n.saturating_sub(1).min(10)).min(MAX_RETRY_MS)
+}
+
+/// Whether a turn that was cut off at `failed_at` may be tried again, after `tries` in a row, the
+/// last one at `tried_at`: at once when the connection came back since, else at growing distances.
+/// While it is known to be away, only now and then, in case that is wrong.
+pub(super) fn due(link: &Link, failed_at: i64, tried_at: Option<i64>, tries: u32, now: i64) -> bool {
+    if link.away(now) {
+        return now >= tried_at.unwrap_or(0).max(failed_at) + MAX_RETRY_MS;
+    }
+    tried_at.is_none_or(|at| link.back_at > at || now >= at + backoff(tries))
+}
+
+/// When this thread's last turn failed on a lost connection, if it did and nobody has written to it since.
+pub(crate) fn cut_off(st: &AppState, t: &Thread) -> Option<i64> {
+    if t.status != "failed" {
+        return None;
+    }
+    let (kind, text, at): (String, String, i64) = st.store.conn().query_row(
+        "SELECT kind,text,created_at FROM thread_items WHERE thread_id=?1 AND kind<>'system' AND coalesce(status,'')<>'failed' ORDER BY rowid DESC LIMIT 1",
+        [&t.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional().ok()??;
+    (kind == "error" && now_ms() - at < CUT_OFF_MS && crate::backends::connection_lost(&text)).then_some(at)
+}
+
+/// The threads that wait for the connection.
+fn waiting(st: &AppState) -> Vec<Thread> {
+    let ids: Vec<String> = {
+        let c = st.store.conn();
+        let Ok(mut q) = c.prepare("SELECT id FROM threads WHERE status='failed' AND cloud=0 AND kind IN ('coordinator','worker') AND updated_at>?1") else { return vec![] };
+        q.query_map([now_ms() - CUT_OFF_MS], |r| r.get(0)).map(|r| r.flatten().collect()).unwrap_or_default()
+    };
+    ids.iter().filter_map(|id| st.store.thread(id).ok())
+        .filter(|t| (t.kind == "coordinator" || autopilot::continues_after_drop(st, t)) && cut_off(st, t).is_some())
+        .collect()
+}
+
+async fn look() -> bool {
+    let tries = PLACES.map(|p| Box::pin(async move {
+        match tokio::time::timeout(LOOK_FOR, tokio::net::TcpStream::connect(p)).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(()),
+        }
+    }));
+    futures_util::future::select_ok(tries).await.is_ok()
+}
+
+pub fn watch(st: Arc<AppState>) {
+    tokio::spawn(async move {
+        // What works normally, so that a later failure means something.
+        let up = look().await;
+        st.link.lock().unwrap_or_else(|p| p.into_inner()).saw(up, now_ms());
+        loop {
+            tokio::time::sleep(LOOK_EVERY).await;
+            if waiting(&st).is_empty() && !super::cloud_capacity::waits(&st) {
+                continue;
+            }
+            let up = look().await;
+            seen(&st, &st.sink(), up).await;
+        }
+    });
+}
+
+/// Record a look, and continue everything that waits when the connection has just come back.
+pub(super) async fn seen(st: &Arc<AppState>, sink: &Sink, up: bool) {
+    let back = st.link.lock().unwrap_or_else(|p| p.into_inner()).saw(up, now_ms());
+    if !back {
+        return;
+    }
+    let waiting = waiting(st);
+    eprintln!("council: the connection is back; {} threads were waiting for it", waiting.len());
+    for t in waiting {
+        if t.kind == "coordinator" {
+            let (st, sink) = (st.clone(), sink.clone());
+            // Side by side: starting one can take a while.
+            tokio::spawn(async move { heartbeat::wake(&st, &sink, t).await });
+        } else {
+            autopilot::spawn_advance(st.clone(), sink.clone(), t.id);
+        }
+    }
+    if super::cloud_capacity::stop_waiting(st) {
+        queue::recheck_after(st.clone(), sink.clone(), 0);
+    }
+}
+
+/// Told in place of the lost message: the session has that already, and all the turn did.
+pub(super) const GO_ON: &str = "A lost connection cut off your last turn. Continue where you left off. Everything you already did in that turn stands, so don't do it again. A command or tool call whose result you never saw may have gone through: check (`git status`, for example) before you repeat it.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_is_tried_at_once_when_the_connection_is_back() {
+        const MIN: i64 = 60_000;
+        let mut l = Link::default();
+        assert!(due(&l, 0, None, 0, 0), "the first try doesn't wait");
+        assert!(!due(&l, 0, Some(MIN), 5, 2 * MIN));
+        // A look that never worked proves nothing (a proxy): the usual distances hold.
+        assert!(!l.saw(false, 2 * MIN));
+        assert!(!l.away(2 * MIN) && due(&l, 0, Some(MIN), 1, 2 * MIN));
+        // Back: at once, but once.
+        assert!(l.saw(true, 3 * MIN));
+        assert!(due(&l, 0, Some(2 * MIN), 5, 3 * MIN));
+        assert!(!due(&l, 0, Some(3 * MIN), 5, 3 * MIN + 1));
+        assert!(!l.saw(true, 4 * MIN), "it didn't come back, it stayed");
+        // Known to be away: only every ten minutes.
+        assert!(!l.saw(false, 5 * MIN));
+        assert!(!due(&l, 5 * MIN, None, 0, 5 * MIN));
+        l.saw(false, 15 * MIN);
+        assert!(due(&l, 5 * MIN, None, 0, 15 * MIN) && !due(&l, 5 * MIN, Some(6 * MIN), 1, 15 * MIN));
+        // Nobody has looked for a while.
+        assert!(!l.away(16 * MIN));
+    }
+}
