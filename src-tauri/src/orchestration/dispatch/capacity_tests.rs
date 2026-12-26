@@ -364,7 +364,7 @@ fn a_full_project_explains_its_reservations() {
     assert_eq!((&b["reason"], &c["limit"], &c["max_parallel"]), (&json!("parallel_limit"), &json!("project_cap"), &json!(14)));
     assert_eq!((&c["confirmed"], &c["uncertain"], &c["released_finished"]), (&json!(1), &json!(13), &json!(1)));
     assert_eq!(c["uncertain_workers"], json!(numbers));
-    assert!(c["action"].as_str().unwrap().contains("mark the finished ones done"));
+    assert!(c["action"].as_str().unwrap().contains("mark_worker_done"));
     let text = c.to_string();
     for private in ["Secret", "secret", w.claude.as_str(), w.codex.as_str(), w.project.as_str()] {
         assert!(!text.contains(private), "{text}");
@@ -425,7 +425,7 @@ fn a_provider_limit_counts_only_that_provider() {
     let t = w.web("src/a", HOUR);
     let c = &w.block(&w.next("next"))["capacity"];
     assert_eq!((&c["uncertain_workers"], &c["limit"]), (&json!([t.number]), &json!("provider_cap")));
-    assert!(c["action"].as_str().unwrap().contains("mark the finished ones done"));
+    assert!(c["action"].as_str().unwrap().contains("mark_worker_done"));
     // No slots at all, set or left out of the map: nothing to wait for, whatever else runs.
     for caps in [json!({"claude": 0, "codex": 3}), json!({"codex": 3})] {
         for busy in [false, true] {
