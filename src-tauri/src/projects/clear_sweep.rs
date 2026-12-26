@@ -7,7 +7,7 @@
 //! they pass, the next look clears the pull request.
 //!
 //! A commit is settled once. If somebody takes the label off again, it stays off.
-use super::{autopilot, coordinator, git, instructions, note, publication, status, AppState, Sink};
+use super::{autopilot, coordinator, git, instructions, note, player_reports, publication, status, AppState, Sink};
 use crate::github::{self, clearance, publication::Destination};
 use crate::store::{now_ms, Item, Thread};
 use anyhow::{ensure, Context, Result};
@@ -86,7 +86,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
             continue;
         }
         let Ok((evidence, sha)) = reviewed(st, &t) else { continue };
-        if autopilot::closed(st, &t.id, &sha) || !due(st, format!("clear:{}:{evidence}", t.id)) {
+        if autopilot::closed(st, &t.id, &sha) || !due(st, format!("clear:{}:{evidence}{}", t.id, player_reports::ok_key(st, &t))) {
             continue;
         }
         match look(st, sink, &t).await {
@@ -153,6 +153,15 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     // Handoffs don't review an unchanged commit again, so this is told about for their workers too.
     if let Err(e) = asked_for_more(st, &t) {
         return if pr.labelled { Ok(false) } else { lacks("not-cleared:asked", e) };
+    }
+    // A fix for a player's report: the user is asked once for a commit, and their yes brings it back here.
+    if player_reports::ensure_may_merge(st, &t).is_err() {
+        if !pr.labelled {
+            if let Some(text) = player_reports::hold(st, sink, &t, &url, head, false)? {
+                note(st, sink, &t.id, &text);
+            }
+        }
+        return Ok(false);
     }
     let check = || {
         // Turned down meanwhile. If somebody else cleared it meanwhile, the label is right.

@@ -269,6 +269,7 @@ pub(super) async fn try_clear(st: &AppState, t: &Thread, repo: &str, url: &str, 
     let (branch, base) = (t.branch.as_deref().context("Missing branch")?, t.base.as_deref().context("Missing base")?);
     github::verify_pr(st, repo, branch, base, url, sha).await?;
     check()?;
+    super::player_reports::ensure_may_merge(st, t)?;
     github::mark_ready(st, repo, url).await?;
     github::clearance::add(st, repo, url, branch, base, sha, check).await
 }
@@ -281,6 +282,27 @@ async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sh
     } else {
         let branch = t.branch.as_deref().unwrap_or_default();
         let base = t.base.as_deref().unwrap_or_default();
+        // A fix for a player's report waits for the user first, where a label is all it takes to merge.
+        let held = match super::player_reports::ensure_may_merge(st, t) {
+            Ok(()) => Ok(None),
+            Err(_) => match github::clearance::used(st, repo).await {
+                Ok(false) => Ok(None),
+                Ok(true) => super::player_reports::hold(st, sink, t, url, sha, true),
+                Err(e) => Err(e),
+            },
+        };
+        match held {
+            Ok(None) => {}
+            Ok(Some(text)) => {
+                note(st, sink, &t.id, &text);
+                return text;
+            }
+            Err(e) => {
+                let text = format!("Couldn't ask the user whether {url} may merge ({e:#}), so it isn't cleared. Call open_pr again.");
+                note(st, sink, &t.id, &text);
+                return text;
+            }
+        }
         match github::clearance::add(st, repo, url, branch, base, sha, check).await {
             Ok(Clearance::Unused) => return "It's ready for review.".into(),
             Ok(Clearance::Kept) => {

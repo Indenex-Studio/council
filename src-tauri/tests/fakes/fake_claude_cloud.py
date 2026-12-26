@@ -10,6 +10,19 @@ probe = a in (['exec','--help'], ['exec','resume','--help'])
 if not probe and a[:2]==['exec','resume']:
     with (root/'calls').open('a') as log:
         print(a[-1],file=log)
+# "issues.json": the repository's issues, as `gh issue view` gives them.
+if a[:2] in (['issue','list'],['issue','view']) and (root/'issues.json').exists():
+    issues = json.loads((root/'issues.json').read_text())
+    if a[1]=='view':
+        found = [i for i in issues if str(i['number'])==a[2]]
+        print(json.dumps(found[0])) if found else sys.exit('issue not found')
+    else:
+        want = a[a.index('--state')+1]
+        found = [i for i in issues if want=='all' or i['state']=='OPEN']
+        if '--label' in a: found = [i for i in found if a[a.index('--label')+1] in [l['name'] for l in i['labels']]]
+        found.sort(key=lambda i: -i['number'])
+        print(json.dumps(found[:int(a[a.index('--limit')+1])]))
+    sys.exit(0)
 if a[0]=='issue' or a[:2]==['label','create']:
     with (root/'writes').open('a') as log:
         print(' '.join(a[:2]),a[a.index('--repo')+1],file=log)
