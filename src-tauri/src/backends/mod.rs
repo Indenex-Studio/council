@@ -410,9 +410,32 @@ pub fn classify_error_text(msg: &str) -> BackendError {
     }
 }
 
+/// Whether a turn that ended with this message only lost its connection, or found the service down.
+/// Nothing is wrong with the turn itself, so going on later is safe and likely to work.
+pub fn connection_lost(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    classify_error_text(msg) == BackendError::Other
+        && ["no internet route", "check your connection", "connection error", "unable to connect", "network is unreachable",
+            "waiting for network", "ehostunreach", "enetunreach", "enotfound", "eai_again", "econnrefused", "econnreset", "etimedout",
+            "socket hang up", "fetch failed", "connection reset", "connection closed", "request timed out", "stream disconnected",
+            "stream closed before", "api error: 5", "overloaded", "service unavailable"]
+            .iter().any(|k| m.contains(k))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_connection_is_told_from_other_errors() {
+        for m in ["API Error: No internet route — check your connection or VPN (EHOSTUNREACH)", "API Error: Connection error.",
+            "API Error: 529 {\"type\":\"overloaded_error\"}", "stream disconnected before completion: error sending request"] {
+            assert!(connection_lost(m), "{m}");
+        }
+        for m in ["API Error: 400 prompt is too long", "You've hit your weekly limit", "Please run /login · API Error: 401 unauthorized", "The turn failed", "interrupted"] {
+            assert!(!connection_lost(m), "{m}");
+        }
+    }
 
     pub(crate) fn acct(kind: BackendKind, folder: Option<&str>) -> Account {
         Account { id: "a1".into(), kind, name: "A".into(), folder: folder.map(PathBuf::from) }
