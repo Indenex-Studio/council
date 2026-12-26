@@ -89,3 +89,21 @@ any other failure it gets its waiting notes at most three times in a row, also w
 
 A passed review stays valid when GitHub is away while the pull request is opened. Every check runs
 again on the next try. Any other failure still makes the review stale.
+
+Nobody is asked whether to open a pull request. With automatic handoffs on and "Ask me before the
+coordinator changes anything on GitHub" off, `projects/auto_publish.rs` opens it within a pass or two of
+the heartbeat, through the same `publish_reviewed` as `open_pr`, and pushes a local worker's later
+reviewed commits to it. It needs the same evidence, and a worker that was asked for nothing since.
+
+- **Holds** are recorded, not remembered: `hold_pr`, `hold_pr` in `spawn_worker`, and `not_needed` in
+  `mark_worker_done`. A hold stops opening, updating and clearing, and takes `cleared` off. The user's own
+  "Push and open PR" ends it.
+- **Older workers** (created before this was on, or before the setting was last turned back) may have
+  been held in words only. The coordinator is told about each once and opens it without asking.
+- **One at a time:** `AppState::publishing` keeps Council and the coordinator from publishing the same
+  worker at once. A pull request that somebody else opened or closed for the branch is left alone.
+- **Other failures** are told to the coordinator once for each commit.
+
+A review that the coordinator started is replaced once when its connection is lost, and also when it
+ended without a verdict line, for workers that are already done or visual too. If the replacement ends
+without a verdict as well, the coordinator is told.

@@ -136,6 +136,9 @@ elif a[:2]==['api','graphql']:
 elif a[:2]==['api','user']:
     assert a[2:]==['--method','GET','--jq','.id']
     print(42)
+elif a[:2]==['api',f'repos/{canonical}/pulls'] and 'state=all' in a:
+    known = (root/'other-pr').exists() or (root/'created').exists()
+    print(json.dumps([dict(html_url=url,state='closed' if (root/'other-pr').exists() else 'open',merged_at=None,head=dict(sha=(root/'head').read_text()))] if known else []))
 elif a[:2]==['api',f'repos/{canonical}/pulls']:
     assert a[2:7]==['--method','GET','-f','state=open','-f']
     assert a[8:]==['-f','per_page=2']

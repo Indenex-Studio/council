@@ -243,6 +243,8 @@ pub async fn open_pr(
     title: &str,
     closes: bool,
 ) -> Result<String> {
+    // The user's own click in the app ends any hold.
+    super::auto_publish::release(st, thread_id)?;
     let mut t = st.store.thread(thread_id)?;
     github::reservation::verify(st, &mut t).await?;
     let approved = capture(st, sink, &t).await?;
@@ -308,6 +310,9 @@ pub(super) async fn clear_reviewed(st: &AppState, sink: &Sink, t: &Thread) -> Re
     if !settings.github_enabled || settings.github_confirm_writes {
         return Ok(String::new());
     }
+    if let Some(why) = super::auto_publish::held(st, &t.id) {
+        return Ok(format!("Its pull request is on hold ({why}), so Council didn't clear it."));
+    }
     let mut t = t.clone();
     github::reservation::verify(st, &mut t).await?;
     let approved = capture(st, sink, &t).await?;
@@ -325,7 +330,7 @@ pub(super) async fn clear_reviewed(st: &AppState, sink: &Sink, t: &Thread) -> Re
         return Ok(format!("{url} was put back to draft, so Council left it alone: call open_pr when it may merge."));
     }
     github::verify_pr(st, destination.canonical(), t.branch.as_deref().unwrap_or_default(), t.base.as_deref().unwrap_or_default(), &url, &approved.commit).await?;
-    let check = || approved.check(st, &t, None).map(|_| ());
+    let check = || super::auto_publish::not_held(st, &t.id).and_then(|_| approved.check(st, &t, None).map(|_| ()));
     check()?;
     Ok(clear(st, sink, &t, destination.canonical(), &url, &approved.commit, &check).await)
 }
@@ -419,6 +424,32 @@ async fn withdraw(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str, why: W
     settled
 }
 
+/// The only publication of a worker's work under way.
+struct Publishing<'a>(&'a AppState, String);
+
+impl<'a> Publishing<'a> {
+    /// Refused while another one runs, or when one has finished since `t` was read. Neither says
+    /// anything about the review.
+    fn start(st: &'a AppState, t: &Thread) -> Result<Self> {
+        ensure!(
+            st.publishing.lock().unwrap_or_else(|p| p.into_inner()).insert(t.id.clone()),
+            "Council is publishing this work right now. Look at its pull request in a minute."
+        );
+        let running = Self(st, t.id.clone());
+        let now = st.store.thread(&t.id)?.pr_url;
+        if let Some(url) = now.filter(|url| t.pr_url.as_ref() != Some(url)) {
+            bail!("Council has just opened {url} for this work.");
+        }
+        Ok(running)
+    }
+}
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        self.0.publishing.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
+    }
+}
+
 /// `destination` is the one resolved before, and shown in, the user's confirmation.
 /// It is never resolved afresh here, only rechecked.
 #[allow(clippy::too_many_arguments)]
@@ -436,7 +467,9 @@ pub(crate) async fn publish_reviewed(
     let branch = t.branch.as_deref().context("Missing branch")?;
     let base = t.base.as_deref().context("Missing base")?;
     let sha = &approved.commit;
-    let check = || approved.check(st, t, None).map(|_| ());
+    // One at a time for each worker: Council and its coordinator may both get to it.
+    let _publishing = Publishing::start(st, t)?;
+    let check = || super::auto_publish::not_held(st, &t.id).and_then(|_| approved.check(st, t, None).map(|_| ()));
     let result: Result<Published> = async {
         check()?;
         ensure!(
@@ -518,7 +551,7 @@ pub(crate) async fn publish_reviewed(
         // commit, checked just above: ready for review, and cleared for a repository that merges by
         // itself. Council still never merges.
         let saved = Thread { pr_url: Some(url.clone()), ..t.clone() };
-        let merging = clear(st, sink, &saved, repo, &url, sha, &|| approved.check(st, &saved, None).map(|_| ())).await;
+        let merging = clear(st, sink, &saved, repo, &url, sha, &|| super::auto_publish::not_held(st, &t.id).and_then(|_| approved.check(st, &saved, None).map(|_| ()))).await;
         emit(sink, &t.id, "pr", json!({"url": url}));
         Ok(Published { url, merging })
     }
@@ -526,7 +559,8 @@ pub(crate) async fn publish_reviewed(
     if let Err(e) = &result {
         // A GitHub that is slow or away says nothing about the review. It keeps counting for its
         // commit, and every check above runs again on the next try.
-        if !super::autopilot::may_pass(e) {
+        // Neither does a hold that came in meanwhile.
+        if !super::autopilot::may_pass(e) && super::auto_publish::held(st, &t.id).is_none() {
             invalidate(st, sink, &approved.review)?;
         }
         note(

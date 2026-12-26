@@ -10,6 +10,7 @@ pub(crate) mod cloud_capacity;
 mod cloud_rescue;
 mod cloud_failure;
 pub mod claude_cloud;
+pub(crate) mod auto_publish;
 mod clear_sweep;
 mod codex_progress;
 pub mod coordinator;

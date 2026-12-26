@@ -144,6 +144,8 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     steps::run(st, sink, "instructions".into(), PART, |st, sink| Box::pin(async move { super::instructions::reconcile(&st, &sink).await })).await;
     // Picks up handoffs a restart or a lost status event left behind.
     steps::run(st, sink, "handoffs".into(), PART, |st, sink| Box::pin(async move { super::autopilot::reconcile(&st, &sink).await })).await;
+    // Reviewed work that has no pull request yet.
+    steps::run(st, sink, "publishing".into(), PART, |st, sink| Box::pin(async move { super::auto_publish::run(&st, &sink).await })).await;
     // Pull requests from before Council cleared them by itself.
     steps::run(st, sink, "clearing".into(), PART, |st, sink| Box::pin(async move { super::clear_sweep::run(&st, &sink).await })).await;
     // Workers stopped to save memory: prompt their coordinator once it has recovered.
