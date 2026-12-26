@@ -87,7 +87,8 @@ A turn that ends on a lost connection, or because the service is down, is contin
 thread gets a short note in the same session, not its last message again, and is told that what the turn
 already did stands. A request the service refused, or a process that died, doesn't count as a lost
 connection. Nothing is sent once someone has written to the thread or stopped it, or when the failure is
-a day old.
+a day old, unless Council took the worker on before that. A failed thread with a message on its way is
+left alone for five minutes, so no other step sends it a second one.
 
 - **When.** While anything waits for the connection, `projects/net.rs` looks every five seconds whether
   it can connect to Anthropic, OpenAI or GitHub. It sends nothing. Once it can again, everything that
@@ -99,7 +100,8 @@ a day old.
   `max_retries`. A cut-off review stays that reviewer's, so no second one starts. A worker waits for its
   slot and files like any other start, and is left alone when newer work replaces it. After eight tries
   within two hours the coordinator is told once.
-- **Cloud launches** that wait for GitHub start again at once, and aren't given up during a drop.
+- **Cloud launches** that wait for GitHub start again at once, and aren't given up during a drop. A try that
+  a returning connection starts is extra, so a flapping one doesn't use up the launch's own.
 
 ## Publishing
 

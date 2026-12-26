@@ -1164,6 +1164,10 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     if crate::orchestration::archive::is_archived(&st.store.conn(), &t.id) {
         return;
     }
+    // On its way again: its status follows once the message has reached it.
+    if !t.cloud && super::net::message_under_way(st, &t) {
+        return;
+    }
     if continues_after_drop(st, &t) {
         if let Some(failed_at) = super::net::cut_off(st, &t) {
             match Box::pin(reconnect(st, sink, &t, failed_at)).await {
@@ -1539,7 +1543,7 @@ async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str,
     };
     // Restarted, stopped or replaced since this pass read it.
     let current = st.store.thread(&t.id)?;
-    if current.status != "failed" || current.generation != t.generation {
+    if current.status != "failed" || current.generation != t.generation || current.updated_at != t.updated_at || super::net::message_under_way(st, &current) {
         release(st, &t.id, head, &action);
         return Ok(());
     }
@@ -1694,6 +1698,12 @@ async fn reconnect(st: &Arc<AppState>, sink: &Sink, t: &Thread, failed_at: i64) 
         let answered = verdicts(&st.store.items(&target, None)?).iter().any(|v| v.by_thread == t.id) || is_blocked(st, &target, &t.id);
         if answered || superseded(st, t, &target).await? {
             return Ok(false);
+        }
+    }
+    if let Some((error, _)) = super::net::lost(st, t) {
+        let seen = super::net::taken_on(&error);
+        if claim(st, &t.id, "", &seen, None)? {
+            complete(st, &t.id, "", &seen);
         }
     }
     // Someone else has its job by now.

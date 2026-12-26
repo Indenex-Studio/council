@@ -320,6 +320,27 @@ async fn a_cloud_launch_waits_out_a_lost_connection_and_starts_when_it_is_back()
     assert_eq!(fs::read_to_string(d.path().join("launches")).unwrap().lines().count(), 1, "one session");
 }
 
+/// Each return of the connection starts an extra try at once. Those don't use up the launch's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_comes_and_goes_does_not_use_up_a_cloud_launch() {
+    let (d, st, sink, proj) = web_fixture();
+    fs::write(d.path().join("slow-clones"), "1000").unwrap();
+    let mut req = new(&proj, &st, BackendKind::Claude, "later");
+    req.cloud = true;
+    let t = start_thread(st.clone(), sink.clone(), req).await.unwrap();
+    let tries = || texts(&st, &t.id).iter().filter(|x| x.contains("failed before anything was sent")).count();
+    for n in 1..=14 {
+        until("the next try", || tries() >= n).await;
+        // Its own next try would be due much later.
+        if let Some(w) = st.cloud_waits.lock().unwrap().get_mut(&t.id) {
+            w.1 = i64::MAX;
+        }
+        net::seen(&st, &sink, false).await;
+        net::seen(&st, &sink, true).await;
+    }
+    assert_ne!(st.store.thread(&t.id).unwrap().status, "failed");
+}
+
 /// Codex refused a task for the last time: whoever waits for its work is told.
 #[tokio::test]
 async fn a_cloud_task_given_up_after_refusals_is_reported_to_the_coordinator() {

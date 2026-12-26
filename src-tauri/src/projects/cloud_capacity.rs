@@ -133,10 +133,13 @@ pub(super) fn waits(st: &AppState) -> bool {
     !st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
 }
 
-/// The connection is back: nothing has to wait for its next try. True if something did.
+/// The connection is back: nothing has to wait for its next try. True if something did. That try is
+/// extra: a connection that comes and goes doesn't use up a launch's own.
 pub(super) fn stop_waiting(st: &AppState) -> bool {
     let mut waits = st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner());
-    waits.values_mut().for_each(|(_, until)| *until = 0);
+    for (tries, until) in waits.values_mut().filter(|(_, until)| *until > 0) {
+        (*tries, *until) = (tries.saturating_sub(1), 0);
+    }
     !waits.is_empty()
 }
 

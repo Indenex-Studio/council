@@ -76,22 +76,51 @@ pub(super) fn due(link: &Link, failed_at: i64, tried_at: Option<i64>, tries: u32
 }
 
 /// When this thread's last turn failed on a lost connection, if it did and nobody has written to it since.
+/// A worker that Council took on in time stays due, however long the connection is away.
 pub(crate) fn cut_off(st: &AppState, t: &Thread) -> Option<i64> {
+    let (id, at) = lost(st, t)?;
+    (now_ms() - at < CUT_OFF_MS || autopilot::completed_at(st, &t.id, "", &taken_on(&id)).is_some()).then_some(at)
+}
+
+/// The step that records that Council continues this worker after this failure.
+pub(super) fn taken_on(error: &str) -> String {
+    format!("drop:{error}")
+}
+
+/// The error a failed thread's last turn ended on, and when, if that is a lost connection. A message of
+/// Council's own that never reached the thread (an exit cut it off) doesn't hide it.
+pub(super) fn lost(st: &AppState, t: &Thread) -> Option<(String, i64)> {
     if t.status != "failed" {
         return None;
     }
-    let (kind, text, at): (String, String, i64) = st.store.conn().query_row(
-        "SELECT kind,text,created_at FROM thread_items WHERE thread_id=?1 AND kind<>'system' AND coalesce(status,'')<>'failed' ORDER BY rowid DESC LIMIT 1",
-        [&t.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    let (id, kind, text, at): (String, String, String, i64) = st.store.conn().query_row(
+        "SELECT id,kind,text,created_at FROM thread_items WHERE thread_id=?1 AND kind<>'system' AND coalesce(status,'')<>'failed'
+         AND NOT (kind='user' AND label='Council' AND created_at>=?2 AND created_at<?3) ORDER BY rowid DESC LIMIT 1",
+        rusqlite::params![t.id, t.updated_at.unwrap_or(i64::MAX), now_ms() - UNDER_WAY_MS],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     ).optional().ok()??;
-    (kind == "error" && now_ms() - at < CUT_OFF_MS && crate::backends::connection_lost(&text)).then_some(at)
+    (kind == "error" && crate::backends::connection_lost(&text)).then_some((id, at))
+}
+
+/// How long a message may take to reach a thread. Starting its process again is part of that.
+const UNDER_WAY_MS: i64 = 5 * 60_000;
+
+/// Whether a message was sent to this failed thread since it failed: it is about to go on, so its old
+/// failure is nobody's concern any more.
+pub(super) fn message_under_way(st: &AppState, t: &Thread) -> bool {
+    t.status == "failed" && st.store.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND kind='user' AND coalesce(status,'')<>'failed' AND created_at>=?2 AND created_at>=?3)",
+        rusqlite::params![t.id, t.updated_at.unwrap_or(i64::MAX), now_ms() - UNDER_WAY_MS], |r| r.get(0),
+    ).unwrap_or(false)
 }
 
 /// The threads that wait for the connection.
 fn waiting(st: &AppState) -> Vec<Thread> {
     let ids: Vec<String> = {
         let c = st.store.conn();
-        let Ok(mut q) = c.prepare("SELECT id FROM threads WHERE status='failed' AND cloud=0 AND kind IN ('coordinator','worker') AND updated_at>?1") else { return vec![] };
+        let _ = autopilot::init(&c);
+        let Ok(mut q) = c.prepare("SELECT id FROM threads WHERE status='failed' AND cloud=0 AND kind IN ('coordinator','worker') AND (updated_at>?1
+            OR EXISTS(SELECT 1 FROM autopilot_actions a WHERE a.thread_id=threads.id AND a.action LIKE 'drop:%'))") else { return vec![] };
         q.query_map([now_ms() - CUT_OFF_MS], |r| r.get(0)).map(|r| r.flatten().collect()).unwrap_or_default()
     };
     ids.iter().filter_map(|id| st.store.thread(id).ok())

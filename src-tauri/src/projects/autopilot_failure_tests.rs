@@ -686,6 +686,109 @@ async fn a_review_cut_off_by_a_lost_connection_goes_on_and_is_not_replaced() {
     r.assert_everything_kept();
 }
 
+/// A worker that lost its connection twice (Council tried it again once) and still has none.
+async fn cut_off_worker(r: &mut Rig, title: &str) -> String {
+    std::fs::write(r.control().join("offline"), "").unwrap();
+    let id = r.spawn(title, "Implement it.", &[]).await;
+    until("the drop and one more try", LIMIT, || (drops(r, &id) == 2 && r.status(&id) == "failed").then_some(())).await;
+    id
+}
+
+fn drops(r: &Rig, id: &str) -> usize {
+    r.st().store.items(id, None).unwrap().iter().filter(|i| i.kind == "error" && i.text.contains(GONE)).count()
+}
+
+fn told_to_go_on(r: &Rig, id: &str) -> usize {
+    r.st().store.items(id, None).unwrap().iter().filter(|i| i.text == net::GO_ON).count()
+}
+
+async fn ticks(r: &Rig, n: usize) {
+    for _ in 0..n {
+        heartbeat::tick(r.st(), &r.st().sink(), crate::store::now_ms(), false).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The message is saved before the status changes. A pass in between took the drop for a crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_is_about_to_go_on_gets_no_second_message() {
+    let mut r = rig(6, 1);
+    let sink = r.st().sink();
+    let a = cut_off_worker(&mut r, "Parser").await;
+    net::seen(r.st(), &sink, false).await;
+    r.st().store.add_item(&a, "user", "Council", net::GO_ON, None, Some("sending"), None).unwrap();
+    autopilot::advance(r.st(), &sink, &a).await;
+    ticks(&r, 2).await;
+    assert_eq!((told_to_go_on(&r, &a), r.status(&a).as_str()), (2, "failed"));
+    // Council was closed before it arrived: it is sent after a while.
+    let old = 6 * 60_000;
+    r.st().store.conn().execute("UPDATE threads SET updated_at=updated_at-?1", [old]).unwrap();
+    r.st().store.conn().execute("UPDATE thread_items SET created_at=created_at-?1", [old]).unwrap();
+    net::seen(r.st(), &sink, true).await;
+    ticks(&r, 1).await;
+    until("the next drop", LIMIT, || (drops(&r, &a) == 3 && r.status(&a) == "failed").then_some(())).await;
+    assert_eq!(told_to_go_on(&r, &a), 3);
+
+    // The connection's return, other passes and a heartbeat at the same moment.
+    let b = cut_off_worker(&mut r, "Lexer").await;
+    for n in 3..=5 {
+        net::seen(r.st(), &sink, false).await;
+        net::seen(r.st(), &sink, true).await;
+        for _ in 0..4 {
+            autopilot::spawn_advance(r.st().clone(), sink.clone(), b.clone());
+        }
+        ticks(&r, 1).await;
+        until("the next drop", LIMIT, || (drops(&r, &b) == n && r.status(&b) == "failed").then_some(())).await;
+        assert_eq!(told_to_go_on(&r, &b), n - 1, "one message per drop");
+    }
+    for id in [&a, &b] {
+        let actions = r.actions(id);
+        assert!(!actions.iter().any(|x| x.starts_with("crash:") || x.starts_with("resume:")), "{actions:?}");
+    }
+}
+
+/// Offline over a weekend, with Council closed or the computer asleep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_cut_off_for_days_still_goes_on() {
+    let mut r = rig(3, 1);
+    let sink = r.st().sink();
+    let a = cut_off_worker(&mut r, "Parser").await;
+    until("Council to take it on", LIMIT, || (r.actions(&a).iter().filter(|x| x.starts_with("drop:")).count() == 2).then_some(())).await;
+    {
+        let (c, ms) = (r.st().store.conn(), 60 * 60 * 60_000_i64);
+        c.execute("UPDATE threads SET updated_at=updated_at-?1", [ms]).unwrap();
+        c.execute("UPDATE thread_items SET created_at=created_at-?1", [ms]).unwrap();
+        c.execute("UPDATE autopilot_actions SET created_at=created_at-?1", [ms]).unwrap();
+    }
+    std::fs::remove_file(r.control().join("offline")).unwrap();
+    net::seen(r.st(), &sink, false).await;
+    net::seen(r.st(), &sink, true).await;
+    let log = Mutex::new(vec![]);
+    r.drive("the continued work to finish", true, &mut pass, &log, |r| r.status(&a) == "done").await;
+    assert_eq!(r.launches_in(&a), 1);
+}
+
+/// What a person stopped or closed stays so, and real failures still use up the retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_worker_that_waits_for_the_connection_goes_on() {
+    let mut r = rig(4, 1);
+    let sink = r.st().sink();
+    let mut ids = vec![];
+    for title in ["Parser", "Lexer", "Docs"] {
+        ids.push(cut_off_worker(&mut r, title).await);
+    }
+    net::seen(r.st(), &sink, false).await;
+    super::stop(r.st(), &ids[0]).await.unwrap();
+    until("the stop", LIMIT, || (r.status(&ids[0]) == "stopped").then_some(())).await;
+    r.st().store.set_thread_status(&ids[1], "done", None).unwrap();
+    // Three real failures before this drop, with max_retries at 2.
+    r.st().store.conn().execute("UPDATE orchestration_tasks SET attempts=4 WHERE id=?", [&ids[2]]).unwrap();
+    net::seen(r.st(), &sink, true).await;
+    ticks(&r, 5).await;
+    assert!(ids.iter().all(|id| told_to_go_on(&r, id) == 1), "{:?}", r.summary());
+    assert!(r.actions(&ids[2]).iter().any(|x| x == "escalate"));
+}
+
 /// A crashed worker that found no free slot within ten minutes used to be forgotten.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_that_waits_long_for_a_slot_is_still_resumed() {
