@@ -47,11 +47,11 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
             continue;
         }
         let Ok(sha) = reviewed(st, &t) else { continue };
-        if autopilot::settled(st, &t.id, &sha) || !due(st, format!("clear:{}:{sha}", t.id)) {
+        if autopilot::closed(st, &t.id, &sha) || !due(st, format!("clear:{}:{sha}", t.id)) {
             continue;
         }
         match look(st, sink, &t).await {
-            Ok(true) => autopilot::settle(st, &t.id, &sha),
+            Ok(true) => autopilot::close(st, &t.id, &sha),
             Ok(false) => {}
             Err(e) => eprintln!("council: couldn't check the pull request of thread {} for `cleared`: {e:#}", t.number),
         }
@@ -62,7 +62,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
     }
 }
 
-/// Look at one worker's pull request. True when there is nothing more to do for its reviewed commit.
+/// Look at one worker's pull request. True when it was merged or closed.
 async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     let mut t = t.clone();
     github::reservation::verify(st, &mut t).await?;
@@ -74,6 +74,11 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     if !pr.open {
         return Ok(true);
     }
+    let head = pr.head.as_str();
+    // Settled for this commit only: one pushed later still needs its own review.
+    if autopilot::settled(st, &t.id, head) {
+        return Ok(false);
+    }
     // Looked at again later: a repository can start to use the label, and a hold can end.
     if pr.held || !clearance::used(st, repo).await? {
         return Ok(false);
@@ -83,7 +88,6 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     if pr.draft && clearance::put_back_to_draft(st, repo, &url).await? {
         return Ok(false);
     }
-    let head = pr.head.as_str();
     let missing = if crate::orchestration::archive::is_archived(&st.store.conn(), &t.id) {
         Err(anyhow::anyhow!("its worker is archived"))
     } else if destination.former().is_some() {
@@ -93,6 +97,8 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     };
     let approved = match missing {
         Ok(a) => a,
+        // The label is on already: a merge of the main branch keeps it, or somebody else added it.
+        Err(_) if pr.labelled => return Ok(false),
         // Work still under way is told about by its own reviews and corrections.
         Err(_) if t.status != "done" && autopilot::drives(st, &t) => return Ok(false),
         Err(e) => {
@@ -112,11 +118,15 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     match publication::try_clear(st, &t, repo, &url, head, &check).await {
         Ok(clearance::Clearance::Added) => {
             let text = format!("Added `cleared` to {url}: its earlier review still covers its latest commit {head}. GitHub can merge it once its checks pass.");
+            autopilot::settle(st, &t.id, head);
             note(st, sink, &t.id, &text);
             coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {}: {text}", t.number)).await;
-            Ok(true)
+            Ok(false)
         }
-        Ok(clearance::Clearance::Kept) => Ok(true),
+        Ok(clearance::Clearance::Kept) => {
+            autopilot::settle(st, &t.id, head);
+            Ok(false)
+        }
         Ok(clearance::Clearance::Unused) => Ok(false),
         Err(e) if autopilot::may_pass(&e) => Err(e),
         Err(e) => {

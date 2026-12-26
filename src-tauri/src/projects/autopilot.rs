@@ -172,6 +172,16 @@ pub(super) fn settled(st: &AppState, thread: &str, sha: &str) -> bool {
     completed_at(st, thread, sha, "clear").is_some()
 }
 
+/// The pull request was merged or closed, so the sweep needn't read it again until a new review.
+pub(super) fn close(st: &AppState, thread: &str, reviewed: &str) {
+    let _ = claim(st, thread, reviewed, "pr-closed", None);
+    complete(st, thread, reviewed, "pr-closed");
+}
+
+pub(super) fn closed(st: &AppState, thread: &str, reviewed: &str) -> bool {
+    completed_at(st, thread, reviewed, "pr-closed").is_some()
+}
+
 /// Whether handoffs review and correct this worker by themselves.
 pub(super) fn drives(st: &AppState, t: &Thread) -> bool {
     enabled_since(st).is_ok_and(|since| eligible(t, since))

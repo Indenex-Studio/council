@@ -41,7 +41,7 @@ pub(crate) struct Seen {
     pub draft: bool,
     /// Labelled to keep it from merging.
     pub held: bool,
-    labelled: bool,
+    pub labelled: bool,
 }
 
 pub(crate) async fn look(st: &AppState, repo: &str, url: &str) -> Result<Seen> {

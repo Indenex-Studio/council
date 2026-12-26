@@ -1729,11 +1729,22 @@ async fn an_old_pull_request_is_cleared_once_while_its_review_covers_its_head() 
     st.claude_polls.lock().unwrap().clear();
     clear_sweep::run(&st, &sink).await;
     assert!(!cleared(root));
+    // That holds for this commit only. A later one was never reviewed, which is said once.
+    assert!(!said(&st, &t, "is open without `cleared`"));
+    let new = "b".repeat(40);
+    fs::write(root.join("head"), &new).unwrap();
+    for _ in 0..2 {
+        st.claude_polls.lock().unwrap().clear();
+        clear_sweep::run(&st, &sink).await;
+    }
+    assert!(!cleared(root));
+    let told = st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains("is open without `cleared`") && i.text.contains(&new)).count();
+    assert_eq!(told, 1);
 }
 
 #[tokio::test]
 async fn an_old_pull_request_is_left_alone_without_leave_or_evidence() {
-    for case in ["ask first", "handoffs off", "held", "put back to draft", "merged", "new commit", "failed review", "archived", "turned down unrecorded"] {
+    for case in ["ask first", "handoffs off", "held", "put back to draft", "merged", "new commit", "labelled new commit", "failed review", "archived", "turned down unrecorded"] {
         let (d, st, sink, t, sha) = old_pull_request().await;
         let root = d.path();
         let mut told = false;
@@ -1744,6 +1755,10 @@ async fn an_old_pull_request_is_left_alone_without_leave_or_evidence() {
             "put back to draft" => fs::write(root.join("redrafted"), "").unwrap(),
             "merged" => fs::write(root.join("merged"), "").unwrap(),
             "new commit" => { fs::write(root.join("head"), "b".repeat(40)).unwrap(); told = true }
+            "labelled new commit" => {
+                fs::write(root.join("head"), "b".repeat(40)).unwrap();
+                fs::write(root.join("labels"), "cleared").unwrap();
+            }
             "failed review" => { verdict(&st, &t, &sha, false); told = true }
             "archived" => {
                 crate::orchestration::archive::archive(&st.store.conn(), &t.project_id, &[t.id.clone()], "old", crate::store::now_ms()).unwrap();
