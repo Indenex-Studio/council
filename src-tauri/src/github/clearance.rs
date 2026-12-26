@@ -34,20 +34,22 @@ pub(super) fn is_add(args: &[String]) -> bool {
     super::check_repo(repo).is_ok() && n.parse().is_ok_and(|n| args == add_args(repo, n))
 }
 
-struct Seen {
-    head: String,
-    open: bool,
+pub(crate) struct Seen {
+    pub head: String,
+    pub open: bool,
+    pub draft: bool,
     labelled: bool,
 }
 
-async fn look(st: &AppState, repo: &str, url: &str) -> Result<Seen> {
+pub(crate) async fn look(st: &AppState, repo: &str, url: &str) -> Result<Seen> {
     enabled(st)?;
     check_pr_url(repo, url)?;
-    let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "view", url, "--json", "url,state,headRefOid,labels"])).await?)?;
+    let v: Value = serde_json::from_str(&gh(st, &a(&["pr", "view", url, "--json", "url,state,isDraft,headRefOid,labels"])).await?)?;
     ensure!(v["url"] == url, "Unexpected pull request");
     Ok(Seen {
         head: v["headRefOid"].as_str().context("Missing pull request head")?.to_owned(),
         open: v["state"] == "OPEN",
+        draft: v["isDraft"] == true,
         labelled: labelled(&v),
     })
 }
@@ -57,58 +59,63 @@ pub(super) fn labelled(pr: &Value) -> bool {
     names(&pr["labels"], "name").iter().any(|l| l.eq_ignore_ascii_case(LABEL))
 }
 
-/// Whether the open pull request's head is `sha`.
-pub(crate) async fn at(st: &AppState, repo: &str, url: &str, sha: &str) -> Result<bool> {
-    let pr = look(st, repo, url).await?;
-    Ok(pr.open && pr.head == sha)
-}
-
 /// Label the open pull request as cleared at `sha`. GitHub can't tie a label to a commit, so the
-/// head and the review (`check`) are read again afterwards, and the label comes off if either moved.
+/// head and the review (`check`) are read again afterwards. On any failure the label comes off, also
+/// one that was already on, and the error says whether that worked.
 pub(crate) async fn add(st: &AppState, repo: &str, url: &str, branch: &str, base: &str, sha: &str, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<Clearance> {
     enabled(st)?;
     let number = number(repo, url)?;
-    let known: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
-    if !names(&known, "name").iter().any(|l| l.eq_ignore_ascii_case(LABEL)) {
-        return Ok(Clearance::Unused);
-    }
-    let had = look(st, repo, url).await?.labelled;
-    verify_pr(st, repo, branch, base, url, sha).await?;
-    check()?;
-    let added = if had { Ok(()) } else { gh(st, &add_args(repo, number)).await.map(|_| ()) };
-    // Also after an unclear answer: the label may be on.
-    let holds = async {
-        added?;
+    let done: Result<Clearance> = async {
+        let known: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
+        if !names(&known, "name").iter().any(|l| l.eq_ignore_ascii_case(LABEL)) {
+            return Ok(Clearance::Unused);
+        }
+        let had = look(st, repo, url).await?.labelled;
+        verify_pr(st, repo, branch, base, url, sha).await?;
+        check()?;
+        if !had {
+            gh(st, &add_args(repo, number)).await?;
+        }
         let pr = look(st, repo, url).await?;
         ensure!(pr.head == sha, "the pull request got a new commit meanwhile");
         ensure!(pr.labelled || !pr.open, "the label didn't stay on");
-        check()
+        check()?;
+        Ok(if had { Clearance::Kept } else { Clearance::Added })
     }
     .await;
-    if let Err(e) = holds {
-        if let Err(left) = remove(st, repo, url).await {
-            bail!("{e:#}. Council couldn't confirm that `{LABEL}` is off again ({left:#}): check {url} now, because the repository may merge it");
-        }
-        return Err(e);
+    match done {
+        Ok(c) => Ok(c),
+        Err(e) => match remove(st, repo, url).await {
+            Ok(()) => bail!("{e:#}. The label is off, so GitHub won't merge it by itself"),
+            Err(left) => bail!("{e:#}. Council couldn't confirm that `{LABEL}` is off ({left:#}): check {url} now, because GitHub may merge it"),
+        },
     }
-    Ok(if had { Clearance::Kept } else { Clearance::Added })
 }
 
-/// Take the label off an open pull request. Returns whether it was on.
-pub(crate) async fn remove(st: &AppState, repo: &str, url: &str) -> Result<bool> {
+/// Take the label off, whatever an earlier read said: an add of unknown outcome may have landed.
+/// Success means it was read as off afterwards.
+pub(crate) async fn remove(st: &AppState, repo: &str, url: &str) -> Result<()> {
     let number = number(repo, url)?;
+    let sent = gh(st, &a(&["api", &format!("repos/{repo}/issues/{number}/labels/{LABEL}"), "--method", "DELETE"])).await;
+    // "Not found" is also the answer when it was off already. The read below decides.
+    if let Err(e) = sent {
+        if !format!("{e:#}").contains("HTTP 404") {
+            return Err(e);
+        }
+    }
+    ensure!(!look(st, repo, url).await?.labelled, "the label is still on");
+    Ok(())
+}
+
+/// Take the label off only if the pull request is still open at `sha`: a verdict on another commit
+/// says nothing about this one. Returns whether it was on.
+pub(crate) async fn remove_at(st: &AppState, repo: &str, url: &str, sha: &str) -> Result<bool> {
     let pr = look(st, repo, url).await?;
-    if !pr.open || !pr.labelled {
+    if !pr.open || pr.head != sha || !pr.labelled {
         return Ok(false);
     }
-    gh(st, &a(&["api", &format!("repos/{repo}/issues/{number}/labels/{LABEL}"), "--method", "DELETE"])).await?;
+    remove(st, repo, url).await?;
     Ok(true)
-}
-
-/// Take the label off only if the pull request is still at `sha`: a verdict on another commit says
-/// nothing about this one.
-pub(crate) async fn remove_at(st: &AppState, repo: &str, url: &str, sha: &str) -> Result<bool> {
-    Ok(at(st, repo, url, sha).await? && remove(st, repo, url).await?)
 }
 
 #[cfg(test)]
@@ -128,6 +135,11 @@ mod tests {
             &["issue", "edit", "5", "--add-label", " cleared "],
             &["issue", "edit", "5", "--add-label=cleared"],
             &["pr", "create", "--label", "cleared"],
+            &["label", "create", "Cleared", "--repo", "X/H"],
+            // `gh` reads a label argument as CSV.
+            &["issue", "edit", "5", "--add-label", "\"cleared\""],
+            &["issue", "edit", "5", "--add-label", "cleared\nx"],
+            &["issue", "edit", "5", "--add-label", "\"cle\"\"ared\""],
         ] {
             assert!(check_args(&a(bad)).is_err(), "{bad:?}");
         }

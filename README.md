@@ -166,7 +166,8 @@ Find boards).
   `cleared` label, Council adds it to a pull request when its own review (and your visual sign-off, for graphical work)
   passed on the exact commit at the head, so your repository's automation can merge it once its checks pass. No
   label with that name means nothing changes: Council never creates it. Council takes the label off before it pushes a new
-  commit, and when a later review or you turn that commit down. Commits that others push are up to your
+  commit, and when a later review fails that commit, you ask for visual changes, or a new visual
+  approval is requested for it. Commits that others push are up to your
   repository: its automation should drop `cleared` on a push.
 
 ## Artifacts

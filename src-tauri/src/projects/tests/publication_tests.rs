@@ -1459,8 +1459,8 @@ async fn a_push_or_an_unclear_answer_while_clearing_takes_the_label_off() {
         // The pull request itself was published and verified.
         assert_eq!(publish(&st, &sink, &t).await.unwrap(), URL);
         assert_eq!(cleared(root), !can_remove, "{race}");
-        assert!(said(&st, &t, "Couldn't add `cleared`"), "{race}");
-        assert_eq!(said(&st, &t, "couldn't confirm that `cleared` is off"), !can_remove, "{race}");
+        assert!(said(&st, &t, "for merging"), "{race}");
+        assert_eq!(said(&st, &t, "Council couldn't confirm that `cleared` is off"), !can_remove, "{race}");
     }
 }
 
@@ -1471,7 +1471,7 @@ async fn a_later_failed_review_takes_the_label_off_the_same_commit_only() {
     publish(&st, &sink, &t).await.unwrap();
     let t = st.store.thread(&t.id).unwrap();
     // Another commit was turned down: the cleared one still holds.
-    publication::withdraw_clearance(&st, &sink, &t, &"c".repeat(40)).await;
+    publication::withdraw_clearance(&st, &sink, &t, &"c".repeat(40), "a review of it failed").await;
     assert!(cleared(root));
     let reviewer = st.store.create_thread(&t.project_id, "Review", "task", "claude", "a", None, "read_only", "user").unwrap();
     let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: reviewer.id, project_id: t.project_id.clone() };
@@ -1519,4 +1519,142 @@ async fn a_pull_request_already_at_the_reviewed_commit_is_cleared_after_the_pass
     verdict(&st, &t, &new, false);
     assert!(publication::clear_reviewed(&st, &sink, &t).await.is_err());
     assert!(!cleared(root));
+}
+
+async fn ask_label(st: &Arc<AppState>, t: &Thread, label: &str) -> Result<String> {
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, thread_id: t.id.clone(), project_id: t.project_id.clone() };
+    st.settings.write().unwrap().github_confirm_writes = false;
+    crate::mcp::tools::call(st, &grant, "github_issue_update", &json!({"number":7,"add_labels":[label]})).await
+}
+
+/// Real gh reads `--add-label` as CSV, so `"cleared"` in quotes and `cleared\nx` both mean cleared.
+#[tokio::test]
+async fn a_label_that_gh_would_read_as_another_is_refused() {
+    let mut passed = vec![];
+    for label in ["\"cleared\"", "cleared\nx", "\"cleared\",bug"] {
+        let (d, st, _sink, t, _) = clearing_fixture();
+        let log = d.path().join("gh-args");
+        let gh = d.path().join("gh-log");
+        fs::write(&gh, format!("#!/bin/sh\nprintf '%s|' \"$@\" >> {0}\necho >> {0}\n[ \"$1 $2\" = 'label list' ] && echo '[{{\"name\":\"cleared\"}}]'\nexit 0\n", log.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        st.settings.write().unwrap().gh_path = gh.display().to_string();
+        let out = ask_label(&st, &t, label).await;
+        println!("{label:?}: {out:?}\n{}", fs::read_to_string(&log).unwrap_or_default());
+        if out.is_ok() { passed.push(label); }
+    }
+    assert!(passed.is_empty(), "reached gh issue edit: {passed:?}");
+}
+
+#[tokio::test]
+async fn a_refused_request_does_not_create_the_label() {
+    let (d, st, _sink, t, _) = clearing_fixture();
+    let log = d.path().join("gh-args");
+    let gh = d.path().join("gh-log");
+    fs::write(&gh, format!("#!/bin/sh\nprintf '%s|' \"$@\" >> {0}\necho >> {0}\n[ \"$1 $2\" = 'label list' ] && echo '[]'\nexit 0\n", log.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = gh.display().to_string();
+    assert!(ask_label(&st, &t, "cleared").await.is_err());
+    let calls = fs::read_to_string(&log).unwrap_or_default();
+    assert!(!calls.contains("label|create|cleared"), "{calls}");
+}
+
+/// The review of the cleared commit fails after the worker has started on its next commit.
+#[tokio::test]
+async fn a_late_failed_review_clears_the_label_of_the_commit_github_has() {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    publish(&st, &sink, &t).await.unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    git::git(&d.path().join("worker"), &["commit", "--allow-empty", "-qm", "next"]).unwrap();
+    let reviewer = st.store.create_thread(&t.project_id, "Review", "task", "claude", "a", None, "read_only", "user").unwrap();
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: reviewer.id, project_id: t.project_id.clone() };
+    let out = crate::mcp::tools::call(&st, &grant, "record_review", &json!({"id":t.id,"passed":false,"summary":"broken","expected_sha":sha})).await;
+    println!("{out:?}");
+    assert!(!cleared(d.path()), "GitHub's head is still the commit that just failed, and it is still cleared");
+}
+
+#[tokio::test]
+async fn requested_visual_changes_count_after_the_worker_moved_on() {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    signoff(&st, &t, &sha);
+    publish(&st, &sink, &t).await.unwrap();
+    let card = request_final(&st, &t, &sha);
+    git::git(&d.path().join("worker"), &["commit", "--allow-empty", "-qm", "next"]).unwrap();
+    let _ = coordinator::answer_decision(st.clone(), sink, &card, "Request changes").await;
+    assert!(!cleared(d.path()), "the user turned down the commit GitHub has, and it is still cleared");
+}
+
+/// A commit that waits for a new visual approval can't be published, so it isn't cleared either.
+#[tokio::test]
+async fn a_new_visual_request_takes_the_label_off() {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    signoff(&st, &t, &sha);
+    publish(&st, &sink, &t).await.unwrap();
+    st.store.add_visual(crate::store::NewVisual {
+        id: "new", project_id: &t.project_id, thread_id: Some(&t.id), kind: "final",
+        caption: "New", file: "new", mime: "image/png", by_label: "Worker", by_backend: "claude",
+    }).unwrap();
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: t.id.clone(), project_id: t.project_id.clone() };
+    let args = json!({"question":"Approve?", "images":["new"]});
+    let request = crate::mcp::tools::call(&st, &grant, "request_visual_signoff", &args);
+    let answer = async {
+        let card = next_card(&st).await;
+        for _ in 0..500 {
+            if !cleared(d.path()) { break }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!cleared(d.path()), "off while the user hasn't answered");
+        coordinator::answer_decision(st.clone(), sink.clone(), &card.id, "Approve").await.unwrap();
+    };
+    let (reply, _) = tokio::join!(request, answer);
+    reply.unwrap();
+    publish(&st, &sink, &t).await.unwrap();
+    assert!(cleared(d.path()), "publishing again clears it");
+}
+
+/// GitHub is away when a review fails: Council keeps trying, and says so if it never gets there.
+#[tokio::test]
+async fn a_failed_review_takes_the_label_off_once_github_is_back() {
+    for (failures, ends_off) in [("2", true), ("9", false)] {
+        let (d, st, sink, t, sha) = clearing_fixture();
+        publish(&st, &sink, &t).await.unwrap();
+        let t = st.store.thread(&t.id).unwrap();
+        fs::write(d.path().join("fail-views"), failures).unwrap();
+        verdict(&st, &t, &sha, false);
+        publication::withdraw_clearance(&st, &sink, &t, &sha, "a review of it failed").await;
+        assert!(cleared(d.path()));
+        let text = if ends_off { "Took `cleared` off" } else { "Council couldn't check that `cleared` is off" };
+        for _ in 0..800 {
+            if said(&st, &t, text) { break }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(said(&st, &t, text));
+        assert_eq!(cleared(d.path()), !ends_off);
+    }
+}
+
+/// Somebody put the pull request back to draft to hold it: a later pass leaves it alone.
+#[tokio::test]
+async fn a_pull_request_put_back_to_draft_is_not_cleared_by_a_pass() {
+    let (d, st, sink, t, _) = clearing_fixture();
+    publish(&st, &sink, &t).await.unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    fs::remove_file(d.path().join("labels")).unwrap();
+    fs::write(d.path().join("redrafted"), "").unwrap();
+    assert!(publication::clear_reviewed(&st, &sink, &t).await.unwrap().contains("back to draft"));
+    assert!(!cleared(d.path()));
+}
+
+/// Already labelled, and the label can't be confirmed for this commit: what is said and left behind.
+#[tokio::test]
+async fn a_label_already_on_comes_off_when_verification_fails() {
+    let (d, st, _sink, t, sha) = clearing_fixture();
+    let root = d.path();
+    fs::write(root.join("created"), "codex/task").unwrap();
+    fs::write(root.join("labels"), "cleared").unwrap();
+    fs::write(root.join("head"), "b".repeat(40)).unwrap();
+    let e = crate::github::clearance::add(&st, "org/demo", URL, t.branch.as_deref().unwrap(), "main", &sha, &|| Ok(())).await;
+    println!("{e:?}; cleared: {}", cleared(root));
+    assert!(e.is_err() && !cleared(root), "the caller now says GitHub won't merge it by itself");
 }

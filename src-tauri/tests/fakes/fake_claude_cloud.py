@@ -92,15 +92,19 @@ elif a[0]=='api' and a[1].startswith(f'repos/{canonical}/issues/7/labels'):
     if a[3]=='DELETE':
         assert a[1].endswith('/labels/cleared') and len(a)==4
         if (root/'keep-label').exists(): sys.exit('no permission')
-        (root/'labels').unlink()
+        if (root/'labels').exists(): (root/'labels').unlink()
+        else: sys.exit('gh: Label does not exist (HTTP 404)')
     else:
         assert a[2:]==['--method','POST','-f','labels[]=cleared'] and (root/'uses-cleared').exists()
         (root/'labels').write_text('cleared')
         if (root/'push-at-label').exists(): (root/'head').write_text('b'*40)
         if (root/'lose-label').exists(): sys.exit('gh took too long')
+elif a[:2]==['pr','view'] and (root/'fail-views').exists() and int((root/'fail-views').read_text()):
+    (root/'fail-views').write_text(str(int((root/'fail-views').read_text())-1))
+    sys.exit('error connecting to api.github.com')
 elif a[:2]==['pr','view']:
     assert a[2]==url
-    print(json.dumps(dict(url=a[2], state='OPEN', isDraft=(root/'race').read_text()!='ready' and not (root/'readied').exists(),
+    print(json.dumps(dict(url=a[2], state='OPEN', isDraft=(root/'race').read_text()!='ready' and (not (root/'readied').exists() or (root/'redrafted').exists()),
         labels=labels(),
         isCrossRepository=False, headRefName=(root/'created').read_text(), baseRefName='main',
         headRefOid=(root/'head').read_text())))

@@ -35,19 +35,34 @@ pub fn enabled(st: &AppState) -> Result<()> {
     Ok(())
 }
 
+/// One plain label that may be asked for. `gh` reads label arguments as CSV, so a quote, comma or
+/// line break could hide a second or a forbidden one.
+fn check_label(label: &str) -> Result<()> {
+    if label.contains(['"', ',']) || label.chars().any(char::is_control) {
+        bail!("A label can't contain quotes, commas or line breaks");
+    }
+    if FORBIDDEN.contains(&label.trim().to_lowercase().as_str()) {
+        bail!("Council never adds the `{}` label on request: it adds `cleared` itself when a review passes", label.trim());
+    }
+    Ok(())
+}
+
 /// Refuse any `gh` command that would merge, or add the `cleared` label outside `clearance::add`.
 fn check_args(args: &[String]) -> Result<()> {
     let joined = args.join(" ").to_lowercase();
     if args.first().map(String::as_str) == Some("pr") && args.get(1).map(String::as_str) == Some("merge") {
         bail!("Council never merges pull requests");
     }
-    // `gh` splits a label argument at commas, and also takes `--flag=value`.
+    if args.len() > 2 && args[0] == "label" && args[1] == "create" {
+        check_label(&args[2])?;
+    }
+    // `gh` reads a label argument as CSV, and also takes `--flag=value`.
     let flags = ["--add-label", "--label"];
     let labels = args.windows(2).filter(|w| flags.contains(&w[0].as_str())).map(|w| w[1].as_str())
         .chain(args.iter().filter_map(|x| x.split_once('=')).filter(|(k, _)| flags.contains(k) || k.starts_with("labels")).map(|(_, v)| v));
-    for l in labels.flat_map(|l| l.split(',')) {
-        if FORBIDDEN.contains(&l.trim().to_lowercase().as_str()) && !clearance::is_add(args) {
-            bail!("Council never adds the `{}` label on request: it adds it itself when a review passes", l.trim());
+    if !clearance::is_add(args) {
+        for l in labels {
+            check_label(l)?;
         }
     }
     if joined.contains("mergepullrequest") || joined.contains("enablepullrequestautomerge") {
@@ -265,6 +280,8 @@ pub(crate) async fn update_issue_checked(st: &AppState, repo: &str, number: i64,
     enabled(st)?;
     check_repo(repo)?;
     let n = number.to_string();
+    // Before the first write: a refused label must not have been created in the repository.
+    ch.add_labels.iter().try_for_each(|l| check_label(l))?;
     if !ch.add_labels.is_empty() {
         ensure_labels(st, repo, &ch.add_labels, None, check).await?;
     }

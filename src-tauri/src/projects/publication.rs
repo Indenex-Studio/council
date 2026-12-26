@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 pub struct Approval {
     pub commit: String,
@@ -249,7 +249,7 @@ async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sh
             Ok(Clearance::Unused) => return "It's ready for review.".into(),
             Ok(Clearance::Kept) => return format!("It has the `cleared` label at {sha}, so GitHub can merge it once its checks pass."),
             Ok(Clearance::Added) => format!("Added `cleared` to {url} for the reviewed commit {sha}, so GitHub can merge it once its checks pass."),
-            Err(e) => format!("Couldn't add `cleared` to {url}, so GitHub won't merge it by itself: {e:#}. Once that is solved, call open_pr again."),
+            Err(e) => format!("Couldn't clear {url} for merging: {e:#}. Once that is solved, call open_pr again."),
         }
     };
     note(st, sink, &t.id, &text);
@@ -274,8 +274,13 @@ pub(super) async fn clear_reviewed(st: &AppState, sink: &Sink, t: &Thread) -> Re
         return Ok(String::new());
     }
     let url = destination.draft_url(saved)?;
-    if !github::clearance::at(st, destination.canonical(), &url, &approved.commit).await? {
+    let pr = github::clearance::look(st, destination.canonical(), &url).await?;
+    if !pr.open || pr.head != approved.commit {
         return Ok(format!("{url} isn't open at this commit: call open_pr to publish it."));
+    }
+    // Council marks what it publishes ready, so somebody put this one back to hold it.
+    if pr.draft {
+        return Ok(format!("{url} was put back to draft, so Council left it alone: call open_pr when it may merge."));
     }
     github::verify_pr(st, destination.canonical(), t.branch.as_deref().unwrap_or_default(), t.base.as_deref().unwrap_or_default(), &url, &approved.commit).await?;
     let check = || approved.check(st, &t, None).map(|_| ());
@@ -283,19 +288,47 @@ pub(super) async fn clear_reviewed(st: &AppState, sink: &Sink, t: &Thread) -> Re
     Ok(clear(st, sink, &t, destination.canonical(), &url, &approved.commit, &check).await)
 }
 
-/// A review or the user turned `sha` down after it was cleared: take `cleared` off a pull request
-/// that is still at that commit, before GitHub merges it. This only ever holds a merge back, so it
-/// doesn't wait for "Ask before changing GitHub".
-pub(crate) async fn withdraw_clearance(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str) {
-    let Some(url) = t.pr_url.as_deref().filter(|_| st.settings().github_enabled) else { return };
+/// `sha` no longer has the evidence it was cleared on (`why`): take `cleared` off a pull request that
+/// is still at that commit, before GitHub merges it. This only ever holds a merge back, so it doesn't
+/// wait for "Ask before changing GitHub". When GitHub can't be reached it goes on in the background.
+pub(crate) async fn withdraw_clearance(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str, why: &str) {
+    if t.pr_url.is_none() || !st.settings().github_enabled || withdraw(st, sink, t, sha, why, false).await {
+        return;
+    }
+    let (st, sink, t, sha, why) = (st.clone(), sink.clone(), t.clone(), sha.to_owned(), why.to_owned());
+    tokio::spawn(async move {
+        for (n, wait) in WITHDRAW_WAITS.iter().enumerate() {
+            tokio::time::sleep(*wait).await;
+            // Passed again in the meantime, so the label may be a new and valid one.
+            let mut now = t.clone();
+            if github::reservation::verify(&st, &mut now).await.is_ok() && capture(&st, &sink, &now).await.is_ok_and(|a| a.commit == sha) {
+                return;
+            }
+            if withdraw(&st, &sink, &t, &sha, &why, n + 1 == WITHDRAW_WAITS.len()).await {
+                return;
+            }
+        }
+    });
+}
+
+#[cfg(not(test))]
+const WITHDRAW_WAITS: [Duration; 4] = [Duration::from_secs(3), Duration::from_secs(15), Duration::from_secs(60), Duration::from_secs(180)];
+#[cfg(test)]
+const WITHDRAW_WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
+
+/// One try. False when it isn't known whether the label is off; the `last` try reports that.
+async fn withdraw(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str, why: &str, last: bool) -> bool {
+    let url = t.pr_url.as_deref().unwrap_or_default();
     let repo = url.strip_prefix("https://github.com/").and_then(|r| r.split_once("/pull/")).map(|(r, _)| r).unwrap_or_default();
-    let text = match github::clearance::remove_at(st, repo, url, sha).await {
-        Ok(false) => return,
-        Ok(true) => format!("Took `cleared` off {url}: {sha} was turned down after it was cleared."),
-        Err(e) => format!("{sha} was turned down, and Council couldn't check that `cleared` is off {url} ({e:#}). Check it now: GitHub may merge it."),
+    let (settled, text) = match github::clearance::remove_at(st, repo, url, sha).await {
+        Ok(false) => return true,
+        Ok(true) => (true, format!("Took `cleared` off {url} at {sha}: {why}. Once that commit or a newer one has passed everything, call open_pr again.")),
+        Err(_) if !last => return false,
+        Err(e) => (false, format!("Council couldn't check that `cleared` is off {url} at {sha}, though {why} ({e:#}). Check it now: GitHub may merge it.")),
     };
     note(st, sink, &t.id, &text);
     super::coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {}: {text}", t.number)).await;
+    settled
 }
 
 /// `destination` is the one resolved before, and shown in, the user's confirmation.
