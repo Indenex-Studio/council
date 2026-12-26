@@ -169,6 +169,10 @@ Find boards).
   commit, and when a later review fails that commit, you ask for visual changes, or a new visual
   approval is requested for it. Commits that others push are up to your
   repository: its automation should drop `cleared` on a push.
+  With automatic handoffs on and "Ask me before the coordinator changes anything on GitHub" off, Council also clears
+  its older open pull requests, a few at a time, where the review still covers the latest commit, and tells the
+  coordinator once what the others lack. It leaves alone those labelled `hold` or `do-not-merge`, those somebody put
+  back to draft, those of archived workers, and those whose label somebody took off.
 
 ## Artifacts
 

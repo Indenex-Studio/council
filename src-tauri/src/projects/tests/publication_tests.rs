@@ -1697,3 +1697,99 @@ async fn an_ordinary_comment_is_not_a_label() {
     let e = format!("{:#}", out.err().map(|e| e.to_string()).unwrap_or_default());
     assert!(!e.contains("A label can't contain"), "{e}");
 }
+
+/// A done worker whose pull request an older Council opened as a draft and never cleared. Its
+/// checkout is gone, and it started before handoffs were on.
+async fn old_pull_request() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    let root = d.path();
+    let label = fs::read(root.join("uses-cleared")).unwrap();
+    fs::remove_file(root.join("uses-cleared")).unwrap();
+    publish(&st, &sink, &t).await.unwrap();
+    fs::write(root.join("uses-cleared"), label).unwrap();
+    fs::remove_file(root.join("readied")).unwrap();
+    st.settings.write().unwrap().autonomous_handoffs = true;
+    autopilot::sync_enabled(&st);
+    st.store.conn().execute("UPDATE threads SET status='done', started_at=1 WHERE id=?1", [&t.id]).unwrap();
+    fs::remove_dir_all(root.join("worker")).unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    (d, st, sink, t, sha)
+}
+
+#[tokio::test]
+async fn an_old_pull_request_is_cleared_once_while_its_review_covers_its_head() {
+    let (d, st, sink, t, sha) = old_pull_request().await;
+    let root = d.path();
+    clear_sweep::run(&st, &sink).await;
+    assert!(cleared(root) && root.join("readied").exists(), "{:?}", st.store.items(&t.id, None).unwrap());
+    assert_eq!(label_writes(root), [format!("POST {sha}")]);
+    assert!(said(&st, &t, "its earlier review still covers"));
+    // Somebody takes it off: it stays off, also after a restart.
+    fs::remove_file(root.join("labels")).unwrap();
+    st.claude_polls.lock().unwrap().clear();
+    clear_sweep::run(&st, &sink).await;
+    assert!(!cleared(root));
+}
+
+#[tokio::test]
+async fn an_old_pull_request_is_left_alone_without_leave_or_evidence() {
+    for case in ["ask first", "handoffs off", "held", "put back to draft", "merged", "new commit", "failed review", "archived", "turned down unrecorded"] {
+        let (d, st, sink, t, sha) = old_pull_request().await;
+        let root = d.path();
+        let mut told = false;
+        match case {
+            "ask first" => st.settings.write().unwrap().github_confirm_writes = true,
+            "handoffs off" => st.settings.write().unwrap().autonomous_handoffs = false,
+            "held" => fs::write(root.join("labels"), "hold").unwrap(),
+            "put back to draft" => fs::write(root.join("redrafted"), "").unwrap(),
+            "merged" => fs::write(root.join("merged"), "").unwrap(),
+            "new commit" => { fs::write(root.join("head"), "b".repeat(40)).unwrap(); told = true }
+            "failed review" => { verdict(&st, &t, &sha, false); told = true }
+            "archived" => {
+                crate::orchestration::archive::archive(&st.store.conn(), &t.project_id, &[t.id.clone()], "old", crate::store::now_ms()).unwrap();
+                told = true
+            }
+            // GitHub was away, so the failed verdict itself wasn't kept.
+            _ => publication::withdraw_clearance(&st, &sink, &t, &sha, publication::Withdrawn::FailedReview).await,
+        }
+        for _ in 0..2 {
+            clear_sweep::run(&st, &sink).await;
+            st.claude_polls.lock().unwrap().clear();
+        }
+        assert!(label_writes(root).is_empty() && !root.join("readied").exists(), "{case}");
+        let notes = st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains("is open without `cleared`")).count();
+        assert_eq!(notes, usize::from(told), "{case}");
+    }
+}
+
+/// The commit at the head was never reviewed: once it is, Council clears it by itself.
+#[tokio::test]
+async fn an_old_pull_request_is_cleared_after_its_new_review() {
+    let (d, st, sink, t, _) = old_pull_request().await;
+    let new = "b".repeat(40);
+    fs::write(d.path().join("head"), &new).unwrap();
+    clear_sweep::run(&st, &sink).await;
+    assert!(!cleared(d.path()) && said(&st, &t, "is open without `cleared`"));
+    verdict(&st, &t, &new, true);
+    clear_sweep::run(&st, &sink).await;
+    assert_eq!(label_writes(d.path()), [format!("POST {new}")]);
+}
+
+/// GitHub merged the commit before Council could take the label off: that is said, not passed over.
+#[tokio::test]
+async fn a_withdrawal_that_comes_too_late_is_reported() {
+    for (after, text) in [("merged", "was already merged"), ("unlabelled", "isn't cleared at")] {
+        let (d, st, sink, t, sha) = clearing_fixture();
+        let root = d.path();
+        publish(&st, &sink, &t).await.unwrap();
+        let t = st.store.thread(&t.id).unwrap();
+        fs::write(root.join("fail-views"), "1").unwrap();
+        publication::withdraw_clearance(&st, &sink, &t, &sha, publication::Withdrawn::FailedReview).await;
+        if after == "merged" { fs::write(root.join("merged"), "").unwrap() } else { fs::remove_file(root.join("labels")).unwrap() }
+        for _ in 0..800 {
+            if said(&st, &t, text) { break }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(said(&st, &t, text), "{after}");
+    }
+}

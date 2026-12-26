@@ -162,6 +162,21 @@ fn complete(st: &AppState, thread: &str, sha: &str, action: &str) {
     );
 }
 
+/// Nothing more to clear at this commit: it was cleared, turned down since, or its pull request is closed.
+pub(super) fn settle(st: &AppState, thread: &str, sha: &str) {
+    let _ = claim(st, thread, sha, "clear", None);
+    complete(st, thread, sha, "clear");
+}
+
+pub(super) fn settled(st: &AppState, thread: &str, sha: &str) -> bool {
+    completed_at(st, thread, sha, "clear").is_some()
+}
+
+/// Whether handoffs review and correct this worker by themselves.
+pub(super) fn drives(st: &AppState, t: &Thread) -> bool {
+    enabled_since(st).is_ok_and(|since| eligible(t, since))
+}
+
 /// When a completed step was claimed, if it was.
 fn completed_at(st: &AppState, thread: &str, sha: &str, action: &str) -> Option<i64> {
     st.store.conn().query_row(
@@ -1772,7 +1787,7 @@ async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<
 /// False when the step was recorded before. The coordinator takes its note when its turn ends or
 /// on the heartbeat, which also restores notes left by an exit. Without a coordinator the note
 /// waits for the first one: this is said only once, so it can't be dropped as other notes are.
-fn report_once(st: &AppState, sink: &Sink, t: &Thread, sha: &str, action: &str, text: &str) -> Result<bool> {
+pub(super) fn report_once(st: &AppState, sink: &Sink, t: &Thread, sha: &str, action: &str, text: &str) -> Result<bool> {
     let id = uuid::Uuid::new_v4().to_string();
     {
         // Every coordinator note is stored under this lock, so the newest one below is this one.
