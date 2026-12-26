@@ -1198,6 +1198,11 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                     }
                     return escalate(st, sink, t, &head, &format!("it passed review but its completion gate failed: {e:#}")).await;
                 }
+                // Before it is done, while the evidence just checked still describes this thread.
+                let merging = match super::publication::clear_reviewed(st, sink, t).await {
+                    Ok(text) => text,
+                    Err(e) => format!("Council couldn't check its pull request ({e:#}): call open_pr."),
+                };
                 match super::mark_done_if(st, sink, t).await {
                     Ok(true) => {}
                     // Given more work during the gate: its next commit is reviewed in turn.
@@ -1211,7 +1216,7 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                     }
                 }
                 complete(st, &t.id, &head, "done");
-                coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" passed independent review at {} and is done. Work that depends on it can start.", t.number, t.title, &head[..8])).await;
+                coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" passed independent review at {} and is done. Work that depends on it can start. {merging}", t.number, t.title, &head[..8]).trim_end().to_string()).await;
             }
         }
         Step::Resume { attempt } => resume_crashed(st, sink, t, &head, attempt).await?,

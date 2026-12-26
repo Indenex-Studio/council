@@ -37,6 +37,8 @@ configured, canonical = (root/'transfer').read_text().split() if transferred els
 owner = canonical.split('/')[0]
 repo = dict(id=123, full_name=canonical, owner=dict(login=owner))
 url = f'https://github.com/{canonical}/pull/7'
+# "uses-cleared": the repository merges by the `cleared` label. "labels" holds the pull request's.
+labels = lambda: [dict(name=l) for l in (root/'labels').read_text().split()] if (root/'labels').exists() else []
 if a[:2]==['exec','resume']:
     assert a[-2]=='cloud-thread-1'
     assert '-m' not in a and '--model' not in a
@@ -68,7 +70,9 @@ elif a[:2]==['label','list']:
         (root/'head').write_text('b'*40)
     if (root/'reassign-at-labels').exists():
         (root/'reassigned').touch()
-    print('[]' if (root/'no-labels').exists() else '[{"name":"lane: claude"},{"name":"lane: codex"}]')
+    known = [] if (root/'no-labels').exists() else ['lane: claude','lane: codex']
+    if (root/'uses-cleared').exists(): known.append('cleared')
+    print(json.dumps([dict(name=n) for n in known]))
 elif a[:2]==['pr','create']:
     assert '--draft' in a
     assert a[a.index('--label')+1]=='lane: '+a[a.index('--head')+1].split('/')[0]
@@ -80,9 +84,24 @@ elif a[:2]==['pr','create']:
     if (root/'race').read_text()=='during':
         (root/'head').write_text('b'*40)
     print(url)
+elif a[:2]==['pr','ready']:
+    assert a[2:]==[url]
+    (root/'readied').touch()
+elif a[0]=='api' and a[1].startswith(f'repos/{canonical}/issues/7/labels'):
+    with (root/'label-writes').open('a') as log: print(a[3],(root/'head').read_text(),file=log)
+    if a[3]=='DELETE':
+        assert a[1].endswith('/labels/cleared') and len(a)==4
+        if (root/'keep-label').exists(): sys.exit('no permission')
+        (root/'labels').unlink()
+    else:
+        assert a[2:]==['--method','POST','-f','labels[]=cleared'] and (root/'uses-cleared').exists()
+        (root/'labels').write_text('cleared')
+        if (root/'push-at-label').exists(): (root/'head').write_text('b'*40)
+        if (root/'lose-label').exists(): sys.exit('gh took too long')
 elif a[:2]==['pr','view']:
     assert a[2]==url
-    print(json.dumps(dict(url=a[2], state='OPEN', isDraft=(root/'race').read_text()!='ready',
+    print(json.dumps(dict(url=a[2], state='OPEN', isDraft=(root/'race').read_text()!='ready' and not (root/'readied').exists(),
+        labels=labels(),
         isCrossRepository=False, headRefName=(root/'created').read_text(), baseRefName='main',
         headRefOid=(root/'head').read_text())))
     if (root/'race').read_text()=='after-view':
@@ -119,7 +138,7 @@ elif a[:2]==['api',f'repos/{canonical}/pulls']:
     elif (root/'open-prs').exists():
         print((root/'open-prs').read_text())
     elif (root/'created').exists():
-        pr=dict(number=7,html_url=url,state='open',user=dict(id=42),
+        pr=dict(number=7,html_url=url,state='open',user=dict(id=42),labels=labels(),
             draft=(root/'race').read_text()!='ready',
             head=dict(repo=repo,ref=(root/'created').read_text(),sha=(root/'head').read_text()),
             base=dict(repo=repo,ref='main'))

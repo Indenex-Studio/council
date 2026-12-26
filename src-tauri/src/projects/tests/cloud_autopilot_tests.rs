@@ -129,6 +129,11 @@ async fn codex_cloud_worker_is_reviewed_in_the_cloud() {
     // The reviewer was reminded, which starts another background launch.
     launch_settled(&st, &r).await;
 
+    // Its pull request is already open at this commit, in a repository that merges by `cleared`.
+    for (file, content) in [("race", "stable"), ("created", "codex/work"), ("uses-cleared", "")] {
+        fs::write(root.join(file), content).unwrap();
+    }
+    st.store.conn().execute("UPDATE threads SET pr_url='https://github.com/org/demo/pull/7' WHERE id=?1", [&t.id]).unwrap();
     // The verdict for the reviewed commit is recorded and completes the worker.
     st.store.add_item(&r.id, "assistant", "Codex", &format!("Built and ran the tests.\nCOUNCIL_VERDICT: PASS {head}"), None, None, None).unwrap();
     completed_turn(&st, &r);
@@ -138,6 +143,7 @@ async fn codex_cloud_worker_is_reviewed_in_the_cloud() {
     assert_eq!(reviews[0].data.as_ref().unwrap()["expected_sha"], head.as_str());
     assert_eq!(reviews[0].data.as_ref().unwrap()["by_thread"], r.id.as_str());
     eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
+    assert_eq!(fs::read_to_string(root.join("label-writes")).unwrap(), format!("POST {head}\n"), "cleared once, by the pass itself");
     // Recorded once, even when the same turn is read again.
     autopilot::advance(&st, &sink, &r.id).await;
     assert_eq!(st.store.items(&t.id, None).unwrap().iter().filter(|i| i.kind == "review").count(), 1);

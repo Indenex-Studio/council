@@ -28,7 +28,7 @@ pub mod resource_pause;
 pub(crate) mod queue_health;
 mod publication;
 pub use publication::{open_pr, review_gate};
-pub(crate) use publication::{local_completion_gate, publish_reviewed};
+pub(crate) use publication::{local_completion_gate, publish_reviewed, withdraw_clearance};
 pub mod routine;
 pub mod status;
 mod steps;
@@ -396,7 +396,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
         if let Some(n) = thread.issue {
             s.push_str(&format!(", and say `Part of #{n}` (or `Closes #{n}` if it fully resolves it)"));
         }
-        s.push_str(". Never merge, and never add a `cleared` label.\n");
+        s.push_str(". Never merge, and never add a `cleared` label: Council adds it when a review passes.\n");
     } else {
         s.push_str("- Don't run `git push` yourself. When your work is committed and a reviewer has passed it, open the pull request with Council's `open_pr` tool (Council pushes for you). If it hasn't been reviewed yet, say it's ready for review.\n");
     }

@@ -2,13 +2,13 @@
 use super::{current_head, emit, emit_item, git, note, verify_review_sha};
 use crate::{
     chats::Sink,
-    github::{self, publication::Destination},
+    github::{self, clearance::Clearance, publication::Destination},
     state::AppState,
     store::{Item, Thread},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 pub struct Approval {
     pub commit: String,
@@ -227,7 +227,75 @@ pub async fn open_pr(
             destination.canonical()
         );
     }
-    publish_reviewed(st, sink, &t, &approved, &destination, title, closes, None).await
+    Ok(publish_reviewed(st, sink, &t, &approved, &destination, title, closes, None).await?.url)
+}
+
+#[derive(Debug)]
+pub(crate) struct Published {
+    pub url: String,
+    /// Whether it is ready and can merge by itself, for the coordinator.
+    pub merging: String,
+}
+
+/// Mark a verified pull request ready and, where the repository merges by the `cleared` label, add
+/// it. The caller has just matched the review with `sha`; `check` repeats that around the write.
+async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sha: &str, check: &(dyn Fn() -> Result<()> + Sync)) -> String {
+    let text = if let Err(e) = github::mark_ready(st, repo, url).await {
+        format!("Couldn't mark {url} ready for review ({e:#}); it stays a draft.")
+    } else {
+        let branch = t.branch.as_deref().unwrap_or_default();
+        let base = t.base.as_deref().unwrap_or_default();
+        match github::clearance::add(st, repo, url, branch, base, sha, check).await {
+            Ok(Clearance::Unused) => return "It's ready for review.".into(),
+            Ok(Clearance::Kept) => return format!("It has the `cleared` label at {sha}, so GitHub can merge it once its checks pass."),
+            Ok(Clearance::Added) => format!("Added `cleared` to {url} for the reviewed commit {sha}, so GitHub can merge it once its checks pass."),
+            Err(e) => format!("Couldn't add `cleared` to {url}, so GitHub won't merge it by itself: {e:#}. Once that is solved, call open_pr again."),
+        }
+    };
+    note(st, sink, &t.id, &text);
+    text
+}
+
+/// After a pass: clear the worker's open pull request if it is already at the reviewed commit, as
+/// when a cloud worker pushed its correction itself. Otherwise `open_pr` still has to push it.
+/// Returns what to tell the coordinator.
+pub(super) async fn clear_reviewed(st: &AppState, sink: &Sink, t: &Thread) -> Result<String> {
+    let Some(saved) = t.pr_url.as_deref() else { return Ok(String::new()) };
+    let settings = st.settings();
+    // Council's own write, so only without "Ask before changing GitHub".
+    if !settings.github_enabled || settings.github_confirm_writes {
+        return Ok(String::new());
+    }
+    let mut t = t.clone();
+    github::reservation::verify(st, &mut t).await?;
+    let approved = capture(st, sink, &t).await?;
+    let destination = Destination::for_worker(st, &t, &approved.repo).await?;
+    if destination.former().is_some() {
+        return Ok(String::new());
+    }
+    let url = destination.draft_url(saved)?;
+    if !github::clearance::at(st, destination.canonical(), &url, &approved.commit).await? {
+        return Ok(format!("{url} isn't open at this commit: call open_pr to publish it."));
+    }
+    github::verify_pr(st, destination.canonical(), t.branch.as_deref().unwrap_or_default(), t.base.as_deref().unwrap_or_default(), &url, &approved.commit).await?;
+    let check = || approved.check(st, &t, None).map(|_| ());
+    check()?;
+    Ok(clear(st, sink, &t, destination.canonical(), &url, &approved.commit, &check).await)
+}
+
+/// A review or the user turned `sha` down after it was cleared: take `cleared` off a pull request
+/// that is still at that commit, before GitHub merges it. This only ever holds a merge back, so it
+/// doesn't wait for "Ask before changing GitHub".
+pub(crate) async fn withdraw_clearance(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str) {
+    let Some(url) = t.pr_url.as_deref().filter(|_| st.settings().github_enabled) else { return };
+    let repo = url.strip_prefix("https://github.com/").and_then(|r| r.split_once("/pull/")).map(|(r, _)| r).unwrap_or_default();
+    let text = match github::clearance::remove_at(st, repo, url, sha).await {
+        Ok(false) => return,
+        Ok(true) => format!("Took `cleared` off {url}: {sha} was turned down after it was cleared."),
+        Err(e) => format!("{sha} was turned down, and Council couldn't check that `cleared` is off {url} ({e:#}). Check it now: GitHub may merge it."),
+    };
+    note(st, sink, &t.id, &text);
+    super::coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {}: {text}", t.number)).await;
 }
 
 /// `destination` is the one resolved before, and shown in, the user's confirmation.
@@ -242,13 +310,13 @@ pub(crate) async fn publish_reviewed(
     title: &str,
     closes: bool,
     existing: Option<&str>,
-) -> Result<String> {
+) -> Result<Published> {
     let repo = destination.canonical();
     let branch = t.branch.as_deref().context("Missing branch")?;
     let base = t.base.as_deref().context("Missing base")?;
     let sha = &approved.commit;
     let check = || approved.check(st, t, None).map(|_| ());
-    let result: Result<String> = async {
+    let result: Result<Published> = async {
         check()?;
         ensure!(
             destination.configured() == approved.repo,
@@ -326,12 +394,12 @@ pub(crate) async fn publish_reviewed(
             .context("Publication was not recorded")?;
         emit_item(sink, &item);
         // The review (and, for graphical work, the user's visual sign-off) still holds for this exact
-        // commit, checked just above: ready for review. Council still never merges.
-        if let Err(e) = github::mark_ready(st, repo, &url).await {
-            note(st, sink, &t.id, &format!("Couldn't mark {url} ready for review ({e:#}); it stays a draft."));
-        }
+        // commit, checked just above: ready for review, and cleared for a repository that merges by
+        // itself. Council still never merges.
+        let saved = Thread { pr_url: Some(url.clone()), ..t.clone() };
+        let merging = clear(st, sink, &saved, repo, &url, sha, &|| approved.check(st, &saved, None).map(|_| ())).await;
         emit(sink, &t.id, "pr", json!({"url": url}));
-        Ok(url)
+        Ok(Published { url, merging })
     }
     .await;
     if let Err(e) = &result {

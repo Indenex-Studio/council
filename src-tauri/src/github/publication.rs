@@ -267,11 +267,11 @@ pub(crate) async fn check_open_prs(
     branch: &str,
     base: &str,
     expected: Option<&str>,
-) -> Result<()> {
-    let prs = open_prs(st, target, branch).await?;
+) -> Result<Option<Value>> {
+    let mut prs = open_prs(st, target, branch).await?;
     match (expected, prs.as_slice()) {
-        (None, []) => Ok(()),
-        (Some(url), [pr]) => check_draft(pr, target, branch, base, url),
+        (None, []) => Ok(None),
+        (Some(url), [pr]) => check_draft(pr, target, branch, base, url).map(|()| prs.pop()),
         _ => bail!("Unexpected or ambiguous open pull requests for {} branch {branch}. Check GitHub before retrying.", target.canonical()),
     }
 }
@@ -457,6 +457,16 @@ pub(crate) async fn push_branch(
         .success()
     {
         bail!("Could not isolate Git publication");
+    }
+    // `cleared` belongs to the commit it was given for. Take it off before the head moves, so it
+    // never covers a new commit, and so a repository that drops it on a push has nothing to drop
+    // later, when Council may have cleared the new commit.
+    if let (Some(url), Some(pr)) = (existing, check_open_prs(st, target, branch, base, existing).await?) {
+        if super::clearance::labelled(&pr) && pr["head"]["sha"] != approved {
+            check()?;
+            super::clearance::remove(st, target.canonical(), url).await
+                .context("Couldn't take the `cleared` label off before pushing a new commit")?;
+        }
     }
     // Last network reads before push. Revalidate local state after those awaits.
     check_open_prs(st, target, branch, base, existing).await?;
