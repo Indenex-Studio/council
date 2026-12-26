@@ -3,26 +3,63 @@
 //! The user wants these cleared too, so this looks at every worker's open pull request, also ones
 //! from before autonomous handoffs were on. Being old earns nothing: the label goes on only while a
 //! passing review, with the independent, critical and visual rules, covers the exact commit GitHub
-//! has. For the others the coordinator is told once what is missing, and starts the reviews. Once
+//! has, and its worker was asked for nothing since. For the others the coordinator is told once what is missing, and starts the reviews. Once
 //! they pass, the next look clears the pull request.
 //!
 //! A commit is settled once. If somebody takes the label off again, it stays off.
-use super::{autopilot, coordinator, note, publication, status, AppState, Sink};
+use super::{autopilot, coordinator, git, instructions, note, publication, status, AppState, Sink};
 use crate::github::{self, clearance, publication::Destination};
 use crate::store::{now_ms, Thread};
 use anyhow::{ensure, Context, Result};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 /// Pull requests read from GitHub in one heartbeat pass (every 30 seconds).
 const PER_PASS: usize = 5;
 /// When one that wasn't settled is read again. A new review is looked at right away.
 const AGAIN_MS: i64 = 30 * 60_000;
 
-/// The commit of the worker's latest review, or nothing.
-fn reviewed(st: &AppState, t: &Thread) -> Result<String> {
+/// The worker's latest review and its commit, or nothing.
+fn reviewed(st: &AppState, t: &Thread) -> Result<(String, String)> {
     let items = st.store.items(&t.id, None)?;
     let review = items.iter().rev().find(|i| i.kind == "review");
-    Ok(review.and_then(|i| i.data.as_ref()).and_then(|d| d["commit"].as_str()).unwrap_or_default().to_owned())
+    let sha = review.and_then(|i| i.data.as_ref()).and_then(|d| d["commit"].as_str()).unwrap_or_default();
+    Ok((review.map(|i| i.id.clone()).unwrap_or_default(), sha.to_owned()))
+}
+
+/// A worker that was asked for more after its latest review is about to replace that commit, or has
+/// just done so. Its older pass no longer says that this commit is what the user wants merged.
+fn asked_for_more(st: &AppState, t: &Thread) -> Result<()> {
+    let items = st.store.items(&t.id, None)?;
+    let review = items.iter().rposition(|i| i.kind == "review").context("No review yet")?;
+    let sent = items[review..].iter().any(|i| i.kind == "user" && i.status.as_deref() != Some("failed"))
+        || autopilot::last_message(&st.store, &t.id)?.is_some_and(|at| at > items[review].created_at)
+        || instructions::waiting(&st.store, &t.id)?;
+    ensure!(!sent, "its worker was sent a message after its latest review, so that review may not cover what was asked for.");
+    Ok(())
+}
+
+/// The worker's checkout, if it is still there, has nothing that isn't at `head`.
+fn checkout_at(t: &Thread, head: &str) -> Result<()> {
+    if t.cloud {
+        return Ok(());
+    }
+    let Some(path) = t.worktree_path.as_deref().map(Path::new) else { return Ok(()) };
+    ensure!(path.is_absolute(), "its checkout is on a device, where Council can't see whether it has newer work.");
+    // Cleaned up since. A `.git` that can't be read is an error instead.
+    if !path.join(".git").try_exists()? {
+        return Ok(());
+    }
+    let local = publication::local_head(t)?;
+    ensure!(local == head, "its worker's checkout is at another commit, {local}.");
+    ensure!(!git::has_uncommitted_work(path)?, "its worker's checkout has uncommitted changes.");
+    Ok(())
+}
+
+/// A Claude web session keeps the status `cloud_pending` while it works and after it.
+fn at_work(st: &AppState, t: &Thread) -> bool {
+    t.status == "queued"
+        || status::RUNNING.contains(&t.status.as_str())
+        || t.status == "cloud_pending" && autopilot::web_session_active(&st.store, t).unwrap_or(true)
 }
 
 fn due(st: &AppState, key: String) -> bool {
@@ -43,11 +80,11 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
     }
     let mut read = 0;
     for t in st.store.threads(None).unwrap_or_default() {
-        if t.kind != "worker" || t.pr_url.is_none() || t.status == "queued" || status::RUNNING.contains(&t.status.as_str()) {
+        if t.kind != "worker" || t.pr_url.is_none() || at_work(st, &t) {
             continue;
         }
-        let Ok(sha) = reviewed(st, &t) else { continue };
-        if autopilot::closed(st, &t.id, &sha) || !due(st, format!("clear:{}:{sha}", t.id)) {
+        let Ok((review, sha)) = reviewed(st, &t) else { continue };
+        if autopilot::closed(st, &t.id, &sha) || !due(st, format!("clear:{}:{review}", t.id)) {
             continue;
         }
         match look(st, sink, &t).await {
@@ -93,7 +130,15 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     } else if destination.former().is_some() {
         Err(anyhow::anyhow!("its repository moved, which the user has to confirm through open_pr"))
     } else {
-        publication::published(st, &t, head)
+        checkout_at(&t, head).and_then(|_| publication::published(st, &t, head))
+    };
+    let lacks = |e: anyhow::Error| -> Result<bool> {
+        let text = format!(
+            "Pull request {url} of thread {} \"{}\" is open without `cleared`, so GitHub doesn't merge it: {e:#} Its current commit is {head}. If it should still merge, settle that: for a review, start one of that commit with spawn_worker and review_of, at most two such reviews at a time. Council adds the label by itself once everything has passed for that commit.",
+            t.number, t.title,
+        );
+        autopilot::report_once(st, sink, &t, head, "not-cleared", &text)?;
+        Ok(false)
     };
     let approved = match missing {
         Ok(a) => a,
@@ -101,18 +146,17 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
         Err(_) if pr.labelled => return Ok(false),
         // Work still under way is told about by its own reviews and corrections.
         Err(_) if t.status != "done" && autopilot::drives(st, &t) => return Ok(false),
-        Err(e) => {
-            let text = format!(
-                "Pull request {url} of thread {} \"{}\" is open without `cleared`, so GitHub doesn't merge it: {e:#} Its current commit is {head}. If it should still merge, settle that: for a review, start one of that commit with spawn_worker and review_of, at most two such reviews at a time. Council adds the label by itself once everything has passed for that commit.",
-                t.number, t.title,
-            );
-            autopilot::report_once(st, sink, &t, head, "not-cleared", &text)?;
-            return Ok(false);
-        }
+        Err(e) => return lacks(e),
     };
+    // Handoffs don't review an unchanged commit again, so this is told about for their workers too.
+    if let Err(e) = asked_for_more(st, &t) {
+        return lacks(e);
+    }
     let check = || {
-        // Settled meanwhile: it was turned down, or somebody else cleared it.
-        ensure!(!autopilot::settled(st, &t.id, head), "it was turned down meanwhile");
+        // Turned down meanwhile. If somebody else cleared it meanwhile, the label is right.
+        ensure!(!autopilot::turned_down(st, &t.id, head), "it was turned down meanwhile");
+        asked_for_more(st, &t)?;
+        checkout_at(&t, head)?;
         approved.recheck(st, &t)
     };
     match publication::try_clear(st, &t, repo, &url, head, &check).await {

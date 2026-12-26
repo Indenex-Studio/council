@@ -172,7 +172,9 @@ Find boards).
   With automatic handoffs on and "Ask me before the coordinator changes anything on GitHub" off, Council also clears
   its older open pull requests, a few at a time, where the review still covers the latest commit, and tells the
   coordinator once what the others lack. It leaves alone those labelled `hold` or `do-not-merge`, those somebody put
-  back to draft, those of archived workers, and those whose label somebody took off.
+  back to draft, those of archived workers, and those whose worker was asked for more after the review. If you take
+  the label off a commit that Council cleared, it stays off that commit; to keep any other pull request from being
+  cleared, label it `hold`.
 
 ## Artifacts
 

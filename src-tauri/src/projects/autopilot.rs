@@ -162,14 +162,25 @@ fn complete(st: &AppState, thread: &str, sha: &str, action: &str) {
     );
 }
 
-/// Nothing more to clear at this commit: it was cleared, turned down since, or its pull request is closed.
+/// This commit was cleared.
 pub(super) fn settle(st: &AppState, thread: &str, sha: &str) {
     let _ = claim(st, thread, sha, "clear", None);
     complete(st, thread, sha, "clear");
 }
 
 pub(super) fn settled(st: &AppState, thread: &str, sha: &str) -> bool {
-    completed_at(st, thread, sha, "clear").is_some()
+    completed_at(st, thread, sha, "clear").is_some() || turned_down(st, thread, sha)
+}
+
+/// This commit lost its evidence. Kept apart from `settle`: a commit cleared by somebody else in the
+/// meantime is no reason to take its label off.
+pub(super) fn turn_down(st: &AppState, thread: &str, sha: &str) {
+    let _ = claim(st, thread, sha, "clear-refused", None);
+    complete(st, thread, sha, "clear-refused");
+}
+
+pub(super) fn turned_down(st: &AppState, thread: &str, sha: &str) -> bool {
+    completed_at(st, thread, sha, "clear-refused").is_some()
 }
 
 /// The pull request was merged or closed, so the sweep needn't read it again until a new review.
@@ -590,9 +601,9 @@ pub(crate) fn head_marked(store: &Store, thread: &str) -> Result<Option<i64>> {
     Ok(turn.map(|n| n.and_then(|n| n.parse().ok()).unwrap_or(0)))
 }
 
-/// When this Claude web session was last sent a message. A failed one never arrived; a retry of it
+/// When this worker was last sent a message. A failed one never arrived; a retry of it
 /// keeps its first receipt, so `messaged` has the time it did.
-fn last_message(store: &Store, thread: &str) -> Result<Option<i64>> {
+pub(super) fn last_message(store: &Store, thread: &str) -> Result<Option<i64>> {
     let c = store.conn();
     init(&c)?;
     Ok(c.query_row(

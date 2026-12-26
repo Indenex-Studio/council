@@ -1337,3 +1337,29 @@ async fn a_failed_review_that_cannot_be_recorded_still_takes_the_label_off() {
     fs::remove_file(&down).unwrap();
     eventually("the label to come off", || !cleared(root)).await;
 }
+
+/// A web session at work has the status `cloud_pending`, which isn't one of status::RUNNING. Once it
+/// has finished without a new commit, the coordinator is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_session_at_work_is_not_cleared() {
+    let (d, st, sink, t) = delivered_cloud_fixture(BackendKind::Claude).await;
+    let root = d.path();
+    { let mut s = st.settings.write().unwrap(); s.notifications = false; s.github_confirm_writes = false; }
+    enable_handoffs(&st, &t);
+    let sha = "a".repeat(40);
+    for (file, content) in [("race", "stable"), ("created", t.branch.as_deref().unwrap()), ("uses-cleared", ""), ("readied", ""), ("head", sha.as_str()), ("comparison", "ahead")] {
+        fs::write(root.join(file), content).unwrap();
+    }
+    st.store.conn().execute("UPDATE threads SET pr_url='https://github.com/org/demo/pull/7' WHERE id=?1", [&t.id]).unwrap();
+    st.store.add_item(&t.id, "review", "Reviewer", "ok", Some(&json!({"passed":true,"branch":t.branch,"expected_sha":sha,"commit":sha})), Some("passed"), None).unwrap();
+    st.store.add_item(&t.id, "user", "You", "The jump is broken, fix it before this goes out", None, None, None).unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    assert!(t.status == "cloud_pending" && autopilot::web_session_active(&st.store, &t).unwrap());
+    crate::projects::clear_sweep::run(&st, &sink).await;
+    let told = || st.store.items(&t.id, None).unwrap().iter().any(|i| i.text.contains("was sent a message after its latest review"));
+    assert!(!root.join("labels").exists() && !told());
+    st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+    st.claude_polls.lock().unwrap().clear();
+    crate::projects::clear_sweep::run(&st, &sink).await;
+    assert!(!root.join("labels").exists() && told());
+}

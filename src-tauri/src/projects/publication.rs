@@ -362,7 +362,7 @@ pub(crate) async fn withdraw_clearance(st: &Arc<AppState>, sink: &Sink, t: &Thre
     }
     // From here on only a new decision clears this commit, never `clear_sweep`: the verdict that
     // turned it down may not have been recorded.
-    super::autopilot::settle(st, &t.id, sha);
+    super::autopilot::turn_down(st, &t.id, sha);
     let latest = move |st: &AppState, id: &str| -> Result<Option<String>> {
         Ok(st.store.items(id, None)?.into_iter().rev().find(|i| i.kind == why.evidence()).map(|i| i.id))
     };

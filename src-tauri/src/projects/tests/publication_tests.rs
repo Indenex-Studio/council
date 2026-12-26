@@ -1808,3 +1808,63 @@ async fn a_withdrawal_that_comes_too_late_is_reported() {
         assert!(said(&st, &t, text), "{after}");
     }
 }
+
+/// The worker was asked for more after the pass, so the commit at the head is about to be replaced.
+#[tokio::test]
+async fn a_commit_that_its_worker_is_replacing_is_not_cleared() {
+    for (case, why) in [
+        ("message", "was sent a message after its latest review"),
+        ("instruction", "was sent a message after its latest review"),
+        ("new commit", "checkout is at another commit"),
+        ("unsaved work", "checkout has uncommitted changes"),
+        ("same commit", ""),
+    ] {
+        let (d, st, sink, t, sha) = old_pull_request().await;
+        let root = d.path();
+        let worker = root.join("worker");
+        if !matches!(case, "message" | "instruction") {
+            git::git(&root.join("repo"), &["worktree", "prune"]).unwrap();
+            git::git(&root.join("repo"), &["worktree", "add", "-q", worker.to_str().unwrap(), "codex/task"]).unwrap();
+        }
+        match case {
+            "message" => { st.store.add_item(&t.id, "user", "You", "Fix the jump first", None, None, None).unwrap(); }
+            "instruction" => {
+                let mut c = st.store.conn();
+                let req = instructions::Request { sender: "coordinator", text: "Fix the jump first", ..Default::default() };
+                instructions::issue_in(&mut c, &t, &req, crate::store::now_ms()).unwrap();
+            }
+            "new commit" => { git::git(&worker, &["commit", "--allow-empty", "-qm", "fix the jump"]).unwrap(); }
+            "unsaved work" => fs::write(worker.join("jump.txt"), "half done").unwrap(),
+            _ => {}
+        }
+        clear_sweep::run(&st, &sink).await;
+        assert_eq!(cleared(root), why.is_empty(), "{case}");
+        assert!(why.is_empty() || said(&st, &t, why), "{case}: {:?}", st.store.items(&t.id, None).unwrap());
+        // The commit passes again after the message, so it is what was asked for.
+        if case == "message" {
+            verdict(&st, &t, &sha, true);
+            clear_sweep::run(&st, &sink).await;
+            assert!(cleared(root));
+        }
+    }
+}
+
+/// open_pr or a pass clears the same commit while the sweep is at it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_clearings_at_once_leave_the_label_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, sink, t, sha) = old_pull_request().await;
+    let real = st.settings().gh_path.clone();
+    let wrap = d.path().join("gh-slow");
+    fs::write(&wrap, format!("#!/bin/sh\n\"{real}\" \"$@\"; r=$?\ncase \"$*\" in *'--method POST'*) touch {0}/posted; sleep 1;; esac\nexit $r\n", d.path().display())).unwrap();
+    fs::set_permissions(&wrap, fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = wrap.display().to_string();
+    let sweep = clear_sweep::run(&st, &sink);
+    let other = async {
+        while !d.path().join("posted").exists() { tokio::time::sleep(Duration::from_millis(10)).await }
+        // What `clear` does once its own add has succeeded.
+        autopilot::settle(&st, &t.id, &sha);
+    };
+    tokio::join!(sweep, other);
+    assert!(cleared(d.path()), "the sweep took off the label that the other one had just added, and it won't come back");
+}
