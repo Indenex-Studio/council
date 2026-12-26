@@ -1697,3 +1697,240 @@ async fn an_ordinary_comment_is_not_a_label() {
     let e = format!("{:#}", out.err().map(|e| e.to_string()).unwrap_or_default());
     assert!(!e.contains("A label can't contain"), "{e}");
 }
+
+/// A done worker whose pull request an older Council opened as a draft and never cleared. Its
+/// checkout is gone, and it started before handoffs were on.
+async fn old_pull_request() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    let root = d.path();
+    let label = fs::read(root.join("uses-cleared")).unwrap();
+    fs::remove_file(root.join("uses-cleared")).unwrap();
+    publish(&st, &sink, &t).await.unwrap();
+    fs::write(root.join("uses-cleared"), label).unwrap();
+    fs::remove_file(root.join("readied")).unwrap();
+    st.settings.write().unwrap().autonomous_handoffs = true;
+    autopilot::sync_enabled(&st);
+    st.store.conn().execute("UPDATE threads SET status='done', started_at=1 WHERE id=?1", [&t.id]).unwrap();
+    fs::remove_dir_all(root.join("worker")).unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    (d, st, sink, t, sha)
+}
+
+#[tokio::test]
+async fn an_old_pull_request_is_cleared_once_while_its_review_covers_its_head() {
+    let (d, st, sink, t, sha) = old_pull_request().await;
+    let root = d.path();
+    clear_sweep::run(&st, &sink).await;
+    assert!(cleared(root) && root.join("readied").exists(), "{:?}", st.store.items(&t.id, None).unwrap());
+    assert_eq!(label_writes(root), [format!("POST {sha}")]);
+    assert!(said(&st, &t, "its earlier review still covers"));
+    // Somebody takes it off: it stays off, also after a restart.
+    fs::remove_file(root.join("labels")).unwrap();
+    st.claude_polls.lock().unwrap().clear();
+    clear_sweep::run(&st, &sink).await;
+    assert!(!cleared(root));
+    // That holds for this commit only. A later one was never reviewed, which is said once.
+    assert!(!said(&st, &t, "is open without `cleared`"));
+    let new = "b".repeat(40);
+    fs::write(root.join("head"), &new).unwrap();
+    for _ in 0..2 {
+        st.claude_polls.lock().unwrap().clear();
+        clear_sweep::run(&st, &sink).await;
+    }
+    assert!(!cleared(root));
+    let told = st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains("is open without `cleared`") && i.text.contains(&new)).count();
+    assert_eq!(told, 1);
+}
+
+#[tokio::test]
+async fn an_old_pull_request_is_left_alone_without_leave_or_evidence() {
+    for case in ["ask first", "handoffs off", "held", "put back to draft", "merged", "new commit", "labelled new commit", "failed review", "archived", "turned down unrecorded"] {
+        let (d, st, sink, t, sha) = old_pull_request().await;
+        let root = d.path();
+        let mut told = false;
+        match case {
+            "ask first" => st.settings.write().unwrap().github_confirm_writes = true,
+            "handoffs off" => st.settings.write().unwrap().autonomous_handoffs = false,
+            "held" => fs::write(root.join("labels"), "hold").unwrap(),
+            "put back to draft" => fs::write(root.join("redrafted"), "").unwrap(),
+            "merged" => fs::write(root.join("merged"), "").unwrap(),
+            "new commit" => { fs::write(root.join("head"), "b".repeat(40)).unwrap(); told = true }
+            "labelled new commit" => {
+                fs::write(root.join("head"), "b".repeat(40)).unwrap();
+                fs::write(root.join("labels"), "cleared").unwrap();
+            }
+            "failed review" => { verdict(&st, &t, &sha, false); told = true }
+            "archived" => {
+                crate::orchestration::archive::archive(&st.store.conn(), &t.project_id, &[t.id.clone()], "old", crate::store::now_ms()).unwrap();
+                told = true
+            }
+            // GitHub was away, so the failed verdict itself wasn't kept.
+            _ => publication::withdraw_clearance(&st, &sink, &t, &sha, publication::Withdrawn::FailedReview).await,
+        }
+        for _ in 0..2 {
+            clear_sweep::run(&st, &sink).await;
+            st.claude_polls.lock().unwrap().clear();
+        }
+        assert!(label_writes(root).is_empty() && !root.join("readied").exists(), "{case}");
+        let notes = st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains("is open without `cleared`")).count();
+        assert_eq!(notes, usize::from(told), "{case}");
+    }
+}
+
+/// The commit at the head was never reviewed: once it is, Council clears it by itself.
+#[tokio::test]
+async fn an_old_pull_request_is_cleared_after_its_new_review() {
+    let (d, st, sink, t, _) = old_pull_request().await;
+    let new = "b".repeat(40);
+    fs::write(d.path().join("head"), &new).unwrap();
+    clear_sweep::run(&st, &sink).await;
+    assert!(!cleared(d.path()) && said(&st, &t, "is open without `cleared`"));
+    verdict(&st, &t, &new, true);
+    clear_sweep::run(&st, &sink).await;
+    assert_eq!(label_writes(d.path()), [format!("POST {new}")]);
+}
+
+/// GitHub merged the commit before Council could take the label off: that is said, not passed over.
+#[tokio::test]
+async fn a_withdrawal_that_comes_too_late_is_reported() {
+    for (after, text) in [("merged", "was already merged"), ("unlabelled", "isn't cleared at")] {
+        let (d, st, sink, t, sha) = clearing_fixture();
+        let root = d.path();
+        publish(&st, &sink, &t).await.unwrap();
+        let t = st.store.thread(&t.id).unwrap();
+        fs::write(root.join("fail-views"), "1").unwrap();
+        publication::withdraw_clearance(&st, &sink, &t, &sha, publication::Withdrawn::FailedReview).await;
+        if after == "merged" { fs::write(root.join("merged"), "").unwrap() } else { fs::remove_file(root.join("labels")).unwrap() }
+        for _ in 0..800 {
+            if said(&st, &t, text) { break }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(said(&st, &t, text), "{after}");
+    }
+}
+
+/// The worker was asked for more after the pass, so the commit at the head is about to be replaced.
+#[tokio::test]
+async fn a_commit_that_its_worker_is_replacing_is_not_cleared() {
+    for (case, why) in [
+        ("message", "was sent a message after its latest review"),
+        ("instruction", "was sent a message after its latest review"),
+        ("new commit", "checkout is at another commit"),
+        ("unsaved work", "checkout has uncommitted changes"),
+        ("same commit", ""),
+    ] {
+        let (d, st, sink, t, sha) = old_pull_request().await;
+        let root = d.path();
+        let worker = root.join("worker");
+        if !matches!(case, "message" | "instruction") {
+            git::git(&root.join("repo"), &["worktree", "prune"]).unwrap();
+            git::git(&root.join("repo"), &["worktree", "add", "-q", worker.to_str().unwrap(), "codex/task"]).unwrap();
+        }
+        match case {
+            "message" => { st.store.add_item(&t.id, "user", "You", "Fix the jump first", None, None, None).unwrap(); }
+            "instruction" => {
+                let mut c = st.store.conn();
+                let req = instructions::Request { sender: "coordinator", text: "Fix the jump first", ..Default::default() };
+                instructions::issue_in(&mut c, &t, &req, crate::store::now_ms()).unwrap();
+            }
+            "new commit" => { git::git(&worker, &["commit", "--allow-empty", "-qm", "fix the jump"]).unwrap(); }
+            "unsaved work" => fs::write(worker.join("jump.txt"), "half done").unwrap(),
+            _ => {}
+        }
+        clear_sweep::run(&st, &sink).await;
+        assert_eq!(cleared(root), why.is_empty(), "{case}");
+        assert!(why.is_empty() || said(&st, &t, why), "{case}: {:?}", st.store.items(&t.id, None).unwrap());
+        // The commit passes again after the message, so it is what was asked for.
+        if case == "message" {
+            verdict(&st, &t, &sha, true);
+            clear_sweep::run(&st, &sink).await;
+            assert!(cleared(root));
+        }
+    }
+}
+
+/// open_pr or a pass clears the same commit while the sweep is at it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_clearings_at_once_leave_the_label_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, sink, t, sha) = old_pull_request().await;
+    let real = st.settings().gh_path.clone();
+    let wrap = d.path().join("gh-slow");
+    fs::write(&wrap, format!("#!/bin/sh\n\"{real}\" \"$@\"; r=$?\ncase \"$*\" in *'--method POST'*) touch {0}/posted; sleep 1;; esac\nexit $r\n", d.path().display())).unwrap();
+    fs::set_permissions(&wrap, fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = wrap.display().to_string();
+    let sweep = clear_sweep::run(&st, &sink);
+    let other = async {
+        while !d.path().join("posted").exists() { tokio::time::sleep(Duration::from_millis(10)).await }
+        // What `clear` does once its own add has succeeded.
+        autopilot::settle(&st, &t.id, &sha);
+    };
+    tokio::join!(sweep, other);
+    assert!(cleared(d.path()), "the sweep took off the label that the other one had just added, and it won't come back");
+}
+
+/// The coordinator does what the sweep's note asks for: it gets the missing visual approval.
+#[tokio::test]
+async fn an_old_pull_request_is_cleared_after_its_visual_approval() {
+    let (d, st, sink, t, _) = old_pull_request().await;
+    let root = d.path();
+    git::git(&root.join("repo"), &["worktree", "prune"]).unwrap();
+    git::git(&root.join("repo"), &["worktree", "add", "-q", root.join("worker").to_str().unwrap(), "codex/task"]).unwrap();
+    st.store.set_thread_visual(&t.id, true).unwrap();
+    clear_sweep::run(&st, &sink).await;
+    assert!(!cleared(root) && said(&st, &t, "hasn't signed off the visuals yet"));
+    assert!(said(&st, &t, "Council adds the label by itself once everything has passed"));
+    st.store.add_visual(crate::store::NewVisual {
+        id: "new", project_id: &t.project_id, thread_id: Some(&t.id), kind: "final",
+        caption: "New", file: "new", mime: "image/png", by_label: "Worker", by_backend: "claude",
+    }).unwrap();
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: t.id.clone(), project_id: t.project_id.clone() };
+    let args = json!({"question":"Approve?", "images":["new"]});
+    let request = crate::mcp::tools::call(&st, &grant, "request_visual_signoff", &args);
+    let answer = async {
+        let card = next_card(&st).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        coordinator::answer_decision(st.clone(), sink.clone(), &card.id, "Approve").await.unwrap();
+    };
+    let (reply, _) = tokio::join!(request, answer);
+    reply.unwrap();
+    // Its turn ends. The new sign-off is looked at right away.
+    st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+    clear_sweep::run(&st, &sink).await;
+    assert!(cleared(root), "everything has passed for this commit");
+}
+
+/// A review fails, a later one passes the same commit.
+#[tokio::test]
+async fn an_old_pull_request_is_cleared_when_it_passes_after_a_failure() {
+    let (d, st, sink, t, sha) = old_pull_request().await;
+    let root = d.path();
+    git::git(&root.join("repo"), &["worktree", "prune"]).unwrap();
+    git::git(&root.join("repo"), &["worktree", "add", "-q", root.join("worker").to_str().unwrap(), "codex/task"]).unwrap();
+    let reviewer = st.store.create_thread(&t.project_id, "Review", "task", "claude", "a", None, "read_only", "user").unwrap();
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: reviewer.id, project_id: t.project_id.clone() };
+    // Twice: the second time the label was on, and Council took it off itself.
+    for round in 0..2 {
+        for passed in [false, true] {
+            st.settings.write().unwrap().autonomous_handoffs = false;
+            // Without leave to write, the pass itself clears nothing: that is left to the sweep.
+            st.settings.write().unwrap().github_confirm_writes = true;
+            crate::mcp::tools::call(&st, &grant, "record_review", &json!({"id":t.id,"passed":passed,"summary":"checked","expected_sha":sha})).await.unwrap();
+            st.settings.write().unwrap().autonomous_handoffs = true;
+            st.settings.write().unwrap().github_confirm_writes = false;
+            assert!(!cleared(root));
+            clear_sweep::run(&st, &sink).await;
+            assert_eq!(cleared(root), passed, "round {round}");
+        }
+    }
+}
+
+/// The label is on, and the worker was sent a message since.
+#[tokio::test]
+async fn a_labelled_pull_request_is_not_reported_as_uncleared() {
+    let (d, st, sink, t, _) = old_pull_request().await;
+    fs::write(d.path().join("labels"), "cleared").unwrap();
+    st.store.add_item(&t.id, "user", "You", "Fix the jump first", None, None, None).unwrap();
+    clear_sweep::run(&st, &sink).await;
+    assert!(!said(&st, &t, "is open without `cleared`"), "it has the label");
+}

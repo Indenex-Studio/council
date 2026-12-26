@@ -79,6 +79,17 @@ pub fn init(c: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Whether an instruction to this worker is still on its way or being worked on.
+pub(super) fn waiting(store: &crate::store::Store, thread_id: &str) -> Result<bool> {
+    let c = store.conn();
+    init(&c)?;
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_instructions WHERE thread_id=?1 AND phase IN ('pending','handed'))",
+        [thread_id],
+        |r| r.get(0),
+    )?)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {
     pub id: String,

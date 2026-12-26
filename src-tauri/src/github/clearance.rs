@@ -37,8 +37,11 @@ pub(super) fn is_add(args: &[String]) -> bool {
 pub(crate) struct Seen {
     pub head: String,
     pub open: bool,
+    pub merged: bool,
     pub draft: bool,
-    labelled: bool,
+    /// Labelled to keep it from merging.
+    pub held: bool,
+    pub labelled: bool,
 }
 
 pub(crate) async fn look(st: &AppState, repo: &str, url: &str) -> Result<Seen> {
@@ -49,7 +52,9 @@ pub(crate) async fn look(st: &AppState, repo: &str, url: &str) -> Result<Seen> {
     Ok(Seen {
         head: v["headRefOid"].as_str().context("Missing pull request head")?.to_owned(),
         open: v["state"] == "OPEN",
+        merged: v["state"] == "MERGED",
         draft: v["isDraft"] == true,
+        held: names(&v["labels"], "name").iter().any(|l| ["hold", "do-not-merge"].iter().any(|h| l.eq_ignore_ascii_case(h))),
         labelled: labelled(&v),
     })
 }
@@ -59,6 +64,26 @@ pub(super) fn labelled(pr: &Value) -> bool {
     names(&pr["labels"], "name").iter().any(|l| l.eq_ignore_ascii_case(LABEL))
 }
 
+/// Whether the repository has the label, and so may merge by it.
+pub(crate) async fn used(st: &AppState, repo: &str) -> Result<bool> {
+    enabled(st)?;
+    super::check_repo(repo)?;
+    let known: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
+    Ok(names(&known, "name").iter().any(|l| l.eq_ignore_ascii_case(LABEL)))
+}
+
+/// Whether somebody ever turned this pull request back into a draft, as opposed to one that was
+/// opened as a draft and never marked ready.
+pub(crate) async fn put_back_to_draft(st: &AppState, repo: &str, url: &str) -> Result<bool> {
+    enabled(st)?;
+    let path = format!("repos/{repo}/issues/{}/events?per_page=100", number(repo, url)?);
+    // One count for each page.
+    let out = gh(st, &a(&["api", &path, "--method", "GET", "--paginate", "--jq", r#"[.[]|select(.event=="convert_to_draft")]|length"#])).await?;
+    let counts = out.split_whitespace().map(|n| n.parse::<u64>().context("Unexpected pull request events")).collect::<Result<Vec<_>>>()?;
+    ensure!(!counts.is_empty(), "Unexpected pull request events");
+    Ok(counts.iter().any(|n| *n > 0))
+}
+
 /// Label the open pull request as cleared at `sha`. GitHub can't tie a label to a commit, so the
 /// head and the review (`check`) are read again afterwards. On any failure the label comes off, also
 /// one that was already on, and the error says whether that worked.
@@ -66,8 +91,7 @@ pub(crate) async fn add(st: &AppState, repo: &str, url: &str, branch: &str, base
     enabled(st)?;
     let number = number(repo, url)?;
     let done: Result<Clearance> = async {
-        let known: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
-        if !names(&known, "name").iter().any(|l| l.eq_ignore_ascii_case(LABEL)) {
+        if !used(st, repo).await? {
             return Ok(Clearance::Unused);
         }
         let had = look(st, repo, url).await?.labelled;
@@ -108,14 +132,14 @@ pub(crate) async fn remove(st: &AppState, repo: &str, url: &str) -> Result<()> {
 }
 
 /// Take the label off only if the pull request is still open at `sha`: a verdict on another commit
-/// says nothing about this one. Returns whether it was on.
-pub(crate) async fn remove_at(st: &AppState, repo: &str, url: &str, sha: &str) -> Result<bool> {
+/// says nothing about this one. Returns None when it took the label off, else what it saw instead.
+pub(crate) async fn remove_at(st: &AppState, repo: &str, url: &str, sha: &str) -> Result<Option<Seen>> {
     let pr = look(st, repo, url).await?;
     if !pr.open || pr.head != sha || !pr.labelled {
-        return Ok(false);
+        return Ok(Some(pr));
     }
     remove(st, repo, url).await?;
-    Ok(true)
+    Ok(None)
 }
 
 #[cfg(test)]

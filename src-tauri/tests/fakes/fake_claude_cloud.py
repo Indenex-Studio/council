@@ -87,6 +87,9 @@ elif a[:2]==['pr','create']:
 elif a[:2]==['pr','ready']:
     assert a[2:]==[url]
     (root/'readied').touch()
+elif a[0]=='api' and a[1]==f'repos/{canonical}/issues/7/events?per_page=100':
+    assert a[2:5]==['--method','GET','--paginate']
+    print('0\n'+('1' if (root/'redrafted').exists() else '0'))
 elif a[0]=='api' and a[1].startswith(f'repos/{canonical}/issues/7/labels'):
     with (root/'label-writes').open('a') as log: print(a[3],(root/'head').read_text(),file=log)
     if a[3]=='DELETE':
@@ -104,7 +107,7 @@ elif a[:2]==['pr','view'] and (root/'fail-views').exists() and int((root/'fail-v
     sys.exit('error connecting to api.github.com')
 elif a[:2]==['pr','view']:
     assert a[2]==url
-    print(json.dumps(dict(url=a[2], state='OPEN', isDraft=(root/'race').read_text()!='ready' and (not (root/'readied').exists() or (root/'redrafted').exists()),
+    print(json.dumps(dict(url=a[2], state='MERGED' if (root/'merged').exists() else 'OPEN', isDraft=(root/'race').read_text()!='ready' and (not (root/'readied').exists() or (root/'redrafted').exists()),
         labels=labels(),
         isCrossRepository=False, headRefName=(root/'created').read_text(), baseRefName='main',
         headRefOid=(root/'head').read_text())))

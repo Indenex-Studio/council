@@ -15,6 +15,8 @@ pub struct Approval {
     pub repo: String,
     pub(super) review: Item,
     signoff: Option<Item>,
+    /// The commit is already the head of its pull request, so the worker's checkout doesn't matter.
+    on_github: bool,
 }
 
 pub(super) fn local_head(t: &Thread) -> Result<String> {
@@ -67,7 +69,19 @@ async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
         repo,
         review,
         signoff,
+        on_github: false,
     };
+    approval.check(st, t, None)?;
+    Ok(approval)
+}
+
+/// The approval for `head`, which GitHub gives as the head of the worker's open pull request. The
+/// same evidence and reservation as `capture`, whatever became of the worker's own checkout.
+pub(super) fn published(st: &AppState, t: &Thread, head: &str) -> Result<Approval> {
+    ensure!(!(t.profile == "read_only" && t.cloud), "Read-only cloud workers are never published");
+    let (review, signoff) = evidence_at(st, None, t, head)?;
+    let repo = st.store.project(&t.project_id)?.github_repo.context("Set the project's GitHub repo first")?;
+    let approval = Approval { commit: head.to_owned(), repo, review, signoff, on_github: true };
     approval.check(st, t, None)?;
     Ok(approval)
 }
@@ -105,11 +119,17 @@ pub(crate) async fn local_completion_gate(st: &AppState, t: &Thread) -> Result<S
 
 async fn evidence(st: &AppState, sink: &Sink, t: &Thread) -> Result<(String, Item, Option<Item>)> {
     let commit = current_head(st, t).await?;
+    let (review, signoff) = evidence_at(st, Some(sink), t, &commit)?;
+    Ok((commit, review, signoff))
+}
+
+/// `stale`: where to report that a review of another commit no longer counts for this worker.
+fn evidence_at(st: &AppState, stale: Option<&Sink>, t: &Thread, commit: &str) -> Result<(Item, Option<Item>)> {
     let items = st.store.items(&t.id, None)?;
     let latest = |kind: &str| items.iter().rev().find(|i| i.kind == kind);
     let review =
         latest("review").context("No review yet: start a read-only reviewer on this branch")?;
-    enforce(st,t,&commit,review)?;
+    enforce(st,t,commit,review)?;
     let d = review.data.as_ref().context("Missing review data")?;
     ensure!(
         d["invalidated"] != true,
@@ -122,9 +142,11 @@ async fn evidence(st: &AppState, sink: &Sink, t: &Thread) -> Result<(String, Ite
     );
     if d["branch"].as_str() != t.branch.as_deref()
         || d["commit"] != commit
-        || verify_review_sha(d["expected_sha"].as_str(), &commit).is_err()
+        || verify_review_sha(d["expected_sha"].as_str(), commit).is_err()
     {
-        invalidate(st, sink, review)?;
+        if let Some(sink) = stale {
+            invalidate(st, sink, review)?;
+        }
         bail!("The review does not identify the current branch and commit. Review it again.");
     }
     // Older workers can have visual decisions without the graphical-work flag.
@@ -145,10 +167,15 @@ async fn evidence(st: &AppState, sink: &Sink, t: &Thread) -> Result<(String, Ite
     } else {
         None
     };
-    Ok((commit, review.clone(), signoff))
+    Ok((review.clone(), signoff))
 }
 
 impl Approval {
+    /// Whether everything still holds.
+    pub(super) fn recheck(&self, st: &AppState, t: &Thread) -> Result<()> {
+        self.check(st, t, None).map(|_| ())
+    }
+
     fn check(
         &self,
         st: &AppState,
@@ -171,7 +198,7 @@ impl Approval {
         );
         if t.cloud {
             st.store.require_cloud_session(t)?;
-        } else {
+        } else if !self.on_github {
             let wt = Path::new(
                 t.worktree_path
                     .as_deref()
@@ -237,6 +264,15 @@ pub(crate) struct Published {
     pub merging: String,
 }
 
+/// Mark a verified pull request ready and add `cleared` to it, where the repository uses that.
+pub(super) async fn try_clear(st: &AppState, t: &Thread, repo: &str, url: &str, sha: &str, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<Clearance> {
+    let (branch, base) = (t.branch.as_deref().context("Missing branch")?, t.base.as_deref().context("Missing base")?);
+    github::verify_pr(st, repo, branch, base, url, sha).await?;
+    check()?;
+    github::mark_ready(st, repo, url).await?;
+    github::clearance::add(st, repo, url, branch, base, sha, check).await
+}
+
 /// Mark a verified pull request ready and, where the repository merges by the `cleared` label, add
 /// it. The caller has just matched the review with `sha`; `check` repeats that around the write.
 async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sha: &str, check: &(dyn Fn() -> Result<()> + Sync)) -> String {
@@ -247,8 +283,14 @@ async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sh
         let base = t.base.as_deref().unwrap_or_default();
         match github::clearance::add(st, repo, url, branch, base, sha, check).await {
             Ok(Clearance::Unused) => return "It's ready for review.".into(),
-            Ok(Clearance::Kept) => return format!("It has the `cleared` label at {sha}, so GitHub can merge it once its checks pass."),
-            Ok(Clearance::Added) => format!("Added `cleared` to {url} for the reviewed commit {sha}, so GitHub can merge it once its checks pass."),
+            Ok(Clearance::Kept) => {
+                super::autopilot::settle(st, &t.id, sha);
+                return format!("It has the `cleared` label at {sha}, so GitHub can merge it once its checks pass.");
+            }
+            Ok(Clearance::Added) => {
+                super::autopilot::settle(st, &t.id, sha);
+                format!("Added `cleared` to {url} for the reviewed commit {sha}, so GitHub can merge it once its checks pass.")
+            }
             Err(e) => format!("Couldn't clear {url} for merging: {e:#}. Once that is solved, call open_pr again."),
         }
     };
@@ -318,9 +360,9 @@ pub(crate) async fn withdraw_clearance(st: &Arc<AppState>, sink: &Sink, t: &Thre
     if t.pr_url.is_none() || !st.settings().github_enabled {
         return;
     }
-    let latest = move |st: &AppState, id: &str| -> Result<Option<String>> {
-        Ok(st.store.items(id, None)?.into_iter().rev().find(|i| i.kind == why.evidence()).map(|i| i.id))
-    };
+    // From here on `clear_sweep` needs newer evidence to clear this commit.
+    super::autopilot::turn_down(st, &t.id, sha, why.evidence());
+    let latest = move |st: &AppState, id: &str| super::autopilot::newest(st, id, why.evidence());
     let before = latest(st, &t.id);
     if withdraw(st, sink, t, sha, why, Try::First).await {
         return;
@@ -363,8 +405,11 @@ async fn withdraw(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str, why: W
     let url = t.pr_url.as_deref().unwrap_or_default();
     let repo = url.strip_prefix("https://github.com/").and_then(|r| r.split_once("/pull/")).map(|(r, _)| r).unwrap_or_default();
     let (settled, text) = match github::clearance::remove_at(st, repo, url, sha).await {
-        Ok(false) => return true,
-        Ok(true) => (true, format!("Took `cleared` off {url} at {sha}: {why}. Once that commit or a newer one has passed everything, call open_pr again.")),
+        Ok(Some(pr)) if pr.merged && pr.head == sha => (true, format!("{url} was already merged at {sha}, though {why}. Decide whether that has to be undone.")),
+        Ok(Some(_)) if turn == Try::First => return true,
+        // The first try said that Council would report back.
+        Ok(Some(_)) => (true, format!("GitHub can be reached again: {url} isn't cleared at {sha} any more.")),
+        Ok(None) => (true, format!("Took `cleared` off {url} at {sha}: {why}. Once that commit or a newer one has passed everything, call open_pr again.")),
         Err(_) if turn == Try::Again => return false,
         Err(e) if turn == Try::First => (false, format!("GitHub couldn't be reached ({e:#}), so `cleared` may still be on {url} at {sha}, though {why}. Council keeps trying for about 4 minutes and reports back. If Council is closed before that, check it on GitHub.")),
         Err(e) => (false, format!("Council couldn't check that `cleared` is off {url} at {sha}, though {why} ({e:#}). Check it now: GitHub may merge it.")),
