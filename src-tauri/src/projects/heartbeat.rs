@@ -70,7 +70,7 @@ pub async fn deliver_due(st: &Arc<AppState>, sink: &Sink, now: i64) {
         for f in st.store.pending_followups(Some(&p.id)).unwrap_or_default().into_iter().filter(|f| f.due_at <= now) {
             coordinator::hold_followup(st, &f);
         }
-        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) {
+        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || coordinator::cut_off(st, &coord) {
             wake(st, sink, coord).await;
         }
     }
@@ -208,7 +208,7 @@ async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i
         }
         // Wake a coordinator that isn't running when notes are waiting for it (only one the user has
         // already used, so a project nobody talks to never starts spending usage).
-        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) {
+        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || coordinator::cut_off(st, &coord) {
             wake(st, sink, coord).await;
         }
     }

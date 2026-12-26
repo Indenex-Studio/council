@@ -476,6 +476,8 @@ pub(crate) struct Delivery {
     retry_at: i64,
     /// Starts of a failed coordinator since it last ran normally.
     failed_restarts: u32,
+    /// Times it was sent on after a lost connection since it last ran normally.
+    cut_offs: u32,
     /// Why the last offer didn't reach it. Logged when it changes.
     reason: Option<String>,
     /// The user was told about this outage.
@@ -536,7 +538,7 @@ fn reached(st: &AppState, project_id: &str) {
         }
         // A restart of a failed coordinator counts as delivered; keep its backoff and count until
         // it ends a turn normally (on_status).
-        *d = Delivery { failed_restarts: d.failed_restarts, retry_at: d.retry_at, ..Default::default() };
+        *d = Delivery { failed_restarts: d.failed_restarts, cut_offs: d.cut_offs, retry_at: d.retry_at, ..Default::default() };
     }
 }
 
@@ -585,7 +587,7 @@ async fn hold_note(st: &Arc<AppState>, sink: &Sink, project_id: &str, note: Pend
     let Ok(Some(c)) = st.store.seat_thread(project_id, "coordinator") else { return };
     hold(st, project_id, note);
     if c.status == "idle" && super::is_running(st, &c.id).await {
-        flush_notes(st, sink, &c).await;
+        flush_notes(st, sink, &c, false).await;
     }
 }
 
@@ -594,14 +596,66 @@ fn limit_over(st: &AppState, t: &Thread) -> bool {
     t.status == "usage_limit" && t.account_id.as_deref().is_some_and(|a| !crate::chats::exhausted(st, a))
 }
 
+/// Sent to a coordinator whose turn lost its connection. Its session has the user's message and
+/// everything the turn did, so nothing is replayed.
+const CUT_OFF: &str = "[Council] A lost connection cut off your last turn. Continue where you left off, and answer the user's last message if you haven't yet. \
+Everything you already did in that turn stands, so don't do it again. A tool call whose result you never saw may have gone through: check before you repeat it.";
+/// Tries before the user is told that it doesn't come back: more than half an hour with [backoff].
+const CUT_OFF_TELL: u32 = 8;
+/// An older failure isn't picked up any more: the user has moved on.
+const CUT_OFF_MS: i64 = 24 * 60 * 60_000;
+
+/// Its last turn failed on a lost connection, and nobody has written to it since.
+pub(crate) fn cut_off(st: &AppState, t: &Thread) -> bool {
+    use rusqlite::OptionalExtension;
+    if t.status != "failed" {
+        return false;
+    }
+    let last: rusqlite::Result<Option<(String, String, i64)>> = st.store.conn().query_row(
+        "SELECT kind,text,created_at FROM thread_items WHERE thread_id=?1 AND kind<>'system' AND coalesce(status,'')<>'failed' ORDER BY rowid DESC LIMIT 1",
+        [&t.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional();
+    matches!(last, Ok(Some((kind, text, at))) if kind == "error" && crate::store::now_ms() - at < CUT_OFF_MS && crate::backends::connection_lost(&text))
+}
+
+/// Whether a failed coordinator may take a new turn now. Counts the attempt. A lost connection is
+/// tried again until it is back, anything else [FAILED_RESTARTS] times.
+fn may_restart(st: &AppState, sink: &Sink, t: &Thread, cut: bool) -> bool {
+    let now = crate::store::now_ms();
+    let tell = {
+        let mut map = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner());
+        let d = map.entry(t.project_id.clone()).or_default();
+        if now < d.retry_at || (!cut && d.failed_restarts >= FAILED_RESTARTS) {
+            return false;
+        }
+        let n = if cut { &mut d.cut_offs } else { &mut d.failed_restarts };
+        *n += 1;
+        d.retry_at = now + backoff(*n);
+        eprintln!("council: sending the failed coordinator of project {} on (attempt {n}, {})", t.project_id, if cut { "lost connection" } else { "notes are waiting" });
+        cut && *n == CUT_OFF_TELL
+    };
+    if tell {
+        let text = "The coordinator hasn't been able to reach its service for more than half an hour. Council keeps trying every 10 minutes and it goes on by itself once that works. \
+                    If the rest of your internet works, the service itself may be down.";
+        super::note(st, sink, &t.id, text);
+        notify_desktop(st, "Coordinator has no connection", text);
+    }
+    true
+}
+
 /// Bring the coordinator to its waiting notes: flush them now if it's running and idle; start it
 /// with them if it isn't running, provided the user has used it before (it has a session), the
-/// heartbeat is on, and it isn't at a usage limit.
+/// heartbeat is on, and it isn't at a usage limit. One whose turn lost its connection is sent on
+/// even without notes.
 pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     if super::is_running(st, &c.id).await {
         if let Ok(t) = st.store.thread(&c.id) {
+            let (cut, waiting) = (cut_off(st, &t), has_notes(st, &t.project_id));
             if t.status == "idle" || limit_over(st, &t) {
-                flush_notes(st, sink, &t).await;
+                flush_notes(st, sink, &t, false).await;
+            } else if t.status == "failed" && (cut || waiting) && st.settings().heartbeat_minutes > 0 && may_restart(st, sink, &t, cut) {
+                // Its process outlives a failed turn and takes the next one.
+                flush_notes(st, sink, &t, cut).await;
             } else if has_notes(st, &t.project_id) {
                 // Delivered when its turn ends (see on_status). A turn that never ends is reported.
                 blocked(st, sink, &t, &format!("it has been {} since they arrived", t.status), false, Some(ESCALATE_BUSY_AFTER_MS));
@@ -611,7 +665,8 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     }
     let Ok(t) = st.store.thread(&c.id) else { return };
     let waiting = has_notes(st, &t.project_id);
-    if !waiting && !notices::pending(st, &t.project_id) {
+    let cut = cut_off(st, &t);
+    if !waiting && !cut && !notices::pending(st, &t.project_id) {
         return;
     }
     // Only the previous startup failure is recoverable. Never replay a prompt.
@@ -628,7 +683,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     };
     // A coordinator that failed takes its notes in a new turn of the same session (no prompt is
     // replayed), a few times in a row and with a backoff, before Council waits for the user.
-    let restart_failed = t.status == "failed" && !legacy_start && waiting;
+    let restart_failed = t.status == "failed" && !legacy_start && (waiting || cut);
     if t.session_id.as_deref().unwrap_or("").is_empty() || st.settings().heartbeat_minutes == 0 {
         // Council never starts a coordinator nobody has used, or with the heartbeat off.
         if waiting {
@@ -637,7 +692,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
         }
         return;
     }
-    if !(legacy_start || matches!(t.status.as_str(), "idle" | "stopped") || limit_over(st, &t) || (restart_failed && failed_restarts < FAILED_RESTARTS)) {
+    if !(legacy_start || matches!(t.status.as_str(), "idle" | "stopped") || limit_over(st, &t) || (restart_failed && (cut || failed_restarts < FAILED_RESTARTS))) {
         if waiting {
             let why = match t.status.as_str() {
                 "failed" => format!("it failed ({}) and Council already restarted it {FAILED_RESTARTS} times", t.error.as_deref().unwrap_or("no error recorded")),
@@ -651,14 +706,13 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
     if now < retry_at {
         return;
     }
-    if restart_failed {
-        let mut map = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner());
-        let d = map.entry(t.project_id.clone()).or_default();
-        d.failed_restarts += 1;
-        d.retry_at = now + backoff(d.failed_restarts);
-        eprintln!("council: starting the failed coordinator of project {} to deliver its notes ({} of {FAILED_RESTARTS})", t.project_id, d.failed_restarts);
+    if restart_failed && !may_restart(st, sink, &t, cut) {
+        return;
     }
     let mut notes = take_notes(st, &t.project_id);
+    if cut {
+        notes.insert(0, PendingNote::plain(CUT_OFF.into()));
+    }
     if notes.is_empty() && !notices::pending(st, &t.project_id) {
         return;
     }
@@ -696,7 +750,8 @@ pub(crate) fn take_for_tool(st: &AppState, sink: &Sink, coordinator_id: &str) ->
     Some(joined(&notes))
 }
 
-async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
+/// `cut`: its last turn lost its connection, so it is told to go on (see [cut_off]).
+async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread, cut: bool) {
     let workers = st.workers.lock().await;
     let Some(seat) = workers.get(&coordinator.id).filter(|e| e.accepts_notes(coordinator.generation)) else {
         // Not registered at all: it just exited, and the next wake starts it.
@@ -705,10 +760,14 @@ async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread) {
         }
         return;
     };
-    if !st.store.thread(&coordinator.id).is_ok_and(|t| t.generation == coordinator.generation && (t.status == "idle" || limit_over(st, &t))) {
+    if !st.store.thread(&coordinator.id).is_ok_and(|t| t.generation == coordinator.generation
+        && (t.status == "idle" || limit_over(st, &t) || (coordinator.status == "failed" && t.status == "failed" && cut == cut_off(st, &t)))) {
         return;
     }
-    let notes = take_notes(st, &coordinator.project_id);
+    let mut notes = take_notes(st, &coordinator.project_id);
+    if cut {
+        notes.insert(0, PendingNote::plain(CUT_OFF.into()));
+    }
     let page = notices::take(st, sink, coordinator);
     let Some(prompt) = combined_prompt(&notes, &page) else { return };
     let sent = super::send_local_registered(st, coordinator, seat, prompt.into());
@@ -732,6 +791,8 @@ fn finish_notes(st: &AppState, sink: &Sink, c: &Thread, mut notes: Vec<PendingNo
                 eprintln!("council: couldn't requeue delivery notices: {e:#}");
             }
         }
+        // Worked out again for the next attempt.
+        notes.retain(|n| n.text != CUT_OFF);
         if !notes.is_empty() {
             let mut pending = st.pending_notes.lock().unwrap_or_else(|p| p.into_inner());
             let later = pending.entry(c.project_id.clone()).or_default();
@@ -913,9 +974,12 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 // A turn ended normally: a later failure gets its restarts again.
                 if let Some(d) = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&t.project_id) {
                     d.failed_restarts = 0;
+                    if std::mem::take(&mut d.cut_offs) > 0 {
+                        d.retry_at = 0;
+                    }
                 }
             }
-            flush_notes(st, sink, &t).await
+            flush_notes(st, sink, &t, false).await
         }
         _ => {}
     }
@@ -1121,7 +1185,21 @@ mod tests {
 
         async fn flush(&self) {
             self.coordinator_is("idle");
-            flush_notes(&self.st, &self.sink, &self.st.store.thread(&self.coordinator).unwrap()).await;
+            flush_notes(&self.st, &self.sink, &self.st.store.thread(&self.coordinator).unwrap(), false).await;
+        }
+
+        async fn wake(&self) {
+            wake(&self.st, &self.sink, &self.st.store.thread(&self.coordinator).unwrap()).await;
+        }
+
+        /// Its turn ends with this error, while its process lives on.
+        fn fails(&self, error: &str) {
+            self.coordinator_is("failed");
+            self.st.store.add_item(&self.coordinator, "error", "Coordinator", error, Some(&json!({"error": "other"})), None, None).unwrap();
+        }
+
+        fn wait_over(&self) {
+            self.st.note_delivery.lock().unwrap().values_mut().for_each(|d| d.retry_at = 0);
         }
 
         fn delivered(&mut self) -> Vec<String> {
@@ -1131,6 +1209,96 @@ mod tests {
             }
             out
         }
+    }
+
+    const NO_ROUTE: &str = "API Error: No internet route — check your connection or VPN (EHOSTUNREACH)";
+
+    /// The user's question used to stay unanswered until they asked again.
+    #[tokio::test]
+    async fn a_turn_that_lost_its_connection_goes_on_until_it_is_back() {
+        let mut f = fixture().await;
+        f.st.store.add_item(&f.coordinator, "user", "You", "how is it going?", None, Some("sent"), None).unwrap();
+        for _ in 0..FAILED_RESTARTS + 2 {
+            f.fails(NO_ROUTE);
+            f.wait_over();
+            f.wake().await;
+            let sent = f.delivered();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(sent[0].contains("lost connection") && !sent[0].contains("how is it going"), "nothing is replayed: {sent:?}");
+            f.wake().await;
+            assert!(f.delivered().is_empty(), "once per lost turn");
+        }
+        // It fails again before the wait is over.
+        f.fails(NO_ROUTE);
+        f.wake().await;
+        assert!(f.delivered().is_empty(), "not at once");
+        // A turn that ends normally clears the wait for the next drop.
+        f.coordinator_is("idle");
+        on_status(&f.st, &f.sink, &super::super::StatusChange { thread_id: f.coordinator.clone(), old: "working".into(), new: "idle".into(), request: None }).await;
+        f.fails(NO_ROUTE);
+        f.wake().await;
+        assert_eq!(f.delivered().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_lost_connection_is_tried_without_being_asked() {
+        let mut f = fixture().await;
+        f.fails("API Error: 400 prompt is too long");
+        f.wake().await;
+        f.fails(NO_ROUTE);
+        f.coordinator_is("stopped");
+        f.wake().await;
+        // The user already wrote again.
+        f.coordinator_is("failed");
+        f.st.store.add_item(&f.coordinator, "user", "You", "again", None, Some("sent"), None).unwrap();
+        f.wake().await;
+        f.fails(NO_ROUTE);
+        f.st.store.conn().execute("UPDATE thread_items SET created_at=created_at-?1", [CUT_OFF_MS]).unwrap();
+        f.wake().await;
+        assert!(f.delivered().is_empty());
+    }
+
+    /// The user hears once that the service doesn't come back, while Council goes on trying.
+    #[tokio::test]
+    async fn a_connection_that_stays_away_is_reported_once() {
+        let mut f = fixture().await;
+        let told = |f: &Fixture| f.st.store.items(&f.coordinator, None).unwrap().iter().filter(|i| i.kind == "system" && i.text.contains("half an hour")).count();
+        for n in 1..=20 {
+            f.fails("API Error: 500 Internal server error");
+            f.wait_over();
+            f.wake().await;
+            assert_eq!(told(&f), usize::from(n >= CUT_OFF_TELL), "{n}");
+        }
+        assert_eq!(f.delivered().len(), 20);
+        assert!((1..CUT_OFF_TELL).map(backoff).sum::<i64>() > 30 * 60_000);
+    }
+
+    /// What a dying process says isn't its turn's error: its notes aren't used up on it.
+    #[tokio::test]
+    async fn a_process_that_dies_at_every_start_keeps_its_notes() {
+        let mut f = fixture().await;
+        for n in 0..12 {
+            f.fails("The claude process ended: Error: MCP server failed to start: connection closed");
+            hold_plain(&f.st, &f.project, format!("note {n}"));
+            f.wait_over();
+            f.wake().await;
+        }
+        assert_eq!(f.delivered().len(), FAILED_RESTARTS as usize);
+        assert!(has_notes(&f.st, &f.project));
+    }
+
+    /// The process of a failed turn lives on, and used to keep every note waiting.
+    #[tokio::test]
+    async fn a_failed_turn_with_a_live_process_still_takes_notes() {
+        let mut f = fixture().await;
+        for n in 0..FAILED_RESTARTS + 1 {
+            f.fails("API Error: 400 bad request");
+            hold_plain(&f.st, &f.project, format!("note {n}"));
+            f.wait_over();
+            f.wake().await;
+        }
+        assert_eq!(f.delivered(), ["note 0", "note 1", "note 2"]);
+        assert!(has_notes(&f.st, &f.project), "the last one waits for the user");
     }
 
     /// A follow-up that falls due while the coordinator is in a long turn reaches it with the result
