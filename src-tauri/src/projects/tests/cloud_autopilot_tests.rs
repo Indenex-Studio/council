@@ -130,7 +130,7 @@ async fn codex_cloud_worker_is_reviewed_in_the_cloud() {
     launch_settled(&st, &r).await;
 
     // Its pull request is already open at this commit, in a repository that merges by `cleared`.
-    for (file, content) in [("race", "stable"), ("created", "codex/work"), ("uses-cleared", "")] {
+    for (file, content) in [("race", "stable"), ("created", "codex/work"), ("uses-cleared", ""), ("readied", "")] {
         fs::write(root.join(file), content).unwrap();
     }
     st.store.conn().execute("UPDATE threads SET pr_url='https://github.com/org/demo/pull/7' WHERE id=?1", [&t.id]).unwrap();
