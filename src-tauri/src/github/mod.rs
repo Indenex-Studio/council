@@ -75,7 +75,17 @@ pub(crate) async fn gh_within(st: &AppState, args: &[String], limit: Duration) -
     let mut c = gh_command(st, args)?;
     // Its own group, so that a `git` it started ends with it when the time is up.
     c.process_group(0).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let child = c.spawn()?;
+    // As in `backends::spawn_checked`: a `gh` that is being replaced can't be started for a moment.
+    let mut tries = 0;
+    let child = loop {
+        match c.spawn() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 20 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            started => break started?,
+        }
+    };
     let group = child.id();
     let out = match tokio::time::timeout(limit, child.wait_with_output()).await {
         Ok(out) => out?,

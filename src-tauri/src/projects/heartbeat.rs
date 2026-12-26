@@ -8,7 +8,7 @@
 //! * notes are waiting while the coordinator isn't running (e.g. a worker finished after a restart).
 //! Each stall or delivery state is reported once, until it changes.
 
-use super::{coordinator, delivery_notices, Thread};
+use super::{coordinator, delivery_notices, steps, Thread};
 use crate::chats::Sink;
 use crate::optimization::notices;
 use crate::state::AppState;
@@ -65,16 +65,25 @@ pub fn start(st: Arc<AppState>) {
 /// coordinators that have notes waiting.
 pub async fn deliver_due(st: &Arc<AppState>, sink: &Sink, now: i64) {
     let Ok(projects) = st.store.projects() else { return };
-    let _wake = st.heartbeat_wake.lock().await;
     for p in projects {
         let Ok(Some(coord)) = st.store.seat_thread(&p.id, "coordinator") else { continue };
         for f in st.store.pending_followups(Some(&p.id)).unwrap_or_default().into_iter().filter(|f| f.due_at <= now) {
             coordinator::hold_followup(st, &f);
         }
         if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) {
-            coordinator::wake(st, sink, &coord).await;
+            wake(st, sink, coord).await;
         }
     }
+}
+
+/// How long the rest of a pass waits for one step before it goes on without it (see `steps`).
+const STEP: Duration = Duration::from_secs(60);
+/// The same for a step that itself goes through many workers, each with its own limit.
+const PART: Duration = Duration::from_secs(5 * 60);
+
+/// One waker of a coordinator at a time, whichever path it comes from, so none is started twice.
+async fn wake(st: &Arc<AppState>, sink: &Sink, coord: Thread) {
+    steps::run(st, sink, format!("wake:{}", coord.id), STEP, |st, sink| Box::pin(async move { coordinator::wake(&st, &sink, &coord).await })).await;
 }
 
 /// Cloud monitors own their persistent warning flag. Keep them out of
@@ -129,19 +138,27 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     // One global pass per enabled tick, even without a seat or pending notes.
     let mut pass = None;
     if s.heartbeat_minutes > 0 {
-        pass = super::queue::catch_up(st, sink).await;
+        pass = steps::run(st, sink, "queue".into(), PART, |st, sink| Box::pin(async move { super::queue::catch_up(&st, &sink).await })).await.flatten();
     }
     // Instructions a restart, crash or exit left unread, and retries that are due.
-    super::instructions::reconcile(st, sink).await;
+    steps::run(st, sink, "instructions".into(), PART, |st, sink| Box::pin(async move { super::instructions::reconcile(&st, &sink).await })).await;
     // Picks up handoffs a restart or a lost status event left behind.
-    super::autopilot::reconcile(st, sink).await;
+    steps::run(st, sink, "handoffs".into(), PART, |st, sink| Box::pin(async move { super::autopilot::reconcile(&st, &sink).await })).await;
     // Workers stopped to save memory: prompt their coordinator once it has recovered.
-    super::resource_pause::check(st, sink).await;
+    steps::run(st, sink, "pauses".into(), STEP, |st, sink| Box::pin(async move { super::resource_pause::check(&st, &sink).await })).await;
     let Ok(projects) = st.store.projects() else { return };
     // Before this tick's wakes, so a wake missed since the last one is visible.
     super::queue_health::sample(st, &projects, now, pass).await;
     for p in projects {
-        let Ok(Some(coord)) = st.store.seat_thread(&p.id, "coordinator") else { continue };
+        steps::run(st, sink, format!("project:{}", p.id), PART, |st, sink| Box::pin(async move { visit(&st, &sink, p, now, full).await })).await;
+    }
+}
+
+/// One project's part of a tick.
+async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i64, full: bool) {
+    let s = st.settings();
+    {
+        let Ok(Some(coord)) = st.store.seat_thread(&p.id, "coordinator") else { return };
         let mut notes: Vec<String> = vec![];
         // A due follow-up is held like any note and marked fired only once the coordinator takes it.
         for f in st.store.pending_followups(Some(&p.id)).unwrap_or_default().into_iter().filter(|f| f.due_at <= now) {
@@ -190,9 +207,7 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
         // Wake a coordinator that isn't running when notes are waiting for it (only one the user has
         // already used, so a project nobody talks to never starts spending usage).
         if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) {
-            // One waker at a time (see `deliver_due`), so a coordinator is never started twice.
-            let _wake = st.heartbeat_wake.lock().await;
-            coordinator::wake(st, sink, &coord).await;
+            wake(st, sink, coord).await;
         }
     }
 }

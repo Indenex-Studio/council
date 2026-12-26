@@ -1007,6 +1007,35 @@ async fn failed_stage_cannot_dispatch_as_legacy_work() {
     assert_eq!(current.generation, 0);
 }
 
+/// Every cloud review that ended was announced as "blocked" to its coordinator.
+#[tokio::test]
+async fn a_finished_cloud_review_is_not_called_blocked() {
+    // Backend, status, whether it reviews a worker, and what the coordinator is told.
+    let cases = [
+        ("codex", "idle", true, "finished its review turn. Council records the verdict"),
+        ("codex", "failed", true, "Current remote status unknown"),
+        ("claude", "failed", true, "stopped before it finished"),
+        // An investigation has no verdict that Council could record: its result needs a reader.
+        ("claude", "idle", false, "finished a turn. Check its result with read_worker"),
+    ];
+    for (backend, status, review, expected) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let (st, projects, account) = host(root.path());
+        let c = seat(&st, &projects[0]);
+        st.store.set_run_status(&c.id, 0, "idle", None).unwrap();
+        let t = worker_row(&st, &projects[0], &account);
+        let facts = if review { json!({"review_of":"reviewed"}) } else { json!({}) };
+        let origin = if review { "cloud-review" } else { "coordinator" };
+        st.store.conn().execute("UPDATE threads SET cloud=1,profile='read_only',backend=?2,created_by=?3 WHERE id=?1", [t.id.as_str(), backend, origin]).unwrap();
+        st.store.conn().execute("INSERT OR REPLACE INTO orchestration_tasks(id,body) VALUES(?1,?2)", [&t.id, &facts.to_string()]).unwrap();
+        st.store.set_turn_status(&t.id, 0, status, None, Some("fixture-turn")).unwrap();
+        assert!(notices::take(&st, &st.sink(), &c).is_some(), "{backend} {status} {review}");
+        let notes: String = st.store.items(&c.id, None).unwrap().into_iter().map(|i| i.text).collect();
+        assert!(notes.contains(expected), "{backend} {status} {review}: {notes}");
+        assert!(!notes.contains("blocked"), "{notes}");
+    }
+}
+
 #[tokio::test]
 async fn journal_ack_is_bounded_and_rolls_back_with_the_coordinator_note() {
     let root = tempfile::tempdir().unwrap();

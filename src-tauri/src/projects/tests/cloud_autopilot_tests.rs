@@ -31,7 +31,7 @@ fn push(root: &Path, work: &Path, file: &str) -> String {
 
 /// Handoffs only drive workers started after the setting was turned on; the fixture starts its
 /// worker first, so turn the setting on and count the worker as started afterwards.
-fn enable_handoffs(st: &AppState, t: &Thread) {
+pub(super) fn enable_handoffs(st: &AppState, t: &Thread) {
     st.settings.write().unwrap().autonomous_handoffs = true;
     autopilot::sync_enabled(st);
     std::thread::sleep(std::time::Duration::from_millis(2));
@@ -302,7 +302,7 @@ async fn a_lost_review_of_a_replaced_web_session_commit_is_not_reported() {
         rusqlite::params![r.id, serde_json::to_string(&monitor).unwrap(), old],
     ).unwrap();
     st.store.conn().execute("UPDATE autopilot_actions SET created_at=?2 WHERE thread_id=?1 AND action LIKE 'review:%'", rusqlite::params![t.id, old]).unwrap();
-    let reported = || autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action.starts_with("lost-review:"));
+    let reported = || autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action.starts_with("lost"));
 
     fs::write(root.join("next-head"), "d".repeat(40)).unwrap();
     fs::write(root.join("message"), "checkpoint").unwrap();
@@ -310,7 +310,7 @@ async fn a_lost_review_of_a_replaced_web_session_commit_is_not_reported() {
     assert!(!root.join("next-head").exists(), "the push landed after the first read");
     assert!(!reported(), "{:?}", autopilot::history(&st, &t.id));
 
-    // The same lost review is reported while its commit is still the head.
+    // The same lost review is given up while its commit is still the head.
     fs::write(root.join("head"), "c".repeat(40)).unwrap();
     autopilot::advance(&st, &sink, &t.id).await;
     assert!(reported(), "{:?}", autopilot::history(&st, &t.id));
@@ -443,8 +443,12 @@ fn parallel(st: &AppState, t: &Thread, limit: u64) {
 
 /// Move everything recorded about this session into the past, and keep handoffs on since before it.
 fn hours_pass(st: &AppState, t: &Thread, hours: i64) {
+    minutes_pass(st, t, hours * 60);
+}
+
+fn minutes_pass(st: &AppState, t: &Thread, minutes: i64) {
     let c = st.store.conn();
-    let by = hours * 3_600_000;
+    let by = minutes * 60_000;
     c.execute("UPDATE autopilot_actions SET created_at=created_at-?2 WHERE thread_id IN (?1,'')", rusqlite::params![t.id, by]).unwrap();
     c.execute("UPDATE thread_items SET created_at=created_at-?2 WHERE thread_id=?1", rusqlite::params![t.id, by]).unwrap();
     c.execute("UPDATE threads SET started_at=started_at-?2 WHERE id=?1", rusqlite::params![t.id, by]).unwrap();
@@ -522,6 +526,39 @@ async fn a_claude_session_is_silent_only_after_its_branch_was_read() {
         autopilot::advance(&st, &sink, &t.id).await;
     }
     assert_eq!(said(), 1);
+}
+
+/// A finished session often forgets the finish line. Council asks it once, and reviews the push an
+/// hour after the question when nothing comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_forgot_its_finish_line_is_asked_once() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let asked = || st.store.items(&t.id, None).unwrap().iter().filter(|i| i.kind == "user" && i.text.contains("no finish line")).count();
+    let pass = |minutes: i64| {
+        minutes_pass(&st, &t, minutes);
+        autopilot::advance(&st, &sink, &t.id)
+    };
+    fs::write(d.path().join("head"), "e".repeat(40)).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    pass(15).await;
+    assert_eq!(asked(), 0);
+    pass(10).await;
+    pass(30).await;
+    assert_eq!(asked(), 1);
+    assert!(reviewers(&st, &t).is_empty());
+    pass(40).await;
+    assert_eq!((asked(), reviewers(&st, &t).len()), (1, 1), "{:?}", autopilot::history(&st, &t.id));
+
+    // One that answers is reviewed at once.
+    let (d, st, sink, t) = claude_fixture().await;
+    fs::write(d.path().join("head"), "e".repeat(40)).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    minutes_pass(&st, &t, 25);
+    autopilot::advance(&st, &sink, &t.id).await;
+    fs::write(d.path().join("head"), "f".repeat(40)).unwrap();
+    fs::write(d.path().join("message"), claude_cloud::done_line(&t, 1)).unwrap();
+    autopilot::advance(&st, &sink, &t.id).await;
+    assert_eq!(reviewers(&st, &t).len(), 1, "{:?}", autopilot::history(&st, &t.id));
 }
 
 /// A message just before the quiet period ends restarts it: the session is working on that.
@@ -620,7 +657,7 @@ async fn claude_cloud_worker_without_a_trailer_is_reviewed_after_a_quiet_period(
     assert!(reviewers(&st, &t).is_empty());
     let age = |minutes: i64| {
         st.store.conn().execute(
-            "UPDATE autopilot_actions SET created_at=?2 WHERE thread_id=?1 AND action='seen'",
+            "UPDATE autopilot_actions SET created_at=?2 WHERE thread_id=?1 AND action IN ('seen','messaged')",
             rusqlite::params![t.id, now_ms() - minutes * 60_000],
         ).unwrap();
         st.store.conn().execute("UPDATE thread_items SET created_at=?2 WHERE thread_id=?1", rusqlite::params![t.id, now_ms() - minutes * 60_000]).unwrap();
@@ -631,6 +668,7 @@ async fn claude_cloud_worker_without_a_trailer_is_reviewed_after_a_quiet_period(
     assert!(reviewers(&st, &t).is_empty(), "a session asked for the trailer gets longer");
     // A legacy session (no trailer requested) is reviewed after 45 quiet minutes.
     st.store.conn().execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND action='finish-marker'", [&t.id]).unwrap();
+    age(46);
     autopilot::advance(&st, &sink, &t.id).await;
     let started = reviewers(&st, &t);
     assert_eq!(started.len(), 1, "{:?}", autopilot::history(&st, &t.id));
@@ -855,10 +893,15 @@ async fn a_message_restarts_the_wait_of_a_quiet_push_under_review() {
     launch_settled(&st, &r).await;
     send(st.clone(), sink.clone(), &t.id, "Also add the second half", "User").await.unwrap();
     cloud_verdict(&st, &sink, &r, &head, true).await;
-    hours_pass(&st, &t, 2);
+    minutes_pass(&st, &t, 40);
     autopilot::advance(&st, &sink, &t.id).await;
     assert_eq!(st.store.thread(&t.id).unwrap().status, "cloud_pending", "{:?}", autopilot::history(&st, &t.id));
-    hours_pass(&st, &t, 2);
+    // Asked for its finish line meanwhile, which restarts the wait once more.
+    // The pass after the verdict may be the one that asks, and still be sending it.
+    eventually("the question to arrive", || {
+        autopilot::history(&st, &t.id).unwrap().iter().any(|c| c.action == "ask-finish" && c.completed)
+    }).await;
+    minutes_pass(&st, &t, 70);
     autopilot::advance(&st, &sink, &t.id).await;
     eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
     assert_eq!(reviewers(&st, &t).len(), 1);
@@ -1096,6 +1139,46 @@ async fn a_question_whose_stream_is_lost_too_is_asked_again() {
     l.pass().await;
     l.reviewed().await;
     assert_eq!((l.asked().len(), l.questions()), (2, 2));
+}
+
+/// The answer is lost twice as well: Claude reviews the same commit instead, and passes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_whose_answers_are_lost_too_is_replaced_by_claude() {
+    let l = lost_review(false).await;
+    let root = l.d.path();
+    fs::create_dir(root.join("branches")).unwrap();
+    fs::create_dir(root.join("messages")).unwrap();
+    fs::write(root.join("branches/codex+work"), &l.head).unwrap();
+    {
+        let mut s = l.st.settings.write().unwrap();
+        s.claude_path = root.join("fake").display().to_string();
+    }
+    for n in 1..=2 {
+        assert_eq!(reviewers(&l.st, &l.t).len(), 1);
+        l.touch("drop");
+        l.quiet(6);
+        l.pass().await;
+        assert_eq!((l.waiting().as_deref(), l.asked().len()), (Some("cloud_uncertain"), n));
+    }
+    autopilot::reconcile(&l.st, &l.sink).await;
+    let new: Vec<_> = reviewers(&l.st, &l.t).into_iter().filter(|r| r.id != l.id).collect();
+    assert_eq!(new.len(), 1, "{:?}", autopilot::history(&l.st, &l.t.id));
+    assert!(new[0].cloud && new[0].backend == "claude", "{:?}", new[0]);
+    launch_settled(&l.st, &new[0]).await;
+    // The old one stays lost. Nobody is asked to decide anything about it.
+    l.quiet(50);
+    for _ in 0..3 {
+        autopilot::reconcile(&l.st, &l.sink).await;
+    }
+    assert!(autopilot::history(&l.st, &l.t.id).unwrap().iter().all(|c| !c.action.starts_with("lost-review:")));
+    assert_eq!(reviewers(&l.st, &l.t).len(), 2);
+    let sha = "3".repeat(40);
+    fs::write(root.join("messages").join(&sha), format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {}", claude_cloud::done_line(&new[0], 0), l.head)).unwrap();
+    fs::write(root.join("branches").join(new[0].branch.as_deref().unwrap().replace('/', "+")), sha).unwrap();
+    autopilot::reconcile(&l.st, &l.sink).await;
+    autopilot::reconcile(&l.st, &l.sink).await;
+    eventually("the worker to be done", || l.st.store.thread(&l.t.id).unwrap().status == "done").await;
+    assert_eq!(reviewers(&l.st, &l.t).len(), 2);
 }
 
 /// Without a free slot the question is held, and it goes out once there is one.

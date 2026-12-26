@@ -182,6 +182,10 @@ fn decide(st: &AppState, project: &Project, args: &Value, task: &Value, delegate
             return Ok(Placement::Cloud(delegated.clone(), Some(notes.join("; "))));
         }
     }
+    // Someone chose Claude for this review, and a web session can hand its verdict in.
+    if claude_named && args["review_of"].is_string() && args["visual"] != true && claude_web_takes(st, project, args, task, delegated) {
+        return Ok(Placement::Cloud(delegated.clone(), (!notes.is_empty()).then(|| notes.join("; "))));
+    }
     if claude_named && args["visual"] == true {
         notes.push(format!("it runs on Codex, not the Claude account chosen for it. {NO_WEB_GRAPHICS}").trim_end_matches('.').to_string());
     } else if claude_named {

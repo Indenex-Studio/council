@@ -48,7 +48,8 @@ and local hardware.
      repository path; Council reads it from the pushed branch at its head), and the usual concept
      and final sign-offs follow with `request_visual_signoff`.
    - **A `model`, `effort` or `speed` choice, or a Claude backend or account**, is dropped: a
-     Codex cloud task can't honor it. The placement says so.
+     Codex cloud task can't honor it. The placement says so. A review asked of Claude is the
+     exception: it runs on Claude's web when that can take it.
    - **A local base with commits GitHub doesn't have:** the task starts from the base on GitHub,
      and the placement says the unpushed commits aren't included. Council never pushes your base
      branch for you.
@@ -99,8 +100,9 @@ has no reliable end of turn, so read-only Claude cloud work stays unsupported, e
 
 ### Reviews on Claude's web
 
-When every Codex account is out or nearly out of usage, none is set up, or the review policy wants
-another provider than Codex, a review runs as a Claude web session. Council can't read the session's
+When the coordinator asks for a Claude reviewer, when every Codex account is out or nearly out of
+usage, none is set up, the review policy wants another provider than Codex, or the Codex review of the
+same commit lost its connection for good, a review runs as a Claude web session. Council can't read the session's
 reply, so the reviewer hands its report in as one **empty commit on its own branch**: the message
 holds the summary, the reviewer's `Council-Done: <thread id>` trailer and, last, the
 `COUNCIL_VERDICT` line. Council reads that branch at the same pace as other web sessions. Only the

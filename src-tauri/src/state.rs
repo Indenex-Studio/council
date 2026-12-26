@@ -48,8 +48,8 @@ pub struct AppState {
     pub(crate) claude_polls: Mutex<std::collections::HashMap<String, i64>>,
     /// Least time between two of those reads. Fixed, except in tests.
     pub(crate) claude_poll_ms: std::sync::atomic::AtomicI64,
-    /// Held while the heartbeat wakes coordinators, so its two paths never start one twice.
-    pub(crate) heartbeat_wake: tokio::sync::Mutex<()>,
+    /// The heartbeat's steps under way, and when each started (projects::steps).
+    pub(crate) steps: Mutex<HashMap<String, i64>>,
     /// Notes for each project's coordinator, held until it can take them. Each is also stored, so a
     /// restart doesn't lose it; this is the working copy, restored from the store at start-up.
     pub pending_notes: Mutex<HashMap<String, Vec<crate::projects::coordinator::PendingNote>>>,
@@ -110,7 +110,7 @@ impl AppState {
             web_sends: Default::default(),
             claude_polls: Default::default(),
             claude_poll_ms: crate::projects::autopilot::CLAUDE_POLL_MS.into(),
-            heartbeat_wake: Default::default(),
+            steps: Default::default(),
             pending_notes,
             note_delivery: Default::default(),
             notice_timers: Default::default(),

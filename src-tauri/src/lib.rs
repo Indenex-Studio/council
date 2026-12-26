@@ -1,6 +1,16 @@
 //! Council: Claude and ChatGPT side by side, through their own signed-in CLIs.
 //! No API keys. The only network call of its own is the update check (updater.rs). See docs/PLAN.md.
 
+/// Std's `eprintln!` panics when stderr can't be written. Whatever started Council may close its end
+/// of that pipe while Council runs on, and then every task ended at its first log line. Losing the
+/// line is fine. Before the modules, so that it replaces the one from std in all of them.
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)*);
+    }};
+}
+
 pub mod artifacts;
 pub mod backends;
 pub mod orchestration;
@@ -309,5 +319,32 @@ pub(crate) fn serve_artifact(st: &AppState, path: &str) -> tauri::http::Response
             protocol::respond(tauri::http::StatusCode::OK, body, ct)
         }
         Err(_) => protocol::not_found(),
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    /// The app that started Council went away and took the reading end of its stderr with it. The
+    /// background pass then ended at its first log line, every time, for hours.
+    #[test]
+    fn a_log_line_without_a_reader_ends_nothing() {
+        const CHILD: &str = "COUNCIL_TEST_NO_STDERR";
+        if std::env::var_os(CHILD).is_some() {
+            // Wait until the parent has closed its end.
+            let _ = std::io::stdin().read_line(&mut String::new());
+            eprintln!("council: {}", "nobody reads this");
+            std::process::exit(7);
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "log_tests::a_log_line_without_a_reader_ends_nothing", "--nocapture"])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        drop(child.stdin.take());
+        assert_eq!(child.wait().unwrap().code(), Some(7));
     }
 }
