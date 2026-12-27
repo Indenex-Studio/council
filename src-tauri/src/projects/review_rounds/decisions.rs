@@ -43,7 +43,7 @@ pub fn collect(store: &Store, t: &Thread, user: &str, cloud: bool, known: Option
         let Some(answer) = d.answer.as_deref().filter(|a| !a.trim().is_empty()) else { continue };
         // Council's own "may I run this" cards: a permission for one action, not a requirement.
         let permission = d.options == ["Allow", "Deny"];
-        let ours = d.thread_id == t.id || d.signoff_for.as_deref() == Some(t.id.as_str()) || names(&d.question, t);
+        let ours = d.thread_id == t.id || d.signoff_for.as_deref() == Some(t.id.as_str()) || names(&d.question, &t.id, t.number);
         // An expired visual request was answered by Council, not by the user.
         let expired = d.signoff_for.is_some() && answer.starts_with(crate::store::EXPIRED_SIGNOFF);
         if permission || expired || !ours {
@@ -75,17 +75,17 @@ fn told(i: &Item, t: &Thread) -> bool {
     i.kind == "user" && i.label != "Council" && !i.text.trim().is_empty() && i.status.as_deref() != Some("cloud_rejected") && i.text.trim() != t.task.trim()
 }
 
-/// Whether a question names this worker: by its id, as `T12`, or as "thread 12" or "worker 12".
-fn names(question: &str, t: &Thread) -> bool {
-    let low = question.to_lowercase();
-    if question.split(|c: char| !c.is_alphanumeric()).any(|w| w.strip_prefix('T').is_some_and(|n| n.parse() == Ok(t.number))) {
+/// Whether a text names this worker: by its id, as `T12`, or as "thread 12" or "worker 12".
+pub fn names(text: &str, id: &str, number: i64) -> bool {
+    let low = text.to_lowercase();
+    if text.split(|c: char| !c.is_alphanumeric()).any(|w| w.strip_prefix('T').is_some_and(|n| n.parse() == Ok(number))) {
         return true;
     }
-    low.contains(&t.id) || ["thread", "worker"].iter().any(|w| {
+    low.contains(id) || ["thread", "worker"].iter().any(|w| {
         low.match_indices(w).any(|(at, _)| {
             let rest = low[at + w.len()..].trim_start_matches([' ', '#']);
             let n: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            n.parse() == Ok(t.number)
+            n.parse() == Ok(number)
         })
     })
 }

@@ -278,7 +278,7 @@ report it. The coordinator reads all of it with `review_reports`. Follow-ups pas
 
 The first start with this version creates the tables. In the same step it marks each review that is under way as version 0, for the worker it was started on
 and, where that was recorded, for its commit. A review is under way when Council started it (`review:N`) or the coordinator did with `review_of` and it has no verdict yet, or when
-a read-only worker or the second seat is at work and was given the id of a worker to review. Any other read-only worker gets no exception. Such a reviewer may
+a read-only worker or the second seat is at work, the last thing it was told names a worker, and it has given no verdict on that worker since. Any other read-only worker gets no exception. Such a reviewer may
 finish without a report, once, on every route, and gets the old reminders. The exception ends when it is given a checklist, and, where the commit wasn't recorded, when
 the worker is told something new. Reviewers that start later need a report. Verdicts recorded earlier keep counting, and a Council that is downgraded ignores the new tables.
 

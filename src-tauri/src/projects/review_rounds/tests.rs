@@ -468,13 +468,17 @@ fn only_reviews_under_way_at_the_update_are_legacy() {
     s.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'review:1',?3,1,1)", [&t.id, HEAD, &own]).unwrap();
     let asked = thread("read_only", "worker", "working", &task);
     let seat = thread("read_only", "reviewer", "working", "-");
-    s.add_item(&seat, "user", "Ana", &format!("Please review {}", t.id), None, None, None).unwrap();
-    // The seat is there for good: it has judged an earlier commit.
+    // The seat is there for good: it was asked about another worker, and has judged an earlier commit.
+    let told = |text: String| { std::thread::sleep(std::time::Duration::from_millis(3)); s.add_item(&seat, "user", "Ana", &text, None, None, None).unwrap(); };
+    told(format!("Please review {}", other.id));
     judged(&seat, &next);
+    told(format!("Please review T{}", t.number));
     let idle = thread("read_only", "worker", "idle", "Explain the parser");
     let busy = thread("read_only", "worker", "working", "Explain the parser");
     let done = thread("read_only", "worker", "done", "Review it");
     of(&done, None);
+    let finished = thread("read_only", "worker", "working", &task);
+    judged(&finished, HEAD);
     let editor = thread("edit_in_worktree", "worker", "working", &task);
     let answered = thread("read_only", "worker", "working", "Review it");
     of(&answered, Some(HEAD));
@@ -487,7 +491,7 @@ fn only_reviews_under_way_at_the_update_are_legacy() {
     let later = thread("read_only", "worker", "working", &task);
     let made = s.create_thread(&t.project_id, "Made later", "z", "codex", "a", None, "edit_in_worktree", "user").unwrap();
     let under_way = [&linked, &pinned, &own, &asked, &seat];
-    for (id, want) in under_way.iter().map(|i| (*i, true)).chain([&idle, &busy, &done, &editor, &answered, &resting, &later].map(|i| (i, false))) {
+    for (id, want) in under_way.iter().map(|i| (*i, true)).chain([&idle, &busy, &done, &finished, &editor, &answered, &resting, &later].map(|i| (i, false))) {
         assert_eq!(store::legacy(&s, id, &t.id, HEAD).unwrap(), want, "{}", s.thread(id).unwrap().task);
         assert_eq!(store::is_legacy(&s, id), want);
         for elsewhere in [&other.id, &made.id] {

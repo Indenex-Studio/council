@@ -104,22 +104,25 @@ fn under_way(tx: &Connection) -> Result<()> {
                 links.push((target, head));
             }
         }
+        // What it was last told, and when. Its task came first.
+        let asked: Option<(String, i64)> = tx.query_row("SELECT text, created_at FROM thread_items WHERE thread_id=?1 AND kind='user' ORDER BY created_at DESC, rowid DESC LIMIT 1", [&id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let (text, since) = asked.unwrap_or_else(|| (if kind == "worker" { task } else { String::new() }, 0));
         // The second seat, or a read-only worker the user started: only while it is at work, and
-        // only on a worker whose id it was given.
+        // only on a worker that message names.
         if links.is_empty() && at_work {
-            let mut q = tx.prepare("SELECT id FROM threads WHERE project_id=?1 AND id<>?2 AND kind='worker' AND profile<>'read_only' AND
-                (instr(?3, id)>0 OR EXISTS(SELECT 1 FROM thread_items i WHERE i.thread_id=?2 AND i.kind='user' AND instr(i.text, threads.id)>0))")?;
-            links = q.query_map(params![project, id, if kind == "worker" { task.as_str() } else { "" }], |r| Ok((r.get(0)?, None)))?.collect::<rusqlite::Result<_>>()?;
+            let mut q = tx.prepare("SELECT id, number FROM threads WHERE project_id=?1 AND id<>?2 AND kind='worker' AND profile<>'read_only'")?;
+            let all = q.query_map([&project, &id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            links = all.into_iter().filter(|(t, n)| super::decisions::names(&text, t, *n)).map(|(t, _)| (t, None)).collect();
         }
         for (target, head) in links {
-            // It has given its verdict. One without a fixed commit that is at work may be on the next.
+            // It has given its verdict: on that commit, or since it was last told something.
             let answered: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND kind='review' AND json_valid(data) AND json_extract(data,'$.by_thread')=?2
-                    AND (?3 IS NULL OR json_extract(data,'$.expected_sha')=?3))",
-                params![target, id, head], |r| r.get(0))?
+                    AND CASE WHEN ?3 IS NULL THEN created_at>=?4 ELSE json_extract(data,'$.expected_sha')=?3 END)",
+                params![target, id, head, since], |r| r.get(0))?
                 || (actions && tx.query_row("SELECT EXISTS(SELECT 1 FROM autopilot_actions WHERE thread_id=?1 AND action='blocked:'||?2)", params![target, id], |r| r.get(0))?);
             let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1)", [&target], |r| r.get(0))?;
-            if !exists || answered && (head.is_some() || !at_work) {
+            if !exists || answered {
                 continue;
             }
             tx.execute("INSERT OR IGNORE INTO review_rounds(id,reviewer,target,head,version,created_at) VALUES('legacy:'||?1||':'||?2,?1,?2,?3,0,?4)", params![id, target, head, now])?;
