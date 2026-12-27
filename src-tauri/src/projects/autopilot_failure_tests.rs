@@ -747,6 +747,28 @@ async fn a_worker_that_is_about_to_go_on_gets_no_second_message() {
     }
 }
 
+/// The planner refuses the ones too many. That is a wait, not a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_workers_than_places_go_on_one_after_another() {
+    let mut r = rig(6, 1);
+    let sink = r.st().sink();
+    let mut ids = vec![];
+    for n in 0..5 {
+        ids.push(cut_off_worker(&mut r, &format!("W{n}")).await);
+    }
+    net::seen(r.st(), &sink, false).await;
+    std::fs::remove_file(r.control().join("offline")).unwrap();
+    net::seen(r.st(), &sink, true).await;
+    let log = Mutex::new(vec![]);
+    r.drive("all to finish", true, &mut pass, &log, |r| ids.iter().all(|a| r.status(a) == "done")).await;
+    for id in &ids {
+        let texts: Vec<String> = r.st().store.items(id, None).unwrap().into_iter().map(|i| i.text).collect();
+        assert!(!texts.iter().any(|x| x.contains("could not continue")), "{texts:?}");
+        let sends = r.actions(id).iter().filter(|x| x.starts_with("reconnect:")).count();
+        assert_eq!(sends, 2, "one per drop");
+    }
+}
+
 /// Offline over a weekend, with Council closed or the computer asleep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_cut_off_for_days_still_goes_on() {
