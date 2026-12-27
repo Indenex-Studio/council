@@ -1,203 +1,87 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
-import { invoke } from "@tauri-apps/api/core";
-import Settings from "../../views/Settings.svelte";
-// desktop_fixture_is_read_only_redacted_and_sampled_once checks the exact
-// serialized value against the production Rust adapter and in-memory SQLite.
-import fixture from "../../../src-tauri/src/optimization/desktop.snapshot.json";
-import routing from "../../../src-tauri/src/optimization/routing.snapshot.json";
+import SettingsPanel from "./SettingsPanel.svelte";
+import { api } from "../api.svelte";
+import { app } from "../state.svelte";
+import { mockOverview } from "./mock";
 
-vi.hoisted(() => { Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true }); });
-vi.mock("@tauri-apps/api/core", async original => ({
-  ...await original<typeof import("@tauri-apps/api/core")>(), invoke: vi.fn(),
-}));
-
-const ipc = vi.mocked(invoke);
+const NOW = Date.UTC(2026, 11, 26, 23, 24);
 let view: ReturnType<typeof mount>;
 let target: HTMLElement;
-const button = (name: string) => [...target.querySelectorAll("button")]
-  .find(b => b.textContent.trim().endsWith(name))!;
-const table = (name: string) => target.querySelector<HTMLTableElement>('table[aria-label="' + name + '"]');
-const cells = (name: string, row = 0) => Array.from(table(name)!.tBodies[0].rows[row].cells, cell => cell.textContent.trim());
-async function refresh() {
-  button("Refresh snapshot").click();
-  await tick();
-  flushSync();
+const read = vi.spyOn(api, "optimizationSnapshot");
+const rows = (table: string) => [...target.querySelectorAll(`table[aria-label="${table}"] tbody tr`)]
+  .map((r) => [...r.children].map((c) => c.textContent!.replace(/\s+/g, " ").trim()));
+const text = () => target.textContent!.replace(/\s+/g, " ");
+async function settle() { for (let i = 0; i < 5; i++) await tick(); flushSync(); }
+async function open() {
+  view = mount(SettingsPanel, { target });
+  await settle();
 }
 
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-  vi.setSystemTime(fixture.captured_at_ms);
-  ipc.mockReset().mockResolvedValue(fixture);
-  localStorage.setItem("council.settingsTab", "optimization");
-  target = document.createElement("main");
-  document.body.append(target);
-  view = mount(Settings, { target });
-  flushSync();
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  vi.setSystemTime(NOW);
+  read.mockReset().mockImplementation(async () => mockOverview(Date.now()));
+  target = document.body.appendChild(document.createElement("main"));
 });
-
 afterEach(async () => {
   await unmount(view);
   target.remove();
-  localStorage.removeItem("council.settingsTab");
   vi.useRealTimers();
 });
 
-it("renders exact desktop bridge observations only on request and expires without polling", async () => {
-  expect(button("Optimization").getAttribute("aria-current")).toBe("page");
-  expect(ipc).not.toHaveBeenCalled();
-  await refresh();
-  expect(ipc.mock.calls).toEqual([["optimization_snapshot"]]);
-  expect(cells("Project summary")).toEqual(["Project 4165201354", "2", "1", "Unknown", "Unknown", "unknown"]);
-  expect(cells("Project summary", 1).slice(0, 3)).toEqual(["Project 1876099868", "Unknown", "0"]);
-  expect(cells("Device resources").slice(0, 5)).toEqual(["Local", "Unknown", "75%", "Unknown", "Unknown"]);
-  expect(table("Providers")).toBeNull();
-  expect(table("Scheduling advice")).toBeNull();
-  expect(table("Recommendations")).toBeNull();
-  expect(target.innerHTML).not.toMatch(/private-|project-4165201354|\/home\//);
-  vi.advanceTimersByTime(30_001);
-  flushSync();
-  expect(table("Project summary")).toBeNull();
-  expect(target.textContent).toContain("Snapshot expired");
-  expect(ipc).toHaveBeenCalledTimes(1);
+it("names every project and account and says what each queue waits for", async () => {
+  await open();
+  expect(rows("Projects")).toEqual([
+    ["Council", "0", "0", "0", "Nothing left the queue"],
+    ["Hearthwood", "6 5 in the cloud, 1 local 1 needs you 2 gone quiet", "4", "11", "7m"],
+  ]);
+  expect(text()).toContain("The project is at its limit of 6 parallel workers. T448, T449");
+  expect(rows("Accounts").map((r) => [r[0].slice(2), r[1]])).toEqual([
+    ["ChatGPT", "1 gpt-5.5-codex"],
+    ["Claude", "2 2 × claude-opus-5-6"],
+    ["Claude 2", "3 3 × claude-opus-5-6 (requested)"],
+  ]);
+  expect(rows("Accounts")[2][2]).toContain("No current reading");
+  expect(text()).not.toContain("Unknown");
 });
 
-it("shows the T208 model and shared account window until the original observation expires", async () => {
-  ipc.mockResolvedValueOnce(routing);
-  await refresh();
-  expect(cells("Providers")).toEqual(["Codex", "Account 4", "fixture-codex", expect.stringMatching(/^37\.5%.*Fresh/s)]);
-  expect(cells("Providers", 1)).toEqual(["Claude", "Account 5", "Unknown", "Not observed"]);
-  expect(target.textContent).toContain("five-hour account usage");
-  expect(target.innerHTML).not.toMatch(/private-|fixture-claude|requested_model/);
-  flushSync(() => button("Project 12").click());
-  expect(cells("Providers")[2]).toBe("fixture-codex");
-  vi.advanceTimersByTime(routing.provider_expires_at_ms - Date.now() - 1);
-  flushSync();
-  expect(table("Providers")).not.toBeNull();
-  vi.advanceTimersByTime(1);
-  flushSync();
-  expect(table("Providers")).toBeNull();
-  expect(ipc.mock.calls).toEqual([["optimization_snapshot"]]);
+it("opens a project and a queued worker", async () => {
+  await open();
+  const click = (name: string) => [...target.querySelectorAll("button")].find((b) => b.textContent === name)!.click();
+  click("Hearthwood");
+  expect(app.view).toEqual({ kind: "project", id: "p1", section: "orchestration" });
+  click("T450");
+  expect(app.view).toEqual({ kind: "thread", id: "t450", projectId: "p1" });
 });
 
-it("rejects a delayed T208 reply at the account reset even while the capture is fresh", async () => {
-  const reset = Date.now() + 150;
-  ipc.mockImplementationOnce(async () => {
-    vi.setSystemTime(reset);
-    return { ...routing, provider_expires_at_ms: reset };
-  });
-  await refresh();
-  expect(table("Providers")).toBeNull();
-  expect(target.textContent).toContain("Snapshot expired");
-  expect(ipc).toHaveBeenCalledTimes(1);
+it("says why a number is missing", async () => {
+  const o = mockOverview(NOW);
+  o.measured_from = null;
+  Object.assign(o.computer, { supported: false, cpu_used_pct: null, memory_used_pct: null, slot_use: null });
+  read.mockResolvedValue(o);
+  await open();
+  expect(rows("Projects")[0]).toEqual(["Council", "0", "0"]);
+  expect(text()).toContain("no record of finished work yet");
+  expect(text()).toContain("only on Linux");
+  expect(text()).not.toMatch(/Unknown|null|NaN/);
 });
 
-it("uses the older device timestamp and the same inclusive freshness boundary as Rust", async () => {
-  ipc.mockResolvedValueOnce({
-    ...fixture,
-    devices: [{ ...fixture.devices[0], observed_at_ms: fixture.captured_at_ms - 29_000 }],
-  });
-  await refresh();
-  vi.advanceTimersByTime(1_000);
-  flushSync();
-  expect(table("Device resources")).not.toBeNull();
-  vi.advanceTimersByTime(1);
-  flushSync();
-  expect(table("Device resources")).toBeNull();
-  expect(ipc).toHaveBeenCalledTimes(1);
-});
-
-it.each([29_000, 30_000, 30_001])("bounds a delayed reply without telemetry by refresh start at %i ms", async delay => {
-  let deliver!: () => void;
-  ipc.mockReturnValueOnce(new Promise(resolve => {
-    // Even if the backend stamps the response at completion, the request
-    // started earlier. Unavailable telemetry supplies no additional bound.
-    deliver = () => resolve({ ...fixture, captured_at_ms: Date.now(), devices: null });
-  }));
-  await refresh();
-  vi.advanceTimersByTime(delay);
-  deliver();
-  await tick();
-  flushSync();
-  if (delay <= 30_000) {
-    vi.advanceTimersByTime(30_000 - delay);
-    flushSync();
-    expect(table("Project summary")).not.toBeNull();
-    vi.advanceTimersByTime(1);
-    flushSync();
-  }
-  expect(table("Project summary")).toBeNull();
-  expect(target.textContent).toContain("Snapshot expired");
-  expect(ipc).toHaveBeenCalledTimes(1);
-});
-
-it.each([29_999, 30_001])("checks elapsed wall time when timers were suspended for %i ms", async delay => {
-  ipc.mockImplementationOnce(async () => {
-    // Advance wall time without running the pending timeout, as on resume.
-    vi.setSystemTime(fixture.captured_at_ms + delay);
-    return { ...fixture, captured_at_ms: Date.now(), devices: null };
-  });
-  await refresh();
-  if (delay <= 30_000) {
-    expect(table("Project summary")).not.toBeNull();
-    vi.advanceTimersByTime(30_001 - delay);
-    flushSync();
-  }
-  expect(table("Project summary")).toBeNull();
-  expect(target.textContent).toContain("Snapshot expired");
-  expect(ipc).toHaveBeenCalledTimes(1);
-});
-
-it("discards an expired reply even after a later manual refresh succeeds", async () => {
-  let deliver!: () => void;
-  ipc.mockReturnValueOnce(new Promise(resolve => {
-    deliver = () => resolve({ ...fixture, captured_at_ms: Date.now(), devices: null });
-  }));
-  await refresh();
-  vi.advanceTimersByTime(30_001);
-  flushSync();
-  expect(target.textContent).toContain("Snapshot expired");
-  expect(ipc).toHaveBeenCalledTimes(1);
-  ipc.mockResolvedValueOnce({ ...fixture, captured_at_ms: Date.now(), projects: [], devices: null });
-  await refresh();
-  expect(target.textContent).toContain("No project diagnostics reported");
-  deliver();
-  await tick();
-  flushSync();
-  expect(target.textContent).toContain("No project diagnostics reported");
-  expect(table("Project summary")).toBeNull();
-  expect(ipc).toHaveBeenCalledTimes(2);
-});
-
-it("drops prior data on an unavailable or failed refresh and redacts errors", async () => {
-  await refresh();
-  expect(table("Project summary")).not.toBeNull();
-  ipc.mockResolvedValueOnce(null);
-  await refresh();
-  expect(table("Project summary")).toBeNull();
-  expect(target.textContent).toContain("No optimization snapshot available");
-  ipc.mockRejectedValueOnce(new Error("/home/private-owner/secret"));
-  await refresh();
-  expect(target.textContent).toContain("Couldn’t read");
-  expect(target.innerHTML).not.toContain("private-owner");
-  await refresh();
-  expect(table("Project summary")).not.toBeNull();
-  expect(ipc.mock.calls.every(([cmd]) => cmd === "optimization_snapshot")).toBe(true);
-});
-
-it("ignores late replies after leaving Settings and does not restore a cached sample", async () => {
-  let deliver!: (value: typeof fixture) => void;
-  ipc.mockReturnValueOnce(new Promise(resolve => { deliver = resolve; }));
-  await refresh();
-  expect(button("Reading…").disabled).toBe(true);
-  flushSync(() => button("General").click());
-  flushSync(() => button("Optimization").click());
-  deliver(fixture);
-  await tick();
-  flushSync();
-  expect(table("Project summary")).toBeNull();
-  expect(ipc).toHaveBeenCalledTimes(1);
-  await refresh();
-  expect(table("Project summary")).not.toBeNull();
+it("refreshes by itself, keeps the last numbers when that fails, and stops when closed", async () => {
+  await open();
+  expect(read).toHaveBeenCalledTimes(1);
+  read.mockRejectedValueOnce("the database is busy");
+  vi.advanceTimersByTime(10_000);
+  await settle();
+  expect(text()).toContain("these numbers are old: the database is busy");
+  expect(rows("Projects")).toHaveLength(2);
+  vi.advanceTimersByTime(10_000);
+  await settle();
+  expect(text()).not.toContain("these numbers are old");
+  expect(read).toHaveBeenCalledTimes(3);
+  await unmount(view);
+  vi.advanceTimersByTime(60_000);
+  expect(read).toHaveBeenCalledTimes(3);
+  view = mount(SettingsPanel, { target });
 });

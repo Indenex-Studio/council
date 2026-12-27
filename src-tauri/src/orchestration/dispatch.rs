@@ -318,6 +318,9 @@ impl Capacity {
         };
         v["limit"] = json!(limit);
         v["action"] = json!(format!("{action}{undeclared}"));
+        if limit == "files" && self.undeclared {
+            v["undeclared"] = json!(true);
+        }
         if let Some(p) = owner {
             v["owner_number"] = json!(p.number);
             v["owner_state"] = json!(match p.state {
