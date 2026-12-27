@@ -9,7 +9,7 @@
 //! 3. When it is stuck after that too, or clashes with main, the coordinator is told once.
 //!
 //! What the robot makes of a pull request stays its own decision. One on hold is left alone.
-use super::{auto_publish, autopilot, clear_sweep, coordinator, instructions, AppState, Sink};
+use super::{auto_publish, autopilot, clear_sweep, coordinator, instructions, player_reports, AppState, Sink};
 use crate::github::publication::Destination;
 use crate::github::robot::{self, Checks, Pr};
 use crate::store::{now_ms, Project, Thread};
@@ -82,6 +82,17 @@ impl Book<'_> {
     fn drop(&self, number: i64, key: &str, action: &str) -> Result<()> {
         self.st.store.conn().execute("DELETE FROM merge_keeper WHERE repo=?1 AND number=?2 AND key=?3 AND action=?4", params![self.repo, number, key, action])?;
         Ok(())
+    }
+
+    /// The workers of a pull request. They can belong to another project with the same repository,
+    /// and know that by an older name.
+    fn workers(&self, number: i64, url: &str) -> Result<Vec<Thread>> {
+        let saved = [url.to_owned(), format!("https://github.com/{}/pull/{number}", self.configured)];
+        Ok(self.st.store.threads(None)?.into_iter()
+            .filter(|t| t.kind == "worker" && t.pr_url.as_ref().is_some_and(|u| {
+                let before = t.proven_original(self.configured).ok().flatten().map(|old| format!("https://github.com/{old}/pull/{number}"));
+                saved.iter().chain(&before).any(|s| s.eq_ignore_ascii_case(u))
+            })).collect())
     }
 
     /// When Council first saw this commit waiting.
@@ -196,6 +207,18 @@ async fn keep(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, now: i64
     let book = Book { st, repo, configured: destination.configured(), now };
     let mut waiting = vec![];
     for (number, url, head) in robot::cleared(st, repo, &base).await? {
+        // A pass merges whatever has the label, so a fix that waits for the user's yes loses it
+        // first. If that fails, there is no pass.
+        let mut waits = false;
+        for t in book.workers(number, &url)? {
+            if player_reports::ensure_may_merge(st, &t).is_err() {
+                player_reports::keep_uncleared(st, sink, &t, repo, &url).await?;
+                waits = true;
+            }
+        }
+        if waits {
+            continue;
+        }
         if book.at(number, &head, "reported")?.is_none() || due(st, &url, now, REPORTED) {
             waiting.push(url);
         }
@@ -231,13 +254,7 @@ async fn look(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, bas
         book.drop(pr.number, &pr.head, "seen")?;
     }
     let seen = book.seen(pr.number, &pr.head)?;
-    // Its worker can belong to another project with the same repository, and know that by an older name.
-    let saved = [url.to_owned(), format!("https://github.com/{}/pull/{}", book.configured, pr.number)];
-    let workers: Vec<Thread> = st.store.threads(None)?.into_iter()
-        .filter(|t| t.kind == "worker" && t.pr_url.as_ref().is_some_and(|u| {
-            let before = t.proven_original(book.configured).ok().flatten().map(|old| format!("https://github.com/{old}/pull/{}", pr.number));
-            saved.iter().chain(&before).any(|s| s.eq_ignore_ascii_case(u))
-        })).collect();
+    let workers = book.workers(pr.number, url)?;
     let owner = workers.last().and_then(|t| st.store.project(&t.project_id).ok());
     let p = owner.as_ref().unwrap_or(p);
     // Its label should be off already. Council said so when it couldn't take it off.

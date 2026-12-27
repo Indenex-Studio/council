@@ -111,6 +111,11 @@ Holds: only the user sets lasting limits on launching, cloud, spending or mergin
     if kind == "coordinator" {
         out.push_str("\n\nSetup: when the user asks for help setting Council up (or says \"walk me through setup\"), call council_setup, then go one topic at a time: say what's configured, what's missing and what you recommend, and propose the change with change_settings or change_project (the user approves each). Things only the user can do (signing in, adding shared tools, installing software, Codex computer use, account connectors): give them the exact steps or commands. Keep it short and practical.");
     }
+    if kind == "coordinator" {
+        if let Some(text) = super::player_reports::prompt(project) {
+            out.push_str(&format!("\n\n{text}"));
+        }
+    }
     if st.settings().chunked_replies {
         out.push_str("\n\n");
         out.push_str(crate::chats::CHUNKED_REPLIES);
@@ -1135,6 +1140,7 @@ pub async fn answer_decision(st: Arc<AppState>, sink: Sink, id: &str, answer: &s
     };
     // An expired approval must never reach a waiter or a resumed session as "Approve".
     let answer = d.answer.as_deref().context("Missing decision result")?;
+    super::player_reports::answered(&st, &d)?;
     sink("decision", json!({"decision": d}));
     crate::knowledge::decision_answered(&st, &d);
     if let Some(tx) = st.decision_waiters.lock().await.remove(id) {

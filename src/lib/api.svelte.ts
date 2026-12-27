@@ -125,6 +125,17 @@ export interface WorkerTools {
   codex_cloud_env: string;
   /** Extra repo folders (or .md files) indexed into Knowledge, besides the root, docs/ and wiki/. */
   knowledge_paths: string[];
+  /** Problems players report as GitHub issues, which Council imports and starts workers on. */
+  player_reports: PlayerReports;
+}
+
+export interface PlayerReports {
+  enabled: boolean;
+  title_prefix: string;
+  label: string;
+  at_once: number;
+  per_day: number;
+  merge_without_asking: boolean;
 }
 
 export interface Settings {

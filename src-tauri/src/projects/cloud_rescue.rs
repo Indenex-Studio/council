@@ -43,6 +43,15 @@ pub fn stranded(t: &Thread) -> bool {
 /// Times Codex may refuse one worker's launch before it stays failed for the user to retry.
 pub const MAX_REFUSALS: usize = 12;
 
+fn refusals(items: &[crate::store::Item]) -> usize {
+    items.iter().filter(|i| i.kind == "error" && i.text.starts_with(super::cloud_capacity::REFUSED)).count()
+}
+
+/// Whether the queue will start this refused launch again by itself.
+pub(super) fn retries(st: &AppState, t: &Thread) -> bool {
+    stranded(t) && st.store.items(&t.id, None).map_or(true, |i| refusals(&i) < MAX_REFUSALS)
+}
+
 /// Put every refused launch that no monitor owns back in the cloud queue, where the ordinary
 /// admission pass starts it once its account has room. Called by the queue's pass under the queue
 /// lock, before it reads the queue.
@@ -50,7 +59,7 @@ pub(super) async fn requeue_refused(st: &Arc<AppState>, sink: &Sink) {
     let stranded: Vec<Thread> = st.store.threads(None).unwrap_or_default().into_iter().filter(stranded).collect();
     for t in stranded {
         let items = st.store.items(&t.id, None).unwrap_or_default();
-        let refusals = items.iter().filter(|i| i.kind == "error" && i.text.starts_with(super::cloud_capacity::REFUSED)).count();
+        let refusals = refusals(&items);
         if refusals >= MAX_REFUSALS {
             const GAVE_UP: &str = "Codex kept refusing this cloud task";
             let last_refusal = items.iter().rposition(|i| i.kind == "error" && i.text.starts_with(super::cloud_capacity::REFUSED));

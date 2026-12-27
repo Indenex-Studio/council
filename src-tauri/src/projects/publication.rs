@@ -287,6 +287,7 @@ pub(super) async fn try_clear(st: &AppState, t: &Thread, repo: &str, url: &str, 
     let (branch, base) = (t.branch.as_deref().context("Missing branch")?, t.base.as_deref().context("Missing base")?);
     github::verify_pr(st, repo, branch, base, url, sha).await?;
     check()?;
+    super::player_reports::ensure_may_merge(st, t)?;
     github::mark_ready(st, repo, url).await?;
     github::clearance::add(st, repo, url, branch, base, sha, check).await
 }
@@ -311,6 +312,35 @@ async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sh
     } else {
         let branch = t.branch.as_deref().unwrap_or_default();
         let base = t.base.as_deref().unwrap_or_default();
+        // A fix for a player's report waits for the user first, where a label is all it takes to merge.
+        let held = match super::player_reports::ensure_may_merge(st, t) {
+            Ok(()) => Ok(None),
+            Err(_) => match github::clearance::used(st, repo).await {
+                Ok(false) => Ok(None),
+                // Without the yes the label must not stay on either.
+                Ok(true) => match super::player_reports::keep_uncleared(st, sink, t, repo, url).await {
+                    Ok(_) => super::player_reports::hold(st, sink, t, url, sha, true),
+                    Err(e) => {
+                        let text = format!("{url} fixes a player report that the user hasn't said yes to, but Council couldn't confirm that `cleared` is off ({e:#}). Check it now: GitHub may merge it.");
+                        note(st, sink, &t.id, &text);
+                        return text;
+                    }
+                },
+                Err(e) => Err(e),
+            },
+        };
+        match held {
+            Ok(None) => {}
+            Ok(Some(text)) => {
+                note(st, sink, &t.id, &text);
+                return text;
+            }
+            Err(e) => {
+                let text = format!("Couldn't ask the user whether {url} may merge ({e:#}), so it isn't cleared. Call open_pr again.");
+                note(st, sink, &t.id, &text);
+                return text;
+            }
+        }
         match github::clearance::add(st, repo, url, branch, base, sha, check).await {
             Ok(Clearance::Unused) => return "It's ready for review.".into(),
             Ok(Clearance::Kept) => {
@@ -582,6 +612,7 @@ pub(crate) async fn publish_reviewed(
                 .find(|i| i.kind == "assistant")
                 .map(|i| i.text)
                 .unwrap_or_default();
+            let closes = closes || super::player_reports::fixes_report(st, t)?;
             let body = github::pr_body(&t.backend, t.issue, closes, &summary);
             let title = if title.trim().is_empty() {
                 &t.title

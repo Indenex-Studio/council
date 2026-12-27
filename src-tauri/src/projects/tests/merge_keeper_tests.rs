@@ -22,6 +22,11 @@ elif a[0] == "api":
         write(method + " " + a[1] + " " + a[-1])
         if s.get("refuse"):
             sys.exit(s["refuse"])
+        if method == "DELETE":
+            for p in s["prs"]:
+                if a[1] == f"repos/org/demo/issues/{p['number']}/labels/cleared":
+                    p["labels"] = []
+            json.dump(s, open(d + "/github.json", "w"))
     elif a[1] == "repos/org/demo":
         print(json.dumps({"full_name": "org/demo", "id": 1, "owner": {"login": "org"}, "default_branch": "main"}))
     elif a[1].startswith("repos/org/demo/actions/workflows?"):
@@ -318,6 +323,35 @@ async fn work_that_the_coordinator_holds_gets_no_help() {
     x.at(140).await;
     assert_eq!(x.writes(), [update(7)]);
 }
+
+/// The pass that another pull request needs would merge a player report's fix along with it.
+#[tokio::test]
+async fn a_fix_that_waits_for_the_users_yes_loses_the_label_before_any_pass() {
+    let mut x = demo(vec![pr(7, "FAILURE"), pr(8, "SUCCESS")]);
+    let t = worker(&x, &x.project.id, "https://github.com/org/demo/pull/8", "done");
+    crate::projects::player_reports::all(&x.st, &x.project.id, "org/demo").unwrap();
+    x.st.store.conn().execute("INSERT INTO player_reports(project_id,repo,number,title,state,thread_id,created_at) VALUES(?1,'org/demo',6,'F8: a','started',?2,1)", [&x.project.id, &t.id]).unwrap();
+    x.st.store.conn().execute("UPDATE threads SET issue=6, created_by='coordinator' WHERE id=?1", [&t.id]).unwrap();
+    let off = || "DELETE repos/org/demo/issues/8/labels/cleared DELETE".to_owned();
+    // While GitHub refuses to take the label off, nothing starts the robot.
+    x.github["refuse"] = json!("HTTP 500");
+    x.at(30).await;
+    assert_eq!(x.writes(), [off()]);
+    x.github.as_object_mut().unwrap().remove("refuse");
+    x.at(40).await;
+    x.at(60).await;
+    assert_eq!(x.writes(), [off(), off(), off(), PASS.into()], "only then the pass for the other one");
+    // Alone it gets neither a pass nor main, however often somebody puts the label back.
+    x.github["prs"] = json!([pr(8, "FAILURE")]);
+    for m in [100, 200, 400] { x.at(m).await; }
+    assert!(x.writes()[4..].iter().all(|w| *w == off()) && x.writes().len() == 7, "{:?}", x.writes());
+    // The user's yes, as `answered` stores it.
+    x.st.store.conn().execute("INSERT INTO player_report_cards(thread_id,card,sha,ok_at) VALUES(?1,'card','a',1)", [&t.id]).unwrap();
+    x.at(440).await;
+    x.at(470).await;
+    assert_eq!(x.writes()[7..], [PASS.to_owned()]);
+}
+
 #[tokio::test]
 async fn checks_that_never_end_are_said_once_and_a_rerun_counts_again() {
     let mut x = demo(vec![pr(7, "FAILURE")]);

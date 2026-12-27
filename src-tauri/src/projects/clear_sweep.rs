@@ -7,7 +7,7 @@
 //! they pass, the next look clears the pull request.
 //!
 //! A commit is settled once. If somebody takes the label off again, it stays off.
-use super::{auto_publish, autopilot, coordinator, git, instructions, note, publication, status, web_watch, AppState, Sink};
+use super::{autopilot, auto_publish, coordinator, git, instructions, note, player_reports, publication, status, web_watch, AppState, Sink};
 use crate::github::{self, clearance, publication::Destination};
 use crate::store::{now_ms, Item, Thread};
 use anyhow::{ensure, Context, Result};
@@ -17,6 +17,8 @@ use std::{path::Path, sync::Arc};
 const PER_PASS: usize = 5;
 /// When one that wasn't settled is read again. A new review or sign-off is looked at right away.
 const AGAIN_MS: i64 = 30 * 60_000;
+/// When a fix that waits for the user's yes is looked at again.
+const HELD_MS: i64 = 2 * 60_000;
 
 /// The worker's latest evidence, and the commit of its latest review.
 pub(super) fn reviewed(st: &AppState, t: &Thread) -> Result<(String, String)> {
@@ -65,9 +67,13 @@ pub(super) fn at_work(st: &AppState, t: &Thread) -> bool {
 }
 
 pub(super) fn due(st: &AppState, key: String) -> bool {
+    due_every(st, key, AGAIN_MS)
+}
+
+fn due_every(st: &AppState, key: String, every: i64) -> bool {
     let now = now_ms();
     let mut polls = st.claude_polls.lock().unwrap_or_else(|p| p.into_inner());
-    if polls.get(&key).is_some_and(|at| now - at < AGAIN_MS) {
+    if polls.get(&key).is_some_and(|at| now - at < every) {
         return false;
     }
     polls.insert(key, now);
@@ -81,19 +87,33 @@ pub(super) fn allowed(st: &AppState) -> bool {
 }
 
 pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
-    if !allowed(st) {
+    if !st.settings().github_enabled {
         return;
     }
+    let may_clear = allowed(st);
     let mut read = 0;
     for t in st.store.threads(None).unwrap_or_default() {
-        if t.kind != "worker" || t.pr_url.is_none() || at_work(st, &t) {
-            continue;
-        }
-        if auto_publish::held(st, &t.id).is_some() {
-            continue;
-        }
+        let Some(url) = t.pr_url.as_deref().filter(|_| t.kind == "worker") else { continue };
         let Ok((evidence, sha)) = reviewed(st, &t) else { continue };
-        if autopilot::closed(st, &t.id, &sha) || !due(st, format!("clear:{}:{evidence}", t.id)) {
+        if autopilot::closed(st, &t.id, &sha) {
+            continue;
+        }
+        // A fix that waits for the user's yes doesn't keep the label, also while its worker is busy.
+        if player_reports::ensure_may_merge(st, &t).is_err() && due_every(st, format!("uncleared:{}", t.id), HELD_MS) {
+            let repo = url.strip_prefix("https://github.com/").and_then(|r| r.split_once("/pull/")).map(|(r, _)| r).unwrap_or_default();
+            match player_reports::keep_uncleared(st, sink, &t, repo, url).await {
+                Ok(Some(_)) => {}
+                Ok(None) => autopilot::close(st, &t.id, &sha),
+                Err(e) => eprintln!("council: couldn't check that the pull request of thread {} isn't cleared: {e:#}", t.number),
+            }
+            read += 1;
+            if read == PER_PASS {
+                return;
+            }
+        }
+        if !may_clear || at_work(st, &t) || auto_publish::held(st, &t.id).is_some()
+            || !due(st, format!("clear:{}:{evidence}{}", t.id, player_reports::ok_key(st, &t)))
+        {
             continue;
         }
         match look(st, sink, &t).await {
@@ -177,6 +197,16 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
             t.number, t.title, next.number, next.title,
         );
         autopilot::report_once(st, sink, &t, head, "replaced", &text)?;
+        return Ok(false);
+    }
+    // A fix for a player's report: the user is asked once for a commit, and their yes brings it back here.
+    if player_reports::ensure_may_merge(st, &t).is_err() {
+        if pr.labelled {
+            player_reports::keep_uncleared(st, sink, &t, repo, &url).await?;
+        }
+        if let Some(text) = player_reports::hold(st, sink, &t, &url, head, false)? {
+            note(st, sink, &t.id, &text);
+        }
         return Ok(false);
     }
     let check = || {

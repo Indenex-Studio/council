@@ -22,6 +22,7 @@ mod merge_keeper;
 pub(crate) mod overflow;
 pub mod overtaken;
 pub mod placement;
+pub(crate) mod player_reports;
 pub(crate) mod workspace;
 pub mod heartbeat;
 pub mod net;
@@ -187,6 +188,7 @@ fn normalize(st: &AppState, mut p: ProjectInput) -> Result<ProjectInput> {
     for a in p.default_worker_accounts.iter().chain(p.coordinator_account_id.iter()) {
         st.store.account(a)?;
     }
+    player_reports::check_setting(&mut p.worker_tools.player_reports, p.github_repo.as_deref())?;
     Ok(p)
 }
 
@@ -2092,6 +2094,8 @@ mod tests {
     mod cloud_launch_tests;
     mod dispatch_tests;
     mod overflow_tests;
+    #[path = "player_reports_tests.rs"]
+    mod player_reports_tests;
     use super::*;
     use crate::paths::Paths;
     use crate::settings::Settings;
