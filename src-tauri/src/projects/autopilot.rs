@@ -993,6 +993,8 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         .iter()
         .filter(|(r, at)| match r {
             Some(r) if review_unknown(st, r) => given_up(r),
+            // Council continues it once the connection is back (see `reconnect`).
+            Some(r) if reconnects(st, r) => false,
             // Cut off by its account's limit: another account takes the review now.
             Some(r) => matches!(r.status.as_str(), "done" | "failed" | "usage_limit")
                 || (!matches!(r.status.as_str(), "working" | "starting" | "idle" | "queued" | "stopped" | "cloud_pending") && *at < now - STUCK_REVIEWER_MS),
@@ -1186,6 +1188,22 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     // Hidden from the board by the user: Council leaves it exactly as it is.
     if crate::orchestration::archive::is_archived(&st.store.conn(), &t.id) {
         return;
+    }
+    // On its way again: its status follows once the message has reached it.
+    if !t.cloud && super::net::message_under_way(st, &t) {
+        return;
+    }
+    if continues_after_drop(st, &t) {
+        if let Some(failed_at) = super::net::cut_off(st, &t) {
+            match Box::pin(reconnect(st, sink, &t, failed_at)).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("council: couldn't continue thread {} after a lost connection: {e:#}", t.number);
+                    return;
+                }
+            }
+        }
     }
     if let Some(target) = review_target(st, &t) {
         reviewer_finished(st, sink, &t, &target).await;
@@ -1550,7 +1568,7 @@ async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str,
     };
     // Restarted, stopped or replaced since this pass read it.
     let current = st.store.thread(&t.id)?;
-    if current.status != "failed" || current.generation != t.generation {
+    if current.status != "failed" || current.generation != t.generation || current.updated_at != t.updated_at || super::net::message_under_way(st, &current) {
         release(st, &t.id, head, &action);
         return Ok(());
     }
@@ -1677,6 +1695,121 @@ async fn continue_after_limit(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Re
         }
     }
     Ok(())
+}
+
+/// Tries in a row before the coordinator hears that a worker's connection doesn't come back.
+const RECONNECT_TELL: usize = 8;
+/// Tries further apart than this aren't in a row.
+const RECONNECT_ROW_MS: i64 = 2 * 60 * 60_000;
+/// Times one cut-off turn's "go on" may fail to reach its worker.
+const RECONNECT_SENDS: usize = 3;
+
+/// Whether Council continues this local worker or reviewer by itself when a lost connection cuts
+/// its turn off. Without a session there is nothing to go on with.
+pub(crate) fn continues_after_drop(st: &AppState, t: &Thread) -> bool {
+    enabled(st) && !t.cloud && t.kind == "worker" && t.status == "failed" && t.session_id.is_some()
+        && !crate::orchestration::review_host::assigned(t)
+        && t.worktree_path.as_deref().is_none_or(|w| crate::devices::split(w).is_some() || Path::new(w).exists())
+        && enabled_since(st).is_ok_and(|since| t.started_at.is_none_or(|at| at >= since))
+        && !crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
+}
+
+/// A local worker or reviewer whose turn a lost connection cut off at `failed_at`: go on in the
+/// same session once the connection is back (see `net`), however often that takes. It is neither a
+/// crash nor a failed attempt, so it uses up neither budget. False when the usual steps for a
+/// failed thread apply instead.
+async fn reconnect(st: &Arc<AppState>, sink: &Sink, t: &Thread, failed_at: i64) -> Result<bool> {
+    if let Some(target) = review_target(st, t) {
+        let answered = verdicts(&st.store.items(&target, None)?).iter().any(|v| v.by_thread == t.id) || is_blocked(st, &target, &t.id);
+        if answered || superseded(st, t, &target).await? {
+            return Ok(false);
+        }
+    }
+    if let Some((error, _)) = super::net::lost(st, t) {
+        let seen = super::net::taken_on(&error);
+        if claim(st, &t.id, "", &seen, None)? {
+            complete(st, &t.id, "", &seen);
+        }
+    }
+    // Someone else has its job by now.
+    if super::web_watch::successor(&st.store, t)?.is_some() {
+        return Ok(true);
+    }
+    let now = now_ms();
+    let past = history(st, &t.id)?;
+    let tried: Vec<&Claimed> = past.iter().filter(|c| c.action.starts_with("reconnect:") && now - c.created_at < RECONNECT_ROW_MS).collect();
+    if !super::net::due(&super::net::link(st), failed_at, tried.iter().map(|c| c.created_at).max(), tried.len() as u32, now) {
+        return Ok(true);
+    }
+    if tried.len() >= RECONNECT_TELL && !past.iter().any(|c| c.action.starts_with("no-connection:") && now - c.created_at < 24 * 60 * 60_000) {
+        let text = format!(
+            "Thread {} \"{}\" keeps losing its connection. Council goes on trying, and it continues by itself once that works. If the rest of the internet works, the service itself may be down.",
+            t.number, t.title,
+        );
+        report_once(st, sink, t, "", &format!("no-connection:{failed_at}"), &text)?;
+    }
+    let prefix = format!("reconnect:{failed_at}:");
+    let sends = past.iter().filter(|c| c.action.starts_with(&prefix) && c.completed).count();
+    if sends >= RECONNECT_SENDS {
+        return give_up_reconnect(st, sink, t, failed_at, "it lost its connection and Council couldn't continue it").await;
+    }
+    // The planner counted the failure as an attempt.
+    let counted = format!("not-an-attempt:{failed_at}");
+    if claim(st, &t.id, "", &counted, None)? {
+        st.store.conn().execute("UPDATE orchestration_tasks SET attempts=max(attempts-1,0) WHERE id=?", [&t.id])?;
+        complete(st, &t.id, "", &counted);
+    }
+    match crate::orchestration::dispatch::hold(st, t) {
+        Ok(Some(reason)) if reason == "retries_exhausted" => {
+            return give_up_reconnect(st, sink, t, failed_at, "it lost its connection and its retry budget (max_retries) is used up").await;
+        }
+        Ok(None) => {}
+        // Held for now, or unreadable: a later pass tries again.
+        _ => return Ok(true),
+    }
+    let action = format!("{prefix}{}", sends + 1);
+    if !claim(st, &t.id, "", &action, None)? {
+        return Ok(true);
+    }
+    let Some(_slot) = take_slot(st, sink, t).await else {
+        release(st, &t.id, "", &action);
+        return Ok(true);
+    };
+    // Resumed, stopped or replaced since this pass read it.
+    let current = st.store.thread(&t.id)?;
+    if current.status != "failed" || current.generation != t.generation || super::net::cut_off(st, &current) != Some(failed_at) {
+        release(st, &t.id, "", &action);
+        return Ok(true);
+    }
+    match super::send(st.clone(), sink.clone(), &t.id, super::net::GO_ON, "Council").await {
+        Ok(()) => super::note(st, sink, &t.id, "A lost connection cut this turn off. Council continued it."),
+        Err(e) => super::note(st, sink, &t.id, &format!("Council could not continue this worker after a lost connection: {e:#}")),
+    }
+    complete(st, &t.id, "", &action);
+    Ok(true)
+}
+
+fn reconnect_over(failed_at: i64) -> String {
+    format!("reconnect-over:{failed_at}")
+}
+
+/// Another reviewer takes a review over. A worker is for the coordinator and the user to decide on.
+async fn give_up_reconnect(st: &Arc<AppState>, sink: &Sink, t: &Thread, failed_at: i64, why: &str) -> Result<bool> {
+    let action = reconnect_over(failed_at);
+    if claim(st, &t.id, "", &action, None)? {
+        complete(st, &t.id, "", &action);
+    }
+    if is_reviewer(t) {
+        return Ok(false);
+    }
+    escalate(st, sink, t, "", why).await?;
+    Ok(true)
+}
+
+/// Whether this review was cut off by a lost connection and goes on when that is back.
+fn reconnects(st: &AppState, r: &Thread) -> bool {
+    continues_after_drop(st, r)
+        && super::net::cut_off(st, r).is_some_and(|at| completed_at(st, &r.id, "", &reconnect_over(at)).is_none())
 }
 
 /// Whether Council continues this worker by itself after a usage limit.
@@ -2755,7 +2888,7 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
         let Ok(threads) = st.store.threads(Some(&p.id)) else { continue };
         // Claude cloud workers are polled on GitHub (see `claude_facts`); crashed local workers to be
         // resumed (see `resume_crashed`), and ones cut off by a usage limit continued
-        // (see `continue_after_limit`).
+        // (see `continue_after_limit`) or a lost connection (see `reconnect`).
         let visit = |t: &Thread| {
             t.status == "idle" || (t.status == "stopped" && is_reviewer(t)) || (super::claude_cloud::applies(t) && t.status == "cloud_pending")
                 || (matches!(t.status.as_str(), "failed" | "usage_limit") && !t.cloud)

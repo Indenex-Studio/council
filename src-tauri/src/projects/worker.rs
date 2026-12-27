@@ -565,6 +565,12 @@ impl Ctx {
             self.deny_notes.clear();
             let _ = self.st.store.close_open_approvals(&self.thread_id);
         }
+        // Before the status: whoever hears "failed" looks here for the reason (see `net::cut_off`).
+        if let BackendEvent::TurnDone { ok: false, message, error, .. } = &e {
+            if !self.interrupting {
+                self.add("error", &self.label, message.as_deref().unwrap_or("The turn failed"), Some(json!({"error": error})), None, None);
+            }
+        }
         if let Some(s) = status::after_event(&self.status, &e, self.interrupting) {
             // An approval answer, not a later event, moves us out of "waiting for you".
             if !(self.status == "waiting_for_you" && s == "working") {
@@ -732,11 +738,9 @@ impl Ctx {
             BackendEvent::Error { message, .. } => {
                 self.add("error", &self.label.clone(), &message, None, None, None);
             }
-            BackendEvent::TurnDone { ok, message, error, .. } => {
+            BackendEvent::TurnDone { ok, .. } => {
                 self.finished_turn |= ok;
                 if !ok && !self.interrupting {
-                    let m = message.unwrap_or_else(|| "The turn failed".into());
-                    self.add("error", &self.label.clone(), &m, Some(json!({"error": error})), None, None);
                     if self.status == "usage_limit" && !self.unverified_device() {
                         crate::chats::set_limit(&self.st, &self.sink, &self.account_id, true, None);
                     }

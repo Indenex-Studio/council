@@ -270,7 +270,7 @@ fn continues(text: &str, n: i64, branch: Option<&str>) -> bool {
 
 /// Newer work that already continues this thread, started by the coordinator or the user. Starting
 /// another session here too would do it twice.
-fn successor(store: &Store, t: &Thread) -> Result<Option<Thread>> {
+pub(super) fn successor(store: &Store, t: &Thread) -> Result<Option<Thread>> {
     for w in store.threads(Some(&t.project_id))? {
         if w.kind != "worker" || w.number <= t.number || w.profile == "read_only" || w.status == "failed" {
             continue;
