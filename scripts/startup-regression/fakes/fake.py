@@ -1,0 +1,439 @@
+"""Every stand-in program on the synthetic host. `fake.py FIXTURE PROGRAM ARGS...`, called by a small stub in
+the fixture's bin folder. It keeps its state in FIXTURE and never starts a program outside it, except the
+fixed read-only list in CONTAINER_TOOLS for `podman exec`."""
+import fcntl
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+FIX, PROGRAM, ARGS = Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
+PASSWD = ('Error: unable to start container "{id}": creating temporary passwd file for container {id}: open '
+          "/home/fixture/.local/share/containers/storage/overlay/{layer}/merged/etc/passwd: no such file or directory")
+ID = "c0ffee" + "0" * 58
+CONTAINER_TOOLS = {"true", "cat", "ls", "stat", "id", "readlink"}  # look, never change
+
+
+def add(name, record):
+    with open(FIX / name, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(record) + "\n")
+
+
+def call(kind="ok"):
+    add("calls.jsonl", {"t": time.time(), "pid": os.getpid(), "program": PROGRAM, "args": ARGS, "kind": kind})
+
+
+def unmodelled(what):
+    """The fixture can't answer this. That is a gap in the fixture, not a fault of the launcher."""
+    call("unmodelled")
+    sys.exit(f"fixture: not modelled: {what}")
+
+
+class Host:
+    """The container's state, changed under a lock. Setup progress follows from when it was started."""
+
+    def __enter__(self):
+        self.file = open(FIX / "host.json", "r+")
+        fcntl.flock(self.file, fcntl.LOCK_EX)
+        self.d = json.load(self.file)
+        return self
+
+    def __exit__(self, *_):
+        self.file.seek(0)
+        self.file.truncate()
+        json.dump(self.d, self.file)
+        self.file.close()
+
+
+def host():
+    with Host() as h:
+        return h.d
+
+
+def status(d):
+    if d["status"] == "running" and d.get("crash_after") is not None and time.time() - d["started"] > d["crash_after"]:
+        return "exited"
+    return d["status"]
+
+
+def set_up(d):
+    return status(d) == "running" and time.time() >= d["started"] + d["init"]
+
+
+def lines(d):
+    """What the container has logged since it started, as (seconds after the start, line)."""
+    out = [(0.0, "+ distrobox: Installing basic packages..."), (d["init"] * .3, "distrobox: Setting up mounts..."),
+           (d["init"] * .6, "distrobox: Setting up host integration...")]
+    out += [(0.0, d["secret_line"])] if d.get("secret_line") else []
+    if d.get("crash_after") is not None:
+        out.append((d["crash_after"] * .9, "Error: An error occurred"))
+    elif d["marker"] == "limited":  # the first lines get through, then the journal drops the rest
+        out = out[:1] + [(0.0, f"distrobox: package {i}") for i in range(d.get("flood", 0))]
+    elif d["marker"] == "normal":
+        out.append((d["init"], "container_setup_done"))
+    return sorted(out, key=lambda e: e[0])
+
+
+def hang(stubborn):
+    if stubborn:
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, signal.SIG_IGN)
+    while True:
+        time.sleep(1)
+
+
+def options(args, valued):
+    """Split podman-style options from the rest: ({name: [values]}, rest)."""
+    found, rest = {}, list(args)
+    while rest and rest[0].startswith("-") and rest[0] != "--":
+        name, eq, value = rest.pop(0).partition("=")
+        if name in valued and not eq:
+            value = rest.pop(0) if rest else ""
+        found.setdefault(name, []).append(value if eq or name in valued else True)
+    return found, rest[1:] if rest[:1] == ["--"] else rest
+
+
+def record(d):
+    s = status(d)
+    at = datetime.fromtimestamp(d["started"], timezone.utc)
+    return {"Id": ID, "Name": d["box"], "Created": "2026-01-01T00:00:00Z", "ImageName": "docker.io/library/ubuntu:24.04",
+            "State": {"Status": s, "Running": s == "running", "Paused": s == "paused", "StartedAt": at.isoformat(),
+                      "ExitCode": 0 if s == "running" else 143, "Pid": 0, "OOMKilled": False, "Dead": False, "Error": "",
+                      "Health": {"Status": d.get("health", ""), "FailingStreak": 0, "Log": None}},
+            "Config": {"Labels": {"manager": "distrobox", "distrobox.unshare_groups": "0"},
+                       "Env": [f"HOME={d['home']}", "PATH=/usr/local/bin:/usr/bin:/bin"]}}
+
+
+def render(template, data):
+    if "container_status=" in template:  # distrobox-enter's own query
+        return (f"container_status={data['State']['Status']};\n\tunshare_groups=0;\n\t"
+                f"container_home={json.dumps(data['Config']['Env'][0][5:])};\n\tcontainer_path=\"/usr/local/bin:/usr/bin:/bin\"")
+
+    def value(match):
+        words = shlex.split(match[1])
+        as_json = words[0] == "json"
+        words = words[1:] if as_json else words
+        keys = words[2:] if words[0] == "index" else []
+        node = data
+        for key in [*(words[1] if words[0] == "index" else words[0]).strip(".").split("."), *keys]:
+            if key and (not isinstance(node, dict) or key not in node):
+                unmodelled(f"podman format {template}")
+            node = node[key] if key else node
+        if as_json:
+            return json.dumps(node)
+        return str(node).lower() if isinstance(node, bool) else str(node)
+    return re.sub(r"\{\{\s*(.*?)\s*\}\}", value, template)
+
+
+def in_container():
+    """Real fixture processes that `podman exec` started: (pid, argv)."""
+    for p in Path("/proc").glob("[0-9]*"):
+        try:
+            if f"COUNCIL_FAKE_CONTAINER={FIX}".encode() in (p / "environ").read_bytes().split(b"\0"):
+                yield int(p.name), (p / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
+        except OSError:
+            continue
+
+
+def processes(d):
+    table = [(1, ["/bin/sh", "/usr/bin/entrypoint", "--name", "fixture", "--home", d["home"]])]
+    table += [(40, ["sleep", "15"])] if set_up(d) else [(41, ["mount", "--rbind", "/run/host/tmp", "/tmp"])]
+    return table + list(in_container())
+
+
+def pgrep(args, d):
+    flags = "".join(a[1:] for a in args if a.startswith("-") and a != "--")
+    pattern = [a for a in args if not a.startswith("-")]
+    if set(flags) - set("fxalo") or len(pattern) != 1:
+        unmodelled(f"pgrep {args}")
+    hits = []
+    for pid, argv in processes(d):
+        text = " ".join(argv) if "f" in flags else os.path.basename(argv[0])[:15]
+        if (re.fullmatch if "x" in flags else re.search)(pattern[0], text):
+            hits.append(f"{pid} {' '.join(argv)}" if "a" in flags else str(pid))
+    print("\n".join(hits), end="\n" if hits else "")
+    return 0 if hits else 1
+
+
+def podman_exec(args):
+    opts, rest = options(args, {"-u", "--user", "-w", "--workdir", "-e", "--env", "--detach-keys", "--env-file", "--preserve-fds"})
+    d = host()
+    if d["hang"].get("exec"):
+        hang(d.get("stubborn"))
+    if not rest or rest[0] not in (d["box"], ID):
+        print(f'Error: no container with name or ID "{rest[:1]}" found: no such container', file=sys.stderr)
+        return 125
+    if status(d) != "running":
+        print("Error: can only create exec sessions on running containers: container state improper", file=sys.stderr)
+        return 255
+    if d.get("exec_broken"):
+        print("Error: OCI runtime error: crun: open `/proc/self/fd`: No such file or directory", file=sys.stderr)
+        return 126
+    command = rest[1:]
+    name = os.path.basename(command[0])
+    app = d["app"]
+    shell = name == "sh" and len(command) > 2 and command[1] == "-c"
+    if command[0] == app or shell and app in command[2]:
+        if not os.path.exists(app):
+            print(f"Error: crun: executable file `{app}` not found: No such file or directory: OCI runtime attempted to invoke "
+                  "a command that was not found", file=sys.stderr)
+            return 127
+        if d.get("app_fault"):
+            add("app.jsonl", {"ev": "fault", "pid": 0, "t": time.time()})
+            print(d["app_fault"], file=sys.stderr)
+            return 127
+        if command[0] == app and "mcp" not in command and not set_up(d):
+            add("app.jsonl", {"ev": "early", "pid": 0, "t": time.time()})
+        if shell and not set_up(d):
+            add("app.jsonl", {"ev": "early", "pid": 0, "t": time.time()})
+        command = ["/bin/sh", *command[1:]] if shell else command
+    elif name == "pgrep":
+        return pgrep(command[1:], d)
+    elif name in ("test", "["):
+        words = [w for w in command[1:] if w != "]"]
+        if len(words) != 2 or words[0] not in ("-e", "-f", "-x", "-r", "-d") or words[1].startswith("/run/"):
+            unmodelled(f"test {words}")
+        check = {"-e": os.path.exists, "-f": os.path.isfile, "-d": os.path.isdir}.get(words[0])
+        return 0 if (check(words[1]) if check else os.path.isfile(words[1]) and os.access(words[1], os.X_OK if words[0] == "-x" else os.R_OK)) else 1
+    elif name in CONTAINER_TOOLS and not any(a.startswith(("/run", "/proc", "/etc")) for a in command[1:]):
+        command = [f"/usr/bin/{name}", *command[1:]]
+    else:
+        unmodelled(f"podman exec {command}")
+    given = dict(v.partition("=")[::2] for v in opts.get("--env", []) + opts.get("-e", []) if "=" in str(v))
+    env = {**given, "PATH": str(FIX / "container-bin"), "HOME": d["home"], "CONTAINER_ID": d["box"], "COUNCIL_FAKE_CONTAINER": str(FIX)}
+    # A session of its own: ending `podman exec` doesn't end what it started in the container.
+    child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+    if "-d" in opts or "--detach" in opts:
+        print("e" * 64)
+        return 0
+    code = child.wait()
+    return code if code >= 0 else 128 - code
+
+
+def podman_logs(args):
+    opts, rest = options(args, {"--since", "--until", "--tail", "-n"})
+    d = host()
+    if not rest or rest[-1] not in (d["box"], ID):
+        print(f'Error: no container with name or ID "{rest[-1:]}" found: no such container', file=sys.stderr)
+        return 125
+    if d["hang"].get("logs"):
+        hang(d.get("stubborn"))
+    follow = {"-f", "--follow"} & (set(opts) | set(rest[:-1]))
+    shown = 0
+    while True:
+        d = host()
+        now = [text for after, text in lines(d) if time.time() >= d["started"] + after] if d["started"] else []
+        for text in now[shown:]:
+            print(text, flush=True)
+        shown = len(now)
+        if not follow or status(d) != "running":
+            return 0
+        time.sleep(.1)
+
+
+def podman_start(args):
+    _, rest = options(args, set())
+    with Host() as h:
+        d = h.d
+        if d["box"] not in rest and ID not in rest or not d["exists"]:
+            print(f'Error: no container with name or ID "{rest[-1:]}" found: no such container', file=sys.stderr)
+            return 125
+        stuck = d["hang"].get("start", 0)
+        if not stuck:
+            if d["fail_starts"]:
+                d["fail_starts"] -= 1
+                print(PASSWD.format(id=ID, layer="ab" * 32) + d.get("secret_error", ""), file=sys.stderr)
+                return 125
+            if d["status"] == "paused":
+                print("Error: unable to start container: container state improper", file=sys.stderr)
+                return 125
+            if status(d) != "running":
+                d.update(status="running", started=time.time())
+        elif stuck > 0:
+            d["hang"]["start"] = stuck - 1
+    if stuck:
+        hang(d.get("stubborn"))
+    print(rest[-1])
+    return 0
+
+
+def podman():
+    args = list(ARGS)
+    while args[:1] and args[0].startswith("--"):
+        args = args[1:] if "=" in args[0] or args[0] in ("--remote=false", "--noout") else args[2:]
+    verb, rest = (args[0], args[1:]) if args else ("", [])
+    if verb == "container" and rest:
+        verb, rest = rest[0], rest[1:]
+    if verb not in ("inspect", "exists", "ps", "list", "ls", "start", "logs", "exec", "top", "version", "--version", "info", "wait"):
+        call("destructive")
+        print(f"fixture: refused podman {verb}", file=sys.stderr)
+        return 125
+    call()
+    d = host()
+    if d["hang"].get(verb) and verb not in ("start", "exec", "logs"):
+        hang(d.get("stubborn"))
+    if verb in ("version", "--version"):
+        print("podman version 5.6.2")
+        return 0
+    if verb in ("start", "logs", "exec"):
+        return {"start": podman_start, "logs": podman_logs, "exec": podman_exec}[verb](rest)
+    opts, names = options(rest, {"--format", "-f", "--type", "-t", "--filter"})
+    if verb in ("ps", "list", "ls"):
+        wanted = [v for v in opts.get("--filter", [])]
+        shown = d["exists"] and (status(d) == "running" or {"-a", "--all"} & set(opts))
+        for want in wanted:
+            key, _, value = want.partition("=")
+            if key not in ("name", "status"):
+                unmodelled(f"podman ps {want}")
+            shown = shown and (re.search(value, d["box"]) if key == "name" else value == status(d))
+        template = opts.get("--format", ["{{.Names}}"])[0]
+        row = {"Names": d["box"], "ID": ID[:12], "Id": ID, "State": status(d), "Status": f"{status(d)} 1 minute"}
+        if template == "json":
+            print(json.dumps([{**row, "Names": [d["box"]]}] if shown else []))
+        elif shown:
+            print(render(template, row))
+        return 0
+    if not d["exists"] or not names or names[0] not in (d["box"], ID):
+        if verb != "exists":
+            print(f'Error: no such container "{names[0] if names else ""}"', file=sys.stderr)
+        return 1 if verb == "exists" else 125
+    if verb == "exists":
+        return 0
+    if verb == "top":
+        if status(d) != "running":
+            print("Error: top can only be used on running containers", file=sys.stderr)
+            return 125
+        columns = [c for a in names[1:] for c in re.split(r"[ ,]+", a) if c not in ("-eo", "-o", "-e")] or ["user", "pid", "args"]
+        if set(columns) - {"user", "pid", "args", "comm", "hpid"}:
+            unmodelled(f"podman top {columns}")
+        print("  ".join({"args": "COMMAND", "comm": "COMMAND"}.get(c, c.upper()) for c in columns))
+        for pid, argv in processes(d):
+            print("  ".join({"user": "fixture", "args": " ".join(argv), "comm": os.path.basename(argv[0])}.get(c, str(pid)) for c in columns))
+        return 0
+    if verb == "inspect":
+        print(render(opts["--format"][0] if "--format" in opts else opts["-f"][0], record(d)) if {"--format", "-f"} & set(opts)
+              else json.dumps([record(d)], indent=1))
+        return 0
+    unmodelled(f"podman {verb}")
+
+
+def distrobox():
+    """The part of distrobox-enter 1.7.0 that Council's menu entry goes through, with the same podman calls."""
+    args = list(ARGS)
+    if PROGRAM == "distrobox":
+        verb = args.pop(0) if args else "help"
+    else:
+        verb = PROGRAM.removeprefix("distrobox-")
+    if verb not in ("enter", "list", "ls", "version", "--version", "help"):
+        call("destructive")
+        print(f"fixture: refused distrobox {verb}", file=sys.stderr)
+        return 125
+    call()
+    if verb != "enter":
+        print("distrobox: 1.7.0")
+        return 0
+    name, command = None, []
+    while args:
+        word = args.pop(0)
+        if word in ("--", "-e", "--exec"):
+            command = args
+            break
+        if word in ("-n", "--name", "-a", "--additional-flags"):
+            value = args.pop(0)
+            name = value if word in ("-n", "--name") else name
+        elif not word.startswith("-"):
+            name = word
+    manager = str(FIX / "bin/podman")
+    if not os.path.exists(manager):
+        print("Missing dependency: we need a container manager.", file=sys.stderr)
+        return 127
+
+    def state():
+        out = subprocess.run([manager, "inspect", "--type", "container", "--format", "{{.State.Status}}", name], capture_output=True, text=True)
+        return out.stdout.strip() or "unknown"
+    now = state()
+    if now == "unknown":  # it offers to create one, and does when it may not ask
+        if os.environ.get("DBX_NON_INTERACTIVE") or {"-Y", "--yes"} & set(ARGS):
+            subprocess.run([manager, "create", name], check=False)
+        print("Create it now, out of image registry.fedoraproject.org/fedora-toolbox:39? [Y/n]:", file=sys.stderr)
+        return 1
+    if now != "running":
+        code = subprocess.run([manager, "start", name], stdout=subprocess.DEVNULL).returncode
+        if code:
+            return code
+        done = False
+        while not done:
+            if state() != "running":
+                print("\nContainer Setup Failure!", file=sys.stderr)
+                return 1
+            follow = subprocess.Popen([manager, "logs", "--since", "start", "-f", name], stdout=subprocess.PIPE, text=True)
+            signal.signal(signal.SIGTERM, lambda *_: (follow.kill(), sys.exit(143)))
+            for line in follow.stdout:
+                if line.startswith("Error:"):
+                    follow.kill()
+                    return 1
+                if line.startswith("container_setup_done"):
+                    done = True
+                    break
+            follow.kill()
+            follow.wait()
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    # As distrobox does it: the program itself is not quoted, only its arguments are.
+    text = " ".join([command[0], *(shlex.quote(a) for a in command[1:])])
+    keep = [f"--env={k}={v}" for k, v in os.environ.items() if not re.search(r'[ "`$]', v) and not re.match(r"(CONTAINER_ID|HOST|HOME|PATH|SHELL|_)", k)]
+    os.execv(manager, [manager, "exec", "--interactive", "--detach-keys=", "--user=fixture", *keep, f"--env=CONTAINER_ID={name}", name, "/bin/sh", "-c", text])
+
+
+def dialog():
+    """council-startup-dialog.py. Keeps what the user would be offered and answers from the script."""
+    values = dict(zip(ARGS[::2], ARGS[1::2]))
+    log = values.get("--diagnostics", "")
+    try:
+        text, mode = Path(log).read_text(errors="replace"), os.stat(log).st_mode & 0o777
+    except OSError as e:
+        text, mode = None, str(e)
+    with Host() as h:
+        answer = h.d["answers"].pop(0) if h.d["answers"] else {"code": 0}
+        h.d.update(answer.get("change", {}))
+        if answer.get("restore_app"):
+            os.rename(FIX / "app.away", h.d["app"])
+    add("dialog.jsonl", {"t": time.time(), "args": ARGS, "log": log, "text": text, "mode": mode, "code": answer["code"]})
+    return answer["code"]
+
+
+def gh():
+    call()
+    if ARGS[:2] != ["release", "download"]:
+        unmodelled(f"gh {ARGS}")
+    patterns = [ARGS[i + 1] for i, a in enumerate(ARGS) if a in ("--pattern", "-p")]
+    folder = Path(ARGS[ARGS.index("--dir") + 1])
+    for f in (FIX / "release").iterdir():
+        if any(Path(f.name).match(p) for p in patterns):
+            (folder / f.name).write_bytes(f.read_bytes())
+    return 0
+
+
+def other():
+    """Desktop messages are kept. Looking at systemd or the journal is allowed, changing them isn't."""
+    if PROGRAM in ("kdialog", "zenity", "notify-send", "xmessage", "yad"):
+        call("message")
+        return 1 if re.search("yesno|continuecancel|question|yes-label|ok-label", " ".join(ARGS)) else 0
+    verb = next((a for a in ARGS if not a.startswith("-")), "")
+    reads = PROGRAM == "systemctl" and verb in ("show", "status", "is-active", "is-failed", "is-system-running", "list-units") \
+        or PROGRAM == "journalctl" and not re.search("vacuum|rotate|flush|sync|relinquish|setup-keys|update-catalog", " ".join(ARGS)) \
+        or PROGRAM == "update-desktop-database"
+    call("ok" if reads else "destructive")
+    if PROGRAM == "journalctl":
+        print("fixture systemd-journald[1]: Suppressed 48211 messages from user@1000.service")
+    return 0 if reads else 1
+
+
+run = {"podman": podman, "council-startup-dialog.py": dialog, "gh": gh, "pgrep": lambda: pgrep(ARGS, host())}.get(PROGRAM)
+sys.exit((run or (distrobox if PROGRAM.startswith("distrobox") else other))())

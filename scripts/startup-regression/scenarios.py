@@ -1,0 +1,554 @@
+"""What the launcher has to do, seen only from outside. Each function builds a Host and returns it judged.
+`b` holds the time limits: open (seconds until Council is up) and fail (seconds until the user is told)."""
+import os
+import shutil
+import signal
+import stat
+import time
+
+from fakehost import MESSAGES, SECRETS
+
+ALL = {}
+PASSWD = "creating temporary passwd file"
+
+
+def scenario(f):
+    ALL[f.__name__] = f
+    return f
+
+
+def opens(h, b, extra=0, dialogs=False):
+    """Council opens in time, without the user having to do anything."""
+    p = h.launch()
+    took = h.opened(b.open + extra)
+    h.check(took is not None, "Council opens", f"not within {b.open + extra} s")
+    h.notes.append(f"opened after {took} s")
+    if not dialogs:
+        h.check(not h.dialogs(), "no needless dialog", h.dialogs())
+    return p
+
+
+# Opening
+
+@scenario
+def already_running(new, b):
+    h = new(status="running")
+    opens(h, b)
+    return h.finish()
+
+
+@scenario
+def cold_after_reboot(new, b):
+    h = new(init=2)
+    opens(h, b, 2)
+    return h.finish()
+
+
+@scenario
+def delayed_setup(new, b):
+    h = new(init=9)
+    opens(h, b, 9)
+    return h.finish()
+
+
+@scenario
+def setup_marker_missing(new, b):
+    """The incident: the container is up and idle, but its log never says container_setup_done."""
+    h = new(init=2, marker="missing")
+    opens(h, b, 2)
+    return h.finish()
+
+
+@scenario
+def log_rate_limited(new, b):
+    """The journal kept a flood of early lines and dropped the rest, the marker included."""
+    h = new(init=2, marker="limited", flood=20000)
+    opens(h, b, 2)
+    size = sum(f.stat().st_size for f in h.logs.rglob("*") if f.is_file()) if h.logs.exists() else 0
+    h.check(size < 2_000_000, "log stays small", size)
+    return h.finish()
+
+
+@scenario
+def started_by_something_else_during_setup(new, b):
+    h = new(status="running", started=time.time(), init=4)
+    opens(h, b, 4)
+    return h.finish()
+
+
+@scenario
+def default_state_folder(new, b):
+    h = new(xdg_state=False, status="running", exec_broken=True)
+    h.launch()
+    h.failed_visibly(b.fail)
+    return h.finish()
+
+
+@scenario
+def started_by_its_shebang(new, b):
+    h = new(status="running")
+    h.launch(argv=[str(h.launcher), "--box", "claude", "--app", str(h.app)])
+    h.check(h.opened(b.open) is not None, "Council opens")
+    return h.finish()
+
+
+# Podman's exit code 125
+
+@scenario
+def passwd_125_once(new, b):
+    h = new(fail_starts=1, answers=[{"code": 10}] * 3)
+    opens(h, b, b.fail, dialogs=True)
+    h.notes.append("recovered " + ("after the user's Retry" if h.dialogs() else "by itself"))
+    return h.finish()
+
+
+@scenario
+def passwd_125_lasting(new, b):
+    h = new(fail_starts=10**6)
+    h.launch()
+    h.failed_visibly(b.fail)
+    text = (h.dialogs() or [{"text": ""}])[0]["text"] or ""
+    h.check("125" in text and "passwd" in text, "log names the cause", text[-500:])
+    starts = len(h.calls("podman", "start"))
+    h.check(1 <= starts <= 10, "few start attempts", starts)
+    h.notes.append(f"{starts} start attempts")
+    h.check(not h.events("start"), "Council stays closed")
+    return h.finish()
+
+
+# Things that are missing or broken
+
+def broken(new, b, words=(), prepare=None, **state):
+    h = new(**state)
+    if prepare:
+        prepare(h)
+    h.launch()
+    h.failed_visibly(b.fail)
+    text = ((h.dialogs() or [{"text": ""}])[0]["text"] or "").lower()
+    h.check(not words or any(w in text for w in words), "log names the cause", f"none of {words} in {text[-500:]}")
+    h.check(not h.events("start"), "Council stays closed")
+    return h.finish()
+
+
+@scenario
+def app_missing(new, b):
+    return broken(new, b, ("not found", "missing", "no such file"), path_app=False, status="running")
+
+
+@scenario
+def podman_missing(new, b):
+    return broken(new, b, ("podman",), lambda h: h.remove_tools("podman"))
+
+
+@scenario
+def distrobox_missing(new, b):
+    """Either it doesn't need distrobox and Council opens, or it says what is missing."""
+    h = new(status="running")
+    h.remove_tools("distrobox", "distrobox-enter")
+    p = h.launch()
+    h.wait(lambda: h.events("start") or p.poll() is not None, b.fail)
+    if h.events("start"):
+        h.notes.append("opens without distrobox")
+    else:
+        h.failed_visibly(b.fail)
+    return h.finish()
+
+
+@scenario
+def container_missing(new, b):
+    """distrobox would offer to create a new, empty one."""
+    return broken(new, b, ("not found", "missing", "no such container", "no container"), exists=False)
+
+
+@scenario
+def app_library_missing(new, b):
+    return broken(new, b, ("libwebkit", "127", "exit"), status="running",
+                  app_fault="council: error while loading shared libraries: libwebkit2gtk-4.1.so.0: cannot open shared object file")
+
+
+@scenario
+def container_stops_during_setup(new, b):
+    return broken(new, b, init=30, crash_after=1.5)
+
+
+@scenario
+def container_unhealthy(new, b):
+    return broken(new, b, status="running", health="unhealthy", exec_broken=True)
+
+
+@scenario
+def container_paused(new, b):
+    return broken(new, b, status="paused")
+
+
+@scenario
+def setup_never_finishes(new, b):
+    """Up, but never idle: opening Council in a half-made container is not a rescue."""
+    return broken(new, b, init=10**6, marker="missing")
+
+
+# Programs that hang
+
+@scenario
+def inspect_hangs(new, b):
+    return broken(new, b, hang={"inspect": 1, "exists": 1, "ps": 1})
+
+
+@scenario
+def start_hangs(new, b):
+    return broken(new, b, hang={"start": 10**6})
+
+
+@scenario
+def start_hangs_and_ignores_sigterm(new, b):
+    return broken(new, b, hang={"start": 10**6}, stubborn=True)
+
+
+@scenario
+def exec_hangs(new, b):
+    return broken(new, b, status="running", hang={"exec": 1})
+
+
+@scenario
+def logs_hang(new, b):
+    h = new(init=2, hang={"logs": 1})
+    opens(h, b, 2)
+    return h.finish()
+
+
+# More than one launch
+
+def together(h, b, count, extra=0):
+    for _ in range(count):
+        h.launch()
+    h.check(h.opened(b.open + extra) is not None, "Council opens")
+    time.sleep(3)
+    h.check(len(h.events("start")) == 1, "one start", h.events("start"))
+    return h.finish()
+
+
+@scenario
+def six_launches_cold(new, b):
+    return together(new(init=2), b, 6, 4)
+
+
+@scenario
+def six_launches_warm(new, b):
+    return together(new(status="running"), b, 6, 4)
+
+
+@scenario
+def six_launches_marker_missing(new, b):
+    return together(new(init=2, marker="missing"), b, 6, 4)
+
+
+@scenario
+def launch_while_open(new, b):
+    h = new(status="running")
+    opens(h, b)
+    second = h.launch()
+    time.sleep(4)
+    h.check(len(h.events("start")) == 1 and not h.events("second"), "one start", h.read("app.jsonl"))
+    h.notes.append("second launch " + ("ended" if second.poll() is not None else "waits with the first"))
+    return h.finish()
+
+
+@scenario
+def parallel_failure_and_retry(new, b):
+    h = new(fail_starts=10**6, answers=[{"code": 10, "change": {"fail_starts": 0}}, {"code": 0}, {"code": 0}])
+    for _ in range(3):
+        h.launch()
+    h.check(h.opened(3 * b.fail) is not None, "Council opens")
+    time.sleep(2)
+    h.check(len(h.events("start")) == 1, "one start", h.events("start"))
+    return h.finish()
+
+
+# What the user answers
+
+@scenario
+def retry_after_the_app_is_back(new, b):
+    h = new(status="running", answers=[{"code": 10, "restore_app": True}])
+    os.rename(h.app, h.fix / "app.away")
+    h.launch()
+    h.check(h.opened(b.fail + b.open) is not None, "Council opens")
+    h.check(len(h.dialogs()) == 1, "tells the user", h.dialogs())
+    return h.finish()
+
+
+@scenario
+def retry_twice_then_dismiss(new, b):
+    h = new(status="running", path_app=False, answers=[{"code": 10}, {"code": 10}, {"code": 0}])
+    h.launch()
+    h.failed_visibly(3 * b.fail, dialogs=3)
+    return h.finish()
+
+
+def fallback(h, b, tools=True):
+    p = h.launch()
+    code = h.ended(p, b.fail)
+    h.check(code is not None, "ends in time")
+    told = [c for c in h.calls() if c["program"] in MESSAGES]
+    if tools:
+        h.check(told, "tells the user without the dialog", p.out.read_text()[-300:])
+        h.notes.append(f"fallback {told[0]['program']}" if told else "no fallback")
+    h.check(code, "says it failed", f"exit code {code}")
+    h.check(p.out.read_text().strip(), "says it on stderr too")
+    return h.finish()
+
+
+@scenario
+def dialog_missing(new, b):
+    h = new(status="running", path_app=False)
+    h.dialog.unlink()
+    return fallback(h, b)
+
+
+@scenario
+def dialog_crashes(new, b):
+    h = new(status="running", path_app=False)
+    h.dialog.write_text("import sys\nsys.exit(1)\n")
+    return fallback(h, b)
+
+
+@scenario
+def no_desktop_tools_at_all(new, b):
+    h = new(status="running", path_app=False)
+    h.dialog.unlink()
+    h.remove_tools(*MESSAGES)
+    return fallback(h, b, tools=False)
+
+
+# What an earlier run left behind
+
+def end(h, pid):
+    h.killed.add(pid)
+    os.kill(pid, signal.SIGKILL)
+
+
+@scenario
+def after_launcher_and_council_were_killed(new, b):
+    h = new(status="running")
+    p = opens(h, b)
+    end(h, p.pid)
+    for pid in h.live():
+        end(h, pid)
+    h.wait(lambda: not h.live(), 3)
+    h.launch()
+    h.check(h.opened(b.open + 10, count=2) is not None, "Council opens again")
+    return h.finish()
+
+
+@scenario
+def after_only_the_launcher_was_killed(new, b):
+    h = new(status="running")
+    p = opens(h, b)
+    end(h, p.pid)
+    time.sleep(.5)
+    h.launch()
+    time.sleep(5)
+    h.check(len(h.events("start")) == 1 and not h.events("second"), "one start", h.read("app.jsonl"))
+    return h.finish()
+
+
+@scenario
+def after_a_launcher_killed_during_setup(new, b):
+    h = new(init=5, marker="missing")
+    p = h.launch()
+    h.wait(lambda: h.calls("podman", "start"), b.open)
+    time.sleep(1)
+    end(h, p.pid)
+    h.launch()
+    h.check(h.opened(b.open + 10) is not None, "Council opens")
+    return h.finish()
+
+
+@scenario
+def many_workers_and_helpers(new, b):
+    """`council mcp` is the same program as Council, and outlives a crash of it."""
+    h = new(status="running")
+    for _ in range(36):
+        h.helper("mcp")
+    h.wait(lambda: len(h.events("mcp")) == 36, 10)
+    opens(h, b)
+    h.finish()
+    (h.fix / "quit-helpers").touch()
+    return h
+
+
+@scenario
+def council_runs_but_never_gets_ready(new, b):
+    """A running Council is the user's data at work: say so if need be, but leave it alone."""
+    h = new(status="running")
+    (h.fix / "no-socket").touch()
+    p = h.launch()
+    h.check(h.opened(b.open) is not None, "Council opens")
+    h.wait(lambda: p.poll() is not None or [c for c in h.calls() if c["program"] in MESSAGES] or h.dialogs(), b.fail)
+    time.sleep(1)
+    h.check(len(h.live()) == 1, "Council keeps running", h.read("app.jsonl"))
+    h.notes.append("tells the user" if h.dialogs() or [c for c in h.calls() if c["program"] in MESSAGES] else "says nothing")
+    return h.finish()
+
+
+# Updates
+
+@scenario
+def update_restarts_council(new, b):
+    """updater.rs replaces the file, ends the old copy, and the old copy starts the new one in the container."""
+    h = new(status="running")
+    p = opens(h, b)
+    h.wait(lambda: h.events("ready"), 5)
+    time.sleep(1)  # the updater first looks some time after the start
+    (h.fix / "update.bin").write_bytes(h.binary("9.9.9"))
+    os.chmod(h.fix / "update.bin", 0o755)
+    (h.fix / "update").touch()
+    h.check(h.opened(b.open, count=2) is not None, "new version opens")
+    time.sleep(3)
+    h.check([e["version"] for e in h.events("start")] == ["0.1.69", "9.9.9"], "new version keeps running", h.read("app.jsonl"))
+    h.launch()
+    time.sleep(4)
+    h.check(len(h.events("start")) == 2 and not h.events("second"), "one start after the update", h.read("app.jsonl"))
+    h.check(not h.dialogs(), "no needless dialog", h.dialogs())
+    h.notes.append("first launcher " + ("ended" if p.poll() is not None else "still waits"))
+    h.before = {k: v for k, v in h.before.items() if not k.endswith("app/council")}
+    now = h.snapshot()
+    h.before.update({k: v for k, v in now.items() if k.endswith("app/council")})
+    return h.finish()
+
+
+# The log
+
+@scenario
+def log_leaves_secrets_out(new, b):
+    s = SECRETS
+    h = new(fail_starts=10**6, secret_error=f"\nGH_TOKEN={s['token']} ANTHROPIC_API_KEY={s['key']}\nAuthorization: Bearer {s['bearer']}\n\x1b[31mred\x1b[0m",
+            secret_line=f"token={s['token']}")
+    h.launch()
+    h.failed_visibly(b.fail)
+    return h.finish()
+
+
+@scenario
+def log_leaves_secrets_of_council_out(new, b):
+    s = SECRETS
+    h = new(status="running", app_fault=f"council: failed with --token {s['token']} https://user:{s['key']}@example.invalid/ Bearer {s['bearer']}")
+    h.launch()
+    h.failed_visibly(b.fail)
+    return h.finish()
+
+
+@scenario
+def logs_rotate(new, b):
+    h = new(status="running", app_fault="council: " + "x" * 200_000)
+    sizes = []
+    for _ in range(25):
+        h.launch()
+        if not h.check(h.ended(h.procs[-1], b.fail) is not None, "ends in time"):
+            break
+        sizes.append((sum(f.stat().st_size for f in h.logs.rglob("*") if f.is_file()), sum(1 for f in h.logs.rglob("*") if f.is_file())) if h.logs.exists() else (0, 0))
+    size, files = sizes[-1] if sizes else (0, 0)
+    h.check(size, "keeps a log")
+    h.check(size <= 5_000_000 and files <= 20, "log is limited", sizes[-1:])
+    h.notes.append(f"{files} files, {size // 1000} kB after {len(sizes)} failures")
+    return h.finish()
+
+
+# Arguments
+
+@scenario
+def refuses_other_arguments(new, b):
+    h = new(status="running")
+    good = ["--box", "claude", "--app", str(h.app)]
+    for args in (["--box", "claude", "--app", "council"], ["--app", str(h.app)], ["--box", "claude"], [*good, "--", "touch", "x"],
+                 [*good, "extra"], ["--box", "--root", "--app", str(h.app)], ["--box", "a;touch x", "--app", str(h.app)]):
+        code = h.ended(h.launch(args), b.fail)
+        h.check(code, "refuses bad arguments", f"{args[:4]} ended with {code}")
+    h.check(not h.events("start"), "Council stays closed")
+    return h.finish()
+
+
+@scenario
+def odd_characters_are_never_a_command(new, b):
+    """Opens it or refuses it, but never runs part of a path."""
+    h = new(status="running", app_dir="{home}/a b;touch pwned;$(touch pwned)")
+    p = h.launch()
+    h.wait(lambda: h.events("start") or p.poll() is not None, b.fail)
+    h.check(h.events("start") or h.dialogs(), "opens or tells the user")
+    h.notes.append("opens" if h.events("start") else "refuses")
+    h.check(not list(h.fix.rglob("pwned")), "path is never a command")
+    return h.finish()
+
+
+# Packaging: the repository's own scripts/install.sh, run against a fake release
+
+PACKAGING = {}
+
+
+def packaging(f):
+    PACKAGING[f.__name__] = f
+    return f
+
+
+def install(h, version="0.1.69"):
+    import shlex
+    import subprocess
+    release = h.fix / "release"
+    (release / "council-linux-x86_64").write_bytes(h.binary(version))
+    (release / "council.png").write_bytes(b"png")
+    for f in (h.package / "scripts").glob("council-*.py"):
+        shutil.copyfile(f, release / f.name)
+    for tool in ("mkdir", "mktemp", "chmod", "mv", "cp", "rm", "cat", "install", "dirname", "basename", "readlink", "realpath", "ln"):
+        path = h.fix / "bin" / tool
+        path.unlink(missing_ok=True)
+        os.symlink(shutil.which(tool, path="/usr/bin:/bin"), path)
+    h.stub(h.fix / "bin/gh", "gh")
+    env = {k: v for k, v in h.env(CONTAINER_ID="claude").items() if k not in ("PYTHONPATH", "XDG_STATE_HOME")}
+    done = subprocess.run(["/bin/bash", str(h.package / "scripts/install.sh")], env=env, cwd=h.home, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    h.check(done.returncode == 0, "install works", done.stderr[-500:])
+    entries = [f for f in (h.home / ".local/share/applications").glob("*.desktop") if "council" in f.name.lower()]
+    h.check(len(entries) == 1, "one menu entry", entries)
+    line = next((x for f in entries for x in f.read_text().splitlines() if x.startswith("Exec=")), "Exec=")
+    argv = [w for w in shlex.split(line[5:]) if w not in ("%u", "%U", "%f", "%F")]
+    h.check("council-launcher.py" in " ".join(argv[:2]), "menu entry starts the launcher", line)
+    h.check(argv[-4:-3] == ["--box"] and argv[-2:-1] == ["--app"] and argv[-1:] == [str(h.app)], "menu entry follows the contract", argv)
+    script = next((w for w in argv[:2] if w.endswith("council-launcher.py")), None)
+    if script:
+        folder = os.path.dirname(script)
+        h.check(os.path.isabs(script) and script.startswith(str(h.home)), "launcher is installed for the user", script)
+        for f in ("council-launcher.py", "council-startup-dialog.py"):
+            path = os.path.join(folder, f)
+            h.check(os.path.isfile(path) and not os.stat(path).st_mode & (stat.S_IWGRP | stat.S_IWOTH), "both programs are installed", path)
+            if os.path.isfile(path):
+                h.check(open(path, "rb").read() == (h.package / "scripts" / f).read_bytes(), "installed copy is this version", path)
+    return argv
+
+
+def keep_installed(h, before):
+    """The installed app, icon and menu entry may change. Everything else must be as it was."""
+    h.check(not {k for k, v in before.items() if h.snapshot().get(k) != v}, "user data unchanged by installing")
+    h.before = h.snapshot()
+
+
+@packaging
+def menu_entry_opens_council(new, b):
+    h = new(path_app=False, init=2, marker="missing")
+    argv = install(h)
+    keep_installed(h, h.before)
+    h.launch(argv=argv)
+    h.check(h.opened(b.open + 2) is not None, "Council opens")
+    return h.finish()
+
+
+@packaging
+def installing_again_over_the_old_entry(new, b):
+    """0.1.69's entry, then the new version twice: one entry, current, and it works."""
+    h = new(path_app=False, status="running")
+    old = h.home / ".local/share/applications/council.desktop"
+    before = h.before
+    old.write_text(f"[Desktop Entry]\nType=Application\nName=Council\nExec=distrobox enter claude -- {h.app}\n")
+    first = install(h)
+    h.check(install(h, "9.9.9") == first, "same entry each time")
+    keep_installed(h, before)
+    h.launch(argv=first)
+    h.check(h.opened(b.open) is not None and h.events("start")[0]["version"] == "9.9.9", "new version opens", h.events("start"))
+    return h.finish()

@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Run the start-up scenarios against one launcher. See README.md.
+
+  run.py --rev COMMIT            the launcher, install.sh and dialog as they are in that commit
+  run.py --launcher FILE         one launcher file
+  run.py --control old|reference the 0.1.69 menu entry, or the smallest launcher that passes
+
+Exit code 0: every scenario passed. 1: one failed. 2: not known (nothing to test, not a cloud container, or
+the fixture can't answer something the launcher asks)."""
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import fakehost
+import scenarios
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+CONTROLS = {"old": HERE / "controls/old_flow.py", "reference": HERE / "controls/reference.py"}
+
+
+def one(name, function, target, bounds, package=None, real_distrobox=None):
+    """Judge one scenario. An error in the scenario itself is never a pass."""
+    made, began = [], time.monotonic()
+
+    def new(**state):
+        made.append(fakehost.Host(target, real_distrobox=real_distrobox, **state))
+        made[-1].package = package
+        return made[-1]
+    error = None
+    try:
+        function(new, bounds)
+    except Exception as e:  # noqa: BLE001 - reported as not known
+        error = f"{type(e).__name__}: {e}"
+    finally:
+        h = made[0] if made else None
+        result = {"scenario": name, "seconds": round(time.monotonic() - began, 1), "failed": [list(p) for p in h.problems] if h else [],
+                  "notes": h.notes if h else [], "gaps": sorted(set(h.gaps)) if h else [], "error": error}
+        if h and result["failed"]:
+            result["calls"] = [" ".join([c["program"], *c["args"]])[:200] for c in h.calls()[-12:]]
+            result["output"] = "\n".join(p.out.read_text(errors="replace")[-600:] for p in h.procs if hasattr(p, "out"))[-1500:]
+        for m in made:
+            m.close()
+    result["verdict"] = "UNKNOWN" if error or result["gaps"] else "FAIL" if result["failed"] else "PASS"
+    return result
+
+
+def run(target, bounds, only=None, package=None, packaging=False, real_distrobox=None, jobs=6, tell=lambda r: None):
+    chosen = {**scenarios.ALL, **(scenarios.PACKAGING if packaging else {})}
+    if only:
+        chosen = {n: f for n, f in chosen.items() if n in only}
+    fakehost.app_binary()
+    # Those that count processes or megabytes go alone, so that the machine's load doesn't decide them.
+    alone = [n for n in chosen if n in ("many_workers_and_helpers", "logs_rotate")]
+    results = {}
+
+    def judge(name):
+        results[name] = one(name, chosen[name], target, bounds, package, real_distrobox)
+        tell(results[name])
+    with ThreadPoolExecutor(jobs) as pool:
+        list(pool.map(judge, [n for n in chosen if n not in alone]))
+    for name in alone:
+        judge(name)
+    return [results[n] for n in chosen]
+
+
+def git(*args):
+    return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True)
+
+
+def checkout(rev, folder):
+    """The packaged files as they are in one commit: (commit, tree, folder)."""
+    commit = git("rev-parse", "--verify", f"{rev}^{{commit}}").stdout.decode().strip()
+    (folder / "scripts").mkdir()
+    for path in git("ls-tree", "--name-only", commit, "scripts/").stdout.decode().split():
+        if Path(path).name == "install.sh" or Path(path).name.startswith("council-") and path.endswith(".py"):
+            (folder / path).write_bytes(git("show", f"{commit}:{path}").stdout)
+    return commit, git("rev-parse", f"{commit}^{{tree}}").stdout.decode().strip()
+
+
+def say(r):
+    words = "; ".join([*r["notes"], *(f"{n}: {d}" if d else n for n, d in r["failed"]), *(f"not modelled: {g}" for g in r["gaps"]), *([r["error"]] if r["error"] else [])])
+    print(f"{r['verdict']:7} {r['scenario']} ({r['seconds']} s) {words[:700]}", flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    what = p.add_mutually_exclusive_group(required=True)
+    what.add_argument("--rev")
+    what.add_argument("--launcher", type=Path)
+    what.add_argument("--control", choices=CONTROLS)
+    p.add_argument("--open", type=float, default=30, help="seconds until Council must be open")
+    p.add_argument("--fail", type=float, default=120, help="seconds until the user must be told")
+    p.add_argument("--only", nargs="+", choices=[*scenarios.ALL, *scenarios.PACKAGING])
+    p.add_argument("--packaging", action="store_true", help="fail when install.sh doesn't install the launcher yet")
+    p.add_argument("--real-distrobox", type=Path, help="folder with a distribution's own distrobox scripts")
+    p.add_argument("--json", type=Path)
+    p.add_argument("--jobs", type=int, default=6)
+    a = p.parse_args()
+    if not fakehost.cloud():
+        sys.exit(print("Only in a cloud container, never on the user's computers.", file=sys.stderr) or 2)
+    with tempfile.TemporaryDirectory(prefix="council-startup-package-") as folder:
+        package, about, integrated = None, str(a.launcher or a.control), False
+        target = a.launcher or CONTROLS.get(a.control)
+        if a.rev:
+            package = Path(folder)
+            commit, tree = checkout(a.rev, package)
+            about = f"commit {commit}, tree {tree}"
+            target = package / "scripts/council-launcher.py"
+            script = package / "scripts/install.sh"
+            integrated = script.is_file() and "council-launcher.py" in script.read_text()
+        if not target.is_file():
+            sys.exit(print(f"No scripts/council-launcher.py in {about}: nothing to test.", file=sys.stderr) or 2)
+        print(f"Testing {about}", flush=True)
+        results = run(target, SimpleNamespace(open=a.open, fail=a.fail), a.only, package, bool(package) and (integrated or a.packaging),
+                      a.real_distrobox, a.jobs, say)
+    counts = {v: sum(r["verdict"] == v for r in results) for v in ("PASS", "FAIL", "UNKNOWN")}
+    print(", ".join(f"{n} {v}" for v, n in counts.items()))
+    if not integrated and not a.packaging:
+        print("Packaging NOT TESTED: install.sh doesn't install the launcher here.")
+    if a.json:
+        a.json.write_text(json.dumps({"about": about, "open": a.open, "fail": a.fail, "counts": counts, "packaging": integrated, "results": results}, indent=1) + "\n")
+    return 1 if counts["FAIL"] else 2 if counts["UNKNOWN"] or not results else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

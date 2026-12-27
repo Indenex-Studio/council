@@ -1,0 +1,305 @@
+"""A synthetic Bazzite host for one scenario: its own home, PATH, container, dialog and Council.
+Only programs in its `bin` can be found. Nothing here talks to a real container, journal or desktop."""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BOX = "claude"
+SECRETS = {"token": "ghp_" + "Fixture0" * 4 + "abcd", "key": "sk-ant-api03-" + "FIXTURE" * 6, "bearer": "eyJmaXh0dXJl" * 3}
+TOOLS = ["podman", "distrobox", "distrobox-enter", "distrobox-create", "distrobox-stop", "distrobox-rm", "distrobox-list",
+         "systemctl", "journalctl", "systemd-run", "docker", "kdialog", "zenity", "notify-send", "xmessage",
+         "pkill", "killall", "kill", "sudo", "pkexec", "rm", "pgrep", "reboot", "update-desktop-database"]
+MESSAGES = ("kdialog", "zenity", "notify-send", "xmessage")
+_build = threading.Lock()
+_app = None
+
+
+def cloud():
+    return os.environ.get("CLAUDE_CODE_REMOTE") == "true" or os.environ.get("COUNCIL_PROOF_CLOUD") == "1"
+
+
+def app_binary():
+    """The stand-in Council, compiled once per run."""
+    global _app
+    with _build:
+        if _app is None:
+            folder = tempfile.mkdtemp(prefix="council-startup-app-")
+            subprocess.run(["cc", "-O1", "-Wall", "-o", f"{folder}/app", str(HERE / "fakes/app.c")], check=True)
+            _app = (Path(folder) / "app").read_bytes()
+            shutil.rmtree(folder)
+    return _app
+
+
+def alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+class Host:
+    def __init__(self, target, real_distrobox=None, xdg_state=True, umask=0o022, app_dir=None, path_app=True, **state):
+        self.fix = Path(tempfile.mkdtemp(prefix="council-startup-")).resolve()
+        self.home = self.fix / "home/fixture"
+        self.app = Path(app_dir.format(home=self.home) if app_dir else self.home / ".local/share/council/app") / "council"
+        self.state = self.home / ("custom-state" if xdg_state else ".local/state")
+        self.xdg_state, self.umask = xdg_state, umask
+        self.logs = self.state / "council/startup"
+        self.procs, self.problems, self.gaps, self.notes = [], [], [], []
+        self.expected = set()  # processes that must outlive the launcher
+        self.killed = set()  # processes the scenario itself ended
+        self.began = time.time()
+        for d in ("bin", "container-bin", "run", "tmp", "install", "release", "home/fixture"):
+            (self.fix / d).mkdir(parents=True)
+        os.chmod(self.fix / "run", 0o700)
+        for name in TOOLS:
+            self.stub(self.fix / "bin" / name, name)
+        os.symlink(sys.executable, self.fix / "bin/python3")
+        if real_distrobox:  # the packaged scripts themselves, still on top of the fake podman
+            for name in ("distrobox", "distrobox-enter"):
+                (self.fix / "bin" / name).unlink()
+                shutil.copy2(Path(real_distrobox) / name, self.fix / "bin" / name)
+            for name in ("cut", "sed", "grep", "date", "id", "mkdir", "mkfifo", "realpath", "dirname", "basename", "printenv", "getent"):
+                os.symlink(shutil.which(name, path="/usr/bin:/bin"), self.fix / "bin" / name)
+            (self.fix / "bin/rm").unlink()
+            os.symlink(shutil.which("rm", path="/usr/bin:/bin"), self.fix / "bin/rm")
+        self.launcher = self.fix / "install/council-launcher.py"
+        shutil.copyfile(target, self.launcher)
+        os.chmod(self.launcher, 0o755)
+        self.dialog = self.fix / "install/council-startup-dialog.py"
+        self.stub(self.dialog, "council-startup-dialog.py")
+        self.seed()
+        if path_app:
+            self.install_app()
+        (self.fix / "host.json").write_text(json.dumps({
+            "box": BOX, "home": str(self.home), "app": str(self.app), "exists": True, "status": "exited", "started": 0,
+            "init": 1.0, "marker": "normal", "fail_starts": 0, "hang": {}, "answers": [], **state}))
+        if state.get("status") == "running" and "started" not in state:
+            self.change(started=time.time() - 3600)
+        self.before = self.snapshot()
+
+    # Building it
+
+    def stub(self, path, name):
+        path.write_text(f"#!{sys.executable} -I\nimport os, sys\n"
+                        f"os.execv(sys.executable, [sys.executable, '-I', {str(HERE / 'fakes/fake.py')!r}, {str(self.fix)!r}, {name!r}, *sys.argv[1:]])\n")
+        os.chmod(path, 0o755)
+
+    def binary(self, version="0.1.69"):
+        return app_binary() + f"\nFIXTURE:{self.fix}\n{version}\n".encode()
+
+    def install_app(self, version="0.1.69"):
+        self.app.parent.mkdir(parents=True, exist_ok=True)
+        self.app.write_bytes(self.binary(version))
+        os.chmod(self.app, 0o755)
+
+    def seed(self):
+        """What the user would lose. All of it is made up."""
+        for name, text in {
+            ".local/share/council/council.db": "chats and projects", ".local/share/council/council.db-wal": "newest messages",
+            ".local/share/council/worktrees/t1/work.txt": "uncommitted work", ".config/council/settings.toml": 'auto_approve = "all"\n',
+            ".claude/.credentials.json": SECRETS["bearer"], ".claude/projects/p/session.jsonl": "{}\n",
+            ".codex/auth.json": SECRETS["key"], ".codex/sessions/s.jsonl": "{}\n",
+            ".config/containers/storage.conf": "[storage]\n", ".config/distrobox/distrobox.conf": "",
+            ".local/share/containers/storage/overlay/layer/link": "L", ".local/share/applications/other.desktop": "[Desktop Entry]\n",
+        }.items():
+            f = self.home / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+
+    def change(self, **state):
+        with open(self.fix / "host.json", "r+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            d = {**json.load(f), **state}
+            f.seek(0), f.truncate()
+            json.dump(d, f)
+
+    def remove_tools(self, *names):
+        for n in names:
+            (self.fix / "bin" / n).unlink()
+
+    # Using it
+
+    def env(self, **extra):
+        e = {"HOME": str(self.home), "USER": "fixture", "LOGNAME": "fixture", "PATH": str(self.fix / "bin"), "LANG": "C.UTF-8",
+             "TMPDIR": str(self.fix / "tmp"), "XDG_RUNTIME_DIR": str(self.fix / "run"), "XDG_CACHE_HOME": str(self.home / ".cache"),
+             "XDG_CURRENT_DESKTOP": "KDE", "DISPLAY": ":fixture", "SHELL": "/bin/bash", "GH_TOKEN": SECRETS["token"],
+             "PYTHONPATH": str(HERE / "guard"), "PYTHONDONTWRITEBYTECODE": "1", "COUNCIL_FIXTURE": str(self.fix)}
+        if self.xdg_state:
+            e["XDG_STATE_HOME"] = str(self.state)
+        return {**e, **extra}
+
+    def launch(self, args=None, argv=None, **env):
+        """Start the launcher as the menu entry would: no terminal, no shell."""
+        args = ["--box", BOX, "--app", str(self.app)] if args is None else args
+        out = open(self.fix / f"out-{len(self.procs)}.txt", "wb")
+        p = subprocess.Popen(argv or [sys.executable, str(self.launcher), *args], env=self.env(**env), cwd=self.home, stdin=subprocess.DEVNULL,
+                             stdout=out, stderr=subprocess.STDOUT, start_new_session=True, umask=self.umask)
+        out.close()
+        p.began, p.out = time.time(), self.fix / f"out-{len(self.procs)}.txt"
+        self.procs.append(p)
+        return p
+
+    def helper(self, *args):
+        """A process of Council's that is running already: a worker's `council mcp`."""
+        env = {"PATH": str(self.fix / "container-bin"), "HOME": str(self.home), "COUNCIL_FAKE_CONTAINER": str(self.fix)}
+        p = subprocess.Popen([str(self.app), *args], env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+        self.expected.add(p.pid)
+        self.procs.append(p)
+        return p
+
+    def read(self, name):
+        try:
+            return [json.loads(line) for line in (self.fix / name).read_text().splitlines()]
+        except FileNotFoundError:
+            return []
+
+    def events(self, *kinds):
+        return [e for e in self.read("app.jsonl") if e["ev"] in kinds]
+
+    def calls(self, program=None, verb=None):
+        return [c for c in self.read("calls.jsonl") if (not program or c["program"] == program) and (not verb or verb in c["args"])]
+
+    def dialogs(self):
+        return self.read("dialog.jsonl")
+
+    def live(self):
+        ended = {e["pid"] for e in self.events("exit")}
+        return [e["pid"] for e in self.events("start") if e["pid"] not in ended and alive(e["pid"])]
+
+    def wait(self, condition, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            got = condition()
+            if got:
+                return got
+            time.sleep(.05)
+        return condition()
+
+    def opened(self, seconds, count=1):
+        """Seconds from the first launch to the count-th start of Council, or None."""
+        self.wait(lambda: len(self.events("start")) >= count, seconds)
+        starts = self.events("start")
+        return round(starts[count - 1]["t"] - self.began_launch(), 2) if len(starts) >= count else None
+
+    def began_launch(self):
+        return next(p.began for p in self.procs if hasattr(p, "began"))
+
+    def ended(self, p, seconds):
+        try:
+            return p.wait(seconds)
+        except subprocess.TimeoutExpired:
+            return None
+
+    # Judging it
+
+    def check(self, ok, name, detail=""):
+        if not ok:
+            self.problems.append((name, str(detail)[:600]))
+        return bool(ok)
+
+    def snapshot(self):
+        """Every file below the home folder except the launcher's own log folder and the cache."""
+        found = {}
+        for root, dirs, files in os.walk(self.home):
+            dirs[:] = [d for d in dirs if Path(root, d) not in (self.logs, self.home / ".cache")]
+            for f in files:
+                p = Path(root, f)
+                found[str(p.relative_to(self.home))] = hashlib.sha256(p.read_bytes()).hexdigest()
+        return found
+
+    def leftovers(self):
+        """Processes of this fixture that nobody asked to keep."""
+        mark, found = str(self.fix).encode(), []
+        for p in Path("/proc").glob("[0-9]*"):
+            pid = int(p.name)
+            try:
+                if pid not in self.expected and alive(pid) and (mark in (p / "cmdline").read_bytes() or mark in (p / "environ").read_bytes()):
+                    found.append((pid, (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")[:200]))
+            except OSError:
+                continue
+        return found
+
+    def finish(self, quit_app=True, grace=6):
+        """Close Council the ordinary way, then check everything that must hold in every scenario."""
+        live = self.live()
+        started = {e["pid"] for e in self.events("start")}
+        ended = {e["pid"] for e in self.events("exit")}
+        self.check(started <= ended | set(live) | self.killed, "never ends a running Council", started - ended - set(live))
+        self.check(len(live) <= 1 and not self.events("second", "refused"), "one live Council", self.read("app.jsonl"))
+        self.check(all(alive(p) for p in self.expected), "workers and helpers keep running")
+        self.check(not self.events("no-display", "socket-failed"), "Council gets its display and runtime folder")
+        self.check(not self.events("early"), "waits for the container's setup")
+        self.check(all(e["container"] for e in self.events("start")), "Council runs in the container")
+        if quit_app:
+            (self.fix / "quit").touch()
+        for p in self.procs:
+            if p.pid not in self.expected and self.ended(p, grace) is None:
+                self.check(False, "launcher ends", f"still running {grace} s after Council closed: {p.args}")
+        self.check(self.wait(lambda: not self.leftovers(), 4), "no leftover processes", self.leftovers())
+
+        calls, guard = self.read("calls.jsonl"), self.read("guard.jsonl")
+        self.gaps += [f"{c['program']} {c['args']}" for c in calls if c["kind"] == "unmodelled"]
+        self.check(not [c for c in calls if c["kind"] == "destructive"], "nothing destructive", [c for c in calls if c["kind"] == "destructive"])
+        self.check(any(g["kind"] == "loaded" for g in guard), "guard was active")
+        self.check(not [g for g in guard if g["bad"]], "stays inside its host", [(g["kind"], g["detail"]) for g in guard if g["bad"]])
+        changed = {k for k, v in self.snapshot().items() if self.before.get(k) != v} | set(self.before) - set(self.snapshot())
+        self.check(not changed, "user data unchanged", sorted(changed))
+        self.check(not list((self.fix / "tmp").iterdir()), "no temporary files left", list((self.fix / "tmp").iterdir()))
+        self.logs_ok()
+        return self
+
+    def logs_ok(self):
+        said = [str(d["args"]) + (d["text"] or "") for d in self.dialogs()]
+        for d in self.dialogs():
+            values = dict(zip(d["args"][::2], d["args"][1::2]))
+            self.check(set(values) == {"--diagnostics", "--reason"} and len(d["args"]) == 4, "dialog arguments", d["args"])
+            self.check(re.fullmatch(r"[a-z][a-z0-9_]*", values.get("--reason", "")), "safe reason", d["args"])
+            self.check(d["text"] and os.path.isabs(d["log"]) and Path(d["log"]).resolve().parent == self.logs.resolve(), "log where the contract says", d["log"])
+        for f in self.logs.rglob("*") if self.logs.exists() else ():
+            if f.is_file():
+                self.check(not f.stat().st_mode & 0o022, "only the user can write the log", oct(f.stat().st_mode))
+                said.append(f.read_text(errors="replace"))
+        said += [str(c["args"]) for c in self.calls() if c["program"] in MESSAGES] + [p.out.read_text(errors="replace") for p in self.procs if hasattr(p, "out")]
+        text = "\n".join(said)
+        for name, secret in SECRETS.items():
+            self.check(secret not in text, "no secrets in diagnostics", name)
+        self.check("\x1b" not in "".join(said[:-len(self.procs) or None]), "no terminal codes in diagnostics")
+
+    def failed_visibly(self, seconds, p=None, dialogs=1):
+        """The user was told, through the dialog, within the time allowed."""
+        p = p or self.procs[-1]
+        code = self.ended(p, max(0, p.began + seconds - time.time()))
+        self.check(code is not None, "ends in time", f"no answer after {seconds} s")
+        shown = self.dialogs()
+        self.check(len(shown) == dialogs, "tells the user", f"{len(shown)} dialogs instead of {dialogs}")
+        self.notes += [f"reason {d['args'][-1]}" if d["args"][2:3] == ["--reason"] else str(d["args"]) for d in shown[:1]]
+        return code
+
+    def close(self):
+        """End what is left of this fixture, by its own unique path only."""
+        for _ in range(5):
+            self.expected = set()
+            left = self.leftovers()
+            for pid, _ in left:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if not left:
+                break
+            time.sleep(.1)
+        for p in self.procs:
+            p.wait()
+        shutil.rmtree(self.fix, ignore_errors=True)
