@@ -2,6 +2,7 @@
 //! file, earlier findings, and what applies to any change.
 
 use super::decisions::Note;
+use super::proof::Required;
 use serde::{Deserialize, Serialize};
 
 /// More requirements than this are grouped, never dropped.
@@ -19,6 +20,8 @@ pub enum Kind {
     /// A finding of an earlier review of this job.
     Earlier,
     Standing,
+    /// A build or test the project asks for.
+    Run,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,6 +58,13 @@ pub struct Spec {
     /// None while Council couldn't read them from GitHub.
     pub files: Option<Vec<String>>,
     pub tree: Option<String>,
+    /// The builds and tests the user's instructions and the repository's rules name. None while
+    /// Council couldn't read the rules.
+    #[serde(default)]
+    pub commands: Option<Vec<Required>>,
+    /// The worker's acceptance criteria as shown, each numbered.
+    #[serde(default)]
+    pub acceptance: String,
     /// Numbers Council gave to findings of this job.
     #[serde(default)]
     pub known_findings: Vec<i64>,
@@ -65,12 +75,20 @@ impl Spec {
     pub fn check(&self, id: &str) -> Option<Kind> {
         let files = self.files.as_deref().unwrap_or_default();
         self.checks.iter().find(|c| c.id == id).map(|c| c.kind).or_else(|| file_ids(files).iter().any(|f| f == id).then_some(Kind::File))
+            .or_else(|| self.required(id).map(|_| Kind::Run))
     }
 
 
+    /// The command behind a `run:` item.
+    pub fn required(&self, id: &str) -> Option<&Required> {
+        let command = id.strip_prefix("run:")?;
+        self.commands.as_ref()?.iter().find(|r| r.command == command)
+    }
+
     /// Every id a report has to answer.
     pub fn ids(&self, files: &[String]) -> Vec<String> {
-        self.checks.iter().map(|c| c.id.clone()).chain(file_ids(files)).collect()
+        let runs = self.commands.iter().flatten().map(|r| format!("run:{}", r.command));
+        self.checks.iter().map(|c| c.id.clone()).chain(file_ids(files)).chain(runs).collect()
     }
 
     /// What replaced this decision, if it was replaced.
@@ -104,6 +122,16 @@ pub fn file_ids(files: &[String]) -> Vec<String> {
     ids.sort();
     ids.dedup();
     ids
+}
+
+/// The acceptance criteria saved with the worker's task, a text or a list of them, as `ACC-n`.
+pub fn acceptance(saved: &serde_json::Value) -> Vec<Check> {
+    let all: Vec<&str> = match saved.as_array() {
+        Some(list) => list.iter().filter_map(|v| v.as_str()).collect(),
+        None => saved.as_str().into_iter().collect(),
+    };
+    all.into_iter().map(str::trim).filter(|a| !a.is_empty()).enumerate()
+        .map(|(i, a)| Check { id: format!("ACC-{}", i + 1), kind: Kind::Requirement, text: a.into() }).collect()
 }
 
 /// The assignment with `[REQ-n]` before each requirement, and those requirements. All of the text
@@ -150,12 +178,14 @@ fn sentences(line: &str) -> Vec<String> {
     let chars: Vec<(usize, char)> = line.char_indices().collect();
     let (mut out, mut start) = (vec![], 0);
     for w in chars.windows(3) {
-        let [(_, end), (at, gap), (_, next)] = [w[0], w[1], w[2]];
+        let [(_, end), (at, gap), (cut, next)] = [w[0], w[1], w[2]];
+        if !(matches!(end, '.' | '!' | '?') && gap == ' ' && next.is_uppercase()) {
+            continue;
+        }
         // "1. Keep" is a number, not a sentence.
-        let numbered = line[start..=at].trim().trim_end_matches('.').bytes().all(|b| b.is_ascii_digit());
-        if matches!(end, '.' | '!' | '?') && gap == ' ' && next.is_uppercase() && !numbered {
-            out.push(line[start..=at].to_string());
-            start = at + 1;
+        if !line[start..at].trim().trim_end_matches('.').bytes().all(|b| b.is_ascii_digit()) {
+            out.push(line[start..cut].to_string());
+            start = cut;
         }
     }
     out.push(line[start..].to_string());

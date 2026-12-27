@@ -33,7 +33,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "command": {"type":"string","maxLength":2000,"description":"e.g. \"cargo test --lib\""},
                 "dir": {"type":"string","maxLength":512,"description":"Folder inside the checkout to run in, e.g. \"src-tauri\". Default: the top."},
                 "commit": {"allOf":[sha, {"description": commit_note}]},
-                "fresh": {"type":"boolean","description":"Run again even if a passing result exists. Use only to recheck a suspected flaky pass."},
+                "fresh": {"type":"boolean","description":"Run again even if a passing result exists. Use only to recheck a suspected flaky pass, or as a reviewer: your proof needs runs of your own."},
                 "wait_seconds": {"type":"integer","minimum":0,"maximum":WAIT_MAX,"description":"How long to wait for the result in this call (default 420)."}
             }),
             if owner == Owner::Worker { &["command"] } else { &["command", "commit"] },

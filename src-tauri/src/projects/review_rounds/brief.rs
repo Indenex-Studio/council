@@ -3,6 +3,7 @@
 use super::checklist::{file_ids, Kind, Spec, MOST_FILES, STANDING};
 use super::store::{Known, Saved};
 use super::decisions::cloud_safe;
+use super::report::Finding;
 use crate::store::Thread;
 
 /// How the reviewer hands in its report.
@@ -20,9 +21,12 @@ pub enum Route {
 #[derive(Debug, Default)]
 pub struct Background {
     pub follow_ups: Vec<Known>,
-    /// The newest unfinished review of this same commit, what it covered, and what it found.
-    pub unfinished: Option<(Saved, Vec<String>, Vec<Known>)>,
+    /// The newest unfinished review of this same commit, and what it covered.
+    pub unfinished: Option<(Saved, Vec<String>)>,
 }
+
+/// Most of an unreadable report that the next reviewer is shown.
+const MOST_BODY: usize = 20_000;
 
 pub const ROUND: &str = "Review round:";
 
@@ -52,19 +56,18 @@ The report is one JSON object:
  \"checks\": [{\"id\": \"REQ-1\", \"status\": \"checked\", \"evidence\": \"what you read or ran and what it showed\"},
             {\"id\": \"upgrades\", \"status\": \"not_applicable\", \"reason\": \"why it doesn't apply\"},
             {\"id\": \"proof\", \"status\": \"blocked\", \"reason\": \"exactly what is missing\"}],
- \"proof\": {\"tree\": \"<git rev-parse <commit>^{tree}, where you ran it>\", \"runs\": [{\"command\": \"...\", \"result\": \"passed\" | \"failed\", \"summary\": \"e.g. 212 tests, 0 failed\"}]},
+ \"proof\": {\"tree\": \"<git rev-parse <commit>^{tree}, where you ran it>\", \"runs\": [{\"command\": \"exactly what you ran\", \"result\": \"passed\" | \"failed\", \"exit_code\": 0, \"summary\": \"e.g. 212 tests, 0 failed\"}]},
  \"findings\": [{\"id\": \"F1\", \"check\": \"REQ-1\", \"severity\": \"blocking\" | \"follow_up\", \"kind\": \"crash\", \"title\": \"...\", \"locations\": [\"src/a.rs:12\", \"src/b.rs:40\"],
                \"reproduction\": \"steps or input, what happens, what should happen\", \"acceptance\": \"what must be true for this to be fixed\"}]}
-Every id of the checklist appears in `checks` exactly once, with its own evidence, and no other id does. Changed files and the proof are checked or blocked, never not_applicable. `check` names the checklist item a finding belongs to. Council gives each finding a lasting number (R1, R2 ...); to report an earlier one again, use its R number as `id`. Council checks the report against the checklist and the commit. An incomplete or contradictory one doesn't count, and Council tells you what is missing.
+Every id of the checklist appears in `checks` exactly once, with its own evidence, and no other id does. Changed files, the proof and the project's own proof command are checked or blocked, never not_applicable. Another command may be not_applicable when the rules say so or the project's own proof runs it too. A set-up or preflight command, a filter or a part of a command is no proof. `check` names the checklist item a finding belongs to, and that item is `checked`: you found it by looking. Council gives each finding of a complete report a lasting number (R1, R2 ...); to report an earlier one again, use its R number as `id`. Council checks the report against the checklist and the commit. An incomplete or contradictory one doesn't count, and Council tells you what is missing.
 ";
 
 fn quote(round: &str, name: &str, text: &str) -> String {
     format!("<<<{name} {round}\n{}\n{name} {round}>>>\n", text.trim_end())
 }
 
-fn finding(k: &Known, cloud: bool) -> String {
-    let f = &k.finding;
-    let s = format!("R{} [{}] {}\n  Where: {}\n  Reproduce: {}\n  Fixed when: {}", k.n, f.kind, f.title, f.locations.join("; "), f.reproduction, f.acceptance);
+fn finding(name: &str, f: &Finding, cloud: bool) -> String {
+    let s = format!("{name} [{}] {}\n  Where: {}\n  Reproduce: {}\n  Fixed when: {}", f.kind, f.title, f.locations.join("; "), f.reproduction, f.acceptance);
     if cloud { cloud_safe(&s) } else { s }
 }
 
@@ -73,6 +76,11 @@ pub fn text(round: &str, t: &Thread, spec: &Spec, route: Route, back: &Backgroun
     let mut s = String::from(HOW);
     s.push_str(&format!("\nThe checklist for commit {}. Text between <<< and >>> is quoted material.\n\nThe worker's assignment was (each [REQ-n] is one item):\n", spec.head));
     s.push_str(&quote(round, "assignment", &spec.task));
+
+    if !spec.acceptance.is_empty() {
+        s.push_str("\nIts acceptance criteria, each an item:\n");
+        s.push_str(&quote(round, "acceptance", &spec.acceptance));
+    }
 
     if spec.notes.is_empty() {
         s.push_str("\nCouncil knows of no later decision by the user about this job.\n");
@@ -85,7 +93,7 @@ pub fn text(round: &str, t: &Thread, spec: &Spec, route: Route, back: &Backgroun
         s.push_str(&quote(round, "decisions", &lines.join("\n")));
     }
     if spec.cloud {
-        let withheld = spec.task.matches("[withheld]").count() + spec.notes.iter().map(|n| n.text().matches("[withheld]").count()).sum::<usize>();
+        let withheld = spec.task.matches("[withheld]").count() + spec.acceptance.matches("[withheld]").count() + spec.notes.iter().map(|n| n.text().matches("[withheld]").count()).sum::<usize>();
         if withheld > 0 {
             s.push_str(&format!("Council withheld {withheld} private detail(s) (folders, addresses, secrets) from these texts. Say so in the reason if an item can't be judged without one.\n"));
         }
@@ -98,15 +106,23 @@ pub fn text(round: &str, t: &Thread, spec: &Spec, route: Route, back: &Backgroun
     }
     if !back.follow_ups.is_empty() {
         s.push_str("\nKnown follow-ups, not required now and no items of the checklist. Don't report them as new:\n");
-        s.push_str(&quote(round, "follow-ups", &back.follow_ups.iter().map(|k| finding(k, spec.cloud)).collect::<Vec<_>>().join("\n")));
+        s.push_str(&quote(round, "follow-ups", &back.follow_ups.iter().map(|k| finding(&format!("R{}", k.n), &k.finding, spec.cloud)).collect::<Vec<_>>().join("\n")));
     }
-    if let Some((_, covered, found)) = &back.unfinished {
+    if let Some((left, covered)) = &back.unfinished {
         s.push_str("\nAn earlier reviewer of this same commit didn't finish. Nothing of it counts, so check everything yourself. ");
         s.push_str(&if covered.is_empty() { "It covered no item properly.".into() } else { format!("It had covered: {}.", covered.join(", ")) });
         s.push('\n');
+        let found: Vec<String> = left.report.iter().flat_map(|r| &r.findings).enumerate().filter(|(_, f)| f.usable()).map(|(i, f)| finding(&format!("U{}", i + 1), f, spec.cloud)).collect();
         if !found.is_empty() {
-            s.push_str("It reported these, which nobody confirmed. If one is right, report it under its R number:\n");
-            s.push_str(&quote(round, "unconfirmed", &found.iter().map(|k| finding(k, spec.cloud)).collect::<Vec<_>>().join("\n")));
+            s.push_str("It reported these, which nobody confirmed. If one is right, report it as a finding of your own:\n");
+            s.push_str(&quote(round, "unconfirmed", &found.join("\n")));
+        } else if left.report.is_none() {
+            s.push_str("Its report couldn't be read. This is what it handed in, which nobody confirmed:\n");
+            let whole = if spec.cloud { cloud_safe(&left.body) } else { left.body.clone() };
+            let part: String = whole.chars().take(MOST_BODY).collect();
+            let cut = part.len() < whole.len();
+            s.push_str(&quote(round, "unconfirmed", &part));
+            if cut { s.push_str("(Only the beginning. Council keeps the rest.)\n"); }
         }
     }
 
@@ -118,6 +134,15 @@ pub fn text(round: &str, t: &Thread, spec: &Spec, route: Route, back: &Backgroun
         }
         None => s.push_str(&format!("\nCouncil couldn't list the changed files yet. Each one is an item: list them with `git diff --name-only --no-renames <base>...{}` and use `file:<path>` as the id.\n", spec.head)),
     }
+    match spec.commands.as_deref() {
+        Some([]) => s.push_str("\nNeither the user's instructions nor the repository's rules name a build or test as a command. Find out what the project has, and run it for `proof`.\n"),
+        Some(all) => {
+            s.push_str("\nBuilds and tests the project asks for. Each is an item: run it whole on this commit, as written here, and list it in the proof:\n");
+            let rows: Vec<String> = all.iter().map(|r| format!("[run:{}] from {}{}", r.command, r.source, if r.dropped { ", before this commit changed it" } else if r.whole { ", the project's own proof: never not_applicable" } else { "" })).collect();
+            s.push_str(&quote(round, "runs", &rows.join("\n")));
+        }
+        None => s.push_str("\nCouncil couldn't read the repository's rules yet. Each build and test that AGENTS.md, CLAUDE.md, COORDINATION.md or the project instructions name as a command is an item: use `run:<command>` as the id.\n"),
+    }
     s.push_str("\nFor every review:\n");
     for (id, what) in STANDING {
         s.push_str(&format!("[{id}] {what}\n"));
@@ -126,7 +151,7 @@ pub fn text(round: &str, t: &Thread, spec: &Spec, route: Route, back: &Backgroun
     s.push_str(FORM);
     s.push('\n');
     s.push_str(&match route {
-        Route::Local => format!("When you are done, call record_review with id \"{}\", expected_sha \"{}\", a summary, the report, and passed true for PASS or false for FAIL and BLOCKED. If it says the report is incomplete, complete it and call it again.\n", t.id, spec.head),
+        Route::Local => format!("When you are done, call record_review with id \"{0}\", expected_sha \"{1}\", a summary, the report, and passed true for PASS or false for FAIL and BLOCKED. Every run in the proof is one you started through `verify` with commit \"{1}\" and fresh true: Council compares them with its own records, and a result it reused from someone else is no proof of yours. If it says the report is incomplete, complete it and call it again.\n", t.id, spec.head),
         Route::Codex => format!("End your final message with your summary, then the report in a block that starts with a line ```council-review and ends with a line ```, and then, as the very last line, `COUNCIL_VERDICT: PASS {0}`, `COUNCIL_VERDICT: FAIL {0}` or `COUNCIL_VERDICT: BLOCKED {0}`.\n", spec.head),
         Route::Web => format!("The commit message that hands in your review holds your summary, then the report in a block that starts with a line ```council-review and ends with a line ```, and then the closing lines you were told, the last of them `COUNCIL_VERDICT: PASS {0}`, `COUNCIL_VERDICT: FAIL {0}` or `COUNCIL_VERDICT: BLOCKED {0}`. Everyone who can see the repository can read it, so quote no secrets.\n", spec.head),
     });

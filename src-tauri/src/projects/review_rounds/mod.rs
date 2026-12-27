@@ -6,6 +6,7 @@
 mod brief;
 mod checklist;
 mod decisions;
+mod proof;
 mod report;
 mod store;
 #[cfg(test)]
@@ -58,6 +59,12 @@ pub(crate) async fn open_for(st: &AppState, t: &Thread, head: &str, route: Route
 async fn plan(st: &AppState, t: &Thread, head: &str, cloud: bool, reviewer: Option<&str>) -> Result<(Spec, brief::Background)> {
     let task = super::player_reports::without_report(&t.task);
     let (task, mut checks) = checklist::requirements(&if cloud { cloud_safe(&task) } else { task });
+    let mut acceptance = checklist::acceptance(&crate::orchestration::dispatch::facts(&st.store, &t.id)?["acceptance"]);
+    if cloud {
+        acceptance.iter_mut().for_each(|c| c.text = cloud_safe(&c.text));
+    }
+    let shown: Vec<String> = acceptance.iter().map(|c| format!("[{}] {}", c.id, c.text)).collect();
+    checks.extend(acceptance);
     // Another reviewer's findings on this same commit are not mentioned: reviews stay independent.
     // Only an unfinished one leaves its notes to whoever takes over.
     let reports = store::reports(&st.store, &t.id)?;
@@ -75,7 +82,7 @@ async fn plan(st: &AppState, t: &Thread, head: &str, cloud: bool, reviewer: Opti
         }
     }
     let lost = reports.iter().rev().find(|r| r.head == head && r.state == "incomplete" && !finished.contains(r.reviewer.as_str()) && Some(r.reviewer.as_str()) != reviewer);
-    let mut spec = Spec { head: head.into(), cloud, task, checks, ..Default::default() };
+    let mut spec = Spec { head: head.into(), cloud, task, checks, acceptance: shown.join("\n"), ..Default::default() };
     for (id, text) in checklist::STANDING {
         spec.checks.push(Check { id: id.into(), kind: Kind::Standing, text: text.into() });
     }
@@ -86,9 +93,7 @@ async fn plan(st: &AppState, t: &Thread, head: &str, cloud: bool, reviewer: Opti
     }
     if let Some(r) = lost {
         let covered = r.report.as_ref().map(|x| report::covered(&spec, x)).unwrap_or_default();
-        let found: Vec<_> = store::findings(&st.store, &t.id)?.into_iter().filter(|k| k.open && k.head == head && k.reviewer == r.reviewer).collect();
-        known.extend(found.iter().map(|k| k.n));
-        back.unfinished = Some((r.clone(), covered, found));
+        back.unfinished = Some((r.clone(), covered));
     }
     known.sort();
     known.dedup();
@@ -96,53 +101,96 @@ async fn plan(st: &AppState, t: &Thread, head: &str, cloud: bool, reviewer: Opti
     Ok((spec, back))
 }
 
-/// Read the commit's tree and its changed files, from the worker's folder or from GitHub. An error
-/// may be gone later.
+/// What Council itself reads about a commit.
+struct Facts {
+    tree: String,
+    files: BTreeSet<String>,
+    /// The repository's rules in this commit, and before the work began: file name and text.
+    rules: Vec<(String, String)>,
+    earlier: Vec<(String, String)>,
+}
+
+/// Read the commit's tree, its changed files and the repository's rules, from the worker's folder
+/// or from GitHub. An error may be gone later.
 async fn resolve(st: &AppState, t: &Thread, spec: &mut Spec) -> Result<()> {
-    if spec.files.is_some() && spec.tree.is_some() {
+    if spec.files.is_some() && spec.tree.is_some() && spec.commands.is_some() {
         return Ok(());
     }
     let head = spec.head.clone();
     ensure!(head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid commit");
     let base = t.base.as_deref().filter(|b| !b.is_empty() && !b.starts_with('-')).context("Missing base")?;
-    let (tree, files) = if t.cloud {
-        let repo = st.store.project(&t.project_id)?.github_repo.context("Missing cloud repository")?;
-        on_github(st, &repo, base, &head).await?
+    let project = st.store.project(&t.project_id)?;
+    let facts = if t.cloud {
+        let repo = project.github_repo.as_deref().context("Missing cloud repository")?;
+        on_github(st, repo, base, &head).await?
     } else {
         let wt = t.worktree_path.as_deref().context("Missing worker checkout")?;
         in_checkout(Path::new(wt), base, &head)?
     };
-    ensure!(tree.len() == 40 && tree.bytes().all(|b| b.is_ascii_hexdigit()), "Unexpected tree of {head}");
-    spec.tree = Some(tree);
-    spec.files = Some(files.into_iter().collect());
+    ensure!(facts.tree.len() == 40 && facts.tree.bytes().all(|b| b.is_ascii_hexdigit()), "Unexpected tree of {head}");
+    let settings = st.settings();
+    let own = [settings.worker_rules.as_str(), &settings.reviewer_rules, &project.instructions].join("\n\n");
+    let own = if spec.cloud { cloud_safe(&own) } else { own };
+    let mut all = proof::commands(&own, "the user's instructions");
+    for (name, text) in &facts.rules {
+        all.extend(proof::commands(text, name));
+    }
+    // A commit can't take a proof off the list by changing the rules: its reviewer has to say why.
+    for (name, text) in &facts.earlier {
+        all.extend(proof::commands(text, name).into_iter().map(|r| proof::Required { dropped: true, ..r }));
+    }
+    let mut seen = BTreeSet::new();
+    all.retain(|r| seen.insert(r.command.clone()));
+    spec.commands = Some(all);
+    spec.tree = Some(facts.tree);
+    spec.files = Some(facts.files.into_iter().collect());
     Ok(())
 }
 
-fn in_checkout(wt: &Path, base: &str, head: &str) -> Result<(String, BTreeSet<String>)> {
+fn in_checkout(wt: &Path, base: &str, head: &str) -> Result<Facts> {
     let tree = git::git(wt, &["rev-parse", "--verify", &format!("{head}^{{tree}}")])?.trim().to_string();
     let files = git::git(wt, &["diff", "--name-only", "--no-renames", "-z", &format!("{base}...{head}"), "--"])?;
-    Ok((tree, files.split('\0').filter(|f| !f.is_empty()).map(String::from).collect()))
+    let from = git::git(wt, &["merge-base", base, head])?.trim().to_string();
+    let rules = |commit: &str| -> Result<Vec<(String, String)>> {
+        let mut args = vec!["ls-tree", "--name-only", commit, "--"];
+        args.extend(proof::RULE_FILES);
+        git::git(wt, &args)?.lines().map(|f| Ok((f.to_string(), git::git(wt, &["show", &format!("{commit}:{f}")])?))).collect()
+    };
+    Ok(Facts { tree, files: files.split('\0').filter(|f| !f.is_empty()).map(String::from).collect(), rules: rules(head)?, earlier: rules(&from)? })
 }
 
-async fn on_github(st: &AppState, repo: &str, base: &str, head: &str) -> Result<(String, BTreeSet<String>)> {
+async fn on_github(st: &AppState, repo: &str, base: &str, head: &str) -> Result<Facts> {
     let read = |path: String, query: &'static str| async move { crate::github::gh(st, &["api", &path, "-q", query].map(String::from)).await };
     let tree = read(format!("repos/{repo}/git/commits/{head}"), ".tree.sha").await?.trim().to_string();
-    let compare = format!("repos/{repo}/compare/{base}...{head}");
-    let list = read(compare.clone(), ".files[] | .filename, (.previous_filename // empty)").await?;
-    let files: BTreeSet<String> = list.lines().filter(|l| !l.is_empty()).map(String::from).collect();
-    if files.len() < GITHUB_FILES {
-        return Ok((tree, files));
+    let list = read(format!("repos/{repo}/compare/{base}...{head}"), "\"base \" + .merge_base_commit.sha, (.files[] | .filename, (.previous_filename // empty))").await?;
+    let mut lines = list.lines().filter(|l| !l.is_empty());
+    let from = lines.next().and_then(|l| l.strip_prefix("base ")).context("GitHub named no common base")?.to_string();
+    let mut files: BTreeSet<String> = lines.map(String::from).collect();
+    if files.len() >= GITHUB_FILES {
+        // The comparison stops at 300 files, so compare the two trees instead.
+        let whole = |commit: String| async move {
+            let all = read(format!("repos/{repo}/git/trees/{commit}?recursive=1"), "(.truncated|tostring), (.tree[] | select(.type!=\"tree\") | \"\\(.mode) \\(.sha) \\(.path)\")").await?;
+            let mut lines = all.lines();
+            ensure!(lines.next() == Some("false"), "GitHub can't list every file of {commit}");
+            Ok::<BTreeSet<String>, anyhow::Error>(lines.map(String::from).collect())
+        };
+        let (old, new) = (whole(from.clone()).await?, whole(head.to_string()).await?);
+        files = old.symmetric_difference(&new).filter_map(|l| l.splitn(3, ' ').nth(2)).map(String::from).collect();
     }
-    // The comparison stops at 300 files, so compare the two trees instead.
-    let from = read(compare, ".merge_base_commit.sha").await?.trim().to_string();
-    let whole = |commit: String| async move {
-        let all = read(format!("repos/{repo}/git/trees/{commit}?recursive=1"), "(.truncated|tostring), (.tree[] | select(.type!=\"tree\") | \"\\(.mode) \\(.sha) \\(.path)\")").await?;
-        let mut lines = all.lines();
-        ensure!(lines.next() == Some("false"), "GitHub can't list every file of {commit}");
-        Ok::<BTreeSet<String>, anyhow::Error>(lines.map(String::from).collect())
+    let top = |commit: String| async move {
+        let all = read(format!("repos/{repo}/git/trees/{commit}"), ".tree[] | select(.type==\"blob\") | \"\\(.sha) \\(.path)\"").await?;
+        Ok::<Vec<(String, String)>, anyhow::Error>(all.lines().filter_map(|l| l.split_once(' ')).filter(|(_, p)| proof::RULE_FILES.contains(p)).map(|(s, p)| (s.to_string(), p.to_string())).collect())
     };
-    let (old, new) = (whole(from).await?, whole(head.to_string()).await?);
-    Ok((tree, old.symmetric_difference(&new).filter_map(|l| l.splitn(3, ' ').nth(2)).map(String::from).collect()))
+    let (new, old) = (top(head.to_string()).await?, top(from).await?);
+    let mut texts: std::collections::BTreeMap<String, String> = Default::default();
+    for (blob, _) in new.iter().chain(&old) {
+        if !texts.contains_key(blob) {
+            let args = ["api", &format!("repos/{repo}/git/blobs/{blob}"), "-H", "Accept: application/vnd.github.raw+json"].map(String::from);
+            texts.insert(blob.clone(), crate::github::gh(st, &args).await?);
+        }
+    }
+    let with = |list: Vec<(String, String)>| list.into_iter().map(|(blob, path)| (path, texts[&blob].clone())).collect();
+    Ok(Facts { tree, files, rules: with(new), earlier: with(old) })
 }
 
 /// What a reviewer handed in.
@@ -201,13 +249,19 @@ impl std::fmt::Display for Incomplete {
 }
 impl std::error::Error for Incomplete {}
 
-/// Save what a reviewer handed in about `head`, the worker's current commit, and say whether it
-/// counts. None for a review that began before reports existed. An `Incomplete` error is the
-/// reviewer's to fix; any other error may be gone on the next try.
-pub(crate) async fn submit(st: &AppState, reviewer: &Thread, t: &Thread, head: &str, given: &Given<'_>) -> Result<Option<Accepted>> {
+/// A report that was looked at, and nothing saved of what it says yet.
+pub(crate) enum Checked {
+    /// From a review that began before reports existed.
+    Legacy,
+    Report { round: String, report: Option<Report>, problems: Vec<String> },
+}
+
+/// Compare what a reviewer handed in about `head` with that review's checklist. It takes a while and
+/// reads GitHub, so the caller makes sure afterwards that `head` is still the worker's commit, and
+/// only then calls `accept`. An error may be gone on the next try.
+pub(crate) async fn check(st: &AppState, reviewer: &Thread, t: &Thread, head: &str, given: &Given<'_>) -> Result<Checked> {
     if given.report.is_none() && store::legacy(&st.store, &reviewer.id, &t.id, head)? {
-        store::use_legacy(&st.store, &reviewer.id, &t.id, head)?;
-        return Ok(None);
+        return Ok(Checked::Legacy);
     }
     let cloud = reviewer.cloud;
     let token = brief::token(&reviewer.task);
@@ -229,8 +283,13 @@ pub(crate) async fn submit(st: &AppState, reviewer: &Thread, t: &Thread, head: &
     let notes = decisions::collect(&st.store, t, &st.settings().user_name, round.spec.cloud, Some(&round.spec.notes))?;
     let before: BTreeSet<String> = round.spec.checks.iter().map(|c| c.id.clone()).collect();
     round.spec.add_notes(notes);
-    for k in store::findings(&st.store, &t.id)?.iter().filter(|k| k.reviewer == reviewer.id && !round.spec.known_findings.contains(&k.n)).map(|k| k.n).collect::<Vec<_>>() {
-        round.spec.known_findings.push(k);
+    // The numbers its own complete reports were given.
+    for r in store::reports(&st.store, &t.id)?.iter().filter(|r| r.reviewer == reviewer.id && r.state == "complete") {
+        for n in store::numbers(&st.store, &r.id)? {
+            if !round.spec.known_findings.contains(&n) {
+                round.spec.known_findings.push(n);
+            }
+        }
     }
     store::save_spec(&st.store, &round)?;
     let spec = &round.spec;
@@ -253,18 +312,42 @@ pub(crate) async fn submit(st: &AppState, reviewer: &Thread, t: &Thread, head: &
             problems.push("PASS needs a proof you ran, and nothing may be built or tested where this review runs. If nothing must change, mark `proof` blocked and give BLOCKED.".into());
         }
         if let (false, Outcome::Pass, Some(tree)) = (cloud, given.outcome, &spec.tree) {
-            problems.extend(own_runs(st, &reviewer.id, tree));
+            problems.extend(unseen(st, &reviewer.id, tree, r));
         }
     }
-    let state = if problems.is_empty() { "complete" } else { "incomplete" };
+    Ok(Checked::Report { round: round.id, report, problems })
+}
+
+/// Save a checked report and say whether it counts. None for a review that began before reports
+/// existed. An `Incomplete` error is the reviewer's to fix.
+pub(crate) fn accept(st: &AppState, reviewer: &Thread, t: &Thread, head: &str, given: &Given<'_>, checked: Checked) -> Result<Option<Accepted>> {
+    let Checked::Report { round, report, problems } = checked else {
+        store::use_legacy(&st.store, &reviewer.id, &t.id, head)?;
+        return Ok(None);
+    };
+    let state = if problems.is_empty() && report.is_some() { "complete" } else { "incomplete" };
     let (id, numbers) = store::save(&st.store, &store::New {
-        round: Some(&round.id), reviewer: &reviewer.id, target: &t.id, head, state, verdict: report::word(given.outcome),
+        round: Some(&round), reviewer: &reviewer.id, target: &t.id, head, state, verdict: report::word(given.outcome),
         source: given.source, body: &given.body, report: report.as_ref(), problems: &problems,
     })?;
     match report {
         Some(r) if problems.is_empty() => Ok(Some(Accepted { text: shown(&id, &given.summary, &r, &numbers, head), follow_ups: r.findings.iter().filter(|f| !f.blocking()).count(), id })),
-        _ => Err(Incomplete { problems, cloud }.into()),
+        _ => Err(Incomplete { problems, cloud: reviewer.cloud }.into()),
     }
+}
+
+/// Keep a cloud reviewer's message that tries to hand in a review and has no verdict line Council
+/// can read. None when it isn't one. Otherwise what the reviewer has to put right.
+pub(crate) fn malformed(st: &AppState, reviewer: &Thread, target: &str, head: &str, text: &str, source: &str) -> Result<Option<Incomplete>> {
+    let Some((said, report, mut problems)) = report::attempt(text) else { return Ok(None) };
+    problems.insert(0, "The message doesn't end with a COUNCIL_VERDICT line that gives PASS, FAIL or BLOCKED and the full commit SHA.".into());
+    let report = report.and_then(|r| report::parse(&r).map_err(|e| problems.push(e)).ok());
+    let verdict = said.map(report::word).or(report.as_ref().map(|r| r.verdict.as_str())).unwrap_or_default().to_string();
+    store::save(&st.store, &store::New {
+        round: None, reviewer: &reviewer.id, target, head, state: "incomplete", verdict: &verdict,
+        source: Some(source), body: text, report: report.as_ref(), problems: &problems,
+    })?;
+    Ok(Some(Incomplete { problems, cloud: reviewer.cloud }))
 }
 
 /// Keep a report that came too late for the worker's current commit, or from a reviewer that may
@@ -280,27 +363,26 @@ pub(crate) fn keep_refused(st: &AppState, reviewer: &Thread, t: &Thread, head: &
     }
 }
 
-/// Local reviewers build through Council, so it knows how their runs of this tree ended.
-fn own_runs(st: &AppState, reviewer: &str, tree: &str) -> Vec<String> {
-    if !st.paths.data.join("verification/runs.sqlite").exists() {
-        return vec![];
-    }
-    let Ok(runs) = crate::verify::service(&st.paths.data).and_then(|s| s.runs_of(reviewer, tree)) else { return vec![] };
-    let mut last: std::collections::BTreeMap<(String, String), String> = Default::default();
-    for r in runs {
-        last.insert((r.command, r.dir), r.state);
-    }
-    last.into_iter().filter(|(_, state)| state == "failed").map(|((command, _), _)| format!("PASS contradicts your own last run of `{command}` on this commit, which failed.")).collect()
+/// Local reviewers build through Council, so it knows which runs of this tree they started and how
+/// those ended. A run it doesn't know of is no proof.
+fn unseen(st: &AppState, reviewer: &str, tree: &str, r: &Report) -> Vec<String> {
+    let runs = crate::verify::service(&st.paths.data).and_then(|s| s.runs_of(reviewer, tree)).unwrap_or_else(|e| {
+        eprintln!("council: the runs of a review can't be read: {e:#}");
+        vec![]
+    });
+    let seen: Vec<(String, String, bool)> = runs.into_iter().map(|r| (r.command, r.dir, r.state == "passed")).collect();
+    r.proof.runs.iter().filter(|x| x.passed() && !proof::backed(&x.command, &seen))
+        .map(|x| format!("Council has no passing run of `{}` on this commit that you started, or its last one failed. Call `verify` with this commit and fresh true.", x.command.trim())).collect()
 }
 
-fn shown(id: &str, summary: &str, r: &Report, numbers: &[Option<i64>], head: &str) -> String {
+fn shown(id: &str, summary: &str, r: &Report, numbers: &[i64], head: &str) -> String {
     let count = |s: &str| r.checks.iter().filter(|e| e.status == s).count();
     let mut out = summary.trim().to_string();
     out.push_str(&format!("\n\nCouncil checked the report: all {} items covered at {} ({} checked, {} not applicable, {} blocked).", r.checks.len(), &head[..8.min(head.len())], count("checked"), count("not_applicable"), count("blocked")));
     if !r.proof.runs.is_empty() {
         out.push_str(&format!(" Proof: {}.", r.proof.runs.iter().map(|x| format!("`{}` {} ({})", x.command.trim(), x.result, x.summary.trim())).collect::<Vec<_>>().join("; ")));
     }
-    let name = |i: usize| numbers.get(i).copied().flatten().map(|n| format!("R{n}")).unwrap_or_else(|| r.findings[i].id.clone());
+    let name = |i: usize| numbers.get(i).map(|n| format!("R{n}")).unwrap_or_else(|| r.findings[i].id.clone());
     for (heading, blocking) in [("Must change:", true), ("Follow-ups, not required now:", false)] {
         let rows: Vec<String> = r.findings.iter().enumerate().filter(|(_, f)| f.blocking() == blocking)
             .map(|(i, f)| format!("{} [{}] {}\n  Where: {}\n  Reproduce: {}\n  Fixed when: {}", name(i), f.kind, f.title.trim(), f.locations.join("; "), f.reproduction.trim(), f.acceptance.trim())).collect();

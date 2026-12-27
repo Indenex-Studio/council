@@ -36,6 +36,17 @@ CREATE TABLE review_reports(
     created_at INTEGER NOT NULL,
     UNIQUE(reviewer, source)
 );
+CREATE TABLE review_answers(
+    decision TEXT PRIMARY KEY REFERENCES decisions(id) ON DELETE CASCADE,
+    at INTEGER NOT NULL
+);
+CREATE TRIGGER review_answered AFTER UPDATE OF answer ON decisions
+WHEN OLD.answer IS NULL AND NEW.answer IS NOT NULL
+BEGIN
+    INSERT OR REPLACE INTO review_answers(decision, at) VALUES(NEW.id, CAST(round((julianday('now')-2440587.5)*86400000) AS INTEGER));
+END;
+INSERT INTO review_answers(decision, at)
+    SELECT d.id, min(k.created_at) FROM decisions d JOIN knowledge k ON k.dedupe='decision:'||d.id WHERE d.answer IS NOT NULL GROUP BY d.id;
 CREATE INDEX review_reports_target ON review_reports(target, head);
 CREATE TABLE review_findings(
     target TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -55,9 +66,9 @@ CREATE TABLE review_findings(
 );
 ";
 
-/// The first start with reports. Reviews that were under way then were briefed without one, so
-/// they finish by the rules they were started under: version 0, for one commit each. One that is
-/// at work now may have judged something else before; one that isn't has finished with its verdict.
+/// The first start with reports. Reviews that were under way then were briefed without one, so they
+/// finish by the rules they were started under: version 0, each for the one worker it was started
+/// on and one commit. A read-only worker that no saved record links to a review gets no exception.
 pub(crate) fn init(c: &Connection) -> Result<()> {
     let known: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_rounds')", [], |r| r.get(0))?;
     if known {
@@ -65,35 +76,89 @@ pub(crate) fn init(c: &Connection) -> Result<()> {
     }
     let tx = c.unchecked_transaction()?;
     tx.execute_batch(SCHEMA)?;
-    tx.execute(
-        "INSERT INTO review_rounds(id,reviewer,version,created_at)
-         SELECT 'legacy:'||id, id, 0, ?1 FROM threads
-         WHERE (kind='reviewer' OR (kind='worker' AND profile='read_only' AND status<>'done'))
-           AND (status IN ('starting','working','waiting_for_you') OR kind='worker' AND id NOT IN (SELECT json_extract(data,'$.by_thread') FROM thread_items
-                          WHERE kind='review' AND json_valid(data) AND json_extract(data,'$.by_thread') IS NOT NULL))",
-        [now_ms()],
-    )?;
+    under_way(&tx)?;
     tx.commit()?;
     Ok(())
 }
 
-/// Whether this review began before reports existed, and may still end without one: only for the
-/// first commit it judges, and only for one worker.
+fn under_way(tx: &Connection) -> Result<()> {
+    let now = now_ms();
+    let mut q = tx.prepare("SELECT id, project_id, status, kind, task FROM threads WHERE (kind='worker' AND profile='read_only' AND status<>'done') OR kind='reviewer'")?;
+    let reviewers = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let actions = tx.table_exists(None, "autopilot_actions")?;
+    for (id, project, status, kind, task) in reviewers {
+        let at_work = matches!(status.as_str(), "starting" | "working" | "waiting_for_you" | "queued");
+        // The worker, and the commit if it was fixed at the start.
+        let mut links: Vec<(String, Option<String>)> = vec![];
+        if actions {
+            let mut q = tx.prepare("SELECT thread_id, sha FROM autopilot_actions WHERE action LIKE 'review:%' AND detail=?1")?;
+            links = q.query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        }
+        if links.is_empty() {
+            let body: Option<String> = tx.query_row("SELECT body FROM orchestration_tasks WHERE id=?1", [&id], |r| r.get(0)).optional()?;
+            let of = body.and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok()).and_then(|v| v["review_of"].as_str().map(String::from));
+            if let Some(target) = of {
+                let head = if actions {
+                    tx.query_row("SELECT sha FROM autopilot_actions WHERE thread_id=?1 AND action='review-head' ORDER BY rowid DESC LIMIT 1", [&id], |r| r.get(0)).optional()?
+                } else { None };
+                links.push((target, head));
+            }
+        }
+        // The second seat, or a read-only worker the user started: only while it is at work, and
+        // only on a worker whose id it was given.
+        if links.is_empty() && at_work {
+            let mut q = tx.prepare("SELECT id FROM threads WHERE project_id=?1 AND id<>?2 AND kind='worker' AND profile<>'read_only' AND
+                (instr(?3, id)>0 OR EXISTS(SELECT 1 FROM thread_items i WHERE i.thread_id=?2 AND i.kind='user' AND instr(i.text, threads.id)>0))")?;
+            links = q.query_map(params![project, id, if kind == "worker" { task.as_str() } else { "" }], |r| Ok((r.get(0)?, None)))?.collect::<rusqlite::Result<_>>()?;
+        }
+        for (target, head) in links {
+            // It has given its verdict. One without a fixed commit that is at work may be on the next.
+            let answered: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND kind='review' AND json_valid(data) AND json_extract(data,'$.by_thread')=?2
+                    AND (?3 IS NULL OR json_extract(data,'$.expected_sha')=?3))",
+                params![target, id, head], |r| r.get(0))?
+                || (actions && tx.query_row("SELECT EXISTS(SELECT 1 FROM autopilot_actions WHERE thread_id=?1 AND action='blocked:'||?2)", params![target, id], |r| r.get(0))?);
+            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1)", [&target], |r| r.get(0))?;
+            if !exists || answered && (head.is_some() || !at_work) {
+                continue;
+            }
+            tx.execute("INSERT OR IGNORE INTO review_rounds(id,reviewer,target,head,version,created_at) VALUES('legacy:'||?1||':'||?2,?1,?2,?3,0,?4)", params![id, target, head, now])?;
+        }
+    }
+    Ok(())
+}
+
+/// The part of a query that finds this reviewer's exception, if it still has one: it ends when the
+/// reviewer is given a checklist.
+const LEGACY: &str = "l.reviewer=?1 AND l.version=0 AND NOT EXISTS(SELECT 1 FROM review_rounds v WHERE v.reviewer=?1 AND v.version>0)";
+
+/// Whether this review began before reports existed, and may still end without one: only on its own
+/// worker, and only for its commit. If that wasn't recorded, it is the first one it judges, as long
+/// as the worker wasn't given anything new since.
 pub fn legacy(store: &Store, reviewer: &str, target: &str, head: &str) -> Result<bool> {
     Ok(store.conn().query_row(
-        "SELECT EXISTS(SELECT 1 FROM review_rounds WHERE reviewer=?1 AND version=0 AND (head IS NULL OR (head=?3 AND target=?2)))",
+        &format!("SELECT EXISTS(SELECT 1 FROM review_rounds l WHERE {LEGACY} AND l.target=?2 AND (l.head=?3 OR (l.head IS NULL
+            AND NOT EXISTS(SELECT 1 FROM thread_items i WHERE i.thread_id=?2 AND i.kind='user' AND i.created_at>l.created_at))))"),
         params![reviewer, target, head], |r| r.get(0),
     )?)
 }
 
 /// Whether this reviewer may still finish without a report, whatever it judges.
 pub fn is_legacy(store: &Store, reviewer: &str) -> bool {
-    store.conn().query_row("SELECT EXISTS(SELECT 1 FROM review_rounds WHERE reviewer=?1 AND version=0) AND NOT EXISTS(SELECT 1 FROM review_rounds WHERE reviewer=?1 AND version>0)", [reviewer], |r| r.get(0)).unwrap_or(false)
+    store.conn().query_row(&format!("SELECT EXISTS(SELECT 1 FROM review_rounds l WHERE {LEGACY})"), [reviewer], |r| r.get(0)).unwrap_or(false)
 }
 
 pub fn use_legacy(store: &Store, reviewer: &str, target: &str, head: &str) -> Result<()> {
-    store.conn().execute("UPDATE review_rounds SET target=?2, head=?3 WHERE reviewer=?1 AND version=0 AND head IS NULL", params![reviewer, target, head])?;
+    store.conn().execute("UPDATE review_rounds SET head=?3 WHERE reviewer=?1 AND target=?2 AND version=0 AND head IS NULL", params![reviewer, target, head])?;
     Ok(())
+}
+
+/// When the user answered each question. A question's own time is when it was asked.
+pub fn answered(store: &Store) -> Result<std::collections::HashMap<String, i64>> {
+    let c = store.conn();
+    let mut q = c.prepare("SELECT decision, at FROM review_answers")?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 #[derive(Debug, Clone)]
@@ -145,9 +210,9 @@ pub struct New<'a> {
     pub problems: &'a [String],
 }
 
-/// Save a report and give each finding its `R` number, in one transaction. Returns the report's
-/// id and the numbers, in the order of the findings (None for one that says nothing).
-pub fn save(store: &Store, n: &New) -> Result<(String, Vec<Option<i64>>)> {
+/// Save a report. One that counts also gives each finding its `R` number, in the same transaction.
+/// Returns the report's id and those numbers, in the order of the findings.
+pub fn save(store: &Store, n: &New) -> Result<(String, Vec<i64>)> {
     let c = store.conn();
     let tx = c.unchecked_transaction()?;
     let now = now_ms();
@@ -159,78 +224,79 @@ pub fn save(store: &Store, n: &New) -> Result<(String, Vec<Option<i64>>)> {
     tx.execute(
         "INSERT INTO review_reports(id,round,reviewer,target,head,version,state,verdict,source,body,report,problems,created_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
-         ON CONFLICT(id) DO UPDATE SET state=excluded.state, problems=excluded.problems, report=excluded.report",
+         ON CONFLICT(id) DO UPDATE SET round=excluded.round, head=excluded.head, state=excluded.state, problems=excluded.problems, report=excluded.report",
         params![id, n.round, n.reviewer, n.target, n.head, super::report::VERSION, n.state, n.verdict, n.source, n.body,
             n.report.map(serde_json::to_string).transpose()?, serde_json::to_string(n.problems)?, now],
     )?;
     let mut numbers = vec![];
-    if let Some(r) = n.report.filter(|_| n.state != "refused") {
+    // Only a report that counts says anything about the job's findings. What another one saw stays in
+    // that report.
+    if let Some(r) = n.report.filter(|_| n.state == "complete") {
         for f in &r.findings {
-            numbers.push(if f.usable() { number(&tx, n, f, &id, now)? } else { None });
+            numbers.push(number(&tx, n, f, &id, now)?);
         }
-        if n.state == "complete" {
-            // An earlier finding that was looked at and not reported again is dealt with.
-            for e in r.checks.iter().filter(|e| e.status != "blocked") {
-                let Some(k) = super::report::r_number(&e.id) else { continue };
-                if !numbers.contains(&Some(k)) {
-                    tx.execute("UPDATE review_findings SET state='closed', updated_at=?3 WHERE target=?1 AND n=?2", params![n.target, k, now])?;
-                }
+        // An earlier finding that was looked at and not reported again is dealt with.
+        for e in r.checks.iter().filter(|e| e.status != "blocked") {
+            let Some(k) = super::report::r_number(&e.id) else { continue };
+            if !numbers.contains(&k) {
+                tx.execute("UPDATE review_findings SET state='closed', updated_at=?3 WHERE target=?1 AND n=?2", params![n.target, k, now])?;
             }
-            // What an unfinished report said about this commit, and this complete one doesn't.
-            let kept = serde_json::to_string(&numbers.iter().flatten().collect::<Vec<_>>())?;
-            tx.execute(
-                "UPDATE review_findings SET state='withdrawn', updated_at=?4
-                 WHERE target=?1 AND head=?2 AND severity='blocking' AND state='open' AND n NOT IN (SELECT value FROM json_each(?5))
-                   AND (reviewer=?3 OR NOT EXISTS(SELECT 1 FROM review_reports r WHERE r.target=?1 AND r.head=?2 AND r.reviewer=review_findings.reviewer AND r.state='complete'))",
-                params![n.target, n.head, n.reviewer, now, kept],
-            )?;
         }
+        // What this reviewer said about this commit before, and doesn't say any more.
+        let kept = serde_json::to_string(&numbers)?;
+        tx.execute(
+            "UPDATE review_findings SET state='withdrawn', updated_at=?4
+             WHERE target=?1 AND head=?2 AND reviewer=?3 AND state='open' AND n NOT IN (SELECT value FROM json_each(?5))",
+            params![n.target, n.head, n.reviewer, now, kept],
+        )?;
     }
     tx.commit()?;
     Ok((id, numbers))
 }
 
-fn number(tx: &Connection, n: &New, f: &Finding, report: &str, now: i64) -> Result<Option<i64>> {
+fn number(tx: &Connection, n: &New, f: &Finding, report: &str, now: i64) -> Result<i64> {
     let body = serde_json::to_string(f)?;
     let known: Option<i64> = match f.known() {
         Some(k) => tx.query_row("SELECT n FROM review_findings WHERE target=?1 AND n=?2", params![n.target, k], |r| r.get(0)).optional()?,
-        None => None,
-    };
-    let key = if f.id.trim().is_empty() || f.known().is_some() { f.title.trim().to_lowercase() } else { f.id.trim().to_string() };
-    let known = match known {
-        Some(k) => Some(k),
-        None => tx.query_row("SELECT n FROM review_findings WHERE target=?1 AND reviewer=?2 AND first_head=?3 AND key=?4", params![n.target, n.reviewer, n.head, key], |r| r.get(0)).optional()?,
+        None => tx.query_row("SELECT n FROM review_findings WHERE target=?1 AND reviewer=?2 AND first_head=?3 AND key=?4", params![n.target, n.reviewer, n.head, f.id.trim()], |r| r.get(0)).optional()?,
     };
     if let Some(k) = known {
         tx.execute("UPDATE review_findings SET head=?3, severity=?4, state='open', body=?5, report=?6, updated_at=?7 WHERE target=?1 AND n=?2",
             params![n.target, k, n.head, f.severity, body, report, now])?;
-        return Ok(Some(k));
+        return Ok(k);
     }
     let k: i64 = tx.query_row("SELECT COALESCE(MAX(n),0)+1 FROM review_findings WHERE target=?1", [n.target], |r| r.get(0))?;
     tx.execute(
         "INSERT INTO review_findings(target,n,reviewer,first_head,head,key,severity,body,report,created_at,updated_at) VALUES(?1,?2,?3,?4,?4,?5,?6,?7,?8,?9,?9)",
-        params![n.target, k, n.reviewer, n.head, key, f.severity, body, report, now],
+        params![n.target, k, n.reviewer, n.head, f.id.trim(), f.severity, body, report, now],
     )?;
-    Ok(Some(k))
+    Ok(k)
 }
 
 #[derive(Debug, Clone)]
 pub struct Known {
     pub n: i64,
-    pub reviewer: String,
     pub head: String,
     pub open: bool,
     pub finding: Finding,
 }
 
+/// The numbers of the findings that were last changed by this report.
+pub fn numbers(store: &Store, report: &str) -> Result<Vec<i64>> {
+    let c = store.conn();
+    let mut q = c.prepare("SELECT n FROM review_findings WHERE report=?1")?;
+    let rows = q.query_map([report], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Every finding of this job, by number.
 pub fn findings(store: &Store, target: &str) -> Result<Vec<Known>> {
     let c = store.conn();
-    let mut q = c.prepare("SELECT n, reviewer, head, state, body FROM review_findings WHERE target=?1 ORDER BY n")?;
-    let rows = q.query_map([target], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
+    let mut q = c.prepare("SELECT n, head, state, body FROM review_findings WHERE target=?1 ORDER BY n")?;
+    let rows = q.query_map([target], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
     rows.map(|r| {
-        let (n, reviewer, head, state, body) = r?;
-        Ok(Known { n, reviewer, head, open: state == "open", finding: serde_json::from_str(&body)? })
+        let (n, head, state, body) = r?;
+        Ok(Known { n, head, open: state == "open", finding: serde_json::from_str(&body)? })
     }).collect()
 }
 

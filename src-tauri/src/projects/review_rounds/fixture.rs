@@ -15,7 +15,27 @@ pub async fn round(st: &AppState, reviewer: &str, target: &str, head: &str) -> O
     resolve(st, &t, &mut round.spec).await.inspect_err(|e| eprintln!("no report for {head}: {e:#}")).ok()?;
     let notes = decisions::collect(&st.store, &t, &st.settings().user_name, round.spec.cloud, Some(&round.spec.notes)).unwrap();
     round.spec.add_notes(notes);
+    // What a reviewer on this computer ran through `verify`.
+    if !r.cloud {
+        for x in runs(&round.spec) {
+            seen(st, &r.id, round.spec.tree.as_deref().unwrap(), x["command"].as_str().unwrap(), "passed");
+        }
+    }
     Some(round)
+}
+
+/// Every build and test the project asks for, or the one a project without any is given.
+fn runs(spec: &Spec) -> Vec<Value> {
+    let mut all: Vec<&str> = spec.commands.iter().flatten().map(|r| r.command.as_str()).collect();
+    if all.is_empty() {
+        all.push("cargo test");
+    }
+    all.into_iter().map(|c| json!({"command": c, "result": "passed", "exit_code": 0, "summary": "12 tests"})).collect()
+}
+
+/// A run in Council's own records.
+pub fn seen(st: &AppState, thread: &str, tree: &str, command: &str, state: &str) {
+    crate::verify::service(&st.paths.data).unwrap().note_run(thread, tree, command, state);
 }
 
 /// A report that covers all of it. A failure carries one blocking finding named after `summary`.
@@ -29,7 +49,7 @@ pub fn report(spec: &Spec, word: &str, summary: &str) -> Value {
         json!([{"id": "F1", "check": "REQ-1", "severity": "blocking", "kind": "broken_feature", "title": summary, "locations": ["src/lib.rs:1"],
             "reproduction": "Call the function with an empty input", "acceptance": "The function returns an error for empty input"}])
     } else { json!([]) };
-    let proof = if word == "BLOCKED" { json!({}) } else { json!({"tree": spec.tree, "runs": [{"command": "cargo test", "result": "passed", "summary": "12 tests"}]}) };
+    let proof = if word == "BLOCKED" { json!({}) } else { json!({"tree": spec.tree, "runs": runs(spec)}) };
     json!({"version": 1, "commit": spec.head, "verdict": word, "checks": checks, "proof": proof, "findings": findings})
 }
 
@@ -61,10 +81,10 @@ pub async fn record(st: &Arc<AppState>, g: &Grant, args: &Value) -> Result<Strin
 }
 
 /// Make this a review that was under way when reports were introduced.
-pub fn legacy(store: &Store, reviewer: &str) {
+pub fn legacy(store: &Store, reviewer: &str, target: &str) {
     let c = store.conn();
     c.execute("DELETE FROM review_rounds WHERE reviewer=?1", [reviewer]).unwrap();
-    c.execute("INSERT INTO review_rounds(id,reviewer,version,created_at) VALUES('legacy:'||?1,?1,0,0)", [reviewer]).unwrap();
+    c.execute("INSERT INTO review_rounds(id,reviewer,target,version,created_at) VALUES('legacy:'||?1,?1,?2,0,?3)", rusqlite::params![reviewer, target, crate::store::now_ms()]).unwrap();
 }
 
 /// Every saved report on a worker: its state, its verdict and what was wrong with it.

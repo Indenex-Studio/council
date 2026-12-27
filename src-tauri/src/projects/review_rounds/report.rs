@@ -4,6 +4,7 @@
 //! in a fenced `council-review` block above its `COUNCIL_VERDICT` line.
 
 use super::checklist::{Kind, Spec};
+use super::proof::{runs, shows, Shows};
 use crate::projects::cloud::{Outcome, VERDICT_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,8 +58,16 @@ pub struct Run {
     /// passed or failed
     #[serde(default)]
     pub result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
     #[serde(default)]
     pub summary: String,
+}
+
+impl Run {
+    pub fn passed(&self) -> bool {
+        self.result == "passed" && self.exit_code == Some(0)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -155,6 +164,20 @@ pub fn split(text: &str) -> Message {
     out
 }
 
+/// A message that tries to hand in a review: the verdict it names anywhere, its report, and what is
+/// wrong with its form. None when it has neither.
+pub fn attempt(text: &str) -> Option<(Option<Outcome>, Option<String>, Vec<String>)> {
+    let named: Vec<&str> = text.lines().map(|l| l.trim().trim_matches(['`', '*', ' '])).filter(|l| l.starts_with(VERDICT_PREFIX)).collect();
+    if named.is_empty() && !text.lines().any(|l| l.trim().starts_with(FENCE)) {
+        return None;
+    }
+    let m = split(text);
+    let says = |w: &str| named.iter().any(|l| l[VERDICT_PREFIX.len()..].to_ascii_uppercase().split(|c: char| !c.is_ascii_alphabetic()).any(|x| x.starts_with(w)));
+    // The most careful reading, when it names several.
+    let said = if says("FAIL") { Some(Outcome::Fail) } else if says("BLOCKED") { Some(Outcome::Blocked) } else if says("PASS") { Some(Outcome::Pass) } else { None };
+    Some((said, m.report, m.problems))
+}
+
 pub fn parse(json: &str) -> Result<Report, String> {
     serde_json::from_str(json).map_err(|e| format!("The report can't be read as JSON of version {VERSION}: {e}."))
 }
@@ -214,7 +237,11 @@ pub fn problems(spec: &Spec, r: &Report, verdict: Outcome, sha: &str) -> Vec<Str
         return out;
     };
     coverage(spec, r, files, &mut out);
-    proof(r, tree, verdict, &mut out);
+    if spec.commands.is_none() {
+        out.push("Council couldn't read the repository's rules, so it can't tell which builds and tests the review needs.".into());
+        return out;
+    }
+    proof(spec, r, tree, verdict, &mut out);
     findings(spec, r, &mut out);
 
     let blocked = r.checks.iter().any(|e| e.status == "blocked");
@@ -306,7 +333,8 @@ fn coverage(spec: &Spec, r: &Report, files: &[String], out: &mut Vec<String>) {
     }
 }
 
-fn proof(r: &Report, tree: &str, verdict: Outcome, out: &mut Vec<String>) {
+fn proof(spec: &Spec, r: &Report, tree: &str, verdict: Outcome, out: &mut Vec<String>) {
+    required(spec, r, verdict, out);
     let entry = r.checks.iter().find(|e| e.id.trim() == "proof").map(|e| e.status.as_str());
     let runs = &r.proof.runs;
     if runs.is_empty() {
@@ -318,8 +346,13 @@ fn proof(r: &Report, tree: &str, verdict: Outcome, out: &mut Vec<String>) {
     if r.proof.tree != tree {
         out.push(format!("The proof names tree {:?}, which isn't the tree of this commit. Run the checks on exactly this commit and give what `git rev-parse <commit>^{{tree}}` prints there.", r.proof.tree));
     }
-    if runs.iter().any(|x| x.command.trim().is_empty() || !matches!(x.result.as_str(), "passed" | "failed") || x.summary.trim().is_empty()) {
-        out.push("Every run in the proof needs its command, a result (passed or failed) and a summary such as the number of tests.".into());
+    if runs.iter().any(|x| x.command.trim().is_empty() || !matches!((x.result.as_str(), x.exit_code), ("passed", Some(0)) | ("failed", Some(1..) | Some(..=-1))) || x.summary.trim().is_empty()) {
+        out.push("Every run in the proof needs its command, a result (passed or failed), the exit_code that goes with it (0 only for passed) and a summary such as the number of tests.".into());
+    }
+    let counted = |s: &str| s.split(|c: char| !c.is_ascii_digit()).any(|n| n.bytes().any(|b| b != b'0'));
+    let uncounted: Vec<String> = runs.iter().filter(|x| x.passed() && shows(&x.command) >= Shows::Tests && !counted(&x.summary)).map(|x| format!("`{}`", x.command.trim())).collect();
+    if !uncounted.is_empty() {
+        out.push(format!("How many tests passed in {}? A run that tested nothing proves nothing.", list(&uncounted)));
     }
     let failed: Vec<String> = runs.iter().filter(|x| x.result == "failed").map(|x| format!("`{}`", x.command.trim())).collect();
     if !failed.is_empty() && verdict == Outcome::Pass {
@@ -327,6 +360,33 @@ fn proof(r: &Report, tree: &str, verdict: Outcome, out: &mut Vec<String>) {
     }
     if !failed.is_empty() && verdict == Outcome::Blocked {
         out.push(format!("BLOCKED contradicts a failed run: {}. If the commit broke it, report the finding and give FAIL. If the environment couldn't run it, leave it out and mark `proof` blocked with what is missing.", list(&failed)));
+    }
+}
+
+/// Every build and test the project asks for was run whole, or says why it doesn't apply.
+fn required(spec: &Spec, r: &Report, verdict: Outcome, out: &mut Vec<String>) {
+    let (mut unrun, mut skipped) = (vec![], vec![]);
+    for need in spec.commands.iter().flatten() {
+        let id = format!("run:{}", need.command);
+        let done = |ok: bool| r.proof.runs.iter().any(|x| (!ok || x.passed()) && runs(&x.command, &need.command));
+        match r.checks.iter().find(|e| e.id.trim() == id).map(|e| e.status.as_str()) {
+            Some("checked") if !done(verdict == Outcome::Pass) => unrun.push(id),
+            Some("not_applicable") if need.whole && !need.dropped => skipped.push(id),
+            _ => {}
+        }
+    }
+    if !unrun.is_empty() {
+        out.push(format!("Marked checked, but the proof has no such run of the whole command: {}. A part of it, a filter or a preflight doesn't count.", list(&unrun)));
+    }
+    if !skipped.is_empty() {
+        out.push(format!("The project's own proof always applies: {}. Run it, or mark it blocked with what is missing.", list(&skipped)));
+    }
+    let named: Vec<&str> = spec.commands.iter().flatten().filter(|c| !c.dropped).map(|c| c.command.as_str()).collect();
+    if verdict == Outcome::Pass && !named.is_empty() && !named.iter().any(|c| r.proof.runs.iter().any(|x| x.passed() && runs(&x.command, c))) {
+        out.push("PASS needs at least one of the builds and tests the project names, run whole. If none can run here, mark `proof` blocked and give BLOCKED.".into());
+    }
+    if verdict == Outcome::Pass && !r.proof.runs.is_empty() && !r.proof.runs.iter().any(|x| x.passed() && shows(&x.command) > Shows::Nothing) {
+        out.push("PASS needs a build or test that really ran on this commit. Set-up and preflight commands prove nothing. If the project names none, the user can add one to its instructions; until then mark `proof` blocked.".into());
     }
 }
 
@@ -359,6 +419,12 @@ fn findings(spec: &Spec, r: &Report, out: &mut Vec<String>) {
             out.push(format!("{name} rests on {check}, which the user replaced with {newer}. Judge the commit by {newer}."));
         } else if spec.check(check).is_none() {
             out.push(format!("{name} names no item of the checklist in `check`."));
+        }
+        // What was found there was found by checking it.
+        for id in std::iter::once(check.to_string()).chain(f.known().map(|n| format!("R{n}"))) {
+            if let Some(status) = r.checks.iter().find(|e| e.id.trim() == id).map(|e| e.status.as_str()).filter(|s| matches!(*s, "not_applicable" | "blocked")) {
+                out.push(format!("{name} contradicts {id}, which is marked {status}. Mark {id} checked and say what you saw, or name the item the finding belongs to."));
+            }
         }
     }
 }

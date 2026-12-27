@@ -196,6 +196,17 @@ elif a[0]=='api':
     if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))
     # A commit's git tree, made up from its own id.
     elif '/git/commits/' in a[1]: print(a[1].split('/')[-1][::-1])
+    # The repository's AGENTS.md: "rules" in a commit, "rules-before" where the work began.
+    elif '/git/trees/' in a[1]:
+        name = 'rules-before' if a[1].endswith('b'*40) else 'rules'
+        print(name+' AGENTS.md' if (root/name).exists() else '')
+    elif '/git/blobs/' in a[1]: print((root/a[1].split('/')[-1]).read_text())
+    elif '/compare/' in a[1] and a[-1].startswith('"base "'):
+        print('base '+'b'*40+'\n'+((root/'files').read_text() if (root/'files').exists() else ''))
+        # A push that lands while a report is checked.
+        if (root/'head-during-check').exists():
+            (root/'head-during-check').replace(root/'head')
+            if (root/'branches').is_dir(): (root/'branches'/'codex+work').write_text((root/'head').read_text())
     # The files a branch changed, one per line in "files".
     elif '/compare/' in a[1] and a[-1].startswith('.files[]'):
         print((root/'files').read_text() if (root/'files').exists() else '')

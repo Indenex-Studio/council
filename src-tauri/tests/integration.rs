@@ -124,6 +124,7 @@ async fn coordinator_runs_workers_through_mcp() {
         projects::git::git(&repo, a).unwrap();
     }
     std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    std::fs::write(repo.join("test_a.py"), "import unittest\nclass A(unittest.TestCase):\n    def test_a(self): self.assertEqual(open('a.txt').read()[0], 'a')\n").unwrap();
     projects::git::git(&repo, &["add", "."]).unwrap();
     projects::git::git(&repo, &["commit", "-qm", "init"]).unwrap();
     let project = projects::create_project(
@@ -253,6 +254,10 @@ async fn coordinator_runs_workers_through_mcp() {
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("latest review failed") && out.contains("Missing tests"), "{out}");
     let args = review(&mut rv, &wt1, &reviewed, "PASS", "Looks good; tests pass.");
+    let (err, out) = rv.tool("record_review", args.clone());
+    assert!(err && out.contains("no passing run"), "a run Council never saw: {out}");
+    st.settings.write().unwrap().command_allowlist.push("python3 -m unittest".into());
+    prove(&mut rv, &reviewed);
     let (err, out) = rv.tool("record_review", args);
     assert!(!err, "{out}");
     let rev = st.store.items(&w1id, None).unwrap().into_iter().rev().find(|i| i.kind == "review").unwrap();
@@ -271,6 +276,7 @@ async fn coordinator_runs_workers_through_mcp() {
     let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Stale"}));
     assert!(err && out.contains("branch moved"), "{out}");
     let current = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
+    prove(&mut rv, &current);
     let args = review(&mut rv, &wt1, &current, "PASS", "Re-reviewed.");
     let (err, out) = rv.tool("record_review", args);
     assert!(!err, "{out}");
@@ -495,6 +501,12 @@ async fn real_coordinator() {
     }
 }
 
+/// Run the repository's tests on a commit through Council, as a reviewer has to.
+fn prove(helper: &mut Helper, sha: &str) {
+    let (err, out) = helper.tool("verify", json!({"command": "python3 -m unittest", "commit": sha, "fresh": true, "wait_seconds": 60}));
+    assert!(!err && out.contains("passed"), "{out}");
+}
+
 /// A reviewer that reads its checklist from Council and answers every item: the arguments of
 /// `record_review` for worker 1.
 fn review(helper: &mut Helper, worktree: &std::path::Path, sha: &str, verdict: &str, summary: &str) -> Value {
@@ -503,7 +515,7 @@ fn review(helper: &mut Helper, worktree: &std::path::Path, sha: &str, verdict: &
     let mut ids: Vec<String> = brief.lines().filter(|l| l.starts_with("file:")).map(String::from).collect();
     for part in brief.split('[').skip(1) {
         let id = part.split(']').next().unwrap();
-        let numbered = id.strip_prefix("REQ-").or(id.strip_prefix("DEC-")).or(id.strip_prefix("MSG-")).or(id.strip_prefix('R')).is_some_and(|n| n.parse::<u32>().is_ok());
+        let numbered = id.strip_prefix("REQ-").or(id.strip_prefix("ACC-")).or(id.strip_prefix("DEC-")).or(id.strip_prefix("MSG-")).or(id.strip_prefix('R')).is_some_and(|n| n.parse::<u32>().is_ok());
         if numbered || ["proof", "rules", "upgrades", "permissions", "downstream", "instances"].contains(&id) {
             ids.push(id.into());
         }
@@ -516,5 +528,5 @@ fn review(helper: &mut Helper, worktree: &std::path::Path, sha: &str, verdict: &
     } else { json!([]) };
     json!({"id": "1", "expected_sha": sha, "passed": verdict == "PASS", "summary": summary, "report": {
         "version": 1, "commit": sha, "verdict": verdict, "checks": checks, "findings": findings,
-        "proof": {"tree": tree.trim(), "runs": [{"command": "cargo test", "result": "passed", "summary": "3 tests"}]}}})
+        "proof": {"tree": tree.trim(), "runs": [{"command": "python3 -m unittest", "result": "passed", "exit_code": 0, "summary": "1 test"}]}}})
 }

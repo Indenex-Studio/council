@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 use std::collections::HashSet;
 
-const EXPIRED: &str = "Expired visual request. No approval granted. Share the current visuals and request sign-off again.";
+pub const EXPIRED: &str = "Expired visual request. No approval granted. Share the current visuals and request sign-off again.";
 
 pub(super) fn check_request(
     c: &Connection,

@@ -368,6 +368,29 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
     (backend, label)
 }
 
+/// The reviewed commit is still the worker's current one. Otherwise its report is kept as refused, and
+/// says nothing about the job.
+async fn still_current(st: &Arc<AppState>, reviewer: &Thread, t: &mut Thread, given: &Given<'_>, expected: &str) -> Result<()> {
+    let current: Result<()> = async {
+        crate::github::reservation::verify(st, t).await?;
+        let head = projects::current_head(st, t).await?;
+        projects::verify_review_sha(Some(expected), &head)?;
+        if crate::orchestration::dispatch::critical(&st.store,t)? {
+            crate::orchestration::dispatch::eligible_reviewer(&st.store,t,reviewer)?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = &current {
+        review_rounds::keep_refused(st, reviewer, t, expected, given, &format!("{e:#}"));
+        // Too late to count for the worker's next commit, but its pull request may still be at this one.
+        if given.outcome == Outcome::Fail {
+            projects::withdraw_clearance(st, &st.sink(), t, expected, projects::Withdrawn::FailedReview).await;
+        }
+    }
+    current
+}
+
 /// Hand in one reviewer's verdict on worker `t` at `expected`, with every check `record_review`
 /// makes on the reviewer and the worker's current head. Also used for a cloud reviewer's verdict,
 /// which Council reads from the end of its finished turn (projects::autopilot). The verdict counts
@@ -391,25 +414,12 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
     }
     let outcome = given.outcome;
     let failed = outcome == Outcome::Fail;
-    let current: Result<()> = async {
-        crate::github::reservation::verify(st, t).await?;
-        let head = projects::current_head(st, t).await?;
-        projects::verify_review_sha(Some(expected), &head)?;
-        if crate::orchestration::dispatch::critical(&st.store,t)? {
-            crate::orchestration::dispatch::eligible_reviewer(&st.store,t,reviewer)?;
-        }
-        Ok(())
-    }
-    .await;
-    if let Err(e) = current {
-        review_rounds::keep_refused(st, reviewer, t, expected, given, &format!("{e:#}"));
-        // Too late to count for the worker's next commit, but its pull request may still be at this one.
-        if failed {
-            projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
-        }
-        return Err(e);
-    }
-    let accepted = match review_rounds::submit(st, reviewer, t, expected, given).await {
+    still_current(st, reviewer, t, given, expected).await?;
+    let checked = review_rounds::check(st, reviewer, t, expected, given).await?;
+    // Checking read GitHub or the worktree. Nothing of the report is accepted for a commit that was
+    // replaced meanwhile.
+    still_current(st, reviewer, t, given, expected).await?;
+    let accepted = match review_rounds::accept(st, reviewer, t, expected, given, checked) {
         Ok(a) => a,
         Err(e) => {
             // Incomplete, but it says that something must change: nothing is merged on the strength
@@ -426,8 +436,6 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         return Ok(format!("Recorded: blocked at {}. That is neither a pass nor a failure.", &expected[..8]));
     }
     let passed = outcome == Outcome::Pass;
-    // The report's checks read GitHub or the worktree, so the branch may have moved meanwhile.
-    projects::verify_review_sha(Some(expected), &projects::current_head(st, t).await?)?;
     let mut data = json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch});
     if let Some(a) = &accepted {
         data["report"] = json!({"id": a.id, "version": review_rounds::VERSION, "follow_ups": a.follow_ups});
@@ -619,10 +627,14 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                         local_review = Some((target.id, head));
                     }
                 }
+                // What a cloud reviewer is told leaves this computer without private details.
+                let outbound = |text: &str| if cloud && profile_is_read_only { review_rounds::cloud_safe(text) } else { text.to_string() };
+                let title = outbound(s(args, "title")?);
+                let own_task = outbound(s(args, "task")?);
                 let task_text = match (&review_head, &local_review) {
-                    (Some(head), _) => format!("{}\n\nReview exactly commit {head} and name it in your COUNCIL_VERDICT line.", s(args, "task")?),
-                    (_, Some((id, head))) => format!("{}\n\nYour folder is a checkout of the reviewed branch. Review exactly commit {head}, then call record_review with id \"{id}\" and expected_sha \"{head}\".", s(args, "task")?),
-                    _ => s(args, "task")?.to_string(),
+                    (Some(head), _) => format!("{own_task}\n\nReview exactly commit {head} and name it in your COUNCIL_VERDICT line."),
+                    (_, Some((id, head))) => format!("{}\n\nYour folder is a checkout of the reviewed branch. Review exactly commit {head}, then call record_review with id \"{id}\" and expected_sha \"{head}\".", own_task),
+                    _ => own_task.clone(),
                 };
                 // The commit a full review was asked for, when its reviewer is given one here.
                 let reviewed = match (&review_head, &local_review) {
@@ -650,7 +662,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 let started = projects::start_configured(
                     st.clone(),
                     sink.clone(),
-                    projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().filter(|_| !cloud || requested == Some(true)).map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from },
+                    projects::NewThread { project_id: g.project_id.clone(), title: title.clone(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().filter(|_| !cloud || requested == Some(true)).map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from },
                     options,
                 )
                 .await;
@@ -661,7 +673,6 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     // A new thread with this title that's still there: the launch may have gone out.
                     // Other starts in this project at the same time have other titles; if the
                     // store can't be read, assume it may have gone out.
-                    let title = args["title"].as_str().unwrap_or_default();
                     let left_behind = st.store.threads(Some(&g.project_id))
                         .map(|ts| ts.iter().any(|t| t.title == title && !before.contains(&t.id)))
                         .unwrap_or(true);
@@ -747,7 +758,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             if !t.cloud && t.kind == "worker" {
                 return message_local_worker(st, &sink, &t, args).await;
             }
-            projects::send(st.clone(), sink, &t.id, s(args, "text")?, "Coordinator").await?;
+            let text = s(args, "text")?;
+            let text = if t.cloud && t.profile == "read_only" { review_rounds::cloud_safe(text) } else { text.to_string() };
+            projects::send(st.clone(), sink, &t.id, &text, "Coordinator").await?;
             if t.cloud && t.backend == "codex" {
                 return Ok(format!("Queued a follow-up turn for thread {} ({}). Delivery is unconfirmed. Council retries explicit busy rejections up to three times.", t.number, t.title));
             }

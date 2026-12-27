@@ -11,7 +11,7 @@ const TREE: &str = "7777777777777777777777777777777777777777";
 fn spec() -> Spec {
     let (task, mut checks) = requirements("Fix the parser. Keep old files readable.\n- Add a test\n");
     checks.extend(checklist::STANDING.map(|(id, text)| Check { id: id.into(), kind: Kind::Standing, text: text.into() }));
-    Spec { head: HEAD.into(), task, checks, files: Some(vec!["src/a.rs".into(), "src/b.rs".into()]), tree: Some(TREE.into()), ..Default::default() }
+    Spec { head: HEAD.into(), task, checks, files: Some(vec!["src/a.rs".into(), "src/b.rs".into()]), tree: Some(TREE.into()), commands: Some(vec![]), ..Default::default() }
 }
 
 fn check(spec: &Spec, v: &Value, o: Outcome) -> Vec<String> {
@@ -101,16 +101,56 @@ fn a_pass_needs_its_own_proof_of_this_tree() {
     let base = complete(&s, "PASS", "");
     let with = |proof: Value| { let mut v = base.clone(); v["proof"] = proof; v };
     refused(&with(json!({"tree": TREE, "runs": []})), Outcome::Pass, "lists no run");
-    refused(&with(json!({"tree": "8".repeat(40), "runs": [{"command": "make test", "result": "passed", "summary": "3 tests"}]})), Outcome::Pass, "isn't the tree of this commit");
-    refused(&with(json!({"tree": TREE, "runs": [{"command": "make test", "result": "failed", "summary": "1 of 3 failed"}]})), Outcome::Pass, "contradicts a failed run");
+    refused(&with(json!({"tree": "8".repeat(40), "runs": [{"command": "make test", "result": "passed", "exit_code": 0, "summary": "3 tests"}]})), Outcome::Pass, "isn't the tree of this commit");
+    refused(&with(json!({"tree": TREE, "runs": [{"command": "make test", "result": "failed", "exit_code": 1, "summary": "1 of 3 failed"}]})), Outcome::Pass, "contradicts a failed run");
     refused(&with(json!({"tree": TREE, "runs": [{"command": "make test", "result": "should pass"}]})), Outcome::Pass, "Every run in the proof needs");
     let mut v = with(json!({}));
     *entry(&mut v, "proof") = json!({"id": "proof", "status": "not_applicable", "reason": "Only documentation changed here"});
     refused(&v, Outcome::Pass, "always apply: proof");
+    // Set-up, a preflight, an empty run and a result that contradicts itself prove nothing.
+    for (command, code, summary, why) in [("python3 scripts/proof.py --check", 0, "All 9 tools are there", "really ran"), ("npm ci", 0, "Installed 300 packages", "really ran"),
+        ("cargo test", 0, "ok, 0 passed", "How many tests"), ("cargo test", 0, "It works fine", "How many tests"), ("cargo test", 101, "12 tests", "exit_code")] {
+        refused(&with(json!({"tree": TREE, "runs": [{"command": command, "result": "passed", "exit_code": code, "summary": summary}]})), Outcome::Pass, why);
+    }
+    refused(&with(json!({"tree": TREE, "runs": [{"command": "cargo test", "result": "passed", "summary": "12 tests"}]})), Outcome::Pass, "exit_code");
     // Council not knowing the tree or the files is no reason to believe a report.
-    for unknown in [Spec { files: None, ..spec() }, Spec { tree: None, ..spec() }] {
+    for unknown in [Spec { commands: None, ..spec() }, Spec { files: None, ..spec() }, Spec { tree: None, ..spec() }] {
         assert!(!check(&unknown, &base, Outcome::Pass).is_empty());
     }
+}
+
+/// What the project asks for has to be run whole: a preflight, a part or another command isn't it.
+#[test]
+fn the_projects_own_proof_cant_be_replaced() {
+    let mut s = spec();
+    let mut all = proof::commands("Prove it with `python3 scripts/proof.py`.", "AGENTS.md");
+    all.extend(proof::commands("- Rust: `cargo test --lib`\n- Types: `npx tsc`", "the user's instructions"));
+    s.commands = Some(all);
+    let base = complete(&s, "PASS", "");
+    assert!(check(&s, &base, Outcome::Pass).is_empty());
+    let run = |c: &str| json!({"command": c, "result": "passed", "exit_code": 0, "summary": "12 tests"});
+    let with = |runs: &[&str]| { let mut v = base.clone(); v["proof"]["runs"] = json!(runs.iter().map(|c| run(c)).collect::<Vec<_>>()); v };
+    let says = |v: &Value, o: Outcome, why: &str| { let p = check(&s, v, o).join("\n"); assert!(p.contains(why), "{why}: {p}"); };
+    for less in [&["python3 scripts/proof.py --check", "cargo test --lib", "npx tsc"][..], &["cargo test --lib", "npx tsc"]] {
+        says(&with(less), Outcome::Pass, "run:python3 scripts/proof.py");
+    }
+    says(&with(&["python3 scripts/proof.py", "cargo test --lib parser", "npx tsc"]), Outcome::Pass, "run:cargo test --lib");
+    let skip = |v: &mut Value, id: &str| *entry(v, id) = json!({"id": id, "status": "not_applicable", "reason": "Only documentation changed in this commit"});
+    let mut v = base.clone();
+    skip(&mut v, "run:python3 scripts/proof.py");
+    says(&v, Outcome::Pass, "always applies");
+    let mut v = with(&["python3 scripts/proof.py", "npx tsc"]);
+    skip(&mut v, "run:cargo test --lib");
+    assert!(check(&s, &v, Outcome::Pass).is_empty(), "part of the whole proof");
+    v["checks"].as_array_mut().unwrap().retain(|e| e["id"] != "run:npx tsc");
+    says(&v, Outcome::Pass, "Not covered: run:npx tsc");
+    // Something else can't stand in for all of it.
+    s.commands.as_mut().unwrap().remove(0);
+    let mut v = complete(&s, "PASS", "");
+    skip(&mut v, "run:cargo test --lib");
+    skip(&mut v, "run:npx tsc");
+    v["proof"]["runs"] = json!([run("make test")]);
+    assert!(check(&s, &v, Outcome::Pass).join("\n").contains("at least one of the builds"));
 }
 
 #[test]
@@ -132,8 +172,24 @@ fn contradictions_are_refused() {
     refused(&v, Outcome::Blocked, "BLOCKED needs at least one item");
     // A red run is a finding or a missing tool, never just a blocked review.
     let mut v = complete(&s, "BLOCKED", "No display here");
-    v["proof"] = json!({"tree": TREE, "runs": [{"command": "make test", "result": "failed", "summary": "1 of 3 failed"}]});
+    v["proof"] = json!({"tree": TREE, "runs": [{"command": "make test", "result": "failed", "exit_code": 1, "summary": "1 of 3 failed"}]});
     refused(&v, Outcome::Blocked, "BLOCKED contradicts a failed run");
+    // A finding against something that doesn't apply, or that nobody looked at.
+    for (status, reason) in [("not_applicable", "Nothing is saved by this change"), ("blocked", "No old database to try it with")] {
+        let mut v = fail.clone();
+        v["findings"][0]["check"] = json!("upgrades");
+        *entry(&mut v, "upgrades") = json!({"id": "upgrades", "status": status, "reason": reason});
+        refused(&v, Outcome::Fail, &format!("F1 contradicts upgrades, which is marked {status}"));
+    }
+    // The same for an earlier finding that is reported again.
+    let mut known = spec();
+    known.checks.push(Check { id: "R1".into(), kind: Kind::Earlier, text: "Panics".into() });
+    known.known_findings.push(1);
+    let mut v = complete(&known, "FAIL", "Still panics");
+    v["findings"][0]["id"] = json!("R1");
+    assert!(check(&known, &v, Outcome::Fail).is_empty());
+    *entry(&mut v, "R1") = json!({"id": "R1", "status": "not_applicable", "reason": "The function is gone now"});
+    assert!(check(&known, &v, Outcome::Fail).join("\n").contains("F1 contradicts R1") || check(&known, &v, Outcome::Fail).join("\n").contains("R1 contradicts R1"));
     // A stale report, or one of another version.
     let mut v = complete(&s, "PASS", "");
     v["commit"] = json!("d".repeat(40));
@@ -166,6 +222,16 @@ fn findings_need_everything_the_worker_needs() {
 }
 
 #[test]
+fn what_tries_to_be_a_review_is_recognised() {
+    let block = "```council-review\n{}\n```\n";
+    for (text, said) in [("Done.\nCOUNCIL_VERDICT: FAIL".to_string(), Some(Outcome::Fail)), (format!("{block}COUNCIL_VERDICT: PASS abc"), Some(Outcome::Pass)),
+        (format!("COUNCIL_VERDICT: BLOCKED x\n{block}Thanks!"), Some(Outcome::Blocked)), (block.to_string(), None), ("**COUNCIL_VERDICT: PASS/FAIL**".into(), Some(Outcome::Fail))] {
+        assert_eq!(report::attempt(&text).unwrap().0, said, "{text}");
+    }
+    assert!(report::attempt("I'll end with a COUNCIL_VERDICT line later.").is_none() && report::attempt("Still reading.").is_none());
+}
+
+#[test]
 fn messages_are_split_and_quotes_dont_count() {
     let m = split("Two problems.\n```council-review\n{\"a\": 1}\n```\nCOUNCIL_VERDICT: FAIL x");
     assert_eq!((m.summary.as_str(), m.report.as_deref(), m.problems.len()), ("Two problems.", Some("{\"a\": 1}"), 0));
@@ -194,6 +260,14 @@ fn requirements_keep_every_word() {
     assert_eq!(plain, task);
     let (_, one) = requirements("Fix it. Keep v1.2 working. Test it");
     assert_eq!(one.len(), 3);
+    // Any script, and a stop next to a sign of several bytes.
+    for text in ["Fix — save", "Handle café input.", "Handle café input. É is one letter. Test", "修正する。 A テスト", "Ship it 🚀. Then rest 🎉 — ok", "é. Ü", "— A b", "1. É", "a —. B"] {
+        let (marked, checks) = requirements(text);
+        assert_eq!(marked.replace(|c: char| c.is_whitespace(), "").matches("[REQ-").count(), checks.len(), "{text}");
+        assert_eq!(checks.iter().map(|c| c.text.replace(char::is_whitespace, "")).collect::<String>(), text.replace(char::is_whitespace, ""), "{text}");
+        assert!(!cloud_safe(text).contains("withheld"), "{text}");
+    }
+    assert_eq!(requirements("Handle café input. É is one letter. Test").1.len(), 3);
     let long: String = (0..500).map(|n| format!("- item {n}\n")).collect();
     let (_, many) = requirements(&long);
     assert!(many.len() <= 60 && (0..500).all(|n| many.iter().any(|c| c.text.lines().any(|l| l == format!("- item {n}")))));
@@ -211,6 +285,24 @@ fn cloud_excerpts_hold_no_private_details() {
         assert!(!safe.contains(gone), "{gone}: {safe}");
     }
     assert!(safe.contains("src/main.rs") && safe.contains(HEAD) && safe.contains("token: [withheld]"), "{safe}");
+    // Every way to write a secret that has come up, and what follows it stays.
+    let secret = "demo-value";
+    for text in ["password = demo-value", "token: Bearer demo-value", "password=demo-value", "password: demo-value", "Password : demo-value", "password := demo-value", "token => demo-value",
+        "\"password\": \"demo-value\"", "{\"api_key\":\"demo-value\"}", "Authorization: Basic demo-value", "Authorization: Bearer demo-value", "Bearer demo-value", "--token demo-value", "--password=demo-value",
+        "api key: demo-value", "API key = demo-value", "client_secret = \"demo-value\"", "PASSPHRASE='demo-value'", "DB_PASSWORD=demo-value", "export GH_TOKEN=demo-value", "**Password:** demo-value", "the password is demo-value",
+        "password = \"two demo-value words\"", "private key: demo-value", "AWS_SECRET_ACCESS_KEY = demo-value", "https://u:demo-value@host/x", "Cookie: a=b; session=demo-value", "pwd=demo-value",
+        "-----BEGIN PRIVATE KEY-----\ndemo-value\n-----END PRIVATE KEY-----"] {
+        let safe = cloud_safe(&format!("{text}\nKeep this line."));
+        assert!(!safe.contains(secret) && safe.contains("[withheld]") && safe.ends_with("Keep this line."), "{text}: {safe}");
+    }
+    for gone in ["/Users/ana/x", "file:///home/ana/x", "C:\\Users\\ana\\x", "192.168.1.20", "http://10.0.0.5:8080/x", "(ana@example.org)", "~/x"] {
+        assert!(cloud_safe(gone).contains("[withheld]"), "{gone}");
+    }
+    // What the reviewer needs stays readable.
+    for keep in ["src/home/page.ts and app/mnt/x.rs", "icons/icon@2x.png", "@types/node", "git@github.com:X/H.git", "Add a password field to the form. Users type it twice", "Store each token in the queue and count tokens per run", "127.0.0.1 and 1.2.3.4",
+        "Handle the secret santa list", "npm run token-check", "The key is red. Press any key: go on", "version 10.2.3", "Reject a token without an expiry"] {
+        assert_eq!(cloud_safe(keep), keep);
+    }
     assert_eq!(cloud_safe("1+a@users.noreply.github.com"), "1+a@users.noreply.github.com");
     let plain = "Read docs/a.md, then\n  run `cargo test --lib`. The user:\tyes";
     assert_eq!(cloud_safe(plain), plain);
@@ -244,6 +336,8 @@ fn decisions_are_scoped_dated_and_superseded() {
     ask(&other.id, "Which font?", &[], "Serif");
     ask(&other.id, &format!("Should thread {} keep the border?", t.number), &[], "No border");
     ask(&other.id, &format!("Should thread {}{} go on?", t.number, t.number), &[], "Not ours");
+    ask(&other.id, &format!("May T{} drop the shadow?", t.number), &[], "Yes, drop it");
+    ask(&other.id, &format!("May T{}{} or AT{} or t{}x go on?", t.number, t.number, t.number, t.number), &[], "Not ours");
     ask(&t.id, "Run rm?", &["Allow", "Deny"], "Allow");
     ask(&t.id, "Unanswered?", &[], "");
     let say = |label: &str, text: &str| s.add_item(&t.id, "user", label, text, None, None, None).unwrap();
@@ -253,13 +347,13 @@ fn decisions_are_scoped_dated_and_superseded() {
     say("Council", "An independent review of your commit failed");
     let notes = decisions::collect(&s, &t, "Ana", false, None).unwrap();
     let rows: Vec<(&str, &str, Option<&str>)> = notes.iter().map(|n| (n.id.as_str(), n.said.as_str(), n.superseded_by.as_deref())).collect();
-    assert_eq!(rows, [("DEC-1", "Dark", Some("DEC-2")), ("DEC-2", "Either is fine", None), ("DEC-3", "No border", None), ("MSG-1", "Also make it round", None), ("MSG-2", "Rebase on main", None)]);
+    assert_eq!(rows, [("DEC-1", "Dark", Some("DEC-2")), ("DEC-2", "Either is fine", None), ("DEC-3", "No border", None), ("DEC-4", "Yes, drop it", None), ("MSG-1", "Also make it round", None), ("MSG-2", "Rebase on main", None)]);
     assert!(notes[1].text().contains(" UTC, the user decided: Either is fine") && notes[1].text().contains("offered: Dark | Bright"));
 
     let mut round = spec();
     round.add_notes(notes.clone());
     let ids = |s: &Spec| s.checks.iter().filter(|c| c.kind == Kind::Decision).map(|c| c.id.clone()).collect::<Vec<_>>();
-    assert_eq!(ids(&round), ["DEC-2", "DEC-3", "MSG-1", "MSG-2"]);
+    assert_eq!(ids(&round), ["DEC-2", "DEC-3", "DEC-4", "MSG-1", "MSG-2"]);
     // A finding can't rest on the choice the user replaced.
     let mut v = complete(&round, "FAIL", "The button isn't dark");
     v["findings"][0]["check"] = json!("DEC-1");
@@ -272,10 +366,33 @@ fn decisions_are_scoped_dated_and_superseded() {
     say("Ana", "And a shadow");
     let later = decisions::collect(&s, &t, "Ana", false, Some(&round.notes)).unwrap();
     round.add_notes(later);
-    assert_eq!(ids(&round), ["DEC-3", "MSG-1", "MSG-2", "DEC-4", "MSG-3"]);
-    assert_eq!(round.superseded("DEC-2"), Some("DEC-4"));
+    assert_eq!(ids(&round), ["DEC-3", "DEC-4", "MSG-1", "MSG-2", "DEC-5", "MSG-3"]);
+    assert_eq!(round.superseded("DEC-2"), Some("DEC-5"));
     let text = brief::text("x", &t, &round, Route::Codex, &Default::default());
-    assert!(text.contains("DEC-1, replaced by DEC-4, no requirement") && text.contains("[DEC-4]"));
+    assert!(text.contains("DEC-1, replaced by DEC-5, no requirement") && text.contains("[DEC-5]"));
+}
+
+/// What counts is when the user answered, not when the question was asked.
+#[test]
+fn the_newest_answer_wins() {
+    let (s, t) = job();
+    let ask = || { std::thread::sleep(std::time::Duration::from_millis(3)); s.add_decision(&t.project_id, &t.id, "Worker", "Which red?", &[], None).unwrap() };
+    let (first, second) = (ask(), ask());
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    s.answer_decision(&second.id, "Bright").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    s.answer_decision(&first.id, "Dark after all").unwrap();
+    let notes = decisions::collect(&s, &t, "Ana", false, None).unwrap();
+    assert_eq!(notes.iter().map(|n| (n.said.as_str(), n.superseded_by.is_some())).collect::<Vec<_>>(), [("Bright", true), ("Dark after all", false)]);
+    assert!(notes[0].at > second.ts && notes[1].at > notes[0].at, "dated by the answer");
+}
+
+#[test]
+fn acceptance_criteria_are_items() {
+    let of = |v: Value| checklist::acceptance(&v).into_iter().map(|c| (c.id, c.text)).collect::<Vec<_>>();
+    assert_eq!(of(json!(["Old files open", " ", "Tests pass"])), [("ACC-1".to_string(), "Old files open".to_string()), ("ACC-2".into(), "Tests pass".into())]);
+    assert_eq!(of(json!("All tests pass")).len(), 1);
+    assert!(of(Value::Null).is_empty());
 }
 
 #[test]
@@ -291,9 +408,21 @@ fn findings_keep_their_number() {
     second["id"] = json!("F2");
     second["title"] = json!("Drops the last line");
     v["findings"].as_array_mut().unwrap().push(second);
-    assert_eq!(save("r1", HEAD, "incomplete", &v), [Some(1), Some(2)]);
-    assert_eq!(save("r1", HEAD, "complete", &v), [Some(1), Some(2)], "the completed report");
-    assert_eq!(save("r2", HEAD, "complete", &complete(&base, "FAIL", "Another view")), [Some(3)]);
+    assert!(save("r1", HEAD, "incomplete", &v).is_empty() && store::findings(&s, &t.id).unwrap().is_empty(), "nothing is confirmed yet");
+    assert_eq!(save("r1", HEAD, "complete", &v), [1, 2]);
+    assert_eq!(save("r2", HEAD, "complete", &complete(&base, "FAIL", "Another view")), [3]);
+    // A report that doesn't count changes nothing about what another reviewer confirmed.
+    for state in ["incomplete", "refused"] {
+        let mut bad = complete(&base, "PASS", "");
+        bad["findings"] = json!([v["findings"][0].clone()]);
+        bad["findings"][0]["id"] = json!("R1");
+        bad["findings"][0]["severity"] = json!("follow_up");
+        bad["findings"][0]["title"] = json!("Only a detail");
+        bad["checks"].as_array_mut().unwrap().push(json!({"id": "R2", "status": "checked", "evidence": "It seems to be gone"}));
+        assert!(save("r2", HEAD, state, &bad).is_empty());
+        let all = store::findings(&s, &t.id).unwrap();
+        assert!(all.len() == 3 && all.iter().all(|k| k.open && k.finding.blocking()) && all[0].finding.title == "Panics on empty input", "{all:?}");
+    }
     // The next commit: one is fixed, one comes back under its number, one is new.
     let next = "d".repeat(40);
     let mut v = complete(&base, "FAIL", "Still drops the last line");
@@ -302,49 +431,82 @@ fn findings_keep_their_number() {
     let mut new = complete(&base, "FAIL", "A new crash")["findings"][0].clone();
     new["id"] = json!("F1");
     v["findings"].as_array_mut().unwrap().push(new);
-    assert_eq!(save("r3", &next, "complete", &v), [Some(2), Some(4)]);
+    assert_eq!(save("r3", &next, "complete", &v), [2, 4]);
     let open: Vec<i64> = store::findings(&s, &t.id).unwrap().into_iter().filter(|k| k.open).map(|k| k.n).collect();
     assert_eq!(open, [2, 4]);
     let saved = store::reports(&s, &t.id).unwrap();
-    assert_eq!(saved.len(), 4);
+    assert_eq!(saved.len(), 6);
     assert_eq!(saved[0].report.as_ref().unwrap().findings.len(), 2, "kept whole");
 }
 
-/// Upgrading: reviews under way finish without a report, once, for one commit. Nothing else does.
+/// Upgrading: a review that was under way finishes without a report, once, on its worker and for its
+/// commit. A read-only worker that was doing something else gets no exception.
 #[test]
 fn only_reviews_under_way_at_the_update_are_legacy() {
     let (s, t) = job();
-    let thread = |profile: &str, kind: &str, status: &str| {
-        let r = s.create_thread_kind(&t.project_id, "R", "x", "codex", "a", None, profile, "user", kind).unwrap();
+    let other = s.create_thread(&t.project_id, "Other", "y", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+    let thread = |profile: &str, kind: &str, status: &str, task: &str| {
+        let r = s.create_thread_kind(&t.project_id, "R", task, "codex", "a", None, profile, "user", kind).unwrap();
         s.conn().execute("UPDATE threads SET status=?2 WHERE id=?1", [&r.id, status]).unwrap();
         r.id
     };
-    let running = thread("read_only", "worker", "working");
-    let queued = thread("read_only", "worker", "queued");
-    let seat = thread("read_only", "reviewer", "working");
-    let done = thread("read_only", "worker", "done");
-    let editor = thread("edit_in_worktree", "worker", "working");
-    let answered = thread("read_only", "worker", "idle");
-    let resting = thread("read_only", "reviewer", "idle");
-    // The second seat is there for good: it may have judged something before what it judges now.
-    for by in [&answered, &seat] {
-        s.add_item(&t.id, "review", "R", "ok", Some(&json!({"by_thread": by})), Some("passed"), None).unwrap();
-    }
+    let of = |id: &str, head: Option<&str>| {
+        s.conn().execute("INSERT OR REPLACE INTO orchestration_tasks(id,body) VALUES(?1,?2)", [id, &json!({"review_of": t.id}).to_string()]).unwrap();
+        if let Some(h) = head {
+            s.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,?2,'review-head',1,1)", [id, h]).unwrap();
+        }
+    };
+    let judged = |by: &str, sha: &str| { s.add_item(&t.id, "review", "R", "ok", Some(&json!({"by_thread": by, "expected_sha": sha})), Some("passed"), None).unwrap(); };
+    s.conn().execute_batch("CREATE TABLE IF NOT EXISTS autopilot_actions(thread_id TEXT, sha TEXT, action TEXT, detail TEXT, created_at INTEGER, completed INTEGER)").unwrap();
+    let next = "d".repeat(40);
+    let task = format!("Review thread {} and record it", t.id);
+    let linked = thread("read_only", "worker", "idle", "Review it");
+    of(&linked, None);
+    let pinned = thread("read_only", "worker", "working", "Review it");
+    of(&pinned, Some(HEAD));
+    let own = thread("read_only", "worker", "queued", "Review it");
+    s.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'review:1',?3,1,1)", [&t.id, HEAD, &own]).unwrap();
+    let asked = thread("read_only", "worker", "working", &task);
+    let seat = thread("read_only", "reviewer", "working", "-");
+    s.add_item(&seat, "user", "Ana", &format!("Please review {}", t.id), None, None, None).unwrap();
+    // The seat is there for good: it has judged an earlier commit.
+    judged(&seat, &next);
+    let idle = thread("read_only", "worker", "idle", "Explain the parser");
+    let busy = thread("read_only", "worker", "working", "Explain the parser");
+    let done = thread("read_only", "worker", "done", "Review it");
+    of(&done, None);
+    let editor = thread("edit_in_worktree", "worker", "working", &task);
+    let answered = thread("read_only", "worker", "working", "Review it");
+    of(&answered, Some(HEAD));
+    judged(&answered, HEAD);
+    let resting = thread("read_only", "reviewer", "idle", "-");
     // The database as the version before left it.
-    s.conn().execute_batch("DROP TABLE review_findings; DROP TABLE review_reports; DROP TABLE review_rounds;").unwrap();
+    s.conn().execute_batch("DROP TRIGGER review_answered; DROP TABLE review_answers; DROP TABLE review_findings; DROP TABLE review_reports; DROP TABLE review_rounds;").unwrap();
     init(&s.conn()).unwrap();
     init(&s.conn()).unwrap();
-    let later = thread("read_only", "worker", "working");
-    for (id, want) in [(&running, true), (&queued, true), (&seat, true), (&done, false), (&editor, false), (&answered, false), (&resting, false), (&later, false)] {
-        assert_eq!(store::legacy(&s, id, &t.id, HEAD).unwrap(), want, "{id}");
+    let later = thread("read_only", "worker", "working", &task);
+    let made = s.create_thread(&t.project_id, "Made later", "z", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+    let under_way = [&linked, &pinned, &own, &asked, &seat];
+    for (id, want) in under_way.iter().map(|i| (*i, true)).chain([&idle, &busy, &done, &editor, &answered, &resting, &later].map(|i| (i, false))) {
+        assert_eq!(store::legacy(&s, id, &t.id, HEAD).unwrap(), want, "{}", s.thread(id).unwrap().task);
+        assert_eq!(store::is_legacy(&s, id), want);
+        for elsewhere in [&other.id, &made.id] {
+            assert!(!store::legacy(&s, id, elsewhere, HEAD).unwrap(), "only the worker it was started on");
+        }
     }
-    store::use_legacy(&s, &running, &t.id, HEAD).unwrap();
-    assert!(store::legacy(&s, &running, &t.id, HEAD).unwrap());
-    assert!(!store::legacy(&s, &running, &t.id, &"d".repeat(40)).unwrap(), "one commit only");
-    assert!(!store::legacy(&s, &running, &queued, HEAD).unwrap(), "one worker only");
+    assert!(!store::legacy(&s, &pinned, &t.id, &next).unwrap() && !store::legacy(&s, &own, &t.id, &next).unwrap(), "only the commit it was started on");
+    store::use_legacy(&s, &asked, &t.id, HEAD).unwrap();
+    assert!(store::legacy(&s, &asked, &t.id, HEAD).unwrap() && !store::legacy(&s, &asked, &t.id, &next).unwrap(), "one commit only");
+    // A checklist ends the exception for good.
+    store::add_round(&s, "new", Some(&pinned), &t.id, &spec()).unwrap();
+    assert!(!store::legacy(&s, &pinned, &t.id, HEAD).unwrap() && !store::is_legacy(&s, &pinned));
+    // So does new work for the worker, where the commit isn't known.
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    s.add_item(&t.id, "user", "Ana", "Now make it blue", None, None, None).unwrap();
+    assert!(!store::legacy(&s, &linked, &t.id, HEAD).unwrap() && store::legacy(&s, &own, &t.id, HEAD).unwrap());
     // Deleting the worker takes its reports along.
     s.delete_thread(&t.id).unwrap();
-    assert!(!store::is_legacy(&s, &running));
+    assert!(!store::is_legacy(&s, &own));
 }
 
 #[test]

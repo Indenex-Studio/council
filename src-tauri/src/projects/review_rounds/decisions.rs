@@ -38,16 +38,19 @@ impl Note {
 pub fn collect(store: &Store, t: &Thread, user: &str, cloud: bool, known: Option<&[Note]>) -> Result<Vec<Note>> {
     let safe = |s: &str| if cloud { cloud_safe(s) } else { s.to_string() };
     let mut found: Vec<Note> = vec![];
+    let answered = super::store::answered(store)?;
     for d in store.decisions(&t.project_id)? {
         let Some(answer) = d.answer.as_deref().filter(|a| !a.trim().is_empty()) else { continue };
         // Council's own "may I run this" cards: a permission for one action, not a requirement.
         let permission = d.options == ["Allow", "Deny"];
         let ours = d.thread_id == t.id || d.signoff_for.as_deref() == Some(t.id.as_str()) || names(&d.question, t);
-        if permission || !ours {
+        // An expired visual request was answered by Council, not by the user.
+        let expired = d.signoff_for.is_some() && answer.starts_with(crate::store::EXPIRED_SIGNOFF);
+        if permission || expired || !ours {
             continue;
         }
         found.push(Note {
-            id: String::new(), source: d.id, at: d.ts, from: "the user".into(), question: safe(d.question.trim()),
+            id: String::new(), at: answered.get(&d.id).copied().unwrap_or(d.ts), source: d.id, from: "the user".into(), question: safe(d.question.trim()),
             options: d.options.iter().map(|o| safe(o)).collect(), said: safe(answer.trim()), superseded_by: None,
         });
     }
@@ -72,9 +75,12 @@ fn told(i: &Item, t: &Thread) -> bool {
     i.kind == "user" && i.label != "Council" && !i.text.trim().is_empty() && i.status.as_deref() != Some("cloud_rejected") && i.text.trim() != t.task.trim()
 }
 
-/// Whether a question names this worker, by its id or as "thread 12" or "worker 12".
+/// Whether a question names this worker: by its id, as `T12`, or as "thread 12" or "worker 12".
 fn names(question: &str, t: &Thread) -> bool {
     let low = question.to_lowercase();
+    if question.split(|c: char| !c.is_alphanumeric()).any(|w| w.strip_prefix('T').is_some_and(|n| n.parse() == Ok(t.number))) {
+        return true;
+    }
     low.contains(&t.id) || ["thread", "worker"].iter().any(|w| {
         low.match_indices(w).any(|(at, _)| {
             let rest = low[at + w.len()..].trim_start_matches([' ', '#']);
@@ -116,44 +122,145 @@ const WITHHELD: &str = "[withheld]";
 /// An excerpt without what must not leave this computer: secrets, addresses, private folders.
 pub fn cloud_safe(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut label = false;
+    let mut next = Next::Anything;
+    // Inside a private key, and after the start of its last line.
+    let (mut key_block, mut key_end) = (false, false);
+    let mut before = String::new();
     for piece in text.split_inclusive(char::is_whitespace) {
         let word = piece.trim_end();
+        let gap = &piece[word.len()..];
         if word.is_empty() {
             out.push_str(piece);
             continue;
         }
-        if label || private(word) {
-            out.push_str(WITHHELD);
-            out.push_str(&piece[word.len()..]);
-        } else {
-            out.push_str(piece);
+        // -----BEGIN ... KEY----- to -----END ... KEY-----
+        if key_block {
+            let ends = word.rfind("END");
+            if (key_end && word.contains("-----")) || ends.is_some_and(|at| word[at..].contains("-----")) {
+                (key_block, key_end) = (false, false);
+                out.push_str(WITHHELD);
+                out.push_str(gap);
+            }
+            key_end = key_block && (key_end || word.contains("-----END"));
+            continue;
         }
-        label = labels_secret(word);
+        if word.contains("-----BEGIN") {
+            key_block = true;
+            continue;
+        }
+        let (hide, after) = judge(word, &before, next);
+        before = word.to_lowercase();
+        out.push_str(if hide { WITHHELD } else { word });
+        out.push_str(gap);
+        next = if after == Next::Line && gap.contains('\n') { Next::Anything } else { after };
+    }
+    if key_block {
+        out.push_str(WITHHELD);
     }
     out
 }
 
-fn labels_secret(word: &str) -> bool {
-    let low = word.trim_matches(|c: char| !c.is_alphanumeric() && c != ':' && c != '=').to_lowercase();
-    low.strip_suffix([':', '=']).is_some_and(secret_name)
+/// What the words so far say about the next one.
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    Anything,
+    /// After a secret's name without a sign: `password`. Only a sign or a value-like word counts.
+    Named,
+    /// After `password:`, `token =` or `Bearer`: the value.
+    Value,
+    /// Inside a value in this quotation mark.
+    Quoted(char),
+    /// The rest of the line, for cookies.
+    Line,
+}
+
+const SCHEMES: [&str; 5] = ["bearer", "basic", "digest", "negotiate", "apikey"];
+
+/// Whether to withhold this word, and what it says about the next one.
+fn judge(word: &str, before: &str, next: Next) -> (bool, Next) {
+    let low = word.to_lowercase();
+    let bare = low.trim_matches(|c: char| !c.is_alphanumeric());
+    let scheme = SCHEMES.contains(&bare);
+    // "api key" and "private key" are names of two words.
+    let secret = |name: &str| secret_name(name) || name == "key" && secret_name(&format!("{} key", before.trim_matches(|c: char| !c.is_alphanumeric())));
+    // The value starts here, and goes on to the closing mark if it is quoted.
+    let value = |v: &str| {
+        let open = v.trim_start_matches(['(', '[', '{', ',']);
+        let mark = open.chars().next().filter(|c| matches!(c, '"' | '\'' | '`' | '“'));
+        let close = mark.map(|m| if m == '“' { '”' } else { m });
+        let scheme = SCHEMES.contains(&v.to_lowercase().trim_matches(|c: char| !c.is_alphanumeric()));
+        match close {
+            Some(c) if !open.chars().skip(1).any(|x| x == c) => Next::Quoted(c),
+            _ if scheme => Next::Value,
+            _ => Next::Anything,
+        }
+    };
+    match next {
+        Next::Line => return (true, next),
+        Next::Quoted(c) => return (true, if word.contains(c) { Next::Anything } else { next }),
+        Next::Value if matches!(word, "=" | ":" | "=>" | ":=" | "==" | "is") => return (false, Next::Value),
+        Next::Value => return (true, value(word)),
+        Next::Named if matches!(word, "=" | ":" | "=>" | ":=" | "==") => return (false, Next::Value),
+        Next::Named if matches!(low.as_str(), "is" | "was" | "ist" | "to") => return (false, Next::Named),
+        Next::Named if word.chars().any(|c| c.is_ascii_digit()) || bare.contains(['-', '_', '!', '$', '%', '#']) && !secret_name(bare) => return (true, Next::Anything),
+        _ => {}
+    }
+    // The name and its value in one word: `TOKEN=abc`, `"password":"x`, `--token=abc`.
+    if let Some((at, sign)) = low.char_indices().find(|(_, c)| matches!(c, '=' | ':')) {
+        let name = low[..at].trim_matches(|c: char| !c.is_alphanumeric());
+        if secret(name) {
+            if name.ends_with("cookie") {
+                return (at + sign.len_utf8() < word.len(), Next::Line);
+            }
+            let rest = word.get(at + sign.len_utf8()..).unwrap_or_default().trim_start_matches(['=', '>', ':']);
+            return if rest.trim_matches(['*', '_']).is_empty() { (false, Next::Value) } else { (true, value(rest)) };
+        }
+    }
+    if private(word) {
+        return (true, Next::Anything);
+    }
+    if scheme && bare != "basic" && bare != "digest" {
+        return (false, Next::Named);
+    }
+    let ends = word.ends_with(['.', ',', ';', '?', '!']);
+    // `--password abc` is a value whatever it looks like.
+    (false, if !secret(bare) || ends { Next::Anything } else if word.starts_with("--") { Next::Value } else { Next::Named })
 }
 
 fn secret_name(name: &str) -> bool {
-    ["password", "passwort", "passwd", "token", "secret", "api_key", "apikey", "api-key", "private_key", "client_secret"].iter().any(|s| name.ends_with(s))
+    let name = name.replace(['-', ' '], "_");
+    ["password", "passwort", "passwd", "passphrase", "pwd", "token", "secret", "api_key", "apikey", "private_key", "access_key", "secret_key", "privatekey", "accesskey", "secretkey",
+        "credential", "credentials", "authorization", "cookie"].iter().any(|s| name.ends_with(s))
 }
 
 fn private(word: &str) -> bool {
     let low = word.to_lowercase();
     let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
-    let folder = ["/home/", "/users/", "/root/", "/run/media/", "/run/user/", "/mnt/", "\\users\\"].iter().any(|p| low.contains(p)) || word.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '~').starts_with("~/");
-    let mail = bare.split_once('@').is_some_and(|(a, b)| !a.is_empty() && a != "git" && b.contains('.') && b != "users.noreply.github.com");
-    let token = ["ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "sk-", "xoxb-", "xoxp-", "akia", "glpat-", "eyj"].iter().any(|p| bare.len() >= 16 && bare.to_lowercase().starts_with(p));
-    let assigned = low.split_once(['=', ':']).is_some_and(|(name, value)| !value.is_empty() && secret_name(name.trim_matches(|c: char| !c.is_alphanumeric())));
+    // Only from the root: `src/home/page.ts` is in the repository.
+    let folder = ["/home/", "/users/", "/root/", "/run/media/", "/run/user/", "/mnt/", "/media/", "/volumes/", "\\users\\"].iter().any(|p| {
+        low.match_indices(p).any(|(at, _)| low[..at].chars().last().is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '.' | '-' | '_') || p.starts_with('\\') || low[..at].ends_with("file://")))
+    }) || word.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '~').starts_with("~/") || low.contains("=~/");
+    let mail = word.match_indices('@').any(|(at, _)| {
+        let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-');
+        let user: String = word[..at].chars().rev().take_while(|c| part(*c)).collect();
+        let host: String = word[at + 1..].chars().take_while(|c| part(*c)).collect();
+        let end = host.trim_end_matches('.').rsplit('.').next().unwrap_or_default().to_lowercase();
+        !user.is_empty() && user != "tig" && host.contains('.') && end.len() >= 2 && end.bytes().all(|b| b.is_ascii_alphabetic())
+            && !matches!(end.as_str(), "png" | "jpg" | "jpeg" | "svg" | "webp" | "gif" | "avif" | "ico") && host.trim_end_matches('.') != "users.noreply.github.com"
+    });
+    // `https://name:secret@host`
+    let login = low.split_once("://").and_then(|(_, r)| r.split('/').next()).and_then(|h| h.rsplit_once('@')).is_some_and(|(user, _)| user.contains(':'));
+    let token = ["ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "xoxb-", "xoxp-", "xoxa-", "akia", "asia", "glpat-", "npm_", "aiza", "eyj"].iter()
+        .any(|p| low.match_indices(p).any(|(at, _)| low[at..].len() >= 16 && low[..at].chars().last().is_none_or(|c| !c.is_alphanumeric())));
+    // An address in a private network.
+    let address = word.split(|c: char| !c.is_ascii_digit() && c != '.').any(|a| {
+        let n: Vec<u8> = a.trim_matches('.').split('.').filter_map(|p| p.parse().ok()).collect();
+        a.trim_matches('.').split('.').count() == 4 && matches!(n.as_slice(), [10, _, _, _] | [192, 168, _, _] | [172, 16..=31, _, _] | [100, 64..=127, _, _])
+    });
     // Long random text. Commits and hashes are hexadecimal, and paths have separators.
     let random = bare.len() >= 32 && bare.bytes().all(|b| b.is_ascii_alphanumeric() || b"+=".contains(&b)) && !bare.bytes().all(|b| b.is_ascii_hexdigit())
         && bare.bytes().any(|b| b.is_ascii_digit()) && bare.bytes().any(|b| b.is_ascii_uppercase()) && bare.bytes().any(|b| b.is_ascii_lowercase());
-    folder || mail || token || assigned || random
+    folder || mail || login || token || address || random
 }
 
 /// `2026-07-01 14:05 UTC`.

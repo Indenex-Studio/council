@@ -599,6 +599,13 @@ impl Service {
         Ok(rows)
     }
 
+    /// A finished run, for tests of what Council makes of it.
+    #[cfg(test)]
+    pub fn note_run(&self, thread: &str, tree: &str, command: &str, state: &str) {
+        self.db().execute("INSERT INTO runs(id,key,project_id,thread_id,command,dir,tree,source,lane,state,queued_ms,log_path,reusable) VALUES(?1,?1,'p',?2,?3,'',?4,'commit','light',?5,?6,'',0)",
+            params![uuid::Uuid::new_v4().to_string(), thread, command, tree, state, now_ms()]).unwrap();
+    }
+
     /// The finished runs one session started on a tree, oldest first.
     pub fn runs_of(&self, thread: &str, tree: &str) -> Result<Vec<Record>> {
         let db = self.db();

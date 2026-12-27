@@ -2617,7 +2617,7 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
          Fetch it with `git fetch origin {branch} {base}` and inspect exactly commit {head}, for example `git diff origin/{base}...{head}` and `git show {head}`. \
          Build and run the relevant tests in your environment. Never push to {branch}.\n\n\
          Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question.",
-        number = t.number, title = t.title, id = t.id,
+        number = t.number, title = review_rounds::cloud_safe(&t.title), id = t.id,
     );
     let route = review_rounds::route(true, account.kind.as_str());
     let task = format!("{task}\n\n{}", review_rounds::open(st, t, head, route).await?);
@@ -2632,7 +2632,7 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
     }
     let n = super::NewThread {
         project_id: t.project_id.clone(),
-        title: format!("Review: {}", t.title),
+        title: format!("Review: {}", review_rounds::cloud_safe(&t.title)),
         task,
         account_id: account.id.clone(),
         profile: "read_only".into(),
@@ -2841,7 +2841,19 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
     // The reviewer's newest message. An older verdict read again is harmless: each verdict for a
     // commit is recorded once.
     let Some(last) = st.store.items(&r.id, None)?.into_iter().rev().find(|i| i.kind == "assistant") else { return Ok(()) };
-    let Some((outcome, sha)) = super::cloud::parse_verdict(&last.text) else { return Ok(()) };
+    // A cloud reviewer was started for one exact commit, and can push: its verdict counts only for
+    // that commit (a commit it pushed itself never counts). No recorded start commit: no verdict.
+    let started = if r.created_by == ORIGIN {
+        history(st, target)?.into_iter().find(|c| c.detail.as_deref() == Some(r.id.as_str())).map(|c| c.sha)
+    } else {
+        history(st, &r.id)?.into_iter().find(|c| c.action == "review-head").map(|c| c.sha)
+    };
+    let Some((outcome, sha)) = super::cloud::parse_verdict(&last.text) else {
+        return match started {
+            Some(head) => no_verdict_line(st, r, target, &head, &last).await,
+            None => Ok(()),
+        };
+    };
     let items = st.store.items(target, None)?;
     if verdicts(&items).iter().any(|v| v.by_thread == r.id && v.sha == sha) {
         return Ok(());
@@ -2854,16 +2866,10 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
     if handled || !claim(st, &r.id, &sha, &step, None)? {
         return Ok(());
     }
-    // A cloud reviewer was started for one exact commit, and can push: its verdict counts only for
-    // that commit (a commit it pushed itself never counts). No recorded start commit: no verdict.
-    let started = if r.created_by == ORIGIN {
-        history(st, target)?.into_iter().find(|c| c.detail.as_deref() == Some(r.id.as_str())).map(|c| c.sha)
-    } else {
-        history(st, &r.id)?.into_iter().find(|c| c.action == "review-head").map(|c| c.sha)
-    };
     if started.as_deref() != Some(sha.as_str()) {
         complete(st, &r.id, &sha, &step);
         let why = "its verdict names another commit than the one it was started on";
+        review_rounds::keep_refused(st, r, &st.store.thread(target)?, &sha, &Given::message(&last.text, outcome, &last.id), why);
         refused(st, r, target, why).await;
         anyhow::bail!("{why}");
     }
@@ -2908,6 +2914,31 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
             Err(e)
         }
     }
+}
+
+/// A finished cloud review that handed something in without a verdict line Council can read. It is kept
+/// for whoever completes it, and holds the commit if it says that something must change.
+async fn no_verdict_line(st: &Arc<AppState>, r: &Thread, target: &str, head: &str, last: &Item) -> Result<()> {
+    let step = format!("cloud-verdict:{}", last.id);
+    if review_rounds::is_legacy(&st.store, &r.id) || !claim(st, &r.id, head, &step, None)? {
+        return Ok(());
+    }
+    let kept = review_rounds::malformed(st, r, target, head, &last.text, &last.id);
+    if kept.is_err() {
+        release(st, &r.id, head, &step);
+    }
+    let Some(problems) = kept? else {
+        release(st, &r.id, head, &step);
+        return Ok(());
+    };
+    if review_rounds::held(&st.store, target, head)?.is_some() {
+        super::withdraw_clearance(st, &st.sink(), &st.store.thread(target)?, head, super::Withdrawn::FailedReview).await;
+    }
+    complete(st, &r.id, head, &step);
+    if r.created_by != ORIGIN && !super::claude_cloud::applies(r) {
+        complete_or_retire(st, r, target, &format!("{problems}")).await?;
+    }
+    Err(problems.into())
 }
 
 /// GitHub couldn't be reached for a verdict that is there: the reviewer has nothing to repeat.
