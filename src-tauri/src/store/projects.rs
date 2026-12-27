@@ -5,6 +5,28 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+/// Reports from players or users, read from the project's GitHub issues (see projects::player_reports).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PlayerReports {
+    pub enabled: bool,
+    /// How the title of a report starts, e.g. "F8:". Empty = any title.
+    pub title_prefix: String,
+    /// The label a report has. Empty = any. One of the two is needed.
+    pub label: String,
+    /// Workers on reports at the same time, and started in 24 hours.
+    pub at_once: u32,
+    pub per_day: u32,
+    /// Fixes that passed review may merge without asking the user.
+    pub merge_without_asking: bool,
+}
+
+impl Default for PlayerReports {
+    fn default() -> Self {
+        Self { enabled: false, title_prefix: String::new(), label: String::new(), at_once: 2, per_day: 10, merge_without_asking: false }
+    }
+}
+
 /// Which tools this project's workers get, on top of their permission profile.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -31,11 +53,12 @@ pub struct WorkerTools {
     pub codex_cloud_env: String,
     /// Repo folders (besides the root's .md files, docs/ and wiki/) whose Markdown goes into Knowledge.
     pub knowledge_paths: Vec<String>,
+    pub player_reports: PlayerReports,
 }
 
 impl Default for WorkerTools {
     fn default() -> Self {
-        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, claude_cloud_default: false, codex_cloud_env: String::new(), knowledge_paths: vec![] }
+        Self { mcp_off: vec![], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: false, cloud_default: false, claude_cloud_default: false, codex_cloud_env: String::new(), knowledge_paths: vec![], player_reports: PlayerReports::default() }
     }
 }
 

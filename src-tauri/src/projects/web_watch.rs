@@ -238,13 +238,15 @@ fn escalated(st: &AppState, t: &Thread, head: Option<&str>) -> bool {
     head.is_some_and(|h| autopilot::completed_at(st, &t.id, h, "escalate").is_some())
 }
 
+const VERBS: [&str; 2] = ["continues", "replaces"];
+
 /// Whether `text` says that it continues or replaces thread `n` or its branch, as in "(replaces T12
 /// and T14)". Only what directly follows the verb counts: anything else may just mention it.
 fn continues(text: &str, n: i64, branch: Option<&str>) -> bool {
     const LINKS: [&str; 13] = ["and", "the", "thread", "threads", "worker", "workers", "work", "branch", "of", "on", "from", "silent", "stalled"];
     let text = text.to_lowercase();
     let branch = branch.map(str::to_lowercase);
-    ["continues", "replaces"].iter().any(|verb| text.match_indices(verb).any(|(i, _)| {
+    VERBS.iter().any(|verb| text.match_indices(verb).any(|(i, _)| {
         if text[..i].chars().next_back().is_some_and(char::is_alphanumeric) {
             return false;
         }
@@ -270,6 +272,18 @@ fn continues(text: &str, n: i64, branch: Option<&str>) -> bool {
     }))
 }
 
+/// Whether `new` says in its title or task that it continues or replaces `old`. A player's words in
+/// its task say nothing about that.
+pub(super) fn takes_over(new: &Thread, old: &Thread) -> bool {
+    continues(&format!("{}\n{}", new.title, super::player_reports::without_report(&new.task)), old.number, old.branch.as_deref())
+}
+
+/// Whether `new` can be such a worker at all.
+pub(super) fn takes_over_any(new: &Thread) -> bool {
+    let text = format!("{}\n{}", new.title, new.task).to_lowercase();
+    VERBS.iter().any(|v| text.contains(v))
+}
+
 /// Newer work that already continues this thread, started by the coordinator or the user. Starting
 /// another session here too would do it twice.
 pub(super) fn successor(store: &Store, t: &Thread) -> Result<Option<Thread>> {
@@ -285,7 +299,7 @@ pub(super) fn successor(store: &Store, t: &Thread) -> Result<Option<Thread>> {
         if crate::orchestration::dispatch::facts(store, &w.id)?["dependencies"].as_array().is_some_and(|d| d.iter().any(|d| d == &t.id)) {
             continue;
         }
-        if continues(&format!("{}\n{}", w.title, w.task), t.number, t.branch.as_deref()) {
+        if takes_over(&w, t) {
             return Ok(Some(w));
         }
     }
