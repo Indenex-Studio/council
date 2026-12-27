@@ -103,7 +103,7 @@ pub(crate) struct State {
 impl State {
     /// A ready clock survives passes that did not visit the worker. A visit that
     /// finds anything else, or another queue generation, restarts it.
-    fn observe(&mut self, pass: Pass, now: i64) {
+    pub(crate) fn observe(&mut self, pass: Pass, now: i64) {
         self.pass += 1;
         if pass.from_head {
             self.cycle_start = self.pass;
@@ -123,6 +123,15 @@ impl State {
             let start = self.cycle_start;
             self.visits.retain(|_, v| v.pass >= start);
         }
+    }
+
+    /// Workers of a project that the latest pass still found ready to start after at least `min` ms:
+    /// thread, queue generation and since when. Holds and unchecked workers are never among them.
+    pub(crate) fn stalled(&self, project: &str, min: i64) -> Vec<(String, i64, i64)> {
+        self.visits.iter().filter_map(|((p, id, generation), v)| match v.verdict {
+            Verdict::Ready { since } if p == project && v.pass == self.pass && v.at - since >= min => Some((id.clone(), *generation, since)),
+            _ => None,
+        }).collect()
     }
 
     /// The pass stopped early. Nothing about the queue can be carried over.

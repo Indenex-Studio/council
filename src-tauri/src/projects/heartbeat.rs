@@ -212,6 +212,12 @@ async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i
         for text in notes {
             coordinator::hold_plain(st, &p.id, text);
         }
+        // Trouble that keeps coming back in this project's records. Advice only (see `improvement`).
+        if full && s.heartbeat_minutes > 0 {
+            if let Err(e) = super::improvement::pass(st, &coord, now) {
+                eprintln!("council: couldn't check a project's records for recurring trouble: {e:#}");
+            }
+        }
         // Wake a coordinator that isn't running when notes are waiting for it (only one the user has
         // already used, so a project nobody talks to never starts spending usage).
         if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || super::net::cut_off(st, &coord).is_some() {

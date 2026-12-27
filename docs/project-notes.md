@@ -14,6 +14,7 @@ repository is public, so account details, the owner's own data and anything abou
 | Model choice, reservations, reviews | [orchestration-contract.md](orchestration-contract.md), [orchestration-policy.md](orchestration-policy.md) |
 | What the Claude and Codex CLIs do | [cli-notes.md](cli-notes.md) |
 | Instructions to local workers | [durable-instructions.md](durable-instructions.md) |
+| Recurring trouble that Council points out, and who decides | [improvement-advisories.md](improvement-advisories.md) |
 
 ## Decisions of the owner
 
@@ -27,6 +28,8 @@ repository is public, so account details, the owner's own data and anything abou
 - **Usage limits must not stop work.** Work and reviews may move to another account or provider. A requested effort is
   never dropped silently.
 - **The owner is not sent to claude.ai** to find, check or stop a session, and isn't asked to clean up by hand. Council recovers by itself.
+- **Every improvement that Council suggests is the owner's to approve,** each one, for its exact scope and revision. Council only
+  detects, explains and compares ([improvement-advisories.md](improvement-advisories.md)).
 - **Two themes:** Paper (light) and Deep navy (dark). Older theme names still load and map to one of them.
 - **Installing and restarting Council is the owner's.** Permission to merge or publish belongs to the project
   it was given in. New work has to get its own.

@@ -69,6 +69,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
             json!({"window_minutes": {"type": "integer", "minimum": 1, "maximum": projects::throughput::MAX_WINDOW_MINUTES, "description": "How far back to measure. Default 60."}}),
             &[],
         ));
+        t.push(tool("improvement_advisories", "This project's improvement advisories from Council: what it counted, whether the user confirmed a change, and the same count before and after. Unknown means too little evidence. Reads only and approves nothing.", json!({}), &[]));
         t.push(tool("list_devices", "The computers that can run workers: this one and the user's other devices (Settings → Devices), with where new workers go by default.", json!({}), &[]));
     }
     if owner != Owner::Worker {
@@ -637,6 +638,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let minutes = args["window_minutes"].as_u64().map(|m| m.min(u32::MAX as u64) as u32);
             Ok(serde_json::to_string_pretty(&projects::throughput::summary(st, minutes)?)?)
         }
+        "improvement_advisories" => Ok(serde_json::to_string_pretty(&projects::improvement::list(st, &g.project_id, crate::store::now_ms())?)?),
         "list_workers" => {
             let threads = st.store.threads(Some(&g.project_id))?;
             let open = projects::auto_publish::open_now(st, &g.project_id, &threads).await;

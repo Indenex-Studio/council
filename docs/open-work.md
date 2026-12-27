@@ -16,6 +16,8 @@ The proof uses stand-ins for GitHub, Claude and Codex. Check the first real case
 - The Optimization page on a large real database (v0.1.68).
 - A chat that Council resumed, opened in the ChatGPT app (v0.1.69). Finished workers' chats that are never resumed keep
   failing there.
+- Improvement advisories ([improvement-advisories.md](improvement-advisories.md)). Tested on made-up histories only, so the limits for
+  what counts as a pattern haven't met a real project yet.
 
 ## Unfinished
 
