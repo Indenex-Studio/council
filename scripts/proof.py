@@ -251,14 +251,18 @@ GLOBAL = (r"(?i)(^|/)(\.[^/]*|node_modules|target|dist|gen|build\.rs|cargo\.[^/]
           r"[^/]*\.(lock|toml)|[^/]*(config|setup|workspace)[^/]*)(/|$)")
 SOURCES = [(r"src-tauri/(src|tests)/([\w-]+/)*[\w-]+\.rs", {"frontend", "types"}),
            (r"src/([\w-]+/)*[\w-]+(\.[\w-]+)*\.(ts|svelte|css)", {"offline"})]
-# What a retry looks at in the checkout beside the commit's own files. RENEWED: installed anew by every run, or
-# cargo's. MADE: what a check makes in place, which has to stay as that check left it. Anything else must not change.
+# What a retry looks at in the checkout beside the commit's own files. RENEWED: installed anew by every run, or cargo's.
+# MADE: what a check makes in place. CARGOS: where a check lets cargo build. Both have to stay as the last check that
+# writes there left them (WRITES). LINKS: the only ones there may be. Anything else must not change.
 RENEWED = (".git", "node_modules", "src-tauri/target")
 MADE = {"build": ("dist", "src-tauri/gen"), "offline": ("src-tauri/target/core", "src-tauri/target/docs")}
-CARGOS = "src-tauri/target/core/target"
+CARGOS = {"build": "src-tauri/target", "offline": "src-tauri/target/core"}
+WRITES = {"build": "build", "rust": "build", "offline": "offline"}
+LINKS = {"src-tauri/target/core/tests": "../../tests", "src-tauri/target/docs": "../../docs"}
 # Settings that differ from one shell to the next and that no check reads. Every other one counts.
 HARMLESS = ("_", "SHLVL", "OLDPWD", "TRACEPARENT")
 # Settings that name a file or folder which Claude itself writes to all the time.
+TEMPORARY = ("HOME", "PWD", "TMPDIR", "TMP", "TEMP")  # name a folder that is in use for everything
 WRITTEN = ("CLAUDE_CODE_DIAGNOSTICS_FILE", "CLAUDE_SESSION_INGRESS_TOKEN_FILE", "CLAUDE_CODE_CHILD_NOTES_DIR")
 # Where the system's programs, libraries and settings are.
 SYSTEM = ("/usr", "/etc")
@@ -378,23 +382,51 @@ def contents(path):
 
 
 def tree(folder, *skip):
-    """The marks of every file below a folder. A folder that can't be read is as closed to the checks."""
-    found = []
+    """The marks of every file below a folder, and the links to folders in it, which are not followed. A folder that
+    can't be read is as closed to the checks."""
+    found, links = [], []
     for at, folders, files in os.walk(folder, onerror=lambda e: found.append((e.filename, "closed"))):
         folders[:] = sorted(f for f in folders if os.path.join(at, f) not in skip)
         found += [(os.path.join(at, f), marks(os.path.join(at, f))) for f in sorted(files) if os.path.join(at, f) not in skip]
-        found += [(os.path.join(at, f), os.readlink(os.path.join(at, f)) if os.path.islink(os.path.join(at, f)) else "folder") for f in folders]
+        links += [os.path.join(at, f) for f in folders if os.path.islink(os.path.join(at, f))]
+        found += [(os.path.join(at, f), "folder") for f in folders]
+    return found + [(link, os.readlink(link)) for link in links], links
+
+
+def named_paths(value):
+    """Every file and folder that a setting names, alone, in a list or behind a flag, also with spaces in its name.
+    What a name could mean in more than one way counts in each."""
+    found = {value} if os.path.exists(value) else set()
+    ends = [m.start() for m in re.finditer(r"[\s:=,;\"'()\[\]{}]|$", value)]
+    # Where a path can begin: not in the middle of one, but right behind a flag like -I.
+    for start in (m.start() for m in re.finditer(r"(?:(?<![\w./~-])|(?<=[\s:=,;\"']-[A-Za-z])|(?<=^-[A-Za-z])|(?<=system))(?:~?/|\.\.?/)", value)):
+        for end in (e for e in ends if start < e < start + 4096):
+            path = value[start:end]
+            # A relative one starts from where the checks run.
+            for at in [os.path.expanduser(path)] if path[0] in "/~" else [str(ROOT / path), str(ROOT / "src-tauri" / path)]:
+                if os.path.exists(at):
+                    found.add(at)
     return found
+
+
+PYTHON = """import json, os, site, sys
+print(json.dumps([sys.version, sys.executable, [sys.prefix, sys.exec_prefix, sys.base_prefix, sys.base_exec_prefix,
+                  site.getusersitepackages(), *site.getsitepackages(), *filter(None, sys.path)]]))"""
 
 
 def tool_folders(environ):
     """The folders that hold the tools, and what they come with: a version alone doesn't say that they are the same."""
     sysroot = answers(["rustc", "--print", "sysroot"])
     node = shutil.which("node")
-    if not sysroot or not node:
+    # Python runs a file it finds among its packages (usercustomize, sitecustomize, *.pth) before anything else.
+    pythons = [answers([python, "-B", "-c", PYTHON]) for python in dict.fromkeys((sys.executable, shutil.which("python3"))) if python]
+    if not sysroot or not node or None in pythons:
         return None
     cargo = Path(environ.get("CARGO_HOME") or Path.home() / ".cargo")
-    return [*SYSTEM, sysroot, str(Path(node).resolve().parents[1]), str(cargo / "registry/src"), str(cargo / "git/checkouts")]
+    return [*SYSTEM, sysroot, str(Path(node).resolve().parents[1]), str(cargo / "registry/src"), str(cargo / "git/checkouts"),
+            # Where Node looks for a package last of all.
+            *(str(Path.home() / f) for f in (".node_modules", ".node_libraries")),
+            *(folder for python in pythons for folder in json.loads(python)[2])]
 
 
 def surroundings(environ):
@@ -421,20 +453,31 @@ def surroundings(environ):
             files += [folder / ".cargo/config.toml", folder / ".cargo/config", *(f for f in sorted(folder.iterdir()) if re.search(ABOVE, f.name) and f.is_file())]
         found = [(f, os.listdir(f) and [(e.name, marks(e.path)) for e in sorted(os.scandir(f), key=lambda e: e.name)])
                  for f in environ.get("PATH", "").split(os.pathsep) if os.path.isdir(f)]
-        # Files and folders that a setting names, alone, in a list or behind a flag. Not a folder that holds the
-        # checkout, the home folder or everyone's passing files: what of those counts is looked at by itself.
+        # A folder that holds the checkout, the home folder or everyone's passing files can't be looked at whole.
         busy = {str(up) for f in (ROOT, Path.home(), Path(tempfile.gettempdir())) for up in (f.resolve(), *f.resolve().parents)}
-        named = [v for k, v in settings if k not in ("PATH", *WRITTEN)] + [value for _, value in git_settings]
-        for path in sorted({path for v in named for path in (v, *re.findall(r"/[^\s:=,;\"']+", v))}):
+        named = [v for k, v in settings if k not in ("PATH", *WRITTEN, *TEMPORARY)] + [value for _, value in git_settings]
+        for path in sorted({path for v in named for path in named_paths(v)}):
             if os.path.isfile(path):
                 files.append(path)
-            elif os.path.isdir(path) and os.path.realpath(path) not in busy:
+            elif os.path.isdir(path):
                 folders.append(path)
+        # Links to folders are followed, too. Each folder is looked at once, so a circle of links ends.
         walked = []
-        for folder in map(os.path.realpath, folders):
-            if not any(Path(folder).is_relative_to(done) for done in walked):
-                walked.append(folder)
-                found.append(tree(folder))
+        for folder in folders:
+            real = os.path.realpath(folder)
+            if real in busy or real.startswith(("/proc", "/sys", "/dev")):
+                return None
+            if any(Path(real).is_relative_to(done) for done in walked):
+                continue
+            walked.append(real)
+            if os.path.isfile(real):  # packages can come in one file, too
+                found.append((real, contents(real)))
+                continue
+            if Path(real).is_relative_to(ROOT):
+                continue  # compared with the commit, or as left behind
+            below, links = tree(real)
+            found.append((real, below))
+            folders += [os.path.realpath(link) for link in links]  # the loop goes on to these
         files = [(str(f), contents(f)) for f in files]
     except (OSError, ValueError, subprocess.CalledProcessError):
         return None
@@ -460,35 +503,31 @@ def files_in(folder, *skip):
 
 
 def made_files(name):
-    """What a check has made in place, as one value. None when that can't be known."""
+    """What a check has made in place, and what cargo keeps for it, as one value each. None when that can't be known. Cargo
+    goes by a file's date, so a file changed there by anything else can go unnoticed by it."""
     found = []
+    # The folder of one check can lie in that of another.
+    others = [folder for check in CARGOS if check != name for folder in (CARGOS[check], *MADE[check]) if not (ROOT / CARGOS[name]).is_relative_to(ROOT / folder)]
     try:
         for made in MADE[name]:
             here = ROOT / made
             if here.is_dir() and not here.is_symlink():
-                found += [(path, mode, hashlib.sha256(data).hexdigest()) for path, mode, data in files_in(made, CARGOS)]
+                found += [(path, mode, hashlib.sha256(data).hexdigest() if mode != "120000" else os.fsdecode(data))
+                          for path, mode, data in files_in(made, f"{CARGOS[name]}/target")]
             elif os.path.lexists(here):
                 found.append((made, "120000", os.readlink(here)))
-        for path, mode, _ in found:
-            # A link into the commit's own files is one of them. Any other can stand for anything.
-            to = (ROOT / path).resolve()
-            if mode == "120000" and not (to.exists() and to.is_relative_to(ROOT)
-                                         and not any(to.is_relative_to(ROOT / r) for r in (*RENEWED, *sum(MADE.values(), ())))):
-                return None
+        kept, links = tree(str(ROOT / CARGOS[name]), *(str(ROOT / f) for f in others), *map(str, (OUT, LOCK, RUN_LOG, EARLIER)))
+        links = [(path, to) for path, mode, to in found if mode == "120000"] + [(os.path.relpath(link, ROOT), os.readlink(link)) for link in links]
     except (OSError, ValueError):
         return None
-    return hashlib.sha256(repr(found).encode()).hexdigest()
+    if any(LINKS.get(path) != to for path, to in links):
+        return None  # it can stand for anything
+    return tuple(hashlib.sha256(repr(part).encode()).hexdigest() for part in (found, kept))
 
 
-def left_behind():
-    """What the runs here have left for the next one, as one value: what the checks made, and all that cargo keeps.
-    Cargo goes by a file's date, so a file changed there by anything else can go unnoticed by it. None when not known."""
-    made = {name: made_files(name) for name in MADE}
-    try:
-        cargos = tree(LOCK.parent, *map(str, (OUT, LOCK, RUN_LOG, EARLIER)))
-    except OSError:
-        return None
-    return None if None in made.values() else hashlib.sha256(repr((made, cargos)).encode()).hexdigest()
+def left_behind(made):
+    """What the runs here have left for the next one, as one value. None when a part of it isn't known."""
+    return None if None in made.values() else hashlib.sha256(repr(sorted(made.items())).encode()).hexdigest()
 
 
 def other_files(commit):
@@ -503,12 +542,12 @@ def other_files(commit):
     folders = {str(parent) for path in committed for parent in Path(path).parents}
     try:
         for path, mode, data in files_in("", *RENEWED, *MADE["build"]):
+            if mode == "120000":
+                return None  # it can stand for anything, also when the commit has it: what it points to isn't compared
             if path in committed:
                 named = hashlib.new("sha256" if len(committed[path][1]) == 64 else "sha1", b"blob %d\0" % len(data) + data).hexdigest()
                 if committed.pop(path) != [mode, named]:
                     return None
-            elif mode == "120000":
-                return None  # it can stand for anything
             elif path not in folders:
                 other.append((path, mode, hashlib.sha256(data).hexdigest()))
     except (OSError, ValueError):
@@ -555,13 +594,29 @@ def listed_runs():
     return runs
 
 
+def reported(entry, fresh):
+    """How a run ended by its own saved report, in the words of the checkout's list. ValueError unless what the record
+    says of it is the same: which checks it ran, and which of them passed."""
+    text = (STORE / "runs" / str(entry["run"]) / "proof.json").read_bytes()
+    result = json.loads(text)
+    ran = {s["name"]: s for s in result["steps"]}
+    passed = {n: (s["detail"], s["seconds"]) for n, s in ran.items() if s["pass"] and n in STEPS}
+    failed = [s["name"] for s in result["steps"] if not s["pass"]]
+    if (hashlib.sha256(text).hexdigest() != entry["report"]["proof.json"] or (result["commit"], result["tree"]) != (entry["commit"], entry["tree"])
+            or result["pass"] == bool(failed) or len(ran) != len(result["steps"])
+            or set(fresh) != set(STEPS) - {s["name"] for s in result.get("reused", [])} or not set(passed) <= set(fresh)
+            or {n: (p["detail"], p["seconds"]) for n, p in entry["passed"].items()} != (passed if entry["sealed"] is True else {})):
+        raise ValueError("the record and the report differ")
+    return f"FAIL ({', '.join(failed)})" if failed else "PASS"
+
+
 def last_runs(run_id, mine, around, other, left):
     """For each check, how it last ran here: its pass (a dict), when that can still be relied on, or else why
     not (a sentence). Only a check's last run counts: an older pass says nothing once it has failed since, or
     was started again and never finished. Every run is written down in two places, the checkout's list and the
-    record. From a pass on, both must tell of the same runs in the same order, and nothing else: what is missing
-    or out of place may have been a failure."""
-    last, begun, open_run, ended = {}, [], None, None
+    record. From a pass on, both must tell of the same runs in the same order, and of each run what its own report
+    says: what is missing, out of place or different may have been a failure."""
+    last, begun, open_run, ended, reports = {}, [], None, None, {}
     damaged = "the record of earlier runs here is damaged or not whole"
     try:
         lines = (STORE / "runs.jsonl").read_text().splitlines()
@@ -575,6 +630,8 @@ def last_runs(run_id, mine, around, other, left):
             if entry["event"] == "start":
                 if run in begun or entry["after"] != (begun[-1] if begun else None):
                     last = dict.fromkeys(STEPS, damaged)  # a run is missing in between
+                if open_run:  # the one before never ended, so nothing says what it ran
+                    last = dict.fromkeys(STEPS, "an earlier run here was cut off")
                 begun.append(run)
                 open_run = run, [str(n) for n in entry["fresh"]]
                 last.update(dict.fromkeys(open_run[1], "its last run here was cut off"))
@@ -583,6 +640,7 @@ def last_runs(run_id, mine, around, other, left):
             if began != run:
                 raise ValueError("another run ended")
             passes, files = entry["passed"], entry["report"]
+            reports[run] = reported(entry, fresh)
             for name in fresh:
                 passed = passes.get(name)
                 if entry["sealed"] is not True:
@@ -603,7 +661,7 @@ def last_runs(run_id, mine, around, other, left):
                     last[name] = {"commit": str(entry["commit"]), "tree": str(entry["tree"]), "run": run, "detail": str(passed["detail"]),
                                   "seconds": int(passed["seconds"]), "files": {str(k): str(v) for k, v in {**files, **passed["files"]}.items()}}
             ended = entry["left"]
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             # What can't be read may have been a failure. Nothing before it counts.
             last, open_run = dict.fromkeys(STEPS, damaged), None
     runs = [r for r in listed_runs() if not r or r[0] != run_id]
@@ -613,8 +671,7 @@ def last_runs(run_id, mine, around, other, left):
             continue
         run = passed["run"]
         since = order[order.index(run):] if run in order else []
-        failed = re.fullmatch(r"FAIL \((.*)\)", outcomes.get(run, ""))
-        if since != begun[begun.index(run):] or not (outcomes[run] == "PASS" or failed and name not in failed[1].split(", ")):
+        if since != begun[begun.index(run):] or any(outcomes[r] != reports.get(r) for r in since):
             last[name] = damaged
         elif not left or ended != left:
             last[name] = "what the runs here made isn't as the last one left it"
@@ -743,7 +800,8 @@ def report(result):
         lines += [f"| {s['title']} | `{s['commit']}` | {s['detail']} | {s['seconds']} s | `reused/{s['run']}/` |" for s in reused]
     if result.get("retry"):
         ran = [f"{s['title']}: {result['why'][s['name']]}" for s in result["steps"] if s["name"] in result["why"]]
-        lines += ["", ("Run again, and why. " if reused else "Asked to retry, but nothing could be taken from an earlier pass. ") + "; ".join(ran) + ".",
+        lines += ["", ("Run again, and why. " if reused else "Asked to retry, but nothing could be taken from an earlier pass. ") + "; ".join(ran) + "."
+                  if ran else "Nothing had to run again.",
                   "", "The checks above the reused ones ran on this commit; the reused ones did not. A review, and a commit that changes "
                   "the version or is main itself, run every check: `python3 scripts/proof.py`."]
     return "\n".join(lines) + "\n"
@@ -1022,10 +1080,10 @@ def prove(base, retry=False):
     base_commit = git("rev-parse", base)
     run_id = f"{os.getpid()}-{time.time_ns()}"
     note_run(run_id, commit, "cut off")
-    done, active = {}, {}
+    done, active, drifted = {}, {}, set()
     mine, around = identity(os.environ), surroundings(os.environ)
-    other, left = other_files(commit), left_behind()
-    made = {name: made_files(name) for name in MADE}
+    other, made = other_files(commit), {name: made_files(name) for name in MADE}
+    left = left_behind(made)
     after = [r and r[0] for r in listed_runs()][-2:-1]  # the run before this one
     reused, why = plan(run_id, commit, base_commit, mine, around, other, left) if retry else ({}, {})
     # Written before any check starts: from here on, a check that runs has no earlier pass to fall back on. When it
@@ -1074,7 +1132,7 @@ def prove(base, retry=False):
         except OSError:
             return
         record({"event": "end", "run": run_id, "commit": commit, "tree": tree, "identity": mine, "surroundings": around, "other": other,
-                "left": left_behind() if sealed else None, "sealed": sealed, "report": files, "passed": passed})
+                "left": left_behind(made) if sealed else None, "sealed": sealed, "report": files, "passed": passed})
 
     # The packages this commit locks, not whatever an earlier commit left installed.
     began = time.monotonic()
@@ -1096,14 +1154,21 @@ def prove(base, retry=False):
                 broken = [STEPS[m][1] for m in NEEDS.get(name, []) if not done.get(m, {}).get("pass")]
                 if broken:
                     raise Failed(f"not run, because it needs {' and '.join(broken)}, which failed")
+                # What something else changed there between two checks is never taken for what this one leaves.
+                if name in WRITES and made[WRITES[name]] != made_files(WRITES[name]):
+                    drifted.add(WRITES[name])
                 detail, ok = STEPS[name][0](name), True
             except Exception as e:  # a crash in a check is a failed check, never a missing one
                 log = OUT / f"{name}.log"
                 detail, ok = f"{e} (log: {log})" if log.exists() else str(e), False
             seconds = round(time.monotonic() - began)
             done[name] = {"name": name, "title": STEPS[name][1], "pass": ok, "detail": detail, "seconds": seconds}
-            if name in MADE:
-                made[name] = made_files(name)  # before anything else can change it
+            if name in WRITES:
+                maker, now = WRITES[name], made_files(WRITES[name])  # before anything else can change it
+                # One that only uses what another made in place (Rust and `dist`) leaves that as it was.
+                if maker != name and now and made[maker] and now[0] != made[maker][0]:
+                    drifted.add(maker)
+                made[maker] = None if maker in drifted else now
             del active[name]
             if not ok:
                 failed = ", ".join(n for n, s in list(done.items()) if not s["pass"])

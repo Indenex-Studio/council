@@ -84,8 +84,9 @@ It runs what failed, what belongs with it, and everything the fix can reach. It 
 - **That run ended whole:** with its report in place, on the commit, the files and the tools it began with. The run
   is written down as finished only after its report, so one that was cut off at any point before that supplies nothing.
 - **Every run since is written down.** Each run is listed in `src-tauri/target/` and in the record, and names the run
-  before it. From a pass on, both must tell of the same runs in the same order. Whatever is missing, out of place or
-  unreadable may have been a failure, so nothing from before it counts.
+  before it. From a pass on, both must tell of the same runs in the same order, and of each run which checks it ran and
+  how they ended, just as its own saved report does. Whatever is missing, out of place, different or unreadable may
+  have been a failure, so nothing from before it counts. That includes a run that was cut off.
 - **No file the check can read has changed since the commit it passed on.** Every path that differs between
   that commit and this one counts, with both ends of a move and what was deleted. That commit must still be
   in the checkout, and this one must be built on it. The comparison always starts from the commit the check really
@@ -93,11 +94,16 @@ It runs what failed, what belongs with it, and everything the fix can reach. It 
 - **Nothing else in the checkout has changed either,** whatever git was told to ignore. Every file is compared by
   its contents, so a file hidden by `.gitignore`, `.git/info/exclude`, `assume-unchanged` or `skip-worktree` counts. `dist`,
   `src-tauri/gen` and `src-tauri/target` must be as the last run left them, so after a build or `cargo test` by hand a retry
-  runs everything. Only the root's `node_modules`, which every run installs anew, is not looked at.
+  runs everything. So does a change that something else makes there between two checks of a run. While cargo itself is at
+  work, its files can't be told from others. Only the root's `node_modules`, which every run installs anew, is not
+  looked at. While there is a link in the checkout, in the commit or not, nothing is left out, because what it points to
+  can change unseen.
 - **The tools and settings are the same:** this script, every installed system package, the files under `/usr` and `/etc`,
-  Rust's and Node's own folders, the unpacked crates, every program on the path, git's settings, the settings files
-  above the checkout, and every environment variable with the files and folders it names. A tool replaced by another of
-  the same version, size and date shows. Four variables that differ from shell to shell don't count (`HARMLESS` in the
+  the folders of Rust, Node and Python with everybody's and the user's own packages, the unpacked crates, every program
+  on the path, git's settings, the settings files above the checkout, and every environment variable with the files and
+  folders it names, also in a list and with spaces. Links in those folders are followed; one to a folder that is always
+  in use, such as the home folder, makes the retry run everything. A tool replaced by another of the same version, size
+  and date shows. Four variables that differ from shell to shell don't count (`HARMLESS` in the
   script). Values are only kept as part of one hash. A session that was started again has other variables, so its first
   retry runs everything.
 - **All of that still holds at the end.** When anything a reused check relies on changed while the others ran, the

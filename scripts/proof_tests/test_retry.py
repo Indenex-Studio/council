@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import signal
+import site
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,7 @@ def stand_in(name):
             if (core / "build.rs").exists():
                 raise Failed("a build script that isn't in the commit")
         if say.startswith("write "):  # something outside changes while this check runs
+            Path(say.split(" ", 1)[1]).parent.mkdir(parents=True, exist_ok=True)
             Path(say.split(" ", 1)[1]).write_text("changed meanwhile")
         if say == "spoil":
             (ROOT / "dist/index.html").write_text("not what the build made")
@@ -69,7 +71,18 @@ def stand_in(name):
 # What goes wrong around the checks: a line that can't be written, and an end at the worst moment.
 def told(what):
     return (ROOT.parent / "told" / what).exists()
-really_record, really_report = record, report
+really_record, really_report, really_made = record, report, made_files
+planted = set()
+def made_files(name):
+    # What `then <path>` asks for is written once the check that says it is over: after a look at what it made.
+    found = really_made(name)
+    for check in ("build", "tools"):
+        say = (ROOT.parent / "told" / check).read_text() if told(check) else ""
+        if say.startswith("then ") and (OUT / f"{check}.log").exists() and check not in planted:
+            planted.add(check)
+            (ROOT / "src-tauri/target" / say[5:]).parent.mkdir(parents=True, exist_ok=True)
+            (ROOT / "src-tauri/target" / say[5:]).write_text("not cargo's")
+    return found
 def record(entry):
     if told("die before " + entry["event"]):
         os._exit(9)
@@ -83,6 +96,8 @@ missing = lambda: []
 wait, time.sleep = time.sleep, lambda seconds: wait(min(seconds, 0.05))  # `follow` looks once a second
 environment = lambda: "a stand-in"
 SYSTEM = ()  # all of /usr takes a second each time, and the tools here are the stand-ins
+really_folders = tool_folders
+tool_folders = lambda environ: (found := really_folders(environ)) and [f for f in found if not f.startswith("/usr")]
 root_access = lambda: []
 """
 TOOL = '#!/bin/sh\n[ "$TOOL_FAILS" = "${0##*/}" ] && exit 1\necho "$0 ${TOOL_SAYS:-1.0}"\n'
@@ -213,7 +228,10 @@ class Reuse(Repo):
                 self.assertIn(f"Whole app build: {proof.STEPS[failed][1]} runs again and needs what this makes", said)
                 other = "rust" if failed != "rust" else "sandbox"
                 self.assertIn(f"{proof.STEPS[other][1]}: Whole app build runs again, and this needs what that makes", said)
-            self.assertEqual(self.retry()[0], [])
+            ran, said = self.retry()
+            self.assertEqual(ran, [])
+            self.assertIn("Nothing had to run again.", said)
+            self.assertNotIn("and why", said)
 
     def test_a_reused_check_keeps_its_log_and_pictures(self):
         self.prove()
@@ -323,13 +341,35 @@ class NoReuse(Repo):
         self.commit("a link that looks like a source file")
         ran, said = self.retry()
         self.assertEqual(ran, ALL)
-        self.assertIn("can't be compared with this commit", said)
+        self.assertIn("files here are not as committed, or can't be told apart", said)
         (self.root / "src/lib/linked.ts").unlink()
         self.write("src/lib/linked.ts", "now a file")
         self.commit("the link becomes a file")
+        for _ in range(2):  # the passes from before the link, and those from while it was there
+            self.assertEqual(self.retry()[0], ALL)
+            self.write("src/lib/linked.ts", "another")
+            self.commit("the file changes")
+            self.assertEqual(self.retry()[0], sorted(set(ALL) - {"offline"}))
+            self.git("rm", "-q", "src/lib/linked.ts")
+            (self.root / "src/lib").mkdir(exist_ok=True)
+            (self.root / "src/lib/linked.ts").symlink_to("../../package.json")
+            self.commit("a link again")
+            self.assertEqual(self.retry()[0], ALL)
+            (self.root / "src/lib/linked.ts").unlink()
+            self.write("src/lib/linked.ts", "a file again")
+            self.commit("a file again")
+
+    def test_a_link_in_the_commit_never_lets_a_check_stand(self):
+        # The commit only holds the link's words. What it points to can change with nothing in the checkout changing.
+        outside = self.home / "outside.ts"
+        outside.write_text("good")
+        (self.root / "src/linked.ts").symlink_to(outside)
+        self.commit("a link to outside")
+        self.passed()
         self.assertEqual(self.retry()[0], ALL)
-        self.change("src/lib/linked.ts")
-        self.assertEqual(self.retry()[0], sorted(set(ALL) - {"offline"}))
+        outside.write_text("evil")
+        self.tell(types="fail")
+        self.assertEqual(self.retry(code=1)[0], ALL)
 
     def test_an_older_pass_is_stale_once_the_check_failed_since(self):
         self.passed()
@@ -521,15 +561,57 @@ class NoReuse(Repo):
         text = runs.read_text().replace(json.dumps(end), json.dumps({**end, "passed": {k: v for k, v in end["passed"].items() if k != "build"}}))
         runs.write_text(text)
         ran, said = self.retry()
-        self.assertEqual(ran, APP)
-        self.assertIn("it last ran without what it needs from another check", said)
+        self.assertEqual(ran, ALL)  # its own report says something else
+        self.assertIn("the record of earlier runs here is damaged or not whole", said)
         # Nor one that doesn't name the whole report.
         self.passed()
         end = json.loads(runs.read_text().splitlines()[-1])
         runs.write_text(runs.read_text().replace(json.dumps(end), json.dumps({**end, "report": {"proof.md": end["report"]["proof.md"]}})))
         ran, said = self.retry()
         self.assertEqual(ran, ALL)
-        self.assertIn("its last run here left no whole report, log or pictures", said)
+        self.assertIn("the record of earlier runs here is damaged or not whole", said)
+
+    def test_a_record_that_differs_from_the_reports_proves_nothing(self):
+        self.passed()
+        runs, listed = self.store() / "runs.jsonl", self.root / "src-tauri/target/proof-runs.jsonl"
+        self.tell(types="fail")
+        self.prove(code=1)
+        self.tell(types="pass")
+        record, listing, report = [line for line in runs.read_text().splitlines() if line], listed.read_text(), self.kept("proof.json")
+        start, end = map(json.loads, record[-2:])
+
+        def told(start, end, report_text=None):
+            runs.write_text("\n".join([*record[:-2], json.dumps(start), json.dumps(end)]) + "\n")
+            text = report_text or whole
+            report.write_text(text)
+        whole = report.read_text()
+        self.assertEqual(sorted(self.planned(-1)), sorted({*ALL} - {"types"}))
+        fake = json.loads(whole)
+        for s in fake["steps"]:
+            s["pass"] = True
+        fake = json.dumps(fake | {"pass": True})
+        sealed_in = {**end, "report": {**end["report"], "proof.json": hashlib.sha256(fake.encode()).hexdigest()}}
+        fresh = [n for n in start["fresh"] if n != "types"]
+        for n, args in enumerate((
+                ({**start, "fresh": fresh}, end),  # the failed check isn't named, so the older pass would stand
+                ({**start, "fresh": []}, {**end, "passed": {}}), ({**start, "fresh": [*start["fresh"], "x"]}, end),
+                (start, {**end, "passed": {**end["passed"], "types": end["passed"]["rust"]}}),
+                (start, {**end, "passed": {k: v for k, v in end["passed"].items() if k != "rust"}}),
+                (start, {**end, "commit": self.base}), (start, {**end, "tree": self.base}), (start, end, fake), (start, sealed_in, fake), (start, end, "{}"))):
+            told(*args)
+            with self.subTest(n):
+                self.assertEqual(self.planned(-1), {})
+        told(start, end)
+        for outcome in ('"PASS"', '"FAIL (rust)"', '"FAIL (types, rust)"', '"FAIL ()"'):  # the checkout's list says something else
+            listed.write_text(listing.replace('"FAIL (types)"', outcome))
+            with self.subTest(outcome):
+                self.assertEqual(self.planned(-1), {})
+        listed.write_text(listing)
+        self.assertEqual(self.retry()[0], ["types"])
+        # A retry's report names what it reused. A record that says it ran less than that is none either.
+        self.assertEqual(sorted(self.planned(-1)), ALL)
+        runs.write_text(runs.read_text().replace('"fresh": ["types"]', '"fresh": []'))
+        self.assertEqual(self.retry()[0], ALL)
 
     def test_a_failure_that_cant_be_written_down_voids_what_came_before(self):
         for lost in (["lose start"], ["lose end"], ["lose start", "lose end"]):
@@ -575,7 +657,7 @@ class NoReuse(Repo):
         self.passed()
         text = listed.read_text()
         listed.write_text(text[:text.rindex('"PASS"')] + '"FAIL (types)"}\n')
-        self.assertEqual(self.retry()[0], ["types"])
+        self.assertEqual(self.retry()[0], ALL)
 
     def test_a_run_that_left_no_report_supplies_nothing(self):
         for moment, code in (("die before report", 2), ("die before end", 0)):
@@ -593,7 +675,7 @@ class NoReuse(Repo):
                 spoil(self.kept(file))
                 ran, said = self.retry()
                 self.assertEqual(ran, ALL, file)
-                self.assertIn("the report, log or pictures of its pass on", said)
+                self.assertRegex(said, "the record of earlier runs here is damaged or not whole|the report, log or pictures of its pass on")
 
     def test_a_pass_that_left_only_some_of_its_files_doesnt_count(self):
         for say, name, runs in (("no pictures", "restart", APP), ("no log", "types", ["types"])):
@@ -678,7 +760,7 @@ class NoReuse(Repo):
         (self.root / ".git/info").mkdir(exist_ok=True)
         (self.root / ".git/info/exclude").write_text("hidden.ts\n")
         for n, path in enumerate((named, self.bin / "helper", self.root / "src/hidden.ts", self.root / "dist/x.js", self.root / "src-tauri/gen/x",
-                                  self.root / "src-tauri/target/core/x.rs", "kept")):
+                                  self.root / "src-tauri/target/core/x.rs", self.root / "src-tauri/target/debug/x", self.root / "src-tauri/target/core/target/x", "kept")):
             self.tell(types="fail", offline="pass")
             self.prove(code=1, SOME_SETTINGS=str(named))
             self.tell(types=f"write {self.kept('offline.log') if path == 'kept' else path}")
@@ -715,6 +797,69 @@ class NoReuse(Repo):
             ran, said = self.retry(**env)
             self.assertEqual(ran, ALL, path)
             self.assertIn("the tools, system packages, settings or this script changed since its last pass", said)
+
+    def test_python_packages_run_everything(self):
+        # Python runs these before the first test, wherever it looks for packages.
+        user = subprocess.run([sys.executable, "-c", "import site; print(site.getusersitepackages())"], env=self.env, capture_output=True, text=True).stdout.strip()
+        self.assertTrue(user.startswith(str(self.home)))
+        self.passed()
+        self.assertEqual(self.retry()[0], [])
+        for name, text in (("usercustomize.py", "one = 1"), ("usercustomize.py", "two = 2"), ("x.pth", "import os"), ("package/__init__.py", "")):
+            Path(user, name).parent.mkdir(parents=True, exist_ok=True)
+            Path(user, name).write_text(text)
+            ran, said = self.retry()
+            self.assertEqual(ran, ALL, name)
+            self.assertIn("the tools, system packages, settings or this script changed since its last pass", said)
+            self.assertEqual(self.retry()[0], [], name)
+        # A real failure that only such a file makes isn't hidden behind the pass from before it.
+        Path(user, "usercustomize.py").write_text("raise SystemExit")
+        self.tell(tools="fail")
+        self.assertEqual(self.prove("--retry", code=1, PYTHONNOUSERSITE="1")[0], ALL)
+
+    def test_an_interpreter_outside_the_system_is_looked_at_whole(self):
+        venv = self.home / "a venv"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+        packages = next(venv.glob("lib/python*/site-packages"))
+        self.env["PATH"] = f"{venv}/bin:{self.env['PATH']}"
+        self.passed()
+        self.assertEqual(self.retry()[0], [])
+        (packages / "sitecustomize.py").write_text("x = 1")
+        self.assertEqual(self.retry()[0], ALL)
+
+    def test_links_inside_a_named_folder_are_followed(self):
+        modules, tools, deeper = self.home / "modules", self.home / "node-tools/pkg", self.home / "deeper"
+        for folder in (modules, tools, deeper):
+            folder.mkdir(parents=True)
+        (tools / "index.js").write_text("one")
+        (deeper / "part.js").write_text("one")
+        (modules / "pkg").symlink_to(tools)
+        (tools / "deeper").symlink_to(deeper)
+        (deeper / "back").symlink_to(modules)  # a circle
+        (modules / "self").symlink_to(".")
+        (modules / "nowhere").symlink_to("gone")
+        self.prove(NODE_PATH=str(modules))
+        self.assertEqual(self.retry(NODE_PATH=str(modules))[0], [])
+        for path in (tools / "index.js", deeper / "part.js", tools / "new.js", modules / "gone"):
+            path.write_text("two")
+            self.assertEqual(self.retry(NODE_PATH=str(modules))[0], ALL, path)
+            self.assertEqual(self.retry(NODE_PATH=str(modules))[0], [], path)
+        # One that leads to a folder that everything uses can't be looked at whole.
+        (deeper / "home").symlink_to(self.home)
+        for _ in range(2):
+            self.assertEqual(self.retry(NODE_PATH=str(modules))[0], ALL)
+
+    def test_names_with_spaces_in_a_list_are_found(self):
+        folders = [self.home / name for name in ("with a space", "plain", "one more: yes", "x")]
+        for folder in folders:
+            folder.mkdir()
+            (folder / "index.js").write_text("one")
+        for value, named in ((":".join(map(str, folders)), folders), (f"-I{folders[0]} -L {folders[1]} --x='{folders[2]}'", folders[:3]),
+                             (f"{folders[3]} {folders[0]}", [folders[3], folders[0]])):
+            self.prove(SOME_PATHS=value)
+            self.assertEqual(self.retry(SOME_PATHS=value)[0], [])
+            for folder in named:
+                (folder / "index.js").write_text(str(time.time_ns()))
+                self.assertEqual(self.retry(SOME_PATHS=value)[0], ALL, folder)
 
     def test_a_history_that_lost_a_failure_or_is_out_of_order_proves_nothing(self):
         runs, listed = self.store() / "runs.jsonl", self.root / "src-tauri/target/proof-runs.jsonl"
@@ -757,10 +902,10 @@ class NoReuse(Repo):
         # What it ran itself still counts. What it took from before the gap doesn't.
         self.assertEqual(self.retry()[0], sorted({*ALL} - {"types"}))
 
-    def planned(self):
+    def planned(self, end=0):
         """What a retry would reuse now. Nothing runs and nothing is written down. Files the checks made don't count."""
         with mock.patch.multiple(proof, ROOT=self.root, STORE=self.store(), EARLIER=self.root / "src-tauri/target/proof-runs.jsonl"):
-            entry = [json.loads(line) for line in (self.store() / "runs.jsonl").read_text().splitlines() if '"end"' in line][0]
+            entry = [json.loads(line) for line in (self.store() / "runs.jsonl").read_text().splitlines() if '"end"' in line][end]
             last = proof.last_runs("now", entry["identity"], entry["surroundings"], entry["other"], entry["left"])
         return {name: how for name, how in last.items() if not isinstance(how, str)}
 
@@ -824,6 +969,18 @@ class NoReuse(Repo):
         ran, said = self.retry()
         self.assertEqual(ran, ALL)
         self.assertIn("the checkout or the tools changed while it last ran", said)
+
+    def test_cargos_files_changed_between_two_checks_are_not_taken_for_theirs(self):
+        # While the build works, nothing can tell its files from others. After it, and before Rust starts, all can.
+        for path, says in (("debug/x", {"build": "then debug/x"}), ("core/x.rs", {"tools": "then core/x.rs"})):
+            self.passed()
+            self.tell(**says)
+            self.passed()
+            self.tell(**dict.fromkeys(says, "pass"))
+            ran, said = self.retry()
+            self.assertEqual(ran, ALL, path)
+            self.assertIn("the checkout or the tools changed while it last ran", said)
+            self.assertEqual(self.retry()[0], [], path)
 
     def test_a_merged_release_is_proven_whole_every_time(self):
         self.git("branch", "-m", "work")
@@ -1152,7 +1309,10 @@ class Telling(unittest.TestCase):
         self.assertEqual(folders[:2], ["/usr", "/etc"])
         self.assertTrue(Path(folders[2], "lib").is_dir())  # Rust's own, not rustup's stand-ins on the path
         self.assertTrue(any(Path(folders[3]).rglob("node_modules/npm/package.json")))
-        self.assertEqual([Path(f).parts[-2:] for f in folders[4:]], [("registry", "src"), ("git", "checkouts")])
+        self.assertEqual([Path(f).parts[-2:] for f in folders[4:6]], [("registry", "src"), ("git", "checkouts")])
+        # Node's last resort, and where Python keeps its library and packages, the user's own among them.
+        self.assertEqual(folders[6:8], [str(Path.home() / ".node_modules"), str(Path.home() / ".node_libraries")])
+        self.assertLessEqual({sys.prefix, sys.base_prefix, site.getusersitepackages(), *site.getsitepackages()}, set(folders))
         with mock.patch.object(proof, "answers", return_value=None):
             self.assertIsNone(proof.tool_folders(os.environ))
         with mock.patch.object(proof.shutil, "which", return_value=None):
