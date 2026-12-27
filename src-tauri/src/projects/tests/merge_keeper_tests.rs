@@ -374,7 +374,7 @@ async fn a_commit_cleared_for_another_worker_keeps_the_label() {
     crate::projects::autopilot::turn_down(&x.st, &old.id, &head, "review");
     crate::projects::autopilot::settle(&x.st, &new.id, &head);
     for m in [0, 30] { x.at(m).await; }
-    assert!(!x.writes().contains(&off(8)), "{:?}", x.writes());
+    assert_eq!(x.writes(), [PASS], "it gets the usual help");
 }
 
 /// It stops every pass of the repository, so somebody has to hear of it.

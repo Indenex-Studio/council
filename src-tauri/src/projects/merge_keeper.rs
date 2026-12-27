@@ -255,6 +255,14 @@ async fn keep(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, now: i64
     }
 }
 
+/// The worker this commit was turned down for, unless Council cleared the same commit for another.
+fn refused<'a>(st: &AppState, workers: &'a [Thread], head: &str) -> Option<&'a Thread> {
+    if workers.iter().any(|t| autopilot::cleared(st, &t.id, head)) {
+        return None;
+    }
+    workers.iter().find(|t| autopilot::turned_down(st, &t.id, head))
+}
+
 /// Take `cleared` off a pull request that Council knows must not merge: GitHub may have been away
 /// when that was to happen. True when it was such a one; an error means that the label may still be on.
 async fn unlabel(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, workers: &[Thread], (number, url, head): (i64, &str, &str)) -> Result<bool> {
@@ -281,10 +289,9 @@ async fn unlabel(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, 
         }
         return Ok(true);
     }
-    // Turned down for one worker, unless Council cleared this same commit for another.
-    let Some(t) = workers.iter().find(|t| autopilot::turned_down(st, &t.id, head)) else { return Ok(false) };
+    let Some(t) = refused(st, workers, head) else { return Ok(false) };
     // Taken off once for each commit: whoever puts it back means it.
-    if workers.iter().any(|t| autopilot::cleared(st, &t.id, head)) || book.at(number, head, "unlabelled")?.is_some() {
+    if book.at(number, head, "unlabelled")?.is_some() {
         return Ok(false);
     }
     if let Some(now) = clearance::remove_at(st, book.repo, url, head).await? {
@@ -313,7 +320,7 @@ async fn look(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, bas
     let owner = workers.last().and_then(|t| st.store.project(&t.project_id).ok());
     let p = owner.as_ref().unwrap_or(p);
     // Its label should be off already. Council said so when it couldn't take it off.
-    if workers.iter().any(|t| autopilot::turned_down(st, &t.id, &pr.head) || auto_publish::held(st, &t.id).is_some()) {
+    if refused(st, &workers, &pr.head).is_some() || workers.iter().any(|t| auto_publish::held(st, &t.id).is_some()) {
         return Ok(false);
     }
     if pr.checks == Checks::Running && book.now - seen >= QUEUED {
