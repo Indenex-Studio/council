@@ -271,10 +271,13 @@ class Drift(unittest.TestCase):
         self.assertEqual(kinds(report, "types"), ["launcher_drift", "script_drift"])
 
     def test_script_now_runs_another_tool(self):
-        scripts = {"": {**PINNED_SCRIPTS[""], "test": "jest"}}
+        scripts = {"": {**PINNED_SCRIPTS[""], "test": "vite"}}  # declared: (vitest)
         report = aligned_report(scripts_by_dir=scripts)
         self.assertEqual(report["fresh_required"], ["frontend"])
         self.assertEqual(kinds(report, "frontend"), ["script_drift"])
+        scripts = {"": {**PINNED_SCRIPTS[""], "test": "jest"}}  # a tool outside the grammar
+        report = aligned_report(scripts_by_dir=scripts)
+        self.assertEqual((report["fresh_required"], kinds(report, "frontend")), (["frontend"], ["ambiguous"]))
 
     def test_script_flags_change_the_fingerprint(self):
         before = aligned_report()
@@ -318,7 +321,7 @@ class Drift(unittest.TestCase):
                 ({"dir": "b", "argv": ["npm", "run", "check", "--", "--watch"]}, {"b": {"check": "svelte-check"}}),
                 ({"dir": "a", "argv": ["npm", "run", "check"]}, {"a": {"check": "svelte-check"}}),
                 ({"dir": "a", "argv": ["npm", "run", "check", "--", "--watch"]}, {"a": {"check": "svelte-check -q"}}),
-                ({"dir": "a", "argv": ["npm", "run", "check", "--", "--watch"], "preflight": ["node", "-v"]},
+                ({"dir": "a", "argv": ["npm", "run", "check", "--", "--watch"], "preflight": ["cargo", "metadata"]},
                  {"a": {"check": "svelte-check"}})):
             seen.add(rc.fingerprint(rc.derive("x", spec, scripts)))
         seen.add(rc.fingerprint(rc.derive("y", {"dir": "a", "argv": ["npm", "run", "check", "--", "--watch"]},
@@ -548,15 +551,15 @@ class NoWeakening(unittest.TestCase):
                              ("fingerprint", "abc"), ("declared_steps_not_run_as_declared", [["npm", "run", "build"]])):
             report = copy.deepcopy(clean)
             report["recipes"]["types"][field] = value
-            self.assertEqual(rc.must_run(set(), report, ALL), {"types"}, (field, value))
+            self.assertEqual(rc.must_run(set(), report, ALL), ALL, (field, value))  # it contradicts itself
         report = copy.deepcopy(clean)
         report["recipes"]["types"] = "match"
-        self.assertEqual(rc.must_run(set(), report, ALL), {"types"})
+        self.assertEqual(rc.must_run(set(), report, ALL), ALL)
 
     def test_a_forged_match_on_the_real_mismatch_still_needs_every_field(self):
         report = pinned_report()
         report["recipes"]["frontend"]["status"] = rc.MATCH  # the other fields still say otherwise
-        self.assertIn("frontend", rc.must_run(set(), report, ALL))
+        self.assertEqual(rc.must_run(set(), report, ALL), ALL)
 
     def test_known_must_be_recipe_ids(self):
         for known in (None, [], "rust", {"rust": 1}, {1}, {"Rust"}):
@@ -909,19 +912,21 @@ class ThirdReview(unittest.TestCase):
             report = aligned_report(table=table)
             self.assertEqual(report["recipes"]["types"]["status"], rc.AMBIGUOUS, preflight)
 
-    def test_tool_probes_are_commands_too(self):
+    def test_tool_probes_are_version_probes_and_nothing_else(self):
+        # Before: a probe such as ["npm", "run", "gen"] ran a script that was not in the fingerprint.
         table = copy.deepcopy(ALIGNED_TABLE)
-        table["types"]["tools"] = {"gen": ["npm", "run", "gen"]}
-        prints = {aligned_report(table=table, scripts_by_dir={"": {**PINNED_SCRIPTS[""], "gen": gen}})
-                  ["recipes"]["types"]["fingerprint"] for gen in ("node a.js", "node b.js")}
-        self.assertEqual(len(prints), 2)
-        self.assertNotIn(None, prints)
-        for tools in ({"x": "node --version"}, {"x": ["yarn", "--version"]}, ["node"], {1: ["node"]}, "node"):
+        for tools in ({"gen": ["npm", "run", "gen"]}, {"x": "node --version"}, {"x": ["yarn", "--version"]},
+                      ["node"], {1: ["node"]}, "node", {"x": ["node"]}, {"x": ["node", "--version", "--run", "gen"]},
+                      {"x": ["node", "--run"]}, {"x": ["cargo", "test"]}, {"x": ["/usr/bin/node", "--version"]}):
             table["types"]["tools"] = tools
-            self.assertEqual(aligned_report(table=table)["recipes"]["types"]["status"], rc.AMBIGUOUS, tools)
+            entry = aligned_report(table=table, scripts_by_dir={"": {**PINNED_SCRIPTS[""], "gen": "node a.js"}})
+            self.assertEqual(entry["recipes"]["types"]["status"], rc.AMBIGUOUS, tools)
+            self.assertIsNone(entry["recipes"]["types"]["fingerprint"])
         table["types"]["tools"] = {"node": ["node", "--version"], "npm": ["npm", "--version"]}
-        self.assertEqual(aligned_report(table=table)["recipes"]["types"]["status"], rc.MATCH)
-
+        first = aligned_report(table=table)["recipes"]["types"]
+        self.assertEqual(first["status"], rc.MATCH)
+        table["types"]["tools"] = {"node": ["node", "-v"], "npm": ["npm", "--version"]}
+        self.assertNotEqual(aligned_report(table=table)["recipes"]["types"]["fingerprint"], first["fingerprint"])
     def test_any_script_of_the_folder_changes_every_fingerprint_made_there(self):
         before = aligned_report(scripts_by_dir={"": {**PINNED_SCRIPTS[""], "gen": "node a.js"}})
         after = aligned_report(scripts_by_dir={"": {**PINNED_SCRIPTS[""], "gen": "node b.js"}})
@@ -929,18 +934,16 @@ class ThirdReview(unittest.TestCase):
             self.assertNotEqual(before["recipes"][recipe]["fingerprint"], after["recipes"][recipe]["fingerprint"])
         self.assertEqual(before["recipes"]["rust"]["fingerprint"], after["recipes"]["rust"]["fingerprint"])
 
-    def test_a_program_spelled_with_a_path_is_still_that_program(self):
-        table = copy.deepcopy(ALIGNED_TABLE)
-        table["types"] = {"dir": "", "argv": ["/usr/bin/npm", "run", "check"]}
-        entry = aligned_report(table=table)["recipes"]["types"]
-        self.assertEqual(entry["actual"]["steps"][0]["launcher"], "npm-script")
-        self.assertEqual(entry["actual"]["steps"][0]["scripts"], {"check": PINNED_SCRIPTS[""]["check"]})
-        for argv in (["/bin/sh", "-c", "x"], ["./node_modules/.bin/yarn", "test"], ["node_modules/.bin/tauri", "build"]):
+    def test_a_program_spelled_with_a_path_is_not_guessed(self):
+        # A path could be any program; before, /usr/bin/npm was run "directly" and its script went unseen.
+        for argv in (["/usr/bin/npm", "run", "check"], ["./node_modules/.bin/svelte-check"], ["/bin/sh", "-c", "x"],
+                     ["./node_modules/.bin/yarn", "test"], ["node_modules/.bin/tauri", "build"], ["../vite", "build"]):
+            table = copy.deepcopy(ALIGNED_TABLE)
             table["types"] = {"dir": "", "argv": argv}
-            self.assertEqual(aligned_report(table=table)["recipes"]["types"]["status"], rc.AMBIGUOUS, argv)
+            entry = aligned_report(table=table)["recipes"]["types"]
+            self.assertEqual((entry["status"], entry["fingerprint"]), (rc.AMBIGUOUS, None), argv)
         scripts = {"": {**PINNED_SCRIPTS[""], "test": "./node_modules/.bin/npm run gen", "gen": "node a.js"}}
         self.assertEqual(aligned_report(scripts_by_dir=scripts)["recipes"]["frontend"]["status"], rc.AMBIGUOUS)
-
     def test_more_launchers_that_hide_what_runs(self):
         for text in ("run-s gen build", "npm-run-all gen", "concurrently gen", "cross-env A=1 vitest run",
                      "cross-env vitest run", "turbo run test", "tauri build", "corepack npm test", "bunx vitest",
@@ -952,8 +955,8 @@ class ThirdReview(unittest.TestCase):
     def test_every_value_of_a_table_entry_is_in_the_identity(self):
         base = aligned_report()["recipes"]["types"]["fingerprint"]
         seen = {base}
-        for extra in ({"timeout_s": 5}, {"needs": ["node_modules"]}, {"pass_evidence": "^ok"}, {"retries": 2},
-                      {"shell": True}, {"note": None}):
+        for extra in ({"timeout_s": 5}, {"needs": ["node_modules"]}, {"pass_evidence": "^ok"},
+                      {"fail_evidence": "^no"}, {"inconclusive_evidence": None}, {"preflight_missing": "x"}):
             table = copy.deepcopy(ALIGNED_TABLE)
             table["types"].update(extra)
             entry = aligned_report(table=table)["recipes"]["types"]
@@ -962,11 +965,11 @@ class ThirdReview(unittest.TestCase):
         self.assertEqual(len(seen), 7)
         for extra in ({"before": ["npm", "run", "gen"]}, {"env": {"NODE_ENV": "production"}}, {"wrap": ("sh", "-c")},
                       {"needs": [["x"]]}, {"needs": {"a": 1}}, {"profile": "dev"}, {"tool": "x"}, {"scripts": {}},
-                      {1: "x"}):
+                      {1: "x"}, {"retries": 2}, {"shell": True}, {"note": None}, {"release": True},
+                      {"env": "NODE_ENV=production"}, {"timeout_s": [1]}, {"pass_evidence": ["a"]}):
             table = copy.deepcopy(ALIGNED_TABLE)
             table["types"].update(extra)
             self.assertEqual(aligned_report(table=table)["recipes"]["types"]["status"], rc.AMBIGUOUS, extra)
-
     def test_environment_that_changes_what_npm_or_cargo_do(self):
         for env, hit in (({"npm_config_ignore_scripts": "true"}, {"frontend", "types"}),
                          ({"NPM_CONFIG_SCRIPT_SHELL": "/bin/x"}, {"frontend", "types"}),
@@ -1053,6 +1056,300 @@ class ThirdReview(unittest.TestCase):
         self.assertEqual(rc.must_run(frozenset({"types"}), report, ALL), {"types"})
         self.assertEqual(rc.must_run(set(), report, ALL), set())
         self.assertEqual(rc.must_run(frozenset(), report, sorted(ALL)), set())
+
+
+class FourthReview(unittest.TestCase):
+    """The five findings of the review after da3519ab, each with what must be refused and what must still pass."""
+
+    def one(self, actual, said=None, scripts=None, env=None):
+        """One recipe "x": the table entry, and a declaration (by default exactly the same command)."""
+        said = copy.deepcopy({k: v for k, v in actual.items() if k in ("dir", "argv", "steps")} if said is None else said)
+        scripts = {"": {**PINNED_SCRIPTS[""], "gen": "node a.js"}} if scripts is None else scripts
+        report = rc.check({"x": actual}, {"x": said}, scripts, env)
+        entry = report["recipes"]["x"]
+        self.assertEqual(rc.must_run(set(), report, {"x"}), set() if entry["status"] == rc.MATCH else {"x"})
+        self.assertEqual(entry["fingerprint"] is None, entry["status"] == rc.AMBIGUOUS)
+        return entry
+
+    def refused(self, *args, **kwargs):
+        entry = self.one(*args, **kwargs)
+        self.assertEqual(entry["status"], rc.AMBIGUOUS, args)
+        self.assertIs(entry["fresh_required"], True)
+        return entry["reasons"][0]["detail"]
+
+    def accepted(self, *args, **kwargs):
+        entry = self.one(*args, **kwargs)
+        self.assertEqual((entry["status"], entry["fresh_required"]), (rc.MATCH, False), (args, entry["reasons"]))
+        return entry["actual"]
+
+    # ---- 1. a launcher inside a launcher ---------------------------------
+
+    def test_npx_runs_a_tool_and_never_another_launcher(self):
+        # Before: ["npx", "npm", "run", "gen"] was a match whose identity held no script at all.
+        for argv in (["npx", "npm", "run", "gen"], ["npx", "npm", "test"], ["npx", "npm", "--prefix", "other", "run", "gen"],
+                     ["npx", "npx", "vite", "build"], ["npx", "yarn", "test"], ["npx", "node", "a.js"],
+                     ["npx", "sh", "-c", "x"], ["npx", "--yes", "vite"], ["npx", "-p", "vite", "vite"], ["npx"],
+                     ["npx", "jest"], ["npx", "./vite"], ["npm", "exec", "vite"], ["npm", "x", "vite"],
+                     ["npm", "--prefix", "other", "run", "gen"], ["npm", "run", "gen", "--prefix", "other"],
+                     ["npm", "-w", "pkg", "test"], ["npm", "run", "--", "gen"], ["npm", "start"]):
+            self.refused({"argv": argv})
+        for text in ("npx vite build", "npm run gen", "npx npm run gen", "node --run gen", "npm test", "npx"):
+            for name in ("check", "precheck", "postcheck"):
+                scripts = {"": {**PINNED_SCRIPTS[""], "gen": "node a.js", name: text}}
+                self.refused({"argv": ["npm", "run", "check"]}, scripts=scripts)
+
+    def test_control_the_supported_launch_forms_resolve(self):
+        step = self.accepted({"argv": ["npx", "vite", "build"]})["steps"][0]
+        self.assertEqual((step["launcher"], step["effective"], step["scripts"]), ("npx", ["vite", "build"], {}))
+        step = self.accepted({"argv": ["npm", "run", "gen"]})["steps"][0]
+        self.assertEqual((step["launcher"], step["effective"], step["scripts"]),
+                         ("npm-script", ["node", "a.js"], {"gen": "node a.js"}))
+        step = self.accepted({"argv": ["npm", "run", "check", "--", "--watch"]})["steps"][0]
+        self.assertEqual(step["effective"], ["svelte-check", "--tsconfig", "./tsconfig.json", "--watch"])
+        for argv in (["npm", "test"], ["npm", "t"], ["npm", "run-script", "build"], ["npx", "tsc", "--noEmit"],
+                     ["npx", "vitest", "run"], ["npx", "svelte-check", "--threshold", "error"], ["vite", "build"]):
+            self.accepted({"argv": argv})
+        hooks = {"": {**PINNED_SCRIPTS[""], "pretest": "node scripts/prepare.js", "posttest": "tsc --noEmit"}}
+        step = self.accepted({"argv": ["npm", "test"]}, scripts=hooks)["steps"][0]
+        self.assertEqual(sorted(step["scripts"]), ["posttest", "pretest", "test"])
+
+    # ---- 2. where a probe or a preflight runs ----------------------------
+
+    def test_a_probe_makes_no_claim_about_its_folder_and_runs_no_script(self):
+        # Before: a probe was resolved in the entry's "dir" (here the root) although nothing says it runs there,
+        # so ["npm", "run", "gen"] took the root's "gen" for a recipe whose steps run in "web".
+        scripts = {"": {"gen": "node a.js"}, "web": {"test": "vitest run", "gen": "node WEB.js"}}
+        web = {"dir": "", "steps": [{"argv": ["npm", "test"], "dir": "web"}]}
+        said = {"steps": [{"argv": ["npm", "test"], "dir": "web"}]}
+        for probe in (["npm", "run", "gen"], ["npm", "test"], ["npx", "vite", "--version"], ["node", "a.js"],
+                      ["python3", "-m", "unittest"], ["cargo", "metadata"], ["node", "--version", "x"], ["vite", "-v"]):
+            self.refused({**web, "tools": {"p": probe}}, said, scripts)
+        actual = self.accepted({**web, "tools": {"node": ["node", "--version"], "npm": ["npm", "-v"],
+                                                 "cargo": ["cargo", "-V"], "rustc": ["rustc", "-vV"],
+                                                 "python3": ["python3", "--version"]}}, said, scripts)
+        self.assertEqual(actual["tools"]["rustc"], ["rustc", "-vV"])  # the command only: no folder, no scripts
+        self.assertEqual(actual["steps"][0]["cwd"], "web")
+
+    def test_a_preflight_runs_in_the_entry_folder_only_when_the_steps_do(self):
+        scripts = {"": {"gen": "node a.js"}, "web": {"test": "vitest run", "gen": "node WEB.js"}}
+        said = {"steps": [{"argv": ["npm", "test"], "dir": "web"}]}
+        elsewhere = {"dir": "", "steps": [{"argv": ["npm", "test"], "dir": "web"}], "preflight": ["npm", "run", "gen"]}
+        self.assertEqual(self.refused(elsewhere, said, scripts), "preflight_folder_uncertain")
+        mixed = {"dir": "web", "steps": [["npm", "test"], {"argv": ["npm", "run", "gen"], "dir": ""}],
+                 "preflight": ["npm", "run", "gen"]}
+        self.assertEqual(self.refused(mixed, {"dir": "web", "steps": mixed["steps"]}, scripts),
+                         "preflight_folder_uncertain")
+        same = {"dir": "web", "steps": [["npm", "test"]], "preflight": ["npm", "run", "gen"]}
+        actual = self.accepted(same, {"dir": "web", "steps": [["npm", "test"]]}, scripts)
+        self.assertEqual((actual["preflight"]["cwd"], actual["preflight"]["scripts"]), ("web", {"gen": "node WEB.js"}))
+        rust = {"dir": "src-tauri", "argv": ["cargo", "test", "--lib"],
+                "preflight": ["cargo", "metadata", "--offline", "--format-version", "1"]}
+        self.assertEqual(self.accepted(rust)["preflight"]["cwd"], "src-tauri")
+
+    # ---- 3. whose option is it -------------------------------------------
+
+    def profile(self, argv, **kwargs):
+        return self.one({"argv": argv}, **kwargs)["actual"]["steps"][0]["profile"]
+
+    def test_words_after_cargos_double_dash_are_not_cargos(self):
+        # Before: "cargo test -- --release" was a release-profile identity; it is a dev build whose
+        # test program is handed "--release".
+        for argv in (["cargo", "test", "--", "--release"], ["cargo", "test", "--lib", "--", "-r"],
+                     ["cargo", "test", "--", "--profile", "release"], ["cargo", "test", "--", "--profile=ci"],
+                     ["cargo", "test", "--", "--release", "--profile", "x"], ["cargo", "test", "--", "--config", "x"]):
+            self.assertEqual(self.profile(argv), "dev", argv)
+            self.refused({"argv": argv}, {"argv": argv, "profile": "release"})
+            self.accepted({"argv": argv}, {"argv": argv, "profile": "dev"})
+        for argv, profile in ((["cargo", "test", "--release", "--", "--nocapture"], "release"),
+                              (["cargo", "test", "-r"], "release"), (["cargo", "build", "--profile", "ci"], "ci"),
+                              (["cargo", "check", "--profile=ci", "--", "--release"], "ci"),
+                              (["cargo", "clippy"], "dev"), (["cargo", "metadata", "--offline"], None),
+                              (["cargo", "test", "--features", "a", "-p", "council", "--lib"], "dev")):
+            self.assertEqual(self.profile(argv), profile, argv)
+            self.accepted({"argv": argv}, {"argv": argv, "profile": profile})
+
+    def test_cargo_forms_outside_the_grammar(self):
+        for argv in (["cargo"], ["cargo", "--", "test"], ["cargo", "--release", "test"], ["cargo", "+nightly", "test"],
+                     ["cargo", "t"], ["cargo", "run"], ["cargo", "bench"], ["cargo", "tauri", "build"],
+                     ["cargo", "test", "--release", "--profile", "ci"], ["cargo", "test", "--profile"],
+                     ["cargo", "test", "--profile", "--release"], ["cargo", "test", "--profile="],
+                     ["cargo", "test", "--config", "profile.dev.opt-level=3"], ["cargo", "test", "--config=x"],
+                     ["cargo", "test", "-Zunstable-options"], ["cargo", "test", "--manifest-path", "other/Cargo.toml"],
+                     ["cargo", "test", "-C", "other"], ["cargo", "test", "-rq"], ["cargo", "test", "-qr"],
+                     ["cargo", "test", "+nightly"], ["/usr/bin/cargo", "test"], ["cargo-test"]):
+            self.refused({"argv": argv})
+
+    def test_vites_short_mode_flag_is_a_profile(self):
+        # Before: "vite build -m staging" had no profile, so it matched a declaration of the default mode.
+        for argv in (["npx", "vite", "build", "-m", "staging"], ["npx", "vite", "build", "--mode", "staging"],
+                     ["npx", "vite", "build", "--mode=staging"], ["vite", "-m", "staging", "build"],
+                     ["npx", "vitest", "run", "--mode", "staging"]):
+            self.assertEqual(self.profile(argv), "staging", argv)
+            self.refused({"argv": argv}, {"argv": argv, "profile": None})
+            self.accepted({"argv": argv}, {"argv": argv, "profile": "staging"})
+        scripts = {"": {**PINNED_SCRIPTS[""], "build": "vite build -m staging"}}
+        step = self.accepted({"argv": ["npm", "run", "build"]}, {"argv": ["npm", "run", "build"], "profile": "staging"},
+                             scripts)["steps"][0]
+        self.assertEqual(step["profile"], "staging")
+        self.assertEqual(self.accepted({"argv": ["npm", "run", "build", "--", "-m", "ci"]})["steps"][0]["profile"], "ci")
+        self.assertIsNone(self.profile(["npx", "vite", "build"]))
+        self.assertIsNone(self.profile(["npx", "tsc", "--noEmit"]))
+
+    def test_tool_options_outside_the_grammar(self):
+        for argv in (["npx", "vite", "build", "-m"], ["npx", "vite", "build", "--mode"],
+                     ["npx", "vite", "build", "--mode", "--minify"], ["npx", "vite", "build", "-m", "a", "--mode", "b"],
+                     ["npx", "vite", "build", "--mode="], ["npx", "vite", "build", "-wm", "staging"],
+                     ["npx", "vite", "build", "--", "-m", "staging"], ["npx", "vitest", "run", "-m", "staging"],
+                     ["npx", "tsc", "-m", "esnext"], ["npx", "svelte-check", "-m", "x"], ["npx", "vitest", "--", "x"],
+                     ["node", "a.js"], ["node", "--run", "gen"], ["node"], ["jest"], ["eslint", "."], ["tauri", "build"]):
+            self.refused({"argv": argv})
+
+    def test_python_forms(self):
+        environment = PINNED_TABLE["environment"]["argv"]
+        self.accepted({"argv": environment}, {"argv": environment})
+        self.accepted({"argv": ["python3", "-m", "unittest", "discover", "-s", "x"]})
+        self.accepted({"argv": ["python3", "-E", "-s", "-B", "-m", "unittest"]})
+        for argv in (["python3", "-c", "pass"], ["python3", "x.py"], ["python3", "-m", "pytest"], ["python3"],
+                     ["python3", "-EsBc", "-m", "unittest"], ["python3", "-m"], ["python", "-m", "unittest"],
+                     ["python3", "-X", "dev", "-m", "unittest"], ["python3", "-m", "unittest.mock"]):
+            self.refused({"argv": argv})
+        self.refused({"argv": ["python3", "-m", "unittest"]}, env={"PYTHONPATH": "/x"})
+        self.accepted({"argv": ["python3", "-E", "-m", "unittest"]}, env={"PYTHONPATH": "/x"})
+
+    # ---- 4. requirements that are not understood -------------------------
+
+    def test_a_remark_that_is_not_understood_is_not_dropped(self):
+        # Before: "(release build; nightly toolchain only)" was ignored and a dev run matched.
+        def said(note):
+            return rc.declared_from_doc(f"Recipe IDs:\n- ``x``  ``cargo test --lib`` in ``src-tauri`` {note}.\n")["x"]
+
+        for note in ("(release build; nightly toolchain only)", "(release build)", "(dev profile; only on Linux)",
+                     "(with --release)", "(dev profile; needs network)", "(dev profile;)", "()",
+                     "(CI's \"Unit tests\" but optimised)", "(dev profile; release profile)", "(cargo) (rustc)",
+                     "(profile dev)", "(dev profile, nightly)"):
+            self.assertIn("ambiguous", said(note), note)
+            self.refused({"dir": "src-tauri", "argv": ["cargo", "test", "--lib"]}, said(note))
+        for note, profile in (("(dev profile; CI's \"Unit tests\")", "dev"), ("(dev profile)", "dev"),
+                              ("(CI's \"Unit tests\")", None), ("(cargo)", None), ("(dev-profile; cargo)", "dev"), ("", None)):
+            self.assertEqual(said(note)["steps"][0].get("profile"), profile, note)
+            self.accepted({"dir": "src-tauri", "argv": ["cargo", "test", "--lib"]}, said(note))
+        # A single word is read as the tool that must run; one that isn't the tool is a mismatch, not a pass.
+        entry = self.one({"dir": "src-tauri", "argv": ["cargo", "test", "--lib"]}, said("(optimised)"))
+        self.assertEqual((entry["status"], [r["kind"] for r in entry["reasons"]]), (rc.MISMATCH, ["script_drift"]))
+        self.assertEqual(said("(release profile)")["steps"][0]["profile"], "release")
+        self.refused({"dir": "src-tauri", "argv": ["cargo", "test", "--lib"]}, said("(release profile)"))
+
+    def test_unknown_keys_are_never_ignored(self):
+        argv = ["cargo", "test", "--lib"]
+        for extra in ({"release": True}, {"mode": "release"}, {"toolchain": "nightly"}, {"requires": ["network"]},
+                      {"env": {"A": "1"}}, {"features": "x"}, {"Profile": "dev"}, {"": 1}):
+            self.refused({"argv": argv}, {"argv": argv, **extra})                       # in a declaration
+            self.refused({"argv": argv}, {"steps": [{"argv": argv, **extra}]})          # in a declared step
+            self.refused({"argv": argv, **extra}, {"argv": argv})                       # in a table entry
+            self.refused({"steps": [{"argv": argv, **extra}]}, {"argv": argv})          # in a table step
+        self.accepted({"argv": argv, "timeout_s": 10, "needs": [], "pass_evidence": "^ok"},
+                      {"argv": argv, "profile": "dev", "tool": "cargo", "scripts": {}})
+
+    # ---- 5. reports that contradict themselves or are about something else
+
+    TABLE = {"a": {"argv": ["cargo", "test"]}, "b": {"argv": ["cargo", "build"]}, "c": {"argv": ["npm", "test"]}}
+    SAID = {"a": {"argv": ["cargo", "test"]}, "b": {"argv": ["cargo", "build"]}, "c": {"argv": ["npm", "run", "build"]}}
+    KNOWN = {"a", "b", "c"}
+
+    def live(self, **changes):
+        return rc.check(**{"table": copy.deepcopy(self.TABLE), "declared": copy.deepcopy(self.SAID),
+                           "scripts_by_dir": copy.deepcopy(PINNED_SCRIPTS), **changes})
+
+    def test_control_a_consistent_report_clears_what_matches(self):
+        report = self.live()
+        self.assertEqual((report["status"], report["fresh_required"]), (rc.MISMATCH, ["c"]))
+        self.assertEqual(rc.must_run(set(), report, self.KNOWN), {"c"})
+        self.assertEqual(rc.must_run({"a"}, report, self.KNOWN), {"a", "c"})
+        clean = self.live(declared=copy.deepcopy(self.TABLE))
+        self.assertEqual(rc.must_run(set(), clean, self.KNOWN), set())
+        prints = {r: e["fingerprint"] for r, e in clean["recipes"].items()}
+        self.assertEqual(rc.must_run(set(), clean, self.KNOWN, fingerprints=prints), set())
+        unresolved = self.live(scripts_by_dir={})
+        self.assertEqual(unresolved["status"], rc.AMBIGUOUS)
+        self.assertEqual(rc.must_run(set(), unresolved, self.KNOWN), {"c"})
+
+    def test_a_report_that_contradicts_itself_runs_everything(self):
+        # Before: each of these was accepted and "a" and "b" were cleared.
+        clean = self.live(declared=copy.deepcopy(self.TABLE))
+        mixed = self.live()
+
+        def swap(report):
+            report["recipes"]["a"], report["recipes"]["b"] = report["recipes"]["b"], report["recipes"]["a"]
+
+        changes = (
+            ("overall status says mismatch", clean, lambda r: r.update(status=rc.MISMATCH)),
+            ("overall status says ambiguous", clean, lambda r: r.update(status=rc.AMBIGUOUS)),
+            ("overall status says match", mixed, lambda r: r.update(status=rc.MATCH)),
+            ("overall status is not a status", clean, lambda r: r.update(status="ok")),
+            ("fresh list names a cleared recipe", clean, lambda r: r.update(fresh_required=["a"])),
+            ("fresh list omits a mismatch", mixed, lambda r: r.update(fresh_required=[])),
+            ("fresh list is not a list", clean, lambda r: r.update(fresh_required=None)),
+            ("not observation only", clean, lambda r: r.update(observation_only=False)),
+            ("authorizes reuse", clean, lambda r: r.update(authorizes_reuse=True)),
+            ("an extra top-level key", clean, lambda r: r.update(override="clear")),
+            ("a missing top-level key", clean, lambda r: r.pop("observation_only")),
+            ("entries swapped between recipes", clean, swap),
+            ("entry is another recipe's", clean,
+             lambda r: r["recipes"].update(a=copy.deepcopy(r["recipes"]["b"]))),
+            ("actual identity names another recipe", clean, lambda r: r["recipes"]["a"]["actual"].update(recipe="b")),
+            ("declared identity names another recipe", clean, lambda r: r["recipes"]["a"]["declared"].update(recipe="b")),
+            ("actual identity changed after fingerprinting", clean,
+             lambda r: r["recipes"]["a"]["actual"]["steps"][0]["argv"].append("--release")),
+            ("actual identity's profile changed", clean,
+             lambda r: r["recipes"]["a"]["actual"]["steps"][0].update(profile="release")),
+            ("fingerprint is another recipe's", clean,
+             lambda r: r["recipes"]["a"].update(fingerprint=r["recipes"]["b"]["fingerprint"])),
+            ("declared steps differ from actual", clean,
+             lambda r: r["recipes"]["a"]["declared"]["steps"][0].update(argv=["cargo", "test", "--release"])),
+            ("declared identity missing", clean, lambda r: r["recipes"]["a"].update(declared=None)),
+            ("actual identity missing", clean, lambda r: r["recipes"]["a"].update(actual=None)),
+            ("no steps at all", clean, lambda r: (r["recipes"]["a"]["actual"].update(steps=[]),
+                                                  r["recipes"]["a"]["declared"].update(steps=[]))),
+            ("match that says fresh", clean, lambda r: r["recipes"]["a"].update(fresh_required=True)),
+            ("match with a reason", clean, lambda r: r["recipes"]["a"].update(reasons=[{"kind": "flag_drift"}])),
+            ("match with a step not run", clean,
+             lambda r: r["recipes"]["a"].update(declared_steps_not_run_as_declared=[["x"]])),
+            ("mismatch that says not fresh", mixed, lambda r: r["recipes"]["c"].update(fresh_required=False)),
+            ("mismatch without a reason", mixed,
+             lambda r: r["recipes"]["c"].update(reasons=[], declared_steps_not_run_as_declared=[])),
+            ("mismatch relabelled match", mixed, lambda r: r["recipes"]["c"].update(status=rc.MATCH)),
+            ("an unknown status", clean, lambda r: r["recipes"]["a"].update(status="pass")),
+            ("an extra entry key", clean, lambda r: r["recipes"]["a"].update(cleared=True)),
+            ("a missing entry key", clean, lambda r: r["recipes"]["a"].pop("declared")),
+            ("fresh flag is not a boolean", clean, lambda r: r["recipes"]["a"].update(fresh_required=0)),
+        )
+        for name, base, change in changes:
+            report = copy.deepcopy(base)
+            change(report)
+            for affected in (set(), {"a"}, set(self.KNOWN)):
+                self.assertEqual(rc.must_run(affected, report, self.KNOWN), self.KNOWN, name)
+
+    def test_a_report_for_other_recipes_or_another_table_runs_everything(self):
+        clean = self.live(declared=copy.deepcopy(self.TABLE))
+        for known in ({"a", "b"}, {"a", "b", "c", "d"}, {"x", "y", "z"}):
+            self.assertEqual(rc.must_run(set(), clean, known), known)
+        prints = {r: e["fingerprint"] for r, e in clean["recipes"].items()}
+        changed = copy.deepcopy(self.TABLE)
+        changed["a"]["argv"].append("--release")
+        mine = {r: rc.fingerprint(rc.derive(r, s, PINNED_SCRIPTS)) for r, s in changed.items()}
+        self.assertNotEqual(mine["a"], prints["a"])
+        self.assertEqual(rc.must_run(set(), clean, self.KNOWN, fingerprints=mine), self.KNOWN)  # not my table
+        for bad in ({}, {"a": prints["a"]}, {**prints, "d": prints["a"]}, list(prints), "x", 0,
+                    {**prints, "a": prints["b"]}, {**prints, "a": None}):
+            self.assertEqual(rc.must_run(set(), clean, self.KNOWN, fingerprints=bad), self.KNOWN, bad)
+
+    def test_contradictory_selector_answers_run_everything(self):
+        clean = self.live(declared=copy.deepcopy(self.TABLE))
+        for affected in (["a"], ("a",), {"a": True}, {"d"}, {"a", "d"}, {"a", 1}, None, "a", iter({"a"})):
+            self.assertEqual(rc.must_run(affected, clean, self.KNOWN), self.KNOWN, repr(affected))
+        for known in (None, [], "abc", {"A"}, {1}, {"a": 1}):
+            with self.assertRaises(ValueError):
+                rc.must_run(set(), clean, known)
 
 
 def real_checkout():

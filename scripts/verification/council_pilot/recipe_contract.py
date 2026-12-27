@@ -21,21 +21,34 @@ Command identity
 One step is: the ordered argument list, the folder it runs in (relative to the
 checkout), the build profile, and the package scripts of that folder:
 
-- ``npm test`` and ``npm run <name>`` resolve to the script text in the
-  ``package.json`` of the step's folder, with its ``pre``/``post`` hooks. The
-  *effective* command is the script's words plus anything after ``--``.
-- ``npx <tool> ...`` is the tool invocation itself.
-- ``cargo``: ``--release`` / ``--profile`` set the profile, otherwise the
-  subcommand's default (``dev`` for ``test``).
-- A command, script or hook that hands the work to something this module can't
-  follow (a shell, another package manager, a task runner, ``npm`` or ``npx``
-  inside a script, ``node --run``) is ambiguous.
+The commands understood are an explicit, small grammar. Anything outside it is
+ambiguous; nothing is guessed:
+
+- ``npm test`` and ``npm run <name> [-- words]`` (also ``t``, ``tst``,
+  ``run-script``). They resolve to the script text in the ``package.json`` of
+  the step's folder, with its ``pre``/``post`` hooks. The *effective* command
+  is the script's words plus anything after ``--``. Script and hooks must be
+  plain words that run ``vite``, ``vitest``, ``svelte-check``, ``tsc`` or
+  ``node <file>``.
+- ``npx <tool> ...`` and ``<tool> ...`` for those four tools, never another
+  launcher. ``--mode`` (and Vite's ``-m``) is the profile.
+- ``cargo test|build|check|clippy|metadata [options] [-- ...]``. ``--release``,
+  ``-r`` and ``--profile`` before ``--`` set the profile, otherwise ``dev``
+  (none for ``metadata``). Words after ``--`` belong to the program cargo
+  runs and are never read as cargo's.
+- ``python3 [-E -s -B -I] -m unittest ...``.
+- Tool probes are ``<program> --version`` (or ``-V``, ``-vV``, ``-v``) only.
+  The identity makes no claim about the folder a probe runs in.
+- A preflight is a step in the entry's folder, and only when every step of the
+  recipe runs there too.
+- Programs are given by name, not by path. Table entries hold commands and the
+  listed plain values (timeout, needs, evidence patterns); any other key is
+  not understood.
 - Every step also carries a digest of the *whole* scripts table of its folder,
-  so a script reached in a way not resolved here still changes the identity.
+  so any change to that folder's scripts changes the identity.
 
 A recipe's identity is its steps, its preflight and its tool probes (each
-resolved the same way as a step), every other value of its table entry, and
-the fixed environment. ``fingerprint`` is a SHA-256 over all of it.
+as above), the other values of its table entry, and the fixed environment. ``fingerprint`` is a SHA-256 over all of it.
 
 Verdicts
 --------
@@ -68,9 +81,10 @@ Integration (for the driver; this module edits nothing)
   ``RECIPES[...]``, a method call, an alias, a write to an ``argv``).
 - ``must_run(affected, report, known)`` returns ``affected`` plus every recipe
   the report does not clear. It never returns less than ``affected``, and
-  returns all of ``known`` for anything it does not recognise, including a
-  static report and a selector answer that is not a ``set`` or ``frozenset``
-  (the driver's rule).
+  returns all of ``known`` for anything it does not recognise: a static
+  report, a selector answer that is not a ``set`` or ``frozenset`` (the
+  driver's rule), a report that contradicts itself, or one whose entries are
+  about other recipes or carry a fingerprint that is not their identity's.
 - ``check(..., pinned={recipe: fingerprint})`` also requires a fresh run when a
   recipe's fingerprint differs from the one a record was made with.
 
@@ -78,8 +92,9 @@ Limits
 ------
 - The declaration is prose. ``declared_from_doc`` reads only the "Recipe IDs"
   list in the shape ``inputs.py`` uses today and treats anything else as
-  ambiguous. Free comments in parentheses are not interpreted. A caller with a
-  structured declaration should pass that instead.
+  ambiguous. In parentheses it understands a profile, a tool name and a
+  ``CI's "..."`` label; any other remark is a requirement it can't check, and
+  ambiguous. A caller with a structured declaration should pass that instead.
 - The offline audit sees one file. It cannot see a table handed to ``Pilot``
   by a caller, a change made to the driver's own deep copy at run time, or
   another module that changes ``run.RECIPES``; that is why it clears nothing.
@@ -102,7 +117,7 @@ import re
 import sys
 from pathlib import Path
 
-SCHEMA = "council-pilot-recipe-contract-v2"
+SCHEMA = "council-pilot-recipe-contract-v3"
 MATCH, MISMATCH, AMBIGUOUS = "match", "mismatch", "ambiguous"
 LIVE, STATIC = "live_table", "static_source"
 
@@ -110,17 +125,18 @@ _ID = re.compile(r"[a-z][a-z0-9_]*\Z")
 _SEGMENT = re.compile(r"[A-Za-z0-9_@.][A-Za-z0-9._@-]*\Z")
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _SHELL = frozenset("&|;<>$`(){}[]*?~#!\\\"'\n\r\t=")
-# Programs whose real work is decided somewhere this module can't read.
-_OPAQUE = frozenset({
-    "yarn", "pnpm", "bun", "bunx", "pnpx", "corepack", "make", "just", "sh", "bash", "zsh", "dash", "ksh",
-    "fish", "env", "xargs", "sudo", "exec", "command", "time", "nice", "timeout", "nohup", "script", "watch",
-    "npm-run-all", "npm-run-all2", "run-s", "run-p", "concurrently", "turbo", "nx", "lerna", "wireit",
-    "cross-env", "cross-env-shell", "dotenv", "env-cmd", "nodemon", "tauri"})
-_CARGO_DEV = frozenset({"build", "check", "test", "run", "rustc", "doc", "clippy"})
-_CARGO_RELEASE = frozenset({"bench", "install"})
-_NODE_TOOLS = frozenset({"vite", "vitest", "svelte-check", "node", "tsc"})
+# The whole supported grammar. A command outside it is ambiguous, never guessed.
+_BARE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")          # a program by name, not by path
+_CARGO = {"test": "dev", "build": "dev", "check": "dev", "clippy": "dev", "metadata": None}
+_CARGO_REFUSED = ("--config", "--manifest-path", "-Z", "-C")  # change the project or its profiles
+_NODE_TOOLS = frozenset({"vite", "vitest", "svelte-check", "tsc"})  # what npx and package scripts may run
+_PROBES = frozenset({"cargo", "rustc", "node", "npm", "npx", "python3"})
+_PROBE_FLAGS = frozenset({"--version", "-V", "-vV", "-v"})
 _CARGO_ENV_OK = frozenset({"CARGO_NET_OFFLINE", "CARGO_TARGET_DIR", "CARGO_HOME", "CARGO_TERM_COLOR"})
 _NPM_ENV_OK = frozenset({"npm_config_offline", "npm_config_update_notifier", "npm_config_fund"})
+# Values of a table entry that are not commands. Anything else in an entry is not understood.
+_OTHER_KEYS = frozenset({"timeout_s", "preflight_missing", "needs", "pass_evidence", "fail_evidence",
+                         "inconclusive_evidence"})
 _NOTES = ("profile", "tool", "scripts")
 _TABLE_KEYS = frozenset({"dir", "argv", "steps", "preflight", "tools"})
 _DECLARED_KEYS = frozenset({"dir", "argv", "steps", *_NOTES})
@@ -154,34 +170,11 @@ def _cwd(value) -> str:
     return value
 
 
-def _name(word: str) -> str:
-    """The program a word names, however it is spelled (``/usr/bin/npm`` is ``npm``)."""
-    return word.rsplit("/", 1)[-1]
-
-
 def _words(text, what: str) -> list[str]:
     """A command written as plain words. Shell syntax or quoting is not interpreted."""
     if type(text) is not str or not text.strip() or not _SHELL.isdisjoint(text):
         raise Ambiguous(f"{what}_not_plain_words")
     return text.split()
-
-
-def _followable(words: list[str], what: str) -> list[str]:
-    """Refuses a command that hands its work to something not resolved here."""
-    program = _name(words[0])
-    if program in _OPAQUE:
-        raise Ambiguous(f"{what}_opaque_launcher")
-    if program == "node" and any(w == "--run" or w.startswith("--run=") for w in words[1:]):
-        raise Ambiguous(f"{what}_runs_a_package_script_indirectly")
-    return words
-
-
-def _script_words(text) -> list[str]:
-    """A package script or hook as plain words that start no other launcher."""
-    words = _followable(_words(text, "package_script"), "package_script")
-    if _name(words[0]) in ("npm", "npx"):
-        raise Ambiguous("package_script_runs_another_launcher")
-    return words
 
 
 def _scripts_table(scripts_by_dir, cwd: str):
@@ -198,80 +191,134 @@ def _scripts_table(scripts_by_dir, cwd: str):
     return table
 
 
-def _profile(effective: list[str], env: dict, through_npm: bool) -> str | None:
-    program, rest = _name(effective[0]), effective[1:]
-    if through_npm or program in _NODE_TOOLS:
+def _short_cluster(word: str) -> bool:
+    return len(word) > 2 and word[0] == "-" and word[1] != "-"
+
+
+def _one(found: list) -> str | None:
+    if len(found) > 1 or (found and (not found[0] or found[0].startswith("-"))):
+        raise Ambiguous("profile_given_more_than_once_or_without_value")
+    return found[0] if found else None
+
+
+def _cargo(rest: list[str], env: dict) -> str | None:
+    """``cargo <subcommand> [options] [-- arguments of the built program]``."""
+    for key in env:
+        if (key.startswith("CARGO_") and key not in _CARGO_ENV_OK) or key.startswith(("RUSTFLAGS", "RUSTC", "RUSTDOC")):
+            raise Ambiguous("environment_changes_cargo_profile")
+    if not rest or rest[0] not in _CARGO:
+        raise Ambiguous("cargo_subcommand_not_in_grammar")
+    options = rest[1:rest.index("--")] if "--" in rest else rest[1:]  # after "--" nothing is cargo's
+    found, skip = [], False
+    for i, word in enumerate(options):
+        if skip:
+            skip = False
+        elif word in ("--release", "-r"):
+            found.append("release")
+        elif word == "--profile":
+            found.append(options[i + 1] if i + 1 < len(options) else "")
+            skip = True
+        elif word.startswith("--profile="):
+            found.append(word.split("=", 1)[1])
+        elif word.startswith(_CARGO_REFUSED) or word.startswith("+") or _short_cluster(word):
+            raise Ambiguous("cargo_option_not_in_grammar")
+    return _one(found) or _CARGO[rest[0]]
+
+
+def _python(rest: list[str], env: dict) -> None:
+    """``python3 [-E -s -B -I] -m unittest ...``."""
+    i = 0
+    while i < len(rest) and re.fullmatch(r"-[EsBI]+", rest[i]):
+        i += 1
+    if rest[i:i + 2] != ["-m", "unittest"]:
+        raise Ambiguous("python_command_not_in_grammar")
+    if not any("E" in w or "I" in w for w in rest[:i]) and any(k.startswith("PYTHON") for k in env):
+        raise Ambiguous("environment_changes_python_behaviour")
+
+
+def _node_tool(program: str, rest: list[str]) -> str | None:
+    """``vite|vitest|svelte-check|tsc [words and options]``; the mode is the profile."""
+    found, skip = [], False
+    for i, word in enumerate(rest):
+        if skip:
+            skip = False
+        elif word == "--mode" or (word == "-m" and program == "vite"):
+            found.append(rest[i + 1] if i + 1 < len(rest) else "")
+            skip = True
+        elif word.startswith("--mode="):
+            found.append(word.split("=", 1)[1])
+        elif word in ("--", "-m") or _short_cluster(word):
+            raise Ambiguous("tool_option_not_in_grammar")
+    return _one(found)
+
+
+def _command(words: list[str], env: dict, in_script: bool) -> str | None:
+    """The profile of a command in the supported grammar; ``Ambiguous`` for any other command."""
+    program, rest = words[0], words[1:]
+    if not _BARE.match(program):
+        raise Ambiguous("program_not_given_by_name")
+    if program in _NODE_TOOLS or program == "node" or in_script:
         for key in env:
             low = key.lower()
             if (key in ("NODE_ENV", "MODE", "NODE_OPTIONS") or key.startswith(("VITE_", "VITEST"))
                     or (low.startswith("npm_config_") and low not in _NPM_ENV_OK)):
                 raise Ambiguous("environment_changes_node_or_npm_behaviour")
-    if program == "cargo":
-        for key in env:
-            if (key.startswith("CARGO_") and key not in _CARGO_ENV_OK) or key.startswith(("RUSTFLAGS", "RUSTC", "RUSTDOC")):
-                raise Ambiguous("environment_changes_cargo_profile")
-        found = []
-        for i, word in enumerate(rest):
-            if word in ("--release", "-r"):
-                found.append("release")
-            elif word == "--profile":
-                if i + 1 >= len(rest):
-                    raise Ambiguous("profile_flag_without_value")
-                found.append(rest[i + 1])
-            elif word.startswith("--profile="):
-                found.append(word.split("=", 1)[1])
-        if len(found) > 1 or (found and not found[0]):
-            raise Ambiguous("profile_given_more_than_once")
-        if found:
-            return found[0]
-        sub = next((w for w in rest if not w.startswith(("-", "+"))), None)
-        return "dev" if sub in _CARGO_DEV else "release" if sub in _CARGO_RELEASE else None
     if program in _NODE_TOOLS:
-        modes = [rest[i + 1] if w == "--mode" and i + 1 < len(rest) else w.split("=", 1)[1]
-                 for i, w in enumerate(rest) if w == "--mode" or w.startswith("--mode=")]
-        if len(modes) > 1 or (modes and (not modes[0] or modes[0] == "--mode")):
-            raise Ambiguous("profile_given_more_than_once")
-        return modes[0] if modes else None
-    return None
+        return _node_tool(program, rest)
+    if program == "node":  # a file of the checkout; never an option such as --run or -e
+        if not rest or rest[0].startswith("-") or not in_script:
+            raise Ambiguous("node_command_not_in_grammar")
+        return None
+    if in_script:
+        raise Ambiguous("package_script_command_not_in_grammar")
+    if program == "cargo":
+        return _cargo(rest, env)
+    if program == "python3":
+        return _python(rest, env)
+    raise Ambiguous("command_not_in_grammar")
 
 
 def _step(argv, cwd, scripts_by_dir, env: dict) -> dict:
+    """One command of the grammar: ``npm test``, ``npm run <script> [-- words]``,
+    ``npx <tool> ...``, a tool by name, ``cargo ...`` or ``python3 ... -m unittest ...``."""
     argv, cwd = _argv(argv), _cwd(cwd)
     table = _scripts_table(scripts_by_dir, cwd)
-    program, scripts, launcher, effective = _name(argv[0]), {}, "direct", list(argv)
-    if program in ("npm", "npx") and argv[1:] in (["--version"], ["-v"]):
-        pass  # a version probe runs no script
-    elif program == "npm":
-        if len(argv) < 2:
-            raise Ambiguous("npm_without_subcommand")
-        if argv[1] in ("test", "t", "tst"):
+    scripts, launcher, effective = {}, "direct", list(argv)
+    if argv[0] == "npm":
+        if argv[1:2] in (["test"], ["t"], ["tst"]):
             name, rest = "test", argv[2:]
-        elif argv[1] in ("run", "run-script") and len(argv) > 2 and not argv[2].startswith("-"):
+        elif argv[1:2] in (["run"], ["run-script"]) and len(argv) > 2 and not argv[2].startswith("-"):
             name, rest = argv[2], argv[3:]
         else:
-            raise Ambiguous("npm_subcommand_not_understood")
+            raise Ambiguous("npm_form_not_in_grammar")
         if rest and rest[0] != "--":
-            raise Ambiguous("npm_options_not_understood")
+            raise Ambiguous("npm_options_not_in_grammar")
         if table is None:
             raise Ambiguous("package_scripts_unavailable")
         if name not in table:
             raise Ambiguous(f"package_script_missing:{name}")
-        for hook in (f"pre{name}", name, f"post{name}"):
-            if hook in table:
-                # Hooks run too. One that starts npm, npx or a shell would run scripts
-                # this step doesn't resolve, so it is refused like the script itself.
-                _script_words(table[hook])
+        for hook in (f"pre{name}", f"post{name}"):
+            if hook in table:  # hooks run too, and must be commands of the grammar themselves
+                _command(_words(table[hook], "package_script"), env, True)
                 scripts[hook] = table[hook]
-        effective = _script_words(table[name]) + rest[1:]
-        launcher = "npm-script"
-    elif program == "npx":
-        if len(argv) < 2 or argv[1].startswith("-"):
-            raise Ambiguous("npx_options_not_understood")
+        scripts[name] = table[name]
+        effective, launcher = _words(table[name], "package_script") + rest[1:], "npm-script"
+    elif argv[0] == "npx":
+        if len(argv) < 2 or argv[1] not in _NODE_TOOLS:
+            raise Ambiguous("npx_form_not_in_grammar")
         effective, launcher = argv[1:], "npx"
-    _followable(effective, "command")
-    return {"argv": argv, "cwd": cwd, "profile": _profile(effective, env, launcher != "direct"),
+    return {"argv": argv, "cwd": cwd, "profile": _command(effective, env, launcher != "direct"),
             "launcher": launcher, "scripts": scripts, "effective": effective,
             "package_scripts_sha256": None if table is None else _digest(table)}
+
+
+def _probe(argv) -> list[str]:
+    """A tool probe: ``<known program> <version flag>`` and nothing else. It runs no script
+    wherever the driver runs it, so the identity makes no claim about its folder."""
+    argv = _argv(argv)
+    if len(argv) != 2 or argv[0] not in _PROBES or argv[1] not in _PROBE_FLAGS:
+        raise Ambiguous("tool_probe_not_in_grammar")
+    return argv
 
 
 def _notes(notes: dict) -> dict:
@@ -327,12 +374,13 @@ def _plain(value) -> bool:
 
 
 def _other(spec: dict) -> dict:
-    """Everything else in a table entry. Part of the identity; a container could hide a command."""
+    """The values of a table entry that are not commands. Part of the identity."""
     out = {}
     for key, value in spec.items():
         if key in _TABLE_KEYS:
             continue
-        if not (_plain(value) or (type(value) in (list, tuple) and key == "needs" and all(type(v) is str for v in value))):
+        if key not in _OTHER_KEYS or not (
+                _plain(value) or (type(value) in (list, tuple) and key == "needs" and all(type(v) is str for v in value))):
             raise Ambiguous(f"table_entry_value_not_understood:{key}")
         out[key] = list(value) if type(value) in (list, tuple) else value
     return out
@@ -352,12 +400,14 @@ def derive(recipe: str, spec: dict, scripts_by_dir: dict | None = None, env: dic
         raise Ambiguous("recipe_id_not_understood")
     env = _env(env)
     steps = [_step(argv, folder, scripts_by_dir, env) for argv, folder, _ in _spec_steps(spec, declared)]
-    folder, preflight, tools = spec.get("dir", ""), spec.get("preflight"), spec.get("tools", {})
+    folder, preflight, tools = _cwd(spec.get("dir", "")), spec.get("preflight"), spec.get("tools", {})
     if type(tools) is not dict or not all(type(k) is str for k in tools):
         raise Ambiguous("tools_not_understood")
+    if preflight is not None and any(step["cwd"] != folder for step in steps):
+        raise Ambiguous("preflight_folder_uncertain")  # the entry's folder is not where its steps run
     return {"recipe": recipe, "steps": steps,
             "preflight": _step(preflight, folder, scripts_by_dir, env) if preflight is not None else None,
-            "tools": {name: _step(argv, folder, scripts_by_dir, env) for name, argv in sorted(tools.items())},
+            "tools": {name: _probe(argv) for name, argv in sorted(tools.items())},
             "other": {} if declared else _other(spec), "env": sorted(env.items())}
 
 
@@ -380,12 +430,17 @@ def _gap(text: str, step: dict | None) -> str:
             raise Ambiguous("note_before_any_command")
         for clause in (c.strip() for c in note.split(";")):
             profile = re.fullmatch(r"([a-z]+)[ -]profile", clause)
-            key, value = (("profile", profile.group(1)) if profile else
-                          ("tool", clause) if re.fullmatch(r"[A-Za-z][A-Za-z0-9._-]*", clause) else (None, None))
-            if key:
-                if key in step:
-                    raise Ambiguous(f"{key}_declared_twice")
-                step[key] = value
+            if re.fullmatch(r"CI's \"[^\"]+\"", clause):
+                continue  # the name of the same check in CI: a label, not a requirement
+            if profile:
+                key, value = "profile", profile.group(1)
+            elif re.fullmatch(r"[A-Za-z][A-Za-z0-9._-]*", clause):
+                key, value = "tool", clause
+            else:  # a requirement this module can't check must not be dropped silently
+                raise Ambiguous("declared_requirement_not_understood")
+            if key in step:
+                raise Ambiguous(f"{key}_declared_twice")
+            step[key] = value
     return " ".join(_NOTE.sub(" ", text).split())
 
 
@@ -450,7 +505,7 @@ def _declared_identity(recipe: str, spec, scripts_by_dir, env) -> tuple[dict, li
     for step, (_, _, notes) in zip(identity["steps"], _spec_steps(spec, True)):
         if "profile" in notes and notes["profile"] != step["profile"]:
             raise Ambiguous("declared_profile_contradicts_declared_command")
-        if "tool" in notes and notes["tool"] != _name(step["effective"][0]):
+        if "tool" in notes and notes["tool"] != step["effective"][0]:
             reasons.append({"kind": "script_drift", "declared": step["argv"],
                             "detail": f"declared tool {notes['tool']!r}, resolves to {step['effective'][0]!r}"})
         table = _scripts_table(scripts_by_dir, step["cwd"]) or {}
@@ -472,7 +527,7 @@ def _compare(declared: list, actual: list) -> tuple[list, list]:
     if not missing and not extra:
         reasons.append({"kind": "step_order_or_count_drift"})
     for want in missing:
-        twin = next((e for e in extra if _name(e["effective"][0]) == _name(want["effective"][0])), None)
+        twin = next((e for e in extra if e["effective"][0] == want["effective"][0]), None)
         if twin is None:
             reasons.append({"kind": "declared_step_not_run", "declared": want["argv"]})
             continue
@@ -561,14 +616,59 @@ def check(table, declared, scripts_by_dir=None, env=None, pinned=None) -> dict:
             "recipes": recipes}
 
 
-def must_run(affected, report, known) -> set:
+_ENTRY_KEYS = frozenset({"status", "fresh_required", "reasons", "fingerprint", "actual", "declared",
+                         "declared_steps_not_run_as_declared"})
+_REPORT_KEYS = frozenset({"schema", "observation_only", "authorizes_reuse", "basis", "status", "global_reasons",
+                          "fresh_required", "recipes"})
+
+
+class _Contradiction(ValueError):
+    """A report that disagrees with itself or is about something else."""
+
+
+def _cleared(recipe: str, entry) -> bool:
+    """True when the entry clears its recipe, False when it consistently does not.
+
+    A match is re-derived from the identities the entry carries: they must be
+    about this recipe, give this fingerprint, and have identical steps.
+    """
+    if type(entry) is not dict or set(entry) != _ENTRY_KEYS:
+        raise _Contradiction
+    status, fresh, reasons = entry["status"], entry["fresh_required"], entry["reasons"]
+    not_run, actual, said = entry["declared_steps_not_run_as_declared"], entry["actual"], entry["declared"]
+    if type(fresh) is not bool or type(reasons) is not list or type(not_run) is not list:
+        raise _Contradiction
+    for identity in (actual, said):
+        if identity is not None and (type(identity) is not dict or identity.get("recipe") != recipe):
+            raise _Contradiction
+    if actual is not None and entry["fingerprint"] != fingerprint(actual):
+        raise _Contradiction
+    if status == MATCH:
+        if (fresh or reasons or not_run or actual is None or said is None or not actual["steps"]
+                or type(entry["fingerprint"]) is not str or not _HEX.match(entry["fingerprint"])
+                or [_key(s) for s in said["steps"]] != [_key(s) for s in actual["steps"]]):
+            raise _Contradiction
+        return True
+    if status not in (MISMATCH, AMBIGUOUS) or not fresh or not (reasons or not_run):
+        raise _Contradiction
+    return False
+
+
+def must_run(affected, report, known, fingerprints=None) -> set:
     """``affected`` plus every recipe of ``known`` that ``report`` does not clear.
 
-    Only ever adds. ``affected`` is the selector's answer and, as in the
-    driver, must be a ``set`` or ``frozenset`` of known recipe ids: a list, a
-    tuple or anything else is a malformed answer and returns all of ``known``,
-    as does an unrecognised report, a report read from source files instead
-    of the live table, or a recipe the report doesn't cover.
+    Only ever adds. All of ``known`` is returned for anything uncertain:
+
+    - ``affected`` is the selector's answer and, as in the driver, must be a
+      ``set`` or ``frozenset`` of known recipe ids;
+    - the report must be a live one, for exactly the recipes of ``known``;
+    - the report must agree with itself: its overall status and its list of
+      recipes to run fresh must follow from its entries, and each entry's
+      status must follow from the identities and fingerprint it carries, which
+      must be about that recipe;
+    - with ``fingerprints`` (``{recipe: fingerprint}`` the caller derived from
+      the table it is about to run), every recipe's fingerprint must be the
+      caller's.
     """
     if type(known) not in (set, frozenset, list, tuple) or not known or not all(
             type(k) is str and _ID.match(k) for k in known):
@@ -577,21 +677,20 @@ def must_run(affected, report, known) -> set:
     try:
         if type(affected) not in (set, frozenset) or not all(type(x) is str and x in known for x in affected):
             return known
-        recipes = report.get("recipes") if type(report) is dict else None
-        if (type(recipes) is not dict or report.get("schema") != SCHEMA
-                or report.get("basis") != LIVE
-                or report.get("authorizes_reuse") is not False or report.get("global_reasons") != []
-                or set(recipes) != known):
+        if (type(report) is not dict or set(report) != _REPORT_KEYS or report["schema"] != SCHEMA
+                or report["basis"] != LIVE or report["observation_only"] is not True
+                or report["authorizes_reuse"] is not False or report["global_reasons"] != []
+                or type(report["recipes"]) is not dict or set(report["recipes"]) != known):
             return known
-        out = set(affected)
-        for recipe, entry in recipes.items():
-            cleared = (type(entry) is dict and entry.get("status") == MATCH
-                       and entry.get("fresh_required") is False and entry.get("reasons") == []
-                       and entry.get("declared_steps_not_run_as_declared") == []
-                       and type(entry.get("fingerprint")) is str and _HEX.match(entry["fingerprint"]))
-            if not cleared:
-                out.add(recipe)
-        return out
+        if fingerprints is not None and (type(fingerprints) is not dict or set(fingerprints) != known or any(
+                report["recipes"][r]["fingerprint"] != fingerprints[r] for r in known)):
+            return known
+        cleared = {recipe for recipe, entry in report["recipes"].items() if _cleared(recipe, entry)}
+        statuses = {entry["status"] for entry in report["recipes"].values()}
+        overall = AMBIGUOUS if AMBIGUOUS in statuses else MISMATCH if MISMATCH in statuses else MATCH
+        if report["status"] != overall or report["fresh_required"] != sorted(known - cleared):
+            return known
+        return set(affected) | (known - cleared)
     except Exception:
         return known
 
