@@ -11,12 +11,22 @@ FAKES = Path(__file__).resolve().parents[2] / "src-tauri/tests/fakes"
 CASES = json.loads((FAKES / "account_status_cases.json").read_text())
 
 
-def classify(kind, code, out, err):
+VARS = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
+CODEX_OTHER = {"logged in using access token", "logged in using personal access token",
+               "logged in using workload identity", "logged in using amazon bedrock api key",
+               "logged in using amazon bedrock aws access keys"}
+
+
+def classify(kind, folder, code, out, err):
     """The status rules the document gives, as a reference for the app's own."""
     if kind == "claude":
         try:
             v = json.loads(out[out.index("{"):])
         except ValueError:
+            return "unknown"
+        # It must be about the profile that was asked for.
+        said = v.get("configDirectory")
+        if not isinstance(said, str) or os.path.realpath(said) != os.path.realpath(folder):
             return "unknown"
         if v.get("loggedIn") is False:
             return "signed_out"
@@ -29,7 +39,7 @@ def classify(kind, code, out, err):
     lines = [l.strip().lower() for l in (out + "\n" + err).splitlines()]
     if code == 0 and "logged in using chatgpt" in lines:
         return "subscription"
-    if code == 0 and any(l.startswith("logged in using an api key") for l in lines):
+    if code == 0 and any(l.startswith("api key configured") or l in CODEX_OTHER for l in lines):
         return "other_method"
     return "signed_out" if code != 0 and "not logged in" in lines else "unknown"
 
@@ -56,7 +66,8 @@ class AccountFakes(unittest.TestCase):
 
     def status(self, kind, **env):
         args = ("auth", "status", "--json") if kind == "claude" else ("login", "status")
-        return classify(kind, *self.run_cli(kind, *args, **env))
+        folder = env.get(VARS[kind], self.home / f".{kind}")
+        return classify(kind, folder, *self.run_cli(kind, *args, **env))
 
     def login(self, kind, **env):
         return self.run_cli(kind, *(("auth", "login") if kind == "claude" else ("login",)), **env)[0]
@@ -69,7 +80,7 @@ class AccountFakes(unittest.TestCase):
                     self.assertEqual(self.status(kind), case["expect"])
 
     def test_success_and_isolated_profiles(self):
-        for kind, var in (("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")):
+        for kind, var in VARS.items():
             with self.subTest(kind=kind):
                 other = self.home / f".{kind}-two"
                 other.mkdir()
@@ -78,15 +89,44 @@ class AccountFakes(unittest.TestCase):
                 self.assertEqual(self.status(kind), "signed_out")
 
     def test_exit_code_and_status_are_both_needed(self):
-        self.login("claude")
-        # An earlier sign-in still reads as signed in after a failed one.
-        self.say("login", "denied")
-        self.assertEqual((self.login("claude"), self.status("claude")), (1, "subscription"))
+        # Claude's earlier sign-in still reads as signed in after a failed one. Codex has cleared its own.
+        for kind, after in (("claude", "subscription"), ("codex", "signed_out")):
+            for failure in ("denied", "not_saved"):
+                with self.subTest(kind=kind, failure=failure):
+                    self.say("login", "success")
+                    self.login(kind)
+                    self.say("login", failure)
+                    self.assertEqual((self.login(kind), self.status(kind)), (1, after))
         # And exit 0 alone proves nothing.
         self.say("login", "claims_success")
         self.assertEqual((self.login("codex"), self.status("codex")), (0, "signed_out"))
-        self.say("login", "api_key")
-        self.assertEqual((self.login("codex"), self.status("codex")), (0, "other_method"))
+
+    def test_every_sign_in_that_stores_something(self):
+        for kind in VARS:
+            for word, after in (("success", "subscription"), ("second_account", "subscription"),
+                                ("api_key", "other_method")):
+                with self.subTest(kind=kind, word=word):
+                    self.say("login", word)
+                    self.assertEqual((self.login(kind), self.status(kind)), (0, after))
+
+    def test_a_wait_that_runs_out_is_a_failure(self):
+        self.say("wait_seconds", "0")
+        for kind in VARS:
+            with self.subTest(kind=kind):
+                self.say("login", "wait")
+                self.assertEqual((self.login(kind), self.status(kind)), (1, "signed_out"))
+        self.say("status", "hang")
+        self.assertEqual([self.status(k) for k in VARS], ["unknown", "unknown"])
+
+    def test_unknown_login_word_is_refused(self):
+        self.say("login", "sucess")
+        self.assertEqual([self.login(k) for k in VARS], [64, 64])
+
+    def test_workload_identity_owns_codex_sign_in(self):
+        self.login("codex")
+        wif = {"OPENAI_FEDERATION_RULE_ID": "fixture"}
+        self.assertEqual((self.login("codex", **wif), self.status("codex", **wif)), (1, "other_method"))
+        self.assertEqual(self.status("codex"), "subscription")
 
     def test_environment_credentials_hide_the_stored_sign_in(self):
         self.login("claude")
@@ -96,18 +136,37 @@ class AccountFakes(unittest.TestCase):
         self.assertIn("ANTHROPIC_API_KEY", calls)
         self.assertNotIn("fixture", calls)
 
+    def cancel(self, kind, **env):
+        """Start a sign-in, wait until it shows its page, then stop its process group."""
+        self.say("login", "wait")
+        args = ["auth", "login"] if kind == "claude" else ["login"]
+        with subprocess.Popen([self.home / kind, *args], env=self.env(**env), stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, start_new_session=True) as child:
+            self.assertIn("https://signin.example.invalid/", child.stdout.readline())
+            os.killpg(child.pid, signal.SIGTERM)
+            self.assertNotEqual(child.wait(10), 0)
+        self.say("login", "success")
+
     def test_cancel_then_retry(self):
-        for kind in ("claude", "codex"):
+        for kind in VARS:
             with self.subTest(kind=kind):
-                self.say("login", "wait")
-                args = ["auth", "login"] if kind == "claude" else ["login"]
-                with subprocess.Popen([self.home / kind, *args], env=self.env(), stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE, text=True, start_new_session=True) as child:
-                    self.assertIn("https://signin.example.invalid/", child.stdout.readline())
-                    os.killpg(child.pid, signal.SIGTERM)
-                    self.assertNotEqual(child.wait(10), 0)
+                self.cancel(kind)
                 self.assertEqual(self.status(kind), "signed_out")
-                self.say("login", "success")
+                self.assertEqual((self.login(kind), self.status(kind)), (0, "subscription"))
+
+    def test_cancel_with_an_existing_sign_in(self):
+        for kind, var in VARS.items():
+            with self.subTest(kind=kind):
+                self.login(kind)
+                # In a profile of its own, a cancelled sign-in can't touch the existing one.
+                other = self.home / f".{kind}-two"
+                other.mkdir()
+                self.cancel(kind, **{var: str(other)})
+                self.assertEqual(self.status(kind, **{var: str(other)}), "signed_out")
+                self.assertEqual(self.status(kind), "subscription")
+                # In the same profile, Codex has already lost it.
+                self.cancel(kind)
+                self.assertEqual(self.status(kind), "subscription" if kind == "claude" else "signed_out")
                 self.assertEqual((self.login(kind), self.status(kind)), (0, "subscription"))
 
 
