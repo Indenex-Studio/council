@@ -89,7 +89,7 @@ def cargo_says(passed, ignored=0, filtered=0, word="ok"):
 
 
 class OneLibraryTwoBuilds(unittest.TestCase):
-    """The headless build repeats 1180 of the app's library tests by name. Both still run whole: nothing shows
+    """The headless build repeats 1181 of the app's library tests by name. Both still run whole: nothing shows
     that a repeated test does the same in both builds (docs/proof-two-builds.md). These keep it that way."""
     LIB = ["cargo", "test", "--locked", "--lib"]
     HEADLESS = ["cargo", "test", "--manifest-path", "target/core/Cargo.toml", "--lib"]

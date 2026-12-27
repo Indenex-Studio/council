@@ -1,18 +1,20 @@
 # The Rust check and the headless check, compared
 
-The headless check repeats, by name, 1180 of the tests the Rust check runs. This is the comparison of the
+The headless check repeats, by name, 1181 of the tests the Rust check runs. This is the comparison of the
 two, and why `scripts/proof.py` still runs both whole. Measured on `main` at
-`6de0dffee9a9478b9aa01b8787ce5d9315952998` in one Claude cloud container (Ubuntu 24.04.5, rustc 1.100.1,
-4 cores). A same name alone was not taken as proof of anything.
+`6de0dffee9a9478b9aa01b8787ce5d9315952998` and again at `dfc629dd8b6c1584ad9ff7a7c1c3e370801c1679`, whose
+numbers these are, in one Claude cloud container (Ubuntu 24.04.5, rustc 1.100.1, 4 cores). The second `main`
+adds one test to both libraries (`projects::worker::worker_tests::codex_chats_rest_on_a_built_in_profile`)
+and changes nothing else below. A same name alone was not taken as proof of anything.
 
 ## What each check runs
 
 | Program | Command (in `src-tauri`) | Listed | Run | Ignored |
 |---|---|---|---|---|
-| App library | `cargo test --locked --lib` | 1207 | 1194 | 13 |
+| App library | `cargo test --locked --lib` | 1208 | 1195 | 13 |
 | Coordinator and workers | `cargo test --locked --test integration` | 2 | 1 | 1 |
 | Devices | `cargo test --locked --test devices` | 1 | 1 | 0 |
-| Headless library | `cargo test --manifest-path target/core/Cargo.toml --lib` | 1200 | 1189 | 11 |
+| Headless library | `cargo test --manifest-path target/core/Cargo.toml --lib` | 1201 | 1190 | 11 |
 
 No filter in any of them. The headless crate links `tests/` too, but the proof never runs its
 `integration` or `devices` there, and no name in those two programs occurs anywhere else. So the only
@@ -20,7 +22,7 @@ overlap is between the two libraries:
 
 | | Names | Run | Ignored |
 |---|---|---|---|
-| In both libraries | 1191 | 1180 | 11 |
+| In both libraries | 1192 | 1181 | 11 |
 | App library only | 16 | 14 | 2 |
 | Headless library only | 9 | 9 | 0 |
 
@@ -106,9 +108,9 @@ crates everywhere.
 
 ## Which shared tests reach a stand-in
 
-Each of the 1189 headless tests was run alone (`<test binary> --exact <name>`, one process per test) in a
-copy of the generated crate whose stand-ins append their name to a file. All 1189 passed. Done twice, with
-the same result: 11 tests reach a stand-in, 3 of them headless-only.
+Each of the 1190 headless tests was run alone (`<test binary> --exact <name>`, one process per test) in a
+copy of the generated crate whose stand-ins append their name to a file. All passed. Done twice at
+`6de0dff` and once at `dfc629d`, with the same result: 11 tests reach a stand-in, 3 of them headless-only.
 
 | Shared test | Reaches |
 |---|---|
@@ -122,12 +124,12 @@ the same result: 11 tests reach a stand-in, 3 of them headless-only.
 | `projects::tests::cloud_launch_tests::finished_cloud_work_that_cant_push_reaches_github_from_its_patch` | `remote::publish` |
 
 No test reaches `spawn_blocking`, `block_on` or `emit` except through the headless-only tests. The other
-1172 shared tests ran the same source against the same dependency versions without touching a stand-in.
+1173 shared tests ran the same source against the same dependency versions without touching a stand-in.
 
 ## Why both still run whole
 
 Running each repeated test once was tried (commit `2f095a9` on the branch of this change): the headless
-check ran its 9 own tests and the modules of the eight above, 53 tests, and left the other 1136 to the Rust
+check ran its 9 own tests and the modules of the eight above, 53 tests, and left the other 1136 (at `6de0dff`) to the Rust
 check when that had passed them by name in the same run. With everything built, the headless check took 14 s
 instead of 220 s. It was taken out again, because it is not shown to be safe:
 
@@ -140,10 +142,11 @@ instead of 220 s. It was taken out again, because it is not shown to be safe:
 - **The builds differ everywhere, not only at the stand-ins.** The 25 crates above are built with
   different features. Cargo features are meant to only add, but that is a convention, not something
   measured here, and the stand-ins can't be given Tauri's features without changing the headless build.
-- **Two runs do find things one doesn't.** In the first proof of `6de0dff` in this container
+- **Two runs do find things one doesn't.**
   `projects::autopilot_failure_tests::a_worker_that_is_about_to_go_on_gets_no_second_message` failed in
-  the app's build and passed headless; in the second it passed in both. It reaches no stand-in, so that is
-  the test's own timing. Run once, such a test gets half the tries.
+  four of the first seven proofs run for this comparison, each time in one build while it passed in the other:
+  in the app's build on unchanged `main` at `6de0dff` and at `dfc629d`, and twice in the headless build.
+  It reaches no stand-in, so that is the test's own timing. Run once, such a test gets half the tries.
 
 So no test is known to be redundant, and the proof runs both suites as before. The script tests
 (`OneLibraryTwoBuilds`) fail if either is given a filter, or if what passed in the Rust check starts to
@@ -159,7 +162,7 @@ cargo test --locked --lib -- --list --format terse | sed 's/: test$//' | sort > 
 cargo test --locked --lib -- --list --ignored --format terse | sed 's/: test$//' | sort > app.ignored
 cargo test --manifest-path target/core/Cargo.toml --lib -- --list --format terse | sed 's/: test$//' | sort > headless.names
 cargo test --manifest-path target/core/Cargo.toml --lib -- --list --ignored --format terse | sed 's/: test$//' | sort > headless.ignored
-comm -12 app.names headless.names | wc -l   # 1191
+comm -12 app.names headless.names | wc -l   # 1192
 comm -23 app.names headless.names           # the 16
 comm -13 app.names headless.names           # the 9
 ```
