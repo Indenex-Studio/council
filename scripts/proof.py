@@ -259,7 +259,7 @@ HARMLESS = ("_", "SHLVL", "OLDPWD", "TRACEPARENT")
 # Lists of folders in which programs and libraries are looked for.
 SEARCHED = ("PATH", "NODE_PATH", "LD_LIBRARY_PATH", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "PKG_CONFIG_PATH", "PYTHONPATH")
 # Files in the folders above the checkout that cargo, npm, vite and others take their settings from.
-ABOVE = r"(?i)config|rc$|^(cargo|package|rust-toolchain|\.env)"
+ABOVE = r"^\.[a-z]+rc(\.[a-z]+)?$|(?i:config|^(cargo|package|rust-toolchain|\.env))"
 PICTURES = {"restart": ["window-1.png", "window-2.png"]}
 REPORTS = ("proof.json", "proof.md")
 VERSIONED = ("package.json", "src-tauri/tauri.conf.json", "src-tauri/Cargo.toml")

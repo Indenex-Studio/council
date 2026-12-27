@@ -107,7 +107,7 @@ class Repo(unittest.TestCase):
         (self.root / path).write_text(text)
 
     def git(self, *args):
-        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args], cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
 
     def commit(self, message, **files):
         for path, text in files.items():
@@ -993,7 +993,7 @@ class Telling(unittest.TestCase):
             subprocess.run(["git", "-C", str(root), "config", "branch.x.remote", "origin"], check=True)
             self.assertEqual(around(), seen[0])  # what a push writes
             for change in (lambda: named.write_text("two"), lambda: (tools / "tool").write_text("x"), lambda: (tools / "tool").write_text("longer"),
-                           lambda: (root.parent / ".npmrc").write_text("x"), lambda: (root.parent / "postcss.config.js").write_text("x"),
+                           lambda: (root.parent / ".npmrc").write_text("x"), lambda: (root.parent / "postcss.config.js").write_text("x"), lambda: (root.parent / ".postcssrc.json").write_text("x"),
                            lambda: ((root.parent / ".cargo").mkdir(), (root.parent / ".cargo/config.toml").write_text("x")),
                            lambda: subprocess.run(["git", "-C", str(root), "config", "core.autocrlf", "true"], check=True),
                            lambda: (root / ".git/info/attributes").write_text("* text")):
@@ -1002,7 +1002,10 @@ class Telling(unittest.TestCase):
                 self.assertIsNotNone(now)
                 self.assertNotIn(now, seen)
                 seen.append(now)
-            (root.parent / "a-folder-named-like-settings.rc").mkdir()
+            # Other programs' passing files, seen in /tmp while the checks ran, only look like settings by chance.
+            (root.parent / ".hiddenrc").mkdir()
+            for chance in (".git_signing_buffer_tmpOunTRC", ".tmpz6dNRc", "tmpab12xyrc"):
+                (root.parent / chance).write_text("x")
             self.assertEqual(around(), seen[-1])
             (root.parent / "node_modules").mkdir()
             self.assertIsNone(around())
