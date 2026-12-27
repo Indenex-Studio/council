@@ -12,6 +12,7 @@ No telemetry, analytics or crash reports. All other traffic comes from `claude` 
 `git` and `gh` when you turn on GitHub features.
 
 Status: milestone 7 of 8 (GitHub: claims, PRs, issues and the board). See [docs/PLAN.md](docs/PLAN.md).
+What the work so far taught is in [docs/project-notes.md](docs/project-notes.md), and what is still open in [docs/open-work.md](docs/open-work.md).
 
 ## Installing
 
