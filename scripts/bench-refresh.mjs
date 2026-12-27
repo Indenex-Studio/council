@@ -1,0 +1,311 @@
+// Busy-project benchmark: the production front end in headless Chromium, in Remote mode, against a
+// synthetic Council on localhost. No real accounts, projects or models. It measures the web front end
+// only: not the desktop window (WebKitGTK over Tauri IPC), SQLite or the Rust commands.
+//
+//   npx vite build --outDir /some/base     # on the base commit
+//   npx vite build --outDir /some/head     # on this one
+//   node scripts/bench-refresh.mjs /some/base /some/head [--trials 7] [--link fast,slow] [--http2] [--json out.json]
+//
+// Needs Playwright with Chromium (preinstalled in the cloud container). Trials alternate which build goes
+// first; the first pair of every link is warmup and thrown away. See docs/bench-refresh.md.
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import http2 from "node:http2";
+import { tmpdir } from "node:os";
+import { extname, join, normalize } from "node:path";
+import { parseArgs } from "node:util";
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+const { values: opt, positionals: builds } = parseArgs({ allowPositionals: true, options: {
+  trials: { type: "string", default: "7" }, link: { type: "string", default: "fast,slow" },
+  http2: { type: "boolean", default: false }, json: { type: "string" },
+} });
+if (builds.length !== 2) throw new Error("usage: node scripts/bench-refresh.mjs <base dist> <head dist>");
+
+// A phone or laptop over a home upload link is shared bandwidth, so Chromium throttles the page as a whole.
+const LINKS = {
+  fast: null,
+  slow: { offline: false, latency: 40, downloadThroughput: 20e6 / 8, uploadThroughput: 10e6 / 8 },
+};
+const PROJECTS = 12, ACTIVE = 30, FINISHED = 370, HISTORY = 400, SECONDS = 8;
+const EVENTS_PER_SECOND = 30, STATUS_EVERY = 25; // each worker is active once a second; 1 in 25 changes status
+
+const words = "worker reads the queue then writes a bounded page of results back to the store and checks it ".repeat(40);
+const pid = n => `p${n % PROJECTS}`;
+
+function world() {
+  let clock = 1_800_000_000_000;
+  const thread = (id, n, extra) => ({ id, project_id: pid(n), number: n + 1, title: `Task ${n + 1}`, task: words.slice(0, 1800),
+    backend: "claude", account_id: "a1", model: null, profile: "edit_in_worktree", status: "done", generation: 1, session_id: "s",
+    worktree_path: null, branch: `work/${id}`, base: "main", issue: null, pr_url: null, started_at: clock, updated_at: clock + n,
+    last_activity: null, created_by: "coordinator", error: null, plan: null, extra_allow: [], kind: "worker", visual: false,
+    cloud: false, cloud_env: null, cloud_monitor: null, ...extra });
+  const workers = Array.from({ length: FINISHED + ACTIVE }, (_, n) => {
+    const active = n >= FINISHED;
+    return { thread: thread(`w${n}`, n, active ? { status: "working", last_activity: "Starting" } : {}),
+      project_name: `Project ${n % PROJECTS}`, account_name: "Synthetic", running: active, archived: false, review_of: null };
+  });
+  const projects = Array.from({ length: PROJECTS }, (_, n) => ({ id: `p${n}`, name: `Project ${n}`, short: `p${n}`, instructions: "",
+    repo_path: null, base_branch: "main", github_repo: null, coordinator_backend: "claude", coordinator_account_id: "a1",
+    default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], knowledge_paths: [], player_reports: {} }, coordinator_prompt: "",
+    coordinator_rules: "", reviewer_account_id: null, both_reply: false, board: null, created_at: n, updated_at: n }));
+  const seats = projects.map((p, n) => thread(`c${n}`, n, { kind: "coordinator", status: "idle", title: "Coordinator" }));
+  const items = seats.map((s, n) => Array.from({ length: HISTORY }, (_, i) => ({ id: `${s.id}-${i}`, thread_id: s.id,
+    kind: i % 4 ? "assistant" : "user", label: i % 4 ? "Coordinator" : "You", text: `**Project ${n}** step ${i}\n\n${words.slice(0, 900)}`,
+    data: null, status: null, ref: null, created_at: clock + i })));
+  return { workers, projects, seats, items, tick: () => ++clock };
+}
+
+const settings = { theme: "system", theme_light: "light", theme_dark: "dark", font: "inter", text_size: 15, ui_zoom: 100, devices: [],
+  default_device: "", mcp_servers: [], command_allowlist: [], allowed_sites: [], runner_units: [], user_name: "You", chunked_replies: false };
+
+const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".png": "image/png" };
+
+/** Everything a run does to the server is counted here, so request numbers don't depend on browser timing APIs. */
+function serve(dist, state) {
+  const stats = { count: {}, bytes: {}, unknown: new Set() };
+  const streams = new Set();
+  const page = (n, limit = HISTORY) => ({ coordinator: state.seats[n], reviewer: null, coordinator_running: true, reviewer_running: false,
+    items: state.items[n].slice(-limit), decisions: [], has_older: limit < state.items[n].length, revision: `r${state.items[n].length}`, unchanged: false });
+  const commands = {
+    app_info: () => ({ version: "bench" }), settings_get: () => settings, accounts_list: () => [{ id: "a1", kind: "claude", name: "Synthetic", folder: null }],
+    setup_status: () => ({ clis: [], accounts: [] }), account_limits: () => [], chats_recent: () => [], artifacts_list: () => [],
+    update_status: () => ({ current: "bench", supported: false, auto: false, available: null, ready: null, checked_at: null, error: null, installing: false }),
+    projects_list: () => state.projects, workers_list: () => state.workers, decisions_open: () => [], parked_list: () => [], project_group_chats: () => [],
+    backup_status: () => ({ state: { last_at: null, last_commit: null, last_error: null, skipped: [], files: 0, bytes: 0, restored_from: null }, running: false, repo: "", hours: 24, media: false, sync: false, device: "", device_name: "" }),
+    project_chat: a => {
+      const v = page(Number(a.projectId.slice(1)), a.limit);
+      return a.known === v.revision ? { ...v, items: [], unchanged: true } : v;
+    },
+  };
+  const handler = (req, res) => {
+    const path = new URL(req.url, "http://x").pathname;
+    if (path === "/api/events") {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+      res.write(": open\n\n");
+      streams.add(res);
+      res.on("close", () => streams.delete(res));
+      return;
+    }
+    const cmd = path.match(/^\/api\/invoke\/(\w+)$/)?.[1];
+    if (cmd) {
+      let body = "";
+      req.on("data", d => (body += d));
+      req.on("end", () => {
+        stats.count[cmd] = (stats.count[cmd] ?? 0) + 1;
+        const run = commands[cmd];
+        if (!run) stats.unknown.add(cmd);
+        const out = Buffer.from(JSON.stringify(run ? { ok: run(JSON.parse(body || "{}")) ?? null } : { error: "Not in the benchmark" }));
+        stats.bytes[cmd] = (stats.bytes[cmd] ?? 0) + out.length;
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(out);
+      });
+      return;
+    }
+    try {
+      const file = normalize(path === "/" ? "/index.html" : path);
+      const out = readFileSync(join(dist, file));
+      res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" });
+      res.end(out);
+    } catch {
+      res.writeHead(404);
+      res.end();
+    }
+  };
+  const server = opt.http2 ? http2.createSecureServer({ ...certificate(), allowHTTP1: true }, handler) : http.createServer(handler);
+  return new Promise(ready => server.listen(0, "127.0.0.1", () => ready({
+    stats, url: `${opt.http2 ? "https" : "http"}://127.0.0.1:${server.address().port}/`,
+    send: (name, payload) => { for (const s of streams) s.write(`data: ${JSON.stringify({ name, payload })}\n\n`); },
+    close: () => new Promise(done => { for (const s of streams) s.end(); server.close(done); server.closeAllConnections?.(); }),
+  })));
+}
+
+let cert;
+function certificate() {
+  if (cert) return cert;
+  const dir = mkdtempSync(join(tmpdir(), "bench-refresh-"));
+  try {
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1",
+      "-keyout", join(dir, "key"), "-out", join(dir, "cert")], { stdio: "ignore" });
+    return (cert = { key: readFileSync(join(dir, "key")), cert: readFileSync(join(dir, "cert")) });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+const PANE = ".pane .wrow";
+
+async function trial(browser, dist, link) {
+  const state = world();
+  const server = await serve(dist, state);
+  const context = await browser.newContext({ viewport: { width: 1400, height: 900 }, ignoreHTTPSErrors: true, serviceWorkers: "block" });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", e => errors.push(String(e)));
+  // Requests waiting in the browser never show up at the server, so count them where they start.
+  await page.addInitScript(() => {
+    const real = window.fetch;
+    window.__reads = { live: 0, peak: 0 };
+    window.fetch = async (...args) => {
+      const mine = String(args[0]).endsWith("/workers_list"), r = window.__reads;
+      if (!mine) return real(...args);
+      r.peak = Math.max(r.peak, ++r.live);
+      try {
+        const reply = await real(...args);
+        const body = await reply.arrayBuffer();
+        return new Response(body, { status: reply.status, headers: reply.headers });
+      } finally { r.live--; }
+    };
+  });
+  const cdp = await context.newCDPSession(page);
+  await cdp.send("Performance.enable");
+  try {
+    await page.goto(server.url);
+    await page.waitForFunction(([sel, n]) => document.querySelectorAll(sel).length === n && document.querySelectorAll(".switcher .project").length === 12, [PANE, ACTIVE]);
+    await sleep(500);
+    if (LINKS[link]) {
+      await cdp.send("Network.enable");
+      await cdp.send("Network.emulateNetworkConditions", LINKS[link]);
+    }
+    await page.evaluate(() => {
+      window.__long = 0;
+      new PerformanceObserver(l => { for (const e of l.getEntries()) window.__long += e.duration; }).observe({ entryTypes: ["longtask"] });
+      // Runs in the page, so the automation round trip isn't part of the time.
+      window.__until = (test, act) => new Promise((done, fail) => {
+        const start = performance.now();
+        act?.();
+        const look = () => {
+          if (test()) done(performance.now() - start);
+          else if (performance.now() - start > 20_000) fail(new Error("not shown after 20 s"));
+          else requestAnimationFrame(look);
+        };
+        look();
+      });
+    });
+
+    const metrics = async () => Object.fromEntries((await cdp.send("Performance.getMetrics")).metrics.map(m => [m.name, m.value]));
+    const before = await metrics();
+    const start = { count: { ...server.stats.count }, bytes: { ...server.stats.bytes } };
+    await page.evaluate(() => { window.__reads.peak = window.__reads.live; });
+
+    // The workload: SQLite is written before the event goes out, as in Rust.
+    let n = 0;
+    const act = () => {
+      const row = state.workers[FINISHED + n % ACTIVE], t = row.thread;
+      const about = { thread_id: t.id, generation: 1, project_id: t.project_id, account_id: "a1", thread_kind: "worker" };
+      n++;
+      t.updated_at = state.tick();
+      if (n % STATUS_EVERY === 0) {
+        t.status = t.status === "working" ? "idle" : "working";
+        if (t.status === "idle") t.last_activity = null;
+        server.send("thread-event", { ...about, kind: "status", status: t.status, error: null, turn_id: `t${n}` });
+      } else {
+        t.last_activity = `Step ${n} of ${t.title}`;
+        server.send("thread-event", { ...about, kind: "activity", text: t.last_activity });
+      }
+    };
+    const began = performance.now();
+    const driver = setInterval(() => { while (n < (performance.now() - began) * EVENTS_PER_SECOND / 1000) act(); }, 10);
+
+    // Browse: six projects for the first time, then A/B/A among them. Each visit must show the newest message.
+    const cold = [], warm = [];
+    try {
+      await sleep(1500);
+      const visits = [0, 1, 2, 3, 4, 5, 0, 1, 0, 2, 0, 3];
+      for (const [i, p] of visits.entries()) {
+        const seat = state.seats[p], text = `Newest message ${i} in project ${p}`;
+        const item = { id: `${seat.id}-new${i}`, thread_id: seat.id, kind: "assistant", label: "Coordinator", text, data: null, status: null, ref: null, created_at: state.tick() };
+        state.items[p].push(item);
+        server.send("thread-event", { thread_id: seat.id, generation: 1, project_id: seat.project_id, account_id: "a1", thread_kind: "coordinator", kind: "item", item });
+        await sleep(100);
+        (i < 6 ? cold : warm).push(await page.evaluate(([p, text]) => window.__until(
+          // The project's own newest row, with the composer usable.
+          () => document.querySelector(".switcher .project.active .t")?.textContent === `Project ${p}` && document.querySelector("main.centre")?.textContent.includes(text),
+          () => document.querySelectorAll(".switcher .project")[p].click()), [p, text]));
+        await sleep(400);
+      }
+      await sleep(Math.max(0, SECONDS * 1000 - (performance.now() - began)));
+    } finally {
+      clearInterval(driver);
+    }
+    const seconds = (performance.now() - began) / 1000;
+    const after = await metrics();
+    const count = structuredClone(server.stats.count), bytes = structuredClone(server.stats.bytes);
+    const { long, peak } = await page.evaluate(() => ({ long: window.__long, peak: window.__reads.peak }));
+
+    // The last update of the burst, then single updates once it is quiet: from sending each one to every
+    // row matching the server.
+    const settle = async t => {
+      Object.assign(t, { status: "failed", error: "synthetic", last_activity: null, updated_at: state.tick() });
+      const truth = state.workers.slice(FINISHED).map(({ thread: t }) => [`T${t.number}`, { failed: "Failed", working: "Working", idle: "Idle" }[t.status], t.last_activity ?? ""]);
+      const shown = page.evaluate(([sel, truth]) => window.__until(() => JSON.stringify([...document.querySelectorAll(sel)].map(r => [r.querySelector(".num").textContent,
+        r.querySelector(".meta span:last-child").textContent.split(" · ")[0], r.querySelector(".act")?.textContent ?? ""]).sort()) === truth), [PANE, JSON.stringify(truth.sort())]);
+      server.send("thread-event", { thread_id: t.id, generation: 1, project_id: t.project_id, account_id: "a1", thread_kind: "worker", kind: "status", status: "failed", error: "synthetic", turn_id: "end" });
+      return shown;
+    };
+    const final = await settle(state.workers.at(-1).thread), quiet = [];
+    for (let i = 2; i < 6; i++) {
+      await sleep(1000);
+      quiet.push(await settle(state.workers.at(-i).thread));
+    }
+    const rank = { failed: 1, working: 2 };
+    const truth = state.workers.slice(FINISHED).map(w => w.thread)
+      .sort((a, b) => (rank[a.status] ?? 4) - (rank[b.status] ?? 4) || b.updated_at - a.updated_at).map(t => [`T${t.number}`]);
+    await sleep(1500);
+    // The pane lists the open project's workers first, then by need and latest activity.
+    const open = new Set(state.workers.filter(w => w.thread.project_id === pid(3)).map(w => `T${w.thread.number}`));
+    const expected = [...truth.filter(t => open.has(t[0])), ...truth.filter(t => !open.has(t[0]))].map(t => t[0]).join();
+    const order = await page.evaluate(sel => [...document.querySelectorAll(`${sel} .num`)].map(e => e.textContent).join(), PANE);
+    if (order !== expected) throw new Error("rows are in a different order than the server's");
+    if (errors.length) throw new Error("page errors: " + errors.join("; "));
+    if (server.stats.unknown.size) throw new Error("commands the benchmark doesn't answer: " + [...server.stats.unknown]);
+    const delta = (a, b, k) => (a[k] ?? 0) - (b[k] ?? 0);
+    return {
+      cold, warm, final: [final], quiet,
+      "workers_list reads": [delta(count, start.count, "workers_list")],
+      "workers_list at once": [peak],
+      "workers_list MB": [delta(bytes, start.bytes, "workers_list") / 1e6],
+      "project_chat reads": [delta(count, start.count, "project_chat")],
+      "main thread busy %": [100 * (after.TaskDuration - before.TaskDuration) / seconds],
+      "script ms": [1000 * (after.ScriptDuration - before.ScriptDuration)],
+      "long tasks ms": [long],
+    };
+  } finally {
+    await context.close();
+    await server.close();
+  }
+}
+
+const quantile = (sorted, q) => sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)];
+const names = ["base", "head"];
+const report = { transport: opt.http2 ? "HTTP/2" : "HTTP/1.1", trials: Number(opt.trials), node: process.version, links: {} };
+const browser = await chromium.launch();
+report.chromium = browser.version();
+try {
+  for (const link of opt.link.split(",")) {
+    if (!(link in LINKS)) throw new Error("no such link: " + link);
+    const all = [{}, {}];
+    for (let i = -1; i < report.trials; i++) {
+      for (const which of i % 2 ? [1, 0] : [0, 1]) {
+        const r = await trial(browser, builds[which], link);
+        if (i < 0) continue;
+        for (const [k, v] of Object.entries(r)) (all[which][k] ??= []).push(...v);
+      }
+      process.stderr.write(`${link} ${i + 1}/${report.trials}\n`);
+    }
+    report.links[link] = Object.fromEntries(all.map((r, i) => [names[i], r]));
+    console.log(`\n${link} link, ${report.transport}, ${report.trials} trials per build`);
+    console.log("| Measure | n | base median | base p95 | base max | head median | head p95 | head max |\n|---|---|---|---|---|---|---|---|");
+    for (const k of Object.keys(all[0])) {
+      const cells = all.map(r => { const s = [...r[k]].sort((a, b) => a - b); return [quantile(s, 0.5), quantile(s, 0.95), s.at(-1)].map(x => x.toFixed(1)).join(" | "); });
+      const label = { cold: "first visit, ms", warm: "return visit, ms", final: "last update of the burst shown, ms", quiet: "single quiet update shown, ms" }[k] ?? k;
+      console.log(`| ${label} | ${all[0][k].length} | ${cells.join(" | ")} |`);
+    }
+  }
+} finally {
+  await browser.close();
+}
+if (opt.json) writeFileSync(opt.json, JSON.stringify(report, null, 1));

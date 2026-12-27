@@ -7,8 +7,19 @@ import { untrack } from "svelte";
 import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
 import { isCodexHistory, isSavedHistory } from "./codexHistory";
+import { matchesRun } from "./historyCache";
 
 
+type Activity = Extract<ThreadEvent, { kind: "delta" | "activity" }>;
+
+/** How often worker events may refresh the list. */
+const REFRESH_MS = 300;
+/** Applied activity is confirmed by a full read within this time, which also picks up changes that send no event. */
+const CONFIRM_MS = 3000;
+/** A read that takes longer than this no longer holds up the next one. */
+const READ_WAIT_MS = 5000;
+/** Failed reads are tried again after 1, 2, 4, 8 and 16 seconds. After that the next event reads again. */
+const READ_RETRIES = 5;
 
 function turnFinished(status: Thread["status"]) {
   return status === "idle" || status === "failed" || status === "usage_limit";
@@ -140,18 +151,52 @@ class ProjectStore {
 
   private workerRequest = 0;
   private workersApplied = 0;
+  // Reads under way, by request number, with their start time.
+  private workerReads = new Map<number, number>();
+  // The latest activity per thread that no read has covered yet, oldest first.
+  private activity = new Map<string, Activity>();
+  // Something else happened that only a read can show.
+  private workersDirty = false;
+  private refreshWaiting = false;
+  private workerFailures = 0;
+  private confirmTimer: number | null = null;
+
   async loadWorkers() {
     const request = ++this.workerRequest;
-    const workers = await api.workersList();
-    // Apply in order even when sustained activity outpaces the transport.
-    if (request < this.workersApplied) return;
-    this.workersApplied = request;
+    // Rust saves a change before it sends the event, so this read covers
+    // everything received until now. If it fails, that is owed again.
+    this.workersDirty = false;
+    this.activity.clear();
+    if (this.confirmTimer !== null) window.clearTimeout(this.confirmTimer);
+    this.confirmTimer = null;
+    this.workerReads.set(request, performance.now());
+    try {
+      const workers = await api.workersList();
+      this.workerFailures = 0;
+      // Apply in order even when sustained activity outpaces the transport.
+      if (request < this.workersApplied) return;
+      this.workersApplied = request;
+      this.showWorkers(workers);
+      this.reviewOf = new Map(this.workers.flatMap((w) => (w.review_of ? [[w.thread.id, w.review_of] as const] : [])));
+      this.archived = new Set(this.workers.filter((w) => w.archived).map((w) => w.thread.id));
+    } catch (e) {
+      // A newer read that has already arrived covers this one too.
+      if (request > this.workersApplied) {
+        this.workersDirty = true;
+        if (this.workerFailures < READ_RETRIES) this.readWorkersWithin(1000 * 2 ** this.workerFailures++);
+      }
+      throw e;
+    } finally {
+      this.workerReads.delete(request);
+      if (this.refreshWaiting) this.refreshWorkers();
+    }
+  }
+
+  private showWorkers(workers: WorkerRow[]) {
     this.workers = workers;
     const by: Record<string, Thread[]> = {};
-    for (const w of this.workers) (by[w.thread.project_id] ??= []).push(w.thread);
+    for (const w of workers) (by[w.thread.project_id] ??= []).push(w.thread);
     this.threads = by;
-    this.reviewOf = new Map(this.workers.flatMap((w) => (w.review_of ? [[w.thread.id, w.review_of] as const] : [])));
-    this.archived = new Set(this.workers.filter((w) => w.archived).map((w) => w.thread.id));
   }
 
   async loadDecisions() {
@@ -491,7 +536,7 @@ class ProjectStore {
 
   private onEvent(e: ThreadEvent, prior: ReturnType<typeof streamVersion>) {
     const id = e.thread_id;
-    if (e.kind === "cloud_monitor" || e.kind === "status" || e.kind === "activity" || e.kind === "process" || e.kind === "pr") this.scheduleRefresh();
+    if (e.kind === "cloud_monitor" || e.kind === "status" || e.kind === "activity" || e.kind === "process" || e.kind === "pr") this.scheduleRefresh(e);
     let missing: string | undefined;
     const c = this.chat;
     const seat = c?.coordinator?.id === id || c?.reviewer?.id === id;
@@ -600,12 +645,59 @@ class ProjectStore {
     }
   }
 
-  private scheduleRefresh() {
+  private scheduleRefresh(e: ThreadEvent) {
+    if (e.kind !== "activity") this.workersDirty = true;
+    else if (!e.thread_kind || e.thread_kind === "worker") {
+      this.activity.delete(e.thread_id);
+      this.activity.set(e.thread_id, e);
+    }
     if (this.refreshTimer !== null) return;
-    this.refreshTimer = window.setTimeout(() => {
-      this.refreshTimer = null;
-      void this.loadWorkers();
-    }, 300);
+    this.refreshTimer = window.setTimeout(() => this.refreshWorkers(), REFRESH_MS);
+  }
+
+  /** Show what the events since the last refresh changed: in place if they say it all, otherwise with one read. */
+  private refreshWorkers() {
+    if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
+    // Another read behind a slow one only makes both slower. Wait for it,
+    // but not forever: a phone that changes networks can leave one hanging.
+    const newest = Math.max(...this.workerReads.values());
+    const wait = newest + READ_WAIT_MS - performance.now();
+    this.refreshWaiting = wait > 0;
+    if (this.refreshWaiting) this.refreshTimer = window.setTimeout(() => this.refreshWorkers(), wait);
+    else if (this.workersDirty || !this.applyActivity()) this.readWorkers();
+    else this.readWorkersWithin(CONFIRM_MS);
+  }
+
+  private readWorkers() {
+    // The failed read is tried again. Until then the last list stays.
+    void this.loadWorkers().catch(() => {});
+  }
+
+  private readWorkersWithin(ms: number) {
+    this.confirmTimer ??= window.setTimeout(() => {
+      this.confirmTimer = null;
+      this.workersDirty = true;
+      this.refreshWorkers();
+    }, ms);
+  }
+
+  /** Workers report activity on every step, and it changes only these two fields. False if a row needs a read. */
+  private applyActivity(): boolean {
+    if (!this.activity.size) return true;
+    const rows = new Map(this.workers.map((w, i) => [w.thread.id, i]));
+    const workers = this.workers.slice();
+    // Used only to sort. Counting on from the newest keeps the order of the
+    // events without comparing this device's clock with the computer's.
+    let newest = Math.max(0, ...workers.map((w) => w.thread.updated_at ?? 0));
+    for (const e of this.activity.values()) {
+      const i = rows.get(e.thread_id);
+      if (i === undefined || !matchesRun(workers[i].thread, e)) return false;
+      workers[i] = { ...workers[i], thread: { ...workers[i].thread, last_activity: e.text, updated_at: ++newest } };
+    }
+    this.activity.clear();
+    this.showWorkers(workers);
+    return true;
   }
 
   async run<T>(f: () => Promise<T>): Promise<T | undefined> {
