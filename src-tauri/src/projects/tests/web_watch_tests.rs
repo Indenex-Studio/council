@@ -339,3 +339,53 @@ async fn mark_done_and_message_during_a_replacement() {
     assert_eq!(now.status, "cloud_pending");
     assert_ne!(now.session_id, t.session_id);
 }
+
+/// Council was closed for hours while an undeclared session worked and checked in, but didn't push.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_checked_in_while_council_was_closed_keeps_its_files() {
+    use crate::orchestration::dispatch;
+    let f = started().await;
+    let (st, sink, t) = (&f.1, &f.2, &f.3);
+    let waiting = queued_behind(st, t);
+    let hold = || dispatch::hold(st, &waiting).unwrap();
+    after(&f, 1).await;
+    assert_eq!(hold().as_deref(), Some("file_conflict"), "it works");
+    minutes_pass(st, t, 4 * 60);
+    assert_eq!(hold().as_deref(), Some("file_conflict"), "closed: not silence");
+    check_in(&f, 0, "working: still busy");
+    // First half of the first poll after the start.
+    let p = st.store.project(&t.project_id).unwrap();
+    let _ = claude_cloud::delivery(st, &p, t).await;
+    let between = hold();
+    autopilot::advance(st, sink, &t.id).await;
+    st.claude_polls.lock().unwrap().clear();
+    autopilot::advance(st, sink, &t.id).await;
+    let later = hold();
+    assert_eq!((between.as_deref(), later.as_deref()), (Some("file_conflict"), Some("file_conflict")));
+}
+
+/// Council reads no check-ins of graphical work, of workers from before handoffs were on, or of
+/// read-only ones, while the heartbeat still reads their branch. That alone frees their slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_check_ins_are_never_read_frees_its_slot() {
+    use crate::orchestration::dispatch;
+    for change in ["visual=1", "profile='read_only'", "started_at=1"] {
+        let f = started().await;
+        let (d, st, sink, t) = (&f.0, &f.1, &f.2, &f.3);
+        st.store.conn().execute(&format!("UPDATE threads SET {change} WHERE id=?1"), [&t.id]).unwrap();
+        dispatch::attach(&st.store, t, &serde_json::json!({"files": ["art"]})).unwrap();
+        let waiting = queued_behind(st, t);
+        crate::orchestration::ipc::set_state(st, serde_json::json!({"scope":"project","project_id":t.project_id,"policy":{"max_parallel":1}})).unwrap();
+        fs::write(d.path().join("head"), "c".repeat(40)).unwrap();
+        fs::write(d.path().join("message"), claude_cloud::done_line(t, 0)).unwrap();
+        let project = st.store.project(&t.project_id).unwrap();
+        let mut held = vec![];
+        for minutes in [1, 5 * 60] {
+            minutes_pass(st, t, minutes);
+            autopilot::advance(st, sink, &t.id).await;
+            claude_cloud::delivery(st, &project, &st.store.thread(&t.id).unwrap()).await.unwrap();
+            held.push(dispatch::hold(st, &waiting).unwrap());
+        }
+        assert_eq!(held, [Some("parallel_limit".to_string()), None], "{change}");
+    }
+}

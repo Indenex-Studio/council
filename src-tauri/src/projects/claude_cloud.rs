@@ -471,7 +471,22 @@ pub async fn delivery(st: &AppState, p: &Project, t: &Thread) -> Result<Option<S
         status.trim() == "ahead",
         "Claude branch isn't ahead of its verified base"
     );
+    // Only narrows what the worker reserves once it goes silent, so nothing waits for it.
+    if let Err(e) = read_changed_files(st, t, &path, &head).await {
+        eprintln!("council: couldn't list the files thread {} changed: {e:#}", t.number);
+    }
     Ok(Some(head))
+}
+
+/// Remember which files the branch changed at `head`. A renamed file counts under both names.
+/// GitHub lists at most 300 files, which is as much as a silent worker needs to hold.
+async fn read_changed_files(st: &AppState, t: &Thread, compare: &str, head: &str) -> Result<()> {
+    if super::autopilot::files_at(&st.store, &t.id, head)?.is_some() {
+        return Ok(());
+    }
+    let list = github::gh(st, &["api", compare, "-q", ".files[] | .filename, (.previous_filename // empty)"].map(String::from)).await?;
+    let files: std::collections::BTreeSet<String> = list.lines().filter_map(crate::orchestration::planner::reservable).collect();
+    super::autopilot::record_files(&st.store, &t.id, head, &files)
 }
 
 pub async fn refresh(st: &AppState, sink: &Sink, t: &Thread) -> Result<()> {

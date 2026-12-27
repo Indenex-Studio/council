@@ -497,7 +497,7 @@ async fn a_finished_claude_session_releases_its_slot_and_files() {
 
 /// Hours without a push are silence only once the branch was read again. Council may have been
 /// closed, or GitHub unreachable, while the session kept pushing. Silence is still no proof that
-/// the session ended, so its files stay reserved, but it no longer takes a slot.
+/// the session ended, so the files it is known to write stay reserved, but it no longer takes a slot.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claude_session_is_silent_only_after_its_branch_was_read() {
     use crate::orchestration::dispatch;
@@ -522,6 +522,8 @@ async fn a_claude_session_is_silent_only_after_its_branch_was_read() {
     autopilot::web_session_read(&st.store, &t.id, None).unwrap();
     assert!(!active());
     parallel(&st, &t, 1);
+    assert_eq!(hold(), None, "it declared nothing and pushed nothing");
+    dispatch::attach(&st.store, &t, &serde_json::json!({"files": ["docs"]})).unwrap();
     assert_eq!(hold().as_deref(), Some("file_conflict"));
 
     // It owes work, so nobody is asked to clear that.
@@ -532,6 +534,34 @@ async fn a_claude_session_is_silent_only_after_its_branch_was_read() {
         autopilot::advance(&st, &sink, &t.id).await;
     }
     assert_eq!(said(), 0, "it is asked and replaced instead (see web_watch_tests)");
+}
+
+/// Council reads what a branch changed together with its head, once per head. A session that goes
+/// silent then holds just that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_session_holds_the_files_its_branch_changed() {
+    use crate::orchestration::dispatch;
+    let (d, st, sink, t) = claude_fixture().await;
+    let waiting = queued_behind(&st, &t);
+    let hold = || dispatch::hold(&st, &waiting).unwrap();
+    let read = |head: &str, files: &str| {
+        fs::write(d.path().join("head"), head.repeat(40)).unwrap();
+        fs::write(d.path().join("files"), files).unwrap();
+        autopilot::advance(&st, &sink, &t.id)
+    };
+    let changed = || autopilot::changed_files(&st.store, &t.id).unwrap().unwrap();
+    // A name that can't be a reservation stands for its folder, and never for the project.
+    read("c", "src/a.rs\nsrc/routes/[id]/page.ts\n[top].ts\n").await;
+    assert_eq!(changed(), ["src/a.rs", "src/routes"]);
+    assert_eq!(hold().as_deref(), Some("file_conflict"), "it may still write anything");
+    minutes_pass(&st, &t, 4 * 60);
+    st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at+4*3600000 WHERE thread_id=?1 AND action IN ('read','heard')", [&t.id]).unwrap();
+    assert_eq!(hold(), None);
+    // The same head isn't listed again.
+    read("c", "docs/next.md\n").await;
+    assert_eq!(changed(), ["src/a.rs", "src/routes"]);
+    read("d", "docs/next.md\n").await;
+    assert_eq!(changed(), ["docs/next.md"]);
 }
 
 /// A finished session often forgets the finish line. Council asks it once, and reviews the push an
