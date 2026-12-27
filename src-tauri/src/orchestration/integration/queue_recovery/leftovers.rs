@@ -245,7 +245,7 @@ async fn hearthwoods_queue_recovers_from_an_update_alone() {
     assert_eq!(thread(&t315).status, "stopped");
 }
 
-/// A launch that never answered frees its slot after a while, but not the files its task named.
+/// A launch that never answered frees its slot after a while, and the files its task named a day later.
 #[tokio::test]
 async fn a_launch_that_never_answered_keeps_only_declared_files() {
     for (files, reason) in [(None, None), (Some("src/a"), Some("file_conflict"))] {
@@ -255,6 +255,7 @@ async fn a_launch_that_never_answered_keeps_only_declared_files() {
         let first = queued_web(&st, &projects[0], &account, "fixture/first");
         let next = queued_web(&st, &projects[0], &account, "fixture/second");
         assert!(admission::claim(&st, &first).unwrap());
+        st.store.conn().execute("INSERT OR REPLACE INTO orchestration_tasks(id,body) VALUES(?,?)", params![next.id, json!({"files":["src"]}).to_string()]).unwrap();
         if let Some(f) = files {
             st.store.conn().execute("INSERT OR REPLACE INTO orchestration_tasks(id,body) VALUES(?,?)", params![first.id, json!({"files":[f]}).to_string()]).unwrap();
         }
@@ -267,6 +268,10 @@ async fn a_launch_that_never_answered_keeps_only_declared_files() {
         assert_eq!(hold().as_deref(), Some("parallel_limit"));
         ended(46);
         assert_eq!(hold().as_deref(), reason);
+        ended(24 * 60 + 40);
+        assert_eq!(hold().as_deref(), reason);
+        ended(24 * 60 + 46);
+        assert_eq!(hold(), None);
         assert_eq!(listed(&st).len(), 1, "the owner still sees it");
         // Removing it would leave a reservation that only the owner can clear.
         let error = projects::remove_unstarted(&st, &first.id).await.unwrap_err().to_string();

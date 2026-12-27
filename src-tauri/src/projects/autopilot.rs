@@ -88,6 +88,11 @@ const ASK_LOST_MS: i64 = 5 * 60_000;
 const ASKS: usize = 8;
 /// Answers to that question lost in a row before Council starts another review elsewhere.
 const LOST_QUESTIONS: usize = 2;
+/// How long after its turn a review that the coordinator started may still get its verdict recorded,
+/// or be written to, before it counts as one without a verdict.
+const NO_VERDICT_MS: i64 = 10 * 60_000;
+/// Reviews of finished workers, and ones that ended without a verdict, are only replaced this long.
+const ASKED_RECENTLY_MS: i64 = 2 * 24 * 60 * 60_000;
 const ASK_VERDICT: &str = "Council lost the connection to this task before your review ended. If you have finished the review, don't repeat it: reply with your summary and end with the same COUNCIL_VERDICT line as before. If you haven't, finish it first and then reply that way.";
 /// Times Council resumes a crashed worker by itself at one commit before it escalates. A new commit
 /// is progress, so it starts a new budget, up to `CRASH_RESUMES_TOTAL` for the worker's lifetime.
@@ -110,7 +115,7 @@ const CLAUDE_ASK_FINISH_MS: i64 = 20 * 60_000;
 pub(super) const ASK_FINISH: &str = "Council sees no finish line on your last pushed commit, so its review hasn't started. If you have finished everything you were asked, push that line now. If you are still working, carry on and add it when you finish.";
 /// A Claude cloud worker whose branch shows nothing new this long after its launch, last push or last
 /// message no longer counts as working.
-const CLAUDE_SILENT_MS: i64 = 3 * 60 * 60_000;
+pub(super) const CLAUDE_SILENT_MS: i64 = 3 * 60 * 60_000;
 /// Wait before the first resume after a crash; it doubles for each further one at the same commit.
 #[cfg(not(test))]
 const RESUME_BACKOFF_MS: i64 = 15_000;
@@ -158,6 +163,11 @@ fn complete(st: &AppState, thread: &str, sha: &str, action: &str) {
         "UPDATE autopilot_actions SET completed=1 WHERE thread_id=?1 AND sha=?2 AND action=?3",
         params![thread, sha, action],
     );
+}
+
+/// Council took its own label off this commit again.
+pub(super) fn unsettle(st: &AppState, thread: &str, sha: &str) {
+    release(st, thread, sha, "clear");
 }
 
 /// This commit was cleared.
@@ -211,8 +221,13 @@ pub(super) fn turned_down(st: &AppState, thread: &str, sha: &str) -> bool {
 
 /// The pull request was merged or closed, so the sweep needn't read it again until a new review.
 pub(super) fn close(st: &AppState, thread: &str, reviewed: &str) {
-    let _ = claim(st, thread, reviewed, "pr-closed", None);
-    complete(st, thread, reviewed, "pr-closed");
+    record(st, thread, reviewed, "pr-closed");
+}
+
+/// Record a step that has just been taken.
+pub(super) fn record(st: &AppState, thread: &str, sha: &str, action: &str) {
+    let _ = claim(st, thread, sha, action, None);
+    complete(st, thread, sha, action);
 }
 
 pub(super) fn closed(st: &AppState, thread: &str, reviewed: &str) -> bool {
@@ -625,6 +640,29 @@ pub(super) fn head_read(store: &Store, thread: &str) -> Result<Option<String>> {
         .optional()?.flatten())
 }
 
+/// The files a web worker's branch changed at `head`, once GitHub listed them.
+pub(super) fn files_at(store: &Store, thread: &str, head: &str) -> Result<Option<Vec<String>>> {
+    let c = store.conn();
+    init(&c)?;
+    let list: Option<String> = c.query_row(
+        "SELECT detail FROM autopilot_actions WHERE thread_id=?1 AND sha=?2 AND action='files' AND completed=1",
+        params![thread, head], |r| r.get(0)).optional()?;
+    Ok(list.map(|l| serde_json::from_str(&l)).transpose()?)
+}
+
+pub(super) fn record_files(store: &Store, thread: &str, head: &str, files: &std::collections::BTreeSet<String>) -> Result<()> {
+    store.conn().execute(
+        "INSERT OR REPLACE INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'files',?3,?4,1)",
+        params![thread, head, serde_json::to_string(files)?, now_ms()])?;
+    Ok(())
+}
+
+/// [`files_at`] the head that was read last. None when nothing was pushed, or not known.
+pub(crate) fn changed_files(store: &Store, thread: &str) -> Result<Option<Vec<String>>> {
+    let Some(head) = head_read(store, thread)? else { return Ok(None) };
+    files_at(store, thread, &head)
+}
+
 /// When Council last decided that this web session head is over: it went quiet, or its review began.
 fn judged_at(store: &Store, thread: &str, head: &str) -> Result<Option<i64>> {
     Ok(store.conn().query_row(
@@ -679,8 +717,8 @@ pub(super) fn last_message(store: &Store, thread: &str) -> Result<Option<i64>> {
 /// its launch, last push or last message. Time while Council was closed or GitHub couldn't be read
 /// is not silence. A new push or a message to it counts as work again.
 ///
-/// Only the first of these proves an end. A session that merely went silent keeps its files
-/// (`dispatch::Reservation::Quiet`).
+/// Only the first of these proves an end. A session that merely went silent keeps the files it is
+/// known to write for a day (`dispatch::Reservation::Quiet`).
 pub(crate) fn web_session_active(store: &Store, t: &Thread) -> Result<bool> {
     if super::web_turns::finished(store, t)? {
         return Ok(false);
@@ -787,11 +825,13 @@ async fn claude_facts(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<Fac
 }
 
 /// A web session that went silent, or was handed to the user, without marking its finish no longer
-/// takes a slot, but nobody else may write its files. Nothing else would ever clear that, so say
-/// it once per message to the session and head. A quiet push under review clears it by itself;
+/// takes a slot, but for a day nobody else gets its files. Say it once per message to the session and head. A quiet push under review clears it by itself;
 /// one that can't be `reviewable` never gets there.
 fn report_kept_files(st: &AppState, sink: &Sink, t: &Thread, head: Option<&str>, reviewable: bool) -> Result<()> {
     if t.profile == "read_only" || super::web_turns::finished(&st.store, t)? || web_session_active(&st.store, t)? {
+        return Ok(());
+    }
+    if !crate::orchestration::dispatch::keeps_files(&st.store, t)? {
         return Ok(());
     }
     let sha = head.unwrap_or_default();
@@ -802,7 +842,7 @@ fn report_kept_files(st: &AppState, sink: &Sink, t: &Thread, head: Option<&str>,
     }
     let (_, turn) = super::web_turns::latest(&st.store, &t.id)?;
     let text = format!(
-        "Thread {} \"{}\" has shown nothing new for a while and never confirmed that it finished. It no longer takes a worker slot, but Council keeps its files reserved, so work on the same files waits until its coordinator sends it on, gives it a fresh session (restart_worker) or marks it done (mark_worker_done).",
+        "Thread {} \"{}\" has shown nothing new for a while and never confirmed that it finished. It no longer takes a worker slot, but Council keeps its files reserved for a day after its last sign, so work on the same files waits until then, or until its coordinator sends it on, gives it a fresh session (restart_worker) or marks it done (mark_worker_done).",
         t.number, t.title,
     );
     if report_once(st, sink, t, sha, &format!("files-kept:{turn}"), &text)? {
@@ -968,6 +1008,8 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         .iter()
         .filter(|(r, at)| match r {
             Some(r) if review_unknown(st, r) => given_up(r),
+            // Council continues it once the connection is back (see `reconnect`).
+            Some(r) if reconnects(st, r) => false,
             // Cut off by its account's limit: another account takes the review now.
             Some(r) => matches!(r.status.as_str(), "done" | "failed" | "usage_limit")
                 || (!matches!(r.status.as_str(), "working" | "starting" | "idle" | "queued" | "stopped" | "cloud_pending") && *at < now - STUCK_REVIEWER_MS),
@@ -1162,6 +1204,22 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     if crate::orchestration::archive::is_archived(&st.store.conn(), &t.id) {
         return;
     }
+    // On its way again: its status follows once the message has reached it.
+    if !t.cloud && super::net::message_under_way(st, &t) {
+        return;
+    }
+    if continues_after_drop(st, &t) {
+        if let Some(failed_at) = super::net::cut_off(st, &t) {
+            match Box::pin(reconnect(st, sink, &t, failed_at)).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("council: couldn't continue thread {} after a lost connection: {e:#}", t.number);
+                    return;
+                }
+            }
+        }
+    }
     if let Some(target) = review_target(st, &t) {
         reviewer_finished(st, sink, &t, &target).await;
         return;
@@ -1312,6 +1370,7 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                     }
                 }
                 complete(st, &t.id, &head, "done");
+                let merging = if merging.is_empty() { super::auto_publish::outlook(st, t) } else { merging };
                 coordinator::note(st, sink, &t.project_id, format!("[Council] Thread {} \"{}\" passed independent review at {} and is done. Work that depends on it can start. {merging}", t.number, t.title, &head[..8]).trim_end().to_string()).await;
             }
         }
@@ -1354,7 +1413,7 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
             }
             match reviewer_accounts(st, &project, t, count, &used) {
                 Ok(a) => (a, false),
-                Err(e) => return escalate(st, sink, t, head, &format!("{e:#}")).await,
+                Err(e) => return no_reviewer(st, sink, t, head, &format!("{e:#}"), asked).await,
             }
         }
     };
@@ -1404,11 +1463,20 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
             }
             Err(e) => {
                 release(st, &t.id, head, &action);
-                return escalate(st, sink, t, head, &format!("Council could not start a reviewer: {e:#}")).await;
+                return no_reviewer(st, sink, t, head, &format!("Council could not start a reviewer: {e:#}"), asked).await;
             }
         }
     }
     Ok(())
+}
+
+/// No reviewer could be started. An `asked` one replaces a lost review, which this commit may have
+/// had after an earlier `escalate` step: that one says nothing about this failure.
+async fn no_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, reason: &str, asked: bool) -> Result<()> {
+    if asked {
+        release(st, &t.id, head, "escalate");
+    }
+    escalate(st, sink, t, head, reason).await
 }
 
 /// The step on the reviewed worker that says Council stopped waiting for this lost reviewer.
@@ -1445,40 +1513,149 @@ fn given_up(st: &AppState, r: &Thread, started: i64, now: i64) -> Result<bool> {
 /// second one costs is usage, and the lost one's verdict still counts if it arrives. False when it
 /// is too early for that, or a review of this head was replaced before.
 async fn replace_lost(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, r: &Thread, started: i64) -> Result<bool> {
+    let over = ended(r, now_ms());
     let project = st.store.project(&t.project_id)?;
     if !enabled(st) || lost_at(st, &t.id, head)?
-        || (other_provider(st, &project, t, 1, &[]).is_none() && !lost_review(r, started, now_ms()))
+        || (!over && other_provider(st, &project, t, 1, &[]).is_none() && !lost_review(r, started, now_ms()))
     {
         return Ok(false);
     }
-    let text = format!(
+    let text = if over { format!(
+        "The cloud review of thread {} \"{}\" at {} by thread {} ended without a `COUNCIL_VERDICT` line, so that commit is still unreviewed, whatever the review says. Council starts another review by itself, with Claude if it can take it. No action needed.",
+        t.number, t.title, &head[..8.min(head.len())], r.number,
+    ) } else { format!(
         "Council lost the connection to the cloud review of thread {} \"{}\" at {} by thread {}, and Codex didn't return its verdict. Council starts another review by itself, with Claude if it can take it. No action needed. If the first verdict still arrives, it counts too.",
         t.number, t.title, &head[..8.min(head.len())], r.number,
-    );
+    ) };
     report_once(st, sink, t, head, &lost_step(&r.id), &text)
+}
+
+/// A finished worker needs no review any more, unless the coordinator asked for one of this commit
+/// and it has no verdict yet. Finished doesn't mean reviewed: the coordinator can mark a worker done
+/// by itself, and the older pull requests that `clear_sweep` has it send to review are all of
+/// finished workers.
+fn over(st: &AppState, t: &Thread, sha: &str) -> Result<bool> {
+    if t.status != "done" {
+        return Ok(false);
+    }
+    Ok(super::auto_publish::held(st, &t.id).is_some() || !asked_reviews(st, t, sha)?.iter().any(|r| r.created_by != ORIGIN)
+        || verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.sha == sha))
+}
+
+/// The cloud reviews that the coordinator started of this commit.
+fn asked_reviews(st: &AppState, t: &Thread, sha: &str) -> Result<Vec<Thread>> {
+    let ids: Vec<String> = {
+        let c = st.store.conn();
+        init(&c)?;
+        let mut q = c.prepare("SELECT thread_id FROM autopilot_actions WHERE sha=?1 AND action='review-head'")?;
+        let rows = q.query_map([sha], |r| r.get(0))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    Ok(ids.iter().filter_map(|id| st.store.thread(id).ok()).filter(|r| cloud_reviewer_target(st, r).as_deref() == Some(t.id.as_str())).collect())
+}
+
+/// This review's turn is over, and there was time to read a verdict from it.
+fn ended(r: &Thread, now: i64) -> bool {
+    codex_cloud(r) && matches!(r.status.as_str(), "idle" | "stopped" | "failed")
+        && r.cloud_monitor.as_ref().is_some_and(|m| m.recovery.is_none() && matches!(m.state.as_str(), "completed" | "failed"))
+        && now - last_sign(r, now).max(r.updated_at.filter(|at| *at <= now).unwrap_or(0)) >= NO_VERDICT_MS
+}
+
+/// Whether nothing looks after this worker's own reviews once they are started: `advance_worker`
+/// never gets to a finished worker, or to visual work.
+fn unattended(st: &AppState, t: &Thread) -> bool {
+    t.status == "done" || !drives(st, t)
+}
+
+/// A review that Council started itself for such a worker ended without a verdict, and Council starts
+/// no other one. Said once for each reviewer.
+fn report_unreviewed(st: &AppState, sink: &Sink, r: &Thread, target: &str) -> Result<()> {
+    let t = st.store.thread(target)?;
+    let started = history(st, target)?.into_iter().find(|c| c.action.starts_with("review:") && c.detail.as_deref() == Some(r.id.as_str()));
+    let Some(started) = started else { return Ok(()) };
+    if !unattended(st, &t) || over(st, &t, &started.sha)? {
+        return Ok(());
+    }
+    say_unreviewed(st, sink, r, &t, &started.sha)
+}
+
+fn say_unreviewed(st: &AppState, sink: &Sink, r: &Thread, t: &Thread, sha: &str) -> Result<()> {
+    let text = format!(
+        "The review of thread {} \"{}\" at {} by thread {} ended without a verdict, and Council already replaced a review of that commit once, so it is still unreviewed. Start another review of it with spawn_worker and review_of. Don't ask the user to approve or label unreviewed work.",
+        t.number, t.title, &sha[..8.min(sha.len())], r.number,
+    );
+    report_once(st, sink, t, sha, &format!("unreviewed:{}", r.id), &text).map(|_| ())
+}
+
+/// Whether this review may still give a verdict.
+fn under_way(r: &Thread, now: i64) -> bool {
+    if codex_cloud(r) {
+        return r.status != "done" && !outcome_unknown(r) && !ended(r, now);
+    }
+    r.status == "queued" || super::status::RUNNING.contains(&r.status.as_str()) || r.cloud && r.status == "cloud_pending"
+}
+
+/// The replacement was lost as well (see [`given_up`]). For other workers `escalate_lost_reviews`
+/// says so.
+fn report_lost_again(st: &AppState, sink: &Sink, r: &Thread) -> Result<()> {
+    if r.status == "done" || !outcome_unknown(r) || crate::orchestration::archive::is_archived(&st.store.conn(), &r.id) {
+        return Ok(());
+    }
+    let Some(target) = review_target(st, r) else { return Ok(()) };
+    let started = history(st, &target)?.into_iter().find(|c| c.action.starts_with("review:") && c.detail.as_deref() == Some(r.id.as_str()));
+    if !started.is_some_and(|c| lost_review(r, c.created_at, now_ms())) {
+        return Ok(());
+    }
+    report_unreviewed(st, sink, r, &target)
 }
 
 /// A review the coordinator started was lost (see [`given_up`]): start another one of that commit.
 /// Council's own lost reviews are replaced when their worker is looked at (`escalate_lost_reviews`).
 async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<()> {
-    if r.status == "done" || !outcome_unknown(r) || crate::orchestration::archive::is_archived(&st.store.conn(), &r.id) {
+    let now = now_ms();
+    let over_now = ended(r, now);
+    if r.status == "done" || !(outcome_unknown(r) || over_now) || crate::orchestration::archive::is_archived(&st.store.conn(), &r.id) {
         return Ok(());
     }
     let Some(target) = cloud_reviewer_target(st, r) else { return Ok(()) };
     let Some(pinned) = history(st, &r.id)?.into_iter().find(|c| c.action == "review-head") else { return Ok(()) };
-    if !given_up(st, r, pinned.created_at, now_ms())? {
+    if !(over_now && st.store.cloud_open(&r.id)?.is_empty() || given_up(st, r, pinned.created_at, now)?) {
         return Ok(());
     }
     let (t, head) = (st.store.thread(&target)?, pinned.sha);
-    let done = history(st, &t.id)?;
-    let reviewed = done.iter().any(|c| c.sha == head && c.action.starts_with("review:"))
-        || verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.sha == head) || is_blocked(st, &t.id, &r.id);
-    let given_up_on = done.iter().any(|c| c.sha == head && c.action == lost_step(&r.id));
-    if reviewed || t.status == "done" || t.visual || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
+    // Whoever still wanted an old one has got it some other way since.
+    if (over_now || t.status == "done") && now - pinned.created_at > ASKED_RECENTLY_MS {
+        return Ok(());
+    }
+    // The coordinator may have started another one itself.
+    if asked_reviews(st, &t, &head)?.iter().any(|o| o.id != r.id && under_way(o, now)) {
+        return Ok(());
+    }
+    let done: Vec<_> = history(st, &t.id)?.into_iter().filter(|c| c.sha == head).collect();
+    let gave_up = done.iter().find(|c| c.action == lost_step(&r.id)).map(|c| c.created_at);
+    // Council then said that it can't start another one. Not over and over.
+    let refused = gave_up.is_some_and(|at| done.iter().any(|c| c.action == "escalate" && c.created_at >= at));
+    if refused || verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.sha == head) || is_blocked(st, &t.id, &r.id)
+        || over(st, &t, &head)? || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
         || super::current_head(st, &t).await? != head
-        // An earlier pass may have ended between giving up and starting the next review.
-        || !(given_up_on || replace_lost(st, sink, &t, &head, r, pinned.created_at).await?)
     {
+        return Ok(());
+    }
+    // Council's own reviews of this commit: the replacement, or one from before the coordinator's.
+    let own: Vec<_> = done.iter().filter(|c| c.action.starts_with("review:")).collect();
+    if !own.is_empty() || gave_up.is_none() && lost_at(st, &t.id, &head)? {
+        let live = own.iter().any(|c| match c.detail.as_deref().and_then(|id| st.store.thread(id).ok()) {
+            Some(o) => under_way(&o, now),
+            None => c.live(now),
+        });
+        // What became of a replacement is told about on its own (`report_unreviewed`).
+        if gave_up.is_none() && !live && (over_now || lost_review(r, pinned.created_at, now)) {
+            say_unreviewed(st, sink, r, &t, &head)?;
+        }
+        return Ok(());
+    }
+    // An earlier pass may have ended between giving up and starting the next review.
+    if gave_up.is_none() && !replace_lost(st, sink, &t, &head, r, pinned.created_at).await? {
         return Ok(());
     }
     start_reviews(st, sink, &t, &head, 1, 0, true).await
@@ -1525,7 +1702,7 @@ async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str,
     };
     // Restarted, stopped or replaced since this pass read it.
     let current = st.store.thread(&t.id)?;
-    if current.status != "failed" || current.generation != t.generation {
+    if current.status != "failed" || current.generation != t.generation || current.updated_at != t.updated_at || super::net::message_under_way(st, &current) {
         release(st, &t.id, head, &action);
         return Ok(());
     }
@@ -1652,6 +1829,121 @@ async fn continue_after_limit(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Re
         }
     }
     Ok(())
+}
+
+/// Tries in a row before the coordinator hears that a worker's connection doesn't come back.
+const RECONNECT_TELL: usize = 8;
+/// Tries further apart than this aren't in a row.
+const RECONNECT_ROW_MS: i64 = 2 * 60 * 60_000;
+/// Times one cut-off turn's "go on" may fail to reach its worker.
+const RECONNECT_SENDS: usize = 3;
+
+/// Whether Council continues this local worker or reviewer by itself when a lost connection cuts
+/// its turn off. Without a session there is nothing to go on with.
+pub(crate) fn continues_after_drop(st: &AppState, t: &Thread) -> bool {
+    enabled(st) && !t.cloud && t.kind == "worker" && t.status == "failed" && t.session_id.is_some()
+        && !crate::orchestration::review_host::assigned(t)
+        && t.worktree_path.as_deref().is_none_or(|w| crate::devices::split(w).is_some() || Path::new(w).exists())
+        && enabled_since(st).is_ok_and(|since| t.started_at.is_none_or(|at| at >= since))
+        && !crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
+}
+
+/// A local worker or reviewer whose turn a lost connection cut off at `failed_at`: go on in the
+/// same session once the connection is back (see `net`), however often that takes. It is neither a
+/// crash nor a failed attempt, so it uses up neither budget. False when the usual steps for a
+/// failed thread apply instead.
+async fn reconnect(st: &Arc<AppState>, sink: &Sink, t: &Thread, failed_at: i64) -> Result<bool> {
+    if let Some(target) = review_target(st, t) {
+        let answered = verdicts(&st.store.items(&target, None)?).iter().any(|v| v.by_thread == t.id) || is_blocked(st, &target, &t.id);
+        if answered || superseded(st, t, &target).await? {
+            return Ok(false);
+        }
+    }
+    if let Some((error, _)) = super::net::lost(st, t) {
+        let seen = super::net::taken_on(&error);
+        if claim(st, &t.id, "", &seen, None)? {
+            complete(st, &t.id, "", &seen);
+        }
+    }
+    // Someone else has its job by now.
+    if super::web_watch::successor(&st.store, t)?.is_some() {
+        return Ok(true);
+    }
+    let now = now_ms();
+    let past = history(st, &t.id)?;
+    let tried: Vec<&Claimed> = past.iter().filter(|c| c.action.starts_with("reconnect:") && now - c.created_at < RECONNECT_ROW_MS).collect();
+    if !super::net::due(&super::net::link(st), failed_at, tried.iter().map(|c| c.created_at).max(), tried.len() as u32, now) {
+        return Ok(true);
+    }
+    if tried.len() >= RECONNECT_TELL && !past.iter().any(|c| c.action.starts_with("no-connection:") && now - c.created_at < 24 * 60 * 60_000) {
+        let text = format!(
+            "Thread {} \"{}\" keeps losing its connection. Council goes on trying, and it continues by itself once that works. If the rest of the internet works, the service itself may be down.",
+            t.number, t.title,
+        );
+        report_once(st, sink, t, "", &format!("no-connection:{failed_at}"), &text)?;
+    }
+    let prefix = format!("reconnect:{failed_at}:");
+    let sends = past.iter().filter(|c| c.action.starts_with(&prefix) && c.completed).count();
+    if sends >= RECONNECT_SENDS {
+        return give_up_reconnect(st, sink, t, failed_at, "it lost its connection and Council couldn't continue it").await;
+    }
+    // The planner counted the failure as an attempt.
+    let counted = format!("not-an-attempt:{failed_at}");
+    if claim(st, &t.id, "", &counted, None)? {
+        st.store.conn().execute("UPDATE orchestration_tasks SET attempts=max(attempts-1,0) WHERE id=?", [&t.id])?;
+        complete(st, &t.id, "", &counted);
+    }
+    match crate::orchestration::dispatch::hold(st, t) {
+        Ok(Some(reason)) if reason == "retries_exhausted" => {
+            return give_up_reconnect(st, sink, t, failed_at, "it lost its connection and its retry budget (max_retries) is used up").await;
+        }
+        Ok(None) => {}
+        // Held for now, or unreadable: a later pass tries again.
+        _ => return Ok(true),
+    }
+    let action = format!("{prefix}{}", sends + 1);
+    if !claim(st, &t.id, "", &action, None)? {
+        return Ok(true);
+    }
+    let Some(_slot) = take_slot(st, sink, t).await else {
+        release(st, &t.id, "", &action);
+        return Ok(true);
+    };
+    // Resumed, stopped or replaced since this pass read it.
+    let current = st.store.thread(&t.id)?;
+    if current.status != "failed" || current.generation != t.generation || super::net::cut_off(st, &current) != Some(failed_at) {
+        release(st, &t.id, "", &action);
+        return Ok(true);
+    }
+    match super::send(st.clone(), sink.clone(), &t.id, super::net::GO_ON, "Council").await {
+        Ok(()) => super::note(st, sink, &t.id, "A lost connection cut this turn off. Council continued it."),
+        Err(e) => super::note(st, sink, &t.id, &format!("Council could not continue this worker after a lost connection: {e:#}")),
+    }
+    complete(st, &t.id, "", &action);
+    Ok(true)
+}
+
+fn reconnect_over(failed_at: i64) -> String {
+    format!("reconnect-over:{failed_at}")
+}
+
+/// Another reviewer takes a review over. A worker is for the coordinator and the user to decide on.
+async fn give_up_reconnect(st: &Arc<AppState>, sink: &Sink, t: &Thread, failed_at: i64, why: &str) -> Result<bool> {
+    let action = reconnect_over(failed_at);
+    if claim(st, &t.id, "", &action, None)? {
+        complete(st, &t.id, "", &action);
+    }
+    if is_reviewer(t) {
+        return Ok(false);
+    }
+    escalate(st, sink, t, "", why).await?;
+    Ok(true)
+}
+
+/// Whether this review was cut off by a lost connection and goes on when that is back.
+fn reconnects(st: &AppState, r: &Thread) -> bool {
+    continues_after_drop(st, r)
+        && super::net::cut_off(st, r).is_some_and(|at| completed_at(st, &r.id, "", &reconnect_over(at)).is_none())
 }
 
 /// Whether Council continues this worker by itself after a usage limit.
@@ -1827,7 +2119,8 @@ async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<
     let Some(target) = review_target(st, r).or_else(|| cloud_reviewer_target(st, r)) else { return Ok(()) };
     let answered = verdicts(&st.store.items(&target, None)?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, &target, &r.id);
     let t = st.store.thread(&target)?;
-    if answered || t.status == "done" || superseded(st, r, &target).await? {
+    let started = history(st, &r.id)?.into_iter().find(|c| c.action == "review-head").map(|c| c.sha).unwrap_or_default();
+    if answered || over(st, &t, &started)? || superseded(st, r, &target).await? {
         return Ok(());
     }
     // A coordinator's reviewer keeps the commit it was started on in its own history.
@@ -1910,7 +2203,7 @@ async fn superseded(st: &AppState, r: &Thread, target: &str) -> Result<bool> {
     let started = history(st, target)?.into_iter().find(|c| c.action.starts_with("review:") && c.detail.as_deref() == Some(r.id.as_str()));
     let Some(started) = started else { return Ok(false) };
     let t = st.store.thread(target)?;
-    Ok(t.status == "done" || super::current_head(st, &t).await? != started.sha)
+    Ok(over(st, &t, &started.sha)? || super::current_head(st, &t).await? != started.sha)
 }
 
 /// A request already went out for this head and the worker has since ended a turn without
@@ -1962,6 +2255,7 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
         }
         if matches!(super::mark_done_if(st, sink, r).await, Ok(true)) {
             complete(st, &r.id, "", "silent");
+            tell_unreviewed(st, sink, r, target);
             Box::pin(advance(st, sink, target)).await;
         }
         return;
@@ -2061,7 +2355,14 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
             return;
         }
         complete(st, &r.id, "", "silent");
+        tell_unreviewed(st, sink, r, target);
         Box::pin(advance(st, sink, target)).await;
+    }
+}
+
+fn tell_unreviewed(st: &AppState, sink: &Sink, r: &Thread, target: &str) {
+    if let Err(e) = report_unreviewed(st, sink, r, target) {
+        eprintln!("council: couldn't report the review by thread {}: {e:#}", r.number);
     }
 }
 
@@ -2621,6 +2922,7 @@ async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
         }
         complete(st, &r.id, "", "silent");
         if r.created_by == ORIGIN {
+            tell_unreviewed(st, sink, r, target);
             Box::pin(advance(st, sink, target)).await;
         } else {
             refused(st, r, target, "it never gave a verdict").await;
@@ -2704,6 +3006,11 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
                 if let Err(e) = ask_lost_review(&st, &sink, &r).await {
                     eprintln!("council: couldn't ask reviewer thread {} for its verdict: {e:#}", r.number);
                 }
+                if r.created_by == ORIGIN {
+                    if let Err(e) = st.store.thread(&r.id).and_then(|r| report_lost_again(&st, &sink, &r)) {
+                        eprintln!("council: couldn't report the lost review by thread {}: {e:#}", r.number);
+                    }
+                }
                 if r.created_by != ORIGIN && enabled(&st) {
                     let replaced = match st.store.thread(&r.id) {
                         Ok(r) => replace_asked_review(&st, &sink, &r).await,
@@ -2730,7 +3037,7 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
         let Ok(threads) = st.store.threads(Some(&p.id)) else { continue };
         // Claude cloud workers are polled on GitHub (see `claude_facts`); crashed local workers to be
         // resumed (see `resume_crashed`), and ones cut off by a usage limit continued
-        // (see `continue_after_limit`).
+        // (see `continue_after_limit`) or a lost connection (see `reconnect`).
         let visit = |t: &Thread| {
             t.status == "idle" || (t.status == "stopped" && is_reviewer(t)) || (super::claude_cloud::applies(t) && t.status == "cloud_pending")
                 || (matches!(t.status.as_str(), "failed" | "usage_limit") && !t.cloud)

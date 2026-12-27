@@ -56,6 +56,25 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
 
 The user is never sent to claude.ai to look for a session.
 
+## Files of silent work
+
+A writer reserves the files it declared, or the whole project when it declared none, while Council can
+take it for running. Cloud work that went silent (a web session without a finish line, a Codex turn
+whose stream was lost, a launch that was never confirmed) gives up its slot and then holds less
+(`dispatch::quiet`):
+
+- Only the files its branch changed at the head that was read last, or else the ones it declared.
+  Declaring none no longer holds the project.
+- Nothing against a writer that declared no files itself, because nothing says that both touch the same one.
+- Nothing at all a day after its last sign, message or push.
+
+Each cloud worker writes only its own branch, so letting go too early costs a merge conflict, never
+work. A web session whose check-ins Council reads counts as silent only once they were read too, or after that day. A message to the worker makes it count as running again. Whether it finished stays open: its
+review, its dependents and an unconfirmed launch's entry for the owner don't change.
+
+Coordinators are asked to give every writer its `files`. `spawn_worker` says so when they are missing,
+and a `file_conflict` names the side that declared none.
+
 ## Usage limits
 
 A limit ends at its reset, without waiting for a new reading. One without a date holds for an hour.
@@ -78,14 +97,51 @@ A crashed worker that waits for a free slot or for files is still resumed when t
 than ten minutes, and the coordinator is told what it waits for. A worker whose finished process
 exits by itself stays idle, so its work is reviewed.
 
-A coordinator whose turn ends on a lost connection, or because the service is down, is sent on by
-itself: after 30 seconds, then at growing distances up to 10 minutes, until it works. It gets a short
-note in the same session, not its last message again, and is told that what the turn already did stands.
-After more than half an hour of that the user is told once. A request the service refused, or a process
-that died, doesn't count as a lost connection. Nothing is sent once the user has written to it or stopped it, or when the failure is a day old. After
-any other failure it gets its waiting notes at most three times in a row, also while its process lives on.
+A coordinator that failed for any reason but a lost connection gets its waiting notes at most three times
+in a row, also while its process lives on.
+
+## Lost connections
+
+A turn that ends on a lost connection, or because the service is down, is continued until it works. The
+thread gets a short note in the same session, not its last message again, and is told that what the turn
+already did stands. A request the service refused, or a process that died, doesn't count as a lost
+connection. Nothing is sent once someone has written to the thread or stopped it, or when the failure is
+a day old, unless Council took the worker on before that. A failed thread with a message on its way is
+left alone for five minutes, so no other step sends it a second one.
+
+- **When.** While anything waits for the connection, `projects/net.rs` looks every five seconds whether
+  it can connect to Anthropic, OpenAI or GitHub. It sends nothing. Once it can again, everything that
+  waits goes on at once, in every project. While it can't, a turn is tried only every ten minutes, in
+  case the look is wrong. Otherwise (behind a proxy, or when only the service is down) it is tried right
+  away, after 30 seconds, then at growing distances up to ten minutes.
+- **Coordinators.** After half an hour, or eight tries, the user is told once.
+- **Local workers and reviewers**, while handoffs are on. A drop uses up neither the crash budget nor
+  `max_retries`. A cut-off review stays that reviewer's, so no second one starts. A worker waits for its
+  slot and files like any other start, and is left alone when newer work replaces it. After eight tries
+  within two hours the coordinator is told once.
+- **Cloud launches** that wait for GitHub start again at once, and aren't given up during a drop. A try that
+  a returning connection starts is extra, so a flapping one doesn't use up the launch's own.
 
 ## Publishing
 
 A passed review stays valid when GitHub is away while the pull request is opened. Every check runs
 again on the next try. Any other failure still makes the review stale.
+
+Nobody is asked whether to open a pull request. With automatic handoffs on and "Ask me before the
+coordinator changes anything on GitHub" off, `projects/auto_publish.rs` opens it within a pass or two of
+the heartbeat, through the same `publish_reviewed` as `open_pr`, and pushes a local worker's later
+reviewed commits to it. It needs the same evidence, and a worker that was asked for nothing since.
+
+- **Holds** are recorded, not remembered: `hold_pr`, `hold_pr` in `spawn_worker`, and `not_needed` in
+  `mark_worker_done`. A hold stops opening, updating and clearing, and takes `cleared` off. The user's own
+  "Push and open PR" ends it. Taking `cleared` off on GitHub is a hold as well: it stays off that commit, for
+  `open_pr` too, until `hold_pr` with `hold=false`.
+- **Older workers** (created before this was on, or before the setting was last turned back) may have
+  been held in words only. The coordinator is told about each once and opens it without asking.
+- **One at a time:** `AppState::publishing` keeps Council and the coordinator from publishing the same
+  worker at once. A pull request that somebody else opened or closed for the branch is left alone.
+- **Other failures** are told to the coordinator once for each commit.
+
+A review that the coordinator started is replaced once when its connection is lost, and also when it
+ended without a verdict line, for workers that are already done or visual too. If the replacement ends
+without a verdict as well, the coordinator is told.
