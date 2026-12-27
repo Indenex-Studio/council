@@ -73,6 +73,18 @@ fn canonical(path: &str) -> Result<String, String> {
     })
 }
 
+/// `path` as a reservation, or its nearest folder when the name itself can't be one (`[id].ts`).
+/// None at the top of the project, where that folder would be everything.
+pub(crate) fn reservable(mut path: &str) -> Option<String> {
+    loop {
+        match canonical(path) {
+            Ok(p) if p == "." => return None,
+            Ok(p) if p.trim() == p => return Some(p),
+            _ => path = path.rsplit_once('/')?.0,
+        }
+    }
+}
+
 fn overlaps(a: &str, b: &str) -> bool {
     fn under(a: &str, b: &str) -> bool {
         b == "."

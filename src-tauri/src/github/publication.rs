@@ -244,6 +244,32 @@ async fn open_prs(st: &AppState, target: &Destination, branch: &str) -> Result<V
         .context("Could not verify open pull requests for this branch")
 }
 
+/// A pull request as the list for its branch gives it.
+pub(crate) struct Found {
+    pub url: String,
+    pub state: String,
+    pub head: String,
+}
+
+/// The newest pull request for this branch, whatever became of it.
+pub(crate) async fn latest_pr(st: &AppState, target: &Destination, branch: &str) -> Result<Option<Found>> {
+    enabled(st)?;
+    let repo = target.canonical();
+    let (owner, _) = repo.split_once('/').context("Invalid repository")?;
+    let args = super::a(&[
+        "api", &format!("repos/{repo}/pulls"), "--method", "GET",
+        "-f", "state=all", "-f", &format!("head={owner}:{branch}"), "-f", "per_page=1",
+    ]);
+    let found: Vec<Value> = serde_json::from_str(&super::gh(st, &args).await?).context("Could not look for pull requests of this branch")?;
+    let Some(pr) = found.first() else { return Ok(None) };
+    let state = if pr["merged_at"].is_string() { "merged" } else { pr["state"].as_str().context("Missing pull request state")? };
+    Ok(Some(Found {
+        url: pr["html_url"].as_str().context("Missing pull request URL")?.to_owned(),
+        state: state.to_owned(),
+        head: pr["head"]["sha"].as_str().context("Missing pull request head")?.to_owned(),
+    }))
+}
+
 fn check_draft(pr: &Value, target: &Destination, branch: &str, base: &str, url: &str) -> Result<()> {
     super::check_pr_url(target.canonical(), url)?;
     let same_repo = |side: &str| {

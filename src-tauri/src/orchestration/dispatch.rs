@@ -118,8 +118,8 @@ enum Reservation {
     /// It may still be working, but Council can't see the turn. It keeps its reservation.
     Uncertain,
     /// A web session that has shown nothing new for hours, a Codex turn whose stream was lost a
-    /// while ago, or a launch that was never confirmed. That proves no end, so nobody else may write its files, but it no longer keeps
-    /// other work from starting.
+    /// while ago, or a launch that was never confirmed. That proves no end, so for `KEEP_FILES_MS`
+    /// nobody else gets the files it is known to write ([`quiet`]). It keeps no slot.
     Quiet,
     /// A web session that marked its latest message finished (see [`web_turns`]), or that Council
     /// gave up on after it stayed silent (see `web_watch`): it can write only its own branch.
@@ -138,6 +138,33 @@ impl Reservation {
     }
 }
 
+/// Silent work holds files for this long after its last sign. It is cloud work on a branch of its
+/// own, so letting go too early costs a merge conflict and never work. Keeping them for good stops
+/// the project.
+const KEEP_FILES_MS: i64 = 24 * 60 * 60_000;
+
+/// The files a silent peer still holds: what its branch changed when Council read it, or else what
+/// it declared. Never the whole project, declared or assumed: that only guards work that Council
+/// can still take for running.
+fn known_files(store: &Store, peer: &Thread) -> Result<Vec<String>> {
+    if let Some(changed) = crate::projects::autopilot::changed_files(store, &peer.id)? {
+        return Ok(changed);
+    }
+    Ok(facts(store, &peer.id)?["files"].as_array().into_iter().flatten().filter_map(|f| planner::reservable(f.as_str()?)).collect())
+}
+
+/// What a peer without a slot holds. `expired` says that its last sign is `KEEP_FILES_MS` old.
+fn quiet(store: &Store, peer: &Thread, expired: bool) -> Result<Reservation> {
+    Ok(if expired || known_files(store, peer)?.is_empty() { Reservation::Free } else { Reservation::Quiet })
+}
+
+/// A Codex turn that Council can't see any more.
+fn unseen_turn(store: &Store, peer: &Thread) -> Result<Reservation> {
+    let now = now_ms();
+    if !lost(store, peer, now)? { return Ok(Reservation::Uncertain); }
+    quiet(store, peer, lost(store, peer, now - KEEP_FILES_MS)?)
+}
+
 // A Claude web session stays "cloud_pending" from launch until it is marked
 // done, so its status alone can't say whether it still works. Only its own
 // finish trailer for the last message it was sent proves that it ended.
@@ -149,8 +176,14 @@ fn web_session(store: &Store, t: &Thread) -> Result<Reservation> {
     } else if crate::projects::autopilot::web_session_active(store, t)? {
         Reservation::Uncertain
     } else {
-        Reservation::Quiet
+        let expired = crate::projects::web_watch::silence(store, t)? >= KEEP_FILES_MS;
+        if !expired && crate::projects::web_watch::unheard(store, t)? { Reservation::Uncertain } else { quiet(store, t, expired)? }
     })
+}
+
+/// Whether this web session went silent and still holds files that others may wait for.
+pub(crate) fn keeps_files(store: &Store, t: &Thread) -> Result<bool> {
+    Ok(web_session(store, t)? == Reservation::Quiet)
 }
 
 // A detached observer still uses "working" for silence warnings. Keep
@@ -169,13 +202,12 @@ fn reservation(store: &Store, peer: &Thread, candidate: &Thread, unconfirmed: &H
         && (peer.codex_recovery_held() || unconfirmed.contains_key(&peer.id)) {
         if unconfirmed.contains_key(&peer.id) {
             // Nothing will ever confirm a launch that lost contact, so after a while it frees its
-            // slot by itself. It keeps the files it declared until the owner decides. The whole
-            // project, assumed for a launch that declared none, would keep everyone waiting.
-            if !peer.launch_quiet(now_ms()) { return Ok(Reservation::Uncertain); }
-            let declared = facts(store, &peer.id)?["files"].as_array().is_some_and(|f| !f.is_empty());
-            return Ok(if declared { Reservation::Quiet } else { Reservation::Free });
+            // slot by itself, and later the files it declared too. The owner can still settle it.
+            let now = now_ms();
+            if !peer.launch_quiet(now) { return Ok(Reservation::Uncertain); }
+            return quiet(store, peer, peer.launch_quiet(now - KEEP_FILES_MS));
         }
-        return Ok(if lost(store, peer, now_ms())? { Reservation::Quiet } else { Reservation::Uncertain });
+        return unseen_turn(store, peer);
     }
     let monitor = peer.cloud_monitor.as_ref().filter(|_| peer.cloud && peer.backend == "codex");
     if peer.status == "working" && monitor.is_some_and(|m| m.passive) {
@@ -187,7 +219,7 @@ fn reservation(store: &Store, peer: &Thread, candidate: &Thread, unconfirmed: &H
     Ok(if !RUNNING.contains(&peer.status.as_str()) {
         Reservation::Free
     } else if monitor.is_some_and(|m| m.disconnected || m.recovery.is_some()) {
-        if lost(store, peer, now_ms())? { Reservation::Quiet } else { Reservation::Uncertain }
+        unseen_turn(store, peer)?
     } else {
         Reservation::Confirmed
     })
@@ -204,6 +236,8 @@ struct Capacity {
     /// The candidate's provider and its limit, when the project limits providers.
     provider: String,
     provider_cap: Option<u64>,
+    /// The candidate writes but declared no files, so it waits for every writer that runs.
+    undeclared: bool,
     peers: Vec<Peer>,
 }
 
@@ -273,11 +307,17 @@ impl Capacity {
             "paused" => "max_parallel is 0, which pauses new work. Raise it to start work.",
             "provider_paused" => "provider_caps gives this provider no slots, so waiting won't start it. Raise its cap, or use a provider that has slots.",
             "local_workers" => "Every local worker slot on this computer is in use. Wait for one to finish.",
-            _ if unsure => "Council can't see whether the uncertain workers finished. It replaces silent Claude web sessions by itself. Use read_worker on the others, and mark_worker_done on those that are finished or no longer needed. The rest keep their reservations.",
+            _ if unsure => "Council can't see whether the uncertain workers finished. It replaces silent Claude web sessions by itself. Use read_worker on the others, and mark_worker_done on those that are finished or no longer needed. The rest keep their reservations for now: silent cloud work lets go of its files a day after its last sign.",
             _ => "Wait for a running worker to finish.",
         };
+        // Whose missing `files` made this a conflict.
+        let undeclared = match limit {
+            "files" if self.undeclared => " This worker declared no files, so it waits for every running writer. To start it sooner, take it back with remove_unstarted_worker and spawn it again with files.",
+            "files" if block["path"] == "." => " The other worker reserves the whole project, which is what a writer without declared files does. Give each new worker its files.",
+            _ => "",
+        };
         v["limit"] = json!(limit);
-        v["action"] = json!(action);
+        v["action"] = json!(format!("{action}{undeclared}"));
         if let Some(p) = owner {
             v["owner_number"] = json!(p.number);
             v["owner_state"] = json!(match p.state {
@@ -333,7 +373,8 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
                     && r.project_id == t.project_id
                     && r.kind == "worker"
             }) {
-                if !states[peer.id.as_str()].files() {
+                // This candidate declared no files: see `undeclared` below.
+                if !states[peer.id.as_str()].slot() {
                     continue;
                 }
                 // A stopped monitor cannot certify that a remote writer
@@ -356,7 +397,10 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
     }
     let mut tasks = vec![];
     let mut other_local = 0usize;
-    let mut capacity = Capacity::default();
+    // Silent work can't hold back a writer that declared no files: any one file would do, while
+    // nothing says that both touch it.
+    let undeclared = t.profile != "read_only" && task["files"].as_array().is_none_or(Vec::is_empty);
+    let mut capacity = Capacity { undeclared, ..Default::default() };
     let mut dependencies = std::collections::HashSet::new();
     for dep in task["dependencies"].as_array().into_iter().flatten() {
         dependencies.insert(dep.as_str().context("Invalid dependency")?.to_string());
@@ -388,7 +432,8 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
         if peer.project_id == t.project_id && state != Reservation::Free {
             capacity.peers.push(Peer { id: peer.id.clone(), number: Some(peer.number), provider: peer.backend.clone(), state });
         }
-        if peer.project_id != t.project_id || (!state.files() && !dependencies.contains(&peer.id)) {
+        let holds = state.files() && !(undeclared && state == Reservation::Quiet);
+        if peer.project_id != t.project_id || (!holds && !dependencies.contains(&peer.id)) {
             continue;
         }
         let mut row = facts(store, &peer.id)?;
@@ -396,14 +441,16 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
         row["provider"] = json!(peer.backend);
         row["status"] = json!(if active {
             "active"
-        } else if state == Reservation::Quiet {
+        } else if holds {
             "reserved"
         } else if peer.status == "done" && crate::optimization::completion::satisfied(store, peer)? {
             "done"
         } else {
             "hold"
         });
-        if state.files()
+        if state == Reservation::Quiet {
+            row["files"] = json!(known_files(store, peer)?);
+        } else if active
             && peer.profile != "read_only"
             && row["files"].as_array().is_none_or(Vec::is_empty)
         {
@@ -434,7 +481,7 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
     } else {
         "pending"
     });
-    if t.profile != "read_only" && candidate["files"].as_array().is_none_or(Vec::is_empty) {
+    if undeclared {
         candidate["files"] = json!(["."])
     }
     let attempts: i64 = store

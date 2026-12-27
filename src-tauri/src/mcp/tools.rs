@@ -30,7 +30,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "backend": {"type": "string", "enum": ["claude", "codex"]},
                 "provider": {"type": "string", "enum": ["claude", "codex"], "description": "Alias for backend. If both are supplied they must agree."},
                 "dependencies": {"type":"array","items":{"type":"string"},"description":"Worker IDs in this project. Each must be marked done before dispatch."},
-                "files": {"type":"array","items":{"type":"string"},"description":"Exclusive project-relative write paths"},
+                "files": {"type":"array","items":{"type":"string"},"description":"Exclusive project-relative write paths, files or folders. Always give them for a worker that edits: without them it reserves the whole project, so it waits for every running writer and every other writer waits for it. Include tests and docs it may touch."},
                 "task_kind": {"type":"string"},
                 "review_of": {"type":"string","description":"Worker ID being reviewed. Requires read_only. Reviews of Codex cloud work run in the cloud; reviews of local work run locally."},
                 "risk": {"type":"string","enum":["routine","standard","low","medium","high","critical"]},
@@ -47,6 +47,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "issue": {"type": "integer", "description": "GitHub issue number this work is for (optional)"},
                 "permission_profile": {"type": "string", "enum": ["read_only", "edit_in_worktree", "edit_and_push"], "description": "read_only for reviewers (a Codex cloud reviewer for Codex cloud work, ending with a COUNCIL_VERDICT line); edit_in_worktree (default) for work, which opens its PR through open_pr after a passing review; edit_and_push skips review, avoid it"},
                 "visual": {"type": "boolean", "description": "Graphical work (models, textures, animation, UI art, levels): concept art first, progress images, and the user's visual sign-off before its PR. Leave cloud, model and effort out: it runs on Codex cloud, also when the project's Claude workers run on the web"},
+                "hold_pr": {"type": "string", "description": "Only for work that must not get a pull request by itself, because the user wants to hold it or another branch takes it in: why, in one short sentence. Otherwise Council opens its PR once its review passes"},
                 "start_from_branch": {"type": "string", "description": "Continue from this branch (pushed to GitHub) instead of the base branch: e.g. to move a stopped worker's work to another computer"},
                 "device": {"type": "string", "description": "Which computer runs it: a device name from list_devices (e.g. \"laptop\"), or \"this\" for the computer Council runs on. Default: the user's choice in Settings → Devices (they may have moved local work to another computer, e.g. while gaming); graphical work has its own choice there. Only for work that needs a computer (a GPU, desktop art software or local hardware): under cloud first, naming a device doesn't keep other work off the cloud"},
                 "cloud": {"type": "boolean", "description": "Use Claude Code on the web or Codex cloud. Running on this computer is a last resort. Default follows the selected backend’s project setting; when that is off, cloud first (Settings → Workers) runs the work as a Codex cloud task unless it truly needs this computer (a GPU, desktop art software or local hardware). Reviews, read-only checks and graphical work (screenshots committed under .council/visuals/) run in the cloud too. When every Codex account is busy the work waits in the cloud queue. The reply's placement says where and why. Under cloud first, false doesn't keep work on this computer: only work that needs a GPU, desktop art software or local hardware runs here (say which in the task, or set task_kind gpu, art or hardware). Never run tests or builds on the user's computers: if the user must check something there, ask them to run it. For Claude omit device and start_from_branch, use edit_in_worktree. Read-only cloud work is Codex only, except reviews. Cloud workers can't use Council's tools or local apps (Blender, Gaea, Cascadeur, Tripo in the browser); they push their branch, the coordinator shares their committed images with share_media, and Council handles review and the PR"}
@@ -114,9 +115,20 @@ pub fn list(owner: Owner) -> Vec<Value> {
             json!({
                 "id": id,
                 "reason": {"type": "string", "description": "Why, in one short sentence. Shown on the worker's timeline."},
+                "not_needed": {"type": "boolean", "description": "True when other work covers it or it isn't needed any more: Council then opens no pull request for it. Default false: it finished, and is still reviewed and published."},
                 "force": {"type": "boolean", "description": "Go ahead although other work depends on it without a passing review, or it has uncommitted changes. Default false."}
             }),
             &["id", "reason"],
+        ));
+        t.push(tool(
+            "hold_pr",
+            "Keep a worker's pull request from being opened, updated or cleared for merging, because the user asked to hold that work or because it must not get one of its own. If GitHub could already merge it, Council takes its `cleared` label off. hold=false lets it go: Council then opens or clears it by itself once its review covers its latest commit. Council never merges.",
+            json!({
+                "id": id,
+                "hold": {"type": "boolean"},
+                "reason": {"type": "string", "description": "Why, in one short sentence. Required to hold."}
+            }),
+            &["id", "hold"],
         ));
         t.push(tool(
             "remove_unstarted_worker",
@@ -219,7 +231,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Reviewer {
         t.push(tool(
             "open_pr",
-            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. Once the reviewed commit is verified on GitHub, Council marks the PR ready for review (graphical work also needs the user's visual sign-off first). Cloud workers can only verify existing PRs. For local workers with an open PR, this pushes newly reviewed commits. Workers may only open their own (leave id out). Never merges.",
+            "Push a worker's branch and open its pull request, once a reviewer has passed the branch's current commit. It needs no approval from the user in chat: if their settings ask for one, Council shows them a card itself. Once the reviewed commit is verified on GitHub, Council marks the PR ready for review (graphical work also needs the user's visual sign-off first). Cloud workers can only verify existing PRs. For local workers with an open PR, this pushes newly reviewed commits. Workers may only open their own (leave id out). Never merges.",
             json!({"id": id, "title": {"type": "string"}, "closes": {"type": "boolean", "description": "Say `Closes #N` instead of `Part of #N` for the worker's issue"}}),
             &[],
         ));
@@ -472,6 +484,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     Some(value) => value.as_str().context("permission_profile must be a string")?,
                     None => "edit_in_worktree",
                 }.to_string();
+                let hold = args.get("hold_pr").map(|_| s(args, "hold_pr").map(|why| why.trim().chars().take(300).collect::<String>())).transpose()?;
                 let issue = args["issue"].as_i64();
                 let mut task = json!({});
                 for key in ["task_kind","risk","complexity","dependencies","files","acceptance","context_tokens","blocking","max_retries","review_of"] {
@@ -577,13 +590,15 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
                     bail!("Claude cloud starts only from the configured base");
                 }
-                let t = projects::start_configured(
+                if let Some(why) = &hold { options["hold_pr"] = json!(why); }
+                let started = projects::start_configured(
                     st.clone(),
                     sink.clone(),
                     projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().filter(|_| !cloud || requested == Some(true)).map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from },
                     options,
                 )
-                .await
+                .await;
+                let t = started
                 // A failed launch only concerns this one worker: say so, so the coordinator
                 // keeps starting the rest instead of stopping the whole rollout.
                 .map_err(|e| {
@@ -613,7 +628,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 } else if let Some(why) = placement.strip_prefix("local: ").filter(|w| !["requested", "cloud first is off", "the project isn't on GitHub"].contains(w)) {
                     projects::note(st, &sink, &t.id, &format!("Runs locally, not in the cloud: {why}."));
                 }
-                Ok(with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "rerouted_from": rerouted, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend, "placement": placement, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }})).to_string())
+                let whole = t.profile != "read_only" && task["files"].as_array().is_none_or(Vec::is_empty);
+                let files_note = whole.then_some("No files were given, so this worker reserves the whole project until it finishes, and other writers wait. Give each worker its files. If this one is still queued, you can take it back with remove_unstarted_worker and spawn it again with files.");
+                Ok(with_cloud_progress(&t, json!({"files_note": files_note, "id": t.id, "number": t.number, "status": t.status, "branch": t.branch, "account": account.name, "rerouted_from": rerouted, "cloud":t.cloud,"cloud_task":t.session_id,"provider": backend, "placement": placement, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }})).to_string())
             }
         }
         "queue_throughput" => {
@@ -621,15 +638,15 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(serde_json::to_string_pretty(&projects::throughput::summary(st, minutes)?)?)
         }
         "list_workers" => {
-            let rows: Vec<Value> = st
-                .store
-                .threads(Some(&g.project_id))?
+            let threads = st.store.threads(Some(&g.project_id))?;
+            let open = projects::auto_publish::open_now(st, &g.project_id, &threads).await;
+            let rows: Vec<Value> = threads
                 .into_iter()
                 .filter(|t| t.kind == "worker")
                 .map(|t| {
                     let d = projects::delivery_of(&t);
                     let session = (projects::claude_cloud::applies(&t) && t.status == "cloud_pending").then(|| projects::web_watch::summary(&st.store, &t).ok()).flatten();
-                    with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url, "web_session": session,
+                    with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url, "web_session": session, "publication": projects::auto_publish::state(st, &t, &open),
                         "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))}))
                 })
                 .collect();
@@ -812,11 +829,36 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             tokio::spawn(async move { projects::web_watch::restart_now(&state, &events, &worker).await }).await??;
             Ok(format!("Asked Claude for a fresh session for thread {} ({}). Its timeline shows whether it started. Council follows it from here.", t.number, t.title))
         }
+        "hold_pr" => {
+            let t = worker_of(st, g, s(args, "id")?)?;
+            if !args["hold"].as_bool().context("`hold` is required")? {
+                if !projects::auto_publish::release(st, &t.id)? {
+                    return Ok(format!("Thread {} ({}) wasn't on hold.", t.number, t.title));
+                }
+                projects::note(st, &sink, &t.id, "The coordinator let its pull request go.");
+                return Ok(format!("Thread {} ({}) isn't on hold any more.", t.number, t.title));
+            }
+            let reason = s(args, "reason")?.trim().chars().take(300).collect::<String>();
+            projects::note(st, &sink, &t.id, &format!("The coordinator put its pull request on hold: {reason}"));
+            let done = projects::auto_publish::hold(st, &t, &reason).await?;
+            Ok(format!("Thread {} ({}) is on hold. {done}", t.number, t.title))
+        }
         "mark_worker_done" => {
             let t = worker_of(st, g, s(args, "id")?)?;
             let reason = s(args, "reason")?.trim().chars().take(300).collect::<String>();
+            let not_needed = args["not_needed"].as_bool().unwrap_or(false);
+            // A failure here is only that GitHub couldn't be asked: the hold itself is kept.
+            let aside = || async {
+                if !not_needed {
+                    return String::new();
+                }
+                match projects::auto_publish::hold(st, &t, &reason).await {
+                    Ok(text) => format!(" {text}"),
+                    Err(e) => format!(" {e:#}"),
+                }
+            };
             if t.status == "done" {
-                return Ok(format!("Thread {} ({}) is already done.", t.number, t.title));
+                return Ok(format!("Thread {} ({}) is already done.{}", t.number, t.title, aside().await));
             }
             if matches!(t.status.as_str(), "queued" | "starting") {
                 bail!("Not marked done: thread {} ({}) is {}. A queued worker can be taken back with remove_unstarted_worker", t.number, t.title, t.status);
@@ -838,10 +880,11 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     bail!("Not marked done: thread {} depends on thread {} ({}), and no review passed its newest commit and messages. It would start on unreviewed work. Pass force if that is right", waiting.join(", "), t.number, t.title);
                 }
             }
+            let aside = aside().await;
             projects::mark_done(st, &sink, &t.id).await?;
             projects::note(st, &sink, &t.id, &format!("The coordinator marked this done: {reason}"));
             projects::web_watch::dismiss(st, &t).await;
-            Ok(format!("Marked thread {} ({}) done. Its files and slot are free, and its branch stays on GitHub.", t.number, t.title))
+            Ok(format!("Marked thread {} ({}) done. Its files and slot are free, and its branch stays on GitHub.{aside}", t.number, t.title))
         }
         "remove_unstarted_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;
@@ -996,11 +1039,13 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 (_, Some(id)) => worker_of(st, g, id)?,
                 (_, None) => bail!("`id` is required"),
             };
+            projects::auto_publish::not_held(st, &t.id)?;
             crate::github::reservation::verify(st, &mut t).await?;
             let approved = projects::review_gate(st, &t).await?;
             let sha = &approved.commit;
             // Pin the repository before asking, show it, and publish only to that identity.
             let destination = crate::github::publication::Destination::for_worker(st, &t, &approved.repo).await?;
+            projects::auto_publish::find_lost(st, &mut t, &destination).await?;
             let repo = destination.describe();
             let branch = t.branch.as_deref().context("Missing branch")?;
             let base = t.base.as_deref().context("Missing base")?;
@@ -1343,11 +1388,11 @@ mod tests {
     fn tool_sets_per_owner() {
         let names = |o| list(o).into_iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let c = names(Owner::Coordinator);
-        for n in ["spawn_worker", "list_workers", "read_worker", "message_worker", "stop_worker", "restart_worker", "mark_worker_done", "remove_unstarted_worker", "keep_queued_worker", "ask_user", "create_artifact", "update_artifact", "list_artifacts", "read_artifact", "list_files", "read_file"] {
+        for n in ["spawn_worker", "list_workers", "read_worker", "message_worker", "stop_worker", "restart_worker", "mark_worker_done", "hold_pr", "remove_unstarted_worker", "keep_queued_worker", "ask_user", "create_artifact", "update_artifact", "list_artifacts", "read_artifact", "list_files", "read_file"] {
             assert!(c.contains(&n.to_string()), "coordinator lacks {n}");
         }
         let w = names(Owner::Worker);
-        for n in ["spawn_worker", "message_worker", "stop_worker", "restart_worker", "mark_worker_done", "remove_unstarted_worker", "keep_queued_worker", "list_workers", "read_worker", "github_issue_update", "board_set_status"] {
+        for n in ["spawn_worker", "message_worker", "stop_worker", "restart_worker", "mark_worker_done", "hold_pr", "remove_unstarted_worker", "keep_queued_worker", "list_workers", "read_worker", "github_issue_update", "board_set_status"] {
             assert!(!w.contains(&n.to_string()), "worker must not have {n}");
         }
         assert!(w.contains(&"ask_user".to_string()) && w.contains(&"create_artifact".to_string()));
