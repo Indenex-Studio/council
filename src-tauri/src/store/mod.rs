@@ -21,7 +21,7 @@ pub use coordinator_notes::CoordinatorNote;
 pub(crate) use coordinator_notes::insert_coordinator_note;
 pub use followups::Followup;
 pub use knowledge::{Entry, Hit, NewEntry};
-pub use parked::{NewParked, Parked, PARK_STATUSES};
+pub use parked::{NewParked, Parked, Proposal, Said, LEGACY, MINE, MISSED, PARK_STATUSES};
 pub use topics::{NewTopic, Topic, TopicFilter};
 
 use crate::backends::{Account, BackendKind};
@@ -90,6 +90,7 @@ impl Store {
         }
         crate::projects::throughput::init(&conn)?;
         coordinator_notes::init(&conn)?;
+        parked::init(&conn)?;
         Ok(Self { conn: Mutex::new(conn), handoffs: Default::default(), files: None })
     }
 

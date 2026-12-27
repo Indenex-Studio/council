@@ -1,16 +1,25 @@
-//! Reading conversations after the fact, for two things at once (one short model call):
+//! Reading conversations after the fact, for:
 //! * the **index**: a one-line summary of each question or topic, with a category and tags, pointing
 //!   at the message it starts at (every conversation: Ask, group chats, project chat, workers);
-//! * the **parking lot** (project conversations only): ideas raised and then set aside: tangents,
-//!   "later"s, questions dropped when the conversation moved on.
+//! * the **parking lot** (project conversations only): side ideas the user raised in their own words;
+//! * **overlooked requests** (`missed`): on the parking lot too, but in a group of their own.
 //!
 //! It runs after a conversation turn ends (a worker or the coordinator goes idle, a group-chat round
-//! or an Ask reply finishes), on the new messages since the last time (a cursor per conversation), at
-//! most every 90 s per conversation and one at a time. It uses the project's coordinator account, or
+//! or an Ask reply finishes), on the new messages since the last time, at most every 90 s per
+//! conversation and one at a time. The index and the ideas each keep their own cursor and share one
+//! short model call when they are at the same place. It uses the project's coordinator account, or
 //! for an Ask chat the account of its first seat. Settings → Workers switches either part off.
+//!
+//! A model only suggests. Code checks that a card rests on words the user typed in this project
+//! (`evidence`, `Store::add_proposed`). Nothing here ever starts work. See docs/parking-lot.md.
+
+pub(crate) mod evidence;
+mod missed;
+#[cfg(test)]
+mod tests;
 
 use crate::state::AppState;
-use crate::store::{NewParked, NewTopic};
+use crate::store::{NewTopic, Proposal, Said, MINE};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -33,29 +42,39 @@ fn pending() -> &'static Mutex<HashSet<String>> {
     P.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+#[derive(Clone)]
 struct Line {
     id: String,
     who: String,
+    /// Stored as the user's side of the conversation. That includes briefs and prompts Council wrote.
     user: bool,
+    /// The user typed and sent it themselves, in this project.
+    human: bool,
+    /// The project's second seat, answering in its own thread.
+    second: bool,
     text: String,
     at: i64,
 }
 
-fn new_lines(st: &AppState, kind: &str, source_id: &str, since: i64) -> Result<Vec<Line>> {
+fn new_lines(st: &AppState, project: Option<&str>, kind: &str, source_id: &str, since: i64) -> Result<Vec<Line>> {
+    let human = match project {
+        Some(p) => st.store.human_items(p, kind, source_id)?,
+        None => Default::default(),
+    };
     Ok(match kind {
         "thread" => st
             .store
             .items(source_id, Some(since + 1))?
             .into_iter()
             .filter(|i| i.kind == "user" || i.kind == "assistant")
-            .map(|i| Line { id: i.id, who: if i.label.is_empty() { i.kind.clone() } else { i.label }, user: i.kind == "user", text: i.text, at: i.created_at })
+            .map(|i| Line { human: human.contains(&i.id), second: false, id: i.id, who: if i.label.is_empty() { i.kind.clone() } else { i.label }, user: i.kind == "user", text: i.text, at: i.created_at })
             .collect(),
         _ => st
             .store
             .messages(source_id)?
             .into_iter()
             .filter(|m| m.created_at > since && m.status == "done" && (m.speaker == "user" || m.seat_id.is_some()))
-            .map(|m| Line { id: m.id, user: m.speaker == "user", who: m.label, text: m.text, at: m.created_at })
+            .map(|m| Line { human: human.contains(&m.id), second: false, id: m.id, user: m.speaker == "user", who: m.label, text: m.text, at: m.created_at })
             .collect(),
     })
 }
@@ -73,29 +92,79 @@ pub fn trigger(st: &Arc<AppState>, project_id: Option<&str>, kind: &'static str,
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(delay).await;
         pending().lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-        if let Err(e) = scan(&st, p.as_deref(), kind, &id, false).await {
+        if let Err(e) = scan(&st, p.as_deref(), kind, &id, For::Turn).await {
             eprintln!("council: reading conversation {id} for the index: {e:#}");
         }
     });
 }
 
-/// Returns (topics added, ideas parked).
-pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_id: &str, force: bool) -> Result<(usize, usize)> {
+/// What a conversation is read for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum For {
+    /// A turn ended: whatever the settings switch on.
+    Turn,
+    /// The user asked to look for ideas and overlooked requests now.
+    Parking,
+    /// The user asked to index older conversations.
+    Index,
+}
+
+/// The conversation belongs to this project right now.
+fn belongs(st: &AppState, project: &str, kind: &str, source_id: &str) -> bool {
+    match kind {
+        "thread" => st.store.thread(source_id).is_ok_and(|t| t.project_id == project),
+        _ => st.store.chat(source_id).is_ok_and(|c| c.project_id.as_deref() == Some(project)),
+    }
+}
+
+/// Returns (topics added, cards added).
+pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_id: &str, why: For) -> Result<(usize, usize)> {
     let _g = one_at_a_time().lock().await;
     let settings = st.settings();
-    let do_index = settings.index_auto || force;
-    let do_park = project_id.is_some() && (settings.parking_auto || force);
-    if !do_index && !do_park {
+    let do_index = why == For::Index || (why == For::Turn && settings.index_auto);
+    let parks = project_id.filter(|p| (why == For::Parking || (why == For::Turn && settings.parking_auto)) && belongs(st, p, kind, source_id));
+    let ideas_key = format!("ideas:{source_id}");
+    let (index_from, index_ran) = st.store.park_scan(source_id)?.unwrap_or((0, 0));
+    let (ideas_from, ideas_ran) = st.store.park_scan(&ideas_key)?.unwrap_or((0, 0));
+    let ran = if do_index { index_ran } else { 0 }.max(if parks.is_some() { ideas_ran } else { 0 });
+    if why == For::Turn && crate::store::now_ms() - ran < MIN_GAP_MS {
         return Ok((0, 0));
     }
-    let (since, last_run) = st.store.park_scan(source_id)?.unwrap_or((0, 0));
-    if !force && crate::store::now_ms() - last_run < MIN_GAP_MS {
-        return Ok((0, 0));
+    let mut n = (0, 0);
+    if do_index && parks.is_some() && index_from == ideas_from {
+        n = read(st, project_id, kind, source_id, index_from, true, true).await?;
+    } else {
+        if do_index {
+            n.0 = read(st, project_id, kind, source_id, index_from, true, false).await?.0;
+        }
+        if parks.is_some() {
+            n.1 = read(st, project_id, kind, source_id, ideas_from, false, true).await?.1;
+        }
     }
-    let lines = new_lines(st, kind, source_id, since)?;
+    if let Some(p) = parks {
+        match missed::review(st, p, kind, source_id, why == For::Parking).await {
+            Ok(m) => n.1 += m,
+            Err(e) => eprintln!("council: looking for overlooked requests in {source_id}: {e:#}"),
+        }
+    }
+    Ok(n)
+}
+
+/// Read what is new since `since`, for the index, for ideas, or for both with one model call.
+async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_id: &str, since: i64, do_index: bool, do_park: bool) -> Result<(usize, usize)> {
+    let lines = new_lines(st, project_id, kind, source_id, since)?;
     let Some(last_at) = lines.iter().map(|l| l.at).max() else { return Ok((0, 0)) };
     let total: usize = lines.iter().map(|l| l.text.len()).sum();
     if total < MIN_CHARS {
+        return Ok((0, 0));
+    }
+    let ideas_key = format!("ideas:{source_id}");
+    // Nothing the user typed: no ideas to look for.
+    let park = do_park && lines.iter().any(|l| l.human);
+    if do_park && !park {
+        st.store.set_park_scan(&ideas_key, last_at)?;
+    }
+    if !do_index && !park {
         return Ok((0, 0));
     }
     let project = project_id.and_then(|p| st.store.project(p).ok());
@@ -108,9 +177,10 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
 
     // Newest text first when cutting to size.
     let mut convo = String::new();
-    for l in lines.iter().rev() {
+    for (i, l) in lines.iter().enumerate().rev() {
         let t: String = l.text.chars().take(4000).collect();
-        let block = format!("--- {}{}:\n{}\n", l.who, if l.user { " (the user)" } else { "" }, t.trim());
+        let mark = if park && l.human { format!(" [source {}]", i + 1) } else { String::new() };
+        let block = format!("--- {}{}{mark}:\n{}\n", l.who, if l.user { " (the user)" } else { "" }, t.trim());
         if convo.len() + block.len() > MAX_CHARS {
             break;
         }
@@ -143,11 +213,12 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
             if done.is_empty() { String::new() } else { format!(" Already indexed for this conversation (don't repeat): {}.", done.join(" | ")) }
         ));
     }
-    if do_park {
-        let board: Vec<String> = st.store.parked(project_id.unwrap_or_default())?.into_iter().filter(|p| p.status != "dropped").take(80).map(|p| p.title).collect();
+    if park {
+        let pid = project_id.unwrap_or_default();
+        let board: Vec<String> = st.store.parked(pid)?.into_iter().map(|p| p.title).chain(st.store.park_dismissed(pid)?.into_iter().map(|d| d.0)).take(120).collect();
         asks.push(format!(
-            "\"ideas\": side ideas for the project's parking lot: things that came up but were set aside, deferred (\"later\", \"park that\"), interrupted by a tangent, dropped when the conversation moved on, or a side path the assistant wandered into; include ideas the user mentioned in passing. Skip anything done or settled here, the current task's routine steps, and anything already on the board. Usually none or one or two, at most 5. Each: \"title\" (at most 80 characters), \"detail\" (one or two sentences: what and why), \"quote\" (a few exact words from the message it came from).{}",
-            if board.is_empty() { String::new() } else { format!(" Already on the board: {}.", board.join(" | ")) }
+            "\"ideas\": side ideas the user themselves raised for the project's parking lot: something they said they want but not now (\"later\", \"park that\"), or an idea of theirs for something other than the current task. Only from messages marked [source N], and only in the user's own words there. Never an assistant's suggestion, plan, to-do or open question, nothing the user only quoted or pasted, no routine step of the current task, no request to do something now, nothing done or settled here, and nothing already on the board. If you aren't sure, leave it out. Usually none, at most 5. Each: \"source\": N, \"title\" (at most 80 characters), \"detail\" (one or two sentences: what and why), \"quote\": the user's exact words that raise it, copied from that message.{}",
+            if board.is_empty() { String::new() } else { format!(" Already on the board, or dismissed by the user: {}.", board.join(" | ")) }
         ));
     }
     let prompt = format!(
@@ -155,7 +226,7 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
         asks.join("\n- ")
     );
     let (text, _) = crate::knowledge::quick_any(st, Some(&account_id), &prompt, Duration::from_secs(240)).await?;
-    let found = parse(&text).context("the model's answer wasn't the expected JSON")?;
+    let found: Found = parse(&text).context("the model's answer wasn't the expected JSON")?;
     if retitle {
         if let Some(t) = found.chat_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             let t: String = t.trim_matches('"').chars().take(80).collect();
@@ -186,26 +257,68 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
         }
     }
     let mut ideas = 0;
-    if let (true, Some(pid)) = (do_park, project_id) {
-        for i in found.ideas.into_iter().take(5) {
-            let item = find(&i.quote, false).map(|l| l.id.clone());
-            if st
-                .store
-                .add_parked(NewParked { project_id: pid, title: &i.title, detail: &i.detail, source_kind: Some(if kind == "thread" { "thread" } else { "chat" }), source_id: Some(source_id), source_item: item.as_deref(), by_label: "Caught automatically" })?
-                .is_some()
-            {
-                ideas += 1;
-            }
-        }
+    if let (true, Some(pid)) = (park, project_id) {
+        ideas = add_ideas(st, pid, kind, source_id, &lines, found.ideas);
         if ideas > 0 {
             changed(st, pid);
         }
+        st.store.set_park_scan(&ideas_key, last_at)?;
     }
-    st.store.set_park_scan(source_id, last_at)?;
+    if do_index {
+        st.store.set_park_scan(source_id, last_at)?;
+    }
     if topics > 0 {
         crate::chats::emit_raw(st, "index-changed", serde_json::json!({}));
     }
     Ok((topics, ideas))
+}
+
+/// The n-th of a list the model saw numbered from 1.
+fn number<T>(v: &[T], n: usize) -> Option<&T> {
+    v.get(n.checked_sub(1)?)
+}
+
+/// Park the ideas that hold up. Returns how many.
+fn add_ideas(st: &AppState, project: &str, kind: &str, source_id: &str, lines: &[Line], ideas: Vec<Idea>) -> usize {
+    let mut added: Vec<String> = vec![];
+    for i in ideas.into_iter().take(5) {
+        let Some(line) = number(lines, i.source).filter(|l| l.human) else { continue };
+        if echoed(st, kind, source_id, line.at, &i.quote) {
+            continue;
+        }
+        let card = st.store.add_proposed(&Proposal {
+            project_id: project, title: &i.title, detail: &i.detail, category: MINE, kind, source_id, item: &line.id,
+            said: Said::ByUser, quote: &i.quote, by_label: "Caught automatically", siblings: Some(&added),
+        });
+        match card {
+            Ok(Some(c)) => added.push(c.id),
+            Ok(None) => {}
+            Err(e) => eprintln!("council: not parking an idea: {e:#}"),
+        }
+    }
+    added.len()
+}
+
+/// The words were in the conversation before the user sent them: they pasted them. Unknown counts too.
+fn echoed(st: &AppState, kind: &str, source_id: &str, at: i64, quote: &str) -> bool {
+    new_lines(st, None, kind, source_id, -1).map_or(true, |v| v.iter().any(|l| !l.user && l.at <= at && evidence::echoes(&l.text, quote)))
+}
+
+/// `park_idea`: park something the user said in the caller's own conversation. `quote` has to be
+/// their words. The newest message that holds them is the card's source.
+pub fn park_said(st: &AppState, project: &str, thread: &str, title: &str, detail: &str, quote: &str, by: &str) -> Result<Option<crate::store::Parked>> {
+    const NOT_THEIRS: &str = "Not parked: those aren't words the user typed in this conversation. Only the user's own ideas go on the parking lot. Mention it to the user instead; they can park any message themselves.";
+    let lines = new_lines(st, Some(project), "thread", thread, -1)?;
+    let line = lines.iter().rev().find(|l| l.human && evidence::holds(&l.text, quote)).context(NOT_THEIRS)?;
+    anyhow::ensure!(!echoed(st, "thread", thread, line.at, quote), NOT_THEIRS);
+    let card = st.store.add_proposed(&Proposal {
+        project_id: project, title, detail, category: MINE, kind: "thread", source_id: thread, item: &line.id,
+        said: Said::ByUser, quote, by_label: by, siblings: None,
+    })?;
+    if card.is_some() {
+        changed(st, project);
+    }
+    Ok(card)
 }
 
 pub fn changed(st: &AppState, project_id: &str) {
@@ -235,6 +348,8 @@ struct TopicOut {
 
 #[derive(serde::Deserialize)]
 struct Idea {
+    #[serde(default)]
+    source: usize,
     title: String,
     #[serde(default)]
     detail: String,
@@ -243,10 +358,14 @@ struct Idea {
 }
 
 /// The JSON object, even with a code fence or a sentence around it.
-fn parse(s: &str) -> Option<Found> {
+fn json<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
     let a = s.find('{')?;
     let b = s.rfind('}')?;
-    let mut f: Found = serde_json::from_str(s.get(a..=b)?).ok()?;
+    serde_json::from_str(s.get(a..=b)?).ok()
+}
+
+fn parse(s: &str) -> Option<Found> {
+    let mut f: Found = json(s)?;
     f.topics.retain(|t| !t.title.trim().is_empty());
     f.ideas.retain(|i| !i.title.trim().is_empty());
     Some(f)
@@ -257,10 +376,10 @@ pub async fn scan_project(st: &Arc<AppState>, project_id: &str) -> Result<usize>
     let mut n = 0;
     let threads = st.store.threads(Some(project_id))?;
     for t in threads.iter().filter(|t| t.kind == "coordinator" || t.kind == "worker").take(30) {
-        n += scan(st, Some(project_id), "thread", &t.id, true).await.map(|r| r.1).unwrap_or(0);
+        n += scan(st, Some(project_id), "thread", &t.id, For::Parking).await.map(|r| r.1).unwrap_or(0);
     }
     for c in st.store.project_group_chats(project_id).unwrap_or_default().iter().take(10) {
-        n += scan(st, Some(project_id), "chat", &c.id, true).await.map(|r| r.1).unwrap_or(0);
+        n += scan(st, Some(project_id), "chat", &c.id, For::Parking).await.map(|r| r.1).unwrap_or(0);
     }
     Ok(n)
 }
@@ -283,25 +402,10 @@ pub async fn backfill(st: &Arc<AppState>, limit: usize) -> Result<usize> {
     todo.sort_by(|a, b| b.0.cmp(&a.0));
     let mut n = 0;
     for (_, p, kind, id) in todo.into_iter().take(limit) {
-        match scan(st, p.as_deref(), kind, &id, true).await {
+        match scan(st, p.as_deref(), kind, &id, For::Index).await {
             Ok((t, _)) => n += t,
             Err(e) => eprintln!("council: indexing {id}: {e:#}"),
         }
     }
     Ok(n)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_fenced_json() {
-        let v = parse("Here you go:\n```json\n{\"topics\": [{\"title\": \"Loot rarity rolls\", \"category\": \"Economy\", \"tags\": [\"loot\"], \"quote\": \"how should loot\"}], \"ideas\": [{\"title\": \"Day/night cycle\", \"detail\": \"later\", \"quote\": \"maybe a day night\"}]}\n```").unwrap();
-        assert_eq!(v.topics.len(), 1);
-        assert_eq!(v.ideas[0].title, "Day/night cycle");
-        let only = parse("{\"topics\": []}").unwrap();
-        assert!(only.topics.is_empty() && only.ideas.is_empty());
-        assert!(parse("nothing").is_none());
-    }
 }

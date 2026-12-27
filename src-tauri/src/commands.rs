@@ -190,6 +190,11 @@ pub async fn chat_delete(st: State<'_, Shared>, id: String, expected_project: Op
 
 #[tauri::command]
 pub async fn ask_send(st: State<'_, Shared>, app: AppHandle, chat_id: Option<String>, prompt: String, account_ids: Vec<String>, images: Option<Vec<String>>, send_id: Option<String>) -> R<chats::AskSent> {
+    if let (Some(send), Some(chat)) = (&send_id, &chat_id) {
+        if let Some(project) = st.store.chat(chat).map_err(err)?.project_id {
+            st.store.record_human_send(send, &project).map_err(err)?;
+        }
+    }
     chats::ask_send_with(st.inner().clone(), chats::tauri_sink(app), chat_id, prompt, account_ids, &images.unwrap_or_default(), send_id.as_deref()).await.map_err(err)
 }
 
@@ -219,6 +224,9 @@ static GROUP_LINK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 pub async fn group_post(st: State<'_, Shared>, app: AppHandle, chat_id: String, text: String, expected_project: Option<String>, expected_generation: i64, images: Option<Vec<String>>, send_id: Option<String>) -> R<()> {
     let _link = GROUP_LINK.read().await;
     st.store.check_group_dispatch(&chat_id, expected_project.as_deref(), expected_generation).map_err(err)?;
+    if let (Some(send), Some(project)) = (&send_id, &expected_project) {
+        st.store.record_human_send(send, project).map_err(err)?;
+    }
     chats::group_post_with(st.inner().clone(), chats::tauri_sink(app), chat_id, text, &images.unwrap_or_default(), send_id.as_deref()).await.map_err(err)
 }
 
@@ -595,6 +603,10 @@ pub async fn thread_get(st: State<'_, Shared>, id: String, limit: Option<u32>, k
 #[tauri::command]
 pub async fn thread_send(st: State<'_, Shared>, app: AppHandle, id: String, text: String, images: Option<Vec<String>>, expected_account: Option<String>, send_id: Option<String>) -> R<()> {
     let me = st.settings().user_name;
+    if let Some(send) = &send_id {
+        let project = st.store.thread(&id).map_err(err)?.project_id;
+        st.store.record_human_send(send, &project).map_err(err)?;
+    }
     projects::send_with(st.inner().clone(), chats::tauri_sink(app), &id, &text, &me, &images.unwrap_or_default(), expected_account.as_deref(), send_id.as_deref()).await.map_err(err)
 }
 
@@ -916,6 +928,11 @@ pub async fn project_chat(st: State<'_, Shared>, project_id: String, limit: Opti
 #[tauri::command]
 pub async fn project_chat_send(st: State<'_, Shared>, project_id: String, text: String, images: Option<Vec<String>>, expected_seats: Option<(String, Option<String>, bool)>, send_id: Option<String>) -> R<()> {
     let sink = st.sink();
+    // Only a message box sends an id. Buttons that send a ready-made text don't, and what they send
+    // isn't the user's own words.
+    if let Some(send) = &send_id {
+        st.store.record_human_send(send, &project_id).map_err(err)?;
+    }
     projects::coordinator::chat_send_with(st.inner().clone(), sink, &project_id, &text, &images.unwrap_or_default(), expected_seats, send_id.as_deref()).await.map_err(err)
 }
 
@@ -1529,6 +1546,7 @@ pub fn parked_list(st: State<'_, Shared>, project_id: String) -> R<Vec<crate::st
 pub async fn parked_add(st: State<'_, Shared>, project_id: String, title: String, detail: String, source_kind: Option<String>, source_id: Option<String>, source_item: Option<String>, auto_title: Option<bool>, expected_generation: Option<i64>) -> R<Option<crate::store::Parked>> {
     let _link = GROUP_LINK.read().await;
     st.store.check_chat_source(source_kind.as_deref(), source_id.as_deref(), &project_id, expected_generation).map_err(err)?;
+    st.store.check_park_source(&project_id, source_kind.as_deref(), source_id.as_deref(), source_item.as_deref()).map_err(err)?;
     let by = st.settings().user_name;
     let p = st
         .store

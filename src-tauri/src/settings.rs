@@ -140,8 +140,8 @@ pub struct Settings {
     pub visual_device: String,
     /// CI runner services to manage (systemd unit patterns), on every computer.
     pub runner_units: Vec<String>,
-    /// Catch side ideas from conversations into each project's parking lot (a short model call on the
-    /// coordinator's account after a conversation turn).
+    /// Park the user's own side ideas from conversations, and requests of theirs that were overlooked
+    /// (a short model call on the coordinator's account after a conversation turn).
     pub parking_auto: bool,
     /// Index conversations: a one-line summary, category and tags for each question (same model call).
     pub index_auto: bool,

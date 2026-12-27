@@ -387,7 +387,7 @@ pub(crate) async fn sort(st: &Arc<AppState>, project: &str, args: &Value) -> Res
         "bug" => format!("#{number} is in line for a worker. Council starts it by itself, the most serious first, at most {} at once and {} a day. Don't start one yourself.",
             p.worker_tools.player_reports.at_once, p.worker_tools.player_reports.per_day),
         "duplicate" => format!("#{number} gets no worker of its own. If it adds something useful and the worker on #{} is still at it, tell that worker in your own words with message_worker.", duplicate.unwrap_or_default()),
-        _ => format!("#{number} gets no worker. The issue stays open on GitHub. If it's an idea the user would want to know about, park it with park_idea."),
+        _ => format!("#{number} gets no worker. The issue stays open on GitHub. If it's an idea the user would want to know about, tell them about it in the project chat."),
     })
 }
 
