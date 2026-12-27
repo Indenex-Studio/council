@@ -125,7 +125,7 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
         let gone = !pr.labelled && !pr.held && !pr.draft && !autopilot::turned_down(st, &t.id, head) && !crate::orchestration::archive::is_archived(&st.store.conn(), &t.id);
         if gone {
             let text = format!(
-                "Somebody took `cleared` off {url} of thread {} \"{}\" after Council had cleared its commit {head}, so GitHub doesn't merge it. Council doesn't put it back by itself. Check the pull request's comments for the reason. Once nothing holds it back any more, call open_pr for that thread: that clears it again without a new review.",
+                "Somebody took `cleared` off {url} of thread {} \"{}\" after Council had cleared its commit {head}, so GitHub doesn't merge it. That is a hold, so leave it off. Look for the reason in the pull request's comments and pass it on to the user. Only when the comments say that the hold is over, or the user says so, call open_pr for that thread: that clears it again without a new review. If there is no comment, ask the user.",
                 t.number, t.title,
             );
             autopilot::report_once(st, sink, &t, head, "label-taken-off", &text)?;

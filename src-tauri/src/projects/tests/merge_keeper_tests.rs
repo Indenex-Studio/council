@@ -127,7 +127,7 @@ async fn pull_requests_that_dont_wait_for_the_robot_are_left_alone() {
         with("isDraft", json!(true)), with("baseRefName", json!("feature")), with("state", json!("MERGED")), with("statusCheckRollup", running),
     ] {
         let x = demo(vec![p.clone()]);
-        for m in [0, 30, 200, 400] {
+        for m in [0, 30, 200, 350] {
             x.at(m).await;
         }
         assert!(x.writes().is_empty() && x.notes().is_empty(), "{p}");
@@ -235,4 +235,94 @@ async fn a_worker_of_another_project_with_the_same_repository_counts() {
     assert_eq!(x.writes(), [update(7)]);
     let told: i64 = x.st.store.conn().query_row("SELECT count(*) FROM coordinator_notes WHERE project_id=?1", [&second.id], |r| r.get(0)).unwrap();
     assert!(told == 1 && x.notes().is_empty(), "its own coordinator hears about it");
+}
+
+fn worker(x: &Demo, project: &str, url: &str, status: &str) -> Thread {
+    let t = x.st.store.create_thread(project, "Work", "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+    x.st.store.conn().execute("UPDATE threads SET status=?3, pr_url=?2 WHERE id=?1", [&t.id, url, status]).unwrap();
+    x.st.store.thread(&t.id).unwrap()
+}
+
+#[tokio::test]
+async fn a_worker_of_a_second_project_keeps_its_branch() {
+    let x = demo(vec![pr(7, "FAILURE")]);
+    let mut input = project_input(&x.project);
+    input.name = "zz second".into();
+    input.short = "zz".into();
+    let second = x.st.store.create_project(&input).unwrap();
+    worker(&x, &second.id, "https://github.com/org/demo/pull/7", "working");
+    x.at(0).await;
+    x.at(130).await;
+    assert!(x.writes().is_empty(), "{:?}", x.writes());
+}
+
+#[tokio::test]
+async fn a_worker_with_another_spelling_of_the_repo_keeps_its_branch() {
+    let x = demo(vec![pr(7, "FAILURE")]);
+    worker(&x, &x.project.id, "https://github.com/Org/Demo/pull/7", "working");
+    x.at(0).await;
+    x.at(130).await;
+    assert!(x.writes().is_empty(), "{:?}", x.writes());
+}
+
+#[tokio::test]
+async fn a_report_without_a_coordinator_is_kept() {
+    let mut x = demo(vec![pr(7, "FAILURE")]);
+    x.github["prs"][0]["mergeable"] = json!("CONFLICTING");
+    x.st.store.conn().execute("DELETE FROM threads WHERE kind='coordinator'", []).unwrap();
+    x.at(0).await;
+    x.at(130).await;
+    x.st.store.insert_thread(&x.project.id, "Coordinator", "coordinate", "claude", "a", None, "read_only", "user", "coordinator", false).unwrap();
+    for m in [140, 300, 3000] { x.at(m).await; }
+    assert_eq!(x.notes().len(), 1);
+}
+
+#[tokio::test]
+async fn checks_no_runner_takes_dont_repeat_updates() {
+    let mut x = demo(vec![pr(7, "FAILURE")]);
+    x.at(0).await;
+    x.at(125).await;
+    let day = 24 * 60;
+    let mut at = 125;
+    for n in 1..=6 {
+        // The new commit's checks wait for a runner until GitHub cancels them after 24 hours.
+        x.github["prs"][0]["headRefOid"] = json!(format!("{n:040x}").replace('0', "c"));
+        x.github["prs"][0]["statusCheckRollup"] = json!([{"__typename": "CheckRun", "workflowName": "Build", "name": "Build and test", "status": "QUEUED", "conclusion": ""}]);
+        x.at(at + 5).await;
+        x.at(at + day).await;
+        x.github["prs"][0]["statusCheckRollup"] = json!([{"__typename": "CheckRun", "workflowName": "Build", "name": "Build and test", "status": "COMPLETED", "conclusion": "CANCELLED", "startedAt": "2026-12-26T11:00:00Z", "completedAt": "2026-12-26T12:00:00Z"}]);
+        at += day + 5;
+        x.at(at).await;
+    }
+    let updates = x.writes().iter().filter(|w| w.contains("update-branch")).count();
+    assert!(updates <= 2, "{updates} updates; notes: {:#?}", x.notes());
+}
+
+#[tokio::test]
+async fn a_turned_down_commit_gets_no_help() {
+    let x = demo(vec![pr(7, "FAILURE")]);
+    let t = worker(&x, &x.project.id, "https://github.com/org/demo/pull/7", "done");
+    crate::projects::autopilot::turn_down(&x.st, &t.id, &format!("{:040}", 7), "review");
+    for m in [0, 30, 130] { x.at(m).await; }
+    assert!(x.writes().is_empty(), "{:?}", x.writes());
+}
+#[tokio::test]
+async fn checks_that_never_end_are_said_once_and_a_rerun_counts_again() {
+    let mut x = demo(vec![pr(7, "FAILURE")]);
+    x.github["prs"][0]["statusCheckRollup"][0]["status"] = json!("QUEUED");
+    for m in [0, 300, 370, 800] { x.at(m).await; }
+    assert!(x.writes().is_empty() && x.notes().len() == 1 && x.notes()[0].contains("no runner"), "{:?}", x.notes());
+
+    let mut x = demo(vec![pr(7, "FAILURE")]);
+    x.github["prs"][0]["mergeable"] = json!("CONFLICTING");
+    for m in [0, 130] { x.at(m).await; }
+    assert_eq!(x.notes().len(), 1);
+    x.github["prs"][0]["mergeable"] = json!("MERGEABLE");
+    x.at(200).await;
+    assert!(x.writes().is_empty());
+    let check = &mut x.github["prs"][0]["statusCheckRollup"][0];
+    check["conclusion"] = json!("SUCCESS");
+    check["completedAt"] = json!("2026-12-26T16:00:00Z");
+    for m in [270, 300] { x.at(m).await; }
+    assert_eq!(x.writes(), [PASS]);
 }

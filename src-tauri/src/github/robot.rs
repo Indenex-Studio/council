@@ -44,10 +44,12 @@ pub(crate) fn time(text: &str) -> Option<i64> {
 }
 
 /// The newest result of each check counts. One that was cancelled or skipped says nothing: a newer
-/// run replaced it, or the change didn't need it.
+/// run replaced it, or the change didn't need it. Only when nothing passed do the cancelled ones count
+/// as failed: GitHub cancels checks that no runner took within a day.
 fn checks(rollup: &Value) -> Checks {
     let mut newest: std::collections::BTreeMap<(String, String), (i64, Option<bool>)> = Default::default();
     let mut ended = None;
+    let mut cancelled = vec![];
     for c in rollup.as_array().into_iter().flatten() {
         let text = |k: &str| c[k].as_str().unwrap_or_default();
         // A commit status, which services outside GitHub Actions set, has other fields.
@@ -59,7 +61,12 @@ fn checks(rollup: &Value) -> Checks {
             (time(text("startedAt")), None)
         } else {
             match text("conclusion") {
-                "CANCELLED" | "SKIPPED" => continue,
+                "SKIPPED" => continue,
+                "CANCELLED" => {
+                    ended = ended.max(time(text("completedAt")));
+                    cancelled.push(name.to_owned());
+                    continue;
+                }
                 "SUCCESS" | "NEUTRAL" => (time(text("startedAt")), Some(true)),
                 _ => (time(text("startedAt")), Some(false)),
             }
@@ -79,7 +86,13 @@ fn checks(rollup: &Value) -> Checks {
     if newest.values().any(|(_, passed)| passed.is_none()) {
         return Checks::Running;
     }
+    let passed = !newest.is_empty();
     let red: Vec<String> = newest.into_iter().filter(|(_, (_, passed))| *passed == Some(false)).map(|((_, name), _)| name).collect();
+    if red.is_empty() && !cancelled.is_empty() && !passed {
+        cancelled.sort();
+        cancelled.dedup();
+        return Checks::Red(cancelled, ended.unwrap_or(0));
+    }
     if red.is_empty() { Checks::Green(ended) } else { Checks::Red(red, ended.unwrap_or(0)) }
 }
 
@@ -216,7 +229,8 @@ mod tests {
         assert_eq!(checks(&json!([])), Checks::Green(None));
         // Listed in any order; a skipped or cancelled run never hides one that ran.
         let list = json!([run("a", 5, "COMPLETED", "SUCCESS"), run("a", 3, "COMPLETED", "FAILURE"), run("a", 6, "COMPLETED", "SKIPPED"), run("b", 7, "COMPLETED", "CANCELLED")]);
-        assert_eq!(checks(&list), Checks::Green(Some(at(5))));
+        assert_eq!(checks(&list), Checks::Green(Some(at(7))));
+        assert_eq!(checks(&json!([run("b", 7, "COMPLETED", "CANCELLED"), run("a", 6, "COMPLETED", "SKIPPED")])), Checks::Red(vec!["b".into()], at(7)));
         let list = json!([run("a", 5, "COMPLETED", "FAILURE"), run("a", 3, "COMPLETED", "SUCCESS"), run("c (advisory)", 9, "COMPLETED", "FAILURE")]);
         assert_eq!(checks(&list), Checks::Red(vec!["a".into()], at(5)));
         assert_eq!(checks(&json!([run("a", 5, "COMPLETED", "FAILURE"), run("a", 6, "QUEUED", "")])), Checks::Running);

@@ -32,8 +32,20 @@ const GREEN: i64 = 180 * MINUTE;
 const DAY: i64 = 24 * 60 * MINUTE;
 /// Pull requests that get main within `PASS`: each one costs a full run of the checks.
 const UPDATES: i64 = 2;
+/// Updates one pull request gets in `WEEKS`, however its checks end. More won't help it.
+const TRIES: i64 = 2;
+const WEEKS: i64 = 14 * DAY;
+/// Checks that haven't ended by then most likely have no runner.
+const QUEUED: i64 = 6 * 60 * MINUTE;
+/// How often a pull request that was reported is read again: its checks may have been run again.
+const REPORTED: i64 = 60 * MINUTE;
 /// A pass that hasn't ended by then has no runner.
 const HUNG: i64 = 60 * MINUTE;
+
+#[cfg(not(test))]
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// What was done, by repository and pull request (0 for the repository itself).
 fn table(c: &rusqlite::Connection) -> Result<()> {
@@ -81,9 +93,18 @@ impl Book<'_> {
         Ok(self.now)
     }
 
-    /// The latest update of this pull request with main, whatever its commit was.
-    fn updated(&self, number: i64) -> Result<Option<i64>> {
-        Ok(self.st.store.conn().query_row("SELECT max(at) FROM merge_keeper WHERE repo=?1 AND number=?2 AND action='updated'", params![self.repo, number], |r| r.get(0))?)
+    /// Whether this pull request has had its updates with main, whatever its commit was then.
+    fn updated_enough(&self, number: i64) -> Result<bool> {
+        let (last, lately): (Option<i64>, i64) = self.st.store.conn().query_row(
+            "SELECT max(at), count(*) FROM merge_keeper WHERE repo=?1 AND number=?2 AND action='updated' AND at>?3",
+            params![self.repo, number, self.now - WEEKS],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(last.is_some_and(|at| self.now - at < DAY) || lately >= TRIES)
+    }
+
+    fn updated_ever(&self, number: i64) -> Result<bool> {
+        Ok(self.st.store.conn().query_row("SELECT EXISTS(SELECT 1 FROM merge_keeper WHERE repo=?1 AND number=?2 AND action='updated')", params![self.repo, number], |r| r.get(0))?)
     }
 
     fn updates_since(&self, since: i64) -> Result<i64> {
@@ -99,9 +120,8 @@ enum Step {
     Report(String),
 }
 
-/// `seen` is when Council first saw this commit, `updated` when it last had main merged into the
-/// pull request.
-fn decide(pr: &Pr, robot: bool, seen: i64, updated: Option<i64>, now: i64) -> Step {
+/// `seen` is when Council first saw this commit, `updated` whether main went in lately or often enough.
+fn decide(pr: &Pr, robot: bool, seen: i64, updated: bool, now: i64) -> Step {
     if pr.conflict {
         // The robot, or the worker, may settle the clash.
         return if now - seen < RED { Step::Wait } else { Step::Report("it clashes with the main branch. Its worker has to merge main and settle that".into()) };
@@ -121,10 +141,7 @@ fn decide(pr: &Pr, robot: bool, seen: i64, updated: Option<i64>, now: i64) -> St
     if !robot && matches!(pr.checks, Checks::Green(_)) {
         return Step::Report("its checks pass, but the repository has no active auto-merge workflow, so nothing merges it".into());
     }
-    match updated {
-        Some(at) if now - at < DAY => Step::Report(format!("{problem}, also after the main branch was merged in")),
-        _ => Step::Update,
-    }
+    if updated { Step::Report(format!("{problem}, also after the main branch was merged in")) } else { Step::Update }
 }
 
 fn some(names: &[String]) -> String {
@@ -147,7 +164,7 @@ pub(super) async fn run_at(st: &Arc<AppState>, sink: &Sink, now: i64) {
     projects.sort_by_key(|p| !matches!(st.store.seat_thread(&p.id, "coordinator"), Ok(Some(_))));
     for p in projects {
         let Some(repo) = p.github_repo.clone() else { continue };
-        if !done.insert(repo.to_lowercase()) || !due(st, &repo, now) {
+        if !done.insert(repo.to_lowercase()) || !due(st, &repo, now, EVERY) {
             continue;
         }
         if let Err(e) = keep(st, sink, &p, &repo, now).await {
@@ -156,10 +173,10 @@ pub(super) async fn run_at(st: &Arc<AppState>, sink: &Sink, now: i64) {
     }
 }
 
-fn due(st: &AppState, repo: &str, now: i64) -> bool {
+fn due(st: &AppState, what: &str, now: i64, every: i64) -> bool {
     let mut polls = st.claude_polls.lock().unwrap_or_else(|p| p.into_inner());
-    let key = format!("robot:{repo}");
-    if polls.get(&key).is_some_and(|at| now - at < EVERY) {
+    let key = format!("robot:{what}");
+    if polls.get(&key).is_some_and(|at| now - at < every) {
         return false;
     }
     polls.insert(key, now);
@@ -167,14 +184,19 @@ fn due(st: &AppState, repo: &str, now: i64) -> bool {
 }
 
 async fn keep(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, now: i64) -> Result<()> {
-    table(&st.store.conn())?;
+    {
+        let c = st.store.conn();
+        table(&c)?;
+        // `turned_down` reads it, and takes a missing table for a commit that was turned down.
+        autopilot::init(&c)?;
+    }
     let destination = Destination::resolve(st, repo).await?;
     let repo = destination.canonical();
     let base = robot::default_branch(st, repo).await?;
     let book = Book { st, repo, configured: destination.configured(), now };
     let mut waiting = vec![];
     for (number, url, head) in robot::cleared(st, repo, &base).await? {
-        if book.at(number, &head, "reported")?.is_none() {
+        if book.at(number, &head, "reported")?.is_none() || due(st, &url, now, REPORTED) {
             waiting.push(url);
         }
     }
@@ -199,14 +221,34 @@ async fn keep(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, now: i64
 /// See to one pull request. True when it needs a pass of the robot.
 async fn look(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, base: &str, robot: bool, url: &str) -> Result<bool> {
     let Some(pr) = robot::read(st, book.repo, base, url).await? else { return Ok(false) };
+    if let Some(at) = book.at(pr.number, &pr.head, "reported")? {
+        let again = matches!(pr.checks, Checks::Red(_, ended) | Checks::Green(Some(ended)) if ended > at) && !pr.conflict;
+        if !again {
+            return Ok(false);
+        }
+        // Somebody ran its checks again, so it starts over.
+        book.drop(pr.number, &pr.head, "reported")?;
+        book.drop(pr.number, &pr.head, "seen")?;
+    }
     let seen = book.seen(pr.number, &pr.head)?;
     // Its worker can belong to another project with the same repository, and know that by an older name.
     let saved = [url.to_owned(), format!("https://github.com/{}/pull/{}", book.configured, pr.number)];
     let workers: Vec<Thread> = st.store.threads(None)?.into_iter()
-        .filter(|t| t.kind == "worker" && t.pr_url.as_ref().is_some_and(|u| saved.iter().any(|s| s.eq_ignore_ascii_case(u)))).collect();
+        .filter(|t| t.kind == "worker" && t.pr_url.as_ref().is_some_and(|u| {
+            let before = t.proven_original(book.configured).ok().flatten().map(|old| format!("https://github.com/{old}/pull/{}", pr.number));
+            saved.iter().chain(&before).any(|s| s.eq_ignore_ascii_case(u))
+        })).collect();
     let owner = workers.last().and_then(|t| st.store.project(&t.project_id).ok());
     let p = owner.as_ref().unwrap_or(p);
-    match decide(&pr, robot, seen, book.updated(pr.number)?, book.now) {
+    // Its label should be off already. Council said so when it couldn't take it off.
+    if workers.iter().any(|t| autopilot::turned_down(st, &t.id, &pr.head)) {
+        return Ok(false);
+    }
+    if pr.checks == Checks::Running && book.now - seen >= QUEUED {
+        let text = format!("The checks of {url} ({}) haven't ended for over {} hours. Most likely no runner takes them. It can't merge before they end.", pr.title, QUEUED / 60 / MINUTE);
+        tell_once(st, sink, p, book, (pr.number, &pr.head, "queued"), text).await?;
+    }
+    match decide(&pr, robot, seen, book.updated_enough(pr.number)?, book.now) {
         Step::Wait => Ok(false),
         Step::Pass => Ok(true),
         // Its worker is about to push, and a merge would get in the way of that.
@@ -219,14 +261,20 @@ async fn look(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, bas
             book.write(pr.number, &pr.head, "updated")?;
             match robot::update(st, book.repo, &pr).await {
                 Ok(()) => {
+                    // Its checkout doesn't have the merge that GitHub made.
+                    let local = if workers.iter().any(|t| !t.cloud) { " Before its worker pushes again, it has to merge its own branch from GitHub." } else { "" };
                     let why = match &pr.checks {
                         Checks::Red(names, _) => format!("these checks had failed: {}", some(names)),
                         _ => "it was green but didn't merge".into(),
                     };
-                    tell(st, sink, p, format!("Had GitHub merge {base} into {url} ({}), because {why}. Its checks run again on that, and the repository merges it once they pass.", pr.title)).await;
+                    tell(st, sink, p, format!("Had GitHub merge {base} into {url} ({}), because {why}. Its checks run again on that, and the repository merges it once they pass.{local}", pr.title)).await;
                 }
                 Err(e) if autopilot::may_pass(&e) => {
-                    book.drop(pr.number, &pr.head, "updated")?;
+                    // The answer may have got lost on the way. A new commit shows that it went through.
+                    tokio::time::sleep(LOOK_AGAIN).await;
+                    if robot::read(st, book.repo, base, url).await.ok().flatten().is_none_or(|now| now.head == pr.head) {
+                        book.drop(pr.number, &pr.head, "updated")?;
+                    }
                     return Err(e);
                 }
                 Err(e) => report(st, sink, p, book, &pr, &workers, &format!("it is stuck, and GitHub couldn't merge {base} into it ({e:#})")).await?,
@@ -253,12 +301,43 @@ async fn tell(st: &Arc<AppState>, sink: &Sink, p: &Project, text: String) {
     coordinator::note(st, sink, &p.id, format!("[Council] {text}")).await;
 }
 
+/// Say something once: the note and the record of it are stored together, and the note waits for a
+/// coordinator if there is none yet.
+async fn tell_once(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, (number, key, action): (i64, &str, &str), text: String) -> Result<bool> {
+    let text = format!("[Council] {text}");
+    let seq = {
+        let c = st.store.conn();
+        let tx = c.unchecked_transaction()?;
+        if tx.execute("INSERT OR IGNORE INTO merge_keeper VALUES(?1,?2,?3,?4,?5)", params![book.repo, number, key, action, book.now])? == 0 {
+            return Ok(false);
+        }
+        let seq = crate::store::insert_coordinator_note(&tx, &p.id, &text)?;
+        tx.commit()?;
+        seq
+    };
+    coordinator::hold_stored(st, &p.id, seq, text);
+    if let Some(c) = st.store.seat_thread(&p.id, "coordinator")? {
+        if c.status == "idle" && super::is_running(st, &c.id).await {
+            coordinator::flush_notes(st, sink, &c, false).await;
+        }
+    }
+    Ok(true)
+}
+
+/// The same, but again after a day if it still holds.
+async fn tell_daily(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, action: &str, text: String) -> Result<()> {
+    if book.at(0, "", action)?.is_some_and(|at| book.now - at >= DAY) {
+        book.drop(0, "", action)?;
+    }
+    tell_once(st, sink, p, book, (0, "", action), text).await.map(|_| ())
+}
+
 /// Said once for each commit.
 async fn report(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, pr: &Pr, workers: &[Thread], problem: &str) -> Result<()> {
-    book.write(pr.number, &pr.head, "reported")?;
     let who = workers.last().map(|t| format!(" It is the work of thread {}.", t.number)).unwrap_or_default();
-    tell(st, sink, p, format!("{} ({}) is cleared but doesn't merge: {problem}.{who} Council leaves it alone until it has a new commit, so see that it gets fixed.", pr.url, pr.title)).await;
-    Ok(())
+    let local = if workers.iter().any(|t| !t.cloud) && book.updated_ever(pr.number)? { " GitHub merged the main branch into it, so that worker has to merge its own branch from GitHub before it pushes." } else { "" };
+    let text = format!("{} ({}) is cleared but doesn't merge: {problem}.{who}{local} Council leaves it alone until it has a new commit or its checks ran again, so see that it gets fixed.", pr.url, pr.title);
+    tell_once(st, sink, p, book, (pr.number, &pr.head, "reported"), text).await.map(|_| ())
 }
 
 /// Start a pass of the robot, unless there was one lately.
@@ -268,27 +347,21 @@ async fn start(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, ro
     }
     let runs = robot::passes(st, book.repo, robot).await?;
     if let Some(run) = runs.iter().find(|r| !r.ended) {
-        if book.now - run.at >= HUNG && book.at(0, &run.id.to_string(), "hung")?.is_none() {
-            book.write(0, &run.id.to_string(), "hung")?;
-            tell(st, sink, p, format!("The merge robot of {} has been in one pass for over an hour ({}). Cleared pull requests don't merge until it ends. Most likely no runner takes the job.", book.repo, run.url)).await;
+        if book.now - run.at >= HUNG {
+            tell_once(st, sink, p, book, (0, &run.id.to_string(), "hung"), format!("The merge robot of {} has been in one pass for over an hour ({}). Cleared pull requests don't merge until it ends. Most likely no runner takes the job.", book.repo, run.url)).await?;
         }
         return Ok(());
     }
     if runs.first().is_some_and(|r| book.now - r.at < PASS) {
         return Ok(());
     }
-    if runs.len() >= 3 && runs.iter().take(3).all(|r| r.failed) && book.at(0, "", "failing")?.is_none_or(|at| book.now - at >= DAY) {
-        book.write(0, "", "failing")?;
-        tell(st, sink, p, format!("The last three passes of {}'s merge robot failed ({}). Cleared pull requests don't merge until that is fixed.", book.repo, runs[0].url)).await;
+    if runs.len() >= 3 && runs.iter().take(3).all(|r| r.failed) {
+        tell_daily(st, sink, p, book, "failing", format!("The last three passes of {}'s merge robot failed ({}). Cleared pull requests don't merge until that is fixed.", book.repo, runs[0].url)).await?;
     }
     book.write(0, "", "pass")?;
     match robot::start(st, book.repo, robot, base).await {
         Err(e) if !autopilot::may_pass(&e) => {
-            if book.at(0, "", "no-start")?.is_none_or(|at| book.now - at >= DAY) {
-                book.write(0, "", "no-start")?;
-                tell(st, sink, p, format!("Council can't start the merge robot of {}: {e:#}. Cleared pull requests wait for its own timer.", book.repo)).await;
-            }
-            Ok(())
+            tell_daily(st, sink, p, book, "no-start", format!("Council can't start the merge robot of {}: {e:#}. Cleared pull requests wait for its own timer.", book.repo)).await
         }
         other => other,
     }
@@ -305,22 +378,21 @@ mod tests {
     #[test]
     fn passes_first_then_main_then_the_coordinator() {
         let red = || pr(Checks::Red(vec!["Build".into()], 0));
-        let step = |pr: &Pr, minutes: i64, updated: Option<i64>| decide(pr, true, 0, updated, minutes * MINUTE);
-        assert_eq!(step(&red(), 19, None), Step::Wait);
-        assert_eq!(step(&red(), 20, None), Step::Pass);
-        assert_eq!(step(&red(), 120, None), Step::Update);
-        assert_eq!(step(&pr(Checks::Green(Some(0))), 120, None), Step::Pass);
-        assert_eq!(step(&pr(Checks::Green(None)), 180, None), Step::Update);
-        assert_eq!(step(&pr(Checks::Running), 9999, None), Step::Wait);
-        // Stuck again after main went in, and long after that.
-        assert!(matches!(step(&red(), 300, Some(60 * MINUTE)), Step::Report(t) if t.contains("Build")));
-        assert_eq!(step(&red(), 3000, Some(60 * MINUTE)), Step::Update);
+        let step = |pr: &Pr, minutes: i64, updated: bool| decide(pr, true, 0, updated, minutes * MINUTE);
+        assert_eq!(step(&red(), 19, false), Step::Wait);
+        assert_eq!(step(&red(), 20, false), Step::Pass);
+        assert_eq!(step(&red(), 120, false), Step::Update);
+        assert_eq!(step(&pr(Checks::Green(Some(0))), 120, false), Step::Pass);
+        assert_eq!(step(&pr(Checks::Green(None)), 180, false), Step::Update);
+        assert_eq!(step(&pr(Checks::Running), 9999, false), Step::Wait);
+        // Stuck again after main went in.
+        assert!(matches!(step(&red(), 300, true), Step::Report(t) if t.contains("Build")));
         // Checks that failed days ago still get the robot's own passes first.
-        assert_eq!(decide(&red(), true, 1000 * MINUTE, None, 1030 * MINUTE), Step::Pass);
+        assert_eq!(decide(&red(), true, 1000 * MINUTE, false, 1030 * MINUTE), Step::Pass);
         // Nothing would merge a green one without a robot, so main is no help.
-        assert!(matches!(decide(&pr(Checks::Green(None)), false, 0, None, GREEN), Step::Report(_)));
+        assert!(matches!(decide(&pr(Checks::Green(None)), false, 0, false, GREEN), Step::Report(_)));
         let clash = Pr { conflict: true, ..red() };
-        assert_eq!(step(&clash, 119, None), Step::Wait);
-        assert!(matches!(step(&clash, 120, None), Step::Report(_)));
+        assert_eq!(step(&clash, 119, false), Step::Wait);
+        assert!(matches!(step(&clash, 120, false), Step::Report(_)));
     }
 }

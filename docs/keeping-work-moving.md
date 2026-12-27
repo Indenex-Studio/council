@@ -95,13 +95,14 @@ looks at each repository's cleared pull requests every five minutes and never me
   repository in half an hour, whoever started the last one.
 - Failed checks that stay for two hours, or a green pull request that stays for three, get the main branch
   merged in by GitHub (`update-branch`, pinned to the commit that was read). That costs a full run of the checks, so only
-  two in half an hour and one per pull request in a day. A worker that is still at work keeps its branch to itself.
+  two in half an hour, and per pull request one in a day and two in two weeks. A worker that is still at work keeps its branch to itself.
 - Stuck again on the new commit, or a clash with main for two hours: the coordinator is told once and that commit
-  is left alone. The table `merge_keeper` remembers this across restarts.
+  is left alone until its checks run again. Checks that take over six hours are reported too. The table `merge_keeper` remembers this across restarts.
 - A robot whose pass hangs for an hour, that failed three times in a row or that can't be started is
   reported too.
 
-`update-branch` makes a new commit. Where a check or proof belongs to one exact commit, it has to run again there.
+`update-branch` makes a new commit, and `cleared` stays on. When the commit that Council cleared is turned
+down afterwards, the label comes off the later one too, unless Council cleared that itself. Where a check or proof belongs to one exact commit, it has to run again there.
 
 ## Publishing
 

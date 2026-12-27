@@ -1939,3 +1939,16 @@ async fn a_labelled_pull_request_is_not_reported_as_uncleared() {
     clear_sweep::run(&st, &sink).await;
     assert!(!said(&st, &t, "is open without `cleared`"), "it has the label");
 }
+
+/// GitHub merged main into the cleared commit at Council's request and kept the label. Then a review
+/// of the cleared commit fails.
+#[tokio::test]
+async fn a_failed_review_after_main_was_merged_in_is_not_silent() {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    publish(&st, &sink, &t).await.unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    fs::write(d.path().join("head"), "d".repeat(40)).unwrap();
+    verdict(&st, &t, &sha, false);
+    publication::withdraw_clearance(&st, &sink, &t, &sha, publication::Withdrawn::FailedReview).await;
+    assert!(!cleared(d.path()), "still cleared; items: {:?}", st.store.items(&t.id, None).unwrap().iter().map(|i| i.text.clone()).collect::<Vec<_>>());
+}
