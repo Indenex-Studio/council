@@ -122,6 +122,28 @@ left alone for five minutes, so no other step sends it a second one.
 - **Cloud launches** that wait for GitHub start again at once, and aren't given up during a drop. A try that
   a returning connection starts is extra, so a flapping one doesn't use up the launch's own.
 
+## Merging
+
+Council clears pull requests and the repository's own workflow merges them. That robot can stop short:
+GitHub drops most runs of its timer, and it gives up on checks that failed long ago. `projects/merge_keeper.rs`
+looks at each repository's cleared pull requests every five minutes and never merges one itself.
+
+- A pull request whose checks ended over 20 minutes ago gets a pass of the robot, at most one per
+  repository in half an hour, whoever started the last one.
+- Failed checks that stay for two hours, or a green pull request that stays for three, get the main branch
+  merged in by GitHub (`update-branch`, pinned to the commit that was read). That costs a full run of the checks, so only
+  two in half an hour, and per pull request one in a day and two in two weeks. A worker that is still at work keeps its branch to itself.
+- Stuck again on the new commit, or a clash with main for two hours: the coordinator is told once and that commit
+  is left alone until its checks run again. Checks that take over six hours are reported too. The table `merge_keeper` remembers this across restarts.
+- A pass merges whatever has the label. So work on hold, a commit that was turned down, and a fix for a player
+  report that still waits for the user's yes lose `cleared` first. While GitHub doesn't take it off, that repository gets no
+  pass and no update, and the coordinator is told once a day. Somebody who puts it back on a turned-down commit keeps it.
+- A robot whose pass hangs for an hour, that failed three times in a row or that can't be started is
+  reported too.
+
+`update-branch` makes a new commit, and `cleared` stays on. When the commit that Council cleared is turned
+down afterwards, the label comes off the later one too, unless Council cleared that itself. Where a check or proof belongs to one exact commit, it has to run again there.
+
 ## Publishing
 
 A passed review stays valid when GitHub is away while the pull request is opened. Every check runs
