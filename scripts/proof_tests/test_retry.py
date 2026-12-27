@@ -20,6 +20,7 @@ import proof  # noqa: E402
 
 REPO = Path(proof.__file__).resolve().parents[1]
 ALL = sorted(proof.STEPS)
+APP = ["build", "restart", "rust", "sandbox"]  # the build and all that uses what it makes
 
 # The script as it is, with its eight checks replaced by ones that do as the test tells them and say that they ran.
 STAND_IN = """
@@ -38,12 +39,35 @@ def stand_in(name):
             say = (told / name).read_text()
         if say == "litter":
             (ROOT / "left-behind").write_text("x")
+        if name == "build":  # like the real one, it makes the front end of this commit, also when it fails later
+            for made in ("dist/index.html", "src-tauri/gen/schema.json"):
+                (ROOT / made).parent.mkdir(parents=True, exist_ok=True)
+                (ROOT / made).write_text((ROOT / "src/main.ts").read_text() if (ROOT / "src/main.ts").exists() else "")
+        if say == "spoil":
+            (ROOT / "dist/index.html").write_text("not what the build made")
         if say == "fail":
             raise Failed("it broke")
-        if name in PICTURES:
-            (OUT / PICTURES[name][0]).write_text("a picture")
+        if say == "needs dist" and "bad" in (ROOT / "dist/index.html").read_text():
+            raise Failed("the front end is bad")
+        for picture in PICTURES.get(name, []) if say != "no pictures" else []:
+            (OUT / picture).write_text("a picture")
+        if say == "no log":
+            (OUT / f"{name}.log").unlink()
         return f"{name} works"
     return check
+
+# What goes wrong around the checks: a line that can't be written, and an end at the worst moment.
+def told(what):
+    return (ROOT / "src-tauri/target/told" / what).exists()
+really_record, really_report = record, report
+def record(entry):
+    if told("die before " + entry["event"]):
+        os._exit(9)
+    return False if told("lose " + entry["event"]) else really_record(entry)
+def report(result):
+    if told("die before report"):
+        os._exit(9)
+    return really_report(result)
 STEPS = {name: (stand_in(name), step[1]) for name, step in STEPS.items()}
 missing = lambda: []
 wait, time.sleep = time.sleep, lambda seconds: wait(min(seconds, 0.05))  # `follow` looks once a second
@@ -61,7 +85,7 @@ class Repo(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.home, self.root = Path(folder.name), Path(folder.name) / "repo"
         source = Path(proof.__file__).read_text().replace('\nif __name__ ==', STAND_IN + '\nif __name__ ==')
-        files = {".gitignore": "target\n", "scripts/proof.py": source, "package.json": '{"version": "1.0.0"}\n',
+        files = {".gitignore": "target/\nnode_modules/\ndist/\nsrc-tauri/gen/\n", "scripts/proof.py": source, "package.json": '{"version": "1.0.0"}\n',
                  "src-tauri/tauri.conf.json": '{"version": "1.0.0"}\n', "src-tauri/Cargo.toml": '[package]\nname = "x"\nversion = "1.0.0"\n',
                  "src-tauri/src/lib.rs": "", "src/main.ts": "", "docs/a.md": "Words enough for git to know this file again after a move.\n" * 3,
                  **{f"bin/{tool}": TOOL for tool in ("npm", "rustc", "cargo", "node", "cc", "pkg-config", "dpkg-query")}}
@@ -73,7 +97,8 @@ class Repo(unittest.TestCase):
         self.env = {**outside, "HOME": folder.name, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "COUNCIL_PROOF_CLOUD": "1",
                     "CLAUDE_CODE_REMOTE_SESSION_ID": "the author's session", "CLAUDE_CODE_CONTAINER_ID": "the author's container"}
         self.git("init", "-q")
-        self.first = self.commit("one")
+        self.base = self.commit("main")
+        self.first = self.change("docs/b.md")  # main itself is never spared a check
         self.told = self.root / "src-tauri/target/told"
         self.told.mkdir(parents=True)
 
@@ -103,7 +128,7 @@ class Repo(unittest.TestCase):
     def prove(self, *flags, code=0, **env):
         """Run the proof and return (the checks that ran, its report). `code`: the exit code it must end with."""
         (self.told / "ran").unlink(missing_ok=True)
-        got = subprocess.run([sys.executable, "-B", "scripts/proof.py", "--base", self.first, *flags], cwd=self.root, env={**self.env, **env},
+        got = subprocess.run([sys.executable, "-B", "scripts/proof.py", "--base", self.base, *flags], cwd=self.root, env={**self.env, **env},
                              capture_output=True, text=True, timeout=120)
         self.assertEqual(got.returncode, code, got.stdout + got.stderr)
         ran = sorted((self.told / "ran").read_text().split()) if (self.told / "ran").exists() else []
@@ -164,16 +189,17 @@ class Reuse(Repo):
         self.assertEqual(self.reused(), {"offline": self.first})
 
     def test_a_failure_on_the_same_commit_runs_again_with_what_it_needs(self):
-        for failed, runs in (("restart", ["build", "restart"]), ("sandbox", ["build", "sandbox"]), ("rust", ["build", "rust"]),
-                             ("offline", ["offline"]), ("types", ["types"]), ("build", ["build"])):
+        for failed, runs in (("restart", APP), ("sandbox", APP), ("rust", APP), ("offline", ["offline"]), ("types", ["types"]), ("build", APP)):
             self.tell(**{failed: "fail"})
-            self.assertEqual(self.prove(code=1)[0], ALL)
+            self.assertEqual(self.prove(code=1)[0], ALL if failed != "build" else sorted({*ALL} - {*APP} | {"build"}))
             self.tell(**{failed: "pass"})
             ran, said = self.retry()
             self.assertEqual(ran, runs, failed)
-            if failed != "build" and "build" in runs:
+            # What the build makes and what uses it only ever come from the same run.
+            if failed in ("restart", "sandbox", "rust"):
                 self.assertIn(f"Whole app build: {proof.STEPS[failed][1]} runs again and needs what this makes", said)
-            # The app that the window checks open is only ever the one this run built.
+                other = "rust" if failed != "rust" else "sandbox"
+                self.assertIn(f"{proof.STEPS[other][1]}: Whole app build runs again, and this needs what that makes", said)
             self.assertEqual(self.retry()[0], [])
 
     def test_a_reused_check_keeps_its_log_and_pictures(self):
@@ -184,7 +210,7 @@ class Reuse(Repo):
         self.assertEqual((out / "reused/offline.log").read_text(), f"offline ran on {self.first}\n")
         self.assertFalse((out / "offline.log").exists())
         self.retry()
-        self.assertEqual(sorted(f.name for f in (out / "reused").iterdir()), sorted([*(f"{n}.log" for n in ALL), "window-1.png"]))
+        self.assertEqual(sorted(f.name for f in (out / "reused").iterdir()), sorted([*(f"{n}.log" for n in ALL), "window-1.png", "window-2.png", "proof.json", "proof.md"]))
 
     def test_the_commit_a_check_passed_on_never_moves_forward(self):
         self.prove()
@@ -302,7 +328,7 @@ class NoReuse(Repo):
     def test_a_run_that_was_cut_off_proves_nothing_and_voids_what_it_set_out_to_run(self):
         self.passed()
         self.tell(offline="wait")
-        child = subprocess.Popen([sys.executable, "-B", "scripts/proof.py", "--base", self.first], cwd=self.root, env=self.env,
+        child = subprocess.Popen([sys.executable, "-B", "scripts/proof.py", "--base", self.base], cwd=self.root, env=self.env,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         while not (self.told / "pid").exists():
             time.sleep(0.02)
@@ -330,19 +356,19 @@ class NoReuse(Repo):
         log = self.kept("rust.log")
         whole = log.read_text()
         log.write_text("rust ran on something else\n")
-        self.assertEqual(self.retry()[0], ["build", "rust"])
+        self.assertEqual(self.retry()[0], APP)
         self.passed()
         self.kept("window-1.png").unlink()
         ran, said = self.retry()
-        self.assertEqual(ran, ["build", "restart"])
-        self.assertIn(f"Real app opens, closes and reopens: the log or pictures of its pass on `{self.first}` are gone or were changed", said)
+        self.assertEqual(ran, APP)
+        self.assertIn(f"Real app opens, closes and reopens: the report, log or pictures of its pass on `{self.first}` are gone or were changed", said)
         # A line cut off while it was written may have been a failure.
         self.passed()
         with open(runs, "a") as record:
             record.write('{"event": "end", "run": "x", "pas')
         ran, said = self.retry()
         self.assertEqual(ran, ALL)
-        self.assertIn("the record of earlier runs here is damaged", said)
+        self.assertIn("the record of earlier runs here is damaged or not whole", said)
         # A pass that no run on record set out to make, a pass with parts missing, and no record at all.
         self.passed()
         end = json.loads([line for line in runs.read_text().splitlines() if '"end"' in line][-1])
@@ -351,7 +377,7 @@ class NoReuse(Repo):
         self.tell(rust="pass")
         with open(runs, "a") as record:
             record.write("\n" + json.dumps({**end, "run": "made-up"}) + "\n")
-        self.assertEqual(self.retry()[0], ["build", "rust"])
+        self.assertEqual(self.retry()[0], ALL)
         # Nor a second ending, with passes in it, for a run that already ended with a failure.
         self.tell(rust="fail")
         self.prove(code=1)
@@ -359,10 +385,10 @@ class NoReuse(Repo):
         failed = json.loads([line for line in runs.read_text().splitlines() if '"start"' in line][-1])["run"]
         with open(runs, "a") as record:
             record.write("\n" + json.dumps({**end, "run": failed, "passed": {"rust": {**end["passed"]["rust"], "files": {}}}}) + "\n")
-        self.assertEqual(self.retry()[0], ["build", "rust"])
+        self.assertEqual(self.retry()[0], ALL)
         self.passed()
         text = runs.read_text()
-        for without in ("identity", "surroundings", "sealed", "tree", "commit"):
+        for without in ("identity", "surroundings", "sealed", "tree", "commit", "other", "made"):
             runs.write_text(re.sub(rf', "{without}": ("[^"]*"|true)', "", text) if without != "commit" else text.replace('"commit"', '"comit"'))
             self.assertEqual(self.retry()[0], ALL, without)
             self.passed()
@@ -444,18 +470,211 @@ class NoReuse(Repo):
             for _ in range(2):  # also when this very commit passed a moment ago
                 ran, said = self.retry()
                 self.assertEqual(ran, ALL)
-                self.assertIn("a commit that changes the version is always proven whole", said)
+                self.assertIn("a commit that changes the version, are always proven whole", said)
                 self.assertEqual(self.result()["reused"], [])
         # Also when the version can't be read, and by its name alone.
         self.change("package.json", "{}\n")
         self.assertEqual(self.retry()[0], ALL)
+
+    def test_nothing_that_needs_the_build_runs_or_passes_when_the_build_failed(self):
+        self.tell(rust="needs dist")
+        self.passed()
+        # A build stopped halfway leaves the front end of the commit before it, which passes. The new one would not.
+        self.change("src/main.ts", "bad")
+        self.tell(build="fail")
+        for flags in ((), ("--retry",), ("--retry",)):
+            ran, said = self.prove(*flags, code=1)
+            self.assertFalse({"rust", "sandbox", "restart"} & {*ran})
+            for name in ("rust", "sandbox", "restart"):
+                self.assertIn(f"| {proof.STEPS[name][1]} | **FAIL**: not run, because it needs Whole app build, which failed |", said)
+        self.tell(build="pass")
+        ran, said = self.retry(code=1)
+        self.assertEqual(ran, APP)
+        self.assertIn("**FAIL**: the front end is bad", said)
+        self.assertEqual(self.retry(code=1)[0], APP)
+        self.change("src/main.ts", "good")
+        self.assertEqual(self.retry()[0], sorted({*ALL} - {"offline"}))
+
+    def test_a_record_that_says_a_check_passed_without_its_build_doesnt_count(self):
+        self.passed()
+        runs = self.store() / "runs.jsonl"
+        end = json.loads(runs.read_text().splitlines()[-1])
+        text = runs.read_text().replace(json.dumps(end), json.dumps({**end, "passed": {k: v for k, v in end["passed"].items() if k != "build"}}))
+        runs.write_text(text)
+        ran, said = self.retry()
+        self.assertEqual(ran, APP)
+        self.assertIn("it last ran without what it needs from another check", said)
+        # Nor one that doesn't name the whole report.
+        self.passed()
+        end = json.loads(runs.read_text().splitlines()[-1])
+        runs.write_text(runs.read_text().replace(json.dumps(end), json.dumps({**end, "report": {"proof.md": end["report"]["proof.md"]}})))
+        ran, said = self.retry()
+        self.assertEqual(ran, ALL)
+        self.assertIn("its last run here left no whole report, log or pictures", said)
+
+    def test_a_failure_that_cant_be_written_down_voids_what_came_before(self):
+        for lost in (["lose start"], ["lose end"], ["lose start", "lose end"]):
+            self.passed()
+            self.assertEqual(self.retry()[0], [])
+            self.tell(rust="fail", **dict.fromkeys(lost, ""))
+            self.prove(code=1)
+            for what in lost:
+                (self.told / what).unlink()
+            self.tell(rust="pass")
+            self.assertEqual(self.retry()[0], ALL, lost)
+            self.assertEqual(self.retry()[0], [], lost)
+        # The same with the real write: a folder where the record should be. Also when that run was itself a retry.
+        runs, aside = self.store() / "runs.jsonl", self.store() / "aside"
+        for flags in ((), ("--retry",)):
+            self.passed()
+            runs.rename(aside)
+            runs.mkdir()
+            self.tell(rust="fail")
+            self.assertEqual(self.prove(*flags, code=1)[0], ALL)
+            runs.rmdir()
+            aside.rename(runs)
+            self.tell(rust="pass")
+            ran, said = self.retry()
+            self.assertEqual(ran, ALL)
+            self.assertIn("the record of earlier runs here is damaged or not whole", said)
+
+    def test_nothing_runs_when_the_checkouts_own_list_cant_be_written(self):
+        self.passed()
+        listed = self.root / "src-tauri/target/proof-runs.jsonl"
+        listed.unlink()
+        listed.mkdir()
+        self.assertEqual(self.prove(code=2)[0], [])
+        listed.rmdir()
+        # And a pass that this list doesn't know, or knows as failed or cut off, or from before a damaged line, is none.
+        self.assertEqual(self.retry()[0], ALL)
+        for n, spoil in enumerate((lambda whole: whole.replace('"PASS"', '"cut off"'), lambda whole: whole.replace('"PASS"', '"FAIL (rust), then cut off"'),
+                                   lambda whole: whole + '\n{"run": "x', lambda whole: "",
+                                   lambda whole: whole + "\n" + json.dumps({"run": "unknown", "commit": "x", "outcome": "PASS"}) + "\n")):
+            self.assertEqual(self.retry()[0], [], n)
+            listed.write_text(spoil(listed.read_text()))
+            self.assertEqual(self.retry()[0], ALL, n)
+        self.passed()
+        text = listed.read_text()
+        listed.write_text(text[:text.rindex('"PASS"')] + '"FAIL (types)"}\n')
+        self.assertEqual(self.retry()[0], ["types"])
+
+    def test_a_run_that_left_no_report_supplies_nothing(self):
+        for moment, code in (("die before report", 2), ("die before end", 0)):
+            self.passed()
+            self.tell(**{moment: ""})
+            self.prove(code=code)
+            (self.told / moment).unlink()
+            ran, said = self.retry()
+            self.assertEqual(ran, ALL, moment)
+            self.assertIn("its last run here was cut off", said)
+        # Its report has to stay, too, as it was.
+        for file in proof.REPORTS:
+            for spoil in (Path.unlink, lambda f: f.write_text("{}")):
+                self.passed()
+                spoil(self.kept(file))
+                ran, said = self.retry()
+                self.assertEqual(ran, ALL, file)
+                self.assertIn("the report, log or pictures of its pass on", said)
+
+    def test_a_pass_that_left_only_some_of_its_files_doesnt_count(self):
+        for say, name, runs in (("no pictures", "restart", APP), ("no log", "types", ["types"])):
+            self.tell(**{name: say})
+            self.passed()
+            self.tell(**{name: "pass"})
+            ran, said = self.retry()
+            self.assertEqual(ran, runs)
+            self.assertIn("its last run here left no whole report, log or pictures", said)
+
+    def test_settings_run_everything_and_are_never_shown(self):
+        self.passed()
+        for name in ("TAURI_CONFIG", "VITE_X", "PYTHONPATH", "TZ", "MAKEFLAGS", "BINDGEN_EXTRA_CLANG_ARGS", "UNHEARD_OF"):
+            ran, said = self.retry(**{name: "hush-hush"})
+            self.assertEqual(ran, ALL, name)
+            self.assertNotIn("hush-hush", said)
+            self.passed()
+        self.assertEqual(self.retry(OLDPWD="/", SHLVL="9")[0], [])
+        kept = [f for f in [*self.store().rglob("*"), *(self.root / "src-tauri/target").rglob("*")] if f.is_file()]
+        self.assertFalse([f for f in kept if b"hush-hush" in f.read_bytes()])
+
+    def test_files_that_git_doesnt_report_run_everything(self):
+        self.passed()
+        (self.root / ".git/info").mkdir(exist_ok=True)
+        (self.root / ".git/info/exclude").write_text("hidden.ts\n")
+        self.passed()
+        for path in ("src/lib/node_modules/x/index.js", "src-tauri/node_modules/x/index.js", "src-tauri/gen/other.json", "dist/other.js", "dist/index.html",
+                     "src/hidden.ts", "scripts/target/x", "docs/dist/x"):
+            for text in ("added", "changed"):
+                self.write(path, text)
+                self.assertEqual(self.git("status", "--porcelain"), "")
+                ran, said = self.retry()
+                self.assertEqual(ran, ALL, path)
+                self.assertRegex(said, "files that aren't part of the commit changed|what the build makes is not as the last run here left it")
+                self.assertEqual(self.retry()[0], [], path)
+            if path != "dist/index.html":
+                (self.root / path).unlink()
+                self.assertEqual(self.retry()[0], ALL, path)
+        # A link can stand for a file that changes elsewhere, so while one is there nothing counts.
+        for path in ("src/hidden.ts", "dist/linked.js"):
+            (self.root / path).symlink_to(self.home / "elsewhere")
+            for _ in range(2):
+                self.assertEqual(self.retry()[0], ALL, path)
+            (self.root / path).unlink()
+            self.assertEqual(self.retry()[0], ALL, path)
+        # What every run installs anew, and cargo's own folder, make no difference.
+        self.write("node_modules/x/index.js", "x")
+        self.write("src-tauri/target/debug/x", "x")
+        self.assertEqual(self.retry()[0], [])
+
+    def test_edits_that_git_was_told_not_to_look_at_run_everything(self):
+        for flag, undo in (("--assume-unchanged", "--no-assume-unchanged"), ("--skip-worktree", "--no-skip-worktree")):
+            self.passed()
+            self.git("update-index", flag, "src/main.ts")
+            self.assertEqual(self.retry()[0], [])  # the flag alone changes no file
+            self.write("src/main.ts", "edited")
+            self.assertEqual(self.git("status", "--porcelain"), "")
+            for _ in range(2):  # nor do passes with such an edit in place count for anything
+                ran, said = self.retry()
+                self.assertEqual(ran, ALL, flag)
+                self.assertIn("files here are not as committed", said)
+            self.git("update-index", undo, "src/main.ts")
+            self.git("checkout", "-q", "--", "src/main.ts")
+            self.assertEqual(self.retry()[0], ALL)
+            # A file that git was told not to miss.
+            self.git("update-index", flag, "docs/a.md")
+            (self.root / "docs/a.md").unlink()
+            self.assertEqual(self.git("status", "--porcelain"), "")
+            self.assertEqual(self.retry()[0], ALL)
+            self.git("update-index", undo, "docs/a.md")
+            self.git("checkout", "-q", "--", "docs/a.md")
+
+    def test_built_files_that_something_else_changed_meanwhile_prove_nothing(self):
+        self.tell(rust="spoil")
+        self.passed()
+        self.tell(rust="pass")
+        ran, said = self.retry()
+        self.assertEqual(ran, ALL)
+        self.assertIn("the checkout or the tools changed while it last ran", said)
+
+    def test_a_merged_release_is_proven_whole_every_time(self):
+        self.git("branch", "-m", "work")
+        self.change("package.json", '{"version": "1.0.1"}\n')
+        self.commit("release: v1.0.1")
+        self.passed()
+        self.git("checkout", "-q", "-b", "merged", self.base)
+        self.git("merge", "-q", "--no-ff", "-m", "Merge pull request #9 from x/y", "work")
+        self.base = self.git("rev-parse", "HEAD")  # main is now this very commit
+        for _ in range(3):
+            ran, said = self.retry()
+            self.assertEqual(ran, ALL)
+            self.assertIn("main itself, and a commit that changes the version, are always proven whole", said)
+            self.assertEqual(self.result()["reused"], [])
 
     def test_a_proof_and_a_retry_of_one_commit_are_not_the_same_run(self):
         self.passed()
         self.tell(offline="fail")
         self.prove(code=1)
         self.tell(offline="wait")
-        first = subprocess.Popen([sys.executable, "-B", "scripts/proof.py", "--base", self.first, "--retry"], cwd=self.root, env=self.env,
+        first = subprocess.Popen([sys.executable, "-B", "scripts/proof.py", "--base", self.base, "--retry"], cwd=self.root, env=self.env,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         while not (self.told / "pid").exists():
             time.sleep(0.02)
@@ -636,7 +855,7 @@ class Comparing(Repo):
     def test_a_version_change_is_seen_in_each_file_and_assumed_when_unknown(self):
         def release():
             with mock.patch.object(proof, "ROOT", self.root):
-                return proof.release(self.first, self.git("rev-parse", "HEAD"))
+                return proof.release(self.base, self.git("rev-parse", "HEAD"))
         self.assertFalse(release())
         self.change("src/main.ts")
         self.assertFalse(release())
@@ -650,15 +869,48 @@ class Comparing(Repo):
             self.change(path, text)
             self.assertTrue(release(), text)
             self.change(path, before)
+            self.assertTrue(release())  # back again, which is a change of version too
+            self.change("src/main.ts")
             self.assertFalse(release())
         self.git("rm", "-q", "package.json")
         self.commit("gone")
         self.assertTrue(release())
 
+    def test_main_itself_is_a_release_whatever_it_is_called(self):
+        def release(base):
+            with mock.patch.object(proof, "ROOT", self.root):
+                return proof.release(base, self.git("rev-parse", "HEAD"))
+        self.assertTrue(release(self.first))
+        self.commit("the same files under another commit")
+        self.assertTrue(release(self.first))
+        self.change("src/main.ts")
+        self.assertFalse(release(self.first))
+        # A release merged here, where main already has its version: only the merge's first parent still has the old one.
+        self.git("checkout", "-q", "-b", "release", self.first)
+        version = self.change("package.json", '{"version": "1.0.1"}\n')
+        self.git("checkout", "-q", "-")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge pull request #9", "release")
+        self.assertTrue(release(version))
+        self.change("src/main.ts")
+        self.assertFalse(release(version))
+
 
 class Telling(unittest.TestCase):
     """`identity` and `surroundings`: one value each, and none when a part is unknown."""
     NAMED = {"CLAUDE_CODE_REMOTE_SESSION_ID": "s", "CLAUDE_CODE_CONTAINER_ID": "c"}
+
+    def setUp(self):
+        # These tests also run inside Council's Docker image, where nothing has an identity. That is asked for below.
+        outside = mock.patch.object(proof, "INSIDE", False)
+        outside.start()
+        self.addCleanup(outside.stop)
+
+    def test_inside_the_docker_image_nothing_has_an_identity(self):
+        script = "import os, sys; sys.path.insert(0, sys.argv[1]); import proof; print(proof.INSIDE, proof.identity(os.environ))"
+        for image, inside in (("1", True), ("", False)):
+            said = subprocess.run([sys.executable, "-B", "-c", script, str(REPO / "scripts")], capture_output=True, text=True, check=True,
+                                  env={**os.environ, **self.NAMED, "COUNCIL_PROOF_IMAGE": image}).stdout.split()
+            self.assertEqual((said[0], said[1] == "None"), (str(inside), inside))
 
     def test_identity_needs_every_part_and_changes_with_each(self):
         mine = proof.identity(self.NAMED)
@@ -706,11 +958,15 @@ class Telling(unittest.TestCase):
         for tool in ("rustc", "cargo", "node", "npm", "cc", "pkg-config", "dpkg-query"):
             self.assertNotIn(around(**{tool: "2"}), (same, None), tool)
             self.assertIsNone(around(**{tool: None}), tool)
-        for environ in ({"PATH": "/usr/bin"}, {"PATH": "/bin", "CARGO_BUILD_JOBS": "4"}, {"PATH": "/bin", "RUSTFLAGS": "-g"}, {"PATH": "/bin", "CI": "1"},
-                        {"PATH": "/bin", "NODE_OPTIONS": "x"}, {"PATH": "/bin", "npm_config_registry": "x"}, {"PATH": "/bin", "LD_LIBRARY_PATH": "x"}, {"PATH": "/bin", "CC": "clang"}, {"PATH": "/bin", "HOME": "/x"}):
-            self.assertNotEqual(around(environ), same, environ)
-        # What no check reads makes no difference, and nothing of a setting's value is in the result.
-        self.assertEqual(around({"PATH": "/bin", "CLAUDE_CODE_SESSION_ID": "x", "TERM": "dumb", "CCR_X": "1"}), same)
+        # Every setting counts, also one that nobody thought of. Only what differs from shell to shell doesn't.
+        for name in ("TAURI_CONFIG", "VITE_X", "VITEST", "PYTHONPATH", "CMAKE_GENERATOR", "LIBCLANG_PATH", "BINDGEN_EXTRA_CLANG_ARGS", "OPENSSL_DIR", "CPATH",
+                     "LIBRARY_PATH", "LD_LIBRARY_PATH", "AR", "CC", "CC_x86_64_unknown_linux_gnu", "MAKEFLAGS", "GIT_CONFIG_GLOBAL", "SHELL", "TZ", "LANG",
+                     "CI", "HOME", "RUSTFLAGS", "CARGO_BUILD_JOBS", "CARGO_PROFILE_DEV_DEBUG", "NODE_OPTIONS", "npm_config_registry", "TERM", "UNHEARD_OF"):
+            one, two = around({"PATH": "/bin", name: "/one"}), around({"PATH": "/bin", name: "/two"})
+            self.assertEqual(len({same, one, two}), 3, name)
+        self.assertNotEqual(around({"PATH": "/usr/sbin"}), same)
+        self.assertEqual(around({"PATH": "/bin", "OLDPWD": "/x", "SHLVL": "7", "_": "/bin/x", "TRACEPARENT": "0"}), same)
+        self.assertEqual(proof.HARMLESS, ("_", "SHLVL", "OLDPWD", "TRACEPARENT"))
         with tempfile.TemporaryDirectory() as folder:
             script = Path(folder) / "proof.py"
             script.write_text("one")
@@ -718,6 +974,38 @@ class Telling(unittest.TestCase):
                 one = around()
                 script.write_text("two")
                 self.assertNotEqual(around(), one)
+
+    def test_surroundings_take_in_files_that_settings_name_and_that_lie_above(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "above/repo"
+            root.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            named, tools = Path(folder) / "named", Path(folder) / "tools"
+            named.write_text("one")
+            tools.mkdir()
+
+            def around():
+                with mock.patch.object(proof, "ROOT", root):
+                    return proof.surroundings({**os.environ, "SOME_SETTINGS": str(named), "NODE_PATH": str(tools)})
+            seen = [around()]
+            self.assertIsNotNone(seen[0])
+            self.assertEqual(around(), seen[0])
+            subprocess.run(["git", "-C", str(root), "config", "branch.x.remote", "origin"], check=True)
+            self.assertEqual(around(), seen[0])  # what a push writes
+            for change in (lambda: named.write_text("two"), lambda: (tools / "tool").write_text("x"), lambda: (tools / "tool").write_text("longer"),
+                           lambda: (root.parent / ".npmrc").write_text("x"), lambda: (root.parent / "postcss.config.js").write_text("x"),
+                           lambda: ((root.parent / ".cargo").mkdir(), (root.parent / ".cargo/config.toml").write_text("x")),
+                           lambda: subprocess.run(["git", "-C", str(root), "config", "core.autocrlf", "true"], check=True),
+                           lambda: (root / ".git/info/attributes").write_text("* text")):
+                change()
+                now = around()
+                self.assertIsNotNone(now)
+                self.assertNotIn(now, seen)
+                seen.append(now)
+            (root.parent / "a-folder-named-like-settings.rc").mkdir()
+            self.assertEqual(around(), seen[-1])
+            (root.parent / "node_modules").mkdir()
+            self.assertIsNone(around())
 
 
 if __name__ == "__main__":

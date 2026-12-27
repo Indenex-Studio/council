@@ -6,7 +6,7 @@
 - After a fix, an author may run `python3 scripts/proof.py --retry` instead. It runs what failed and everything
   the fix can reach, and takes the rest only from this worker's own passes in the same container. Its report
   lists those apart, each with the commit it passed on: put it in the pull request as it is. A commit that
-  changes the version runs every check either way.
+  changes the version, and `main` itself, run every check either way.
 - If the connection drops during the proof, don't start over: `python3 scripts/proof.py --result` waits
   for the same run and shows its report.
 - Reviewers run `python3 scripts/proof.py --check` before anything else, then the proof itself, on the

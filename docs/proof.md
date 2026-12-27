@@ -52,7 +52,8 @@ pass `--base <commit>`, the `origin/main` commit named in the author's report. W
 Each run first installs exactly the npm packages the commit locks. A leftover `.only` in a front-end test fails.
 
 A failed check, a check that ran no tests or only some of them, a missing tool or a timeout all mean
-**not proven**. There are no automatic retries. The report says when it isn't the first run of that commit
+**not proven**. When the build fails, the Rust check and the window checks fail without running, in every kind of
+proof, because they would run on the front end and app of an earlier commit. There are no automatic retries. The report says when it isn't the first run of that commit
 in the container, and how the earlier ones went. If a test fails and then passes, name the test in the
 pull request.
 
@@ -73,22 +74,30 @@ The result is lost with the container. A reviewer whose container is gone has to
 python3 scripts/proof.py --retry
 ```
 
-It runs what failed and everything the fix can reach. It leaves a check out only when all of this holds:
+It runs what failed, what belongs with it, and everything the fix can reach. It leaves a check out only when all of this holds:
 
 - **The check last ran here, and passed.** Here means this worker, in this container, on this checkout. The
   record is kept under the home folder, outside the checkout, and names all three. A copied checkout, a restored
   container or another worker brings no passes along. Only Claude cloud names its worker and container: in Codex
   cloud and in the Docker image `--retry` runs every check. Only a check's last run counts. An older pass is void
   once the check has failed, or was started again in a run that never finished.
-- **That run ended whole:** with a report, on the commit, the files and the tools it began with. Nothing from a
-  run that was cut off is used.
+- **That run ended whole:** with its report in place, on the commit, the files and the tools it began with. The run
+  is written down as finished only after its report, so one that was cut off at any point before that supplies nothing.
+- **Every run since is written down.** Each run is listed in `src-tauri/target/` and in the record. A run that is in
+  only one of them, or a line that can't be read, may have been a failure, so nothing from before it counts.
 - **No file the check can read has changed since the commit it passed on.** Every path that differs between
   that commit and this one counts, with both ends of a move and what was deleted. That commit must still be
   in the checkout, and this one must be built on it. The comparison always starts from the commit the check really
   ran on, never from one where it was only left out.
-- **The tools are the same:** this script, Rust, Node, the compiler, every installed system package, and the
-  settings they read.
-- **Its log and pictures from that run are still there, unchanged.** They are copied to
+- **Nothing else in the checkout has changed either,** whatever git was told to ignore. Every file is compared by
+  its contents, so a file hidden by `.gitignore`, `.git/info/exclude`, `assume-unchanged` or `skip-worktree` counts. `dist`
+  and `src-tauri/gen` must be as the last run left them. Only the root's `node_modules`, which every run installs
+  anew, and `src-tauri/target`, which cargo keeps track of, are not looked at.
+- **The tools and settings are the same:** this script, Rust, Node, the compiler, every installed system package, every
+  program on the path, git's settings, the settings files above the checkout, and every environment variable with
+  the file it names. Four variables that differ from shell to shell don't count (`HARMLESS` in the script). Values are
+  only kept as part of one hash.
+- **Its report, log and pictures from that run are all still there, unchanged.** They are copied to
   `src-tauri/target/proof/reused/`.
 
 When any of this is not certain, the check runs. Only two kinds of change are known to stay out of reach of
@@ -106,14 +115,18 @@ or `workspace` in it, any `.toml`), hidden files and folders, and folders named 
 recorded result, and for `scripts/`, `docs/`, the workflows and a file in a new place. A link or another
 repository among the changes reaches every check too, because it can stand for any path. The Rust tests read
 across the checkout (recorded samples in `docs/`, scripts, `node_modules`) and the app holds the front end, so no
-change is kept from them. The Rust check and the two window checks use the app and front end that the build
-makes, so when one of them runs, the build runs first in the same run.
+change is kept from them.
+
+The Rust check and the two window checks use the app and front end that the build makes. These four run together or not
+at all: when one of them has to run, so do the other three. That makes a retry after a failed Rust or window check
+nearly as long as a whole proof.
 
 Three things always run every check:
 
 - **A review.** A reviewer never passes `--retry`, and never counts a check that the author's report lists as not
   run again. The author's passes are not in the reviewer's container either.
-- **A commit that changes Council's version,** also when that very commit passed a moment ago.
+- **A commit that changes Council's version, and `main` itself,** also when that very commit passed a moment ago. A
+  merged release is `main`, whatever its merge commit is called.
 - **`--landed`,** which refuses a proof that left checks out.
 
 The report says in its first line how many checks were taken from earlier passes. It lists them apart from the
