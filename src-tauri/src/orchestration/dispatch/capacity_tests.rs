@@ -92,7 +92,7 @@ impl World {
         let c = self.st.store.conn();
         c.execute("UPDATE threads SET started_at=started_at-?2 WHERE id=?1", params![t.id, by]).unwrap();
         c.execute("UPDATE thread_items SET created_at=created_at-?2 WHERE thread_id=?1", params![t.id, by]).unwrap();
-        c.execute("UPDATE autopilot_actions SET created_at=created_at-?2 WHERE thread_id=?1 AND action<>'read'", params![t.id, by]).unwrap();
+        c.execute("UPDATE autopilot_actions SET created_at=created_at-?2 WHERE thread_id=?1 AND action NOT IN ('read','heard')", params![t.id, by]).unwrap();
     }
 
     fn declares(&self, t: &Thread, facts: Value) {
@@ -106,7 +106,9 @@ impl World {
             params![t.id, sha, json!(files).to_string()]).unwrap();
     }
 
+    /// The branch and the check-ins were read, `ago` before now.
     fn read(&self, t: &Thread, sha: Option<&str>, ago: i64) {
+        self.action(t, "", "heard", ago);
         self.action(t, "", "read", ago);
         self.st.store.conn().execute("UPDATE autopilot_actions SET detail=?2 WHERE thread_id=?1 AND action='read'", params![t.id, sha]).unwrap();
     }
@@ -641,4 +643,45 @@ fn a_lost_codex_turn_keeps_only_its_files_after_a_while() {
         params![t.id, at, live.to_string()]).unwrap();
     assert_eq!(cloud_capacity::running(&w.st, &w.codex), 1);
     assert_eq!(w.hold(&w.next("elsewhere")).as_deref(), Some("parallel_limit"));
+}
+
+/// Letting go of files says nothing about the work being finished.
+#[test]
+fn dependents_never_start_on_silence() {
+    for age in [6, 23, 25, 24 * 30] {
+        for files in [json!({}), json!({"files":["src/a"]})] {
+            let w = world(3);
+            let t = w.web("-", age * HOUR);
+            w.declares(&t, files.clone());
+            w.push(&t, "x", None, (age - 1) * HOUR);
+            for changed in [false, true] {
+                if changed { w.changed(&t, "x", &["src/a"]); }
+                for dep in [json!({"dependencies":[t.id]}), json!({"dependencies":[t.id],"files":["docs"]}), json!({"dependencies":[t.id],"files":["src/a"]})] {
+                    let n = w.next("-");
+                    w.declares(&n, dep.clone());
+                    assert_eq!(w.hold(&n).as_deref(), Some("dependencies"), "{age} {files} {dep}");
+                    // transitive
+                    let m = w.next("-");
+                    w.declares(&m, json!({"dependencies":[n.id],"files":["zzz"]}));
+                    assert_eq!(w.hold(&m).as_deref(), Some("dependencies"));
+                }
+            }
+        }
+    }
+    // Codex: failed/stopped/working with a lost stream.
+    for status in ["failed", "stopped", "working"] {
+        for ago in [1, 26, 100] {
+            let w = world(3);
+            let t = w.worker(&w.project, "codex", true, status, "src/a");
+            let m = json!({"state":"unknown","since":w.now-ago*HOUR,"disconnected":true,"disconnect":{"cause":"launcher_exit","at":w.now-ago*HOUR}});
+            w.st.store.conn().execute("UPDATE threads SET session_id='s',cloud_phase='sent',cloud_monitor=?2 WHERE id=?1", params![t.id, m.to_string()]).unwrap();
+            let n = w.next("-");
+            w.declares(&n, json!({"dependencies":[t.id]}));
+            assert_eq!(w.hold(&n).as_deref(), Some("dependencies"), "{status} {ago}");
+            if status == "working" {
+                let same = w.next("src/a");
+                assert_eq!(w.hold(&same).is_some(), ago < 24, "{status} {ago}");
+            }
+        }
+    }
 }

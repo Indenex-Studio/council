@@ -522,6 +522,8 @@ async fn a_claude_session_is_silent_only_after_its_branch_was_read() {
     autopilot::web_session_read(&st.store, &t.id, None).unwrap();
     assert!(!active());
     parallel(&st, &t, 1);
+    assert_eq!(hold().as_deref(), Some("parallel_limit"), "its check-ins weren't read yet");
+    autopilot::web_session_event(&st.store, &t.id, "heard").unwrap();
     assert_eq!(hold(), None, "it declared nothing and pushed nothing");
     dispatch::attach(&st.store, &t, &serde_json::json!({"files": ["docs"]})).unwrap();
     assert_eq!(hold().as_deref(), Some("file_conflict"));
@@ -555,7 +557,7 @@ async fn a_silent_session_holds_the_files_its_branch_changed() {
     assert_eq!(changed(), ["src/a.rs", "src/routes"]);
     assert_eq!(hold().as_deref(), Some("file_conflict"), "it may still write anything");
     minutes_pass(&st, &t, 4 * 60);
-    st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at+4*3600000 WHERE thread_id=?1 AND action='read'", [&t.id]).unwrap();
+    st.store.conn().execute("UPDATE autopilot_actions SET created_at=created_at+4*3600000 WHERE thread_id=?1 AND action IN ('read','heard')", [&t.id]).unwrap();
     assert_eq!(hold(), None);
     // The same head isn't listed again.
     read("c", "docs/next.md\n").await;

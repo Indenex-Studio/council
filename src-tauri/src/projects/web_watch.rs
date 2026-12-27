@@ -198,6 +198,14 @@ pub(crate) fn silence(store: &Store, t: &Thread) -> Result<i64> {
     Ok(now_ms() - last_event(store, t)?)
 }
 
+/// Its branch shows hours of silence, but its check-ins weren't read since. It may well be at work,
+/// for example when Council was closed for a while.
+pub(crate) fn unheard(store: &Store, t: &Thread) -> Result<bool> {
+    let last = last_event(store, t)?;
+    let silent = |at: Option<i64>| at.is_some_and(|at| at - last >= autopilot::CLAUDE_SILENT_MS);
+    Ok(silent(event_at(store, &t.id, "read")?) && !silent(event_at(store, &t.id, "heard")?))
+}
+
 /// Council stopped waiting for this session, and nothing has happened with it since. It takes no
 /// slot and no files: all it could still write is its own branch.
 pub(crate) fn given_up(store: &Store, t: &Thread) -> Result<bool> {
@@ -294,6 +302,7 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
         eprintln!("council: couldn't read the check-ins of thread {}: {e:#}", t.number);
         return owes(st, t, head);
     }
+    autopilot::web_session_event(&st.store, &t.id, "heard")?;
     let last = last_event(&st.store, t)?;
     // Its question waits for the coordinator, not for the session. What it pushed so far is no
     // finished work either, so nobody reviews it meanwhile.

@@ -110,7 +110,7 @@ const CLAUDE_ASK_FINISH_MS: i64 = 20 * 60_000;
 pub(super) const ASK_FINISH: &str = "Council sees no finish line on your last pushed commit, so its review hasn't started. If you have finished everything you were asked, push that line now. If you are still working, carry on and add it when you finish.";
 /// A Claude cloud worker whose branch shows nothing new this long after its launch, last push or last
 /// message no longer counts as working.
-const CLAUDE_SILENT_MS: i64 = 3 * 60 * 60_000;
+pub(super) const CLAUDE_SILENT_MS: i64 = 3 * 60 * 60_000;
 /// Wait before the first resume after a crash; it doubles for each further one at the same commit.
 #[cfg(not(test))]
 const RESUME_BACKOFF_MS: i64 = 15_000;

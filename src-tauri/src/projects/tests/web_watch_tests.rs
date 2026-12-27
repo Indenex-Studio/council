@@ -339,3 +339,27 @@ async fn mark_done_and_message_during_a_replacement() {
     assert_eq!(now.status, "cloud_pending");
     assert_ne!(now.session_id, t.session_id);
 }
+
+/// Council was closed for hours while an undeclared session worked and checked in, but didn't push.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_checked_in_while_council_was_closed_keeps_its_files() {
+    use crate::orchestration::dispatch;
+    let f = started().await;
+    let (st, sink, t) = (&f.1, &f.2, &f.3);
+    let waiting = queued_behind(st, t);
+    let hold = || dispatch::hold(st, &waiting).unwrap();
+    after(&f, 1).await;
+    assert_eq!(hold().as_deref(), Some("file_conflict"), "it works");
+    minutes_pass(st, t, 4 * 60);
+    assert_eq!(hold().as_deref(), Some("file_conflict"), "closed: not silence");
+    check_in(&f, 0, "working: still busy");
+    // First half of the first poll after the start.
+    let p = st.store.project(&t.project_id).unwrap();
+    let _ = claude_cloud::delivery(st, &p, t).await;
+    let between = hold();
+    autopilot::advance(st, sink, &t.id).await;
+    st.claude_polls.lock().unwrap().clear();
+    autopilot::advance(st, sink, &t.id).await;
+    let later = hold();
+    assert_eq!((between.as_deref(), later.as_deref()), (Some("file_conflict"), Some("file_conflict")));
+}

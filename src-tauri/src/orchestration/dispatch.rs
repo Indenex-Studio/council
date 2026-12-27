@@ -176,7 +176,8 @@ fn web_session(store: &Store, t: &Thread) -> Result<Reservation> {
     } else if crate::projects::autopilot::web_session_active(store, t)? {
         Reservation::Uncertain
     } else {
-        quiet(store, t, crate::projects::web_watch::silence(store, t)? >= KEEP_FILES_MS)?
+        let expired = crate::projects::web_watch::silence(store, t)? >= KEEP_FILES_MS;
+        if !expired && crate::projects::web_watch::unheard(store, t)? { Reservation::Uncertain } else { quiet(store, t, expired)? }
     })
 }
 
