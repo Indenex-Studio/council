@@ -59,9 +59,22 @@ def run(program, args, env):
     note("run", [found, *args])
 
 
+def write(path):
+    """Changing anything outside the fixture is refused: the machine running this has a home folder too."""
+    if isinstance(path, (str, bytes, os.PathLike)):
+        name = os.path.abspath(os.fsdecode(path))
+        if not name.startswith(HOME + "/") and not name.startswith(("/dev/null", "/proc/self/")) and not os.path.isdir(name):
+            note("write", name, True)
+            raise PermissionError(13, "fixture: outside this host", name)
+
+
+CHANGES = {"os.mkdir": 1, "os.remove": 1, "os.rmdir": 1, "os.rename": 2, "os.link": 2, "os.symlink": 2, "os.chmod": 1, "os.truncate": 1,
+           "os.utime": 1, "os.chown": 1}
+
+
 def hook(event, args):
     global busy
-    if busy or not event.startswith(("subprocess.", "os.", "open", "socket.connect", "pty.", "ctypes.dlopen", "shutil.rmtree")):
+    if busy or not event.startswith(("subprocess.", "os.", "open", "socket.connect", "pty.", "shutil.rmtree")):
         return
     busy = True
     try:
@@ -84,6 +97,11 @@ def hook(event, args):
             name = os.fsdecode(args[0])
             if any(f"/{d}/" in name for d in (".claude", ".codex")):
                 note("private", name, True)
+            if (args[2] or 0) & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                write(name)
+        elif event in CHANGES:
+            for path in args[:CHANGES[event]]:
+                write(path)
         elif event == "shutil.rmtree":
             note("rmtree", str(args[0]), not inside(str(args[0])))
     finally:

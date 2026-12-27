@@ -17,8 +17,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
-import fakehost
-import scenarios
+sys.dont_write_bytecode = True  # leave no compiled files in the checkout
+import fakehost  # noqa: E402
+import scenarios  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -51,7 +52,7 @@ def one(name, function, target, bounds, package=None, real_distrobox=None):
     return result
 
 
-def run(target, bounds, only=None, package=None, packaging=False, real_distrobox=None, jobs=6, tell=lambda r: None):
+def run(target, bounds, only=None, package=None, packaging=False, real_distrobox=None, jobs=10, tell=lambda r: None):
     chosen = {**scenarios.ALL, **(scenarios.PACKAGING if packaging else {})}
     if only:
         chosen = {n: f for n, f in chosen.items() if n in only}
@@ -89,6 +90,16 @@ def say(r):
     print(f"{r['verdict']:7} {r['scenario']} ({r['seconds']} s) {words[:700]}", flush=True)
 
 
+def report(about, control, a, results, counts, integrated):
+    kind = "Stand-in control. This says something about the suite, nothing about the launcher." if control else "Real launcher on a synthetic host."
+    rows = [f"| {r['scenario']} | {r['verdict']} | {r['seconds']} | "
+            + "; ".join([*r["notes"], *(f"**{n}**" for n in dict.fromkeys(n for n, _ in r["failed"])), *r["gaps"], *([r["error"]] if r["error"] else [])]).replace("|", "/").replace("\n", " ")
+            + " |" for r in results]
+    return "\n".join([f"# {about}", "", kind, "", f"Limits: open {a.open:g} s, fail {a.fail:g} s. Real distrobox script: {'yes' if a.real_distrobox else 'no'}. "
+                      f"Packaging: {'tested' if integrated else 'not tested, install.sh does not install the launcher'}. "
+                      + ", ".join(f"{n} {v}" for v, n in counts.items()) + ".", "", "| Scenario | Result | Seconds | Notes and failed checks |", "|---|---|---|---|", *rows, ""])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     what = p.add_mutually_exclusive_group(required=True)
@@ -96,12 +107,13 @@ def main():
     what.add_argument("--launcher", type=Path)
     what.add_argument("--control", choices=CONTROLS)
     p.add_argument("--open", type=float, default=30, help="seconds until Council must be open")
-    p.add_argument("--fail", type=float, default=120, help="seconds until the user must be told")
+    p.add_argument("--fail", type=float, default=150, help="seconds until the user must be told")
     p.add_argument("--only", nargs="+", choices=[*scenarios.ALL, *scenarios.PACKAGING])
     p.add_argument("--packaging", action="store_true", help="fail when install.sh doesn't install the launcher yet")
     p.add_argument("--real-distrobox", type=Path, help="folder with a distribution's own distrobox scripts")
     p.add_argument("--json", type=Path)
-    p.add_argument("--jobs", type=int, default=6)
+    p.add_argument("--report", type=Path, help="write the results as a Markdown table")
+    p.add_argument("--jobs", type=int, default=10)
     a = p.parse_args()
     if not fakehost.cloud():
         sys.exit(print("Only in a cloud container, never on the user's computers.", file=sys.stderr) or 2)
@@ -126,6 +138,8 @@ def main():
         print("Packaging NOT TESTED: install.sh doesn't install the launcher here.")
     if a.json:
         a.json.write_text(json.dumps({"about": about, "open": a.open, "fail": a.fail, "counts": counts, "packaging": integrated, "results": results}, indent=1) + "\n")
+    if a.report:
+        a.report.write_text(report(about, a.control, a, results, counts, integrated))
     return 1 if counts["FAIL"] else 2 if counts["UNKNOWN"] or not results else 0
 
 

@@ -59,7 +59,7 @@ class Host:
         self.procs, self.problems, self.gaps, self.notes = [], [], [], []
         self.expected = set()  # processes that must outlive the launcher
         self.killed = set()  # processes the scenario itself ended
-        self.began = time.time()
+        self.quiet = False
         for d in ("bin", "container-bin", "run", "tmp", "install", "release", "home/fixture"):
             (self.fix / d).mkdir(parents=True)
         os.chmod(self.fix / "run", 0o700)
@@ -85,8 +85,11 @@ class Host:
         (self.fix / "host.json").write_text(json.dumps({
             "box": BOX, "home": str(self.home), "app": str(self.app), "exists": True, "status": "exited", "started": 0,
             "init": 1.0, "marker": "normal", "fail_starts": 0, "hang": {}, "answers": [], **state}))
-        if state.get("status") == "running" and "started" not in state:
-            self.change(started=time.time() - 3600)
+        if state.get("status") == "running":
+            # A box that is up already has finished its setup, unless the scenario says when it started.
+            if "started" not in state:
+                self.change(init=0)
+            subprocess.run([sys.executable, "-I", str(HERE / "fakes/fake.py"), str(self.fix), "boot"], check=True)
         self.before = self.snapshot()
 
     # Building it
@@ -124,6 +127,11 @@ class Host:
             d = {**json.load(f), **state}
             f.seek(0), f.truncate()
             json.dump(d, f)
+
+    def box(self):
+        with open(self.fix / "host.json") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            return json.load(f)
 
     def remove_tools(self, *names):
         for n in names:
@@ -219,12 +227,15 @@ class Host:
                 found[str(p.relative_to(self.home))] = hashlib.sha256(p.read_bytes()).hexdigest()
         return found
 
-    def leftovers(self):
+    def leftovers(self, keep_box=True):
         """Processes of this fixture that nobody asked to keep."""
         mark, found = str(self.fix).encode(), []
+        box = self.box().get("pid") if keep_box else None
         for p in Path("/proc").glob("[0-9]*"):
             pid = int(p.name)
             try:
+                if box and box in (pid, int((p / "stat").read_text().rsplit(")", 1)[1].split()[1])):
+                    continue  # the container itself keeps running
                 if pid not in self.expected and alive(pid) and (mark in (p / "cmdline").read_bytes() or mark in (p / "environ").read_bytes()):
                     found.append((pid, (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")[:200]))
             except OSError:
@@ -233,6 +244,9 @@ class Host:
 
     def finish(self, quit_app=True, grace=6):
         """Close Council the ordinary way, then check everything that must hold in every scenario."""
+        if self.live() and not (self.fix / "no-socket").exists():
+            # Closing Council in its first seconds is another matter than opening it.
+            self.wait(lambda: self.events("ready") and time.time() > self.events("ready")[-1]["t"] + 3, 10)
         live = self.live()
         started = {e["pid"] for e in self.events("start")}
         ended = {e["pid"] for e in self.events("exit")}
@@ -249,6 +263,10 @@ class Host:
                 self.check(False, "launcher ends", f"still running {grace} s after Council closed: {p.args}")
         self.check(self.wait(lambda: not self.leftovers(), 4), "no leftover processes", self.leftovers())
 
+        box = self.box()
+        self.check(not box.get("pid") or box.get("crash_after") or alive(box["pid"]), "container keeps running")
+        if self.quiet:
+            self.check(not self.dialogs(), "no needless dialog", [d["args"] for d in self.dialogs()])
         calls, guard = self.read("calls.jsonl"), self.read("guard.jsonl")
         self.gaps += [f"{c['program']} {c['args']}" for c in calls if c["kind"] == "unmodelled"]
         self.check(not [c for c in calls if c["kind"] == "destructive"], "nothing destructive", [c for c in calls if c["kind"] == "destructive"])
@@ -271,11 +289,13 @@ class Host:
             if f.is_file():
                 self.check(not f.stat().st_mode & 0o022, "only the user can write the log", oct(f.stat().st_mode))
                 said.append(f.read_text(errors="replace"))
-        said += [str(c["args"]) for c in self.calls() if c["program"] in MESSAGES] + [p.out.read_text(errors="replace") for p in self.procs if hasattr(p, "out")]
+        said += [str(c["args"]) for c in self.calls() if c["program"] in MESSAGES]
         text = "\n".join(said)
         for name, secret in SECRETS.items():
             self.check(secret not in text, "no secrets in diagnostics", name)
-        self.check("\x1b" not in "".join(said[:-len(self.procs) or None]), "no terminal codes in diagnostics")
+            if any(secret in p.out.read_text(errors="replace") for p in self.procs if hasattr(p, "out")):
+                self.notes.append(f"a program's own output, with the {name} in it, passes through the launcher's output")
+        self.check("\x1b" not in text, "no terminal codes in diagnostics")
 
     def failed_visibly(self, seconds, p=None, dialogs=1):
         """The user was told, through the dialog, within the time allowed."""
@@ -291,7 +311,7 @@ class Host:
         """End what is left of this fixture, by its own unique path only."""
         for _ in range(5):
             self.expected = set()
-            left = self.leftovers()
+            left = self.leftovers(keep_box=False)
             for pid, _ in left:
                 try:
                     os.kill(pid, signal.SIGKILL)

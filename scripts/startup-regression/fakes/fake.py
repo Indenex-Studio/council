@@ -49,7 +49,7 @@ class Host:
         self.file.seek(0)
         self.file.truncate()
         json.dump(self.d, self.file)
-        self.file.close()
+        self.file.close()  # writes it out, then drops the lock
 
 
 def host():
@@ -65,6 +65,14 @@ def status(d):
 
 def set_up(d):
     return status(d) == "running" and time.time() >= d["started"] + d["init"]
+
+
+def boot(d):
+    """Start the container's main process, detached, and keep its pid."""
+    p = subprocess.Popen(["/bin/sh /usr/bin/entrypoint", "-I", str(Path(__file__).with_name("init.py")), str(FIX), str(d["init"]),
+                          str(d.get("crash_after") or -1)], executable=sys.executable, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, env={"COUNCIL_FAKE_CONTAINER": str(FIX)})
+    d.update(status="running", started=time.time(), pid=p.pid)
 
 
 def lines(d):
@@ -105,7 +113,7 @@ def record(d):
     at = datetime.fromtimestamp(d["started"], timezone.utc)
     return {"Id": ID, "Name": d["box"], "Created": "2026-01-01T00:00:00Z", "ImageName": "docker.io/library/ubuntu:24.04",
             "State": {"Status": s, "Running": s == "running", "Paused": s == "paused", "StartedAt": at.isoformat(),
-                      "ExitCode": 0 if s == "running" else 143, "Pid": 0, "OOMKilled": False, "Dead": False, "Error": "",
+                      "ExitCode": 0 if s == "running" else 143, "Pid": d.get("pid", 0) if s == "running" else 0, "OOMKilled": False, "Dead": False, "Error": "",
                       "Health": {"Status": d.get("health", ""), "FailingStreak": 0, "Log": None}},
             "Config": {"Labels": {"manager": "distrobox", "distrobox.unshare_groups": "0"},
                        "Env": [f"HOME={d['home']}", "PATH=/usr/local/bin:/usr/bin:/bin"]}}
@@ -143,9 +151,7 @@ def in_container():
 
 
 def processes(d):
-    table = [(1, ["/bin/sh", "/usr/bin/entrypoint", "--name", "fixture", "--home", d["home"]])]
-    table += [(40, ["sleep", "15"])] if set_up(d) else [(41, ["mount", "--rbind", "/run/host/tmp", "/tmp"])]
-    return table + list(in_container())
+    return list(in_container()) if status(d) == "running" else []
 
 
 def pgrep(args, d):
@@ -185,6 +191,11 @@ def podman_exec(args):
             print(f"Error: crun: executable file `{app}` not found: No such file or directory: OCI runtime attempted to invoke "
                   "a command that was not found", file=sys.stderr)
             return 127
+        if d.get("missing_library"):
+            add("app.jsonl", {"ev": "fault", "pid": 0, "t": time.time()})
+            print(f"council: error while loading shared libraries: {d['missing_library']}: cannot open shared object file: No such file or directory",
+                  file=sys.stderr)
+            return 127
         if d.get("app_fault"):
             add("app.jsonl", {"ev": "fault", "pid": 0, "t": time.time()})
             print(d["app_fault"], file=sys.stderr)
@@ -194,14 +205,33 @@ def podman_exec(args):
         if shell and not set_up(d):
             add("app.jsonl", {"ev": "early", "pid": 0, "t": time.time()})
         command = ["/bin/sh", *command[1:]] if shell else command
+    elif shell and re.fullmatch(r"[a-z]+", command[2]):
+        print(f"sh: 1: {command[2]}: not found", file=sys.stderr)
+        return 127
     elif name == "pgrep":
         return pgrep(command[1:], d)
     elif name in ("test", "["):
         words = [w for w in command[1:] if w != "]"]
-        if len(words) != 2 or words[0] not in ("-e", "-f", "-x", "-r", "-d") or words[1].startswith("/run/"):
+        if len(words) != 2 or words[0] not in ("-e", "-f", "-x", "-r", "-d", "-S") or words[1].startswith("/run/"):
             unmodelled(f"test {words}")
-        check = {"-e": os.path.exists, "-f": os.path.isfile, "-d": os.path.isdir}.get(words[0])
+        check = {"-e": os.path.exists, "-f": os.path.isfile, "-d": os.path.isdir, "-S": os.path.exists}.get(words[0])
         return 0 if (check(words[1]) if check else os.path.isfile(words[1]) and os.access(words[1], os.X_OK if words[0] == "-x" else os.R_OK)) else 1
+    elif name == "ldd":
+        if not os.path.exists(command[1]):
+            print(f"ldd: {command[1]}: No such file or directory", file=sys.stderr)
+            return 1
+        print("\tlinux-vdso.so.1 (0x00007ffc)\n\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f1e)")
+        if d.get("missing_library"):
+            print(f"\t{d['missing_library']} => not found")
+        return 0
+    elif name == "systemctl":  # the box has no init system of its own
+        print(f"Error: crun: executable file `{command[0]}` not found in $PATH: No such file or directory: OCI runtime attempted to "
+              "invoke a command that was not found", file=sys.stderr)
+        return 127
+    elif command[:3] == ["stat", "-c", "%Y"] and command[3:] == ["/etc/passwd.done"]:
+        written = d["started"] + d["init"] * .5
+        print(int(written if written <= time.time() else d["started"] - 86400))  # until then the one from an earlier start
+        return 0
     elif name in CONTAINER_TOOLS and not any(a.startswith(("/run", "/proc", "/etc")) for a in command[1:]):
         command = [f"/usr/bin/{name}", *command[1:]]
     else:
@@ -255,7 +285,7 @@ def podman_start(args):
                 print("Error: unable to start container: container state improper", file=sys.stderr)
                 return 125
             if status(d) != "running":
-                d.update(status="running", started=time.time())
+                boot(d)
         elif stuck > 0:
             d["hang"]["start"] = stuck - 1
     if stuck:
@@ -435,5 +465,11 @@ def other():
     return 0 if reads else 1
 
 
+if PROGRAM == "boot":  # the harness wants a container that is up already
+    with Host() as h:
+        started = h.d["started"]
+        boot(h.d)
+        h.d["started"] = started or h.d["started"] - 3600
+    sys.exit(0)
 run = {"podman": podman, "council-startup-dialog.py": dialog, "gh": gh, "pgrep": lambda: pgrep(ARGS, host())}.get(PROGRAM)
 sys.exit((run or (distrobox if PROGRAM.startswith("distrobox") else other))())

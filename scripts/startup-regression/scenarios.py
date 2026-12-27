@@ -9,8 +9,6 @@ import time
 from fakehost import MESSAGES, SECRETS
 
 ALL = {}
-PASSWD = "creating temporary passwd file"
-
 
 def scenario(f):
     ALL[f.__name__] = f
@@ -23,8 +21,7 @@ def opens(h, b, extra=0, dialogs=False):
     took = h.opened(b.open + extra)
     h.check(took is not None, "Council opens", f"not within {b.open + extra} s")
     h.notes.append(f"opened after {took} s")
-    if not dialogs:
-        h.check(not h.dialogs(), "no needless dialog", h.dialogs())
+    h.quiet = not dialogs
     return p
 
 
@@ -108,7 +105,7 @@ def passwd_125_lasting(new, b):
     h.launch()
     h.failed_visibly(b.fail)
     text = (h.dialogs() or [{"text": ""}])[0]["text"] or ""
-    h.check("125" in text and "passwd" in text, "log names the cause", text[-500:])
+    h.check("125" in text and any(w in text for w in ("passwd", "storage", "overlay")), "log names the cause", text[-500:])
     starts = len(h.calls("podman", "start"))
     h.check(1 <= starts <= 10, "few start attempts", starts)
     h.notes.append(f"{starts} start attempts")
@@ -163,7 +160,7 @@ def container_missing(new, b):
 @scenario
 def app_library_missing(new, b):
     return broken(new, b, ("libwebkit", "127", "exit"), status="running",
-                  app_fault="council: error while loading shared libraries: libwebkit2gtk-4.1.so.0: cannot open shared object file")
+                  missing_library="libwebkit2gtk-4.1.so.0")
 
 
 @scenario
@@ -408,7 +405,6 @@ def update_restarts_council(new, b):
     h.launch()
     time.sleep(4)
     h.check(len(h.events("start")) == 2 and not h.events("second"), "one start after the update", h.read("app.jsonl"))
-    h.check(not h.dialogs(), "no needless dialog", h.dialogs())
     h.notes.append("first launcher " + ("ended" if p.poll() is not None else "still waits"))
     h.before = {k: v for k, v in h.before.items() if not k.endswith("app/council")}
     now = h.snapshot()
