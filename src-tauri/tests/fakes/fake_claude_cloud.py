@@ -84,6 +84,9 @@ elif a[:2]==['pr','create']:
     if (root/'race').read_text()=='during':
         (root/'head').write_text('b'*40)
     print(url)
+elif a[:2]==['pr','list']:
+    assert a[2:6]==['--repo',canonical,'--state','open']
+    print(json.dumps([dict(url=url,labels=labels())] if (root/'created').exists() and not (root/'merged').exists() else []))
 elif a[:2]==['pr','ready']:
     assert a[2:]==[url]
     (root/'readied').touch()
@@ -136,6 +139,9 @@ elif a[:2]==['api','graphql']:
 elif a[:2]==['api','user']:
     assert a[2:]==['--method','GET','--jq','.id']
     print(42)
+elif a[:2]==['api',f'repos/{canonical}/pulls'] and 'state=all' in a:
+    known = (root/'other-pr').exists() or (root/'created').exists()
+    print(json.dumps([dict(html_url=url,state='closed' if (root/'other-pr').exists() else 'open',merged_at=None,head=dict(sha=(root/'head').read_text()))] if known else []))
 elif a[:2]==['api',f'repos/{canonical}/pulls']:
     assert a[2:7]==['--method','GET','-f','state=open','-f']
     assert a[8:]==['-f','per_page=2']
@@ -175,6 +181,9 @@ elif a[0]=='api':
             print((root/'report').read_text())
             sys.exit(0)
     if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))
+    # The files a branch changed, one per line in "files".
+    elif '/compare/' in a[1] and a[-1].startswith('.files[]'):
+        print((root/'files').read_text() if (root/'files').exists() else '')
     elif '/compare/' in a[1] and (root/'branches').is_dir(): print('ahead' if '.status' in a else 1)
     elif '/compare/' in a[1]: print((root/'comparison').read_text())
     elif '/commits/' in a[1] and (root/'messages'/a[1].split('/')[-1]).exists():

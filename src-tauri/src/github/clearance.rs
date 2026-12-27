@@ -8,6 +8,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 
 pub(crate) const LABEL: &str = "cleared";
+/// In the error of [`add`] when somebody else took a label off that was on.
+pub(crate) const TAKEN_OFF: &str = "somebody took the label off meanwhile";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Clearance {
@@ -54,9 +56,27 @@ pub(crate) async fn look(st: &AppState, repo: &str, url: &str) -> Result<Seen> {
         open: v["state"] == "OPEN",
         merged: v["state"] == "MERGED",
         draft: v["isDraft"] == true,
-        held: names(&v["labels"], "name").iter().any(|l| ["hold", "do-not-merge"].iter().any(|h| l.eq_ignore_ascii_case(h))),
+        held: on_hold(&v),
         labelled: labelled(&v),
     })
+}
+
+/// The repository's open pull requests by URL, and whether each is labelled and held now. None when
+/// there are more than one read returns, so that a missing one isn't taken for closed.
+pub(crate) async fn open_now(st: &AppState, repo: &str) -> Result<Option<std::collections::HashMap<String, (bool, bool)>>> {
+    const MOST: usize = 300;
+    enabled(st)?;
+    super::check_repo(repo)?;
+    let args = a(&["pr", "list", "--repo", repo, "--state", "open", "--limit", &MOST.to_string(), "--json", "url,labels"]);
+    let found: Vec<Value> = serde_json::from_str(&super::gh_within(st, &args, std::time::Duration::from_secs(15)).await?)?;
+    if found.len() >= MOST {
+        return Ok(None);
+    }
+    Ok(Some(found.iter().filter_map(|v| Some((v["url"].as_str()?.to_owned(), (labelled(v), on_hold(v))))).collect()))
+}
+
+fn on_hold(pr: &Value) -> bool {
+    names(&pr["labels"], "name").iter().any(|l| ["hold", "do-not-merge"].iter().any(|h| l.eq_ignore_ascii_case(h)))
 }
 
 /// Whether a pull request, as `gh pr view` or the REST API gives it, carries the label.
@@ -102,7 +122,7 @@ pub(crate) async fn add(st: &AppState, repo: &str, url: &str, branch: &str, base
         }
         let pr = look(st, repo, url).await?;
         ensure!(pr.head == sha, "the pull request got a new commit meanwhile");
-        ensure!(pr.labelled || !pr.open, "the label didn't stay on");
+        ensure!(pr.labelled || !pr.open, "{}", if had { TAKEN_OFF } else { "the label didn't stay on" });
         check()?;
         Ok(if had { Clearance::Kept } else { Clearance::Added })
     }

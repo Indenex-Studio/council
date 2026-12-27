@@ -1934,3 +1934,352 @@ async fn a_labelled_pull_request_is_not_reported_as_uncleared() {
     clear_sweep::run(&st, &sink).await;
     assert!(!said(&st, &t, "is open without `cleared`"), "it has the label");
 }
+
+/// A worker whose review passed, in a project where Council opens pull requests by itself.
+/// `older`: the worker was there before Council did that.
+async fn unpublished(older: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
+    let (d, st, sink, t, sha) = clearing_fixture();
+    st.settings.write().unwrap().autonomous_handoffs = true;
+    autopilot::sync_enabled(&st);
+    st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&t.id]).unwrap();
+    if !older {
+        autopilot::init(&st.store.conn()).unwrap();
+        st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES('','','publishes_since','0',1,1)", []).unwrap();
+    }
+    let t = st.store.thread(&t.id).unwrap();
+    (d, st, sink, t, sha)
+}
+
+fn creates(root: &Path) -> usize {
+    fs::read_to_string(root.join("creates")).unwrap_or_default().lines().count()
+}
+
+async fn sweep(st: &Arc<AppState>, sink: &Sink) {
+    st.claude_polls.lock().unwrap().clear();
+    auto_publish::run(st, sink).await;
+}
+
+#[tokio::test]
+async fn reviewed_work_gets_its_pull_request_without_a_question() {
+    let (d, st, sink, t, first) = unpublished(false).await;
+    let root = d.path();
+    assert!(auto_publish::outlook(&st, &t).contains("Council opens its pull request by itself"));
+    for _ in 0..2 {
+        sweep(&st, &sink).await;
+    }
+    let now = st.store.thread(&t.id).unwrap();
+    assert_eq!((now.pr_url.as_deref(), creates(root)), (Some(URL), 1), "{:?}", st.store.items(&t.id, None).unwrap());
+    assert!(cleared(root) && root.join("readied").exists());
+    assert_eq!(label_writes(root), [format!("POST {first}")]);
+    assert!(st.store.open_decisions().unwrap().is_empty(), "nobody is asked anything");
+    let facts = publication_facts(&st, &now).await;
+    assert_eq!((facts["latest_review"]["passed"].as_bool(), facts["github_now"].as_str()), (Some(true), Some("open, labelled `cleared`")));
+}
+
+#[tokio::test]
+async fn work_without_leave_or_evidence_gets_no_pull_request() {
+    for case in ["ask first", "handoffs off", "github off", "failed review", "new commit", "unsaved work", "asked for more", "visual", "archived", "read only", "at work", "older", "replaced", "other pull request"] {
+        let (d, st, sink, t, sha) = unpublished(case == "older").await;
+        let root = d.path();
+        let set = |sql: &str| { st.store.conn().execute(sql, [&t.id]).unwrap(); };
+        let mut told = None;
+        match case {
+            "ask first" => st.settings.write().unwrap().github_confirm_writes = true,
+            "handoffs off" => st.settings.write().unwrap().autonomous_handoffs = false,
+            "github off" => st.settings.write().unwrap().github_enabled = false,
+            "failed review" => { verdict(&st, &t, &sha, false); }
+            "new commit" => { git::git(&root.join("worker"), &["commit", "--allow-empty", "-qm", "next"]).unwrap(); }
+            "unsaved work" => fs::write(root.join("worker/more.txt"), "half done").unwrap(),
+            "asked for more" => { st.store.add_item(&t.id, "user", "You", "Fix the jump first", None, None, None).unwrap(); told = Some("was sent a message after its latest review") }
+            "visual" => st.store.set_thread_visual(&t.id, true).unwrap(),
+            "archived" => { crate::orchestration::archive::archive(&st.store.conn(), &t.project_id, &[t.id.clone()], "old", crate::store::now_ms()).unwrap(); }
+            "read only" => set("UPDATE threads SET profile='read_only' WHERE id=?1"),
+            "at work" => set("UPDATE threads SET status='working' WHERE id=?1"),
+            "replaced" => {
+                st.store.create_thread(&t.project_id, &format!("Work again (replaces T{})", t.number), "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+                told = Some("replaces or continues it");
+            }
+            "older" => told = Some("Call open_pr for it now, without asking the user"),
+            _ => { fs::write(root.join("other-pr"), "").unwrap(); told = Some("already has a pull request that Council didn't open") }
+        }
+        for _ in 0..2 {
+            sweep(&st, &sink).await;
+        }
+        assert!(creates(root) == 0 && st.store.thread(&t.id).unwrap().pr_url.is_none(), "{case}");
+        if let Some(text) = told {
+            let notes = st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains(text)).count();
+            assert_eq!(notes, 1, "{case}: {:?}", st.store.items(&t.id, None).unwrap());
+        }
+        if case == "visual" {
+            signoff(&st, &t, &sha);
+            sweep(&st, &sink).await;
+            assert_eq!(creates(root), 1, "approved: {:?}", st.store.items(&t.id, None).unwrap());
+        }
+    }
+}
+
+async fn as_coordinator(st: &Arc<AppState>, t: &Thread, tool: &str, args: serde_json::Value) -> Result<String> {
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, thread_id: "seat".into(), project_id: t.project_id.clone() };
+    crate::mcp::tools::call(st, &grant, tool, &args).await
+}
+
+#[tokio::test]
+async fn held_work_stays_unpublished_until_it_is_let_go() {
+    let (d, st, sink, t, _) = unpublished(false).await;
+    let root = d.path();
+    as_coordinator(&st, &t, "hold_pr", json!({"id":t.id,"hold":true,"reason":"you want to try it first"})).await.unwrap();
+    sweep(&st, &sink).await;
+    let refused = as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await.unwrap_err();
+    assert!(refused.to_string().contains("you want to try it first") && creates(root) == 0);
+    assert!(auto_publish::outlook(&st, &t).contains("on hold"));
+
+    as_coordinator(&st, &t, "hold_pr", json!({"id":t.id,"hold":false})).await.unwrap();
+    auto_publish::run(&st, &sink).await;
+    assert!(creates(root) == 1 && cleared(root));
+
+    // Held once more: GitHub can't merge it by itself any longer, and nothing clears it.
+    let said = as_coordinator(&st, &t, "hold_pr", json!({"id":t.id,"hold":true,"reason":"wait for the event"})).await.unwrap();
+    assert!(said.contains("Took `cleared` off") && !cleared(root), "{said}");
+    clear_sweep::run(&st, &sink).await;
+    let now = st.store.thread(&t.id).unwrap();
+    assert!(publication::clear_reviewed(&st, &sink, &now).await.unwrap().contains("on hold"));
+    assert!(!cleared(root));
+    as_coordinator(&st, &t, "hold_pr", json!({"id":t.id,"hold":false})).await.unwrap();
+    clear_sweep::run(&st, &sink).await;
+    assert!(cleared(root), "{:?}", st.store.items(&t.id, None).unwrap());
+}
+
+/// The hold can't reach GitHub: it is kept, and the coordinator learns that the label may still be on.
+#[tokio::test]
+async fn a_hold_that_cannot_reach_github_says_so() {
+    let (d, st, sink, t, _) = unpublished(false).await;
+    sweep(&st, &sink).await;
+    fs::write(d.path().join("fail-views"), "1").unwrap();
+    let e = as_coordinator(&st, &t, "hold_pr", json!({"id":t.id,"hold":true,"reason":"wait"})).await.unwrap_err();
+    assert!(format!("{e:#}").contains("couldn't confirm"), "{e:#}");
+    assert!(auto_publish::held(&st, &t.id).is_some());
+}
+
+#[tokio::test]
+async fn work_that_is_not_needed_gets_no_pull_request() {
+    let (d, st, sink, t, _) = unpublished(false).await;
+    as_coordinator(&st, &t, "mark_worker_done", json!({"id":t.id,"reason":"T9 covers it","not_needed":true})).await.unwrap();
+    sweep(&st, &sink).await;
+    assert_eq!(creates(d.path()), 0);
+}
+
+/// Council and the coordinator get to the same work at once: one pull request, and the review of
+/// it still counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_publications_at_once_open_one_pull_request() {
+    let (d, st, sink, t, _) = unpublished(false).await;
+    let approved = review_gate(&st, &t).await.unwrap();
+    let (a, b) = tokio::join!(
+        publish_reviewed(&st, &sink, &t, &approved, "Work", false, None),
+        publish_reviewed(&st, &sink, &t, &approved, "Work", false, None),
+    );
+    let refused = [a, b].into_iter().filter_map(|r| r.err()).map(|e| e.to_string()).collect::<Vec<_>>();
+    assert!(refused.len() == 1 && (refused[0].contains("right now") || refused[0].contains("just been opened")), "{refused:?}");
+    assert!(creates(d.path()) == 1 && cleared(d.path()));
+    let now = st.store.thread(&t.id).unwrap();
+    assert!(review_gate(&st, &now).await.is_ok());
+}
+
+/// GitHub is away: tried again, and the review keeps counting.
+#[tokio::test]
+async fn publishing_is_tried_again_after_github_was_away() {
+    let (d, st, sink, t, _) = unpublished(false).await;
+    fs::write(d.path().join("fail-views"), "1").unwrap();
+    sweep(&st, &sink).await;
+    sweep(&st, &sink).await;
+    assert!(st.store.thread(&t.id).unwrap().pr_url.is_some());
+    clear_sweep::run(&st, &sink).await;
+    assert!(cleared(d.path()) && creates(d.path()) == 1, "{:?}", st.store.items(&t.id, None).unwrap());
+}
+
+/// A correction passes review: Council pushes it to the pull request that is already open.
+#[tokio::test]
+async fn a_reviewed_correction_goes_to_the_open_pull_request() {
+    let (d, st, sink, t, first) = unpublished(false).await;
+    let root = d.path();
+    sweep(&st, &sink).await;
+    let second = reviewed_commit(&d, &st, &t);
+    fs::write(root.join("head"), &first).unwrap();
+    sweep(&st, &sink).await;
+    // The stand-in's head doesn't follow the push, so it ends unverified. The push itself went out.
+    let origin = st.paths.runtime.join("test-origin.git");
+    assert_eq!(git::git(&origin, &["rev-parse", "codex/task"]).unwrap().trim(), second);
+    assert!(!cleared(root) && creates(root) == 1);
+}
+
+#[test]
+fn the_coordinator_is_told_never_to_ask_about_pull_requests() {
+    let (_d, st, _sink, t, _) = clearing_fixture();
+    let p = st.store.project(&t.project_id).unwrap();
+    for (confirm, handoffs, text) in [(false, true, "Council opens and updates them by itself"), (false, false, "call open_pr as soon as it is"), (true, true, "its own card")] {
+        {
+            let mut s = st.settings.write().unwrap();
+            s.github_confirm_writes = confirm;
+            s.autonomous_handoffs = handoffs;
+        }
+        let prompt = coordinator::prompt(&st, &p, "coordinator");
+        assert!(prompt.contains(text) && !prompt.contains("{publishing}") && !prompt.contains("publication is authorized"));
+        assert!(prompt.contains("never suggest that the user add `cleared`"));
+    }
+}
+
+async fn publication_facts(st: &Arc<AppState>, t: &Thread) -> serde_json::Value {
+    let rows: serde_json::Value = serde_json::from_str(&as_coordinator(st, t, "list_workers", json!({})).await.unwrap()).unwrap();
+    rows.as_array().unwrap().iter().find(|r| r["id"] == t.id.as_str()).unwrap()["publication"].clone()
+}
+
+/// Somebody takes the label off to hold the pull request: nothing puts it back until it is let go,
+/// and the coordinator sees it as it is.
+#[tokio::test]
+async fn a_label_taken_off_by_somebody_stays_off_until_it_is_let_go() {
+    let (d, st, sink, t, sha) = unpublished(false).await;
+    let root = d.path();
+    sweep(&st, &sink).await;
+    fs::remove_file(root.join("labels")).unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    // Also when it passes review once more.
+    verdict(&st, &t, &sha, true);
+    sweep(&st, &sink).await;
+    clear_sweep::run(&st, &sink).await;
+    assert!(publication::clear_reviewed(&st, &sink, &t).await.unwrap().contains("Somebody took `cleared` off"));
+    let said = as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await.unwrap();
+    assert!(said.contains("Somebody took `cleared` off") && !cleared(root), "{said}");
+    assert!(publication_facts(&st, &t).await["github_now"].as_str().unwrap().contains("somebody took it off"));
+    as_coordinator(&st, &t, "hold_pr", json!({"id":t.id,"hold":false})).await.unwrap();
+    clear_sweep::run(&st, &sink).await;
+    assert!(cleared(root));
+    fs::write(root.join("merged"), "").unwrap();
+    assert!(publication_facts(&st, &t).await["github_now"].as_str().unwrap().contains("not open"));
+}
+
+/// Called not needed once it could already merge: GitHub must not merge it any more.
+#[tokio::test]
+async fn open_work_that_is_not_needed_loses_its_label() {
+    for away in [false, true] {
+        let (d, st, sink, t, _) = unpublished(false).await;
+        sweep(&st, &sink).await;
+        assert!(cleared(d.path()));
+        if away { fs::write(d.path().join("fail-views"), "1").unwrap() }
+        let said = as_coordinator(&st, &t, "mark_worker_done", json!({"id":t.id,"reason":"T9 covers it","not_needed":true})).await.unwrap();
+        assert!(said.contains(if away { "couldn't confirm" } else { "Took `cleared` off" }), "{said}");
+        assert_eq!(cleared(d.path()), away);
+        assert!(auto_publish::held(&st, &t.id).is_some());
+    }
+}
+
+/// A message goes out to the worker while Council opens its pull request: it isn't cleared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_during_publishing_keeps_the_label_off() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, sink, t, _) = unpublished(false).await;
+    let root = d.path();
+    let real = st.settings().gh_path.clone();
+    let wrap = root.join("gh-slow");
+    fs::write(&wrap, format!("#!/bin/sh\ncase \"$1 $2\" in 'pr create') touch {0}/creating; sleep 1;; esac\nexec \"{real}\" \"$@\"\n", root.display())).unwrap();
+    fs::set_permissions(&wrap, fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = wrap.display().to_string();
+    let write = async {
+        while !root.join("creating").exists() { tokio::time::sleep(Duration::from_millis(10)).await }
+        st.store.add_item(&t.id, "user", "You", "Fix the jump first", None, None, None).unwrap();
+    };
+    tokio::join!(sweep(&st, &sink), write);
+    clear_sweep::run(&st, &sink).await;
+    assert!(!cleared(root) && creates(root) == 1);
+    assert_eq!(st.store.items(&t.id, None).unwrap().iter().rev().find(|i| i.kind == "review").unwrap().status.as_deref(), Some("passed"));
+}
+
+/// A gh that waits after it has opened the pull request, so that a message can come in there.
+fn slow_create(st: &Arc<AppState>, root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let real = st.settings().gh_path.clone();
+    let wrap = root.join("gh-slow");
+    fs::write(&wrap, format!("#!/bin/sh\ncase \"$1 $2\" in 'pr create') \"{real}\" \"$@\"; r=$?; touch {0}/creating; sleep 1; exit $r;; esac\nexec \"{real}\" \"$@\"\n", root.display())).unwrap();
+    fs::set_permissions(&wrap, fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = wrap.display().to_string();
+}
+
+/// The same message, and the worker's next commit passes: Council still knows its own pull request,
+/// and brings it up to that commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_from_an_interrupted_opening_is_kept() {
+    for by_coordinator in [false, true] {
+        let (d, st, sink, t, first) = unpublished(false).await;
+        let root = d.path();
+        slow_create(&st, root);
+        let write = async {
+            while !root.join("creating").exists() { tokio::time::sleep(Duration::from_millis(10)).await }
+            st.store.add_item(&t.id, "user", "You", "Fix the jump first", None, None, None).unwrap();
+        };
+        tokio::join!(sweep(&st, &sink), write);
+        assert!(st.store.thread(&t.id).unwrap().pr_url.is_none() && creates(root) == 1);
+        let second = reviewed_commit(&d, &st, &t);
+        fs::write(root.join("head"), &first).unwrap();
+        if by_coordinator {
+            let _ = as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await;
+        } else {
+            sweep(&st, &sink).await;
+        }
+        let items = st.store.items(&t.id, None).unwrap();
+        assert_eq!(st.store.thread(&t.id).unwrap().pr_url.as_deref(), Some(URL), "{items:?}");
+        // The stand-in's head doesn't follow the push.
+        let origin = st.paths.runtime.join("test-origin.git");
+        assert_eq!(git::git(&origin, &["rev-parse", "codex/task"]).unwrap().trim(), second);
+        assert!(creates(root) == 1 && !items.iter().any(|i| i.text.contains("that Council didn't open")));
+    }
+}
+
+/// Newer work replaces a worker whose pull request is open: Council neither updates nor clears it by
+/// itself. The coordinator still can.
+#[tokio::test]
+async fn an_open_pull_request_of_replaced_work_is_left_to_the_coordinator() {
+    let (d, st, sink, t, first) = unpublished(false).await;
+    let root = d.path();
+    sweep(&st, &sink).await;
+    st.store.create_thread(&t.project_id, &format!("Work again (replaces T{})", t.number), "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    let second = reviewed_commit(&d, &st, &t);
+    fs::write(root.join("head"), &first).unwrap();
+    for _ in 0..2 { sweep(&st, &sink).await; }
+    let origin = st.paths.runtime.join("test-origin.git");
+    assert_eq!(git::git(&origin, &["rev-parse", "codex/task"]).unwrap().trim(), first);
+    let told = |text: &str| st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains(text)).count();
+    assert_eq!(told("doesn't bring"), 1, "{:?}", st.store.items(&t.id, None).unwrap());
+    // Somebody pushed it: it still isn't cleared by itself.
+    fs::write(root.join("head"), &second).unwrap();
+    let _ = fs::remove_file(root.join("labels"));
+    git::git(&root.join("worker"), &["push", "-q", origin.to_str().unwrap(), "HEAD:codex/task"]).unwrap();
+    st.claude_polls.lock().unwrap().clear();
+    clear_sweep::run(&st, &sink).await;
+    assert!(publication::clear_reviewed(&st, &sink, &t).await.unwrap().contains("replaces or continues"));
+    assert!(!cleared(root));
+    as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await.unwrap();
+    assert!(cleared(root), "{:?}", st.store.items(&t.id, None).unwrap());
+}
+
+/// GitHub fails while a cleared pull request is confirmed once more. Council takes the label off
+/// itself then, which is nobody's hold: the next try puts it back.
+#[tokio::test]
+async fn a_failed_recheck_is_nobodys_hold() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut taken_off = 0;
+    for n in 1..8 {
+        let (d, st, sink, t, _) = unpublished(false).await;
+        let root = d.path();
+        sweep(&st, &sink).await;
+        let real = st.settings().gh_path.clone();
+        let wrap = root.join("gh-nth");
+        fs::write(&wrap, format!("#!/bin/sh\nif [ \"$1 $2\" = 'pr view' ]; then echo x >> {0}/seen; [ $(wc -l < {0}/seen) = {n} ] && {{ echo 'error connecting to api.github.com' >&2; exit 1; }}; fi\nexec \"{real}\" \"$@\"\n", root.display())).unwrap();
+        fs::set_permissions(&wrap, fs::Permissions::from_mode(0o755)).unwrap();
+        st.settings.write().unwrap().gh_path = wrap.display().to_string();
+        let _ = as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await;
+        taken_off += usize::from(!cleared(root));
+        let again = as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await;
+        assert!(cleared(root), "{n}: {again:?}");
+    }
+    assert!(taken_off > 0, "no case took the label off");
+}

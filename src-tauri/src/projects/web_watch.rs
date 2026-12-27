@@ -193,6 +193,21 @@ fn last_event(store: &Store, t: &Thread) -> Result<i64> {
         .into_iter().flatten().max().unwrap_or(0))
 }
 
+/// How long the session has shown nothing and was sent nothing, as far as Council knows.
+pub(crate) fn silence(store: &Store, t: &Thread) -> Result<i64> {
+    Ok(now_ms() - last_event(store, t)?)
+}
+
+/// Its branch shows hours of silence, but its check-ins weren't read since. It may well be at work,
+/// for example when Council was closed for a while. Council reads the check-ins only of workers it
+/// hands off by itself (`mind`), so for one whose check-ins it never read the branch alone decides.
+pub(crate) fn unheard(store: &Store, t: &Thread) -> Result<bool> {
+    let last = last_event(store, t)?;
+    let silent = |at: i64| at - last >= autopilot::CLAUDE_SILENT_MS;
+    let Some(heard) = event_at(store, &t.id, "heard")? else { return Ok(false) };
+    Ok(!silent(heard) && event_at(store, &t.id, "read")?.is_some_and(silent))
+}
+
 /// Council stopped waiting for this session, and nothing has happened with it since. It takes no
 /// slot and no files: all it could still write is its own branch.
 pub(crate) fn given_up(store: &Store, t: &Thread) -> Result<bool> {
@@ -289,6 +304,7 @@ pub(super) async fn mind(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: Opti
         eprintln!("council: couldn't read the check-ins of thread {}: {e:#}", t.number);
         return owes(st, t, head);
     }
+    autopilot::web_session_event(&st.store, &t.id, "heard")?;
     let last = last_event(&st.store, t)?;
     // Its question waits for the coordinator, not for the session. What it pushed so far is no
     // finished work either, so nobody reviews it meanwhile.
@@ -396,7 +412,7 @@ async fn give_up(st: &Arc<AppState>, sink: &Sink, t: &Thread, why: &str) -> Resu
     autopilot::web_session_event(&st.store, &t.id, "gave-up")?;
     let text = format!("Thread {} \"{}\" has shown nothing for {silent} minutes. {why}. It holds no slot and no files any more. Council never deletes its branch `{}`.", t.number, t.title, t.branch.as_deref().unwrap_or_default());
     note(st, sink, &t.id, &text);
-    tell(st, sink, t, &text, "Settle it yourself: mark_worker_done when it was merged, other work covers it or it isn't needed any more, restart_worker for a fresh session that goes on from its last push. The user has nothing to check or stop.").await?;
+    tell(st, sink, t, &text, "Settle it yourself: mark_worker_done with not_needed=true when it was merged, other work covers it or it isn't needed any more, restart_worker for a fresh session that goes on from its last push. The user has nothing to check or stop.").await?;
     super::queue::recheck_after(st.clone(), sink.clone(), 0);
     Ok(())
 }
