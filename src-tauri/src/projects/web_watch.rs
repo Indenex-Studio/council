@@ -412,7 +412,7 @@ async fn give_up(st: &Arc<AppState>, sink: &Sink, t: &Thread, why: &str) -> Resu
     autopilot::web_session_event(&st.store, &t.id, "gave-up")?;
     let text = format!("Thread {} \"{}\" has shown nothing for {silent} minutes. {why}. It holds no slot and no files any more. Council never deletes its branch `{}`.", t.number, t.title, t.branch.as_deref().unwrap_or_default());
     note(st, sink, &t.id, &text);
-    tell(st, sink, t, &text, "Settle it yourself: mark_worker_done when it was merged, other work covers it or it isn't needed any more, restart_worker for a fresh session that goes on from its last push. The user has nothing to check or stop.").await?;
+    tell(st, sink, t, &text, "Settle it yourself: mark_worker_done with not_needed=true when it was merged, other work covers it or it isn't needed any more, restart_worker for a fresh session that goes on from its last push. The user has nothing to check or stop.").await?;
     super::queue::recheck_after(st.clone(), sink.clone(), 0);
     Ok(())
 }

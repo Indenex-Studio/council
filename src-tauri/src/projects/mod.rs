@@ -10,6 +10,7 @@ pub(crate) mod cloud_capacity;
 mod cloud_rescue;
 mod cloud_failure;
 pub mod claude_cloud;
+pub(crate) mod auto_publish;
 mod clear_sweep;
 mod codex_progress;
 pub mod coordinator;
@@ -760,7 +761,15 @@ pub fn start_configured(st: Arc<AppState>, sink: Sink, n: NewThread, options: se
 
 async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, mut options: serde_json::Value) -> Result<Thread> {
     crate::orchestration::review_host::prepare(&st, &mut n, &mut options)?;
+    // Recorded before anything can go wrong with the launch, which may leave the thread behind.
+    let hold = options.as_object_mut().and_then(|o| o.remove("hold_pr"));
     let thread=prepare_thread(&st,&n,options)?;
+    if let Some(why) = hold.as_ref().and_then(|w| w.as_str()) {
+        if let Err(e) = auto_publish::set_aside(&st, &thread.id, why) {
+            st.store.delete_thread(&thread.id)?;
+            return Err(e);
+        }
+    }
     let project=st.store.project(&n.project_id)?;
     let account=st.store.account(&n.account_id)?;
     if let Some(i) = n.issue {
