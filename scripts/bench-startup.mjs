@@ -124,11 +124,13 @@ function driver(last) {
       const file = await when(() => button("main", "steps.rs"));
       const from = performance.now();
       file.click();
-      // Text first (it must not wait for colours), then colours.
-      await when(() => document.querySelector(".pane .code .src")?.textContent.includes("step_299"));
-      const text = await drawn();
-      await when(() => document.querySelector(".pane .code .hljs-keyword"));
-      return { text: text - from, colour: (await drawn()) - from };
+      // Watched side by side, so colours that arrive with the text are timed to the same frame.
+      const shown = find => when(find).then(drawn).then(at => at - from);
+      const [text, colour] = await Promise.all([
+        shown(() => document.querySelector(".pane .code .src")?.textContent.includes("step_299")),
+        shown(() => document.querySelector(".pane .code .hljs-keyword")),
+      ]);
+      return { text, colour };
     };
     button("nav.sidebar", "Files").click();
     const first = await show();

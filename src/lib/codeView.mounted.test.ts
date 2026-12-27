@@ -86,3 +86,79 @@ it("survives a preview closed while the highlighter is still loading", async () 
   await loadHighlighter();
   expect(highlighter()).not.toBeNull();
 });
+
+/** Opens a preview whose highlighter waits for `arrive`. */
+async function waiting(code = CODE, lang: string | null = "rust") {
+  let release!: () => void;
+  const held = new Promise<void>((done) => (release = done));
+  const actual = load;
+  load = () => held.then(actual);
+  const { open, loadHighlighter } = await page();
+  const view = open(code, lang);
+  const settle = async () => {
+    svelte.flushSync();
+    await svelte.tick();
+    await Promise.resolve();
+  };
+  return { view, settle, arrive: async () => { release(); await loadHighlighter(); await settle(); } };
+}
+
+it.each([["forwards", false], ["backwards", true]])("keeps text selected %s when the colours arrive", async (_, backwards) => {
+  const { view, arrive } = await waiting();
+  const text = [...view.childNodes].find((n) => n.nodeType === Node.TEXT_NODE)!;
+  const start = CODE.indexOf("main"), end = CODE.indexOf("alert");
+  const selection = getSelection()!;
+  if (backwards) selection.setBaseAndExtent(text, end, text, start);
+  else selection.setBaseAndExtent(text, start, text, end);
+
+  await arrive();
+  expect(view.querySelector(".hljs-keyword")).not.toBeNull();
+  expect(selection.toString()).toBe(CODE.slice(start, end));
+  const order = selection.anchorNode!.compareDocumentPosition(selection.focusNode!);
+  expect(order & (backwards ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING)).toBeTruthy();
+});
+
+it("leaves a selection elsewhere alone, and keeps one that only ends in the code", async () => {
+  const { view, arrive } = await waiting();
+  const outside = document.body.insertBefore(document.createElement("p"), document.body.firstChild);
+  outside.textContent = "before";
+  const text = [...view.childNodes].find((n) => n.nodeType === Node.TEXT_NODE)!;
+  const selection = getSelection()!;
+  selection.setBaseAndExtent(outside.firstChild!, 2, text, 7);
+  await arrive();
+  expect([selection.anchorNode, selection.anchorOffset]).toEqual([outside.firstChild, 2]);
+  const inside = document.createRange();
+  inside.setStart(view, 0);
+  inside.setEnd(selection.focusNode!, selection.focusOffset);
+  expect(inside.toString()).toBe(CODE.slice(0, 7));
+});
+
+it("waits for the end of a drag before it colours", async () => {
+  const { view, arrive, settle } = await waiting();
+  view.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+  await arrive();
+  expect(view.querySelector("span")).toBeNull();
+  window.dispatchEvent(new Event("pointerup"));
+  await settle();
+  expect(view.querySelector(".hljs-keyword")).not.toBeNull();
+});
+
+it("shows all of a large file in an unknown language", async () => {
+  // The limit for guessing the language falls inside the emoji.
+  const line = "some plain words\n";
+  const code = line.repeat(12_000).slice(0, 199_999) + "\u{1F600}<b>&amp;\nthe end\n";
+  const { view, arrive } = await waiting(code, "unknown");
+  expect(view.textContent).toBe(code);
+  await arrive();
+  expect(view.innerHTML).toContain("\u{1F600}&lt;b&gt;");
+  expect(view.textContent).toBe(code);
+  expect(view.querySelector("b")).toBeNull();
+  expect(view.closest(".code")!.querySelector(".nums")!.textContent).toBe(code.split("\n").map((_, i) => i + 1).join("\n"));
+});
+
+it("shows Windows line endings the same before and after colouring", async () => {
+  const { view, arrive } = await waiting(CODE.replaceAll("\n", "\r\n"));
+  expect(view.textContent).toBe(CODE);
+  await arrive();
+  expect(view.textContent).toBe(CODE);
+});

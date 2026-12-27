@@ -1,31 +1,56 @@
 <script lang="ts">
   // Code with syntax highlighting and line numbers. highlight.js escapes the text; its output is
   // only spans with classes. The text shows at once; colours follow when the highlighter has loaded.
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import DOMPurify from "dompurify";
   import { highlighter, loadHighlighter } from "./highlight.svelte";
+  import { keepSelection } from "./keepSelection";
 
   let { code, lang = null }: { code: string; lang?: string | null } = $props();
 
+  let view: HTMLElement;
+  let selecting = $state(false);
+  // Null while the text is plain.
+  let hljs = $state.raw(highlighter());
   onMount(() => void loadHighlighter());
+  // Colouring replaces the text's nodes: not in the middle of a drag, and what is selected stays selected.
+  $effect(() => {
+    const ready = highlighter();
+    if (!ready || hljs || selecting) return;
+    const restore = keepSelection(view);
+    hljs = ready;
+    void tick().then(restore);
+  });
 
+  // HTML reads every line ending as \n. Doing the same here keeps plain and coloured text identical.
+  const text = $derived(code.replace(/\r\n?/g, "\n"));
+  const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  // Guessing the language tries each of them, so only the start is coloured. The rest follows as plain text.
+  const GUESS_LIMIT = 200_000;
   const html = $derived.by(() => {
-    const hljs = highlighter();
     if (!hljs) return null;
     let out: string;
     try {
-      out = lang && hljs.getLanguage(lang) ? hljs.highlight(code, { language: lang }).value : hljs.highlightAuto(code.slice(0, 200_000)).value;
+      if (lang && hljs.getLanguage(lang)) out = hljs.highlight(text, { language: lang }).value;
+      else {
+        // Never between the two halves of a character such as an emoji.
+        const cut = /[\uD800-\uDBFF]/.test(text[GUESS_LIMIT - 1] ?? "") ? GUESS_LIMIT - 1 : GUESS_LIMIT;
+        out = hljs.highlightAuto(text.slice(0, cut)).value + escape(text.slice(cut));
+      }
     } catch {
-      out = code.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      out = escape(text);
     }
     return DOMPurify.sanitize(out, { ALLOWED_TAGS: ["span"], ALLOWED_ATTR: ["class"] });
   });
-  const lines = $derived(code.split("\n").length);
+  const lines = $derived(text.split("\n").length);
 </script>
+
+<svelte:window onpointerup={() => (selecting = false)} onpointercancel={() => (selecting = false)} onblur={() => (selecting = false)} />
 
 <div class="code">
   <pre class="nums" aria-hidden="true">{Array.from({ length: lines }, (_, i) => i + 1).join("\n")}</pre>
-  <pre class="src"><code class="hljs">{#if html === null}{code}{:else}{@html html}{/if}</code></pre>
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <pre class="src" onpointerdown={() => (selecting = true)}><code class="hljs" bind:this={view}>{#if html === null}{text}{:else}{@html html}{/if}</code></pre>
 </div>
 
 <style>
