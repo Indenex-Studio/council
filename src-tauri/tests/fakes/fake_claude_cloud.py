@@ -84,6 +84,9 @@ elif a[:2]==['pr','create']:
     if (root/'race').read_text()=='during':
         (root/'head').write_text('b'*40)
     print(url)
+elif a[:2]==['pr','list']:
+    assert a[2:6]==['--repo',canonical,'--state','open']
+    print(json.dumps([dict(url=url,labels=labels())] if (root/'created').exists() and not (root/'merged').exists() else []))
 elif a[:2]==['pr','ready']:
     assert a[2:]==[url]
     (root/'readied').touch()

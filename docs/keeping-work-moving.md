@@ -97,7 +97,8 @@ reviewed commits to it. It needs the same evidence, and a worker that was asked 
 
 - **Holds** are recorded, not remembered: `hold_pr`, `hold_pr` in `spawn_worker`, and `not_needed` in
   `mark_worker_done`. A hold stops opening, updating and clearing, and takes `cleared` off. The user's own
-  "Push and open PR" ends it.
+  "Push and open PR" ends it. Taking `cleared` off on GitHub is a hold as well: it stays off that commit, for
+  `open_pr` too, until `hold_pr` with `hold=false`.
 - **Older workers** (created before this was on, or before the setting was last turned back) may have
   been held in words only. The coordinator is told about each once and opens it without asking.
 - **One at a time:** `AppState::publishing` keeps Council and the coordinator from publishing the same

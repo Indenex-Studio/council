@@ -46,12 +46,13 @@ pub(crate) fn not_held(st: &AppState, thread: &str) -> Result<()> {
     }
 }
 
-/// End a hold. False when there was none.
+/// End a hold: one recorded here, or one that somebody made by taking `cleared` off on GitHub.
+/// False when there was neither.
 pub(crate) fn release(st: &AppState, thread: &str) -> Result<bool> {
     let ended = {
         let c = st.store.conn();
         autopilot::init(&c)?;
-        c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND sha='' AND action=?2", params![thread, HOLD])? > 0
+        c.execute("DELETE FROM autopilot_actions WHERE thread_id=?1 AND (action='clear' OR (sha='' AND action=?2))", params![thread, HOLD])? > 0
     };
     if ended {
         // Looked at in the next pass rather than half an hour later.
@@ -154,13 +155,39 @@ fn latest_review(st: &AppState, thread: &str) -> Result<Option<(String, bool, i6
     ).optional()?)
 }
 
+/// The open pull requests on GitHub right now, for [`state`]. None when they can't be read.
+pub(crate) type Open = Option<std::collections::HashMap<String, (bool, bool)>>;
+
+pub(crate) async fn open_now(st: &AppState, project: &str, threads: &[Thread]) -> Open {
+    if !st.settings().github_enabled || threads.iter().all(|t| t.pr_url.is_none()) {
+        return None;
+    }
+    let repo = st.store.project(project).ok()?.github_repo?;
+    clearance::open_now(st, &repo).await.ok().flatten()
+}
+
 /// What the coordinator sees in its list of workers, so that it needn't remember or guess it.
-pub(crate) fn state(st: &AppState, t: &Thread) -> Value {
+pub(crate) fn state(st: &AppState, t: &Thread, open: &Open) -> Value {
     let review = latest_review(st, &t.id).ok().flatten();
     let cleared = review.as_ref().is_some_and(|(sha, ..)| autopilot::completed_at(st, &t.id, sha, "clear").is_some());
+    let on_github = match (t.pr_url.as_deref(), open) {
+        (None, _) => "no pull request".to_string(),
+        (Some(_), None) => "unknown: Council couldn't read it just now, use github_pr_view".to_string(),
+        (Some(url), Some(open)) => match open.get(url) {
+            None => "not open: merged or closed".to_string(),
+            Some((labelled, held)) => {
+                let label = match (labelled, cleared) {
+                    (true, _) => "open, labelled `cleared`",
+                    (false, true) => "open, without `cleared`: somebody took it off after Council had added it, which is a hold. The pull request may say why",
+                    (false, false) => "open, without `cleared`",
+                };
+                format!("{label}{}", if *held { ", labelled as on hold" } else { "" })
+            }
+        },
+    };
     json!({
+        "github_now": on_github,
         "latest_review": review.map(|(commit, passed, at)| json!({"commit": commit, "passed": passed, "at": at})),
-        "cleared_by_council": cleared,
         "pr_hold": held(st, &t.id),
     })
 }
@@ -213,7 +240,7 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
         if let Err(e) = publish(st, sink, &t, &sha).await {
             eprintln!("council: couldn't publish thread {}: {e:#}", t.number);
             // A failure that may pass is tried again. Any other one is told about, once.
-            if !autopilot::may_pass(&e) && held(st, &t.id).is_none() {
+            if !autopilot::may_pass(&e) && !e.is::<publication::Underway>() && held(st, &t.id).is_none() {
                 let text = format!(
                     "Council couldn't open or update the pull request of thread {} \"{}\" by itself, though {} passed review: {e:#}. Settle that yourself, with a new review if this one no longer counts, then call open_pr. Don't ask the user to approve that.",
                     t.number, t.title, &sha[..8.min(sha.len())],
@@ -257,7 +284,15 @@ async fn publish(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str) -> Resu
         return if t.status != "done" && autopilot::drives(st, &t) { Ok(()) } else { Err(e) };
     }
     clear_sweep::checkout_at(&t, sha)?;
-    let approved = super::review_gate(st, &t).await?;
+    if let Some(next) = super::web_watch::successor(&st.store, &t)?.filter(|_| t.pr_url.is_none()) {
+        let text = format!(
+            "Thread {} \"{}\" passed review at {}, but thread {} \"{}\" replaces or continues it, so Council doesn't open a pull request for it by itself. Decide that yourself, without asking the user: call open_pr if this work should still go in on its own, or hold_pr if the newer thread covers it.",
+            t.number, t.title, &sha[..8.min(sha.len())], next.number, next.title,
+        );
+        return autopilot::report_once(st, sink, &t, sha, "replaced", &text).map(|_| ());
+    }
+    let mut approved = super::review_gate(st, &t).await?;
+    approved.unattended = true;
     let destination = Destination::for_worker(st, &t, &approved.repo).await?;
     if let Some(old) = destination.former() {
         bail!("GitHub now redirects {old} to {}, which the user confirms once through open_pr", destination.canonical());

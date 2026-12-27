@@ -571,13 +571,21 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
                     bail!("Claude cloud starts only from the configured base");
                 }
-                let t = projects::start_configured(
+                let started = projects::start_configured(
                     st.clone(),
                     sink.clone(),
                     projects::NewThread { project_id: g.project_id.clone(), title: s(args, "title")?.into(), task: task_text, account_id: account.id.clone(), profile, model: if placement.starts_with("cloud: cloud first") { None } else { args["model"].as_str().map(String::from) }, created_by: if cloud && profile_is_read_only { "cloud-review".into() } else { "coordinator".into() }, issue, visual: args["visual"].as_bool().unwrap_or(false), cloud, device: args["device"].as_str().filter(|_| !cloud || requested == Some(true)).map(|d| if d == "this" || d == "here" { String::new() } else { d.to_string() }), start_from },
                     options,
                 )
-                .await
+                .await;
+                // Also for one that stays behind although its launch failed: it may have gone out.
+                if let (Some(why), Err(_)) = (&hold, &started) {
+                    let title = args["title"].as_str().unwrap_or_default();
+                    for left in st.store.threads(Some(&g.project_id))?.iter().filter(|t| t.title == title && !before.contains(&t.id)) {
+                        projects::auto_publish::set_aside(st, &left.id, why)?;
+                    }
+                }
+                let t = started
                 // A failed launch only concerns this one worker: say so, so the coordinator
                 // keeps starting the rest instead of stopping the whole rollout.
                 .map_err(|e| {
@@ -618,15 +626,15 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             Ok(serde_json::to_string_pretty(&projects::throughput::summary(st, minutes)?)?)
         }
         "list_workers" => {
-            let rows: Vec<Value> = st
-                .store
-                .threads(Some(&g.project_id))?
+            let threads = st.store.threads(Some(&g.project_id))?;
+            let open = projects::auto_publish::open_now(st, &g.project_id, &threads).await;
+            let rows: Vec<Value> = threads
                 .into_iter()
                 .filter(|t| t.kind == "worker")
                 .map(|t| {
                     let d = projects::delivery_of(&t);
                     let session = (projects::claude_cloud::applies(&t) && t.status == "cloud_pending").then(|| projects::web_watch::summary(&st.store, &t).ok()).flatten();
-                    with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url, "web_session": session, "publication": projects::auto_publish::state(st, &t),
+                    with_cloud_progress(&t, json!({"id": t.id, "number": t.number, "title": t.title, "status": t.status, "backend": t.backend, "cloud": t.cloud, "cloud_monitor": t.cloud_monitor, "device": if t.cloud { "cloud" } else { t.worktree_path.as_deref().and_then(crate::devices::split).map(|(d, _)| d).unwrap_or("this") }, "last_activity": t.last_activity, "cloud_task": if t.cloud { t.session_id.clone() } else { None }, "branch": t.branch, "issue": t.issue, "pr_url": t.pr_url, "web_session": session, "publication": projects::auto_publish::state(st, &t, &open),
                         "delivery": d.as_ref().map(|d| json!({"uncommitted": d.uncommitted, "commits": d.commits, "unpushed": d.unpushed, "pushed": d.pushed, "summary": d.summary()}))}))
                 })
                 .collect();
@@ -826,14 +834,19 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         "mark_worker_done" => {
             let t = worker_of(st, g, s(args, "id")?)?;
             let reason = s(args, "reason")?.trim().chars().take(300).collect::<String>();
-            // Also for one that is done already.
-            let not_needed = || match args["not_needed"].as_bool() {
-                Some(true) => projects::auto_publish::set_aside(st, &t.id, &reason),
-                _ => Ok(()),
+            let not_needed = args["not_needed"].as_bool().unwrap_or(false);
+            // A failure here is only that GitHub couldn't be asked: the hold itself is kept.
+            let aside = || async {
+                if !not_needed {
+                    return String::new();
+                }
+                match projects::auto_publish::hold(st, &t, &reason).await {
+                    Ok(text) => format!(" {text}"),
+                    Err(e) => format!(" {e:#}"),
+                }
             };
             if t.status == "done" {
-                not_needed()?;
-                return Ok(format!("Thread {} ({}) is already done.", t.number, t.title));
+                return Ok(format!("Thread {} ({}) is already done.{}", t.number, t.title, aside().await));
             }
             if matches!(t.status.as_str(), "queued" | "starting") {
                 bail!("Not marked done: thread {} ({}) is {}. A queued worker can be taken back with remove_unstarted_worker", t.number, t.title, t.status);
@@ -855,11 +868,11 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     bail!("Not marked done: thread {} depends on thread {} ({}), and no review passed its newest commit and messages. It would start on unreviewed work. Pass force if that is right", waiting.join(", "), t.number, t.title);
                 }
             }
-            not_needed()?;
+            let aside = aside().await;
             projects::mark_done(st, &sink, &t.id).await?;
             projects::note(st, &sink, &t.id, &format!("The coordinator marked this done: {reason}"));
             projects::web_watch::dismiss(st, &t).await;
-            Ok(format!("Marked thread {} ({}) done. Its files and slot are free, and its branch stays on GitHub.", t.number, t.title))
+            Ok(format!("Marked thread {} ({}) done. Its files and slot are free, and its branch stays on GitHub.{aside}", t.number, t.title))
         }
         "remove_unstarted_worker" => {
             let t = worker_of(st, g, s(args, "id")?)?;

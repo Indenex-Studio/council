@@ -1972,13 +1972,13 @@ async fn reviewed_work_gets_its_pull_request_without_a_question() {
     assert!(cleared(root) && root.join("readied").exists());
     assert_eq!(label_writes(root), [format!("POST {first}")]);
     assert!(st.store.open_decisions().unwrap().is_empty(), "nobody is asked anything");
-    let facts = auto_publish::state(&st, &now);
-    assert_eq!((facts["latest_review"]["passed"].as_bool(), facts["cleared_by_council"].as_bool()), (Some(true), Some(true)));
+    let facts = publication_facts(&st, &now).await;
+    assert_eq!((facts["latest_review"]["passed"].as_bool(), facts["github_now"].as_str()), (Some(true), Some("open, labelled `cleared`")));
 }
 
 #[tokio::test]
 async fn work_without_leave_or_evidence_gets_no_pull_request() {
-    for case in ["ask first", "handoffs off", "github off", "failed review", "new commit", "unsaved work", "asked for more", "visual", "archived", "read only", "at work", "older", "other pull request"] {
+    for case in ["ask first", "handoffs off", "github off", "failed review", "new commit", "unsaved work", "asked for more", "visual", "archived", "read only", "at work", "older", "replaced", "other pull request"] {
         let (d, st, sink, t, sha) = unpublished(case == "older").await;
         let root = d.path();
         let set = |sql: &str| { st.store.conn().execute(sql, [&t.id]).unwrap(); };
@@ -1995,6 +1995,10 @@ async fn work_without_leave_or_evidence_gets_no_pull_request() {
             "archived" => { crate::orchestration::archive::archive(&st.store.conn(), &t.project_id, &[t.id.clone()], "old", crate::store::now_ms()).unwrap(); }
             "read only" => set("UPDATE threads SET profile='read_only' WHERE id=?1"),
             "at work" => set("UPDATE threads SET status='working' WHERE id=?1"),
+            "replaced" => {
+                st.store.create_thread(&t.project_id, &format!("Work again (replaces T{})", t.number), "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+                told = Some("replaces or continues it");
+            }
             "older" => told = Some("Call open_pr for it now, without asking the user"),
             _ => { fs::write(root.join("other-pr"), "").unwrap(); told = Some("already has a pull request that Council didn't open") }
         }
@@ -2075,7 +2079,7 @@ async fn two_publications_at_once_open_one_pull_request() {
         publish_reviewed(&st, &sink, &t, &approved, "Work", false, None),
     );
     let refused = [a, b].into_iter().filter_map(|r| r.err()).map(|e| e.to_string()).collect::<Vec<_>>();
-    assert!(refused.len() == 1 && (refused[0].contains("right now") || refused[0].contains("just opened")), "{refused:?}");
+    assert!(refused.len() == 1 && (refused[0].contains("right now") || refused[0].contains("just been opened")), "{refused:?}");
     assert!(creates(d.path()) == 1 && cleared(d.path()));
     let now = st.store.thread(&t.id).unwrap();
     assert!(review_gate(&st, &now).await.is_ok());
@@ -2122,4 +2126,69 @@ fn the_coordinator_is_told_never_to_ask_about_pull_requests() {
         assert!(prompt.contains(text) && !prompt.contains("{publishing}") && !prompt.contains("publication is authorized"));
         assert!(prompt.contains("never suggest that the user add `cleared`"));
     }
+}
+
+async fn publication_facts(st: &Arc<AppState>, t: &Thread) -> serde_json::Value {
+    let rows: serde_json::Value = serde_json::from_str(&as_coordinator(st, t, "list_workers", json!({})).await.unwrap()).unwrap();
+    rows.as_array().unwrap().iter().find(|r| r["id"] == t.id.as_str()).unwrap()["publication"].clone()
+}
+
+/// Somebody takes the label off to hold the pull request: nothing puts it back until it is let go,
+/// and the coordinator sees it as it is.
+#[tokio::test]
+async fn a_label_taken_off_by_somebody_stays_off_until_it_is_let_go() {
+    let (d, st, sink, t, sha) = unpublished(false).await;
+    let root = d.path();
+    sweep(&st, &sink).await;
+    fs::remove_file(root.join("labels")).unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    // Also when it passes review once more.
+    verdict(&st, &t, &sha, true);
+    sweep(&st, &sink).await;
+    clear_sweep::run(&st, &sink).await;
+    assert!(publication::clear_reviewed(&st, &sink, &t).await.unwrap().contains("Somebody took `cleared` off"));
+    let said = as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await.unwrap();
+    assert!(said.contains("Somebody took `cleared` off") && !cleared(root), "{said}");
+    assert!(publication_facts(&st, &t).await["github_now"].as_str().unwrap().contains("somebody took it off"));
+    as_coordinator(&st, &t, "hold_pr", json!({"id":t.id,"hold":false})).await.unwrap();
+    clear_sweep::run(&st, &sink).await;
+    assert!(cleared(root));
+    fs::write(root.join("merged"), "").unwrap();
+    assert!(publication_facts(&st, &t).await["github_now"].as_str().unwrap().contains("not open"));
+}
+
+/// Called not needed once it could already merge: GitHub must not merge it any more.
+#[tokio::test]
+async fn open_work_that_is_not_needed_loses_its_label() {
+    for away in [false, true] {
+        let (d, st, sink, t, _) = unpublished(false).await;
+        sweep(&st, &sink).await;
+        assert!(cleared(d.path()));
+        if away { fs::write(d.path().join("fail-views"), "1").unwrap() }
+        let said = as_coordinator(&st, &t, "mark_worker_done", json!({"id":t.id,"reason":"T9 covers it","not_needed":true})).await.unwrap();
+        assert!(said.contains(if away { "couldn't confirm" } else { "Took `cleared` off" }), "{said}");
+        assert_eq!(cleared(d.path()), away);
+        assert!(auto_publish::held(&st, &t.id).is_some());
+    }
+}
+
+/// A message goes out to the worker while Council opens its pull request: it isn't cleared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_during_publishing_keeps_the_label_off() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, st, sink, t, _) = unpublished(false).await;
+    let root = d.path();
+    let real = st.settings().gh_path.clone();
+    let wrap = root.join("gh-slow");
+    fs::write(&wrap, format!("#!/bin/sh\ncase \"$1 $2\" in 'pr create') touch {0}/creating; sleep 1;; esac\nexec \"{real}\" \"$@\"\n", root.display())).unwrap();
+    fs::set_permissions(&wrap, fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = wrap.display().to_string();
+    let write = async {
+        while !root.join("creating").exists() { tokio::time::sleep(Duration::from_millis(10)).await }
+        st.store.add_item(&t.id, "user", "You", "Fix the jump first", None, None, None).unwrap();
+    };
+    tokio::join!(sweep(&st, &sink), write);
+    clear_sweep::run(&st, &sink).await;
+    assert!(!cleared(root) && creates(root) == 1);
+    assert_eq!(st.store.items(&t.id, None).unwrap().iter().rev().find(|i| i.kind == "review").unwrap().status.as_deref(), Some("passed"));
 }

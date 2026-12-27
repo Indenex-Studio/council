@@ -1563,7 +1563,8 @@ async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Re
         return Ok(());
     }
     let done = history(st, &t.id)?;
-    let reviewed = done.iter().any(|c| c.sha == head && c.action.starts_with("review:"))
+    // Council said that it can't start one, or that this commit needs a decision. Not over and over.
+    let reviewed = done.iter().any(|c| c.sha == head && (c.action.starts_with("review:") || c.action == "escalate"))
         || verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.sha == head) || is_blocked(st, &t.id, &r.id);
     let given_up_on = done.iter().any(|c| c.sha == head && c.action == lost_step(&r.id));
     if reviewed || over(st, &t, &head)? || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
