@@ -24,7 +24,8 @@ scripts/install.sh
 
 It puts the latest release at `~/.local/share/council/app/council` and adds Council to your app menu (it
 starts inside that distrobox, using its WebKit). From
-then on Council updates itself.
+then on Council updates itself. The script checks the release's signature first, which needs `openssl`.
+How the menu entry is kept up to date: [docs/startup-packaging.md](docs/startup-packaging.md).
 
 To publish a new version (maintainers): merge the version bump, then `scripts/release.sh 0.2.0`
 (see [docs/proof.md](docs/proof.md#releases)). GitHub Actions builds, signs and

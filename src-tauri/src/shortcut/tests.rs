@@ -1,0 +1,294 @@
+//! Everything here happens in temporary folders, with stand-in scripts. No container is touched.
+
+use super::*;
+
+const FAKE: Scripts = Scripts { launcher: b"#!/usr/bin/env python3\n# stand-in launcher\n", dialog: b"#!/usr/bin/env python3\n# stand-in dialog\n" };
+const NEWER: Scripts = Scripts { launcher: b"#!/usr/bin/env python3\n# newer launcher\n", dialog: b"#!/usr/bin/env python3\n# newer dialog\n" };
+
+struct Home {
+    at: Places,
+    _dir: tempfile::TempDir,
+}
+
+/// An installed Council in a home folder with this name, on a host that has Python.
+fn home(name: &str) -> Home {
+    let dir = tempfile::tempdir().unwrap();
+    let share = dir.path().join(name).join(".local/share");
+    let app = share.join("council/app/council");
+    fs::create_dir_all(app.parent().unwrap()).unwrap();
+    fs::create_dir_all(share.join("applications")).unwrap();
+    fs::write(&app, "app").unwrap();
+    let host = dir.path().join("host");
+    fs::create_dir_all(host.join("usr/bin")).unwrap();
+    std::os::unix::fs::symlink("/nowhere/python3.14", host.join(PYTHON)).unwrap();
+    Home { at: Places { apps: vec![app], entry: share.join("applications/council.desktop"), host }, _dir: dir }
+}
+
+impl Home {
+    fn app(&self) -> &Path {
+        &self.at.apps[0]
+    }
+    fn entry(&self) -> String {
+        fs::read_to_string(&self.at.entry).unwrap()
+    }
+    fn set(&self, entry: &str) {
+        fs::write(&self.at.entry, entry).unwrap();
+    }
+    fn script(&self, name: &str) -> PathBuf {
+        self.app().with_file_name(name)
+    }
+    /// What an update does the first time the new version opens.
+    fn refresh(&self) -> Done {
+        refresh_at(&self.at, Some(FAKE)).unwrap()
+    }
+    fn leftovers(&self) -> usize {
+        [self.app(), &self.at.entry].iter().flat_map(|p| fs::read_dir(p.parent().unwrap()).unwrap())
+            .filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp")).count()
+    }
+}
+
+/// The text that scripts/install.sh wrote in every version from v0.1.3 to v0.1.69.
+fn v0_1_69(bx: &str, app: &Path) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Council\nComment=Claude and ChatGPT together, locally\n\
+         Exec=distrobox enter {bx} -- {}\nIcon=council\nTerminal=false\nCategories=Utility;Development;\nStartupWMClass=council\n",
+        app.display()
+    )
+}
+
+#[test]
+fn an_update_moves_the_old_entry_to_the_launcher() {
+    let h = home("user");
+    h.set(&v0_1_69("claude", h.app()));
+    assert_eq!(h.refresh(), Done::Written);
+    let (app, dir) = (h.app().display(), h.app().parent().unwrap().display());
+    assert_eq!(
+        h.entry(),
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Council\nComment=Claude and ChatGPT together, locally\n\
+             Exec=/usr/bin/python3 {dir}/council-launcher.py --box claude --app {app}\nIcon=council\nTerminal=false\n\
+             Categories=Utility;Development;\nStartupWMClass=council\nActions=direct;\n\n\
+             [Desktop Action direct]\nName=Open without startup checks\nExec=distrobox enter claude -- {app}\n"
+        )
+    );
+    assert_eq!(fs::read(h.script(LAUNCHER)).unwrap(), FAKE.launcher);
+    assert_eq!(fs::read(h.script(DIALOG)).unwrap(), FAKE.dialog);
+    for f in [LAUNCHER, DIALOG] {
+        assert_eq!(fs::metadata(h.script(f)).unwrap().mode() & 0o777, 0o755);
+    }
+    assert_eq!(fs::read(h.app()).unwrap(), b"app");
+    assert_eq!(h.leftovers(), 0);
+
+    // The next start changes nothing, not even the file's identity.
+    let before = fs::metadata(&h.at.entry).unwrap().ino();
+    assert_eq!(h.refresh(), Done::Unchanged);
+    assert_eq!(fs::metadata(&h.at.entry).unwrap().ino(), before);
+
+    // An older install.sh writes its entry again: the next start of this version moves it again.
+    h.set(&v0_1_69("claude", h.app()));
+    assert_eq!(h.refresh(), Done::Written);
+    // A later version brings its own scripts.
+    assert_eq!(refresh_at(&h.at, Some(NEWER)).unwrap(), Done::Unchanged);
+    assert_eq!(fs::read(h.script(LAUNCHER)).unwrap(), NEWER.launcher);
+    assert_eq!(fs::read(h.script(DIALOG)).unwrap(), NEWER.dialog);
+}
+
+#[test]
+fn without_the_scripts_an_update_changes_nothing() {
+    let h = home("user");
+    let old = v0_1_69("claude", h.app());
+    h.set(&old);
+    assert_eq!(refresh_at(&h.at, None).unwrap(), Done::Unchanged);
+    assert_eq!(h.entry(), old);
+    assert!(!h.script(LAUNCHER).exists());
+    // And a new install gets the entry that v0.1.69 wrote.
+    fs::remove_file(&h.at.entry).unwrap();
+    assert_eq!(install_at(&h.at, None, "claude").unwrap(), Done::Written);
+    assert_eq!(h.entry(), old);
+}
+
+#[test]
+fn an_update_leaves_every_other_entry_alone() {
+    let h = home("user");
+    let old = v0_1_69("claude", h.app());
+    let others = [
+        old.replace("Name=Council", "Name=My Council"),
+        old.replace("Exec=", "Exec=env GDK_BACKEND=x11 "),
+        format!("{old}Keywords=ai;\n"),
+        old.trim_end().to_string(),
+        old.replace("council/app/council", "other/app/council"),
+        v0_1_69("claude; true", h.app()),
+        v0_1_69("--root", h.app()),
+        "[Desktop Entry]\nType=Application\nName=Firefox\nExec=firefox\n".into(),
+        String::new(),
+        page(h.app().to_str().unwrap(), ""), // scripts/setup-device.sh
+    ];
+    for text in others {
+        h.set(&text);
+        assert_eq!(h.refresh(), Done::Unchanged, "{text}");
+        assert_eq!(h.entry(), text);
+    }
+    assert!(!h.script(LAUNCHER).exists());
+    // Removed from the menu: it stays removed.
+    fs::remove_file(&h.at.entry).unwrap();
+    assert_eq!(h.refresh(), Done::Unchanged);
+    assert!(!h.at.entry.exists());
+}
+
+#[test]
+fn a_linked_or_locked_entry_stays() {
+    let h = home("user");
+    let old = v0_1_69("claude", h.app());
+    let kept = h.app().with_file_name("dotfiles.desktop");
+    fs::write(&kept, &old).unwrap();
+    std::os::unix::fs::symlink(&kept, &h.at.entry).unwrap();
+    assert_eq!(h.refresh(), Done::Unchanged);
+    assert!(matches!(install_at(&h.at, Some(FAKE), "claude").unwrap(), Done::Kept(_)));
+    assert!(fs::symlink_metadata(&h.at.entry).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&kept).unwrap(), old);
+
+    fs::remove_file(&h.at.entry).unwrap();
+    h.set(&old);
+    fs::set_permissions(&h.at.entry, fs::Permissions::from_mode(0o444)).unwrap();
+    assert_eq!(h.refresh(), Done::Unchanged);
+    assert_eq!(h.entry(), old);
+}
+
+#[test]
+fn a_changed_entry_that_uses_the_launcher_gets_new_scripts() {
+    let h = home("user");
+    h.set(&v0_1_69("claude", h.app()));
+    h.refresh();
+    let mine = h.entry() + "X-Mine=1\n";
+    h.set(&mine);
+    assert_eq!(refresh_at(&h.at, Some(NEWER)).unwrap(), Done::Unchanged);
+    assert_eq!(h.entry(), mine);
+    assert_eq!(fs::read(h.script(LAUNCHER)).unwrap(), NEWER.launcher);
+}
+
+#[test]
+fn nothing_moves_without_python_on_the_host() {
+    let h = home("user");
+    fs::remove_file(h.at.host.join(PYTHON)).unwrap();
+    let old = v0_1_69("claude", h.app());
+    h.set(&old);
+    assert_eq!(h.refresh(), Done::Unchanged);
+    assert_eq!(install_at(&h.at, Some(FAKE), "claude").unwrap(), Done::Unchanged);
+    assert_eq!(h.entry(), old);
+    assert!(!h.script(LAUNCHER).exists());
+}
+
+#[test]
+fn a_failure_keeps_the_entry_that_works() {
+    let h = home("user");
+    let old = v0_1_69("claude", h.app());
+    h.set(&old);
+    // A folder where the launcher should go: the dialog is written, the launcher can't be.
+    fs::create_dir(h.script(LAUNCHER)).unwrap();
+    assert!(refresh_at(&h.at, Some(FAKE)).is_err());
+    assert_eq!(h.entry(), old);
+    assert_eq!(h.leftovers(), 0);
+    fs::remove_dir(h.script(LAUNCHER)).unwrap();
+
+    // Anyone could swap the launcher in a folder that everyone can write.
+    let dir = h.app().parent().unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o777)).unwrap();
+    fs::remove_file(h.script(DIALOG)).unwrap();
+    assert!(refresh_at(&h.at, Some(FAKE)).is_err());
+    assert_eq!(h.entry(), old);
+    assert!(!h.script(LAUNCHER).exists());
+}
+
+#[test]
+fn an_edit_made_meanwhile_wins() {
+    let h = home("user");
+    let old = v0_1_69("claude", h.app());
+    let mine = old.replace("Name=Council", "Name=Mine");
+    h.set(&mine);
+    let to = Starts::Launcher { bx: "claude".into() };
+    assert!(matches!(write_entry(&h.at, h.app(), &to, Some(&old)).unwrap(), Done::Kept(_)));
+    assert!(matches!(write_entry(&h.at, h.app(), &to, None).unwrap(), Done::Kept(_)));
+    assert_eq!(h.entry(), mine);
+}
+
+#[test]
+fn installing_writes_council_s_own_entry_and_keeps_yours() {
+    let h = home("user");
+    assert_eq!(install_at(&h.at, Some(FAKE), "claude").unwrap(), Done::Written);
+    let first = h.entry();
+    assert!(first.contains(" --box claude --app "));
+    assert_eq!(fs::metadata(&h.at.entry).unwrap().mode() & 0o777, 0o644);
+    assert_eq!(install_at(&h.at, Some(FAKE), "claude").unwrap(), Done::Unchanged);
+    // From another box, and over an entry from scripts/setup-device.sh.
+    assert_eq!(install_at(&h.at, Some(FAKE), "dev.box-2").unwrap(), Done::Written);
+    assert_eq!(h.entry(), first.replace("claude ", "dev.box-2 "));
+    h.set(&page(h.app().to_str().unwrap(), ""));
+    assert_eq!(install_at(&h.at, Some(FAKE), "claude").unwrap(), Done::Written);
+    assert_eq!(h.entry(), first);
+
+    let mine = first.replace("Name=Council", "Name=Mine");
+    h.set(&mine);
+    assert!(matches!(install_at(&h.at, Some(FAKE), "claude").unwrap(), Done::Kept(_)));
+    assert_eq!(h.entry(), mine);
+    for bad in ["", "-r", "a b", "a;b", "a/b", "$(id)", "a\nb"] {
+        assert!(install_at(&h.at, Some(FAKE), bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn odd_paths_are_quoted_for_the_menu() {
+    assert_eq!(exec_arg("/home/a-b_c/x.y").unwrap(), "/home/a-b_c/x.y");
+    // The same text as in scripts/proof_tests/test_install.py.
+    assert_eq!(exec_arg(r#"/h/a b"c$d`e\f%g'é"#).unwrap(), r#""/h/a b\\"c\\$d\\`e\\\\f%%g'é""#);
+    for bad in ["", "a\nb", "a\tb"] {
+        assert!(exec_arg(bad).is_err());
+    }
+    let h = home("Al's 100% $HOME (new)");
+    h.set(&v0_1_69("claude", h.app())); // which never started: the path had no quotes
+    assert_eq!(h.refresh(), Done::Written);
+    assert!(h.entry().contains(r#"--app "/"#) && h.entry().contains(r"Al's 100%% \\$HOME (new)/.local"));
+    assert_eq!(h.refresh(), Done::Unchanged);
+}
+
+/// `/home` is a link to `/var/home` on Bazzite: the entry may hold either path, and keeps it.
+#[test]
+fn the_other_spelling_of_the_home_folder_is_known() {
+    let mut h = home("user");
+    let other = PathBuf::from("/var/home/user/.local/share/council/app/council");
+    h.at.apps.insert(0, other);
+    let real = h.at.apps[1].clone();
+    h.set(&v0_1_69("claude", &real));
+    assert_eq!(h.refresh(), Done::Written);
+    assert_eq!(h.entry(), render(&real, &Starts::Launcher { bx: "claude".into() }).unwrap());
+}
+
+/// Once the real scripts are built in they must be programs, not stand-ins or empty files.
+#[test]
+fn built_in_scripts_are_programs() {
+    if let Some(s) = SCRIPTS {
+        for (name, content) in [(LAUNCHER, s.launcher), (DIALOG, s.dialog)] {
+            assert!(content.starts_with(b"#!") && content.len() > 500, "{name}");
+        }
+    }
+}
+
+/// What the launcher can go by to see that Council came up: the lock that every version since v0.1.60
+/// holds on its database for as long as it runs (docs/startup-packaging.md).
+#[test]
+fn the_database_lock_tells_a_launcher_that_council_is_open() {
+    const PROBE: &str = "import fcntl, os, struct, sys\n\
+        with open(sys.argv[1], 'rb') as db:\n\
+        \x20   ask = struct.pack('hhqqi', fcntl.F_WRLCK, os.SEEK_SET, 0x40000000, 512, 0)\n\
+        \x20   print(struct.unpack('hhqqi', fcntl.fcntl(db, fcntl.F_GETLK, ask))[0] != fcntl.F_UNLCK)\n";
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("council.db");
+    let open = || {
+        let out = std::process::Command::new("python3").args(["-c", PROBE]).arg(&db).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim() == "True"
+    };
+    let store = crate::store::Store::open_locked(&db, std::time::Duration::ZERO).unwrap();
+    assert!(open());
+    drop(store);
+    assert!(!open());
+}

@@ -10,5 +10,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("node") {
         std::process::exit(council_lib::node::run());
     }
+    // `council shortcut` writes the app-menu entry for scripts/install.sh.
+    if std::env::args().nth(1).as_deref() == Some("shortcut") {
+        std::process::exit(council_lib::shortcut::command(&std::env::args().skip(2).collect::<Vec<_>>()));
+    }
     council_lib::run()
 }
