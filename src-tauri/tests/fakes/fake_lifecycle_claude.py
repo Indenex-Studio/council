@@ -19,6 +19,8 @@ Failure modes, chosen by a marker in the implementer's first prompt (its task):
   answer. It writes the answer to CONTROL_DIR/approval.PID and commits only when allowed.
 * `[limit]`: the first turn in this worktree writes partial work and hits the account's weekly
   usage limit, which resets at the unix time in CONTROL_DIR/reset. Later turns finish normally.
+* CONTROL_DIR/offline exists: every turn, a reviewer's too, writes partial work and ends on a lost
+  connection, and the process lives on, as the real CLI does. Told to continue, it does that turn.
 * `[hang]`: the turn makes no progress until CONTROL_DIR/unhang exists (a stalled worker).
 
 Every process appends "PID CWD" to CONTROL_DIR/launches.log when it starts.
@@ -76,6 +78,13 @@ def ask_permission(command):
             return behavior == "allow"
 
 
+def lose_connection():
+    send(type="result", subtype="success", is_error=True, permission_denials=[],
+         result="API Error: No internet route \u2014 check your connection or VPN (EHOSTUNREACH)")
+
+
+offline = os.path.join(control, "offline")
+cut_off = None
 turn = 0
 while True:
     line = sys.stdin.readline()
@@ -91,9 +100,19 @@ while True:
     text = content if isinstance(content, str) else " ".join(
         c.get("text", "") for c in content if isinstance(c, dict))
     turn += 1
+    if cut_off and "A lost connection cut off your last turn" in text:
+        text = cut_off
+    cut_off = None
     send(type="system", subtype="init", session_id=f"lifecycle-{os.getpid()}", model="fake")
     crashed = os.path.join(control, "crashed." + os.getcwd().replace(os.sep, "_"))
     crashy = os.path.join(control, "crashy." + os.getcwd().replace(os.sep, "_"))
+    if os.path.exists(offline):
+        cut_off = text
+        if "Independently review" not in text:
+            with open("work.txt", "a") as f:
+                f.write("partial\n")
+        lose_connection()
+        continue
     if "Independently review" in text:
         # Written whole, then renamed: the test must never read half a task.
         partial = os.path.join(control, f"partial.{os.getpid()}")
@@ -105,7 +124,14 @@ while True:
         while not os.path.exists(release):
             if os.path.exists(crash):
                 os._exit(3)
+            if os.path.exists(offline):
+                cut_off = text
+                os.remove(os.path.join(control, f"ready.{os.getpid()}"))
+                break
             time.sleep(0.02)
+        if cut_off:
+            lose_connection()
+            continue
         result = "Verdict recorded."
     elif "[crash-always]" in text or os.path.exists(crashy):
         open(crashy, "w").close()

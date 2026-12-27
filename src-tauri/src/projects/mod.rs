@@ -23,6 +23,7 @@ pub mod overtaken;
 pub mod placement;
 pub(crate) mod workspace;
 pub mod heartbeat;
+pub mod net;
 pub mod instructions;
 pub(crate) mod queue;
 pub(crate) mod recovery;
