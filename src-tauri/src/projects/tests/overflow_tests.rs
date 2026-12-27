@@ -6,7 +6,7 @@ use std::fs;
 
 /// One local slot, already taken, and a project on (fake) GitHub whose Codex cloud launches are
 /// recorded in `launches`.
-fn overflow_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Project) {
+pub(super) fn overflow_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Project) {
     let (d, mut st, sink, p) = web_fixture();
     Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
     let mut config = project_input(&p);
@@ -36,7 +36,7 @@ async fn queued_local(st: &Arc<AppState>, sink: &Sink, p: &Project, title: &str,
     t
 }
 
-fn launches(d: &tempfile::TempDir) -> usize {
+pub(super) fn launches(d: &tempfile::TempDir) -> usize {
     fs::read_to_string(d.path().join("launches")).map(|s| s.lines().count()).unwrap_or(0)
 }
 

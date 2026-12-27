@@ -26,7 +26,7 @@
     reviewer_account_id: start?.reviewer_account_id ?? null,
     both_reply: start?.both_reply ?? false,
     board: start?.board ?? "",
-    worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: true, cloud_default: true, claude_cloud_default: false, codex_cloud_env: "", knowledge_paths: [] }),
+    worker_tools: structuredClone($state.snapshot(start?.worker_tools) ?? { mcp_off: [], account_connectors: false, codex_browser: true, codex_computer_use: false, coordinator_approves: false, repo_settings: true, cloud_default: true, claude_cloud_default: false, codex_cloud_env: "", knowledge_paths: [], player_reports: { enabled: false, title_prefix: "", label: "", at_once: 2, per_day: 10, merge_without_asking: false } }),
   });
   // The project as saved now (the list in memory may be older), before the user edits anything.
   let edited = false;
@@ -172,6 +172,18 @@
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.repo_settings} /> <span>Claude uses the repo's CLAUDE.md, skills and .claude settings <span class="small muted block">For the coordinator and Claude workers. Includes the repo's .claude/settings.json (its hooks and permissions), never your personal ~/.claude settings. Codex always reads AGENTS.md.</span></span></label>
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.coordinator_approves} /> <span>Let the coordinator approve workers' routine commands <span class="small muted block">Builds, tests, git commits, your tools. Anything that pushes, deletes, uses the network or needs sudo still asks you, and you can always answer first.</span></span></label>
     </div>
+    <span>Player reports<span class="small muted block">Problems that players or users report as GitHub issues.</span></span>
+    <div class="accts">
+      <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.player_reports.enabled} /> <span>Start work on new reports automatically <span class="small muted block">Council checks for new reports every minute, the coordinator sorts them, and each real bug gets one cloud worker, crashes and lost progress first. Reports filed before you turn this on stay as they are. Needs the GitHub repo above, GitHub features and a coordinator.</span></span></label>
+      {#if f.worker_tools.player_reports.enabled}
+        <label class="check"><span class="lbl">Title starts with</span><input type="text" class="narrow" bind:value={f.worker_tools.player_reports.title_prefix} placeholder="e.g. F8:" /></label>
+        <label class="check"><span class="lbl">Label</span><input type="text" class="narrow" bind:value={f.worker_tools.player_reports.label} placeholder="e.g. player-report" /></label>
+        <span class="small muted">How Council recognises a report. Fill in at least one; with both, a report needs both.</span>
+        <label class="check"><span class="lbl">Workers at once</span><input type="number" min="1" max="10" class="num" bind:value={f.worker_tools.player_reports.at_once} /></label>
+        <label class="check"><span class="lbl">Started per day, at most</span><input type="number" min="1" max="100" class="num" bind:value={f.worker_tools.player_reports.per_day} /></label>
+        <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.player_reports.merge_without_asking} /> <span>Let reviewed fixes merge without asking me <span class="small muted block">Off: once a fix passed review, a card asks you before Council clears it for merging.</span></span></label>
+      {/if}
+    </div>
     <label for="pc">Coordinator<span class="small muted block">Answers in the project chat and runs the workers.</span></label>
     <select id="pc" bind:value={f.coordinator_account_id} class="narrow2">
       <option value={null}>Pick later</option>
@@ -212,6 +224,7 @@
   .narrow2 { max-width: 280px; }
   .accts { display: flex; flex-direction: column; gap: 4px; padding-top: 4px; }
   .check { display: flex; gap: 8px; align-items: center; }
+  .num { width: 70px; }
   .actions { margin-top: 20px; }
   .brow { display: block; text-align: left; }
   .ok-text { color: var(--ok); margin-top: 4px; }

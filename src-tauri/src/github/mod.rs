@@ -208,6 +208,26 @@ pub async fn issue(st: &AppState, repo: &str, number: i64) -> Result<Issue> {
     Ok(parse_issue(&v))
 }
 
+/// The newest open issues, newest first, with a label if one is given. Without their text.
+pub(crate) async fn newest_issues(st: &AppState, repo: &str, label: &str, limit: usize) -> Result<Vec<Issue>> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let mut args = a(&["issue", "list", "--repo", repo, "--state", "open", "--limit", &limit.to_string(), "--json", "number,title,state,url,labels"]);
+    if !label.is_empty() {
+        args.extend(["--label".into(), label.into()]);
+    }
+    let v: Value = serde_json::from_str(&gh(st, &args).await?)?;
+    Ok(v.as_array().context("Unexpected list of issues")?.iter().map(parse_issue).collect())
+}
+
+/// The highest issue number so far, open or closed. 0 in a repository without issues.
+pub(crate) async fn newest_issue(st: &AppState, repo: &str) -> Result<i64> {
+    enabled(st)?;
+    check_repo(repo)?;
+    let v: Value = serde_json::from_str(&gh(st, &a(&["issue", "list", "--repo", repo, "--state", "all", "--limit", "1", "--json", "number"])).await?)?;
+    Ok(v.as_array().context("Unexpected list of issues")?.iter().filter_map(|i| i["number"].as_i64()).max().unwrap_or(0))
+}
+
 /// Make sure these labels exist in the repo (creating missing ones), so `--add-label` can't fail.
 async fn ensure_labels(st: &AppState, repo: &str, labels: &[String], publication: Option<(&publication::Destination, &str, &str)>, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> {
     let have: Value = serde_json::from_str(&gh(st, &a(&["label", "list", "--repo", repo, "--limit", "500", "--json", "name"])).await?)?;
