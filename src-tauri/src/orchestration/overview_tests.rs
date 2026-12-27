@@ -161,9 +161,56 @@ fn queued_workers_say_what_holds_them() {
     crate::orchestration::ipc::set_state(&f.st, json!({"scope":"project","project_id":f.project,"policy":{"max_parallel":0}})).unwrap();
     assert!(f.row().waiting.iter().any(|w| w.reason.starts_with("New work is paused")), "{:?}", f.row().waiting);
     crate::orchestration::ipc::set_state(&f.st, json!({"scope":"project","project_id":f.project,"policy":{"max_parallel":9}})).unwrap();
-    assert!(f.row().waiting.iter().any(|w| w.reason == format!("T{} is working on the same files (docs)", base.number)), "{:?}", f.row().waiting);
+    assert!(f.row().waiting.iter().any(|w| w.reason == format!("T{} has the same files reserved (docs)", base.number)), "{:?}", f.row().waiting);
     f.facts(&next.id, json!({}));
     assert!(f.row().waiting.iter().any(|w| w.reason.starts_with(&format!("It didn't say which files it changes, so it waits for T{}", base.number))), "{:?}", f.row().waiting);
+}
+
+#[test]
+fn a_web_session_that_finished_is_neither_running_nor_quiet() {
+    let f = fixture();
+    let t = f.worker("claude", "cloud_pending", true);
+    crate::projects::autopilot::init(&f.st.store.conn()).unwrap();
+    let now = now_ms();
+    f.st.store.conn().execute("UPDATE threads SET started_at=? WHERE id=?", rusqlite::params![now - HOUR, t.id]).unwrap();
+    f.st.store.conn().execute(
+        "INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed,detail)
+         VALUES(?1,'','read',?2,1,'abc'),(?1,'abc','seen',?2,1,NULL),(?1,'abc','marked',?2,1,'0')",
+        rusqlite::params![t.id, now],
+    ).unwrap();
+    assert!(crate::projects::web_turns::finished(&f.st.store, &f.st.store.thread(&t.id).unwrap()).unwrap());
+    let row = f.row();
+    assert_eq!((row.cloud, row.quiet), (0, 0));
+}
+
+#[test]
+fn a_silent_worker_that_holds_files_is_not_called_working() {
+    let f = fixture();
+    let owner = f.worker("claude", "cloud_pending", true);
+    f.facts(&owner.id, json!({"files":["docs"]}));
+    crate::projects::autopilot::init(&f.st.store.conn()).unwrap();
+    f.st.store.conn().execute("UPDATE threads SET started_at=? WHERE id=?", rusqlite::params![now_ms() - 20 * HOUR, owner.id]).unwrap();
+    f.st.store.conn().execute(
+        "INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?,'','read',?,1)",
+        rusqlite::params![owner.id, now_ms()],
+    ).unwrap();
+    let next = f.worker("claude", "queued", true);
+    f.facts(&next.id, json!({"files":["docs/a.md"]}));
+    let row = f.row();
+    assert_eq!(row.quiet, 1);
+    assert_eq!(row.waiting[0].reason, format!("T{} went silent and still holds the same files (docs), for up to a day after its last sign", owner.number));
+}
+
+#[test]
+fn an_account_that_the_queue_holds_is_shown_at_its_limit() {
+    let f = fixture();
+    let now = now_ms();
+    f.usage(&f.claude, json!({"provider":"claude","observed_at_ms":now - 60_000,"weekly_remaining_pct":0.,"weekly_reset_at_ms":now + 40 * HOUR}));
+    f.usage(&f.claude, json!({"provider":"claude","observed_at_ms":now - 1_000,"weekly_remaining_pct":55.}));
+    f.worker("claude", "queued", true);
+    let o = read(&f.st).unwrap();
+    assert!(o.projects[1].waiting[0].reason.starts_with("Its account is at a usage limit"), "{:?}", o.projects[1].waiting);
+    assert!(o.accounts[1].limited);
 }
 
 #[test]

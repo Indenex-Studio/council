@@ -12,7 +12,7 @@ export function mockOverview(now: number): Overview {
         waiting: [
           { reason: "The project is at its limit of 6 parallel workers", workers: [{ id: "t448", number: 448 }, { id: "t449", number: 449 }] },
           { reason: "Waiting for T441 to finish", workers: [{ id: "t450", number: 450 }] },
-          { reason: "T438 is working on the same files (src/Combat)", workers: [{ id: "t451", number: 451 }] },
+          { reason: "T438 has the same files reserved (src/Combat)", workers: [{ id: "t451", number: 451 }] },
         ],
       },
     ],

@@ -3,7 +3,8 @@
 //! The Orchestration page shows one project's tasks. This shows what those projects share: worker
 //! slots, this computer, and the accounts. It is derived on read and never writes, wakes or starts
 //! anything, so it is safe to poll. Something Council can't measure is None, and the page says why.
-//! It names projects and accounts, so it stays on the desktop (see DESKTOP_ONLY).
+//! It names projects and accounts, so it stays on the desktop: the command
+//! refuses other windows, and DESKTOP_ONLY in scripts/gen-remote-dispatch.py keeps it off Council Remote.
 use crate::projects::{self, status::RUNNING, throughput};
 use crate::state::AppState;
 use crate::store::{now_ms, Thread};
@@ -129,7 +130,9 @@ fn now_of(st: &AppState, t: &Thread, now: i64) -> Now {
         // Council lost its view of this Codex task long ago.
         "starting" | "working" if projects::cloud_capacity::lost(&st.store, t, now).unwrap_or(false) => Now::Quiet,
         "starting" | "working" => Now::Running,
-        // A Claude web session keeps this status until it is marked done.
+        // A Claude web session keeps this status until it is marked done. One that said it finished
+        // waits for its review or for the user, like any other worker whose turn is over.
+        "cloud_pending" if projects::web_turns::finished(&st.store, t).unwrap_or(false) => Now::Over,
         "cloud_pending" if projects::autopilot::web_session_active(&st.store, t).unwrap_or(true) => Now::Running,
         "cloud_pending" => Now::Quiet,
         _ => Now::Over,
@@ -258,7 +261,8 @@ fn accounts(st: &AppState, workers: &[(&Thread, Now)]) -> Result<Vec<Account>> {
         let usage = super::open_windows(&st.store, &a).ok().flatten().unwrap_or(Value::Null);
         let used = |key: &str| usage[key].as_f64().map(|left| (100. - left).clamp(0., 100.));
         let time = |key: &str| usage[key].as_i64().filter(|t| *t > 0);
-        let limited = limit.is_some_and(|l| l.limited);
+        // The stored balance holds the account in the queue too (see `queue::waiting_for`).
+        let limited = limit.is_some_and(|l| l.limited) || super::has_exhausted_window(&st.store, &a.id).unwrap_or(false);
         out.push(Account {
             running,
             models: models.into_iter().map(|(name, (workers, confirmed))| Model { name, workers, confirmed }).collect(),
@@ -300,7 +304,7 @@ fn why_queued(st: &AppState, t: &Thread, numbers: &HashMap<&str, i64>) -> String
                 let ids: Vec<_> = r["blockers"].as_array().into_iter().flatten().map(|b| b["id"].clone()).collect();
                 format!("Waiting for the accepted result of {}", named(&ids, numbers))
             }
-            _ => "Ready. It starts when Council next goes through the queue".into(),
+            _ => "These checks found nothing that holds it, so it should start soon".into(),
         },
     }
 }
@@ -338,7 +342,9 @@ fn explain(block: &Value, numbers: &HashMap<&str, i64>) -> String {
             match block["path"].as_str() {
                 _ if capacity["undeclared"] == true => format!("It didn't say which files it changes, so it waits for {owner} and every other worker that is changing files"),
                 Some("." | "") | None => format!("{owner} has the whole repository reserved"),
-                Some(path) => format!("{owner} is working on the same files ({path})"),
+                // Silent cloud work keeps its files for a day (`dispatch::KEEP_FILES_MS`).
+                Some(path) if capacity["owner_state"] == "files_only" => format!("{owner} went silent and still holds the same files ({path}), for up to a day after its last sign"),
+                Some(path) => format!("{owner} has the same files reserved ({path})"),
             }
         }
         ("resource_limit", _) => format!("Another worker is using {}", block["resource"].as_str().unwrap_or("something it needs")),
