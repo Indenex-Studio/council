@@ -6,7 +6,8 @@
 //!
 //! * A new cloud task starts only while its account runs fewer than `cloud_task_limit` Codex
 //!   cloud tasks (Settings → Workers). A task whose stream was lost stops counting after 45 silent
-//!   minutes, because nothing would ever report its end. The rest wait in the queue, as local work does for a slot.
+//!   minutes, because nothing would ever report its end. A restart only stops Council's own monitors,
+//!   so it is such a loss too, and frees nothing at once. The rest wait in the queue, as local work does for a slot.
 //! * A launch that Codex refused outright (no output on stdout and an explicit concurrency or
 //!   rate-limit error, so nothing was created) puts its account in a cooldown that doubles with
 //!   each further refusal (1, 2, 4 … 30 min). New launches on that account wait until it ends.
@@ -64,20 +65,45 @@ pub fn backoff(strikes: u32) -> i64 {
 
 /// Codex cloud tasks on this account that are starting or running now. Idle tasks have finished
 /// their turn in Codex, and queued ones haven't started. A task whose stream was lost counts only
-/// until it is `lost`: Codex refuses a launch past its own limit, and that is handled.
+/// until it is `lost`: Codex refuses a launch past its own limit, and that is handled. The same goes
+/// for one whose monitor a restart stopped (`cut_off`), whatever its local status says.
 pub fn running(st: &AppState, account: &str) -> usize {
     let now = now_ms();
     st.store.threads(None).unwrap_or_default().iter()
         .filter(|t| t.kind == "worker" && t.cloud && t.backend == "codex" && t.account_id.as_deref() == Some(account)
-            && status::RUNNING.contains(&t.status.as_str()) && !lost(&st.store, t, now).unwrap_or(false))
+            && (status::RUNNING.contains(&t.status.as_str()) || cut_off(t)) && !lost(&st.store, t, now).unwrap_or(false))
         .count()
 }
 
+/// A restart stopped the monitor of this turn before its end was seen, so it may still run.
+fn cut_off(t: &Thread) -> bool {
+    t.codex_recovery_held() && t.cloud_monitor.as_ref().is_some_and(|m| !matches!(m.state.as_str(), "completed" | "failed"))
+}
+
+/// Council lost sight of this turn without a recorded cause or a recovery deadline, which is all
+/// that `Thread::codex_lost_quiet` goes by, and the last sign of it is `QUIET_MS` old:
+/// * a restart cut it off and nothing restored its monitor ("Resume after a restart" is off),
+/// * Codex refused a message as busy, which ends the monitoring without a loss,
+/// * only the local monitor was resumed, or it was lost before causes were recorded.
+///
+/// A turn that Council's own process still waits for is none of these, however silent it is.
+fn unwatched_quiet(t: &Thread, now: i64) -> bool {
+    let Some(m) = t.cloud_monitor.as_ref().filter(|_| t.cloud && t.backend == "codex" && t.kind == "worker") else {
+        return false;
+    };
+    if !m.disconnected || m.disconnect.is_some() || m.recovery.is_some() || matches!(m.state.as_str(), "completed" | "failed" | "connecting") {
+        return false;
+    }
+    let unwatched = t.codex_interrupted() || t.status == "working" && (m.passive || m.last_busy.is_some() || m.transport_error.is_some());
+    unwatched && [Some(m.since), m.last_event, m.last_activity, m.last_check, m.last_busy, m.transport_error]
+        .into_iter().flatten().max().is_some_and(|at| now - at >= CloudMonitor::QUIET_MS)
+}
+
 /// Council can't see this Codex turn any more, for long enough that it no longer keeps other work
-/// from starting (`Thread::codex_lost_quiet`). A follow-up on its way counts as work again. One that
+/// from starting (`Thread::codex_lost_quiet`, `unwatched_quiet`). A follow-up on its way counts as work again. One that
 /// was cut off may have arrived, and an earlier loss says nothing about it, so it gets its own time.
 pub(crate) fn lost(store: &Store, t: &Thread, now: i64) -> anyhow::Result<bool> {
-    if !t.codex_lost_quiet(now) {
+    if !t.codex_lost_quiet(now) && !unwatched_quiet(t, now) {
         return Ok(false);
     }
     Ok(match store.cloud_head(&t.id)? {
@@ -88,6 +114,24 @@ pub(crate) fn lost(store: &Store, t: &Thread, now: i64) -> anyhow::Result<bool> 
         },
         None => true,
     })
+}
+
+/// Council put another review in the place of this lost one (`autopilot::replace_lost`), and nobody
+/// but Council has written to it since. It writes nothing and nobody waits for it any more, so it
+/// needs no slot in its project. It may still run in Codex, so its account goes on counting it.
+pub(crate) fn replaced_review(store: &Store, t: &Thread) -> anyhow::Result<bool> {
+    if t.profile != "read_only" || !t.cloud || t.backend != "codex" {
+        return Ok(false);
+    }
+    if store.cloud_head(&t.id)?.is_some_and(|i| matches!(i.status.as_deref(), Some("cloud_queued" | "cloud_sending" | "cloud_retry"))) {
+        return Ok(false);
+    }
+    let c = store.conn();
+    super::autopilot::init(&c)?;
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM autopilot_actions a WHERE a.action='lost:'||?1 AND a.completed=1
+           AND NOT EXISTS(SELECT 1 FROM thread_items i WHERE i.thread_id=?1 AND i.kind='user' AND i.label<>'Council' AND i.created_at>=a.created_at))",
+        [&t.id], |r| r.get(0))?)
 }
 
 /// The running-task limit for an account now: the setting, or one below the count Codex last

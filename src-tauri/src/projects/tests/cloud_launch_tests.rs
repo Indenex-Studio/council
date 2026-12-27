@@ -384,3 +384,69 @@ async fn a_launch_goes_back_to_the_queue_in_one_step() {
     drop(one);
     until("the launch", || st.store.thread(&t.id).unwrap().status == "cloud_pending").await;
 }
+
+/// One real slot, several queue passes at once and more waiting work than fits: a review that
+/// Council replaced and a turn lost without a cause hold nobody up, the limit holds, nothing is
+/// started twice and nothing is sent to the lost ones again. Also with the database reopened.
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_monitors_leave_the_queue_moving_within_its_limits() {
+    let (_d, st, sink, proj) = web_fixture();
+    crate::orchestration::ipc::set_state(&st, json!({"scope":"project","project_id":proj.id,"policy":{"max_parallel":2}})).unwrap();
+    let ago = |minutes: i64| now_ms() - minutes * 60_000;
+    let lost = |name: &str, monitor: serde_json::Value| {
+        let (t, _) = new_cloud_worker(&st, &proj, &format!("codex/{name}"));
+        st.store.conn().execute("INSERT INTO orchestration_tasks(id,body) VALUES(?1,?2)", rusqlite::params![t.id, json!({"files":[name]}).to_string()]).unwrap();
+        st.store.conn().execute("UPDATE threads SET status='working',cloud_phase='sent',generation=1,session_id=?2,cloud_monitor=?3 WHERE id=?1",
+            rusqlite::params![t.id, format!("task-{name}"), monitor.to_string()]).unwrap();
+        t.id
+    };
+    // Its launcher exited with code 1 a moment ago, again. Another review has taken its place.
+    let at = ago(1);
+    let review = lost("review", json!({"state":"unknown","since":at,"transport_error":at,"disconnected":true,"disconnect":{"cause":"launcher_exit","at":at,"exit_code":1}}));
+    st.store.conn().execute("UPDATE threads SET profile='read_only',created_by='autopilot' WHERE id=?1", [&review]).unwrap();
+    autopilot::history(&st, &review).unwrap();
+    st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES('target','x',?1,?2,1)",
+        rusqlite::params![format!("lost:{review}"), now_ms()]).unwrap();
+    let busy = lost("busy", json!({"state":"unknown","since":ago(60),"last_busy":ago(50),"disconnected":true}));
+    // Really at work: it takes one of the two slots.
+    let live = lost("live", json!({"state":"live","since":ago(1),"last_event":ago(1),"stream_generation":1,"disconnected":false}));
+
+    let one = st.cloud_start.clone().try_lock_owned().unwrap();
+    let mut waiting = vec![];
+    for n in 0..3 {
+        let mut req = new(&proj, &st, BackendKind::Claude, &format!("next {n}"));
+        req.cloud = true;
+        let t = start_configured(st.clone(), sink.clone(), req, json!({"task":{"files":[format!("next/{n}")]}})).await.unwrap();
+        assert_eq!(st.store.thread(&t.id).unwrap().status, "queued");
+        waiting.push(t.id);
+    }
+    drop(one);
+    let started = || waiting.iter().filter(|id| st.store.thread(id).unwrap().status == "cloud_pending").count();
+    let pass = || async { tokio::join!(queue::recheck(&st, &sink), queue::recheck(&st, &sink), queue::catch_up(&st, &sink), queue::recheck(&st, &sink)); };
+    pass().await;
+    until("the first one", || started() == 1).await;
+    pass().await;
+    assert_eq!(started(), 1, "the limit holds");
+
+    // The end of the live one arrives late, and once more: one place, one start.
+    for _ in 0..2 {
+        let end = json!({"state":"completed","since":now_ms(),"last_event":now_ms(),"disconnected":true});
+        st.store.conn().execute("UPDATE threads SET status='idle',cloud_monitor=?2 WHERE id=?1", rusqlite::params![live, end.to_string()]).unwrap();
+        pass().await;
+        until("the second one", || started() == 2).await;
+        pass().await;
+        assert_eq!(started(), 2, "no third start");
+    }
+    // After a restart the same answer: nothing is started in the place of what is unknown.
+    st.store.mark_threads_interrupted().unwrap();
+    pass().await;
+    assert_eq!(started(), 2);
+    for id in &waiting {
+        assert!(texts(&st, id).iter().filter(|t| t.starts_with("Requesting a")).count() <= 1, "launched once");
+    }
+    for id in [&review, &busy, &live] {
+        let t = st.store.thread(id).unwrap();
+        assert_eq!((t.generation, t.cloud), (1, true));
+        assert!(!st.store.items(id, None).unwrap().iter().any(|i| i.kind == "user"), "nothing was sent again");
+    }
+}

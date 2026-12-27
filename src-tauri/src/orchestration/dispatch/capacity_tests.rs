@@ -685,3 +685,183 @@ fn dependents_never_start_on_silence() {
         }
     }
 }
+
+impl World {
+    /// The Codex cloud turn `t` of an accepted task, with this monitor.
+    fn monitored(&self, t: &Thread, monitor: Value) {
+        self.st.store.conn().execute("UPDATE threads SET cloud_phase='sent',session_id='s',generation=1,started_at=?2,
+            branch='codex/x',base='main',reserved_repo='org/demo',cloud_monitor=?3 WHERE id=?1",
+            params![t.id, self.now - 48 * HOUR, monitor.to_string()]).unwrap();
+    }
+
+    fn on_account(&self) -> usize {
+        crate::projects::cloud_capacity::running(&self.st, &self.codex)
+    }
+
+    /// Council put another review in the place of `reviewer`, `ago` before now.
+    fn replaced(&self, target: &Thread, reviewer: &Thread, ago: i64) {
+        autopilot::web_session_read(&self.st.store, &target.id, None).unwrap();
+        self.action(target, "x", &format!("lost:{}", reviewer.id), ago);
+    }
+}
+
+/// Every way a monitor loses sight of its turn ends its slot at some point, not only a stream loss
+/// with a recorded cause. Main kept each of these for good.
+#[test]
+fn every_lost_monitor_lets_go_of_its_slot() {
+    type Lose = fn(&World, &Thread, i64);
+    let cases: [(&str, Lose); 3] = [
+        ("refused as busy", |w, t, at| w.monitored(t, json!({"state":"unknown","since":at,"last_activity":at,"last_busy":at,"disconnected":true}))),
+        ("lost before causes were recorded", |w, t, at| w.monitored(t, json!({"state":"unknown","since":at,"last_event":at,"transport_error":at,"disconnected":true}))),
+        // "Resume after a restart" is off, so nothing ever restores the monitor.
+        ("cut off by a restart and not restored", |w, t, at| {
+            w.monitored(t, json!({"state":"live","since":at,"last_activity":at,"last_event":at,"stream_generation":1,"disconnected":false}));
+            w.st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&t.id]).unwrap();
+            w.st.store.mark_threads_interrupted().unwrap();
+            assert!(w.st.store.thread(&t.id).unwrap().codex_interrupted());
+        }),
+    ];
+    for (what, lose) in cases {
+        let w = world(1);
+        let t = w.worker(&w.project, "codex", true, "working", "src/a");
+        lose(&w, &t, w.now - 44 * MIN);
+        assert_eq!(w.on_account(), 1, "{what}: it may well still run");
+        w.reserved(&t, &w.next("src/a/b"), what);
+        lose(&w, &t, w.now - 46 * MIN);
+        assert_eq!(w.on_account(), 0, "{what}");
+        w.files_only(&t, what);
+        // A follow-up on its way is work again, whatever was lost before.
+        let sent = w.message(&t, "cloud_sending", 0);
+        assert_eq!((w.on_account(), w.hold(&w.next("elsewhere")).as_deref()), (1, Some("parallel_limit")), "{what}");
+        w.st.store.conn().execute("DELETE FROM thread_items WHERE id=?1", [&sent.id]).unwrap();
+        // Never an end: its dependents wait, and its files stay for a day.
+        let after = w.next("-");
+        w.declares(&after, json!({"dependencies":[t.id],"files":["docs"]}));
+        assert_eq!(w.hold(&after).as_deref(), Some("dependencies"), "{what}");
+        lose(&w, &t, w.now - 23 * HOUR);
+        w.files_only(&t, what);
+        lose(&w, &t, w.now - 25 * HOUR);
+        assert_eq!(w.hold(&w.next("src/a/b")), None, "{what}");
+    }
+}
+
+/// Resuming only the local monitor of a task that ended or was lost long ago is no work. The
+/// project never counted it, but its account did, for good.
+#[test]
+fn a_resumed_monitor_is_not_a_running_task_for_good() {
+    let w = world(1);
+    let t = w.worker(&w.project, "codex", true, "working", "src/a");
+    let watch = |ago: i64| w.monitored(&t, json!({"state":"unknown","since":w.now-ago,"last_event":w.now-ago,"passive":true,"disconnected":true}));
+    watch(44 * MIN);
+    assert_eq!(w.on_account(), 1, "it was heard from just now");
+    watch(46 * MIN);
+    assert_eq!(w.on_account(), 0);
+    w.message(&t, "cloud_queued", 0);
+    assert_eq!(w.on_account(), 1, "a message is on its way");
+}
+
+/// Council's own process still follows these: it will see them end, so silence frees nothing.
+#[test]
+fn turns_that_council_follows_keep_their_slot() {
+    let w = world(1);
+    let t = w.worker(&w.project, "codex", true, "working", "src/a");
+    let at = w.now - 3 * HOUR;
+    for monitor in [
+        json!({"state":"live","since":at,"last_activity":at,"last_event":at,"stream_generation":1,"disconnected":false}),
+        json!({"state":"connecting","since":at,"last_check":at,"disconnected":true}),
+        // The first turn, without any sign yet.
+        json!({"state":"stale","since":at,"last_check":at,"disconnected":true,"warned":true}),
+        // A recovery that is still under way.
+        json!({"state":"unknown","since":at,"disconnected":true,"recovery":{"deadline_ms":w.now+20_000,"timed_out":false,"manual":false,"generation":1,"session":"s","account":w.codex,"env":null}}),
+    ] {
+        w.monitored(&t, monitor.clone());
+        assert_eq!(w.on_account(), 1, "{monitor}");
+        assert_eq!(w.hold(&w.next("elsewhere")).as_deref(), Some("parallel_limit"), "{monitor}");
+    }
+}
+
+/// A restart stops Council's monitors, not Codex. The account's running-task limit keeps counting
+/// them until they have been silent for a while, as it does without a restart.
+#[test]
+fn a_restart_does_not_empty_the_account() {
+    let w = world(3);
+    w.st.settings.write().unwrap().cloud_task_limit = 2;
+    for n in 0..2 {
+        let t = w.worker(&w.project, "codex", true, "working", &format!("src/{n}"));
+        w.monitored(&t, json!({"state":"live","since":w.now-MIN,"last_activity":w.now-MIN,"last_event":w.now-MIN,"stream_generation":1}));
+    }
+    let next = w.worker(&w.project, "codex", true, "queued", "next");
+    let hold = || crate::projects::cloud_capacity::hold(&w.st, &next);
+    assert!(hold().is_some_and(|r| r.contains("limit 2")));
+    let ids = w.st.store.mark_threads_interrupted().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(hold().is_some_and(|r| r.contains("limit 2")), "{:?}", hold());
+    // Restored, and given up on at the deadline: still unknown.
+    let restored = w.st.store.begin_codex_recovery(&w.st.store.thread(&ids[0]).unwrap(), w.now).unwrap();
+    let (stopped, _) = w.st.store.expire_codex_recovery(&restored, w.now + 30_000).unwrap().unwrap();
+    assert_eq!((stopped.status.as_str(), w.on_account()), ("stopped", 2));
+    // The user settles one of them.
+    w.st.store.conn().execute("UPDATE threads SET status='done' WHERE id=?1", [&ids[1]]).unwrap();
+    assert_eq!((w.on_account(), hold()), (1, None));
+    // Another account is never affected.
+    let other = w.st.store.add_account(BackendKind::Codex, "c", Some(&w._dir.path().join("c"))).unwrap().id;
+    assert_eq!(crate::projects::cloud_capacity::running(&w.st, &other), 0);
+}
+
+/// Incident of 26 Dec 2026: Council asks a lost review for its verdict, the launcher exits with
+/// code 1 seconds later, and each of those exits is a fresh loss. Once Council has put another review in its
+/// place, the lost one only stands in the way of that review and of unrelated work.
+#[test]
+fn a_replaced_review_keeps_no_project_slot() {
+    let w = world(1);
+    let target = w.worker(&w.project, "codex", true, "idle", "src/a");
+    let review = w.worker(&w.project, "codex", true, "working", "-");
+    w.st.store.conn().execute("UPDATE threads SET profile='read_only',created_by='autopilot' WHERE id=?1", [&review.id]).unwrap();
+    w.declares(&review, json!({"review_of":target.id,"task_kind":"review"}));
+    let exit = |ago: i64| {
+        let at = w.now - ago;
+        w.monitored(&review, json!({"state":"unknown","since":at-MIN,"last_activity":at-MIN,"last_event":at-MIN,"transport_error":at,
+            "disconnected":true,"disconnect":{"cause":"launcher_exit","at":at,"exit_code":1}}));
+    };
+    let next = w.next("docs");
+    let question = |status: &str, ago: i64| w.message(&review, status, ago);
+    exit(MIN);
+    let asked = question("cloud_uncertain", 2 * MIN);
+    assert_eq!(w.hold(&next).as_deref(), Some("parallel_limit"), "nobody has taken its place");
+    w.replaced(&target, &review, MIN / 2);
+    assert_eq!(w.hold(&next), None);
+    // Codex may still run it: the account's own limit goes on counting it.
+    assert_eq!(w.on_account(), 1);
+    // The limit itself stands.
+    let other = w.worker(&w.project, "claude", false, "working", "src/b");
+    assert_eq!(w.hold(&next).as_deref(), Some("parallel_limit"));
+    w.st.store.conn().execute("UPDATE threads SET status='idle' WHERE id=?1", [&other.id]).unwrap();
+    // Council's next question is on its way, then lost again. The lost one is settled first.
+    w.st.store.conn().execute("UPDATE thread_items SET status='cloud_sent' WHERE id=?1", [&asked.id]).unwrap();
+    let again = question("cloud_sending", 0);
+    assert_eq!(w.hold(&next).as_deref(), Some("parallel_limit"));
+    w.st.store.conn().execute("UPDATE thread_items SET status='cloud_uncertain' WHERE id=?1", [&again.id]).unwrap();
+    exit(0);
+    assert_eq!(w.hold(&next), None);
+    // Someone gave it new work since: that isn't what was replaced.
+    let item = w.st.store.add_item(&review.id, "user", "Coordinator", "Look at the tests too", None, Some("cloud_sent"), None).unwrap();
+    assert_eq!(w.hold(&next).as_deref(), Some("parallel_limit"));
+    w.st.store.conn().execute("DELETE FROM thread_items WHERE id=?1", [&item.id]).unwrap();
+    // A stream that came back is seen to its end, and that end is the last word.
+    w.monitored(&review, json!({"state":"live","since":w.now,"last_activity":w.now,"last_event":w.now,"stream_generation":1,"disconnected":false}));
+    assert_eq!(w.hold(&next).as_deref(), Some("parallel_limit"));
+    w.monitored(&review, json!({"state":"completed","since":w.now,"last_event":w.now,"disconnected":true}));
+    w.st.store.conn().execute("UPDATE threads SET status='idle' WHERE id=?1", [&review.id]).unwrap();
+    assert_eq!((w.hold(&next), w.on_account()), (None, 0));
+}
+
+/// Only a review gives up its place that way. A writer may still push.
+#[test]
+fn a_lost_writer_is_never_taken_for_a_replaced_review() {
+    let w = world(1);
+    let t = w.worker(&w.project, "codex", true, "working", "src/a");
+    let at = w.now - MIN;
+    w.monitored(&t, json!({"state":"unknown","since":at,"transport_error":at,"disconnected":true,"disconnect":{"cause":"launcher_exit","at":at,"exit_code":1}}));
+    w.replaced(&t, &t, 0);
+    w.reserved(&t, &w.next("src/a"), "a writer");
+}

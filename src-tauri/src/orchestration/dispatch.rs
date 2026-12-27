@@ -11,7 +11,7 @@ pub fn facts(store: &Store, id: &str) -> Result<Value> {
     Ok(serde_json::from_str(body.as_deref().unwrap_or("{}"))?)
 }
 
-use crate::{projects::{cloud_capacity::lost, status::RUNNING, web_turns}, state::AppState, store::{now_ms, Thread}};
+use crate::{projects::{cloud_capacity::{lost, replaced_review}, status::RUNNING, web_turns}, state::AppState, store::{now_ms, Thread}};
 use std::collections::HashMap;
 
 pub fn validate_task(
@@ -160,6 +160,7 @@ fn quiet(store: &Store, peer: &Thread, expired: bool) -> Result<Reservation> {
 
 /// A Codex turn that Council can't see any more.
 fn unseen_turn(store: &Store, peer: &Thread) -> Result<Reservation> {
+    if replaced_review(store, peer)? { return Ok(Reservation::Free); }
     let now = now_ms();
     if !lost(store, peer, now)? { return Ok(Reservation::Uncertain); }
     quiet(store, peer, lost(store, peer, now - KEEP_FILES_MS)?)

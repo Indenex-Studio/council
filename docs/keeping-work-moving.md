@@ -56,6 +56,18 @@ is alive, or stop it, so a delivered message proves nothing. `projects/web_watch
 
 The user is never sent to claude.ai to look for a session.
 
+## Slots of lost Codex turns
+
+A Codex turn whose monitor lost it keeps its place, in its project and on its account, for 45 minutes after
+its last sign (`cloud_capacity::lost`). That holds for every way to lose it: a stream loss, a restart, with
+"Resume after a restart" off as well, a message that Codex refused as busy, and a monitor that was only
+resumed here. A restart alone frees nothing: Codex goes on. What Council's own process still follows keeps its
+place however silent it is.
+
+A lost review that Council put another one in the place of (`lost:<id>`) gives up its place in the project at
+once, because it writes nothing and the new review may need that place. Its account goes on counting it. None
+of this ends, resends or replaces a task.
+
 ## Files of silent work
 
 A writer reserves the files it declared, or the whole project when it declared none, while Council can
