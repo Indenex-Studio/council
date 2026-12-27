@@ -1,17 +1,46 @@
 <script lang="ts">
-  import { renderMarkdown } from "./markdown";
+  import { MarkdownBlocks, renderMarkdown } from "./markdown";
   import { linkThreads, openWorker, threadsNamed } from "./threadLinks";
   // With a project, the worker threads the text names link to them.
   let { text, streaming = false, projectId = null }: { text: string; streaming?: boolean; projectId?: string | null } = $props();
   const named = $derived(threadsNamed(text, projectId));
-  const html = $derived(linkThreads(renderMarkdown(text, !streaming), named));
+  const html = $derived(streaming ? "" : linkThreads(renderMarkdown(text), named));
   let root: HTMLDivElement | undefined = $state();
 
   // A Copy button on each code block (added after each render).
   $effect(() => {
     void html;
-    if (!root) return;
-    for (const pre of root.querySelectorAll("pre")) {
+    if (root && !streaming) addCopyButtons(root);
+  });
+
+  // While a reply is being written, replace only the blocks that changed. Redrawing all of it for every
+  // few words costs more the longer the reply gets, and drops a selection in the finished part.
+  $effect(() => {
+    if (!root || !streaming) return;
+    const el = root;
+    const blocks = new MarkdownBlocks();
+    const shown: { block: string; named: string; html: string; nodes: ChildNode[] }[] = [];
+    $effect(() => {
+      const next = blocks.render(text);
+      for (const old of shown.splice(next.length)) for (const node of old.nodes) node.remove();
+      next.forEach((block, i) => {
+        const old = shown[i];
+        if (old?.block === block && old.named === named) return;
+        const html = linkThreads(block, named);
+        if (old?.html === html) return void Object.assign(old, { block, named });
+        const part = document.createElement("template");
+        part.innerHTML = html;
+        addCopyButtons(part.content);
+        const nodes = [...part.content.childNodes];
+        el.insertBefore(part.content, old?.nodes[0] ?? null);
+        for (const node of old?.nodes ?? []) node.remove();
+        shown[i] = { block, named, html, nodes };
+      });
+    });
+  });
+
+  function addCopyButtons(within: ParentNode) {
+    for (const pre of within.querySelectorAll("pre")) {
       if (pre.parentElement?.classList.contains("codewrap")) continue;
       const wrap = document.createElement("div");
       wrap.className = "codewrap";
@@ -24,7 +53,7 @@
       b.title = "Copy this block";
       wrap.appendChild(b);
     }
-  });
+  }
 
   async function copyText(t: string) {
     try {
@@ -61,8 +90,13 @@
   }
 </script>
 
-<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="md" bind:this={root} onclick={onClick}>{@html html}</div>
+{#if streaming}
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+  <div class="md" bind:this={root} onclick={onClick}></div>
+{:else}
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+  <div class="md" bind:this={root} onclick={onClick}>{@html html}</div>
+{/if}
 
 <style>
   /* Messages: the user's text size, roomy lines, and structure that stands out so long answers read

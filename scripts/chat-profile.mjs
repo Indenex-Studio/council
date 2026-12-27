@@ -1,0 +1,216 @@
+// Profiles long project and worker chats in production builds, in real Chromium. See docs/chat-profile.md.
+// The numbers describe Chromium in this container. They are not measurements of the desktop window.
+import { createRequire } from "node:module";
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { cpus } from "node:os";
+import { extname, join, normalize } from "node:path";
+import { parseArgs } from "node:util";
+import { writeFileSync } from "node:fs";
+import { build } from "vite";
+
+const { values: o } = parseArgs({ options: {
+  build: { type: "string", multiple: true }, trials: { type: "string", default: "3" }, chars: { type: "string", default: "16000" },
+  items: { type: "string", default: "1200" }, view: { type: "string", multiple: true }, chat: { type: "string", multiple: true },
+  only: { type: "string", multiple: true }, throttle: { type: "string", default: "1" }, cpuprofile: { type: "string" }, json: { type: "string" },
+} });
+const builds = (o.build ?? ["head=dist"]).map(b => { const [name, dir] = b.split("="); return { name, dir }; });
+const VIEWS = {
+  desktop: { transport: "tauri", viewport: { width: 1440, height: 900 } },
+  // The layout a paired phone gets, over Council Remote's own transport code.
+  phone: { transport: "remote", viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 1 },
+};
+const views = o.view ?? ["desktop", "phone"], chats = o.chat ?? ["project", "worker"];
+const parts = o.only ?? ["stream", "tools", "notes", "older", "switch"];
+const has = part => parts.includes(part);
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+const [{ output }] = [await build({ configFile: false, logLevel: "silent", build: { write: false, minify: false,
+  lib: { entry: new URL("./chat-profile/fixture.ts", import.meta.url).pathname, formats: ["iife"], name: "fixture", fileName: "fixture" } } })].flat();
+const fixture = output[0].code;
+
+const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2" };
+for (const b of builds) {
+  const server = createServer(async (req, res) => {
+    const path = normalize(new URL(req.url, "http://x").pathname);
+    try {
+      const body = await readFile(join(b.dir, path === "/" ? "index.html" : path));
+      res.writeHead(200, { "content-type": TYPES[extname(path === "/" ? ".html" : path)] ?? (path === "/" ? "text/html" : "application/octet-stream") }).end(body);
+    } catch { res.writeHead(404).end(); }
+  });
+  await new Promise(ready => server.listen(0, "127.0.0.1", ready));
+  b.server = server;
+  b.url = `http://127.0.0.1:${server.address().port}/`;
+}
+
+const quantile = (list, q) => { const s = [...list].sort((a, b) => a - b); return s.length ? s[Math.min(s.length - 1, Math.ceil(q * s.length) - 1)] : NaN; };
+const results = new Map(); // view chat part metric -> build -> samples
+function record(where, build, metrics) {
+  for (const [metric, value] of Object.entries(metrics)) {
+    const key = `${where} | ${metric}`;
+    if (!results.has(key)) results.set(key, {});
+    (results.get(key)[build] ??= []).push(...[value].flat());
+  }
+}
+
+async function run(browser, b, viewName, chat, measured) {
+  const view = VIEWS[viewName], thread = chat === "project" ? "c1" : "t2";
+  const { transport, ...options } = view;
+  const context = await browser.newContext(options);
+  const page = await context.newPage();
+  await page.addInitScript(p => { window.__profile = p; }, { transport, items: Number(o.items) });
+  await page.addInitScript(fixture);
+  const cdp = await context.newCDPSession(page);
+  await cdp.send("Performance.enable");
+  if (Number(o.throttle) > 1) await cdp.send("Emulation.setCPUThrottlingRate", { rate: Number(o.throttle) });
+  const metrics = async () => Object.fromEntries((await cdp.send("Performance.getMetrics")).metrics.map(m => [m.name, m.value]));
+  const phone = viewName === "phone";
+  const nav = async name => {
+    if (phone && !await page.evaluate(() => document.querySelector(".shell").classList.contains("nav-open"))) await page.getByRole("button", { name: "Menu", exact: true }).click();
+    if (name === "worker") await page.locator(".sidebar .thr", { hasText: "Write save-system docs" }).click();
+    else await page.locator(".sidebar button.chat").click();
+  };
+  const at = part => `${viewName} ${chat} ${part}`;
+  const save = (part, metrics) => { if (measured) record(at(part), b.name, metrics); };
+  /** Run one part and collect what it cost the page's main thread. */
+  async function measure(part, action) {
+    const before = await metrics();
+    await page.evaluate(() => bench.begin());
+    const value = await action();
+    const s = await page.evaluate(() => bench.end());
+    const after = await metrics();
+    const spent = name => (after[name] - before[name]) * 1000;
+    save(part, { "main thread total ms": spent("TaskDuration"), "script ms": spent("ScriptDuration"), "style+layout ms": spent("LayoutDuration") + spent("RecalcStyleDuration"),
+      "long tasks per run": s.long.length, "long task ms": s.long, "event handling ms": s.sync, "frame gap ms": s.frames,
+      "input delay ms": s.inputs.map(i => i.delay), "input to paint ms": s.inputs.map(i => i.paint) });
+    return value;
+  }
+  await page.goto(b.url);
+  await page.waitForSelector(phone ? ".topbar" : ".sidebar .project");
+  // From the click to the frame that shows the chat. The stand-in answers each read after 150 ms.
+  const visit = name => page.evaluate(async name => {
+    const [button, row] = { project: [".sidebar .project", "c1-"], chat: [".sidebar button.chat", "c1-"], worker: ['.sidebar .thr[title^="T2 "]', "t2-"] }[name];
+    const start = performance.now();
+    document.querySelector(button).click();
+    await bench.settled(() => document.querySelector(`[data-item^="${row}"]`), name);
+    await new Promise(done => requestAnimationFrame(() => setTimeout(done)));
+    return performance.now() - start;
+  }, name);
+  // The first visit has nothing cached: one sample per fresh page.
+  const cold = [await visit("project"), await visit("worker")][chat === "project" ? 0 : 1];
+  const warm = [];
+  for (let k = 0; k < 4; k++) {
+    const to = k % 2 ? "worker" : "chat", ms = await visit(to);
+    if ((to === "chat") === (chat === "project")) warm.push(ms);
+    await page.waitForTimeout(250); // Let its background check finish.
+  }
+  save("opening", { "first visit ms": cold, "later visit ms": warm });
+  if (chat === "project") await visit("chat");
+  const start = await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(bench.scroller().scrollHeight)))));
+  if (start < 1000) throw Error("The chat did not open");
+  const input = page.locator(chat === "project" ? ".chat textarea" : ".thread textarea");
+  await page.evaluate(id => bench.stream(id, 1500), thread); // Warm up, and first use of every code path.
+  await page.waitForTimeout(300);
+
+  if (o.cpuprofile && measured) { await cdp.send("Profiler.enable"); await cdp.send("Profiler.start"); }
+  if (has("stream")) {
+    await input.focus();
+    const result = await measure("reply streaming", async () => {
+      let streaming = true;
+      const reply = page.evaluate(([id, n]) => bench.stream(id, n), [thread, Number(o.chars)]).finally(() => { streaming = false; });
+      const text = "typing while the reply arrives ";
+      let typed = "";
+      for (let k = 0; streaming; k++) { typed += text[k % text.length]; await page.keyboard.type(text[k % text.length]); await page.waitForTimeout(90); }
+      const r = await reply;
+      const got = await input.inputValue();
+      if (got !== typed) throw Error(`The draft lost text: ${got.length} of ${typed.length}`);
+      return r;
+    });
+    if (!result.words) throw Error("The finished reply differs from the streamed one");
+    save("reply streaming", { "reply duration ms": result.ms });
+    await input.fill("");
+  }
+  if (has("tools")) await measure("tool runs", () => page.evaluate(id => bench.tools(id, 60), thread));
+  if (has("notes")) await measure("notifications", () => page.evaluate(id => bench.notes(id, 60), thread));
+  if (has("older")) {
+    const loads = [];
+    await measure("loading older history", async () => {
+      for (let k = 0; k < 5; k++) loads.push(await page.evaluate(async () => {
+        const s = bench.scroller();
+        const older = () => [...s.querySelectorAll("button")].find(x => x.textContent === "Load older messages" && !x.disabled);
+        await bench.settled(older, "the older messages button");
+        s.dispatchEvent(new WheelEvent("wheel", { deltaY: -1 }));
+        s.scrollTop = 0;
+        await new Promise(requestAnimationFrame);
+        const first = s.querySelector(".user, .assistant, .note"), y = first.getBoundingClientRect().top, shown = s.textContent;
+        const start = performance.now();
+        older().click();
+        await bench.settled(() => s.textContent !== shown, "older messages");
+        await new Promise(done => requestAnimationFrame(() => setTimeout(done)));
+        const ms = performance.now() - start;
+        const now = first.getBoundingClientRect().top;
+        if (Math.abs(now - y) > 1.5) throw Error("Older messages moved the row being read by " + (now - y));
+        return ms;
+      }));
+    });
+    save("loading older history", { "click to shown ms": loads });
+    const box = await page.locator(".scroll").first().boundingBox();
+    if (!phone) await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await measure("scrolling back", () => page.evaluate(async () => {
+      const s = bench.scroller();
+      s.dispatchEvent(new Event("latest"));
+      for (let k = 0; k < 90; k++) { s.scrollTop -= 160; await new Promise(requestAnimationFrame); }
+    }));
+    await measure("streaming in expanded history", () => page.evaluate(id => bench.stream(id, 3000), thread));
+    await measure("return to newest", () => page.evaluate(async () => {
+      const s = bench.scroller();
+      s.scrollTop = 0;
+      await new Promise(requestAnimationFrame);
+      s.dispatchEvent(new Event("latest"));
+      await new Promise(done => requestAnimationFrame(() => setTimeout(done)));
+      if (s.scrollHeight - s.clientHeight - s.scrollTop > 1) throw Error("Did not return to the newest message");
+    }));
+  }
+  if (has("switch")) {
+    // Leave and come back while a reply is still being written.
+    await measure("switching mid-reply", async () => {
+      const reply = page.evaluate(id => bench.stream(id, 9000), thread);
+      for (let k = 0; k < 3; k++) { await nav(chat === "project" ? "worker" : "chat"); await page.waitForTimeout(150); await nav(chat === "project" ? "chat" : "worker"); await page.waitForTimeout(150); }
+      if (!(await reply).words) throw Error("Switching lost part of the reply");
+    });
+  }
+  if (o.cpuprofile && measured) {
+    const { profile } = await cdp.send("Profiler.stop");
+    writeFileSync(o.cpuprofile, JSON.stringify(profile));
+    const self = new Map(), names = new Map(profile.nodes.map(n => [n.id, `${n.callFrame.functionName || "(anonymous)"} ${n.callFrame.url.split("/").pop()}:${n.callFrame.lineNumber + 1}`]));
+    profile.samples.forEach((id, i) => self.set(names.get(id), (self.get(names.get(id)) ?? 0) + profile.timeDeltas[i] / 1000));
+    console.log(`${b.name} ${viewName} ${chat}: self time, ms`);
+    for (const [name, ms] of [...self].filter(([n]) => !n.startsWith("(idle)")).sort((x, y) => y[1] - x[1]).slice(0, 25)) console.log(ms.toFixed(0).padStart(7), name);
+  }
+  await page.waitForTimeout(300);
+  for (let k = 0; k < 2; k++) await cdp.send("HeapProfiler.collectGarbage");
+  const end = await metrics();
+  save("after everything", { "retained JS heap MB": end.JSHeapUsedSize / 1e6, "DOM nodes": end.Nodes, "event listeners": end.JSEventListeners });
+  const errors = await page.evaluate(() => bench.errors);
+  if (errors.length) throw Error("Page errors: " + errors.join("; "));
+  await context.close();
+}
+
+const browser = await chromium.launch();
+const started = Date.now();
+try {
+  // One discarded run per build warms up the browser and the file cache. Builds alternate, and swap who goes first.
+  if (!o.cpuprofile) for (const b of builds) await run(browser, b, views[0], chats[0], false);
+  for (let trial = 0; trial < Number(o.trials); trial++) for (const view of views) for (const chat of chats) {
+    for (const b of trial % 2 ? [...builds].reverse() : builds) await run(browser, b, view, chat, true);
+  }
+} finally {
+  await browser.close();
+  for (const b of builds) b.server.close();
+}
+console.log(`Chromium ${browser.version()}, Node ${process.version}, ${cpus().length} × ${cpus()[0].model}, throttle ${o.throttle}×, ${o.trials} trials, ${Math.round((Date.now() - started) / 1000)} s`);
+for (const [key, by] of results) {
+  if (!Object.values(by).flat().length) continue;
+  console.log(key.padEnd(62), builds.map(b => { const s = by[b.name] ?? []; return `${b.name}: n=${s.length} p50=${quantile(s, 0.5)?.toFixed(1)} p95=${quantile(s, 0.95)?.toFixed(1)} max=${quantile(s, 1)?.toFixed(1)}`; }).join("   "));
+}
+if (o.json) writeFileSync(o.json, JSON.stringify(Object.fromEntries(results)));

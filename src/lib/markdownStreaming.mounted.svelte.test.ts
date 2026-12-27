@@ -1,0 +1,118 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
+import DOMPurify from "dompurify";
+import Markdown from "./Markdown.svelte";
+import { MarkdownBlocks, renderMarkdown } from "./markdown";
+import { projects } from "./projects.svelte";
+import type { Thread } from "./api.svelte";
+
+const REPLY = [
+  "## Plan for T1\n\nSee [the notes][n] and thread 2, then **check** `T1`.", "Setext title\n===",
+  "- one\n- two\n  - nested *item*\n\n  loose text", "1. first\n2. second", "> quoted\n> text with <b>raw</b> HTML",
+  "```rust\nfn main() {}\n\n// T1 stays plain\n```", "| a | b |\n|---|---|\n| 1 | T2 |", "***", "    indented code",
+  "<script>alert(1)</script> ![x](https://example.com/x.png) [bad](javascript:alert(1))",
+  "~~~\nunclosed & <escaped>\n~~~", "line one  \nline two https://example.com/a", "[n]: https://example.com/notes \"Notes\"", "Done.",
+].join("\n\n");
+
+let stop: (() => void) | undefined;
+afterEach(() => {
+  stop?.();
+  stop = undefined;
+  projects.threads = {};
+  vi.restoreAllMocks();
+});
+function show(props: { text: string; streaming?: boolean; projectId?: string | null }) {
+  const target = document.body.appendChild(document.createElement("main"));
+  const state = $state(props);
+  const component = mount(Markdown, { target, props: state });
+  flushSync();
+  const before = stop;
+  stop = () => { before?.(); void unmount(component); target.remove(); };
+  return { state, md: () => target.querySelector(".md")! };
+}
+const html = (el: Element) => el.innerHTML.replace(/<!---->/g, "");
+const worker = (id: string, number: number, project = "p") => ({ id, number, title: `Worker ${id}`, kind: "worker", project_id: project }) as Thread;
+
+describe("a reply that is still being written", () => {
+  it("has the same blocks as the whole reply after every character", () => {
+    const blocks = new MarkdownBlocks();
+    for (let n = 0; n <= REPLY.length; n++) {
+      const text = REPLY.slice(0, n);
+      expect(blocks.render(text).join(""), JSON.stringify(text.slice(-30))).toBe(renderMarkdown(text, false));
+    }
+  });
+
+  it("shows what the finished reply shows, with thread links and copy buttons", () => {
+    projects.threads = { p: [worker("a", 1), worker("b", 2)], other: [worker("c", 1, "other")] };
+    const live = show({ text: "", streaming: true, projectId: "p" });
+    for (let n = 0; n <= REPLY.length; n += 7) {
+      live.state.text = REPLY.slice(0, n);
+      flushSync();
+      if (n % 35) continue;
+      const whole = show({ text: live.state.text, projectId: "p" });
+      expect(html(live.md())).toBe(html(whole.md()));
+    }
+    live.state.text = REPLY;
+    flushSync();
+    const links = [...live.md().querySelectorAll<HTMLElement>("a.thread-link")];
+    expect(new Set(links.map(a => a.dataset.thread))).toEqual(new Set(["a", "b"]));
+    expect(live.md().querySelectorAll("button.codecopy")).toHaveLength(3);
+    expect(live.md().querySelectorAll("script, img, [href^='javascript']")).toHaveLength(0);
+  });
+
+  it("sanitizes and replaces only the block being written", () => {
+    const start = Array.from({ length: 50 }, (_, i) => `Paragraph ${i}`).join("\n\n");
+    const live = show({ text: start, streaming: true });
+    const finished = [...live.md().children].slice(0, 49);
+    const sanitize = vi.spyOn(DOMPurify, "sanitize");
+    for (let n = 1; n <= 20; n++) {
+      live.state.text = start + " more".repeat(n);
+      flushSync();
+    }
+    expect(sanitize).toHaveBeenCalledTimes(20);
+    expect(sanitize.mock.calls.every(([dirty]) => String(dirty).startsWith("<p>Paragraph 49"))).toBe(true);
+    expect([...live.md().children].slice(0, 49)).toEqual(finished);
+    expect([...live.md().children].slice(0, 49).every((el, i) => el === finished[i])).toBe(true);
+  });
+
+  it("keeps a selection in the finished part", () => {
+    const live = show({ text: "Keep this selected\n\nStill", streaming: true });
+    document.getSelection()!.selectAllChildren(live.md().querySelector("p")!);
+    live.state.text += " writing\n\n```js\nx";
+    flushSync();
+    expect(document.getSelection()!.toString()).toBe("Keep this selected");
+  });
+
+  it("updates earlier blocks when a link's address, a worker or another reply arrives", () => {
+    const live = show({ text: "See [notes] by T1\n\nNext", streaming: true, projectId: "p" });
+    expect(live.md().querySelector("a")).toBeNull();
+    live.state.text += "\n\n[notes]: https://example.com/n";
+    flushSync();
+    expect(live.md().querySelector("a")?.getAttribute("href")).toBe("https://example.com/n");
+    projects.threads = { p: [worker("a", 1)] };
+    flushSync();
+    expect(live.md().querySelector<HTMLElement>("a.thread-link")?.dataset.thread).toBe("a");
+    live.state.projectId = "other";
+    flushSync();
+    expect(live.md().querySelector("a.thread-link")).toBeNull();
+    live.state.text = "Retry";
+    flushSync();
+    expect(html(live.md())).toBe("<p>Retry</p>\n");
+  });
+
+  it("becomes the finished reply in place, and back again for a retry", () => {
+    const live = show({ text: "One\n\n```\ncode\n```", streaming: true });
+    const streamed = html(live.md());
+    live.state.streaming = false;
+    flushSync();
+    expect(html(live.md())).toBe(streamed);
+    live.state.text = "";
+    live.state.streaming = true;
+    flushSync();
+    expect(html(live.md())).toBe("");
+    live.state.text = "Two";
+    flushSync();
+    expect(html(live.md())).toBe("<p>Two</p>\n");
+  });
+});
