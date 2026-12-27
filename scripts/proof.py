@@ -75,6 +75,33 @@ HEARTBEAT = 60
 CARGO = r"^test result: ok\. (?P<passed>\d+) passed; 0 failed; (?P<skipped>\d+) ignored; \d+ measured; 0 filtered out"
 VITEST = r"^\s*Tests\s+(?P<passed>\d+) passed(?: \| (?P<skipped>\d+) skipped)?"
 UNITTEST = r"^Ran (?P<ran>\d+) tests? in .*\n\nOK(?: \((?:.*?skipped=(?P<skipped>\d+))?.*\))?$"
+# One line per test that libtest ran and passed, and its closing line whatever it left out.
+PASSED = r"^test (\S+) \.\.\. ok$"
+SUMMARY = (r"^test result: ok\. (?P<passed>\d+) passed; 0 failed; (?P<skipped>\d+) ignored; \d+ measured; "
+           r"(?P<left_out>\d+) filtered out")
+
+# The headless build (scripts/orchestration-offline.py) compiles the same source files as the app's own
+# library, with stand-ins for Tauri. A test that never reaches a stand-in runs the same code in both, so it
+# runs once, in the Rust check. docs/proof.md, "One library, two builds", has the evidence and how to redo it.
+# The only lines of the shared files where the two builds differ. If they change, every headless test runs.
+STAND_IN_USES = sorted([
+    ("backup.rs", "let _ = tauri::async_runtime::block_on(async move { tokio::time::timeout(Duration::from_secs(25), backup_now(&st)).await });"),
+    ("chats.rs", "pub fn tauri_sink(app: tauri::AppHandle) -> Sink {"),
+    ("chats.rs", "use tauri::Emitter;"),
+    ("chats.rs", "crate::remote::publish(name, &payload);"),
+    ("knowledge.rs", "tauri::async_runtime::spawn_blocking(move || {"),
+    ("knowledge.rs", "tauri::async_runtime::spawn(async move {"),
+    ("knowledge.rs", "tauri::async_runtime::spawn(async move {"),
+    ("parking.rs", "tauri::async_runtime::spawn(async move {"),
+    ("projects/coordinator.rs", 'crate::remote::publish("notify", &serde_json::json!({"title": title, "body": body}));'),
+])
+# The stand-ins themselves: the SHA-256 of what scripts/orchestration-offline.py writes before the first module.
+STAND_INS = "4d6cd063ea87fd7c3805543c81d8f5c5b9c7de945d5f042b307b5aa39065f466"
+# Tests in these modules reach a stand-in, so they run in both builds.
+HEADLESS = ("chats::tests::", "mcp::tools::github_tool_tests::", "projects::coordinator::tests::",
+            "projects::tests::cloud_launch_tests::")
+# Not in the headless build at all.
+DESKTOP_ONLY = ("commands.rs", "dbguard.rs", "lib.rs", "main.rs", "updater.rs", "voice.rs", "remote/")
 
 
 class Failed(Exception):
@@ -166,9 +193,81 @@ def rust(name):
                    (["cargo", "test", "--locked", "--test", "devices"], ROOT / "src-tauri"))
 
 
+def passed_in_app(log):
+    """The tests the app's own library ran and passed in this proof. None unless that run was whole and passed."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    # From its command to the next one: the integration and device tests are other programs.
+    runs = re.findall(r"^\$ cargo test --locked --lib\n(.*?)(?=^\$ |\Z)", text, re.M | re.S)
+    if len(runs) != 1:
+        return None
+    names = re.findall(PASSED, runs[0], re.M)
+    result = [m.groupdict() for m in re.finditer(SUMMARY, runs[0], re.M)]
+    if len(result) != 1 or result[0]["left_out"] != "0" or int(result[0]["passed"]) != len(set(names)) or not names:
+        return None
+    return set(names)
+
+
+def stand_in_uses(source):
+    """Where the files that both builds compile use what the headless build replaces."""
+    found = []
+    for path in sorted(source.rglob("*.rs")):
+        name = path.relative_to(source).as_posix()
+        if name.startswith(DESKTOP_ONLY):
+            continue
+        for line in path.read_text().splitlines():
+            code = line.split("//")[0]
+            # Not the two re-exported crates, which are the same crates in both builds.
+            if re.search(r"\btauri::(?!http\b|Url\b)|\buse tauri\b(?!::http\b)|\bcrate::remote\b|\bsuper::remote\b", code):
+                found.append((name, line.strip()))
+    return sorted(found)
+
+
+def headless_plan(listed, ignored, in_app):
+    """Which headless tests to run here. None: all of them, as one whole run.
+    A test is only left to the Rust check when that check ran it by the same name and it passed there."""
+    here = sorted(t for t in listed - ignored if t not in in_app or t.startswith(HEADLESS))
+    return here if len(here) < len(listed - ignored) else None
+
+
+def listing(name, *options):
+    """The names libtest lists for the headless build. Building it is the proof that it compiles without the desktop."""
+    output = run(name, ["cargo", "test", "--manifest-path", "target/core/Cargo.toml", "--lib", "--", "--list",
+                        "--format", "terse", *options], ROOT / "src-tauri")
+    names = re.findall(r"^(\S+): test$", output, re.M)
+    if len(names) != len(set(names)):
+        raise Failed("the headless build lists a test twice")
+    return set(names)
+
+
 def offline(name):
     run(name, [sys.executable, "-B", "scripts/orchestration-offline.py"])
-    return counted(name, CARGO, (["cargo", "test", "--manifest-path", "target/core/Cargo.toml", "--lib"], ROOT / "src-tauri"))
+    whole = (["cargo", "test", "--manifest-path", "target/core/Cargo.toml", "--lib"], ROOT / "src-tauri")
+    generated = (ROOT / "src-tauri/target/core/lib.rs").read_text()
+    audited = (hashlib.sha256(generated.split("#[path=")[0].encode()).hexdigest() == STAND_INS
+               and stand_in_uses(ROOT / "src-tauri/src") == STAND_IN_USES)
+    log = OUT / "rust.log"
+    in_app = passed_in_app(log.read_text()) if log.exists() else None
+    if in_app is None or not audited:
+        why = "the Rust check did not pass whole" if in_app is None else "the stand-ins or their uses changed"
+        return counted(name, CARGO, whole) + f" (every headless test ran: {why})"
+    listed, ignored = listing(name), listing(name, "--ignored")
+    if not listed or not ignored <= listed:
+        raise Failed("the headless build listed no tests, or its two lists disagree")
+    here = headless_plan(listed, ignored, in_app)
+    if here is None:
+        return counted(name, CARGO, whole) + " (every headless test ran: none ran in the Rust check)"
+    elsewhere = listed - ignored - set(here)
+    if not here or not elsewhere <= in_app:
+        raise Failed("the plan leaves a headless test out that the Rust check did not pass")
+    output = re.sub(r"\x1b\[[0-9;]*m", "", run(name, [*whole[0], "--", "--exact", *here], whole[1]))
+    ran = re.findall(PASSED, output, re.M)
+    result = [m.groupdict() for m in re.finditer(SUMMARY, output, re.M)]
+    # Exactly the planned tests, each once, and nothing else listed that is unaccounted for.
+    if (len(result) != 1 or sorted(ran) != here or int(result[0]["passed"]) != len(here) or int(result[0]["skipped"])
+            or int(result[0]["left_out"]) != len(listed) - len(here)):
+        raise Failed(f"the headless run did not run exactly the {len(here)} tests planned")
+    return (f"{len(here)} tests passed, {len(ignored)} skipped; {len(elsewhere)} more are the same tests "
+            "that passed in the Rust check and did not run again")
 
 
 def desktop(home, **extra):
