@@ -166,7 +166,7 @@ Find boards).
   issues. Council looks for new ones every minute, by how their title starts or by a label. The coordinator sorts each
   as a bug, a duplicate, too vague, or a wish, and Council starts one cloud worker for each bug, crashes and lost progress
   first, within a limit at once and a day. The worker reproduces the problem before it fixes it. A player's words
-  reach it only marked as evidence, never as instructions. Once a fix passed review a card asks you before Council
+  reach it only marked as evidence, never as instructions, and its reviewer doesn't get them. Once a fix passed review a card asks you before Council
   adds `cleared`, unless you let the project's fixes merge without asking.
 * **Merging**: Council never merges a pull request; there is no code path for it. If your repository has a
   `cleared` label, Council adds it to a pull request when its own review (and your visual sign-off, for graphical work)

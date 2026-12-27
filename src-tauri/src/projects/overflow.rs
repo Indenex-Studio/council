@@ -56,7 +56,7 @@ fn unsuitable(st: &AppState, t: &Thread) -> Result<Option<&'static str>> {
     }
     let facts = dispatch::facts(&st.store, &t.id)?;
     // Work that needs this computer (a GPU, art software, local hardware) never moves.
-    let request = json!({"title": t.title, "task": t.task, "task_kind": facts["task_kind"]});
+    let request = json!({"title": t.title, "task": super::player_reports::without_report(&t.task), "task_kind": facts["task_kind"]});
     if super::placement::local_only(&request).is_some() {
         return Ok(Some("it needs this computer"));
     }

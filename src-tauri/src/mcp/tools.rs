@@ -199,6 +199,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "severity": {"type": "string", "enum": ["critical", "normal", "cosmetic"], "description": "critical: a crash, lost progress or can't play. cosmetic: only looks wrong"},
                 "title": {"type": "string", "description": "For a bug: the worker's title, in your own words"},
                 "notes": {"type": "string", "description": "For a bug: where to look and what matters, in your own words"},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "For a bug: the files or folders the fix most likely touches, as narrow as you can. Other work on them waits meanwhile"},
                 "duplicate_of": {"type": "integer", "description": "The issue that already covers it"},
                 "visual": {"type": "boolean", "description": "Fixing it changes how something looks, so the user signs off the visuals"}
             }),

@@ -287,7 +287,11 @@ async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sh
             Ok(()) => Ok(None),
             Err(_) => match github::clearance::used(st, repo).await {
                 Ok(false) => Ok(None),
-                Ok(true) => super::player_reports::hold(st, sink, t, url, sha, true),
+                // Without the yes the label must not stay on either.
+                Ok(true) => match super::player_reports::keep_uncleared(st, sink, t, repo, url).await {
+                    Ok(_) => super::player_reports::hold(st, sink, t, url, sha, true),
+                    Err(e) => Err(e.context(format!("Council couldn't confirm that `cleared` is off, so check {url} now: GitHub may merge it"))),
+                },
                 Err(e) => Err(e),
             },
         };

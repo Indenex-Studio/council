@@ -17,6 +17,8 @@ use std::{path::Path, sync::Arc};
 const PER_PASS: usize = 5;
 /// When one that wasn't settled is read again. A new review or sign-off is looked at right away.
 const AGAIN_MS: i64 = 30 * 60_000;
+/// When a fix that waits for the user's yes is looked at again.
+const HELD_MS: i64 = 2 * 60_000;
 
 /// The worker's latest evidence, and the commit of its latest review.
 fn reviewed(st: &AppState, t: &Thread) -> Result<(String, String)> {
@@ -64,10 +66,10 @@ fn at_work(st: &AppState, t: &Thread) -> bool {
         || t.status == "cloud_pending" && autopilot::web_session_active(&st.store, t).unwrap_or(true)
 }
 
-fn due(st: &AppState, key: String) -> bool {
+fn due(st: &AppState, key: String, every: i64) -> bool {
     let now = now_ms();
     let mut polls = st.claude_polls.lock().unwrap_or_else(|p| p.into_inner());
-    if polls.get(&key).is_some_and(|at| now - at < AGAIN_MS) {
+    if polls.get(&key).is_some_and(|at| now - at < every) {
         return false;
     }
     polls.insert(key, now);
@@ -76,17 +78,32 @@ fn due(st: &AppState, key: String) -> bool {
 
 pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
     let s = st.settings();
-    // Council's own writes: only with handoffs on and without "Ask before changing GitHub".
-    if !autopilot::enabled(st) || !s.github_enabled || s.github_confirm_writes {
+    if !s.github_enabled {
         return;
     }
+    // Council's own writes: only with handoffs on and without "Ask before changing GitHub".
+    let may_clear = autopilot::enabled(st) && !s.github_confirm_writes;
     let mut read = 0;
     for t in st.store.threads(None).unwrap_or_default() {
-        if t.kind != "worker" || t.pr_url.is_none() || at_work(st, &t) {
+        let Some(url) = t.pr_url.as_deref().filter(|_| t.kind == "worker") else { continue };
+        let Ok((evidence, sha)) = reviewed(st, &t) else { continue };
+        if autopilot::closed(st, &t.id, &sha) {
             continue;
         }
-        let Ok((evidence, sha)) = reviewed(st, &t) else { continue };
-        if autopilot::closed(st, &t.id, &sha) || !due(st, format!("clear:{}:{evidence}{}", t.id, player_reports::ok_key(st, &t))) {
+        // A fix that waits for the user's yes doesn't keep the label, also while its worker is busy.
+        if player_reports::ensure_may_merge(st, &t).is_err() && due(st, format!("uncleared:{}", t.id), HELD_MS) {
+            let repo = url.strip_prefix("https://github.com/").and_then(|r| r.split_once("/pull/")).map(|(r, _)| r).unwrap_or_default();
+            match player_reports::keep_uncleared(st, sink, &t, repo, url).await {
+                Ok(Some(_)) => {}
+                Ok(None) => autopilot::close(st, &t.id, &sha),
+                Err(e) => eprintln!("council: couldn't check that the pull request of thread {} isn't cleared: {e:#}", t.number),
+            }
+            read += 1;
+            if read == PER_PASS {
+                return;
+            }
+        }
+        if !may_clear || at_work(st, &t) || !due(st, format!("clear:{}:{evidence}{}", t.id, player_reports::ok_key(st, &t)), AGAIN_MS) {
             continue;
         }
         match look(st, sink, &t).await {
@@ -156,10 +173,11 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     }
     // A fix for a player's report: the user is asked once for a commit, and their yes brings it back here.
     if player_reports::ensure_may_merge(st, &t).is_err() {
-        if !pr.labelled {
-            if let Some(text) = player_reports::hold(st, sink, &t, &url, head, false)? {
-                note(st, sink, &t.id, &text);
-            }
+        if pr.labelled {
+            player_reports::keep_uncleared(st, sink, &t, repo, &url).await?;
+        }
+        if let Some(text) = player_reports::hold(st, sink, &t, &url, head, false)? {
+            note(st, sink, &t.id, &text);
         }
         return Ok(false);
     }
