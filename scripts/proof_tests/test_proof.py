@@ -87,7 +87,7 @@ class Plan(unittest.TestCase):
 STAND_IN = """
 def only(name):
     go = ROOT / "src-tauri/target/go"
-    while not go.exists():
+    while not go.exists() or not go.read_text():  # there a moment before it says anything
         time.sleep(0.02)
     if go.read_text() != "pass":
         raise Failed("it broke")
@@ -155,6 +155,15 @@ class Running(unittest.TestCase):
         self.assertIn("Council proof: PASS", got.stdout)
         # Still there for whoever asks later.
         self.assertIn("Council proof: PASS", self.ask("--result").stdout)
+
+    def test_a_check_waits_until_the_file_it_waits_for_says_something(self):
+        child = self.begin()
+        self.go.write_text("")
+        for line in child.stdout:  # it looks many times between two of these
+            if line.startswith("...   only"):
+                break
+        self.go.write_text("pass")
+        self.assertEqual(child.wait(30), 0)
 
     def test_asking_again_follows_the_same_run(self):
         first = self.begin()

@@ -35,7 +35,7 @@ def stand_in(name):
         say = (told / name).read_text() if (told / name).exists() else "pass"
         if say == "wait":
             (told / "pid").write_text(str(os.getpid()))
-            while (told / name).read_text() == "wait":
+            while (told / name).read_text() in ("wait", ""):  # empty for a moment while it is written
                 time.sleep(0.02)
             say = (told / name).read_text()
         if say == "litter":
@@ -132,6 +132,7 @@ class Repo(unittest.TestCase):
         self.git("init", "-q")
         self.base = self.commit("main")
         self.first = self.change("docs/b.md")  # main itself is never spared a check
+        self.user = None  # who runs the proof, when that is somebody else
         self.told = self.home / "told"
         self.told.mkdir(parents=True)
 
@@ -162,7 +163,7 @@ class Repo(unittest.TestCase):
         """Run the proof and return (the checks that ran, its report). `code`: the exit code it must end with."""
         (self.told / "ran").unlink(missing_ok=True)
         got = subprocess.run([sys.executable, "-B", "scripts/proof.py", "--base", self.base, *flags], cwd=self.root, env={**self.env, **env},
-                             capture_output=True, text=True, timeout=120)
+                             capture_output=True, text=True, timeout=120, user=self.user)
         self.assertEqual(got.returncode, code, got.stdout + got.stderr)
         ran = sorted((self.told / "ran").read_text().split()) if (self.told / "ran").exists() else []
         return ran, got.stdout + got.stderr
@@ -394,7 +395,7 @@ class NoReuse(Repo):
         self.tell(offline="wait")
         child = subprocess.Popen([sys.executable, "-B", "scripts/proof.py", "--base", self.base], cwd=self.root, env=self.env,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        while not (self.told / "pid").exists():
+        while not (self.told / "pid").exists() or not (self.told / "pid").read_text():
             time.sleep(0.02)
         os.kill(int((self.told / "pid").read_text()), signal.SIGKILL)
         self.assertEqual(child.wait(30), 2)
@@ -504,7 +505,7 @@ class NoReuse(Repo):
         for tool in ("rustc", "cargo", "node", "cc", "pkg-config", "dpkg-query"):  # without npm, no run gets this far
             ran, said = self.retry(TOOL_FAILS=tool)
             self.assertEqual(ran, ALL, tool)
-            self.assertIn("the tools here don't all answer, so nothing is reused", said)
+            self.assertIn("the tools here don't all answer, or something they use can't be looked at, so nothing is reused", said)
         # The script that decides all this is one of them.
         self.passed()
         self.change("scripts/proof.py", (self.root / "scripts/proof.py").read_text() + "\n# changed\n")
@@ -877,6 +878,59 @@ class NoReuse(Repo):
                 (folder / "index.js").write_text(str(time.time_ns()))
                 self.assertEqual(self.retry(SOME_PATHS=value)[0], ALL, folder)
 
+    def test_who_may_run_or_read_a_file_counts(self):
+        wrapper, linker, part = self.home / "wrapper", self.home / "linker", self.home / "folder/deep/part"
+        part.parent.mkdir(parents=True)
+        for file in (wrapper, linker, part):
+            file.write_text("#!/bin/sh\n")
+            file.chmod(0o755)
+        (self.home / ".cargo").mkdir()
+        (self.home / ".cargo/config.toml").write_text(f'[build]\nrustc-wrapper = "{linker}"\n')
+        (self.root / ".git/info").mkdir(exist_ok=True)
+        (self.root / ".git/info/exclude").write_text("hidden.sh\n")
+        self.write("hidden.sh", "x")
+        env = {"RUSTC_WRAPPER": str(wrapper), "SOME_FOLDER": str(self.home / "folder")}
+        self.prove(**env)
+        for path, mode in ((wrapper, 0o644), (wrapper, 0o755), (linker, 0o644), (part, 0o644), (part.parent, 0o700), (self.home / "folder", 0o700),
+                           (self.bin / "cc", 0o700), (self.root / "hidden.sh", 0o400), (self.root / "src/main.ts", 0o444), (self.root / "dist", 0o700)):
+            self.assertEqual(self.retry(**env)[0], [], path)
+            self.assertNotEqual(path.stat().st_mode & 0o777, mode)
+            path.chmod(mode)
+            self.assertEqual(self.retry(**env)[0], ALL, path)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        # What the settings file names counts by what it holds, too. So does where a link leads, to a file just like it.
+        linker.write_text("#!/bin/bash\n")
+        self.assertEqual(self.retry(**env)[0], ALL)
+        other = self.home / "elsewhere/wrapper"
+        other.parent.mkdir()
+        shutil.move(wrapper, other)
+        wrapper.symlink_to(other)
+        self.assertEqual(self.retry(**env)[0], ALL)
+        self.assertEqual(self.retry(**env)[0], [])
+
+    def test_a_folder_that_cant_be_listed_runs_everything(self):
+        closed = self.home / "folder/closed"
+        closed.mkdir(parents=True)
+        (closed / "part.js").write_text("one")
+        if os.geteuid() == 0:  # root can list everything
+            self.user = 65534
+            for path in (self.home, *self.home.rglob("*")):
+                os.chown(path, self.user, self.user, follow_symlinks=False)
+        env = {"SOME_FOLDER": str(self.home / "folder")}
+        self.prove(**env)
+        self.assertEqual(self.retry(**env)[0], [])
+        closed.chmod(0o311)  # no list of what is in it, but part.js can be read by its name
+        self.addCleanup(closed.chmod, 0o755)
+        self.assertEqual(self.retry(**env)[0], ALL)
+        for text in ("two", "three"):
+            (closed / "part.js").write_text(text)
+            ran, said = self.retry(**env)
+            self.assertEqual(ran, ALL)
+            self.assertIn("something they use can't be looked at, so nothing is reused", said)
+        closed.chmod(0o755)
+        self.assertEqual(self.retry(**env)[0], ALL)
+        self.assertEqual(self.retry(**env)[0], [])
+
     def test_a_history_that_lost_a_failure_or_is_out_of_order_proves_nothing(self):
         runs, listed = self.store() / "runs.jsonl", self.root / "src-tauri/target/proof-runs.jsonl"
 
@@ -1019,7 +1073,7 @@ class NoReuse(Repo):
         self.tell(offline="wait")
         first = subprocess.Popen([sys.executable, "-B", "scripts/proof.py", "--base", self.base, "--retry"], cwd=self.root, env=self.env,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        while not (self.told / "pid").exists():
+        while not (self.told / "pid").exists() or not (self.told / "pid").read_text():
             time.sleep(0.02)
         # Whoever asks for the whole proof now must not be handed the retry's report.
         ran, said = self.prove(code=2)

@@ -375,22 +375,38 @@ def marks(path):
 
 
 def contents(path):
-    """What a file holds, as a hash; of a huge one, its marks. None when there is no such file."""
-    if not os.path.isfile(path):
+    """Where a file really is, who may do what with it, and what it holds, as a hash; of a huge one, its marks. None when
+    there is no such file, and OSError when that can't be told."""
+    try:
+        about = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
         return None
-    return marks(path) if os.path.getsize(path) > 1 << 26 else hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    if not stat.S_ISREG(about.st_mode):
+        return None
+    held = marks(path) if about.st_size > 1 << 26 else hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return os.path.realpath(path), allowed(about), held
+
+
+def allowed(about):
+    """Who may read, write and run a file, or list and enter a folder."""
+    return stat.S_IMODE(about.st_mode), about.st_uid, about.st_gid
 
 
 def tree(folder, *skip):
     """The marks of every file below a folder, and the links in it to folders, which are not followed, and to files of
-    Node's packages. A folder that can't be read is as closed to the checks."""
-    found, links = [], []
-    for at, folders, files in os.walk(folder, onerror=lambda e: found.append((e.filename, "closed"))):
+    Node's packages. OSError when a part of it can't be looked at: a check could still read a file there by its name."""
+    if not os.path.lexists(folder):
+        return [(folder, "missing")], []
+
+    def closed(error):
+        raise error
+    found, links = [(folder, allowed(os.stat(folder)))], []
+    for at, folders, files in os.walk(folder, onerror=closed):
         folders[:] = sorted(f for f in folders if os.path.join(at, f) not in skip)
         found += [(os.path.join(at, f), marks(os.path.join(at, f))) for f in sorted(files) if os.path.join(at, f) not in skip]
         links += [os.path.join(at, f) for f in folders if os.path.islink(os.path.join(at, f))]
         links += [link for f in files if os.path.islink(link := os.path.join(at, f)) and packages_of(link)]
-        found += [(os.path.join(at, f), "folder") for f in folders]
+        found += [(os.path.join(at, f), allowed(os.lstat(os.path.join(at, f)))) for f in folders]
     return found + [(link, os.readlink(link)) for link in links], links
 
 
@@ -464,6 +480,8 @@ def surroundings(environ):
         # A folder that holds the checkout, the home folder or everyone's passing files can't be looked at whole.
         busy = {str(up) for f in (ROOT, Path.home(), Path(tempfile.gettempdir())) for up in (f.resolve(), *f.resolve().parents)}
         named = [v for k, v in settings if k not in ("PATH", *WRITTEN, *TEMPORARY)] + [value for _, value in git_settings]
+        # The settings files name others in their turn, such as the wrapper for rustc or the linker in cargo's.
+        named += [line for f in files[1:] if os.path.isfile(f) for line in Path(f).read_text(errors="surrogateescape").splitlines()]
         for path in sorted({path for v in named for path in named_paths(v)}):
             if os.path.isfile(path):
                 files.append(path)
@@ -496,18 +514,19 @@ def surroundings(environ):
 
 
 def files_in(folder, *skip):
-    """(path, mode as git writes it, contents) of everything in a folder, and ValueError for what is no file."""
+    """(path, mode as git writes it, contents, who may use it) of everything in a folder, and ValueError for what is no
+    file."""
     for entry in sorted(os.scandir(ROOT / folder), key=lambda e: e.name):
         path = os.path.relpath(entry.path, ROOT)
         if entry.is_symlink():
-            yield path, "120000", os.fsencode(os.readlink(entry.path))
+            yield path, "120000", os.fsencode(os.readlink(entry.path)), None
         elif path in skip:
             continue
         elif entry.is_dir():
-            yield path, "folder", b""
+            yield path, "folder", b"", allowed(entry.stat())
             yield from files_in(path, *skip)
         elif entry.is_file():
-            yield path, "100755" if entry.stat().st_mode & stat.S_IXUSR else "100644", Path(entry.path).read_bytes()
+            yield path, "100755" if entry.stat().st_mode & stat.S_IXUSR else "100644", Path(entry.path).read_bytes(), allowed(entry.stat())
         else:
             raise ValueError(f"{path} is no file")
 
@@ -522,12 +541,13 @@ def made_files(name):
         for made in MADE[name]:
             here = ROOT / made
             if here.is_dir() and not here.is_symlink():
-                found += [(path, mode, hashlib.sha256(data).hexdigest() if mode != "120000" else os.fsdecode(data))
-                          for path, mode, data in files_in(made, f"{CARGOS[name]}/target")]
+                found.append((made, "folder", "", allowed(here.stat())))
+                found += [(path, mode, hashlib.sha256(data).hexdigest() if mode != "120000" else os.fsdecode(data), who)
+                          for path, mode, data, who in files_in(made, f"{CARGOS[name]}/target")]
             elif os.path.lexists(here):
-                found.append((made, "120000", os.readlink(here)))
+                found.append((made, "120000", os.readlink(here), None))
         kept, links = tree(str(ROOT / CARGOS[name]), *(str(ROOT / f) for f in others), *map(str, (OUT, LOCK, RUN_LOG, EARLIER)))
-        links = [(path, to) for path, mode, to in found if mode == "120000"] + [(os.path.relpath(link, ROOT), os.readlink(link)) for link in links]
+        links = [(path, to) for path, mode, to, _ in found if mode == "120000"] + [(os.path.relpath(link, ROOT), os.readlink(link)) for link in links]
     except (OSError, ValueError):
         return None
     if any(LINKS.get(path) != to for path, to in links):
@@ -551,7 +571,7 @@ def other_files(commit):
         committed[os.fsdecode(path)] = about.decode().split()[::2]  # mode and name
     folders = {str(parent) for path in committed for parent in Path(path).parents}
     try:
-        for path, mode, data in files_in("", *RENEWED, *MADE["build"]):
+        for path, mode, data, who in files_in("", *RENEWED, *MADE["build"]):
             if mode == "120000":
                 return None  # it can stand for anything, also when the commit has it: what it points to isn't compared
             if path in committed:
@@ -559,7 +579,10 @@ def other_files(commit):
                 if committed.pop(path) != [mode, named]:
                     return None
             elif path not in folders:
-                other.append((path, mode, hashlib.sha256(data).hexdigest()))
+                other.append((path, mode, hashlib.sha256(data).hexdigest(), who))
+            # The commit says no more than whether its owner may run a file. Anything else but the usual counts.
+            if who and (who[0] & 0o7700 != (0o600 if mode == "100644" else 0o700) or who[1] != os.geteuid()):
+                other.append((path, who))
     except (OSError, ValueError):
         return None
     # What is left of the commit isn't in the checkout.
@@ -757,7 +780,7 @@ def kept(passed):
 def plan(run_id, commit, base_commit, mine, around, other, left):
     """For --retry. ({check: its earlier pass, which stands}, {check: why it runs again})."""
     never = ("this worker and container can't be told from any other, so nothing is reused" if not mine else
-             "the tools here don't all answer, so nothing is reused" if not around else
+             "the tools here don't all answer, or something they use can't be looked at, so nothing is reused" if not around else
              "files here are not as committed, or can't be told apart, so nothing is reused" if not other else
              "main itself, and a commit that changes the version, are always proven whole" if release(base_commit, commit) else None)
     if never:

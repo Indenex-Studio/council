@@ -104,7 +104,8 @@ It runs what failed, what belongs with it, and everything the fix can reach. It 
   folders it names, also in a list and with spaces. Links in those folders are followed, and a link into a `node_modules`
   folder counts for all of that folder. One to a folder that is always in use, such as the home folder, makes the retry
   run everything. A tool replaced by another of the same version, size
-  and date shows. Four variables that differ from shell to shell don't count (`HARMLESS` in the
+  and date shows, and so does a change of who may run, read or write a file or folder. While a folder among these can't
+  be listed, nothing is left out. Four variables that differ from shell to shell don't count (`HARMLESS` in the
   script). Values are only kept as part of one hash. A session that was started again has other variables, so its first
   retry runs everything.
 - **All of that still holds at the end.** When anything a reused check relies on changed while the others ran, the
