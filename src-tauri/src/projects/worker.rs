@@ -1029,7 +1029,12 @@ async fn send(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), text: Prompt
                 ctx.turns_due += 1;
                 ctx.starts_pending.insert(ctx.rpc_next);
                 let mut params = codex::turn_start_params(t, &text)?;
-                if std::mem::take(&mut ctx.profile.resting) || ctx.profile.supported == Some(true) {
+                // An unanswered update may still leave the chat resting: Codex can refuse the message that
+                // asked for Council's profile, and this one mustn't run without it.
+                if std::mem::take(&mut ctx.profile.resting)
+                    || ctx.profile.supported == Some(true)
+                    || !ctx.profile.requests.is_empty()
+                {
                     params["permissions"] = json!(codex::COUNCIL_PROFILE);
                 }
                 write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", params)).await?;
@@ -2603,6 +2608,18 @@ mod worker_tests {
         helper["params"]["threadId"] = json!("another");
         assert!(line(&mut ctx, helper).await.is_empty());
         assert_eq!(line(&mut ctx, goal("complete")).await[0]["params"]["permissions"], ":read-only");
+
+        // Two messages before Codex answers anything: it may refuse the first, so the second asks too.
+        let mut ctx = new();
+        let rest = line(&mut ctx, session.clone()).await;
+        let (first, second) = (say(&mut ctx).await, say(&mut ctx).await);
+        for turn in [&first, &second] {
+            assert_eq!(turn["method"], "turn/start");
+            assert_eq!(turn["params"]["permissions"], "council");
+        }
+        line(&mut ctx, ok(&rest[0]["id"])).await;
+        assert!(line(&mut ctx, refused(&first["id"])).await.is_empty());
+        assert_eq!(line(&mut ctx, started(&second["id"])).await[0]["params"]["permissions"], ":read-only");
 
         // An older Codex: no message to the user, no second try, and turns as before.
         let mut ctx = new();
