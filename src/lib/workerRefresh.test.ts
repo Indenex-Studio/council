@@ -5,9 +5,11 @@ import { projects } from "./projects.svelte";
 import { api, type Thread, type ThreadEvent, type ThreadStatus, type WorkerRow } from "./api.svelte";
 
 let emit: (event: ThreadEvent) => void;
+let reconnect: () => void;
 vi.mock("./api.svelte", () => ({
   onEvent: async (name: string, callback: typeof emit) => {
     if (name === "thread-event") emit = callback;
+    if (name === "remote-reconnected") reconnect = callback as () => void;
   },
   api: { projectsList: async () => [], decisionsOpen: async () => [], workersList: vi.fn(async () => []) },
 }));
@@ -214,16 +216,42 @@ it("retries a failed read by itself, so the last update still shows", async () =
   expect(list).toHaveBeenCalledTimes(3);
 });
 
-it("stops retrying after five attempts, and the next event reads again", async () => {
+it("backs off while reads fail, however many events come in, and shows the last update without another one", async () => {
+  list.mockImplementation(async () => { throw new Error("offline"); });
+  // A minute of failed reads under constant events: 1, 2, 4 and then 8 seconds apart.
+  for (let i = 0; i < 200; i++) {
+    status(`w${i % 30}`, i % 2 ? "working" : "waiting_for_you");
+    activity(`w${(i + 7) % 30}`, `step ${i}`);
+    await settle(300);
+  }
+  status("w0", "failed");
+  expect(list.mock.calls.length).toBeGreaterThan(5);
+  expect(list.mock.calls.length).toBeLessThanOrEqual(11);
+  // The burst is over and nothing else will be sent. The connection returns.
+  list.mockReset().mockImplementation(async () => snapshot());
+  await settle(8300);
+  expect(list).toHaveBeenCalledTimes(1);
+  expect(projects.workers).toEqual(saved);
+});
+
+it("starts the backoff over after a read succeeds", async () => {
+  for (let round = 0; round < 2; round++) {
+    list.mockClear().mockRejectedValueOnce(new Error("offline")).mockRejectedValueOnce(new Error("offline"));
+    status("w0", round ? "failed" : "waiting_for_you");
+    await settle(300 + 1000 + 2000);
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(projects.workers).toEqual(saved);
+  }
+});
+
+it("reads at once when Remote reconnects, instead of sitting out the backoff", async () => {
   list.mockImplementation(async () => { throw new Error("offline"); });
   status("w0", "failed");
-  await settle(120_000);
-  expect(list).toHaveBeenCalledTimes(6);
-  list.mockImplementation(async () => snapshot());
-  // Even activity alone, which would otherwise need no read.
-  activity("w1", "back");
-  await settle(300);
-  expect(list).toHaveBeenCalledTimes(7);
+  await settle(20_000);
+  list.mockReset().mockImplementation(async () => snapshot());
+  reconnect();
+  await settle(0);
+  expect(list).toHaveBeenCalledTimes(1);
   expect(projects.workers).toEqual(saved);
 });
 
@@ -232,19 +260,119 @@ it("still reports a failed read to whoever asked for it", async () => {
   await expect(projects.loadWorkers()).rejects.toThrow("offline");
 });
 
-it("a read that never answers doesn't hold up later ones", async () => {
+it("recovers from a read that never answers without another event", async () => {
   const reads = slowly();
-  status("w0", "waiting_for_you");
+  status("w0", "failed");
   await settle(300);
-  status("w1", "waiting_for_you");
-  await settle(4000);
   expect(reads).toHaveLength(1);
-  await settle(1000);
+  await settle(4900);
+  expect(reads).toHaveLength(1);
+  await settle(100);
   expect(reads).toHaveLength(2);
   reads[1].arrive();
   await settle(0);
   expect(projects.workers).toEqual(saved);
+  await settle(120_000);
+  expect(reads).toHaveLength(2);
   reads[0].arrive();
   await settle(0);
   expect(projects.workers).toEqual(saved);
+});
+
+it("never has more than four reads under way, whoever asks, and answers all of them", async () => {
+  const reads = slowly();
+  for (let i = 0; i < 400; i++) {
+    status(`w${i % 30}`, i % 2 ? "working" : "waiting_for_you");
+    await settle(300);
+  }
+  // Two minutes without any answer.
+  expect(reads).toHaveLength(3);
+  const asked = Array.from({ length: 10 }, () => projects.loadWorkers());
+  expect(reads).toHaveLength(4);
+  status("w0", "failed");
+  reads[0].fail();
+  await settle(0);
+  // One read, started after the nine had asked, answers them all.
+  expect(reads).toHaveLength(5);
+  for (const read of reads.slice(1)) read.arrive();
+  await Promise.all(asked);
+  await settle(300);
+  for (const read of reads) read.arrive();
+  await settle(0);
+  expect(shown("w0")?.status).toBe("failed");
+  expect(projects.workers).toEqual(saved);
+});
+
+it("a late reply doesn't put older activity over what is already shown", async () => {
+  const reads = slowly();
+  activity("w5", "old");
+  status("w0", "waiting_for_you");
+  await settle(300);
+  activity("w5", "newer");
+  activity("w6", "newest");
+  await settle(300);
+  expect(shown("w5")?.last_activity).toBe("newer");
+  // Asked for before both, arrives after they are on screen.
+  reads[0].arrive();
+  await settle(0);
+  expect(shown("w0")?.status).toBe("waiting_for_you");
+  expect(shown("w5")?.last_activity).toBe("newer");
+  expect(shown("w6")?.last_activity).toBe("newest");
+  expect(shown("w6")!.updated_at!).toBeGreaterThan(shown("w5")!.updated_at!);
+});
+
+it("a late reply keeps newer activity when a later read is still under way or fails", async () => {
+  const reads = slowly();
+  status("w0", "waiting_for_you");
+  await settle(300);
+  activity("w5", "newer");
+  await settle(300);
+  const asked = projects.loadWorkers().catch(() => "failed");
+  reads[0].arrive();
+  await settle(0);
+  expect(shown("w5")?.last_activity).toBe("newer");
+  reads[1].fail();
+  expect(await asked).toBe("failed");
+  expect(shown("w5")?.last_activity).toBe("newer");
+  await settle(1000);
+  reads[2].arrive();
+  await settle(0);
+  expect(projects.workers).toEqual(saved);
+});
+
+it("a late reply to an unanswered read keeps activity shown since", async () => {
+  const reads = slowly();
+  status("w0", "waiting_for_you");
+  await settle(5300);
+  activity("w5", "after both reads began");
+  await settle(300);
+  expect(reads).toHaveLength(2);
+  reads[0].arrive();
+  await settle(0);
+  expect(shown("w5")?.last_activity).toBe("after both reads began");
+  reads[1].arrive();
+  await settle(0);
+  expect(shown("w5")?.last_activity).toBe("after both reads began");
+  await settle(3300);
+  reads[2].arrive();
+  await settle(0);
+  expect(projects.workers).toEqual(saved);
+});
+
+it("doesn't carry activity over a turn's end or into a new run", async () => {
+  const reads = slowly();
+  status("w0", "waiting_for_you");
+  await settle(300);
+  activity("w5", "of the old turn");
+  status("w5", "idle");
+  activity("w6", "of the old run");
+  reads[0].arrive();
+  await settle(300);
+  Object.assign(row("w6"), { generation: 2, last_activity: null });
+  const asked = projects.loadWorkers();
+  reads.at(-1)!.arrive();
+  await asked;
+  expect(shown("w5")?.last_activity).toBeNull();
+  expect(shown("w6")).toEqual(row("w6"));
+  for (const read of reads) read.arrive();
 });

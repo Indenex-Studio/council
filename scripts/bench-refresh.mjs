@@ -29,17 +29,31 @@ const LINKS = {
   fast: null,
   slow: { offline: false, latency: 40, downloadThroughput: 20e6 / 8, uploadThroughput: 10e6 / 8 },
 };
-const PROJECTS = 12, ACTIVE = 30, FINISHED = 370, HISTORY = 400, SECONDS = 8;
+const PROJECTS = 12, ACTIVE = 30, FINISHED = 370, HISTORY = 400;
 const EVENTS_PER_SECOND = 30, STATUS_EVERY = 25; // each worker is active once a second; 1 in 25 changes status
+// Projects opened: six for the first time, then A/B/A among them. The clicks are this far apart, however long a visit takes.
+const VISITS = [0, 1, 2, 3, 4, 5, 0, 1, 0, 2, 0, 3], VISIT_MS = 1000, FIRST_VISIT_MS = 1500;
+
+// The whole load, in milliseconds from its start. Fixed in advance, so both builds get the same events, messages
+// and clicks at the same times, whatever they do with them. The project's newest message comes just before its click.
+const SCHEDULE = [
+  ...Array.from({ length: (FIRST_VISIT_MS + VISITS.length * VISIT_MS) * EVENTS_PER_SECOND / 1000 }, (_, i) => ({ at: Math.round(i * 1000 / EVENTS_PER_SECOND), kind: "event", n: i + 1 })),
+  ...VISITS.flatMap((p, i) => [{ at: FIRST_VISIT_MS + i * VISIT_MS - 100, kind: "message", i, p }, { at: FIRST_VISIT_MS + i * VISIT_MS, kind: "visit", i, p }]),
+].sort((a, b) => a.at - b.at);
+// The load ends with the last visit's time, and three more updates follow at fixed times: the last of the burst, then
+// single ones, far enough apart for everything before to have settled.
+const LOAD_MS = FIRST_VISIT_MS + VISITS.length * VISIT_MS, QUIET = 2, QUIET_MS = 6500;
 
 const words = "worker reads the queue then writes a bounded page of results back to the store and checks it ".repeat(40);
 const pid = n => `p${n % PROJECTS}`;
 
-function world() {
-  let clock = 1_800_000_000_000;
+/** `start` is when the load starts. Everything already there is older, and each later change is newer than the last. */
+function world(start) {
+  let last = start;
+  const ago = minutes => start - minutes * 60_000;
   const thread = (id, n, extra) => ({ id, project_id: pid(n), number: n + 1, title: `Task ${n + 1}`, task: words.slice(0, 1800),
     backend: "claude", account_id: "a1", model: null, profile: "edit_in_worktree", status: "done", generation: 1, session_id: "s",
-    worktree_path: null, branch: `work/${id}`, base: "main", issue: null, pr_url: null, started_at: clock, updated_at: clock + n,
+    worktree_path: null, branch: `work/${id}`, base: "main", issue: null, pr_url: null, started_at: ago(600 - n), updated_at: ago(600 - n),
     last_activity: null, created_by: "coordinator", error: null, plan: null, extra_allow: [], kind: "worker", visual: false,
     cloud: false, cloud_env: null, cloud_monitor: null, ...extra });
   const workers = Array.from({ length: FINISHED + ACTIVE }, (_, n) => {
@@ -50,12 +64,12 @@ function world() {
   const projects = Array.from({ length: PROJECTS }, (_, n) => ({ id: `p${n}`, name: `Project ${n}`, short: `p${n}`, instructions: "",
     repo_path: null, base_branch: "main", github_repo: null, coordinator_backend: "claude", coordinator_account_id: "a1",
     default_worker_accounts: ["a1"], worker_tools: { mcp_off: [], knowledge_paths: [], player_reports: {} }, coordinator_prompt: "",
-    coordinator_rules: "", reviewer_account_id: null, both_reply: false, board: null, created_at: n, updated_at: n }));
+    coordinator_rules: "", reviewer_account_id: null, both_reply: false, board: null, created_at: ago(10_000), updated_at: ago(10_000) }));
   const seats = projects.map((p, n) => thread(`c${n}`, n, { kind: "coordinator", status: "idle", title: "Coordinator" }));
   const items = seats.map((s, n) => Array.from({ length: HISTORY }, (_, i) => ({ id: `${s.id}-${i}`, thread_id: s.id,
     kind: i % 4 ? "assistant" : "user", label: i % 4 ? "Coordinator" : "You", text: `**Project ${n}** step ${i}\n\n${words.slice(0, 900)}`,
-    data: null, status: null, ref: null, created_at: clock + i })));
-  return { workers, projects, seats, items, tick: () => ++clock };
+    data: null, status: null, ref: null, created_at: ago(HISTORY - i) })));
+  return { start, workers, projects, seats, items, at: ms => (last = Math.max(last + 1, start + ms)) };
 }
 
 const settings = { theme: "system", theme_light: "light", theme_dark: "dark", font: "inter", text_size: 15, ui_zoom: 100, devices: [],
@@ -139,7 +153,7 @@ const sleep = ms => new Promise(done => setTimeout(done, ms));
 const PANE = ".pane .wrow";
 
 async function trial(browser, dist, link) {
-  const state = world();
+  const state = world(Date.now() + 4000); // after the page has opened
   const server = await serve(dist, state);
   const context = await browser.newContext({ viewport: { width: 1400, height: 900 }, ignoreHTTPSErrors: true, serviceWorkers: "block" });
   const page = await context.newPage();
@@ -173,16 +187,23 @@ async function trial(browser, dist, link) {
     await page.evaluate(() => {
       window.__long = 0;
       new PerformanceObserver(l => { for (const e of l.getEntries()) window.__long += e.duration; }).observe({ entryTypes: ["longtask"] });
-      // Runs in the page, so the automation round trip isn't part of the time.
-      window.__until = (test, act) => new Promise((done, fail) => {
+      // On screen: laid out, inside the window and not clipped or covered. Text that is only in the page doesn't count.
+      window.__visible = el => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect(), x = r.left + Math.min(r.width / 2, 20), y = r.top + r.height / 2;
+        return r.width > 0 && r.height > 0 && el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && el.contains(document.elementFromPoint(x, y));
+      };
+      // Runs in the page, so the automation round trip isn't part of the time. The time is that of the frame which
+      // shows it. Null if it isn't shown in time.
+      window.__until = (test, limit, act) => new Promise(done => {
         const start = performance.now();
         act?.();
         const look = () => {
-          if (test()) done(performance.now() - start);
-          else if (performance.now() - start > 20_000) fail(new Error("not shown after 20 s"));
+          if (test()) requestAnimationFrame(() => done(performance.now() - start));
+          else if (performance.now() - start > limit) done(null);
           else requestAnimationFrame(look);
         };
-        look();
+        requestAnimationFrame(look);
       });
     });
 
@@ -191,72 +212,82 @@ async function trial(browser, dist, link) {
     const start = { count: { ...server.stats.count }, bytes: { ...server.stats.bytes } };
     await page.evaluate(() => { window.__reads.peak = window.__reads.live; });
 
-    // The workload: SQLite is written before the event goes out, as in Rust.
-    let n = 0;
-    const act = () => {
-      const row = state.workers[FINISHED + n % ACTIVE], t = row.thread;
-      const about = { thread_id: t.id, generation: 1, project_id: t.project_id, account_id: "a1", thread_kind: "worker" };
-      n++;
-      t.updated_at = state.tick();
-      if (n % STATUS_EVERY === 0) {
-        t.status = t.status === "working" ? "idle" : "working";
-        if (t.status === "idle") t.last_activity = null;
-        server.send("thread-event", { ...about, kind: "status", status: t.status, error: null, turn_id: `t${n}` });
-      } else {
-        t.last_activity = `Step ${n} of ${t.title}`;
-        server.send("thread-event", { ...about, kind: "activity", text: t.last_activity });
-      }
+    // SQLite is written before the event goes out, as in Rust.
+    const sent = [];
+    const send = (t, at, event) => {
+      sent.push([at, t.id, event.kind, event.status ?? event.text ?? event.item.id]);
+      server.send("thread-event", { thread_id: t.id, generation: 1, project_id: t.project_id, account_id: "a1", thread_kind: t.kind, ...event });
     };
-    const began = performance.now();
-    const driver = setInterval(() => { while (n < (performance.now() - began) * EVENTS_PER_SECOND / 1000) act(); }, 10);
-
-    // Browse: six projects for the first time, then A/B/A among them. Each visit must show the newest message.
-    const cold = [], warm = [];
-    try {
-      await sleep(1500);
-      const visits = [0, 1, 2, 3, 4, 5, 0, 1, 0, 2, 0, 3];
-      for (const [i, p] of visits.entries()) {
-        const seat = state.seats[p], text = `Newest message ${i} in project ${p}`;
-        const item = { id: `${seat.id}-new${i}`, thread_id: seat.id, kind: "assistant", label: "Coordinator", text, data: null, status: null, ref: null, created_at: state.tick() };
+    const steps = {
+      event({ at, n }) {
+        const t = state.workers[FINISHED + n % ACTIVE].thread;
+        t.updated_at = state.at(at);
+        if (n % STATUS_EVERY === 0) {
+          t.status = t.status === "working" ? "idle" : "working";
+          if (t.status === "idle") t.last_activity = null;
+          send(t, at, { kind: "status", status: t.status, error: null, turn_id: `t${n}` });
+        } else {
+          t.last_activity = `Step ${n} of ${t.title}`;
+          send(t, at, { kind: "activity", text: t.last_activity });
+        }
+      },
+      message({ at, i, p }) {
+        const seat = state.seats[p];
+        const item = { id: `${seat.id}-new${i}`, thread_id: seat.id, kind: "assistant", label: "Coordinator", text: newest(i, p), data: null, status: null, ref: null, created_at: state.at(at) };
         state.items[p].push(item);
-        server.send("thread-event", { thread_id: seat.id, generation: 1, project_id: seat.project_id, account_id: "a1", thread_kind: "coordinator", kind: "item", item });
-        await sleep(100);
-        (i < 6 ? cold : warm).push(await page.evaluate(([p, text]) => window.__until(
-          // The project's own newest row, with the composer usable.
-          () => document.querySelector(".switcher .project.active .t")?.textContent === `Project ${p}` && document.querySelector("main.centre")?.textContent.includes(text),
-          () => document.querySelectorAll(".switcher .project")[p].click()), [p, text]));
-        await sleep(400);
-      }
-      await sleep(Math.max(0, SECONDS * 1000 - (performance.now() - began)));
-    } finally {
-      clearInterval(driver);
+        send(seat, at, { kind: "item", item });
+      },
+      // The click. It ends when this project's newest message is on screen, or when the next click takes the page away.
+      visit: ({ i, p }) => visits.push(page.evaluate(([p, text, limit]) => window.__until(
+        () => document.querySelector(".switcher .project.active .t")?.textContent === `Project ${p}` &&
+          window.__visible([...document.querySelectorAll("main.centre p")].findLast(e => e.textContent === text)),
+        limit, () => document.querySelectorAll(".switcher .project")[p].click()), [p, newest(i, p), VISIT_MS - 50])),
+    };
+    const newest = (i, p) => `Newest message ${i} in project ${p}`;
+    const visits = [];
+    if (Date.now() > state.start) throw new Error("the page opened too slowly for the schedule");
+    await sleep(state.start - Date.now());
+    const began = performance.now();
+    const until = ms => sleep(Math.max(0, ms - (performance.now() - began)));
+    let late = 0;
+    for (const step of SCHEDULE) {
+      const wait = step.at - (performance.now() - began);
+      if (wait > 1) await sleep(wait);
+      late = Math.max(late, performance.now() - began - step.at);
+      steps[step.kind](step);
     }
+    const times = await Promise.all(visits);
+    await until(LOAD_MS);
     const seconds = (performance.now() - began) / 1000;
     const after = await metrics();
     const count = structuredClone(server.stats.count), bytes = structuredClone(server.stats.bytes);
     const { long, peak } = await page.evaluate(() => ({ long: window.__long, peak: window.__reads.peak }));
 
-    // The last update of the burst, then single updates once it is quiet: from sending each one to every
-    // row matching the server.
-    const settle = async t => {
-      Object.assign(t, { status: "failed", error: "synthetic", last_activity: null, updated_at: state.tick() });
+    // The last update of the burst, then single updates once it is quiet: from sending each one until every row
+    // has the server's status and activity, and the changed row is on screen.
+    const settle = async (t, at) => {
+      if (performance.now() - began > at + 100) throw new Error("the update before took too long for the schedule");
+      await until(at);
+      Object.assign(t, { status: "failed", error: "synthetic", last_activity: null, updated_at: state.at(at) });
       const truth = state.workers.slice(FINISHED).map(({ thread: t }) => [`T${t.number}`, { failed: "Failed", working: "Working", idle: "Idle" }[t.status], t.last_activity ?? ""]);
-      const shown = page.evaluate(([sel, truth]) => window.__until(() => JSON.stringify([...document.querySelectorAll(sel)].map(r => [r.querySelector(".num").textContent,
-        r.querySelector(".meta span:last-child").textContent.split(" · ")[0], r.querySelector(".act")?.textContent ?? ""]).sort()) === truth), [PANE, JSON.stringify(truth.sort())]);
-      server.send("thread-event", { thread_id: t.id, generation: 1, project_id: t.project_id, account_id: "a1", thread_kind: "worker", kind: "status", status: "failed", error: "synthetic", turn_id: "end" });
-      return shown;
+      const shown = page.evaluate(([sel, truth, changed]) => window.__until(() => {
+        const rows = [...document.querySelectorAll(sel)];
+        return JSON.stringify(rows.map(r => [r.querySelector(".num").textContent, r.querySelector(".meta span:last-child").textContent.split(" · ")[0],
+          r.querySelector(".act")?.textContent ?? ""]).sort()) === truth && window.__visible(rows.find(r => r.querySelector(".num").textContent === changed));
+      }, 60_000), [PANE, JSON.stringify(truth.sort()), `T${t.number}`]);
+      send(t, at, { kind: "status", status: "failed", error: "synthetic", turn_id: "end" });
+      const ms = await shown;
+      if (ms === null) throw new Error("the last update never showed");
+      return ms;
     };
-    const final = await settle(state.workers.at(-1).thread), quiet = [];
-    for (let i = 2; i < 6; i++) {
-      await sleep(1000);
-      quiet.push(await settle(state.workers.at(-i).thread));
-    }
+    const final = await settle(state.workers.at(-1).thread, LOAD_MS), quiet = [];
+    for (let i = 1; i <= QUIET; i++) quiet.push(await settle(state.workers.at(-1 - i).thread, LOAD_MS + i * QUIET_MS));
     const rank = { failed: 1, working: 2 };
     const truth = state.workers.slice(FINISHED).map(w => w.thread)
       .sort((a, b) => (rank[a.status] ?? 4) - (rank[b.status] ?? 4) || b.updated_at - a.updated_at).map(t => [`T${t.number}`]);
-    await sleep(1500);
+    await sleep(3500);
     // The pane lists the open project's workers first, then by need and latest activity.
-    const open = new Set(state.workers.filter(w => w.thread.project_id === pid(3)).map(w => `T${w.thread.number}`));
+    const open = new Set(state.workers.filter(w => w.thread.project_id === pid(VISITS.at(-1))).map(w => `T${w.thread.number}`));
     const expected = [...truth.filter(t => open.has(t[0])), ...truth.filter(t => !open.has(t[0]))].map(t => t[0]).join();
     const order = await page.evaluate(sel => [...document.querySelectorAll(`${sel} .num`)].map(e => e.textContent).join(), PANE);
     if (order !== expected) throw new Error("rows are in a different order than the server's");
@@ -264,7 +295,10 @@ async function trial(browser, dist, link) {
     if (server.stats.unknown.size) throw new Error("commands the benchmark doesn't answer: " + [...server.stats.unknown]);
     const delta = (a, b, k) => (a[k] ?? 0) - (b[k] ?? 0);
     return {
-      cold, warm, final: [final], quiet,
+      sent: JSON.stringify(sent), late,
+      // A visit the next click overtook is counted as if it had shown just then, and also on its own line.
+      cold: times.slice(0, 6).map(ms => ms ?? VISIT_MS), warm: times.slice(6).map(ms => ms ?? VISIT_MS),
+      "visits not shown before the next click": [times.filter(ms => ms === null).length], final: [final], quiet,
       "workers_list reads": [delta(count, start.count, "workers_list")],
       "workers_list at once": [peak],
       "workers_list MB": [delta(bytes, start.bytes, "workers_list") / 1e6],
@@ -281,6 +315,7 @@ async function trial(browser, dist, link) {
 
 const quantile = (sorted, q) => sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)];
 const names = ["base", "head"];
+let workload, late = 0;
 const report = { transport: opt.http2 ? "HTTP/2" : "HTTP/1.1", trials: Number(opt.trials), node: process.version, links: {} };
 const browser = await chromium.launch();
 report.chromium = browser.version();
@@ -290,7 +325,10 @@ try {
     const all = [{}, {}];
     for (let i = -1; i < report.trials; i++) {
       for (const which of i % 2 ? [1, 0] : [0, 1]) {
-        const r = await trial(browser, builds[which], link);
+        const { sent, late: behind, ...r } = await trial(browser, builds[which], link);
+        // Every trial of both builds must have had exactly the same events, or the comparison means nothing.
+        if (sent !== (workload ??= sent)) throw new Error("trials had different workloads");
+        late = Math.max(late, behind);
         if (i < 0) continue;
         for (const [k, v] of Object.entries(r)) (all[which][k] ??= []).push(...v);
       }
@@ -308,4 +346,6 @@ try {
 } finally {
   await browser.close();
 }
+Object.assign(report, { events: JSON.parse(workload).length, latestStepMs: late });
+console.log(`\nEvery trial: the same ${report.events} events. The latest step came ${late.toFixed(0)} ms after its time.`);
 if (opt.json) writeFileSync(opt.json, JSON.stringify(report, null, 1));
