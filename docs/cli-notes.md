@@ -333,6 +333,15 @@ shown as an error by itself; only JSON error events count.
   read-only, and naming only the common `.git` isn't enough. A blocked domain fails inside the sandbox
   ("domain is not on the allowlist"), then Codex asks to re-run outside it (a normal approval request).
   `codex sandbox -P <profile> -C <dir> -- <cmd>` tests a profile without a model turn.
+- **Codex, saved profile** (0.178.0 and 0.180.0, against a stand-in model server): Codex saves the profile's
+  *name* with the chat. Another client that opens it without that profile in its config, such as the ChatGPT
+  app, gets "Could not load saved permission profile `council`: default_permissions requires a
+  `[permissions]` table". So Council leaves the chat on the built-in profile its own one extends:
+  `thread/settings/update {threadId, permissions}` right after `turn/started` changes the saved name and later
+  turns, not the running one, and each `turn/start` asks for `permissions: "council"` again. Both need
+  `capabilities.experimentalApi` in `initialize`. While a goal is active Codex starts turns itself with the
+  saved profile, so Council's stays until the goal ends. Putting `[permissions.council]` in the user's config
+  instead breaks Codex when no `default_permissions` is set there.
 
 ### Cloud (verified 2026-12-18, codex-cli 0.178.0, Claude Code 2.x)
 
