@@ -159,6 +159,13 @@ pub fn service(data: &Path) -> Result<Arc<Service>> {
     Ok(s)
 }
 
+/// Build and test slots in use, without opening the service: opening it creates folders and
+/// closes interrupted runs. None until something has used it since Council started.
+pub fn lanes_in_use(data: &Path) -> Option<serde_json::Value> {
+    let all = SERVICES.get()?.lock().unwrap_or_else(|p| p.into_inner());
+    all.get(data).map(|s| s.lanes())
+}
+
 const COLUMNS: &str = "id, key, project_id, thread_id, command, dir, tree, source, lane, state, exit_code, queued_ms, started_ms, finished_ms, log_path, reusable, note";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Record> {

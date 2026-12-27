@@ -2,6 +2,7 @@
 // Never bundled in production: api.ts only imports it when import.meta.env.DEV is true and Tauri is absent.
 import type { OrchestrationInput, OrchestrationPolicy, Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
 import { mockDashboard } from "./dashboardMock";
+import { mockOverview } from "./optimization/mock";
 
 const policies = new Map<string, OrchestrationPolicy>();
 let arts: (Artifact & { contents: string[] })[] = [];
@@ -203,7 +204,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "app_info": return { version: "0.1.0-dev", data_dir: "~/.local/share/council", config_dir: "~/.config/council" };
       case "orchestration_holds": return { total: 0, holds: [], next: null };
       case "orchestration_hold_acknowledge": case "orchestration_subscription": throw new Error("Owner confirmation requires the local desktop");
-      case "optimization_snapshot": throw new Error("Optimization diagnostics require the local desktop");
+      case "optimization_snapshot": return mockOverview(Date.now());
       case "orchestration_get":
       case "orchestration_set":
       case "orchestration_preview": {

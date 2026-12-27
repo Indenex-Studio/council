@@ -99,6 +99,8 @@ pub(crate) fn classify(old: &str, new: &str) -> Vec<Kind> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Event {
     pub at: i64,
+    /// Empty for a restart, which touches every project.
+    pub project: String,
     pub thread: String,
     pub generation: i64,
     pub kind: Kind,
@@ -176,7 +178,7 @@ pub(crate) fn queued(st: &AppState, t: &Thread) {
 pub(crate) fn events(c: &Connection, until: i64) -> Result<Vec<Event>> {
     init(c)?;
     let mut stmt = c.prepare(
-        "SELECT at,thread,generation,kind,local,capacity,deps FROM throughput_events
+        "SELECT at,thread,generation,kind,local,capacity,deps,project FROM throughput_events
          WHERE at <= ? ORDER BY at, seq",
     )?;
     let rows = stmt.query_map([until], |r| {
@@ -188,14 +190,15 @@ pub(crate) fn events(c: &Connection, until: i64) -> Result<Vec<Event>> {
             r.get::<_, bool>(4)?,
             r.get::<_, u32>(5)?,
             r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
         ))
     })?;
     let mut out = vec![];
     for row in rows {
-        let (at, thread, generation, kind, local, capacity, deps) = row?;
+        let (at, thread, generation, kind, local, capacity, deps, project) = row?;
         let Some(kind) = Kind::parse(&kind) else { continue };
         let deps = serde_json::from_str(&deps).unwrap_or_default();
-        out.push(Event { at, thread, generation, kind, local, capacity, deps });
+        out.push(Event { at, project, thread, generation, kind, local, capacity, deps });
     }
     Ok(out)
 }
@@ -389,7 +392,7 @@ mod tests {
     use super::*;
 
     fn ev(at: i64, thread: &str, kind: Kind) -> Event {
-        Event { at, thread: thread.into(), generation: 0, kind, local: true, capacity: 2, deps: vec![] }
+        Event { at, project: String::new(), thread: thread.into(), generation: 0, kind, local: true, capacity: 2, deps: vec![] }
     }
 
     fn launch(at: i64, thread: &str, deps: &[&str]) -> Event {
@@ -503,6 +506,6 @@ mod tests {
         )
         .unwrap();
         let e = events(&c, 10).unwrap();
-        assert_eq!(e, [Event { at: 5, thread: "t".into(), generation: 1, kind: Kind::Launch, local: true, capacity: 3, deps: vec!["d".into()] }]);
+        assert_eq!(e, [Event { at: 5, project: "p".into(), thread: "t".into(), generation: 1, kind: Kind::Launch, local: true, capacity: 3, deps: vec!["d".into()] }]);
     }
 }

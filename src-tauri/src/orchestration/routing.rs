@@ -185,6 +185,42 @@ fn window_left(store: &Store, account: &str, left: f64) -> Result<bool> {
     }))
 }
 
+/// The newest balance of each usage window, for showing to the user, unless that window has started
+/// over since. One without a reset time counts for an hour. None when nothing usable was recorded,
+/// for example on an account whose work all runs in the cloud, where no command-line tool reports a
+/// balance to Council. Scheduling has stricter rules (`windows`), which would hide some of these.
+pub(crate) fn open_windows(store: &Store, account: &crate::backends::Account) -> Result<Option<Value>> {
+    let now = crate::store::now_ms();
+    let c = store.conn();
+    let mut q = c.prepare(
+        "SELECT body FROM orchestration_usage WHERE account=? AND json_valid(body) ORDER BY json_extract(body,'$.observed_at_ms') DESC,rowid DESC",
+    )?;
+    let rows = q.query_map([&account.id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let readings: Vec<(i64, Value)> = rows.iter()
+        .filter_map(|b| serde_json::from_str::<Value>(b).ok())
+        .filter(|u| u["account_id"] == account.id && u["provider"] == account.kind.as_str())
+        .filter_map(|u| Some((u["observed_at_ms"].as_i64().filter(|at| *at <= now)?, u)))
+        .collect();
+    let mut out = json!({});
+    let mut read_at = None;
+    for (pct, reset) in [("remaining_pct", "reset_at_ms"), ("weekly_remaining_pct", "weekly_reset_at_ms")] {
+        let Some((at, u)) = readings.iter().find(|(_, u)| u[pct].is_number()) else { continue };
+        let open = match u[reset].as_i64().filter(|r| *r > 0) {
+            Some(r) => r > now,
+            None => *at >= now - UNDATED_HOLD_MS,
+        };
+        if open {
+            out[pct] = u[pct].clone();
+            out[reset] = u[reset].clone();
+            // The older of the two, so the page never makes a reading look newer than it is.
+            read_at = Some(read_at.map_or(*at, |r: i64| r.min(*at)));
+        }
+    }
+    let Some(at) = read_at else { return Ok(None) };
+    out["observed_at_ms"] = json!(at);
+    Ok(Some(out))
+}
+
 // Ask the planner to apply its task-kind and visual risk floors before
 // translating its vocabulary. Never reinterpret unknown levels as routine.
 fn risk(facts: &Value, visual: bool) -> Result<Value> {

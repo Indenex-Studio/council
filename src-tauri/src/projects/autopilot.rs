@@ -129,7 +129,7 @@ pub fn enabled(st: &AppState) -> bool {
     st.settings().autonomous_handoffs
 }
 
-pub(super) fn init(c: &rusqlite::Connection) -> Result<()> {
+pub(crate) fn init(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS autopilot_actions(
             thread_id TEXT NOT NULL, sha TEXT NOT NULL, action TEXT NOT NULL,
