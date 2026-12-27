@@ -56,7 +56,9 @@ in the container, and how the earlier ones went. If a test fails and then passes
 pull request.
 
 The headless check repeats most of the Rust check's library tests by name, in a build without Tauri. Both
-run whole: [proof-two-builds.md](proof-two-builds.md) has the comparison and why neither is shortened.
+run whole: [proof-two-builds.md](proof-two-builds.md) has the comparison and why neither is shortened. Each
+Rust test program must also have run exactly the tests compiled into it, and the headless one all the tests
+that only it has; otherwise its check fails.
 
 ## When the connection drops
 

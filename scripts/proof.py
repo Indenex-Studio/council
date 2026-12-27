@@ -158,17 +158,49 @@ def build(name):
     return "app and front end built"
 
 
+def libtest(name, command, cwd):
+    """Run one Rust test program whole, and hold what it ran against what was compiled into it: the tests it
+    records as passed must be exactly the tests it lists, less the ignored ones. Returns (passed names, skipped)."""
+    # libtest's own record, one line per test. What it prints can't be read by name: tests write into those lines.
+    record = OUT / f"{name}-{hashlib.sha256(' '.join(command).encode()).hexdigest()[:8]}.ran"
+    passed, skipped = tests_run(run(name, [*command, "--", "--logfile", str(record)], cwd), CARGO)
+    if not passed:
+        raise Failed(f"`{' '.join(command)}` ran no tests")
+    ran = [line.split()[-1] for line in record.read_text().splitlines() if line.startswith("ok ")] if record.exists() else []
+    listed, ignored = (re.findall(r"^(\S+): test$", run(name, [*command, "--", "--list", "--format", "terse", *only], cwd), re.M)
+                       for only in ([], ["--ignored"]))
+    expected = sorted(set(listed) - set(ignored))
+    if not listed or len(set(listed)) != len(listed) or sorted(ran) != expected or passed != len(ran) or skipped != len(ignored):
+        missing = sorted(set(expected) - set(ran))[:5]
+        raise Failed(f"`{' '.join(command)}` reported {passed} passed and {skipped} ignored, recorded {len(ran)} as passed, and lists "
+                     f"{len(listed)} tests with {len(ignored)} ignored" + (f"; not run: {', '.join(missing)}" if missing else ""))
+    return set(ran), skipped
+
+
 def rust(name):
     # The integration tests start the real `council mcp` helper with stand-in Claude and Codex programs.
-    return counted(name, CARGO,
-                   (["cargo", "test", "--locked", "--lib"], ROOT / "src-tauri"),
-                   (["cargo", "test", "--locked", "--test", "integration"], ROOT / "src-tauri"),
-                   (["cargo", "test", "--locked", "--test", "devices"], ROOT / "src-tauri"))
+    passed = skipped = 0
+    for program in (["--lib"], ["--test", "integration"], ["--test", "devices"]):
+        ran, left_out = libtest(name, ["cargo", "test", "--locked", *program], ROOT / "src-tauri")
+        passed, skipped = passed + len(ran), skipped + left_out
+    return f"{passed} tests passed, {skipped} skipped"
+
+
+def headless_only():
+    """How many tests the headless build has that the app's library can't have: the command handlers' own tests,
+    and the ones scripts/orchestration-offline.py writes around them. Counted in the source, not in what ran."""
+    sources = (ROOT / "src-tauri/src/orchestration/handler_tests.rs", ROOT / "scripts/orchestration-offline.py")
+    return sum(len(re.findall(r"#\[(?:tokio::)?test\b", path.read_text())) for path in sources)
 
 
 def offline(name):
     run(name, [sys.executable, "-B", "scripts/orchestration-offline.py"])
-    return counted(name, CARGO, (["cargo", "test", "--manifest-path", "target/core/Cargo.toml", "--lib"], ROOT / "src-tauri"))
+    ran, skipped = libtest(name, ["cargo", "test", "--manifest-path", "target/core/Cargo.toml", "--lib"], ROOT / "src-tauri")
+    # A run that leaves these out still says "0 filtered out": they are only there if the generated crate has them.
+    own, written = sum(t.startswith("orchestration_commands::") for t in ran), headless_only()
+    if not written or own != written:
+        raise Failed(f"the headless build ran {own} of the {written} tests that only it has (orchestration_commands::)")
+    return f"{len(ran)} tests passed, {skipped} skipped"
 
 
 def desktop(home, **extra):

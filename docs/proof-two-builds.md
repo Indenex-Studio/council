@@ -86,12 +86,14 @@ store::settings_real_copy::loads_a_copy_of_installed_settings
 - **Conditional code.** The crate has no Cargo features and no `cfg(feature)`. `cfg(test)` and
   `cfg!(test)` hold in both. Nothing else in the shared files is conditional except `target_os`.
 - **Dependencies.** The headless manifest is the app's without `tauri*`, `webkit*`, `whisper*` and `gtk`,
-  plus `http` and `url`, with the same `Cargo.lock`. Of the app's 337 resolved packages the headless build
-  uses 115, every one at the same version. 25 of them have more features switched on in the app's build
-  (pulled in by Tauri), none has more in the headless build: `bitflags bytes futures-util getrandom hyper
-  hyper-util icu_properties indexmap libc once_cell proc-macro2 serde serde_core serde_json smallvec
-  stable_deref_trait sync_wrapper tokio tokio-util toml_parser tower typenum url uuid winnow`. So every
-  shared test runs against two different builds of those 25 crates, and only the app's is what ships.
+  plus `http` and `url`, with the same `Cargo.lock`. For `x86_64-unknown-linux-gnu`, following normal and
+  dev dependencies (the command is under "Repeating it"), the app's library has 313 packages and the
+  headless one 112, each of them among the 313 at the same version. 18 of the 112 are built with a set of
+  features in the headless build that no copy of them in the app's build has; for each of the 18 the app's
+  build has a copy with those features and more (pulled in by Tauri): `bitflags futures-task futures-util
+  hyper hyper-util icu_properties once_cell proc-macro2 serde serde_json slab smallvec sync_wrapper tokio
+  tokio-util tower url uuid`. So every shared test runs against two different builds of those 18 crates,
+  and only the app's is what ships.
 - **Stand-ins.** In the headless build `tauri` is the crate itself: `tauri::http` and `tauri::Url` are the
   same `http` and `url` crates Tauri re-exports. The rest are stand-ins: `AppHandle` and `Emitter::emit`
   (does nothing), `remote::publish` (does nothing; the real one sends to paired devices when one listens),
@@ -103,7 +105,7 @@ store::settings_real_copy::loads_a_copy_of_installed_settings
   log line goes when nobody reads it. `CARGO_MANIFEST_DIR` is `target/core`, with `tests` and `../docs`
   linked back to the same files.
 
-So a shared test runs different code where it reaches one of those nine places, and different builds of 25
+So a shared test runs different code where it reaches one of those nine places, and different builds of 18
 crates everywhere.
 
 ## Which shared tests reach a stand-in
@@ -139,18 +141,35 @@ instead of 220 s. It was taken out again, because it is not shown to be safe:
   shared name. Nothing short of running it headless, or a call graph of the crate, shows which kind it is.
   Pinning the whole source tree that was traced would be sound, but stops applying with the first change
   to any Rust file.
-- **The builds differ everywhere, not only at the stand-ins.** The 25 crates above are built with
+- **The builds differ everywhere, not only at the stand-ins.** The 18 crates above are built with
   different features. Cargo features are meant to only add, but that is a convention, not something
   measured here, and the stand-ins can't be given Tauri's features without changing the headless build.
-- **Two runs do find things one doesn't.**
-  `projects::autopilot_failure_tests::a_worker_that_is_about_to_go_on_gets_no_second_message` failed in
-  four of the first seven proofs run for this comparison, each time in one build while it passed in the other:
-  in the app's build on unchanged `main` at `6de0dff` and at `dfc629d`, and twice in the headless build.
-  It reaches no stand-in, so that is the test's own timing. Run once, such a test gets half the tries.
+- **Two runs do find things one doesn't.** Two tests failed now and then in the proofs run for this
+  comparison, always in one build while passing in the other in the same run:
+  `projects::autopilot_failure_tests::a_worker_that_is_about_to_go_on_gets_no_second_message` five times
+  in the first nine proofs (twice in the app's build on unchanged `main`, three times headless), and
+  `projects::tests::cloud_autopilot_tests::a_review_whose_answers_are_lost_too_is_replaced_by_claude` once,
+  in the app's build. Neither reaches a stand-in, so that is the tests' own timing. Run once, such a test
+  gets half the tries.
 
-So no test is known to be redundant, and the proof runs both suites as before. The script tests
-(`OneLibraryTwoBuilds`) fail if either is given a filter, or if what passed in the Rust check starts to
-decide what runs headless.
+So no test is known to be redundant, and the proof runs both suites whole.
+
+## What the proof checks about the lists
+
+Both suites still run with no filter. In addition, for each of the four Rust test programs `scripts/proof.py`
+now compares what ran with what was compiled:
+
+- The program is asked to record each test it runs (`--logfile`, libtest's own record) and afterwards to
+  list its tests and its ignored tests (`--list`). The tests recorded as passed must be exactly the listed
+  ones less the ignored ones, and the counts in its closing line must be those. The names are not read from
+  what the program prints, because tests write into those lines (`... ["review"]ok` was seen in a real run).
+- The headless program must have run as many `orchestration_commands::` tests as its source has: the
+  `#[test]` and `#[tokio::test]` in `src/orchestration/handler_tests.rs` and in
+  `scripts/orchestration-offline.py`, nine today. A generated crate that lost some of them lists and runs
+  fewer tests and still says `0 filtered out`.
+
+The script tests (`OneLibraryTwoBuilds`) hold each of these with a program that breaks it, and fail if
+either suite is given a filter or if what passed in the Rust check starts to decide what runs headless.
 
 ## Repeating it
 
@@ -167,8 +186,19 @@ comm -23 app.names headless.names           # the 16
 comm -13 app.names headless.names           # the 9
 ```
 
-Dependencies: `cargo metadata --format-version 1` for each manifest; compare `resolve.nodes[].features`
-of the packages reachable from the root through normal and dev dependencies.
+Dependencies (package, version and features of everything the library and its tests link, for this target,
+without build scripts' own dependencies):
+
+```bash
+T=x86_64-unknown-linux-gnu
+tree() { cargo tree "$@" --target $T -e normal,dev --prefix none -f '{p} {f}' | sed 's/ (.*)//' | sort -u; }
+tree --locked > app.deps
+tree --manifest-path target/core/Cargo.toml > headless.deps
+cut -d' ' -f1,2 app.deps | sort -u | wc -l                                           # 313
+cut -d' ' -f1,2 headless.deps | sort -u | wc -l                                      # 112
+comm -13 <(cut -d' ' -f1,2 app.deps | sort -u) <(cut -d' ' -f1,2 headless.deps | sort -u) | wc -l   # 0
+comm -13 app.deps headless.deps | cut -d' ' -f1                                      # the 18
+```
 
 Stand-ins: copy `target/core/{Cargo.toml,Cargo.lock,lib.rs}` to `target/core-trace`, link `tests` as in
 `target/core`, and in the copy's `lib.rs` make `emit`, `publish`, `spawn`, `spawn_blocking` and `block_on`

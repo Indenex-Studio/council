@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -83,83 +84,161 @@ class Plan(unittest.TestCase):
         self.assertIn("**Run 2 of this commit in this container.** Earlier: FAIL (rust).", text)
 
 
-def cargo_says(passed, ignored=0, filtered=0, word="ok"):
-    return (f"running {passed} tests\n" + "".join(f"test t{n} ... ok\n" for n in range(passed)) +
-            f"\ntest result: {word}. {passed} passed; 0 failed; {ignored} ignored; 0 measured; {filtered} filtered out; finished in 1.0s\n")
-
-
 class OneLibraryTwoBuilds(unittest.TestCase):
     """The headless build repeats 1181 of the app's library tests by name. Both still run whole: nothing shows
-    that a repeated test does the same in both builds (docs/proof-two-builds.md). These keep it that way."""
-    LIB = ["cargo", "test", "--locked", "--lib"]
-    HEADLESS = ["cargo", "test", "--manifest-path", "target/core/Cargo.toml", "--lib"]
+    that a repeated test does the same in both builds (docs/proof-two-builds.md). And each program must have
+    run exactly the tests compiled into it."""
+    LIB = "cargo test --locked --lib"
+    HEADLESS = "cargo test --manifest-path target/core/Cargo.toml --lib"
+    CONTRACT = f"{sys.executable} -B scripts/orchestration-offline.py"
+    SHARED = ["store::tests::opens", "chats::tests::asks", "projects::real::real_web"]
+    IGNORED = ["projects::real::real_web"]
+    OWN = ["orchestration_commands::command_roundtrip", "orchestration_commands::t197_followup::valid_queue"]
+    PROGRAMS = {LIB: (SHARED + ["commands::tests::base64_round_trip"], IGNORED),
+                "cargo test --locked --test integration": (["coordinator_runs_workers_through_mcp", "real_coordinator"], ["real_coordinator"]),
+                "cargo test --locked --test devices": (["worker_runs_on_another_computer"], []),
+                HEADLESS: (SHARED + OWN, IGNORED)}
 
-    def checks(self, answers=None, rust_log=None):
-        """Run the Rust check and then the headless one against a stand-in for cargo. `answers`: output by
-        command, or an exception. Returns (what each check said, the commands in order)."""
-        answers, commands, said = answers or {}, [], {}
+    @staticmethod
+    def says(ran, ignored=0, filtered=0, word="ok"):
+        return (f"running {len(ran) + ignored} tests\n" + "".join(f"test {t} ... ok\n" for t in ran) +
+                f"\ntest result: {word}. {len(ran)} passed; 0 failed; {ignored} ignored; 0 measured; {filtered} filtered out; finished in 1.0s\n")
+
+    def checks(self, said=None, compiled=None, written=2):
+        """Run the Rust check and then the headless one against a stand-in for cargo. `said`: what a program
+        printed, or an exception, when not what its compiled tests would print. `compiled`: other lists than
+        PROGRAMS. `written`: how many headless-only tests the source has. Returns (each check's answer, commands)."""
+        said, compiled, commands, answers = said or {}, {**self.PROGRAMS, **(compiled or {})}, [], {}
 
         def run(name, command, cwd=None, env=None, timeout=None):
-            commands.append(list(command))
-            answer = answers.get(" ".join(command), "" if command[0] != "cargo" else cargo_says(3, 1))
+            record = command[command.index("--logfile") + 1] if "--logfile" in command else None
+            commands.append(" ".join(c for c in command if c != record))
+            program = commands[-1].split(" -- ")[0]
+            if program not in compiled:
+                answer = said.get(program, "")
+            elif "--list" in command:
+                answer = "".join(f"{t}: test\n" for t in compiled[program]["--ignored" in command]) + "\n3 tests, 0 benchmarks\n"
+            else:
+                listed, ignored = compiled[program]
+                answer = said.get(program, self.says([t for t in listed if t not in ignored], len(ignored)))
             if isinstance(answer, Exception):
                 raise answer
+            if record:  # libtest's own record of the run
+                Path(record).write_text("".join(f"ok {t}\n" for t in re.findall(r"^test (\S+) \.\.\. ok$", answer, re.M)) +
+                                        "ignored: needs an account x::real\n")
             return answer
-        with tempfile.TemporaryDirectory() as folder:
-            if rust_log is not None:  # even a Rust check that passed every name lets the headless one skip nothing
-                (Path(folder) / "rust.log").write_text(rust_log)
-            with mock.patch.multiple(proof, run=run, OUT=Path(folder)):
-                for name in ("rust", "offline"):
-                    try:
-                        said[name] = proof.STEPS[name][0](name)
-                    except proof.Failed as e:
-                        said[name] = e
-        return said, commands
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        with mock.patch.multiple(proof, run=run, headless_only=lambda: written, OUT=Path(folder.name)):
+            for name in ("rust", "offline"):
+                try:
+                    answers[name] = proof.STEPS[name][0](name)
+                except proof.Failed as e:
+                    answers[name] = e
+        return answers, commands
 
     def test_both_builds_run_every_test_with_no_filter(self):
-        said, commands = self.checks()
-        self.assertEqual(commands, [self.LIB, ["cargo", "test", "--locked", "--test", "integration"],
-                                    ["cargo", "test", "--locked", "--test", "devices"],
-                                    [sys.executable, "-B", "scripts/orchestration-offline.py"], self.HEADLESS])
-        # Nothing after the program selects tests: no names, no --exact, no --skip.
-        self.assertFalse([c for c in commands if "--" in c or "--exact" in c or "--skip" in c])
-        self.assertEqual(said, {"rust": "9 tests passed, 3 skipped", "offline": "3 tests passed, 1 skipped"})
+        answers, commands = self.checks()
+        self.assertEqual(answers, {"rust": "5 tests passed, 2 skipped", "offline": "4 tests passed, 1 skipped"})
+        runs = [c for c in commands if "--list" not in c]
+        asked = " -- --logfile"  # where libtest records what it ran
+        self.assertEqual(runs, [*(p + asked for p in list(self.PROGRAMS)[:3]), self.CONTRACT, self.HEADLESS + asked])
+        # Nothing after a program selects tests: the only options ever passed on are that record and the two listings.
+        self.assertEqual({c.split(" -- ")[1] for c in commands if " -- " in c}, {"--logfile", "--list --format terse", "--list --format terse --ignored"})
+        # And each program is listed as the same build that ran, after it ran.
+        for program in self.PROGRAMS:
+            at = commands.index(program + asked)
+            self.assertEqual(commands[at + 1:at + 3], [f"{program} -- --list --format terse", f"{program} -- --list --format terse --ignored"])
+
+    def test_the_headless_only_tests_are_counted_in_the_source(self):
+        self.assertEqual(proof.tests_run(self.says(["a"], 2), proof.CARGO), (1, 2))
+        self.assertEqual(proof.headless_only(), 9)
+
+    def test_a_program_that_did_not_run_every_compiled_test_fails(self):
+        cases = {
+            # One compiled test is neither reported nor ignored, though the closing line says nothing was filtered.
+            "not run: chats::tests::asks": self.says(["store::tests::opens", "commands::tests::base64_round_trip"], 1),
+            # A test ran that the program does not list (another build's output, or a stale binary).
+            "recorded 4 as passed": self.says(["store::tests::opens", "chats::tests::asks", "commands::tests::base64_round_trip", "x::y"], 1),
+            # The counts and the names disagree: a line was lost.
+            "reported 3 passed and 1 ignored, recorded 2": self.says(["store::tests::opens", "chats::tests::asks"], 1).replace("2 passed", "3 passed"),
+            # An ignored test that the program does not list as ignored.
+            "reported 3 passed and 2 ignored": self.says(["store::tests::opens", "chats::tests::asks", "commands::tests::base64_round_trip"], 2),
+        }
+        for why, output in cases.items():
+            answers, _ = self.checks({self.LIB: output})
+            self.assertIsInstance(answers["rust"], proof.Failed, why)
+            self.assertIn(why, str(answers["rust"]))
+        for output in (self.says(["store::tests::opens"], 0, filtered=3), self.says([], 4), self.says(["store::tests::opens"], word="FAILED"), ""):
+            for program in list(self.PROGRAMS)[:3]:
+                answers, _ = self.checks({program: output})
+                self.assertIn(f"`{program}` ran no tests", str(answers["rust"]))
+            answers, _ = self.checks({self.HEADLESS: output})
+            self.assertIn("ran no tests", str(answers["offline"]))
+            self.assertEqual(answers["rust"], "5 tests passed, 2 skipped")
+        # A program whose list is empty or repeats a name can't vouch for what ran.
+        for listed in ([], ["a::t", "a::t"]):
+            answers, _ = self.checks({self.LIB: self.says(["a::t"])}, compiled={self.LIB: (listed, [])})
+            self.assertIn("recorded 1 as passed", str(answers["rust"]))
+
+    def test_what_tests_print_into_the_result_lines_changes_nothing(self):
+        # Seen in a real run: `path=test a::b ... ["review"]ok`. The names come from libtest's record instead.
+        output = self.says(["store::tests::opens", "chats::tests::asks", "commands::tests::base64_round_trip"], 1)
+        answers, _ = self.checks()
+        self.assertEqual(answers["rust"], "5 tests passed, 2 skipped")
+        record = "ok store::tests::opens\nok chats::tests::asks\nok commands::tests::base64_round_trip\nignored: local timing only projects::real::real_web\n"
+
+        def run(name, command, cwd=None, env=None, timeout=None):
+            if "--logfile" in command:
+                Path(command[-1]).write_text(record)
+                return output.replace("test chats::tests::asks ... ok", 'ready=["review"] path=test chats::tests::asks ... ["review"]ok')
+            return "".join(f"{t}: test\n" for t in self.PROGRAMS[self.LIB]["--ignored" in command])
+        with tempfile.TemporaryDirectory() as folder, mock.patch.multiple(proof, run=run, OUT=Path(folder)):
+            ran, skipped = proof.libtest("rust", self.LIB.split(), None)
+        self.assertEqual((sorted(ran), skipped), (sorted(["store::tests::opens", "chats::tests::asks", "commands::tests::base64_round_trip"]), 1))
+        # No record at all is no evidence of what ran.
+        with tempfile.TemporaryDirectory() as folder, mock.patch.multiple(proof, OUT=Path(folder), run=lambda n, c, *a, **k: output if "--logfile" in c else run(n, c)):
+            with self.assertRaisesRegex(proof.Failed, "recorded 0 as passed"):
+                proof.libtest("rust", self.LIB.split(), None)
+
+    def test_a_missing_headless_only_test_fails_although_nothing_was_filtered(self):
+        # The generated crate lost one of its own tests: its list and its run agree, and "0 filtered out" is true.
+        lost = (self.SHARED + self.OWN[:1], self.IGNORED)
+        answers, _ = self.checks(compiled={self.HEADLESS: lost})
+        self.assertEqual(str(answers["offline"]), "the headless build ran 1 of the 2 tests that only it has (orchestration_commands::)")
+        # All of them gone, or the source no longer has any to count: never a pass.
+        answers, _ = self.checks(compiled={self.HEADLESS: (self.SHARED, self.IGNORED)})
+        self.assertIn("ran 0 of the 2", str(answers["offline"]))
+        answers, _ = self.checks(compiled={self.HEADLESS: (self.SHARED, self.IGNORED)}, written=0)
+        self.assertIn("ran 0 of the 0", str(answers["offline"]))
+        # One more than the source has is as wrong as one fewer.
+        answers, _ = self.checks(written=1)
+        self.assertIn("ran 2 of the 1", str(answers["offline"]))
+        # The shared tests alone would have been a pass before, with the right counts.
+        self.assertEqual(self.checks()[0]["offline"], "4 tests passed, 1 skipped")
 
     def test_tests_that_passed_in_the_apps_build_still_run_headless(self):
-        # A new test in both builds, or an old one whose helper now reaches a Tauri stand-in, has the same
-        # name in the Rust check's log as any other. That log must not decide what runs headless.
-        log = "$ cargo test --locked --lib\n" + cargo_says(1200)
-        said, commands = self.checks({" ".join(self.HEADLESS): cargo_says(1189, 11)}, rust_log=log)
-        self.assertEqual(commands[-1], self.HEADLESS)
-        self.assertEqual(said["offline"], "1189 tests passed, 11 skipped")
-
-    def test_a_headless_run_that_left_tests_out_or_ran_none_fails(self):
-        for output in (cargo_says(53, 0, filtered=1147), cargo_says(0, 11), cargo_says(1188, 11, word="FAILED"), ""):
-            said, _ = self.checks({" ".join(self.HEADLESS): output})
-            self.assertIsInstance(said["offline"], proof.Failed, output[-80:])
-            self.assertIn("ran no tests", str(said["offline"]))
-            self.assertEqual(said["rust"], "9 tests passed, 3 skipped")  # and it says nothing about the other check
-
-    def test_each_rust_program_must_run_its_own_tests(self):
-        for program in (self.LIB, ["cargo", "test", "--locked", "--test", "integration"], ["cargo", "test", "--locked", "--test", "devices"]):
-            for output in (cargo_says(0, 2), cargo_says(2, 0, filtered=1)):
-                said, _ = self.checks({" ".join(program): output})
-                self.assertIn(f"`{' '.join(program)}` ran no tests", str(said["rust"]))
+        # A new test in both builds, or an old one whose helper now reaches a Tauri stand-in, has the same name
+        # in the Rust check as any other. What passed there must not decide what runs headless.
+        answers, commands = self.checks()
+        self.assertIn(self.HEADLESS + " -- --logfile", commands)
+        new = (self.SHARED + ["store::tests::new"] + self.OWN, self.IGNORED)
+        answers, _ = self.checks(compiled={self.HEADLESS: new})
+        self.assertEqual(answers["offline"], "5 tests passed, 1 skipped")
 
     def test_a_failed_rust_check_does_not_shorten_the_headless_one(self):
-        said, commands = self.checks({" ".join(self.LIB): proof.Failed("exit code 101")})
-        self.assertEqual(str(said["rust"]), "exit code 101")
+        answers, commands = self.checks({self.LIB: proof.Failed("exit code 101")})
+        self.assertEqual(str(answers["rust"]), "exit code 101")
         # The Rust check stops at its first failing program; the headless check is its own run.
-        self.assertEqual(commands, [self.LIB, [sys.executable, "-B", "scripts/orchestration-offline.py"], self.HEADLESS])
-        self.assertEqual(said["offline"], "3 tests passed, 1 skipped")
+        self.assertEqual([c for c in commands if "--list" not in c], [self.LIB + " -- --logfile", self.CONTRACT, self.HEADLESS + " -- --logfile"])
+        self.assertEqual(answers["offline"], "4 tests passed, 1 skipped")
 
     def test_a_broken_queue_contract_or_headless_build_fails_before_any_count(self):
-        contract = " ".join([sys.executable, "-B", "scripts/orchestration-offline.py"])
-        said, commands = self.checks({contract: proof.Failed("exit code 1")})
-        self.assertEqual(str(said["offline"]), "exit code 1")
-        self.assertNotIn(self.HEADLESS, commands)
-        said, _ = self.checks({" ".join(self.HEADLESS): proof.Failed("exit code 101")})
-        self.assertEqual(str(said["offline"]), "exit code 101")
+        answers, commands = self.checks({self.CONTRACT: proof.Failed("exit code 1")})
+        self.assertEqual(str(answers["offline"]), "exit code 1")
+        self.assertEqual(commands, [*commands[:9], self.CONTRACT])
+        answers, _ = self.checks({self.HEADLESS: proof.Failed("exit code 101")})
+        self.assertEqual(str(answers["offline"]), "exit code 101")
 
 
 # The script as it is, with one check that waits for a file and then passes or fails as the file says.
