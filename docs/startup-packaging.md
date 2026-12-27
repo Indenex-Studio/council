@@ -11,7 +11,7 @@ both are in `scripts/` and switched on, updates touch no menu entry, and install
 
 `council-launcher.py` and `council-startup-dialog.py` are built into the Council executable. They arrive with
 the signed release and its update check, and nothing else is downloaded. Council
-([shortcut.rs](../src-tauri/src/shortcut.rs)) writes them beside itself in `~/.local/share/council/app/`, dialog
+([shortcut/mod.rs](../src-tauri/src/shortcut/mod.rs)) writes them beside itself in `~/.local/share/council/app/`, dialog
 first, then the menu entry last:
 
 ```ini
@@ -51,12 +51,12 @@ Edge builds are unsigned, as before, and the script says so.
 For the worker that brings the parts together, once `scripts/council-launcher.py` and
 `scripts/council-startup-dialog.py` are reviewed and pinned:
 
-1. In `src-tauri/src/shortcut.rs`:
+1. In `src-tauri/src/shortcut/mod.rs`:
 
    ```rust
    const SCRIPTS: Option<Scripts> = Some(Scripts {
-       launcher: include_bytes!("../../scripts/council-launcher.py"),
-       dialog: include_bytes!("../../scripts/council-startup-dialog.py"),
+       launcher: include_bytes!("../../../scripts/council-launcher.py"),
+       dialog: include_bytes!("../../../scripts/council-startup-dialog.py"),
    });
    ```
 

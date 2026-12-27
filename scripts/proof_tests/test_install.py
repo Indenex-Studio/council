@@ -173,7 +173,7 @@ class Installers(unittest.TestCase):
         self.assertEqual(shared[0], shared[1])
 
     def test_the_marker_is_the_one_in_the_app(self):
-        self.assertIn(f'const MARKER: &str = "{KNOWS}";', (SCRIPTS.parent / "src-tauri/src/shortcut.rs").read_text())
+        self.assertIn(f'const MARKER: &str = "{KNOWS}";', (SCRIPTS.parent / "src-tauri/src/shortcut/mod.rs").read_text())
         self.assertIn(f"grep -qaF {KNOWS} ", (SCRIPTS / "install.sh").read_text())
 
     def device(self):

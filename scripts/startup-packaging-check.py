@@ -23,8 +23,8 @@ import proof  # noqa: E402
 
 OFF = "const SCRIPTS: Option<Scripts> = None;"
 ON = """const SCRIPTS: Option<Scripts> = Some(Scripts {
-    launcher: include_bytes!("../../scripts/council-launcher.py"),
-    dialog: include_bytes!("../../scripts/council-startup-dialog.py"),
+    launcher: include_bytes!("../../../scripts/council-launcher.py"),
+    dialog: include_bytes!("../../../scripts/council-startup-dialog.py"),
 });"""
 STAND_IN = """#!/usr/bin/env python3
 # Stand-in for {name}, made by scripts/startup-packaging-check.py. {filler}
@@ -43,7 +43,7 @@ def need(ok, what):
 def build(tree):
     """The app of this commit, with the scripts built in. Returns (executable, whether they are stand-ins)."""
     subprocess.run(["git", "worktree", "add", "-q", "--detach", str(tree), "HEAD"], cwd=proof.ROOT, check=True)
-    source = tree / "src-tauri/src/shortcut.rs"
+    source = tree / "src-tauri/src/shortcut/mod.rs"
     there = [(tree / "scripts" / n).exists() for n in NAMES]
     if any(there) != all(there):
         need(False, "both scripts are in the repository, or neither")
