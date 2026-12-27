@@ -3,6 +3,7 @@
 
   run.py --rev COMMIT            the launcher, install.sh and dialog as they are in that commit
   run.py --launcher FILE         one launcher file
+  run.py --tree FOLDER           the same from a folder, for an integration that isn't committed
   run.py --control old|reference the 0.1.69 menu entry, or the smallest launcher that passes
 
 Exit code 0: every scenario passed. 1: one failed. 2: not known (nothing to test, not a cloud container, or
@@ -26,13 +27,13 @@ ROOT = HERE.parents[1]
 CONTROLS = {"old": HERE / "controls/old_flow.py", "reference": HERE / "controls/reference.py"}
 
 
-def one(name, function, target, bounds, package=None, real_distrobox=None):
+def one(name, function, target, bounds, package=None, real_distrobox=None, council=None):
     """Judge one scenario. An error in the scenario itself is never a pass."""
     made, began = [], time.monotonic()
 
     def new(**state):
         made.append(fakehost.Host(target, real_distrobox=real_distrobox, **state))
-        made[-1].package = package
+        made[-1].package, made[-1].council = package, council
         return made[-1]
     error = None
     try:
@@ -52,8 +53,8 @@ def one(name, function, target, bounds, package=None, real_distrobox=None):
     return result
 
 
-def run(target, bounds, only=None, package=None, packaging=False, real_distrobox=None, jobs=10, tell=lambda r: None):
-    chosen = {**scenarios.ALL, **(scenarios.PACKAGING if packaging else {})}
+def run(target, bounds, only=None, package=None, council=None, real_distrobox=None, jobs=10, tell=lambda r: None):
+    chosen = {**scenarios.ALL, **(scenarios.PACKAGING if council else {})}
     if only:
         chosen = {n: f for n, f in chosen.items() if n in only}
     fakehost.app_binary()
@@ -62,7 +63,7 @@ def run(target, bounds, only=None, package=None, packaging=False, real_distrobox
     results = {}
 
     def judge(name):
-        results[name] = one(name, chosen[name], target, bounds, package, real_distrobox)
+        results[name] = one(name, chosen[name], target, bounds, package, real_distrobox, council)
         tell(results[name])
     with ThreadPoolExecutor(jobs) as pool:
         list(pool.map(judge, [n for n in chosen if n not in alone]))
@@ -96,7 +97,7 @@ def report(about, control, a, results, counts, integrated):
             + "; ".join([*r["notes"], *(f"**{n}**" for n in dict.fromkeys(n for n, _ in r["failed"])), *r["gaps"], *([r["error"]] if r["error"] else [])]).replace("|", "/").replace("\n", " ")
             + " |" for r in results]
     return "\n".join([f"# {about}", "", kind, "", f"Limits: open {a.open:g} s, fail {a.fail:g} s. Real distrobox script: {'yes' if a.real_distrobox else 'no'}. "
-                      f"Packaging: {'tested' if integrated else 'not tested, install.sh does not install the launcher'}. "
+                      f"Packaging: {'tested' if integrated else 'NOT TESTED'}. "
                       + ", ".join(f"{n} {v}" for v, n in counts.items()) + ".", "", "| Scenario | Result | Seconds | Notes and failed checks |", "|---|---|---|---|", *rows, ""])
 
 
@@ -104,12 +105,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     what = p.add_mutually_exclusive_group(required=True)
     what.add_argument("--rev")
+    what.add_argument("--tree", type=Path, help="a folder with an integration that isn't committed")
     what.add_argument("--launcher", type=Path)
     what.add_argument("--control", choices=CONTROLS)
     p.add_argument("--open", type=float, default=30, help="seconds until Council must be open")
     p.add_argument("--fail", type=float, default=150, help="seconds until the user must be told")
-    p.add_argument("--only", nargs="+", choices=[*scenarios.ALL, *scenarios.PACKAGING])
-    p.add_argument("--packaging", action="store_true", help="fail when install.sh doesn't install the launcher yet")
+    p.add_argument("--only", nargs="+", metavar="SCENARIO", choices=[*scenarios.ALL, *scenarios.PACKAGING])
+    p.add_argument("--council", type=Path, help="with --rev or --tree: Council as built from it, to test installing and the menu entry")
     p.add_argument("--real-distrobox", type=Path, help="folder with a distribution's own distrobox scripts")
     p.add_argument("--json", type=Path)
     p.add_argument("--report", type=Path, help="write the results as a Markdown table")
@@ -118,24 +120,27 @@ def main():
     if not fakehost.cloud():
         sys.exit(print("Only in a cloud container, never on the user's computers.", file=sys.stderr) or 2)
     with tempfile.TemporaryDirectory(prefix="council-startup-package-") as folder:
-        package, about, integrated = None, str(a.launcher or a.control), False
+        package, about = None, str(a.tree or a.launcher or a.control)
         target = a.launcher or CONTROLS.get(a.control)
         if a.rev:
             package = Path(folder)
             commit, tree = checkout(a.rev, package)
             about = f"commit {commit}, tree {tree}"
             target = package / "scripts/council-launcher.py"
-            script = package / "scripts/install.sh"
-            integrated = script.is_file() and "council-launcher.py" in script.read_text()
+        if a.tree:
+            package, target = a.tree.resolve(), a.tree.resolve() / "scripts/council-launcher.py"
+        if a.council and not package:
+            p.error("--council needs --rev or --tree")
         if not target.is_file():
             sys.exit(print(f"No scripts/council-launcher.py in {about}: nothing to test.", file=sys.stderr) or 2)
         print(f"Testing {about}", flush=True)
-        results = run(target, SimpleNamespace(open=a.open, fail=a.fail), a.only, package, bool(package) and (integrated or a.packaging),
+        results = run(target, SimpleNamespace(open=a.open, fail=a.fail), a.only, package, a.council and a.council.resolve(),
                       a.real_distrobox, a.jobs, say)
     counts = {v: sum(r["verdict"] == v for r in results) for v in ("PASS", "FAIL", "UNKNOWN")}
     print(", ".join(f"{n} {v}" for v, n in counts.items()))
-    if not integrated and not a.packaging:
-        print("Packaging NOT TESTED: install.sh doesn't install the launcher here.")
+    integrated = bool(a.council)
+    if not integrated:
+        print("Packaging NOT TESTED: give --council, a build of the integrated commit.")
     if a.json:
         a.json.write_text(json.dumps({"about": about, "open": a.open, "fail": a.fail, "counts": counts, "packaging": integrated, "results": results}, indent=1) + "\n")
     if a.report:

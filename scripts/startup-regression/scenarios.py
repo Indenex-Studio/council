@@ -1,9 +1,10 @@
 """What the launcher has to do, seen only from outside. Each function builds a Host and returns it judged.
 `b` holds the time limits: open (seconds until Council is up) and fail (seconds until the user is told)."""
 import os
+import shlex
 import shutil
 import signal
-import stat
+import subprocess
 import time
 
 from fakehost import MESSAGES, SECRETS
@@ -475,9 +476,19 @@ def odd_characters_are_never_a_command(new, b):
     return h.finish()
 
 
-# Packaging: the repository's own scripts/install.sh, run against a fake release
+# Packaging: scripts/install.sh and the real Council program of the same commit, which writes the menu entry
 
 PACKAGING = {}
+OLD_ENTRY = """[Desktop Entry]
+Type=Application
+Name=Council
+Comment=Claude and ChatGPT together, locally
+Exec=distrobox enter claude -- {app}
+Icon=council
+Terminal=false
+Categories=Utility;Development;
+StartupWMClass=council
+"""
 
 
 def packaging(f):
@@ -485,66 +496,99 @@ def packaging(f):
     return f
 
 
-def install(h, version="0.1.69"):
-    import shlex
-    import subprocess
+def entry(h):
+    """The one menu entry for Council, as (path, the main command's words)."""
+    files = [f for f in (h.home / ".local/share/applications").glob("*.desktop") if "council" in f.name.lower()]
+    h.check(len(files) == 1, "one menu entry", files)
+    line = next((x for f in files for x in f.read_text().splitlines() if x.startswith("Exec=")), "Exec=")
+    return files[0] if files else None, shlex.split(line[5:])
+
+
+def install(h, tag="edge"):
+    """Run install.sh in the box. `edge` builds are the only ones it takes without the release key."""
     release = h.fix / "release"
-    (release / "council-linux-x86_64").write_bytes(h.binary(version))
+    shutil.copyfile(h.council, release / "council-linux-x86_64")
     (release / "council.png").write_bytes(b"png")
-    for f in (h.package / "scripts").glob("council-*.py"):
-        shutil.copyfile(f, release / f.name)
-    for tool in ("mkdir", "mktemp", "chmod", "mv", "cp", "rm", "cat", "install", "dirname", "basename", "readlink", "realpath", "ln"):
+    for tool in ("mkdir", "mktemp", "chmod", "mv", "cp", "rm", "cat", "sed", "grep", "cmp", "head", "tail", "wc", "base64", "openssl"):
         path = h.fix / "bin" / tool
         path.unlink(missing_ok=True)
         os.symlink(shutil.which(tool, path="/usr/bin:/bin"), path)
     h.stub(h.fix / "bin/gh", "gh")
     env = {k: v for k, v in h.env(CONTAINER_ID="claude").items() if k not in ("PYTHONPATH", "XDG_STATE_HOME")}
-    done = subprocess.run(["/bin/bash", str(h.package / "scripts/install.sh")], env=env, cwd=h.home, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    done = subprocess.run(["/bin/bash", str(h.package / "scripts/install.sh"), tag], env=env, cwd=h.home, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=60)
     h.check(done.returncode == 0, "install works", done.stderr[-500:])
-    entries = [f for f in (h.home / ".local/share/applications").glob("*.desktop") if "council" in f.name.lower()]
-    h.check(len(entries) == 1, "one menu entry", entries)
-    line = next((x for f in entries for x in f.read_text().splitlines() if x.startswith("Exec=")), "Exec=")
-    argv = [w for w in shlex.split(line[5:]) if w not in ("%u", "%U", "%f", "%F")]
-    h.check("council-launcher.py" in " ".join(argv[:2]), "menu entry starts the launcher", line)
-    h.check(argv[-4:-3] == ["--box"] and argv[-2:-1] == ["--app"] and argv[-1:] == [str(h.app)], "menu entry follows the contract", argv)
-    script = next((w for w in argv[:2] if w.endswith("council-launcher.py")), None)
-    if script:
-        folder = os.path.dirname(script)
-        h.check(os.path.isabs(script) and script.startswith(str(h.home)), "launcher is installed for the user", script)
-        for f in ("council-launcher.py", "council-startup-dialog.py"):
-            path = os.path.join(folder, f)
-            h.check(os.path.isfile(path) and not os.stat(path).st_mode & (stat.S_IWGRP | stat.S_IWOTH), "both programs are installed", path)
-            if os.path.isfile(path):
-                h.check(open(path, "rb").read() == (h.package / "scripts" / f).read_bytes(), "installed copy is this version", path)
+    return done
+
+
+def installed(h):
+    """The menu entry's words, after checking them and the two programs against the commit."""
+    _, argv = entry(h)
+    script = str(h.app.parent / "council-launcher.py")
+    h.check(argv == ["/usr/bin/python3", script, "--box", "claude", "--app", str(h.app)], "menu entry follows the contract", argv)
+    for name in ("council-launcher.py", "council-startup-dialog.py"):
+        path = h.app.parent / name
+        if h.check(path.is_file() and not path.is_symlink() and not path.stat().st_mode & 0o022, "both programs are installed", path):
+            h.check(path.read_bytes() == (h.package / "scripts" / name).read_bytes(), "installed copy is this version", path)
     return argv
 
 
-def keep_installed(h, before):
-    """The installed app, icon and menu entry may change. Everything else must be as it was."""
-    h.check(not {k for k, v in before.items() if h.snapshot().get(k) != v}, "user data unchanged by installing")
+def opens_from_menu(h, b, before, argv, version="0.1.69"):
+    """Installing changed only its own files. Then the entry opens Council, played by the stand-in."""
+    now = h.snapshot()
+    h.check(not {k for k, v in before.items() if now.get(k) != v}, "user data unchanged by installing")
+    h.install_app(version)
     h.before = h.snapshot()
-
-
-@packaging
-def menu_entry_opens_council(new, b):
-    h = new(path_app=False, init=2, marker="missing")
-    argv = install(h)
-    keep_installed(h, h.before)
-    h.launch(argv=argv)
-    h.check(h.opened(b.open + 2) is not None, "Council opens")
+    h.quiet = True
+    if h.check(argv and "council-launcher.py" in " ".join(argv), "menu entry starts the launcher", argv):
+        h.launch(argv=argv)
+        h.check(h.opened(b.open + 2) is not None, "Council opens")
+        h.check([e["version"] for e in h.events("start")] == [version], "the installed version opens", h.events("start"))
     return h.finish()
 
 
 @packaging
-def installing_again_over_the_old_entry(new, b):
-    """0.1.69's entry, then the new version twice: one entry, current, and it works."""
-    h = new(path_app=False, status="running")
-    old = h.home / ".local/share/applications/council.desktop"
+def first_install_then_menu_entry(new, b):
+    h = new(path_app=False, init=2, marker="missing")
     before = h.before
-    old.write_text(f"[Desktop Entry]\nType=Application\nName=Council\nExec=distrobox enter claude -- {h.app}\n")
-    first = install(h)
-    h.check(install(h, "9.9.9") == first, "same entry each time")
-    keep_installed(h, before)
-    h.launch(argv=first)
-    h.check(h.opened(b.open) is not None and h.events("start")[0]["version"] == "9.9.9", "new version opens", h.events("start"))
+    install(h)
+    return opens_from_menu(h, b, before, installed(h))
+
+
+@packaging
+def old_entry_is_replaced_once(new, b):
+    """0.1.69's entry, then installing twice: one entry, the same each time, and it opens the new version."""
+    h = new(path_app=False, status="running")
+    before = h.before
+    (h.home / ".local/share/applications/council.desktop").write_text(OLD_ENTRY.format(app=h.app))
+    install(h)
+    first = installed(h)
+    install(h)
+    h.check(installed(h) == first, "same entry each time")
+    return opens_from_menu(h, b, before, first, "9.9.9")
+
+
+@packaging
+def launcher_is_put_back_by_installing_again(new, b):
+    """The launcher was damaged and its dialog lost: installing again repairs both."""
+    h = new(path_app=False, status="running")
+    before = h.before
+    install(h)
+    (h.app.parent / "council-launcher.py").write_text("broken")
+    (h.app.parent / "council-startup-dialog.py").unlink(missing_ok=True)
+    install(h)
+    return opens_from_menu(h, b, before, installed(h))
+
+
+@packaging
+def own_menu_entry_is_kept(new, b):
+    """An entry that the user changed stays byte for byte."""
+    h = new(path_app=False, status="running")
+    path = h.home / ".local/share/applications/council.desktop"
+    path.write_text(OLD_ENTRY.format(app=h.app) + "X-Mine=1\n")
+    before = h.snapshot()
+    install(h)
+    h.check(not {k for k, v in before.items() if h.snapshot().get(k) != v}, "user data unchanged by installing")
+    h.before = h.snapshot()
+    h.launch(["--box", "claude"])  # so that the general checks have a launcher to look at
     return h.finish()

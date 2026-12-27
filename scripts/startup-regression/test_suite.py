@@ -16,7 +16,7 @@ import scenarios  # noqa: E402
 BOUNDS = SimpleNamespace(open=12, fail=25)
 REFERENCE = run.CONTROLS["reference"].read_text()
 OLD_PASSES = {"already_running", "cold_after_reboot", "delayed_setup", "started_by_its_shebang", "many_workers_and_helpers",
-              "after_launcher_and_council_were_killed", "council_runs_but_never_gets_ready", "no_desktop_tools_at_all"}
+              "after_launcher_and_council_were_killed", "council_runs_but_never_gets_ready", "refuses_other_arguments", "no_desktop_tools_at_all"}
 START = 'code, out = ask("podman", "start", box, seconds=2 * STEP)'
 # What is broken, as (old text, new text), the scenario, and the check that has to notice.
 BROKEN = {
