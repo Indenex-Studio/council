@@ -44,6 +44,8 @@ pub struct AppState {
     pub(crate) autopilot_held: Mutex<crate::projects::autopilot::Held>,
     /// Held while a Claude web session is sent a message, one per thread.
     pub(crate) web_sends: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    /// Workers whose reviewed work is being published right now.
+    pub(crate) publishing: Mutex<std::collections::HashSet<String>>,
     /// When each Claude cloud worker's branch was last read from GitHub (autopilot polling).
     pub(crate) claude_polls: Mutex<std::collections::HashMap<String, i64>>,
     /// Least time between two of those reads. Fixed, except in tests.
@@ -55,6 +57,8 @@ pub struct AppState {
     pub pending_notes: Mutex<HashMap<String, Vec<crate::projects::coordinator::PendingNote>>>,
     /// Per project, why notes aren't reaching its coordinator: retry backoff and the one escalation.
     pub(crate) note_delivery: Mutex<HashMap<String, crate::projects::coordinator::Delivery>>,
+    /// Whether the network works, as far as Council looked (projects::net).
+    pub(crate) link: Mutex<crate::projects::net::Link>,
     pub(crate) notice_timers: Mutex<std::collections::HashSet<String>>,
     /// Threads that were running when Council last closed (resumed at start-up when the user asks).
     pub interrupted: Mutex<Vec<String>>,
@@ -108,11 +112,13 @@ impl AppState {
             status_tx: Default::default(),
             autopilot_held: Default::default(),
             web_sends: Default::default(),
+            publishing: Default::default(),
             claude_polls: Default::default(),
             claude_poll_ms: crate::projects::autopilot::CLAUDE_POLL_MS.into(),
             steps: Default::default(),
             pending_notes,
             note_delivery: Default::default(),
+            link: Default::default(),
             notice_timers: Default::default(),
             interrupted: Default::default(),
             queue_lock: Default::default(),

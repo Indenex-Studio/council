@@ -1470,3 +1470,18 @@ async fn a_failed_spawn_says_only_that_worker_is_affected() {
     assert!(text.contains("nowhere") && text.contains("Keep starting the other independent and required workers"), "{text}");
     assert!(st.store.threads(Some(&p.id)).unwrap().is_empty(), "nothing left behind");
 }
+
+/// Work the coordinator starts on hold is held from its first moment, also when its launch fails and
+/// leaves it behind.
+#[tokio::test]
+async fn a_worker_started_on_hold_is_held_even_if_its_launch_fails() {
+    for refused in [false, true] {
+        let (d, st, _, p) = web_fixture();
+        if refused { fs::write(d.path().join("refuse-launch"), "").unwrap(); }
+        let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: p.id.clone(), thread_id: "fixture".into() };
+        let _ = crate::mcp::tools::call(&st, &grant, "spawn_worker", &json!({"title":" web ","task":"probe","provider":"claude","pinned":true,"cloud":true,"hold_pr":"wait for the event"})).await;
+        let left = st.store.threads(Some(&p.id)).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(crate::projects::auto_publish::held(&st, &left[0].id).as_deref(), Some("wait for the event"));
+    }
+}

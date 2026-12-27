@@ -128,6 +128,21 @@ pub(super) fn launched(st: &AppState, id: &str) {
     st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
 }
 
+/// Whether launches wait to be tried again.
+pub(super) fn waits(st: &AppState) -> bool {
+    !st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+}
+
+/// The connection is back: nothing has to wait for its next try. True if something did. That try is
+/// extra: a connection that comes and goes doesn't use up a launch's own.
+pub(super) fn stop_waiting(st: &AppState) -> bool {
+    let mut waits = st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner());
+    for (tries, until) in waits.values_mut().filter(|(_, until)| *until > 0) {
+        (*tries, *until) = (tries.saturating_sub(1), 0);
+    }
+    !waits.is_empty()
+}
+
 /// A launch failed with `e`. True when the provider was never asked for anything and the cause can
 /// pass: the worker is back in the cloud queue and starts again after a wait.
 pub(super) async fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &anyhow::Error) -> bool {
@@ -139,6 +154,8 @@ pub(super) async fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &a
     // would take the launch for a lost one, and the worker would wait for good.
     let queue = st.queue_lock.lock().await;
     let tries = st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).get(&t.id).map_or(0, |(n, _)| *n) + 1;
+    // While the connection is known to be away, a try says nothing about the launch.
+    let tries = if super::net::link(st).away(now_ms()) { tries.min(UNSENT_TRIES) } else { tries };
     if tries > UNSENT_TRIES || !st.store.requeue_unsent_cloud(t).unwrap_or(false) {
         st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).remove(&t.id);
         return false;

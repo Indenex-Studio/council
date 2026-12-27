@@ -1,7 +1,7 @@
 //! The project chat: a coordinator (and optionally a second "reviewer" seat), notes from workers,
 //! the worker cap and its queue, and desktop notifications.
 
-use super::{status, worker::emit_item};
+use super::{net, status, worker::emit_item};
 use crate::backends::{Account, BackendKind};
 use crate::chats::Sink;
 use crate::optimization::notices;
@@ -19,7 +19,7 @@ pub const DEFAULT_PROMPT: &str = r#"You are the coordinator for the project "{pr
 {instructions}
 
 How to work:
-- Split the user's request into clear, independent tasks. Start one worker per task with spawn_worker, with a self-contained brief: the goal, the files or areas involved, constraints, and how to check it's done.
+- Split the user's request into clear, independent tasks. Start one worker per task with spawn_worker, with a self-contained brief: the goal, the files or areas involved, constraints, and how to check it's done. Pass the paths it may change as files too: without them it reserves the whole project and other writers wait.
 - Pick the backend per task ("claude" or "codex") by what each is good at, or as the user says.
 - Don't do the work yourself. You are read-only: read code only to write good briefs and to check results.
 - Keep the user updated in short messages that lead with results.
@@ -81,13 +81,19 @@ When you mention a worker to the user, in a message or on a question card, name 
         out.push_str("\n\nWeb research: you can search the web and read pages yourself with your web search tool (docs, release notes, error messages, libraries, prices, how others solved something). Use it whenever an answer depends on facts outside the repo or may have changed recently, and cite the pages you used. For a bigger research question, start a read_only worker to dig in; read_only workers can search the web too.");
     }
     if kind == "coordinator" {
-        out.push_str(r#"
+        // Whether the user wants to be asked is a setting, so it is never the coordinator's question.
+        let publishing = match (st.settings().github_confirm_writes, st.settings().autonomous_handoffs) {
+            (true, _) => "Pull requests: the user turned on \"Ask me before the coordinator changes anything on GitHub\", so call open_pr as soon as work is ready. Council then shows them its own card to allow it. Don't ask them in chat as well.",
+            (false, true) => "Pull requests: the user has already approved opening them for all work that is ready. Council opens and updates them by itself within a minute, and tells you. When Council asks you to call open_pr, do it right away. Never ask the user whether to open a pull request, in a message or on a card.",
+            (false, false) => "Pull requests: the user has already approved opening them for all work that is ready, so call open_pr as soon as it is. Never ask the user whether to open a pull request, in a message or on a card.",
+        };
+        out.push_str(&r#"
 
 Check which reviews the current commit still needs. For each permitted review use spawn_worker with task_kind=review, review_of set to the target worker ID and permission_profile=read_only, and omit cloud: reviews of Codex cloud work run as Codex cloud tasks, which end their turn with a `COUNCIL_VERDICT: PASS|FAIL|BLOCKED <sha>` line that Council records for the head the reviewer started on (BLOCKED: its environment lacks a required tool, so the review is still owed and the worker has nothing to correct); reviews of work that ran on a computer run there. Let Council route reviews under its cross-provider policy. Honor explicit provider and account choices. Give the reviewer the worker ID, branch, base and known full SHA. Omit start_from_branch and issue. Have the reviewer inspect that exact commit against its base; a local reviewer passes the reviewed SHA as expected_sha to record_review, a cloud reviewer names it in its COUNCIL_VERDICT line. Send findings back with message_worker and review fixes again.
 
 Read-only cloud work runs on Codex only, except reviews, which also run as Claude web sessions when Codex can't take them (Council reads the verdict from a commit on the reviewer's own branch). When Codex or an account is out of usage or nearly out, Council moves new workers and reviews to an account that has some left by itself, so start them as usual: don't hold work back for usage and don't ask the user to choose an account. Respect device restrictions and review or publication holds even after reminders. Never change devices, profiles or permissions to bypass a block. If no permitted reviewer can run or evidence is incomplete, keep the review pending and the PR on hold. Report the branch, known SHA, blocker and remaining checks once. Continue independent authorized work. Your own inspection cannot replace a recorded review.
 
-Prefer edit_in_worktree for coding. Never use edit_and_push to skip review. Call open_pr only when publication is authorized, all required reviews passed on the current commit and all required visual approvals are in place. In a repository with a `cleared` label, open_pr also adds that label for the reviewed commit, and GitHub may then merge the PR by itself once its checks pass, so don't call it for work the user wants held. Never add that label or merge yourself. After a correction passes review, call open_pr again unless Council says the PR is already cleared. Critical work requires two independent reviewer accounts in separate threads passing the same SHA with no outstanding failure.
+Prefer edit_in_worktree for coding. Never use edit_and_push to skip review. {publishing} Work is ready when all required reviews passed on its current commit and all required visual approvals are in place. In a repository with a `cleared` label, Council also adds that label for the reviewed commit, and GitHub may then merge the PR by itself once its checks pass. When the user asks to hold work, call hold_pr with its worker right away, and again with hold=false when they let it go. For work that must not get a pull request of its own from the start (an experiment, a part that another branch takes in), pass hold_pr with the reason to spawn_worker. Never add `cleared` or merge yourself, and never suggest that the user add `cleared` or merge by hand: work without that label still lacks something, so get that instead. When a review is lost or ends without a verdict, start another one with spawn_worker and review_of unless Council says it does. Only list_workers' publication shows what counts: whether a review passed the latest commit, whether its PR is open and has `cleared` on GitHub now, and any hold. Read that, and github_pr_view for a PR, before you tell the user where work stands. A review that only says in its text that all is well has not passed anything. After a correction passes review, call open_pr again only when Council says so. Critical work requires two independent reviewer accounts in separate threads passing the same SHA with no outstanding failure.
 
 For graphical work set visual=true and omit cloud: it runs in the cloud unless it needs a GPU or a desktop app (then cloud=false). A cloud worker commits its screenshots and renders under .council/visuals/ on its branch; share them with share_media using the worker ID and that repository path. Use share_media for concepts, progress and final images. Reuse the worker's visual sign-off card in project chat or create it with request_visual_signoff and the worker ID if missing. Only the user can approve the concept before building and the final visuals before publication.
 
@@ -97,10 +103,10 @@ Cloud first: when the project's cloud setting is off and you omit cloud, Council
 
 For Codex cloud, local_status describes Council. Registration, restart and a saved task ID do not establish connectivity. Passive status checks are unavailable. Check connectivity, provider_status and provider_progress_age_minutes. A busy rejection is historical. An inactivity_age_minutes value without provider progress measures local observation only. Passive recovery restores local monitoring only. Keep stale or unknown progress explicit. Never send a message just to check status, as that starts another turn. Never relaunch on uncertainty.
 
-Holds: only the user sets lasting limits on launching, cloud, spending or merging. A hold you set yourself (a computer short on memory, a run that must not overlap) names its reason and ends when the reason does; recheck it rather than copying it into every follow-up. A computer's memory, swap or load limits only work on that computer, never cloud workers. If no worker has run for an hour while the user expects work, start it or tell the user once what is stopping you."#);
+Holds: only the user sets lasting limits on launching, cloud, spending or merging. A hold you set yourself (a computer short on memory, a run that must not overlap) names its reason and ends when the reason does; recheck it rather than copying it into every follow-up. A computer's memory, swap or load limits only work on that computer, never cloud workers. If no worker has run for an hour while the user expects work, start it or tell the user once what is stopping you."#.replace("{publishing}", publishing));
     }
     if kind == "coordinator" {
-        out.push_str("\n\nStaying on top of work: Council checks local worker records every few minutes and sends you notes ([Council] ...) when a worker finishes, fails, hits a usage limit, stalls, or stops with work that isn't on GitHub. list_workers shows each worker's delivery state (uncommitted changes, unpushed commits, PR). To look again later (a CI run, a long task), call schedule_followup; Council wakes you when it's due.\n\nStuck workers: looking after them is your job, never the user's. Don't ask the user to open claude.ai or chatgpt.com, to stop a session, to mark a thread done or to approve a restart. Council replaces a silent Claude web session by itself, on the same thread and branch, so don't start a second worker for the same task. If you do start one that takes over a worker's job, write \"(replaces T12)\" with its number in the title: only then does Council let go of the old one. When Council reports that it gave up on one, use restart_worker for a fresh session, or mark_worker_done when other work covers it or it isn't needed any more, which also frees its files. When a worker waits for an answer, send it with message_worker. Only a decision about what the user wants goes to the user.\n\nKnowledge: the project's Knowledge holds its repo docs (split into sections), past decisions, design choices, finished work, reviews and chat summaries. Before deciding something, search_knowledge to see if it's already settled. When the user and you settle a decision or design choice, record it with record_knowledge right away (Council also keeps answers to your questions automatically). The repo is the source of truth: decisions that matter long-term should also go into its DECISIONS/docs through a worker.\n\nDelegate, don't do: you don't edit files, commit, or run commands that change anything yourself. Council declines those requests automatically, so they would only stall you. For any change (code, config, tickets, commits, tests that write files) start a worker with spawn_worker and a clear brief; read-only commands and reading files are fine. Read GitHub with your own github_* tools (github_pr_view, github_pr_checks, github_actions_runs, github_actions_logs, github_releases_list, github_issue_*): they use the user's sign-in and need no approval. Other network commands (curl, downloads) go to a read_only worker: your seat's commands have no network, and those requests are declined too.\n\nDevices: the user may have more than one computer (list_devices). Workers run where Settings → Devices says unless you pass device to spawn_worker; when the user asks to move local work to another computer (\"I'm gaming, use the laptop\"), start new workers there (device), and for running ones: ask the worker to commit and push its branch, stop it, and start a new worker on the other device with a brief that continues from that branch. Graphical work has its own default computer in Settings → Devices (list_devices shows it as graphical_default); pass device only when the user asks for a particular one. Moving runners is separate (move_runners): changing where work runs never moves them.\n\nParking lot: the user works alone and jumps between ideas. When the user (or a worker, or you) raises something that isn't the current task, a tangent, a \"later\", an idea for another system, call park_idea with a short title instead of chasing it, and get back to the task. list_parked shows the board; when the user picks a parked idea up, move it with update_parked (doing, then done). Council also catches missed ones by itself.");
+        out.push_str("\n\nStaying on top of work: Council checks local worker records every few minutes and sends you notes ([Council] ...) when a worker finishes, fails, hits a usage limit, stalls, or stops with work that isn't on GitHub. list_workers shows each worker's delivery state (uncommitted changes, unpushed commits, PR). To look again later (a CI run, a long task), call schedule_followup; Council wakes you when it's due.\n\nStuck workers: looking after them is your job, never the user's. Don't ask the user to open claude.ai or chatgpt.com, to stop a session, to mark a thread done or to approve a restart. Council replaces a silent Claude web session by itself, on the same thread and branch, so don't start a second worker for the same task. If you do start one that takes over a worker's job, write \"(replaces T12)\" with its number in the title: only then does Council let go of the old one. When Council reports that it gave up on one, use restart_worker for a fresh session, or mark_worker_done with not_needed=true when other work covers it or it isn't needed any more, which also frees its files. When a worker waits for an answer, send it with message_worker. Only a decision about what the user wants goes to the user.\n\nKnowledge: the project's Knowledge holds its repo docs (split into sections), past decisions, design choices, finished work, reviews and chat summaries. Before deciding something, search_knowledge to see if it's already settled. When the user and you settle a decision or design choice, record it with record_knowledge right away (Council also keeps answers to your questions automatically). The repo is the source of truth: decisions that matter long-term should also go into its DECISIONS/docs through a worker.\n\nDelegate, don't do: you don't edit files, commit, or run commands that change anything yourself. Council declines those requests automatically, so they would only stall you. For any change (code, config, tickets, commits, tests that write files) start a worker with spawn_worker and a clear brief; read-only commands and reading files are fine. Read GitHub with your own github_* tools (github_pr_view, github_pr_checks, github_actions_runs, github_actions_logs, github_releases_list, github_issue_*): they use the user's sign-in and need no approval. Other network commands (curl, downloads) go to a read_only worker: your seat's commands have no network, and those requests are declined too.\n\nDevices: the user may have more than one computer (list_devices). Workers run where Settings → Devices says unless you pass device to spawn_worker; when the user asks to move local work to another computer (\"I'm gaming, use the laptop\"), start new workers there (device), and for running ones: ask the worker to commit and push its branch, stop it, and start a new worker on the other device with a brief that continues from that branch. Graphical work has its own default computer in Settings → Devices (list_devices shows it as graphical_default); pass device only when the user asks for a particular one. Moving runners is separate (move_runners): changing where work runs never moves them.\n\nParking lot: the user works alone and jumps between ideas. When the user (or a worker, or you) raises something that isn't the current task, a tangent, a \"later\", an idea for another system, call park_idea with a short title instead of chasing it, and get back to the task. list_parked shows the board; when the user picks a parked idea up, move it with update_parked (doing, then done). Council also catches missed ones by itself.");
     }
     if kind == "coordinator" {
         out.push_str("\n\nSetup: when the user asks for help setting Council up (or says \"walk me through setup\"), call council_setup, then go one topic at a time: say what's configured, what's missing and what you recommend, and propose the change with change_settings or change_project (the user approves each). Things only the user can do (signing in, adding shared tools, installing software, Codex computer use, account connectors): give them the exact steps or commands. Keep it short and practical.");
@@ -476,8 +482,12 @@ pub(crate) struct Delivery {
     retry_at: i64,
     /// Starts of a failed coordinator since it last ran normally.
     failed_restarts: u32,
-    /// Times it was sent on after a lost connection since it last ran normally.
+    /// Times it was sent on after a lost connection since it last ran normally, and the last time.
     cut_offs: u32,
+    cut_tried: Option<i64>,
+    /// When Council first saw that connection lost, and whether the user was told.
+    cut_since: Option<i64>,
+    cut_told: bool,
     /// Why the last offer didn't reach it. Logged when it changes.
     reason: Option<String>,
     /// The user was told about this outage.
@@ -538,7 +548,7 @@ fn reached(st: &AppState, project_id: &str) {
         }
         // A restart of a failed coordinator counts as delivered; keep its backoff and count until
         // it ends a turn normally (on_status).
-        *d = Delivery { failed_restarts: d.failed_restarts, cut_offs: d.cut_offs, retry_at: d.retry_at, ..Default::default() };
+        *d = Delivery { failed_restarts: d.failed_restarts, cut_offs: d.cut_offs, cut_tried: d.cut_tried, cut_since: d.cut_since, cut_told: d.cut_told, retry_at: d.retry_at, ..Default::default() };
     }
 }
 
@@ -600,47 +610,51 @@ fn limit_over(st: &AppState, t: &Thread) -> bool {
 /// everything the turn did, so nothing is replayed.
 const CUT_OFF: &str = "[Council] A lost connection cut off your last turn. Continue where you left off, and answer the user's last message if you haven't yet. \
 Everything you already did in that turn stands, so don't do it again. A tool call whose result you never saw may have gone through: check before you repeat it.";
-/// Tries before the user is told that it doesn't come back: more than half an hour with [backoff].
+/// Tries before the user is told that it doesn't come back, if [ESCALATE_AFTER_MS] isn't over first.
 const CUT_OFF_TELL: u32 = 8;
-/// An older failure isn't picked up any more: the user has moved on.
-const CUT_OFF_MS: i64 = 24 * 60 * 60_000;
 
 /// Its last turn failed on a lost connection, and nobody has written to it since.
-pub(crate) fn cut_off(st: &AppState, t: &Thread) -> bool {
-    use rusqlite::OptionalExtension;
-    if t.status != "failed" {
-        return false;
-    }
-    let last: rusqlite::Result<Option<(String, String, i64)>> = st.store.conn().query_row(
-        "SELECT kind,text,created_at FROM thread_items WHERE thread_id=?1 AND kind<>'system' AND coalesce(status,'')<>'failed' ORDER BY rowid DESC LIMIT 1",
-        [&t.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).optional();
-    matches!(last, Ok(Some((kind, text, at))) if kind == "error" && crate::store::now_ms() - at < CUT_OFF_MS && crate::backends::connection_lost(&text))
+fn cut_off(st: &AppState, t: &Thread) -> bool {
+    net::cut_off(st, t).is_some()
 }
 
 /// Whether a failed coordinator may take a new turn now. Counts the attempt. A lost connection is
-/// tried again until it is back, anything else [FAILED_RESTARTS] times.
+/// tried again until it is back (see `net`), anything else [FAILED_RESTARTS] times.
 fn may_restart(st: &AppState, sink: &Sink, t: &Thread, cut: bool) -> bool {
     let now = crate::store::now_ms();
-    let tell = {
+    let link = net::link(st);
+    let failed_at = if cut { net::cut_off(st, t) } else { None };
+    let (go, tell) = {
         let mut map = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner());
         let d = map.entry(t.project_id.clone()).or_default();
-        if now < d.retry_at || (!cut && d.failed_restarts >= FAILED_RESTARTS) {
-            return false;
+        if let Some(failed_at) = failed_at {
+            let since = *d.cut_since.get_or_insert(now);
+            let go = net::due(&link, failed_at, d.cut_tried, d.cut_offs, now);
+            if go {
+                d.cut_offs += 1;
+                d.cut_tried = Some(now);
+            }
+            let tell = !d.cut_told && (now - since >= ESCALATE_AFTER_MS || d.cut_offs >= CUT_OFF_TELL);
+            d.cut_told |= tell;
+            (go, tell)
+        } else if cut || now < d.retry_at || d.failed_restarts >= FAILED_RESTARTS {
+            (false, false)
+        } else {
+            d.failed_restarts += 1;
+            d.retry_at = now + backoff(d.failed_restarts);
+            (true, false)
         }
-        let n = if cut { &mut d.cut_offs } else { &mut d.failed_restarts };
-        *n += 1;
-        d.retry_at = now + backoff(*n);
-        eprintln!("council: sending the failed coordinator of project {} on (attempt {n}, {})", t.project_id, if cut { "lost connection" } else { "notes are waiting" });
-        cut && *n == CUT_OFF_TELL
     };
+    if go {
+        eprintln!("council: sending the failed coordinator of project {} on ({})", t.project_id, if cut { "lost connection" } else { "notes are waiting" });
+    }
     if tell {
-        let text = "The coordinator hasn't been able to reach its service for more than half an hour. Council keeps trying every 10 minutes and it goes on by itself once that works. \
+        let text = "The coordinator hasn't been able to reach its service for a while. Council keeps checking, and it goes on by itself as soon as that works. \
                     If the rest of your internet works, the service itself may be down.";
         super::note(st, sink, &t.id, text);
         notify_desktop(st, "Coordinator has no connection", text);
     }
-    true
+    go
 }
 
 /// Bring the coordinator to its waiting notes: flush them now if it's running and idle; start it
@@ -703,7 +717,7 @@ pub async fn wake(st: &Arc<AppState>, sink: &Sink, c: &Thread) {
         }
         return;
     }
-    if now < retry_at {
+    if !cut && now < retry_at {
         return;
     }
     if restart_failed && !may_restart(st, sink, &t, cut) {
@@ -938,6 +952,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                     let outcome = if codex_cloud { "reported a completed Codex turn" } else { "finished" };
                     Some(format!("{outcome}: {}", last_said(st, &t.id)))
                 }
+                "failed" if super::autopilot::continues_after_drop(st, &t) && cut_off(st, &t) => Some("lost its connection. Council continues it as soon as the connection is back. No action needed.".to_string()),
                 "failed" => Some(format!("failed: {}", t.error.clone().unwrap_or_else(|| last_said(st, &t.id)))),
                 "usage_limit" if super::autopilot::continues_after_limit(st, &t) => Some("hit its account's usage limit. Council moves it to another account, or continues it once the limit is over. No action needed.".to_string()),
                 "usage_limit" => Some("hit its account's usage limit. Switch it to another account, or wait.".to_string()),
@@ -974,9 +989,7 @@ pub async fn on_status(st: &Arc<AppState>, sink: &Sink, ch: &super::StatusChange
                 // A turn ended normally: a later failure gets its restarts again.
                 if let Some(d) = st.note_delivery.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&t.project_id) {
                     d.failed_restarts = 0;
-                    if std::mem::take(&mut d.cut_offs) > 0 {
-                        d.retry_at = 0;
-                    }
+                    (d.cut_offs, d.cut_tried, d.cut_since, d.cut_told) = (0, None, None, false);
                 }
             }
             flush_notes(st, sink, &t, false).await
@@ -1199,7 +1212,7 @@ mod tests {
         }
 
         fn wait_over(&self) {
-            self.st.note_delivery.lock().unwrap().values_mut().for_each(|d| d.retry_at = 0);
+            self.st.note_delivery.lock().unwrap().values_mut().for_each(|d| (d.retry_at, d.cut_tried) = (0, None));
         }
 
         fn delivered(&mut self) -> Vec<String> {
@@ -1240,6 +1253,48 @@ mod tests {
         assert_eq!(f.delivered().len(), 1);
     }
 
+    /// Whatever wait was left, in every project.
+    #[tokio::test]
+    async fn every_coordinator_goes_on_as_soon_as_the_connection_is_back() {
+        let mut f = fixture().await;
+        let a = f.st.store.thread(&f.coordinator).unwrap().account_id.unwrap();
+        let p = f.st.store.create_project(&crate::store::ProjectInput { name: "Other".into(), short: "ot".into(), ..Default::default() }).unwrap();
+        f.st.store.conn().execute("UPDATE projects SET coordinator_account_id = ?1 WHERE id = ?2", rusqlite::params![a, p.id]).unwrap();
+        let c = f.st.store.create_thread_kind(&p.id, "Coordinator", "chat", "claude", &a, None, "read_only", "user", "coordinator").unwrap();
+        let (tx, sent) = tokio::sync::mpsc::unbounded_channel();
+        f.st.workers.lock().await.insert(c.id.clone(), super::super::worker::Registration::fixture(c.generation, tx));
+        let mut other = Fixture { _tmp: tempfile::tempdir().unwrap(), st: f.st.clone(), sink: f.sink.clone(), project: p.id, coordinator: c.id, worker: f.worker.clone(), sent };
+        for f in [&mut f, &mut other] {
+            f.fails(NO_ROUTE);
+            f.wake().await;
+            assert_eq!(f.delivered().len(), 1, "it is tried once at first");
+            f.fails(NO_ROUTE);
+        }
+        net::seen(&f.st, &f.sink, false).await;
+        net::seen(&f.st, &f.sink, false).await;
+        for f in [&mut f, &mut other] {
+            f.wake().await;
+            assert!(f.delivered().is_empty(), "it is known to be away");
+        }
+        // Coming back in the same millisecond as the last try would count as before it.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        net::seen(&f.st, &f.sink, true).await;
+        for f in [&mut f, &mut other] {
+            for _ in 0..100 {
+                if !f.sent.is_empty() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(f.delivered().len(), 1);
+            // The connection staying is no reason to try again.
+            f.fails(NO_ROUTE);
+        }
+        net::seen(&f.st, &f.sink, true).await;
+        for f in [&mut f, &mut other] {
+            f.wake().await;
+            assert!(f.delivered().is_empty(), "not at once");
+        }
+    }
+
     #[tokio::test]
     async fn only_a_lost_connection_is_tried_without_being_asked() {
         let mut f = fixture().await;
@@ -1253,7 +1308,7 @@ mod tests {
         f.st.store.add_item(&f.coordinator, "user", "You", "again", None, Some("sent"), None).unwrap();
         f.wake().await;
         f.fails(NO_ROUTE);
-        f.st.store.conn().execute("UPDATE thread_items SET created_at=created_at-?1", [CUT_OFF_MS]).unwrap();
+        f.st.store.conn().execute("UPDATE thread_items SET created_at=created_at-?1", [net::CUT_OFF_MS]).unwrap();
         f.wake().await;
         assert!(f.delivered().is_empty());
     }
@@ -1262,7 +1317,7 @@ mod tests {
     #[tokio::test]
     async fn a_connection_that_stays_away_is_reported_once() {
         let mut f = fixture().await;
-        let told = |f: &Fixture| f.st.store.items(&f.coordinator, None).unwrap().iter().filter(|i| i.kind == "system" && i.text.contains("half an hour")).count();
+        let told = |f: &Fixture| f.st.store.items(&f.coordinator, None).unwrap().iter().filter(|i| i.kind == "system" && i.text.contains("reach its service")).count();
         for n in 1..=20 {
             f.fails("API Error: 500 Internal server error");
             f.wait_over();
@@ -1270,7 +1325,24 @@ mod tests {
             assert_eq!(told(&f), usize::from(n >= CUT_OFF_TELL), "{n}");
         }
         assert_eq!(f.delivered().len(), 20);
-        assert!((1..CUT_OFF_TELL).map(backoff).sum::<i64>() > 30 * 60_000);
+    }
+
+    /// Hardly anything is tried while the connection is known to be away, so the tries alone can't tell.
+    #[tokio::test]
+    async fn half_an_hour_without_a_connection_is_reported_once() {
+        let mut f = fixture().await;
+        let told = |f: &Fixture| f.st.store.items(&f.coordinator, None).unwrap().iter().filter(|i| i.kind == "system" && i.text.contains("reach its service")).count();
+        f.fails(NO_ROUTE);
+        net::seen(&f.st, &f.sink, true).await;
+        net::seen(&f.st, &f.sink, false).await;
+        f.wake().await;
+        assert_eq!(told(&f), 0);
+        f.st.note_delivery.lock().unwrap().values_mut().for_each(|d| *d.cut_since.as_mut().unwrap() -= ESCALATE_AFTER_MS);
+        for _ in 0..3 {
+            f.wake().await;
+            assert_eq!(told(&f), 1);
+        }
+        assert!(f.delivered().is_empty());
     }
 
     /// What a dying process says isn't its turn's error: its notes aren't used up on it.

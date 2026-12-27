@@ -70,7 +70,7 @@ pub async fn deliver_due(st: &Arc<AppState>, sink: &Sink, now: i64) {
         for f in st.store.pending_followups(Some(&p.id)).unwrap_or_default().into_iter().filter(|f| f.due_at <= now) {
             coordinator::hold_followup(st, &f);
         }
-        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || coordinator::cut_off(st, &coord) {
+        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || super::net::cut_off(st, &coord).is_some() {
             wake(st, sink, coord).await;
         }
     }
@@ -82,7 +82,7 @@ const STEP: Duration = Duration::from_secs(60);
 const PART: Duration = Duration::from_secs(5 * 60);
 
 /// One waker of a coordinator at a time, whichever path it comes from, so none is started twice.
-async fn wake(st: &Arc<AppState>, sink: &Sink, coord: Thread) {
+pub(super) async fn wake(st: &Arc<AppState>, sink: &Sink, coord: Thread) {
     steps::run(st, sink, format!("wake:{}", coord.id), STEP, |st, sink| Box::pin(async move { coordinator::wake(&st, &sink, &coord).await })).await;
 }
 
@@ -144,6 +144,8 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     steps::run(st, sink, "instructions".into(), PART, |st, sink| Box::pin(async move { super::instructions::reconcile(&st, &sink).await })).await;
     // Picks up handoffs a restart or a lost status event left behind.
     steps::run(st, sink, "handoffs".into(), PART, |st, sink| Box::pin(async move { super::autopilot::reconcile(&st, &sink).await })).await;
+    // Reviewed work that has no pull request yet.
+    steps::run(st, sink, "publishing".into(), PART, |st, sink| Box::pin(async move { super::auto_publish::run(&st, &sink).await })).await;
     // Pull requests from before Council cleared them by itself.
     steps::run(st, sink, "clearing".into(), PART, |st, sink| Box::pin(async move { super::clear_sweep::run(&st, &sink).await })).await;
     // Cleared pull requests that the repository's own merge robot leaves behind.
@@ -210,7 +212,7 @@ async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i
         }
         // Wake a coordinator that isn't running when notes are waiting for it (only one the user has
         // already used, so a project nobody talks to never starts spending usage).
-        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || coordinator::cut_off(st, &coord) {
+        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || super::net::cut_off(st, &coord).is_some() {
             wake(st, sink, coord).await;
         }
     }

@@ -9,7 +9,7 @@
 //! 3. When it is stuck after that too, or clashes with main, the coordinator is told once.
 //!
 //! What the robot makes of a pull request stays its own decision. One on hold is left alone.
-use super::{autopilot, clear_sweep, coordinator, instructions, AppState, Sink};
+use super::{auto_publish, autopilot, clear_sweep, coordinator, instructions, AppState, Sink};
 use crate::github::publication::Destination;
 use crate::github::robot::{self, Checks, Pr};
 use crate::store::{now_ms, Project, Thread};
@@ -241,7 +241,7 @@ async fn look(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, bas
     let owner = workers.last().and_then(|t| st.store.project(&t.project_id).ok());
     let p = owner.as_ref().unwrap_or(p);
     // Its label should be off already. Council said so when it couldn't take it off.
-    if workers.iter().any(|t| autopilot::turned_down(st, &t.id, &pr.head)) {
+    if workers.iter().any(|t| autopilot::turned_down(st, &t.id, &pr.head) || auto_publish::held(st, &t.id).is_some()) {
         return Ok(false);
     }
     if pr.checks == Checks::Running && book.now - seen >= QUEUED {

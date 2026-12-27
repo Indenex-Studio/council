@@ -157,7 +157,11 @@ Find boards).
   opens from a local cache and refreshes from GitHub every 2 minutes while open.
 * **Claims**: a worker started for an issue claims it (labels `claimed` and `lane: claude|codex`, assigned
   to you, a `CLAIM lane:… branch:… next:…` comment). **Release issue** undoes that with a `RELEASE` comment.
-* **PRs**: "Push and open PR" pushes the worker's branch and opens a PR whose first line is "Built by
+* **PRs**: with automatic handoffs on and "Ask me before the coordinator changes anything on GitHub" off, Council opens a
+  worker's PR by itself once its review (and your visual sign-off, for graphical work) passed on its latest commit, and
+  pushes later reviewed commits to it. Tell the coordinator to hold a piece of work and it stays unpublished until you let
+  it go. Workers from before this version are left to the coordinator, which opens theirs without asking you. If the branch
+  ever had another PR, Council opens no second one. "Push and open PR" does the same by hand: it pushes the worker's branch and opens a PR whose first line is "Built by
   Claude" or "Built by Codex", with `Part of #N`/`Closes #N` and the lane label.
 * **From issue** in the project chat hands an open, unclaimed issue to the coordinator.
 * The coordinator can list, read, label, assign, comment, create issues and move board cards; each change

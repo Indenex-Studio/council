@@ -7,7 +7,7 @@
 //! they pass, the next look clears the pull request.
 //!
 //! A commit is settled once. If somebody takes the label off again, it stays off.
-use super::{autopilot, coordinator, git, instructions, note, publication, status, AppState, Sink};
+use super::{auto_publish, autopilot, coordinator, git, instructions, note, publication, status, web_watch, AppState, Sink};
 use crate::github::{self, clearance, publication::Destination};
 use crate::store::{now_ms, Item, Thread};
 use anyhow::{ensure, Context, Result};
@@ -19,7 +19,7 @@ const PER_PASS: usize = 5;
 const AGAIN_MS: i64 = 30 * 60_000;
 
 /// The worker's latest evidence, and the commit of its latest review.
-fn reviewed(st: &AppState, t: &Thread) -> Result<(String, String)> {
+pub(super) fn reviewed(st: &AppState, t: &Thread) -> Result<(String, String)> {
     let items = st.store.items(&t.id, None)?;
     let review = items.iter().rev().find(|i| i.kind == "review");
     let sha = review.and_then(|i| i.data.as_ref()).and_then(|d| d["commit"].as_str()).unwrap_or_default();
@@ -30,7 +30,7 @@ fn reviewed(st: &AppState, t: &Thread) -> Result<(String, String)> {
 
 /// A worker that was asked for more after its latest review is about to replace that commit, or has
 /// just done so. Its older pass no longer says that this commit is what the user wants merged.
-fn asked_for_more(st: &AppState, t: &Thread) -> Result<()> {
+pub(super) fn asked_for_more(st: &AppState, t: &Thread) -> Result<()> {
     let items = st.store.items(&t.id, None)?;
     let review = items.iter().rposition(|i| i.kind == "review").context("No review yet")?;
     let sent = items[review..].iter().any(|i| i.kind == "user" && i.status.as_deref() != Some("failed"))
@@ -41,7 +41,7 @@ fn asked_for_more(st: &AppState, t: &Thread) -> Result<()> {
 }
 
 /// The worker's checkout, if it is still there, has nothing that isn't at `head`.
-fn checkout_at(t: &Thread, head: &str) -> Result<()> {
+pub(super) fn checkout_at(t: &Thread, head: &str) -> Result<()> {
     if t.cloud {
         return Ok(());
     }
@@ -64,7 +64,7 @@ pub(super) fn at_work(st: &AppState, t: &Thread) -> bool {
         || t.status == "cloud_pending" && autopilot::web_session_active(&st.store, t).unwrap_or(true)
 }
 
-fn due(st: &AppState, key: String) -> bool {
+pub(super) fn due(st: &AppState, key: String) -> bool {
     let now = now_ms();
     let mut polls = st.claude_polls.lock().unwrap_or_else(|p| p.into_inner());
     if polls.get(&key).is_some_and(|at| now - at < AGAIN_MS) {
@@ -87,6 +87,9 @@ pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
     let mut read = 0;
     for t in st.store.threads(None).unwrap_or_default() {
         if t.kind != "worker" || t.pr_url.is_none() || at_work(st, &t) {
+            continue;
+        }
+        if auto_publish::held(st, &t.id).is_some() {
             continue;
         }
         let Ok((evidence, sha)) = reviewed(st, &t) else { continue };
@@ -125,7 +128,7 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
         let gone = !pr.labelled && !pr.held && !pr.draft && !autopilot::turned_down(st, &t.id, head) && !crate::orchestration::archive::is_archived(&st.store.conn(), &t.id);
         if gone {
             let text = format!(
-                "Somebody took `cleared` off {url} of thread {} \"{}\" after Council had cleared its commit {head}, so GitHub doesn't merge it. That is a hold, so leave it off. Look for the reason in the pull request's comments and pass it on to the user. Only when the comments say that the hold is over, or the user says so, call open_pr for that thread: that clears it again without a new review. If there is no comment, ask the user.",
+                "Somebody took `cleared` off {url} of thread {} \"{}\" after Council had cleared its commit {head}, so GitHub doesn't merge it. That is a hold, so leave it off. Look for the reason in the pull request's comments and pass it on to the user. Only when the comments say that the hold is over, or the user says so, call hold_pr with hold=false for that thread: Council then clears it again without a new review. If there is no comment, ask the user.",
                 t.number, t.title,
             );
             autopilot::report_once(st, sink, &t, head, "label-taken-off", &text)?;
@@ -168,9 +171,18 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     if let Err(e) = asked_for_more(st, &t) {
         return if pr.labelled { Ok(false) } else { lacks("not-cleared:asked", e) };
     }
+    if let Some(next) = web_watch::successor(&st.store, &t)?.filter(|_| !pr.labelled) {
+        let text = format!(
+            "Pull request {url} of thread {} \"{}\" passed review at {head}, but thread {} \"{}\" replaces or continues it, so Council doesn't clear it for merging by itself. Decide that yourself, without asking the user: call open_pr if it should still merge on its own, or hold_pr if the newer thread covers it.",
+            t.number, t.title, next.number, next.title,
+        );
+        autopilot::report_once(st, sink, &t, head, "replaced", &text)?;
+        return Ok(false);
+    }
     let check = || {
         // Turned down meanwhile. If somebody else cleared it meanwhile, the label is right.
         ensure!(!autopilot::turned_down(st, &t.id, head), "it was turned down meanwhile");
+        auto_publish::not_held(st, &t.id)?;
         asked_for_more(st, &t)?;
         checkout_at(&t, head)?;
         approved.recheck(st, &t)

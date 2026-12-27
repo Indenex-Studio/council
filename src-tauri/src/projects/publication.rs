@@ -17,7 +17,21 @@ pub struct Approval {
     signoff: Option<Item>,
     /// The commit is already the head of its pull request, so the worker's checkout doesn't matter.
     on_github: bool,
+    /// Council publishes this by itself, so a message to the worker since its review stops it.
+    pub(super) unattended: bool,
 }
+
+/// Somebody else publishes the same work, which says nothing about it.
+#[derive(Debug)]
+pub(super) struct Underway(String);
+
+impl std::fmt::Display for Underway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Underway {}
 
 pub(super) fn local_head(t: &Thread) -> Result<String> {
     let wt = Path::new(t.worktree_path.as_deref().context("Missing worktree")?);
@@ -70,6 +84,7 @@ async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
         review,
         signoff,
         on_github: false,
+        unattended: false,
     };
     approval.check(st, t, None)?;
     Ok(approval)
@@ -81,7 +96,7 @@ pub(super) fn published(st: &AppState, t: &Thread, head: &str) -> Result<Approva
     ensure!(!(t.profile == "read_only" && t.cloud), "Read-only cloud workers are never published");
     let (review, signoff) = evidence_at(st, None, t, head)?;
     let repo = st.store.project(&t.project_id)?.github_repo.context("Set the project's GitHub repo first")?;
-    let approval = Approval { commit: head.to_owned(), repo, review, signoff, on_github: true };
+    let approval = Approval { commit: head.to_owned(), repo, review, signoff, on_github: true, unattended: false };
     approval.check(st, t, None)?;
     Ok(approval)
 }
@@ -243,6 +258,8 @@ pub async fn open_pr(
     title: &str,
     closes: bool,
 ) -> Result<String> {
+    // The user's own click in the app ends any hold.
+    super::auto_publish::release(st, thread_id)?;
     let mut t = st.store.thread(thread_id)?;
     github::reservation::verify(st, &mut t).await?;
     let approved = capture(st, sink, &t).await?;
@@ -254,7 +271,8 @@ pub async fn open_pr(
             destination.canonical()
         );
     }
-    Ok(publish_reviewed(st, sink, &t, &approved, &destination, title, closes, None).await?.url)
+    let found = super::auto_publish::find_lost(st, &mut t, &destination).await?;
+    Ok(publish_reviewed(st, sink, &t, &approved, &destination, title, closes, found.as_deref()).await?.url)
 }
 
 #[derive(Debug)]
@@ -276,6 +294,18 @@ pub(super) async fn try_clear(st: &AppState, t: &Thread, repo: &str, url: &str, 
 /// Mark a verified pull request ready and, where the repository merges by the `cleared` label, add
 /// it. The caller has just matched the review with `sha`; `check` repeats that around the write.
 async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sha: &str, check: &(dyn Fn() -> Result<()> + Sync)) -> String {
+    // Somebody took the label off this commit after Council had put it on: that is a hold.
+    if super::autopilot::completed_at(st, &t.id, sha, "clear").is_some() {
+        let left = match github::clearance::look(st, repo, url).await {
+            Ok(pr) if pr.labelled || !pr.open => None,
+            Ok(_) => Some(format!("Somebody took `cleared` off {url} at {sha} after Council had added it, so Council leaves it off. Find out why on the pull request. When the user lets it go, call hold_pr with hold=false.")),
+            Err(e) => Some(format!("Council couldn't check whether {url} may be cleared ({e:#}). Once that is solved, call open_pr again.")),
+        };
+        if let Some(text) = left {
+            note(st, sink, &t.id, &text);
+            return text;
+        }
+    }
     let text = if let Err(e) = github::mark_ready(st, repo, url).await {
         format!("Couldn't mark {url} ready for review ({e:#}); it stays a draft.")
     } else {
@@ -291,7 +321,14 @@ async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sh
                 super::autopilot::settle(st, &t.id, sha);
                 format!("Added `cleared` to {url} for the reviewed commit {sha}, so GitHub can merge it once its checks pass.")
             }
-            Err(e) => format!("Couldn't clear {url} for merging: {e:#}. Once that is solved, call open_pr again."),
+            Err(e) => {
+                let why = format!("{e:#}");
+                // Council took it off itself, so it may go back on.
+                if !why.contains(github::clearance::TAKEN_OFF) {
+                    super::autopilot::unsettle(st, &t.id, sha);
+                }
+                format!("Couldn't clear {url} for merging: {why}. Once that is solved, call open_pr again.")
+            }
         }
     };
     note(st, sink, &t.id, &text);
@@ -307,6 +344,9 @@ pub(super) async fn clear_reviewed(st: &AppState, sink: &Sink, t: &Thread) -> Re
     // Council's own write, so only without "Ask before changing GitHub".
     if !settings.github_enabled || settings.github_confirm_writes {
         return Ok(String::new());
+    }
+    if let Some(why) = super::auto_publish::held(st, &t.id) {
+        return Ok(format!("Its pull request is on hold ({why}), so Council didn't clear it."));
     }
     let mut t = t.clone();
     github::reservation::verify(st, &mut t).await?;
@@ -324,8 +364,11 @@ pub(super) async fn clear_reviewed(st: &AppState, sink: &Sink, t: &Thread) -> Re
     if pr.draft {
         return Ok(format!("{url} was put back to draft, so Council left it alone: call open_pr when it may merge."));
     }
+    if let Some(next) = super::web_watch::successor(&st.store, &t)?.filter(|_| !pr.labelled) {
+        return Ok(format!("Thread {} \"{}\" replaces or continues this work, so Council didn't clear {url}. Call open_pr if it should still merge on its own.", next.number, next.title));
+    }
     github::verify_pr(st, destination.canonical(), t.branch.as_deref().unwrap_or_default(), t.base.as_deref().unwrap_or_default(), &url, &approved.commit).await?;
-    let check = || approved.check(st, &t, None).map(|_| ());
+    let check = || super::auto_publish::not_held(st, &t.id).and_then(|_| approved.check(st, &t, None).map(|_| ()));
     check()?;
     Ok(clear(st, sink, &t, destination.canonical(), &url, &approved.commit, &check).await)
 }
@@ -437,6 +480,31 @@ async fn withdraw(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str, why: W
     settled
 }
 
+/// The only publication of a worker's work under way.
+struct Publishing<'a>(&'a AppState, String);
+
+impl<'a> Publishing<'a> {
+    /// Refused while another one runs, or when one has finished since `t` was read. Neither says
+    /// anything about the review.
+    fn start(st: &'a AppState, t: &Thread) -> Result<Self> {
+        if !st.publishing.lock().unwrap_or_else(|p| p.into_inner()).insert(t.id.clone()) {
+            bail!(Underway("This work is being published right now. Look at its pull request in a minute.".into()));
+        }
+        let running = Self(st, t.id.clone());
+        let now = st.store.thread(&t.id)?.pr_url;
+        if let Some(url) = now.filter(|url| t.pr_url.as_ref() != Some(url)) {
+            bail!(Underway(format!("{url} has just been opened for this work.")));
+        }
+        Ok(running)
+    }
+}
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        self.0.publishing.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
+    }
+}
+
 /// `destination` is the one resolved before, and shown in, the user's confirmation.
 /// It is never resolved afresh here, only rechecked.
 #[allow(clippy::too_many_arguments)]
@@ -454,7 +522,13 @@ pub(crate) async fn publish_reviewed(
     let branch = t.branch.as_deref().context("Missing branch")?;
     let base = t.base.as_deref().context("Missing base")?;
     let sha = &approved.commit;
-    let check = || approved.check(st, t, None).map(|_| ());
+    // One at a time for each worker: Council and its coordinator may both get to it.
+    let _publishing = Publishing::start(st, t)?;
+    let wanted = || {
+        super::auto_publish::not_held(st, &t.id)?;
+        if approved.unattended { super::clear_sweep::asked_for_more(st, t) } else { Ok(()) }
+    };
+    let check = || wanted().and_then(|_| approved.check(st, t, None).map(|_| ()));
     let result: Result<Published> = async {
         check()?;
         ensure!(
@@ -536,7 +610,7 @@ pub(crate) async fn publish_reviewed(
         // commit, checked just above: ready for review, and cleared for a repository that merges by
         // itself. Council still never merges.
         let saved = Thread { pr_url: Some(url.clone()), ..t.clone() };
-        let merging = clear(st, sink, &saved, repo, &url, sha, &|| approved.check(st, &saved, None).map(|_| ())).await;
+        let merging = clear(st, sink, &saved, repo, &url, sha, &|| wanted().and_then(|_| approved.check(st, &saved, None).map(|_| ()))).await;
         emit(sink, &t.id, "pr", json!({"url": url}));
         Ok(Published { url, merging })
     }
@@ -544,7 +618,8 @@ pub(crate) async fn publish_reviewed(
     if let Err(e) = &result {
         // A GitHub that is slow or away says nothing about the review. It keeps counting for its
         // commit, and every check above runs again on the next try.
-        if !super::autopilot::may_pass(e) {
+        // Neither does a hold or a message that came in meanwhile.
+        if !super::autopilot::may_pass(e) && wanted().is_ok() {
             invalidate(st, sink, &approved.review)?;
         }
         note(

@@ -306,6 +306,18 @@ async fn a_turned_down_commit_gets_no_help() {
     for m in [0, 30, 130] { x.at(m).await; }
     assert!(x.writes().is_empty(), "{:?}", x.writes());
 }
+
+#[tokio::test]
+async fn work_that_the_coordinator_holds_gets_no_help() {
+    let x = demo(vec![pr(7, "FAILURE")]);
+    let t = worker(&x, &x.project.id, "https://github.com/org/demo/pull/7", "done");
+    crate::projects::auto_publish::set_aside(&x.st, &t.id, "later").unwrap();
+    for m in [0, 30, 130] { x.at(m).await; }
+    assert!(x.writes().is_empty(), "{:?}", x.writes());
+    crate::projects::auto_publish::release(&x.st, &t.id).unwrap();
+    x.at(140).await;
+    assert_eq!(x.writes(), [update(7)]);
+}
 #[tokio::test]
 async fn checks_that_never_end_are_said_once_and_a_rerun_counts_again() {
     let mut x = demo(vec![pr(7, "FAILURE")]);
