@@ -428,7 +428,8 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
     candidate["provider"] = json!(t.backend);
     candidate["visual"] = json!(t.visual);
     candidate["objective"] = json!(t.task.trim());
-    candidate["status"] = json!(if t.status == "failed" {
+    // A lost connection is no attempt that failed.
+    candidate["status"] = json!(if t.status == "failed" && crate::projects::net::cut_off(st, t).is_none() {
         "failed"
     } else {
         "pending"

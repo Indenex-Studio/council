@@ -70,7 +70,7 @@ pub async fn deliver_due(st: &Arc<AppState>, sink: &Sink, now: i64) {
         for f in st.store.pending_followups(Some(&p.id)).unwrap_or_default().into_iter().filter(|f| f.due_at <= now) {
             coordinator::hold_followup(st, &f);
         }
-        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || coordinator::cut_off(st, &coord) {
+        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || super::net::cut_off(st, &coord).is_some() {
             wake(st, sink, coord).await;
         }
     }
@@ -82,7 +82,7 @@ const STEP: Duration = Duration::from_secs(60);
 const PART: Duration = Duration::from_secs(5 * 60);
 
 /// One waker of a coordinator at a time, whichever path it comes from, so none is started twice.
-async fn wake(st: &Arc<AppState>, sink: &Sink, coord: Thread) {
+pub(super) async fn wake(st: &Arc<AppState>, sink: &Sink, coord: Thread) {
     steps::run(st, sink, format!("wake:{}", coord.id), STEP, |st, sink| Box::pin(async move { coordinator::wake(&st, &sink, &coord).await })).await;
 }
 
@@ -210,7 +210,7 @@ async fn visit(st: &Arc<AppState>, sink: &Sink, p: crate::store::Project, now: i
         }
         // Wake a coordinator that isn't running when notes are waiting for it (only one the user has
         // already used, so a project nobody talks to never starts spending usage).
-        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || coordinator::cut_off(st, &coord) {
+        if notices::pending(st, &p.id) || coordinator::has_notes(st, &p.id) || super::net::cut_off(st, &coord).is_some() {
             wake(st, sink, coord).await;
         }
     }
