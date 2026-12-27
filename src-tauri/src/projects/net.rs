@@ -125,7 +125,7 @@ fn waiting(st: &AppState) -> Vec<Thread> {
         q.query_map([now_ms() - CUT_OFF_MS], |r| r.get(0)).map(|r| r.flatten().collect()).unwrap_or_default()
     };
     ids.iter().filter_map(|id| st.store.thread(id).ok())
-        .filter(|t| (t.kind == "coordinator" || autopilot::continues_after_drop(st, t)) && cut_off(st, t).is_some())
+        .filter(|t| if t.kind == "coordinator" { cut_off(st, t).is_some() } else { autopilot::reconnects(st, t) })
         .collect()
 }
 

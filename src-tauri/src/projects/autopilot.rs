@@ -1903,6 +1903,10 @@ async fn reconnect(st: &Arc<AppState>, sink: &Sink, t: &Thread, failed_at: i64) 
             return give_up_reconnect(st, sink, t, failed_at, "it lost its connection and its retry budget (max_retries) is used up").await;
         }
         Ok(None) => {}
+        Ok(Some(reason)) if reason == "parallel_limit" => {
+            hold(st, sink, &t.id);
+            return Ok(true);
+        }
         // Held for now, or unreadable: a later pass tries again.
         _ => return Ok(true),
     }
@@ -1922,6 +1926,14 @@ async fn reconnect(st: &Arc<AppState>, sink: &Sink, t: &Thread, failed_at: i64) 
     }
     match super::send(st.clone(), sink.clone(), &t.id, super::net::GO_ON, "Council").await {
         Ok(()) => super::note(st, sink, &t.id, "A lost connection cut this turn off. Council continued it."),
+        // Others that came back at the same moment took the free places first: its turn comes.
+        Err(e) if crate::orchestration::dispatch::held(&e) => {
+            release(st, &t.id, "", &action);
+            if slot_hold(&e, &t.id) {
+                hold(st, sink, &t.id);
+            }
+            return Ok(true);
+        }
         Err(e) => super::note(st, sink, &t.id, &format!("Council could not continue this worker after a lost connection: {e:#}")),
     }
     complete(st, &t.id, "", &action);
@@ -1945,8 +1957,8 @@ async fn give_up_reconnect(st: &Arc<AppState>, sink: &Sink, t: &Thread, failed_a
     Ok(true)
 }
 
-/// Whether this review was cut off by a lost connection and goes on when that is back.
-fn reconnects(st: &AppState, r: &Thread) -> bool {
+/// Whether this worker was cut off by a lost connection and goes on when that is back.
+pub(super) fn reconnects(st: &AppState, r: &Thread) -> bool {
     continues_after_drop(st, r)
         && super::net::cut_off(st, r).is_some_and(|at| completed_at(st, &r.id, "", &reconnect_over(at)).is_none())
 }
