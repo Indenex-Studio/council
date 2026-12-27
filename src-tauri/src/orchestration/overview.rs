@@ -336,6 +336,7 @@ fn explain(block: &Value, numbers: &HashMap<&str, i64>) -> String {
         ("file_conflict", _) => {
             let owner = named(std::slice::from_ref(&block["owner"]), numbers);
             match block["path"].as_str() {
+                _ if capacity["undeclared"] == true => format!("It didn't say which files it changes, so it waits for {owner} and every other worker that is changing files"),
                 Some("." | "") | None => format!("{owner} has the whole repository reserved"),
                 Some(path) => format!("{owner} is working on the same files ({path})"),
             }

@@ -162,6 +162,8 @@ fn queued_workers_say_what_holds_them() {
     assert!(f.row().waiting.iter().any(|w| w.reason.starts_with("New work is paused")), "{:?}", f.row().waiting);
     crate::orchestration::ipc::set_state(&f.st, json!({"scope":"project","project_id":f.project,"policy":{"max_parallel":9}})).unwrap();
     assert!(f.row().waiting.iter().any(|w| w.reason == format!("T{} is working on the same files (docs)", base.number)), "{:?}", f.row().waiting);
+    f.facts(&next.id, json!({}));
+    assert!(f.row().waiting.iter().any(|w| w.reason.starts_with(&format!("It didn't say which files it changes, so it waits for T{}", base.number))), "{:?}", f.row().waiting);
 }
 
 #[test]
