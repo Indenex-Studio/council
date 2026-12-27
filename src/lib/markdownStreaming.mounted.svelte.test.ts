@@ -114,5 +114,9 @@ describe("a reply that is still being written", () => {
     live.state.text = "Two";
     flushSync();
     expect(html(live.md())).toBe("<p>Two</p>\n");
+    live.state.text = "";
+    live.state.streaming = false;
+    flushSync();
+    expect(html(live.md())).toBe("");
   });
 });

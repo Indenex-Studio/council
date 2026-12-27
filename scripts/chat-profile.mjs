@@ -13,6 +13,7 @@ const { values: o } = parseArgs({ options: {
   build: { type: "string", multiple: true }, trials: { type: "string", default: "3" }, chars: { type: "string", default: "16000" },
   items: { type: "string", default: "1200" }, view: { type: "string", multiple: true }, chat: { type: "string", multiple: true },
   only: { type: "string", multiple: true }, throttle: { type: "string", default: "1" }, cpuprofile: { type: "string" }, json: { type: "string" },
+  reply: { type: "string", default: "mixed" },
 } });
 const builds = (o.build ?? ["head=dist"]).map(b => { const [name, dir] = b.split("="); return { name, dir }; });
 const VIEWS = {
@@ -58,7 +59,7 @@ async function run(browser, b, viewName, chat, measured) {
   const { transport, ...options } = view;
   const context = await browser.newContext(options);
   const page = await context.newPage();
-  await page.addInitScript(p => { window.__profile = p; }, { transport, items: Number(o.items) });
+  await page.addInitScript(p => { window.__profile = p; }, { transport, items: Number(o.items), reply: o.reply });
   await page.addInitScript(fixture);
   const cdp = await context.newCDPSession(page);
   await cdp.send("Performance.enable");
@@ -86,7 +87,7 @@ async function run(browser, b, viewName, chat, measured) {
     return value;
   }
   await page.goto(b.url);
-  await page.waitForSelector(phone ? ".topbar" : ".sidebar .project");
+  await page.waitForSelector(".sidebar .project", { state: "attached" });
   // From the click to the frame that shows the chat. The stand-in answers each read after 150 ms.
   const visit = name => page.evaluate(async name => {
     const [button, row] = { project: [".sidebar .project", "c1-"], chat: [".sidebar button.chat", "c1-"], worker: ['.sidebar .thr[title^="T2 "]', "t2-"] }[name];
@@ -208,7 +209,7 @@ try {
   await browser.close();
   for (const b of builds) b.server.close();
 }
-console.log(`Chromium ${browser.version()}, Node ${process.version}, ${cpus().length} × ${cpus()[0].model}, throttle ${o.throttle}×, ${o.trials} trials, ${Math.round((Date.now() - started) / 1000)} s`);
+console.log(`Chromium ${browser.version()}, Node ${process.version}, ${cpus().length} × ${cpus()[0].model}, throttle ${o.throttle}×, ${o.reply} reply of ${o.chars} characters, ${o.trials} trials, ${Math.round((Date.now() - started) / 1000)} s`);
 for (const [key, by] of results) {
   if (!Object.values(by).flat().length) continue;
   console.log(key.padEnd(62), builds.map(b => { const s = by[b.name] ?? []; return `${b.name}: n=${s.length} p50=${quantile(s, 0.5)?.toFixed(1)} p95=${quantile(s, 0.95)?.toFixed(1)} max=${quantile(s, 1)?.toFixed(1)}`; }).join("   "));

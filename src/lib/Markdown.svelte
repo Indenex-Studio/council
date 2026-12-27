@@ -10,19 +10,20 @@
   // A Copy button on each code block (added after each render).
   $effect(() => {
     void html;
-    if (root && !streaming) addCopyButtons(root);
+    if (!root) return;
+    if (streaming) return drawBlocks(root);
+    addCopyButtons(root);
   });
 
   // While a reply is being written, replace only the blocks that changed. Redrawing all of it for every
   // few words costs more the longer the reply gets, and drops a selection in the finished part.
-  $effect(() => {
-    if (!root || !streaming) return;
-    const el = root;
+  function drawBlocks(el: HTMLElement) {
     const blocks = new MarkdownBlocks();
     const shown: { block: string; named: string; html: string; nodes: ChildNode[] }[] = [];
+    const removeFrom = (i: number) => { for (const old of shown.splice(i)) for (const node of old.nodes) node.remove(); };
     $effect(() => {
       const next = blocks.render(text);
-      for (const old of shown.splice(next.length)) for (const node of old.nodes) node.remove();
+      removeFrom(next.length);
       next.forEach((block, i) => {
         const old = shown[i];
         if (old?.block === block && old.named === named) return;
@@ -37,7 +38,8 @@
         shown[i] = { block, named, html, nodes };
       });
     });
-  });
+    return () => removeFrom(0);
+  }
 
   function addCopyButtons(within: ParentNode) {
     for (const pre of within.querySelectorAll("pre")) {
@@ -90,13 +92,8 @@
   }
 </script>
 
-{#if streaming}
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="md" bind:this={root} onclick={onClick}></div>
-{:else}
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="md" bind:this={root} onclick={onClick}>{@html html}</div>
-{/if}
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+<div class="md" bind:this={root} onclick={onClick}>{@html html}</div>
 
 <style>
   /* Messages: the user's text size, roomy lines, and structure that stands out so long answers read

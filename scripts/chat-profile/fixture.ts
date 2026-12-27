@@ -3,9 +3,9 @@
 import type { Item, ThreadEvent } from "../../src/lib/api.svelte";
 import { fire, mockInvoke, mockListen } from "../../src/lib/devmock";
 
-declare global { interface Window { __profile: { transport: "tauri" | "remote"; items: number }; bench: typeof bench } }
+declare global { interface Window { __profile: { transport: "tauri" | "remote"; items: number; reply: string }; bench: typeof bench } }
 
-const { transport, items: count } = window.__profile;
+const { transport, items: count, reply: shape } = window.__profile;
 const SECTIONS = [
   "## Step {n}: check the save system\n\nThe worker **finished** its pass over `src/save/slot_{n}.rs`. It found that a slot written during an autosave can be read before the rename completes, so the loader has to tolerate a missing file.",
   "- The loader retries once and then reports the slot as empty\n- `slot_{n}` keeps its previous contents until the rename\n- See [the notes](https://example.com/notes/{n}) for the *full* trace\n  - Nested detail with **bold** and `code`",
@@ -19,6 +19,12 @@ export const longReply = (chars: number, seed = 0) => {
   let text = "";
   for (let n = seed; text.length < chars; n++) text += (text ? "\n\n" : "") + section(n);
   return text;
+};
+
+// The least favourable replies: a single block that grows until the end.
+const written = (chars: number, seed: number) => {
+  const lines = Array.from({ length: Math.ceil(chars / 50) }, (_, i) => `step ${i} checks the save slot before the rename`);
+  return shape === "code" ? "```\n" + lines.join("\n") + "\n```" : shape === "list" ? "- " + lines.join("\n- ") : longReply(chars, seed);
 };
 
 const T0 = Date.now() - 86_400_000;
@@ -160,7 +166,7 @@ export const bench = {
   /** Stream a whole reply at a steady rate, whatever the page manages to draw. */
   async stream(thread_id: string, chars: number, size = 40, every = 16) {
     const message_id = `new-${++made}`, turn_id = `turn-${made}`;
-    const text = longReply(chars, made);
+    const text = written(chars, made);
     const start = performance.now();
     for (let at = 0, k = 0; at < text.length; at += size, k++) {
       const wait = start + k * every - performance.now();
