@@ -52,12 +52,15 @@
 //! the session has since replaced.
 //!
 //! A cloud reviewer whose stream was lost has an unknown outcome: its remote turn may still run, and
-//! Council can't look passively. While Council still monitors the task it asks for the verdict a few
-//! times (`ask_lost_review`). When that brings nothing, Council starts one other review of that head
+//! Council can't look passively. A verdict it had sent before that is recorded as it is
+//! (`recover_verdict`). Otherwise, while Council still monitors the task, it asks for the verdict a few
+//! times (`ask_lost_review`), and no more once a question had no answer of any kind (`asking_over`).
+//! When that brings nothing, and no other review of that head is under way, Council starts another one
 //! with another provider, or wherever one can run after `LOST_REVIEW_MS` without a sign
 //! (`replace_lost`): a review only reads, so a second one can't do harm. When that one is lost too,
 //! or a launch never returned a task ID, Council tells the coordinator and the user once
-//! (`escalate_lost_reviews`). A verdict that arrives later counts.
+//! (`escalate_lost_reviews`). A verdict that arrives later counts, and takes back a replacement that
+//! still waits in the queue unless critical work needs it too (`cancel_obsolete_review`).
 use super::cloud::Outcome;
 use super::{coordinator, git, Sink};
 use crate::state::AppState;
@@ -1628,7 +1631,7 @@ fn covered(st: &AppState, t: &Thread, head: &str, lost: &Thread, since: i64, now
         {
             continue;
         }
-        let here = own(&o.id) || (o.created_by != ORIGIN && crate::orchestration::dispatch::facts(&st.store, &o.id)?["review_of"] == t.id.as_str()
+        let here = own(&o.id) || (o.created_by != ORIGIN && crate::orchestration::dispatch::facts(&st.store, &o.id).is_ok_and(|f| f["review_of"] == t.id.as_str())
             && if is_cloud_reviewer(&o) { review_head(st, &o, &t.id)?.as_deref() == Some(head) } else { o.started_at.is_none_or(|at| at >= since) });
         if here && (!critical || crate::orchestration::dispatch::eligible_reviewer(&st.store, t, &o).is_ok()) {
             accounts.push(o.account_id.unwrap_or(o.id));
