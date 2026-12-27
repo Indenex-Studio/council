@@ -126,6 +126,18 @@ The Rust check and the two window checks use the app and front end that the buil
 at all: when one of them has to run, so do the other three. That makes a retry after a failed Rust or window check
 nearly as long as a whole proof.
 
+What that saves, measured in one Claude cloud container in December 2026 with everything already compiled:
+
+| Run | Time | Taken from earlier passes |
+|---|---|---|
+| Whole proof | 613 s | nothing |
+| `--retry` after a change in `src/` | 374 s | Orchestration without the desktop |
+| `--retry` after a change in `src-tauri/src/` | 580 s | Front-end tests, front-end types |
+| `--retry` on a commit that passed | 12 s | all 8 |
+
+So a retry is worth it after a front-end fix, and hardly after a Rust fix. In a new container there is nothing to
+take, and it takes as long as the whole proof.
+
 Three things always run every check:
 
 - **A review.** A reviewer never passes `--retry`, and never counts a check that the author's report lists as not
