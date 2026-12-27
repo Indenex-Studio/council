@@ -37,7 +37,7 @@ instead checks the production build: highlight.js and three.js must not be in th
 
 ## Loading the syntax highlighter later
 
-Base `afa015e47d5ddbfa2a7ae506106873cc41c8487a`, head `8634019df3f16a82cd432a1531952ac20b12ded5`, 27 December
+Base `afa015e47d5ddbfa2a7ae506106873cc41c8487a`, head `fa80fc35494fd3282195fc2b85fc2692365cd954`, 27 December
 2026, Chromium 159, 4 cores of a 2.1 GHz Xeon.
 
 The startup script was one file of 850 kB. highlight.js was 167 kB of it, and also ran for about 11 ms at each
@@ -48,60 +48,63 @@ Full speed, 30 rounds:
 
 | cold | base | head | head change |
 |---|---:|---:|---:|
-| Projects listed | 177.8 / 204.3 | 159.9 / 188.2 | -16.2 [-29.9, -6.5] |
-| Project chat usable | 299.2 / 353.0 | 292.9 / 317.5 | -9.8 [-17.0, -2.8] |
-| Long tasks over 50 ms | 60.5 / 88.5 | 48.5 / 66.0 | -10.0 [-18.0, -6.0] |
-| Script loaded by then (kB) | 849.9 / 849.9 | 683.1 / 683.1 | -166.8 [-166.8, -166.8] |
-| Code file, 1st open: text | 108.0 / 137.4 | 74.5 / 129.6 | -49.1 [-84.2, +17.9] |
-| Code file, 1st open: colours | 109.3 / 138.5 | 138.6 / 149.2 | +21.9 [+18.6, +27.1] |
-| Code file, 2nd open: text | 95.6 / 114.4 | 100.4 / 110.5 | +4.0 [+2.0, +12.6] |
-| Code file, 2nd open: colours | 96.2 / 115.5 | 101.6 / 112.0 | +4.7 [+1.0, +13.0] |
+| Projects listed | 181.4 / 205.8 | 164.1 / 193.1 | -16.5 [-23.4, -2.9] |
+| Project chat usable | 306.1 / 329.9 | 293.5 / 320.3 | -16.7 [-18.5, -6.0] |
+| Long tasks over 50 ms | 58.5 / 82.5 | 50.5 / 68.5 | -10.5 [-17.0, -4.0] |
+| Script loaded by then (kB) | 849.9 / 849.9 | 684.2 / 684.2 | -165.7 [-165.7, -165.7] |
+| Code file, 1st open: text | 108.6 / 122.2 | 132.3 / 147.7 | +11.8 [-83.5, +27.8] |
+| Code file, 1st open: colours | 108.7 / 122.3 | 137.7 / 155.7 | +29.4 [+26.7, +32.9] |
+| Code file, 2nd open: text | 99.8 / 110.2 | 103.6 / 112.6 | +3.1 [-1.7, +6.5] |
+| Code file, 2nd open: colours | 99.9 / 110.2 | 103.6 / 112.8 | +3.0 [-1.7, +6.5] |
 
 | warm | base | head | head change |
 |---|---:|---:|---:|
-| Projects listed | 138.8 / 162.0 | 135.4 / 150.7 | -7.8 [-12.4, +1.4] |
-| Project chat usable | 264.4 / 307.0 | 259.8 / 299.7 | -6.5 [-9.6, +6.0] |
-| Long tasks over 50 ms | 42.5 / 66.4 | 39.5 / 69.3 | +1.0 [-5.0, +4.0] |
-| Script loaded by then (kB) | 849.9 / 849.9 | 683.1 / 683.1 | -166.8 [-166.8, -166.8] |
-| Code file, 1st open: text | 107.8 / 129.2 | 113.6 / 124.9 | +2.6 [-7.0, +7.0] |
-| Code file, 1st open: colours | 108.5 / 130.0 | 116.5 / 149.6 | +8.9 [+3.9, +13.7] |
-| Code file, 2nd open: text | 94.0 / 117.4 | 98.0 / 120.7 | +1.8 [-0.6, +6.4] |
-| Code file, 2nd open: colours | 94.9 / 118.4 | 99.6 / 121.7 | +1.8 [-1.0, +6.4] |
+| Projects listed | 138.5 / 159.6 | 129.8 / 151.4 | -12.4 [-18.6, -4.9] |
+| Project chat usable | 263.7 / 287.4 | 257.6 / 282.9 | -5.0 [-13.5, -1.0] |
+| Long tasks over 50 ms | 44.0 / 60.2 | 39.0 / 52.0 | -5.0 [-10.0, +2.0] |
+| Script loaded by then (kB) | 849.9 / 849.9 | 684.2 / 684.2 | -165.7 [-165.7, -165.7] |
+| Code file, 1st open: text | 108.0 / 123.4 | 121.8 / 134.4 | +3.4 [-83.2, +15.0] |
+| Code file, 1st open: colours | 108.0 / 123.5 | 127.8 / 136.5 | +17.7 [+15.0, +21.4] |
+| Code file, 2nd open: text | 102.6 / 117.4 | 104.8 / 115.3 | +2.6 [-1.1, +7.7] |
+| Code file, 2nd open: colours | 102.6 / 117.5 | 104.8 / 115.3 | +2.5 [-1.0, +7.7] |
 
 Remote on a slow device (`--cpu 4 --net 10,40`), 15 rounds:
 
 | cold | base | head | head change |
 |---|---:|---:|---:|
-| Projects listed | 1378.8 / 1497.2 | 1165.7 / 1259.7 | -216.4 [-243.6, -146.7] |
-| Project chat usable | 2061.0 / 2286.0 | 1845.9 / 1921.1 | -214.0 [-271.2, -181.2] |
-| Long tasks over 50 ms | 595.0 / 756.9 | 539.0 / 593.1 | -53.0 [-105.0, -16.0] |
-| Script loaded by then (kB) | 849.9 / 849.9 | 683.1 / 683.1 | -166.8 [-166.8, -166.8] |
-| Code file, 1st open: text | 553.7 / 613.0 | 159.7 / 180.3 | -395.5 [-412.7, -392.4] |
-| Code file, 1st open: colours | 564.9 / 615.8 | 822.8 / 927.6 | +244.5 [+220.1, +286.5] |
-| Code file, 2nd open: text | 501.1 / 704.4 | 499.8 / 567.4 | +5.8 [-53.8, +21.8] |
-| Code file, 2nd open: colours | 504.5 / 707.3 | 501.1 / 570.4 | +6.1 [-53.4, +18.3] |
+| Projects listed | 1361.8 / 1454.4 | 1157.1 / 1220.9 | -182.9 [-220.4, -156.6] |
+| Project chat usable | 2001.0 / 2388.3 | 1838.7 / 1953.2 | -187.4 [-269.3, -139.9] |
+| Long tasks over 50 ms | 563.0 / 863.7 | 537.0 / 655.9 | -35.0 [-73.0, -1.0] |
+| Script loaded by then (kB) | 849.9 / 849.9 | 684.2 / 684.2 | -165.7 [-165.7, -165.7] |
+| Code file, 1st open: text | 555.6 / 667.3 | 155.5 / 191.2 | -393.3 [-404.7, -382.6] |
+| Code file, 1st open: colours | 556.1 / 668.2 | 809.4 / 966.8 | +244.8 [+238.8, +293.4] |
+| Code file, 2nd open: text | 488.1 / 606.6 | 498.8 / 569.5 | +5.2 [-9.2, +27.2] |
+| Code file, 2nd open: colours | 488.1 / 606.6 | 498.9 / 569.5 | +5.1 [-9.2, +27.9] |
 
 | warm | base | head | head change |
 |---|---:|---:|---:|
-| Projects listed | 454.4 / 531.9 | 422.0 / 469.6 | -34.7 [-56.4, -10.3] |
-| Project chat usable | 1082.1 / 1270.9 | 1038.1 / 1155.8 | -21.8 [-99.7, +4.4] |
-| Long tasks over 50 ms | 472.0 / 595.3 | 444.0 / 521.9 | -23.0 [-74.0, 0.0] |
-| Script loaded by then (kB) | 849.9 / 849.9 | 683.1 / 683.1 | -166.8 [-166.8, -166.8] |
-| Code file, 1st open: text | 570.3 / 675.6 | 163.9 / 592.2 | -395.8 [-427.2, -9.5] |
-| Code file, 1st open: colours | 573.4 / 678.6 | 639.8 / 676.9 | +61.4 [+22.5, +76.3] |
-| Code file, 2nd open: text | 496.9 / 758.5 | 499.5 / 681.0 | +0.6 [-35.4, +35.8] |
-| Code file, 2nd open: colours | 510.6 / 773.0 | 502.6 / 682.7 | +2.8 [-34.0, +23.1] |
+| Projects listed | 436.1 / 505.9 | 419.6 / 468.0 | -11.9 [-35.3, +10.8] |
+| Project chat usable | 1050.9 / 1229.3 | 1035.5 / 1190.6 | -15.5 [-70.7, +40.6] |
+| Long tasks over 50 ms | 452.0 / 603.3 | 438.0 / 567.8 | -23.0 [-57.0, +7.0] |
+| Script loaded by then (kB) | 849.9 / 849.9 | 684.2 / 684.2 | -165.7 [-165.7, -165.7] |
+| Code file, 1st open: text | 552.9 / 619.9 | 156.7 / 298.6 | -393.8 [-437.8, -381.2] |
+| Code file, 1st open: colours | 553.3 / 620.9 | 652.9 / 847.4 | +97.2 [+62.0, +119.9] |
+| Code file, 2nd open: text | 488.5 / 539.5 | 501.5 / 628.8 | +9.3 [-2.0, +23.9] |
+| Code file, 2nd open: colours | 488.5 / 539.5 | 501.5 / 628.8 | +9.4 [-2.0, +23.9] |
 
-- **Better:** a cold start. The project chat is usable about 10 ms sooner at full speed and 210 ms sooner on
+- **Better:** a cold start. The project chat is usable about 17 ms sooner at full speed and 190 ms sooner on
   the slow device.
-- **No reliable change:** the time to a usable chat on a warm start, in both runs.
-- **Worse:** the colours of the first code file in a session come later, by about 20 ms cold and 9 ms warm at
-  full speed, and 240 ms and 60 ms on the slow device. There the text is readable about 400 ms sooner. At full
-  speed the text is not reliably sooner. The second opening was 4 ms slower in the cold full-speed run only.
+- **Warm starts:** 5 ms sooner at full speed, barely outside the noise, and nothing reliable on the slow
+  device. An earlier run of this change showed no reliable gain at full speed either, so don't count on one.
+- **Worse:** the colours of the first code file in a session come later, by about 29 ms cold and 18 ms warm at
+  full speed, and 245 ms and 97 ms on the slow device. There the text is readable about 390 ms sooner. At full
+  speed the text is not reliably sooner. Later code files show no reliable change.
+
+Colouring replaces the text on screen, so it keeps what is selected and waits for the end of a drag.
 
 Also tried and left out: loading 14 views (Settings, Board, Knowledge and so on) when first opened. It takes
 another 187 kB out of the startup script and saved roughly 190 ms more on a cold start on the slow device (6
-rounds), but nothing clear on a warm one. Each view would then wait for a download the first time, and couldn't
+rounds, before the benchmark was corrected), but nothing clear on a warm one. Each view would then wait for a download the first time, and couldn't
 open at all in a Remote page left open while Council updated, since the old files are gone.
 
 Not changed, but visible in the profile of the same start: formatting reply times (`src/lib/replyTime.ts`, about
