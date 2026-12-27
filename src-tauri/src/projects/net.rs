@@ -109,7 +109,8 @@ const UNDER_WAY_MS: i64 = 5 * 60_000;
 /// failure is nobody's concern any more.
 pub(super) fn message_under_way(st: &AppState, t: &Thread) -> bool {
     t.status == "failed" && st.store.conn().query_row(
-        "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND kind='user' AND coalesce(status,'')<>'failed' AND created_at>=?2 AND created_at>=?3)",
+        "SELECT kind='user' AND created_at>=?2 AND created_at>=?3 FROM thread_items
+         WHERE thread_id=?1 AND kind<>'system' AND coalesce(status,'')<>'failed' ORDER BY rowid DESC LIMIT 1",
         rusqlite::params![t.id, t.updated_at.unwrap_or(i64::MAX), now_ms() - UNDER_WAY_MS], |r| r.get(0),
     ).unwrap_or(false)
 }
