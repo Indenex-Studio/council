@@ -998,7 +998,8 @@ async fn a_message_that_loses_to_done_is_not_sent() {
 }
 
 /// A cloud review whose launcher exits (see `lost_review`), on a stand-in for Codex that refuses
-/// messages until the file `finished` exists and loses the stream once when `drop` does.
+/// messages until the file `finished` exists, loses the stream once when `drop` does, and exits at
+/// once without a word while `die` does.
 struct LostReview {
     d: tempfile::TempDir,
     st: Arc<AppState>,
@@ -1028,6 +1029,7 @@ case "$*" in
     for a in "$@"; do msg="$a"; done
     printf '%.30s\n' "$msg" >> "$dir/asked"
     for n in $(seq 400); do [ -f "$dir/hold" ] || break; sleep 0.05; done
+    [ -f "$dir/die" ] && exit 1
     if [ -f "$dir/drop" ]; then rm "$dir/drop"; printf '%s\n' "$receipt" '{"type":"turn.started"}'; exit 1; fi
     [ -f "$dir/finished" ] || { echo "Error: remote thread already has an active turn" >&2; exit 1; }
     echo "$receipt"; verdict; exit 0;;
@@ -1158,6 +1160,9 @@ async fn a_cloud_review_whose_stream_was_lost_is_asked_for_its_verdict() {
     l.touch("finished");
     l.quiet(6);
     l.pass().await;
+    assert_eq!(l.asked().len(), 4, "the wait doubles after each question");
+    l.quiet(11);
+    l.pass().await;
     l.reviewed().await;
     assert_eq!((l.asked().len(), l.questions()), (5, 1));
 }
@@ -1171,7 +1176,7 @@ async fn a_question_whose_stream_is_lost_too_is_asked_again() {
     l.quiet(6);
     l.pass().await;
     assert_eq!((l.waiting().as_deref(), l.asked().len()), (Some("cloud_uncertain"), 1));
-    l.quiet(6);
+    l.quiet(11);
     l.pass().await;
     l.reviewed().await;
     assert_eq!((l.asked().len(), l.questions()), (2, 2));
@@ -1192,7 +1197,7 @@ async fn a_review_whose_answers_are_lost_too_is_replaced_by_claude() {
     for n in 1..=2 {
         assert_eq!(reviewers(&l.st, &l.t).len(), 1);
         l.touch("drop");
-        l.quiet(6);
+        l.quiet(11);
         l.pass().await;
         assert_eq!((l.waiting().as_deref(), l.asked().len()), (Some("cloud_uncertain"), n));
     }
@@ -1232,7 +1237,7 @@ async fn a_question_held_for_want_of_a_slot_goes_out_later() {
 
     l.st.store.set_thread_status(&busy.id, "done", None).unwrap();
     slots(4);
-    l.quiet(6);
+    l.quiet(11);
     l.pass().await;
     l.reviewed().await;
     assert_eq!(l.questions(), 1);
@@ -1242,14 +1247,15 @@ async fn a_question_held_for_want_of_a_slot_goes_out_later() {
 /// through. Someone else's message goes before it at any time.
 #[tokio::test(flavor = "multi_thread")]
 async fn councils_question_never_stands_in_the_way_of_another_message() {
-    for tries in [1, 9] {
+    for waits in [&[6][..], &[6, 11, 21, 41, 6, 41]] {
         let l = lost_review(false).await;
-        for _ in 0..tries {
-            l.quiet(6);
+        for minutes in waits {
+            l.quiet(*minutes);
             l.pass().await;
         }
+        let tries = waits.len();
         assert_eq!(l.waiting().as_deref(), (tries == 1).then_some("cloud_rejected"));
-        assert_eq!(l.asked().len(), 4 * tries.min(8));
+        assert_eq!(l.asked().len(), 4 * tries.min(4));
         l.touch("finished");
         crate::projects::send(l.st.clone(), l.sink.clone(), &l.id, "Repeat your verdict", "Coordinator").await.unwrap();
         l.pass().await;
@@ -1487,4 +1493,316 @@ async fn a_replacement_that_cannot_start_is_told_about_once() {
     }
     let items = l.st.store.items(&l.t.id, None).unwrap();
     assert_eq!(items.iter().filter(|i| i.text.contains("Council stopped handing off")).count(), 1, "{items:?}");
+}
+
+// ---- Lost reviews: bounded questions, saved verdicts, replacements ----
+
+impl LostReview {
+    fn sql(&self, sql: &str, args: impl rusqlite::Params) {
+        self.st.store.conn().execute(sql, args).unwrap();
+    }
+
+    /// The review started `minutes` earlier, too, and nothing was heard since.
+    fn lost_for(&self, minutes: i64) {
+        self.quiet(minutes);
+        self.sql("UPDATE autopilot_actions SET created_at=created_at-?2 WHERE thread_id=?1", rusqlite::params![self.t.id, minutes * 60_000]);
+    }
+
+    /// The reviewer's message, sent `minutes` ago, with nothing heard since.
+    fn said(&self, kind: &str, label: &str, text: &str, minutes: i64) {
+        let item = self.st.store.add_item(&self.id, kind, label, text, None, None, None).unwrap();
+        self.sql("UPDATE thread_items SET created_at=created_at-?2 WHERE id=?1", rusqlite::params![item.id, minutes * 60_000]);
+    }
+
+    fn verdict_line(&self, word: &str) -> String {
+        format!("Read it all.\nCOUNCIL_VERDICT: {word} {}", self.head)
+    }
+
+    fn step(&self, action: &str, detail: Option<&str>) {
+        self.sql("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,?3,?4,?5,1)",
+            rusqlite::params![self.t.id, self.head, action, detail, now_ms()]);
+    }
+
+    fn steps(&self, prefix: &str) -> usize {
+        autopilot::history(&self.st, &self.t.id).unwrap().iter().filter(|c| c.action.starts_with(prefix)).count()
+    }
+
+    /// Verdicts recorded on the worker, oldest first.
+    fn verdicts(&self) -> Vec<bool> {
+        self.st.store.items(&self.t.id, None).unwrap().iter().filter(|i| i.kind == "review").map(|i| i.data.as_ref().unwrap()["passed"] == true).collect()
+    }
+
+    fn worker(&self) -> String {
+        self.st.store.thread(&self.t.id).unwrap().status
+    }
+
+    fn account(&self, name: &str) -> String {
+        let folder = self.d.path().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        self.st.store.add_account(BackendKind::Codex, name, Some(&folder)).unwrap().id
+    }
+
+    /// The work needs two passes, neither from its author's account.
+    fn critical(&self) {
+        let author = self.account("author");
+        self.sql("UPDATE threads SET account_id=?2 WHERE id=?1", [&self.t.id, &author]);
+        crate::orchestration::dispatch::attach(&self.st.store, &self.t, &json!({"risk":"critical","task_kind":"implementation"})).unwrap();
+        assert!(crate::orchestration::dispatch::critical(&self.st.store, &self.st.store.thread(&self.t.id).unwrap()).unwrap());
+    }
+
+    /// Another review of the same commit, by `by`, in this status.
+    fn other(&self, by: &str, account: &str, status: &str) -> Thread {
+        let o = self.st.store.insert_thread(&self.t.project_id, "Review", "x", "codex", account, None, "read_only", by, "worker", true).unwrap();
+        crate::orchestration::dispatch::attach(&self.st.store, &o, &json!({"review_of": self.t.id})).unwrap();
+        self.sql("UPDATE threads SET status=?2 WHERE id=?1", [&o.id, status]);
+        if by == "autopilot" { self.step("review:2", Some(&o.id)); } else { autopilot::pin_review_head(&self.st, &o.id, &self.head); }
+        self.st.store.thread(&o.id).unwrap()
+    }
+
+    fn exists(&self, id: &str) -> bool {
+        self.st.store.threads(Some(&self.t.project_id)).unwrap().iter().any(|t| t.id == id)
+    }
+}
+
+/// The incident: every request for the verdict ended within seconds with code 1 and no answer, and
+/// Council sent the next one five minutes later, eight times. One such failure is enough. The review
+/// stays unknown, and that is said once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_fails_at_once_is_never_repeated() {
+    let l = lost_review(false).await;
+    l.touch("die");
+    // Nothing can take its place: a review of this commit was replaced before.
+    l.step("lost:gone", None);
+    for _ in 0..12 {
+        l.quiet(11);
+        l.pass().await;
+    }
+    assert_eq!((l.asked().len(), l.questions()), (1, 1), "{:?}", autopilot::history(&l.st, &l.id));
+    assert_eq!(l.waiting(), None, "nothing stands in the way of somebody else's message");
+    // Known from saved steps: a monitor that is active again after a restart doesn't start over.
+    crate::projects::stop(&l.st, &l.id).await.unwrap();
+    launch_settled(&l.st, &l.reviewer()).await;
+    crate::projects::resume(l.st.clone(), l.sink.clone(), &l.id, None).await.unwrap();
+    eventually("the monitor", || l.reviewer().status == "working").await;
+    l.sql("UPDATE threads SET cloud_monitor=json_remove(json_set(cloud_monitor,'$.passive',json('false')),'$.recovery') WHERE id=?1", [&l.id]);
+    l.quiet(11);
+    l.pass().await;
+    assert_eq!(l.asked().len(), 1);
+
+    l.lost_for(50);
+    for _ in 0..4 {
+        autopilot::reconcile(&l.st, &l.sink).await;
+    }
+    assert_eq!(l.steps("lost-review:"), 1);
+    let told: Vec<_> = l.st.store.items(&l.t.id, None).unwrap().into_iter().filter(|i| i.text.contains("Its outcome is unknown")).collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].text.contains("neither a pass nor a fail"));
+    assert_eq!((l.verdicts(), l.worker().as_str()), (vec![], "idle"));
+    assert_eq!(reviewers(&l.st, &l.t).len(), 1);
+}
+
+/// Passes that run at the same time send one question between them.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_passes_ask_once() {
+    let l = lost_review(false).await;
+    l.touch("die");
+    l.quiet(6);
+    let pass = || autopilot::reconcile(&l.st, &l.sink);
+    tokio::join!(pass(), pass(), pass(), pass());
+    l.pass().await;
+    assert_eq!((l.asked().len(), l.questions()), (1, 1));
+}
+
+/// The review had sent its verdict before the stream ended: it is recorded as it is, without
+/// another turn. Anything less than that exact evidence is not a verdict.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verdict_sent_before_the_stream_was_lost_is_recorded_without_a_question() {
+    for (word, passed) in [("PASS", true), ("FAIL", false)] {
+        let l = lost_review(false).await;
+        l.said("assistant", "Codex", &l.verdict_line(word), 0);
+        l.pass().await;
+        assert!(l.verdicts().is_empty(), "the task may still have more to say");
+        l.sql("UPDATE thread_items SET created_at=created_at-360000 WHERE thread_id=?1", [&l.id]);
+        l.quiet(6);
+        autopilot::reconcile(&l.st, &l.sink).await;
+        assert_eq!(l.verdicts(), [passed]);
+        assert!(l.asked().is_empty(), "{:?}", l.asked());
+        assert_eq!(l.reviewer().status, "done");
+        if passed {
+            eventually("the worker to be done", || l.worker() == "done").await;
+        } else {
+            eventually("the correction", || l.steps("correct") == 1).await;
+        }
+    }
+    for case in ["another commit", "worked on", "written to", "quoted"] {
+        let l = lost_review(false).await;
+        l.touch("die");
+        let text = match case {
+            "another commit" => format!("COUNCIL_VERDICT: PASS {}", "a".repeat(40)),
+            "quoted" => format!("{}\nI still have to run the tests.", l.verdict_line("PASS")),
+            _ => l.verdict_line("PASS"),
+        };
+        l.said("assistant", "Codex", &text, 9);
+        match case {
+            "worked on" => l.said("tool", "Codex", "cargo test", 8),
+            "written to" => l.said("user", "Coordinator", "Look at the tests too", 8),
+            _ => {}
+        }
+        l.quiet(6);
+        l.pass().await;
+        assert!(l.verdicts().is_empty(), "{case}");
+        assert_eq!(l.asked().len(), 1, "{case}");
+        assert_eq!(l.worker(), "idle", "{case}");
+    }
+}
+
+/// The worker pushed again: the old verdict passes nothing, and nobody is asked about the old commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_verdict_does_not_count_for_a_newer_commit() {
+    let l = lost_review(false).await;
+    l.touch("die");
+    push(l.d.path(), &l.d.path().join("cloud"), "more");
+    l.said("assistant", "Codex", &l.verdict_line("PASS"), 9);
+    l.quiet(6);
+    autopilot::reconcile(&l.st, &l.sink).await;
+    l.quiet(6);
+    l.pass().await;
+    assert!(l.verdicts().is_empty() && l.asked().is_empty());
+    assert_ne!(l.worker(), "done");
+}
+
+/// A completed review whose monitor was stopped before its verdict was recorded isn't sent on again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_review_found_stopped_keeps_its_verdict() {
+    let l = lost_review(false).await;
+    crate::projects::stop(&l.st, &l.id).await.unwrap();
+    launch_settled(&l.st, &l.reviewer()).await;
+    l.said("assistant", "Codex", &l.verdict_line("PASS"), 0);
+    completed_turn(&l.st, &l.reviewer());
+    l.sql("UPDATE threads SET status='stopped' WHERE id=?1", [&l.id]);
+    autopilot::reconcile(&l.st, &l.sink).await;
+    assert_eq!(l.verdicts(), [true]);
+    assert!(l.asked().is_empty(), "{:?}", l.asked());
+    eventually("the worker to be done", || l.worker() == "done").await;
+}
+
+/// The lost review's verdict comes in after all while its replacement still waits in the queue. That
+/// one is taken back, unless critical work needs it for its second account or somebody wrote to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_verdict_takes_back_the_queued_replacement() {
+    for case in ["ordinary", "critical", "written to", "failed"] {
+        let l = lost_review(false).await;
+        if case == "critical" { l.critical(); }
+        let queued = l.other("autopilot", &l.account("second"), "queued");
+        l.step(&format!("lost:{}", l.id), None);
+        if case == "written to" {
+            l.st.store.add_item(&queued.id, "user", "You", "Look at the migration", None, None, None).unwrap();
+        }
+        l.said("assistant", "Codex", &l.verdict_line(if case == "failed" { "FAIL" } else { "PASS" }), 9);
+        l.quiet(6);
+        // Nothing starts from the queue in this test.
+        l.sql("UPDATE threads SET account_id=NULL WHERE id=?1", [&queued.id]);
+        for _ in 0..2 {
+            autopilot::reconcile(&l.st, &l.sink).await;
+        }
+        assert_eq!(l.verdicts(), [case != "failed"], "{case}");
+        let kept = matches!(case, "critical" | "written to");
+        if kept {
+            assert!(l.exists(&queued.id), "{case}");
+        } else {
+            eventually("the queued review to go", || !l.exists(&queued.id)).await;
+            eventually("its slot to be free", || l.steps("review:2") == 0).await;
+        }
+        assert_eq!(l.steps("review:2"), usize::from(kept), "{case}");
+        if case == "critical" {
+            assert_eq!(l.worker(), "idle", "one account is not enough");
+        }
+    }
+}
+
+/// Another review of the commit is still under way, so a lost one needs no replacement and nobody
+/// has to decide anything. Critical work needs both. Once the other one ends without a verdict, the
+/// lost one is replaced after all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_under_way_is_not_duplicated() {
+    for critical in [false, true] {
+        let l = lost_review(false).await;
+        l.touch("die");
+        if critical { l.critical(); }
+        // Claude's web session could take the replacement at once.
+        l.st.settings.write().unwrap().claude_path = l.d.path().join("fake").display().to_string();
+        let other = l.other("cloud-review", &l.account("second"), "working");
+        for _ in 0..2 {
+            l.lost_for(50);
+            l.pass().await;
+        }
+        assert_eq!(l.steps("lost"), usize::from(critical), "{:?}", autopilot::history(&l.st, &l.t.id));
+        if critical { continue; }
+        assert_eq!(reviewers(&l.st, &l.t).len(), 1);
+        l.st.store.set_thread_status(&other.id, "done", None).unwrap();
+        l.lost_for(50);
+        l.pass().await;
+        assert_eq!(l.steps("lost:"), 1, "{:?}", autopilot::history(&l.st, &l.t.id));
+    }
+}
+
+/// What the user put away is neither asked, answered for nor replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archived_review_or_worker_is_left_alone() {
+    for worker in [false, true] {
+        let l = lost_review(false).await;
+        let id = if worker { &l.t.id } else { &l.id };
+        if !worker {
+            crate::projects::stop(&l.st, &l.id).await.unwrap();
+            launch_settled(&l.st, &l.reviewer()).await;
+        }
+        crate::orchestration::archive::archive(&l.st.store.conn(), &l.t.project_id, std::slice::from_ref(id), "x", now_ms()).unwrap();
+        l.said("assistant", "Codex", &l.verdict_line("PASS"), 60);
+        for minutes in [6, 50] {
+            l.lost_for(minutes);
+            l.pass().await;
+        }
+        assert!(l.asked().is_empty() && l.verdicts().is_empty());
+        assert_eq!((l.steps("lost"), reviewers(&l.st, &l.t).len(), l.reviewer().status.as_str()), (0, 1, if worker { "working" } else { "stopped" }));
+    }
+}
+
+/// One reviewer contradicts itself: its failure counts after its pass, never the other way round.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_after_a_pass_counts_and_a_pass_after_a_failure_does_not() {
+    for (first, second, recorded) in [("PASS", "FAIL", &[true, false][..]), ("FAIL", "PASS", &[false][..]), ("PASS", "PASS", &[true][..])] {
+        let l = lost_review(false).await;
+        // Nothing follows from one verdict here.
+        l.critical();
+        crate::projects::stop(&l.st, &l.id).await.unwrap();
+        l.sql("UPDATE threads SET created_by='cloud-review' WHERE id=?1", [&l.id]);
+        crate::orchestration::dispatch::attach(&l.st.store, &l.reviewer(), &json!({"review_of": l.t.id})).ok();
+        autopilot::pin_review_head(&l.st, &l.id, &l.head);
+        for word in [first, second] {
+            cloud_says(&l.st, &l.sink, &l.reviewer(), &l.head, word, "Checked it.").await;
+        }
+        assert_eq!(l.verdicts(), recorded, "{first} {second}");
+    }
+}
+
+/// With handoffs off Council replaces nothing, so the coordinator hears once that its review is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_review_is_reported_once_with_handoffs_off() {
+    let l = lost_review(false).await;
+    l.sql("UPDATE threads SET created_by='cloud-review' WHERE id=?1", [&l.id]);
+    l.sql("DELETE FROM autopilot_actions WHERE thread_id=?1", [&l.t.id]);
+    crate::orchestration::dispatch::attach(&l.st.store, &l.reviewer(), &json!({"task_kind":"review","review_of":l.t.id,"routing_fallback":true})).unwrap();
+    autopilot::pin_review_head(&l.st, &l.id, &l.head);
+    l.st.settings.write().unwrap().autonomous_handoffs = false;
+    l.touch("die");
+    for _ in 0..3 {
+        l.quiet(6);
+        l.pass().await;
+    }
+    assert_eq!((l.asked().len(), l.steps("lost-review:")), (1, 0));
+    l.quiet(50);
+    for _ in 0..3 {
+        autopilot::reconcile(&l.st, &l.sink).await;
+    }
+    assert_eq!((l.steps("lost-review:"), l.asked().len(), l.worker().as_str()), (1, 1, "idle"));
 }
