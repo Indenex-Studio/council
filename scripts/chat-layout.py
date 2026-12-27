@@ -535,11 +535,53 @@ async def measure(browser, width):
     return result
 
 
+async def finish_in_place(browser, width):
+    """In Ask and group chats the row being written becomes the finished one. What the reader does in it stays."""
+    page = await setup(browser, width)
+    results = await page.evaluate(r"""async () => {
+        const {app, chat} = fixture;
+        const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const results = [];
+        for (const kind of ["ask","group"]) for (const ending of [""," Last words."]) {
+            const row = {speaker:"seat", label:"Claude", status:"running", text:"", exchange:1, created_at:1};
+            const text = "Keep this selected\n\n~~~js\n" + "wide ".repeat(400) + "\n~~~\n\nThe end.";
+            const id = kind + results.length;
+            app.view = {kind:"ask"};
+            chat.view = {chat:{id, kind, title:"Test", project_id:null}, seats:[], messages:[{...row, id:"q", speaker:"user", status:"done", text:"Question"},
+                {...row, id:"a"}, {...row, id:"b"}]};
+            chat.live.a = chat.live.b = text;
+            await frame();
+            const reply = document.querySelector('[data-item="a"] .md');
+            const pre = reply.querySelector("pre"), copy = reply.querySelector("button.codecopy");
+            pre.scrollLeft = 300;
+            getSelection().selectAllChildren(reply.querySelector("p"));
+            copy.focus();
+            await frame();
+            if (pre.scrollLeft !== 300 || document.activeElement !== copy) throw Error("Could not set up the reader's state");
+            // Another seat's reply is still being written when this one arrives finished.
+            chat.view = {...chat.view, messages:chat.view.messages.map(m => m.id==="a" ? {...m, status:"done", text:text+ending} : m)};
+            delete chat.live.a;
+            await frame();
+            const now = document.querySelector('[data-item="a"] .md');
+            results.push({kind, ending, done:now.textContent.endsWith("The end." + ending) || now.innerText.trim().endsWith("The end." + ending),
+                same:now.querySelector("pre") === pre, scrolled:now.querySelector("pre").scrollLeft,
+                focus:document.activeElement === copy, selected:getSelection().toString()});
+        }
+        return results;
+    }""")
+    await page.close()
+    print(width, results, flush=True)
+    for r in results:
+        assert r["done"] and r["same"] and r["focus"]
+        assert r["scrolled"] == 300 and r["selected"].strip() == "Keep this selected"
+
+
 async def main():
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(executable_path=which("chromium"))
         await asyncio.gather(*(first_lines(browser, width) for width in (1440, 720)))
         await asyncio.gather(*(large_shrink(browser, width) for width in (1440, 720)))
+        await asyncio.gather(*(finish_in_place(browser, width) for width in (1440, 720)))
         results = await asyncio.gather(*(measure(browser, width) for width in (1440, 720)))
         await browser.close()
     for r in results:

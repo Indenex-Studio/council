@@ -34,7 +34,8 @@ function history(thread_id: string): Item[] {
     const kind = ["user", "tool", "tool", "tool", "assistant", "note", "assistant", "tool"][i % 8];
     const label = kind === "tool" ? LABELS[i % 5] : kind === "user" ? "You" : "Claude";
     const text = kind === "tool" ? `cargo test save_${i}` : kind === "note" ? `[Council] Thread 1 reported step ${i}`
-      : kind === "user" ? `Please look at step ${i}.` : longReply(900 + (i % 5) * 500, i);
+      // Each chat has its own text, so opening one never fills the Markdown cache for the other.
+      : `${thread_id === "c1" ? "Project" : "Worker"} step ${i}. ` + (kind === "user" ? "Please look at this." : longReply(900 + (i % 5) * 500, i));
     return { id: `${thread_id}-${i}`, thread_id, kind, label, text, status: kind === "tool" ? "ok" : null, ref: null,
       data: kind === "tool" ? { input: { command: text }, output: "ok" } : null, created_at: T0 + i * 1000 } as unknown as Item;
   });
@@ -116,7 +117,7 @@ requestAnimationFrame(function frame(t) {
   requestAnimationFrame(frame);
 });
 new PerformanceObserver(list => { if (recording) for (const e of list.getEntries()) samples.long.push(e.duration); }).observe({ entryTypes: ["longtask"] });
-addEventListener("keydown", e => {
+for (const type of ["keydown", "wheel"]) addEventListener(type, e => {
   if (!recording || !e.isTrusted) return;
   const at = e.timeStamp, delay = performance.now() - at;
   // The task after the next frame callback runs once that frame's layout and paint are done.
@@ -125,7 +126,7 @@ addEventListener("keydown", e => {
     port1.onmessage = () => samples.inputs.push({ at, delay, paint: performance.now() - at });
     port2.postMessage(null);
   });
-}, true);
+}, { capture: true, passive: true });
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 function emit(e: Record<string, unknown> & { thread_id: string }) {
@@ -159,6 +160,12 @@ const scroller = () => document.querySelector<HTMLElement>(".chat .scroll, .thre
 export const bench = {
   calls,
   errors: [] as string[],
+  /** A first visit is only cold if neither chat has been read or drawn before it. */
+  untouched() {
+    const shared = new Set(rows.c1.filter(i => i.kind === "assistant").map(i => i.text));
+    if (rows.t2.some(i => shared.has(i.text))) throw Error("Both chats hold the same message, so one warms up the other");
+    if (calls.project_chat || calls.thread_get || document.querySelector(".chat .scroll, .thread .scroll")) throw Error("A chat was open before the first visit");
+  },
   settled,
   scroller,
   begin() { for (const list of Object.values(samples)) list.length = 0; recording = true; last = 0; },

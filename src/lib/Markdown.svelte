@@ -4,15 +4,19 @@
   // With a project, the worker threads the text names link to them.
   let { text, streaming = false, projectId = null }: { text: string; streaming?: boolean; projectId?: string | null } = $props();
   const named = $derived(threadsNamed(text, projectId));
-  const html = $derived(streaming ? "" : linkThreads(renderMarkdown(text), named));
+  // A message that was seen being written keeps being drawn block by block when it is finished, so that
+  // what is already on the page stays: a selection, the focused Copy button, a code block scrolled sideways.
+  let streamed = false;
+  const byBlock = $derived((streamed ||= streaming));
+  const html = $derived(byBlock ? "" : linkThreads(renderMarkdown(text), named));
   let root: HTMLDivElement | undefined = $state();
 
   // A Copy button on each code block (added after each render).
   $effect(() => {
     void html;
     if (!root) return;
-    if (streaming) return drawBlocks(root);
-    addCopyButtons(root);
+    if (byBlock) drawBlocks(root);
+    else addCopyButtons(root);
   });
 
   // While a reply is being written, replace only the blocks that changed. Redrawing all of it for every
@@ -20,10 +24,9 @@
   function drawBlocks(el: HTMLElement) {
     const blocks = new MarkdownBlocks();
     const shown: { block: string; named: string; html: string; nodes: ChildNode[] }[] = [];
-    const removeFrom = (i: number) => { for (const old of shown.splice(i)) for (const node of old.nodes) node.remove(); };
     $effect(() => {
       const next = blocks.render(text);
-      removeFrom(next.length);
+      for (const old of shown.splice(next.length)) for (const node of old.nodes) node.remove();
       next.forEach((block, i) => {
         const old = shown[i];
         if (old?.block === block && old.named === named) return;
@@ -38,7 +41,6 @@
         shown[i] = { block, named, html, nodes };
       });
     });
-    return () => removeFrom(0);
   }
 
   function addCopyButtons(within: ParentNode) {

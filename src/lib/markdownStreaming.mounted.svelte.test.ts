@@ -101,22 +101,54 @@ describe("a reply that is still being written", () => {
     expect(html(live.md())).toBe("<p>Retry</p>\n");
   });
 
-  it("becomes the finished reply in place, and back again for a retry", () => {
-    const live = show({ text: "One\n\n```\ncode\n```", streaming: true });
-    const streamed = html(live.md());
+  it("keeps the page's elements, selection, Copy focus and sideways scroll when it is finished", () => {
+    const text = "Keep this selected\n\n```js\nconst wide = 1;\n```\n\n- one\n- two\n\nLast wor";
+    const live = show({ text, streaming: true });
+    const before = [...live.md().childNodes];
+    const pre = live.md().querySelector("pre")!, copy = live.md().querySelector<HTMLElement>("button.codecopy")!;
+    pre.scrollLeft = 120;
+    copy.focus();
+    document.getSelection()!.selectAllChildren(live.md().querySelector("p")!);
+    live.state.streaming = false;
+    live.state.text = text + "ds.";
+    flushSync();
+    const after = [...live.md().childNodes];
+    const last = before.map(node => node.nodeName).lastIndexOf("P");
+    expect(after.slice(0, last).every((node, i) => node === before[i])).toBe(true);
+    expect(after.filter(node => !before.includes(node)).map(node => node.textContent!.trim()).join("")).toBe("Last words.");
+    expect(document.activeElement).toBe(copy);
+    expect(live.md().querySelector("pre")).toBe(pre);
+    expect(pre.scrollLeft).toBe(120);
+    expect(document.getSelection()!.toString()).toBe("Keep this selected");
+    expect(html(live.md())).toBe(html(show({ text: text + "ds." }).md()));
+  });
+
+  it("touches nothing when the finished reply is what was streamed", async () => {
+    const live = show({ text: REPLY, streaming: true });
+    const changes = new MutationObserver(() => {});
+    changes.observe(live.md(), { childList: true, subtree: true, characterData: true, attributes: true });
     live.state.streaming = false;
     flushSync();
-    expect(html(live.md())).toBe(streamed);
-    live.state.text = "";
-    live.state.streaming = true;
-    flushSync();
-    expect(html(live.md())).toBe("");
-    live.state.text = "Two";
-    flushSync();
-    expect(html(live.md())).toBe("<p>Two</p>\n");
-    live.state.text = "";
-    live.state.streaming = false;
-    flushSync();
-    expect(html(live.md())).toBe("");
+    expect(changes.takeRecords()).toEqual([]);
+  });
+
+  it("starts over for a retry, also of a reply that was not seen being written", () => {
+    for (const streaming of [true, false]) {
+      const live = show({ text: "One\n\n```\ncode\n```", streaming });
+      live.state.streaming = false;
+      flushSync();
+      live.state.text = "";
+      live.state.streaming = true;
+      flushSync();
+      expect(html(live.md())).toBe("");
+      live.state.text = "Two";
+      flushSync();
+      live.state.streaming = false;
+      flushSync();
+      expect(html(live.md())).toBe("<p>Two</p>\n");
+      live.state.text = "";
+      flushSync();
+      expect(html(live.md())).toBe("");
+    }
   });
 });

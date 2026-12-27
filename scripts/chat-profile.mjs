@@ -12,7 +12,7 @@ import { build } from "vite";
 const { values: o } = parseArgs({ options: {
   build: { type: "string", multiple: true }, trials: { type: "string", default: "3" }, chars: { type: "string", default: "16000" },
   items: { type: "string", default: "1200" }, view: { type: "string", multiple: true }, chat: { type: "string", multiple: true },
-  only: { type: "string", multiple: true }, throttle: { type: "string", default: "1" }, cpuprofile: { type: "string" }, json: { type: "string" },
+  only: { type: "string", multiple: true }, phase: { type: "string", multiple: true }, throttle: { type: "string", default: "1" }, cpuprofile: { type: "string" }, json: { type: "string" },
   reply: { type: "string", default: "mixed" },
 } });
 const builds = (o.build ?? ["head=dist"]).map(b => { const [name, dir] = b.split("="); return { name, dir }; });
@@ -22,7 +22,9 @@ const VIEWS = {
   phone: { transport: "remote", viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 1 },
 };
 const views = o.view ?? ["desktop", "phone"], chats = o.chat ?? ["project", "worker"];
-const parts = o.only ?? ["stream", "tools", "notes", "older", "switch"];
+const parts = o.only ?? ["scroll", "stream", "tools", "notes", "older", "switch"];
+// "cold" measures the first chat a fresh page opens. "warm" first visits both chats and streams a short reply.
+const phases = o.phase ?? ["cold", "warm"];
 const has = part => parts.includes(part);
 
 const { chromium } = createRequire(import.meta.url)("playwright");
@@ -54,11 +56,12 @@ function record(where, build, metrics) {
   }
 }
 
-async function run(browser, b, viewName, chat, measured) {
+async function run(browser, b, viewName, chat, phase, measured) {
   const view = VIEWS[viewName], thread = chat === "project" ? "c1" : "t2";
   const { transport, ...options } = view;
   const context = await browser.newContext(options);
   const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
   await page.addInitScript(p => { window.__profile = p; }, { transport, items: Number(o.items), reply: o.reply });
   await page.addInitScript(fixture);
   const cdp = await context.newCDPSession(page);
@@ -71,7 +74,7 @@ async function run(browser, b, viewName, chat, measured) {
     if (name === "worker") await page.locator(".sidebar .thr", { hasText: "Write save-system docs" }).click();
     else await page.locator(".sidebar button.chat").click();
   };
-  const at = part => `${viewName} ${chat} ${part}`;
+  const at = part => `${phase} ${viewName} ${chat} ${part}`;
   const save = (part, metrics) => { if (measured) record(at(part), b.name, metrics); };
   /** Run one part and collect what it cost the page's main thread. */
   async function measure(part, action) {
@@ -90,30 +93,60 @@ async function run(browser, b, viewName, chat, measured) {
   await page.waitForSelector(".sidebar .project", { state: "attached" });
   // From the click to the frame that shows the chat. The stand-in answers each read after 150 ms.
   const visit = name => page.evaluate(async name => {
-    const [button, row] = { project: [".sidebar .project", "c1-"], chat: [".sidebar button.chat", "c1-"], worker: ['.sidebar .thr[title^="T2 "]', "t2-"] }[name];
+    const [button, row] = { project: [".sidebar .project", "c1-"], chat: [".sidebar button.chat", "c1-"], worker: ['.sidebar .thr[title^="T2 "]', "t2-"], pane: [".wrow", "t2-"] }[name];
+    const target = [...document.querySelectorAll(button)].find(x => name !== "pane" || x.textContent.includes("Write save-system docs"));
     const start = performance.now();
-    document.querySelector(button).click();
+    target.click();
     await bench.settled(() => document.querySelector(`[data-item^="${row}"]`), name);
     await new Promise(done => requestAnimationFrame(() => setTimeout(done)));
     return performance.now() - start;
   }, name);
-  // The first visit has nothing cached: one sample per fresh page.
-  const cold = [await visit("project"), await visit("worker")][chat === "project" ? 0 : 1];
-  const warm = [];
-  for (let k = 0; k < 4; k++) {
-    const to = k % 2 ? "worker" : "chat", ms = await visit(to);
-    if ((to === "chat") === (chat === "project")) warm.push(ms);
-    await page.waitForTimeout(250); // Let its background check finish.
+  await page.waitForTimeout(400); // Let the page finish starting.
+  if (phase === "cold") {
+    // The side pane opens a worker directly. Through the project, its chat would be loaded and drawn first.
+    const pane = () => page.evaluate(() => document.querySelector('.topbar [aria-label="Side pane"]').click());
+    const covered = chat === "worker" && phone;
+    if (covered) await pane();
+    if (chat === "worker") await page.waitForSelector(".wrow");
+    await page.evaluate(() => bench.untouched());
+    save("opening", { "first visit ms": await visit(chat === "worker" ? "pane" : "project") });
+    if (covered) await pane();
+  } else {
+    await visit("project");
+    const later = [];
+    for (let k = 0; k < 5; k++) {
+      const to = k % 2 ? "chat" : "worker", ms = await visit(to);
+      if (k > 0 && (to === "chat") === (chat === "project")) later.push(ms);
+      await page.waitForTimeout(250); // Let its background check finish.
+    }
+    save("opening", { "later visit ms": later });
+    if (chat === "project") await visit("chat");
+    await page.evaluate(id => bench.stream(id, 1500), thread); // First use of every code path.
+    await page.waitForTimeout(300);
   }
-  save("opening", { "first visit ms": cold, "later visit ms": warm });
-  if (chat === "project") await visit("chat");
   const start = await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(bench.scroller().scrollHeight)))));
   if (start < 1000) throw Error("The chat did not open");
   const input = page.locator(chat === "project" ? ".chat textarea" : ".thread textarea");
-  await page.evaluate(id => bench.stream(id, 1500), thread); // Warm up, and first use of every code path.
-  await page.waitForTimeout(300);
+  /** Turn a real mouse wheel upwards from the newest message, one notch per frame or so. */
+  async function wheel(part, chars = 0) {
+    const box = await page.locator(".scroll").first().boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    const from = await page.evaluate(() => { const s = bench.scroller(); s.dispatchEvent(new Event("latest")); return s.scrollTop; });
+    await measure(part, async () => {
+      let writing = !!chars;
+      const reply = chars && page.evaluate(([id, n]) => bench.stream(id, n), [thread, chars]).finally(() => { writing = false; });
+      for (let k = 0; k < 60 || writing; k++) { await page.mouse.wheel(0, -120); await page.waitForTimeout(10); }
+      await page.waitForTimeout(100);
+      if (chars && !(await reply).words) throw Error("The finished reply differs from the streamed one");
+    });
+    const to = await page.evaluate(() => bench.scroller().scrollTop);
+    if (from - to < 3000) throw Error(`The wheel moved the chat only ${from - to} px`);
+    save(part, { "distance px": from - to });
+    await page.evaluate(() => bench.scroller().dispatchEvent(new Event("latest")));
+  }
 
   if (o.cpuprofile && measured) { await cdp.send("Profiler.enable"); await cdp.send("Profiler.start"); }
+  if (has("scroll")) await wheel("scrolling back");
   if (has("stream")) {
     await input.focus();
     const result = await measure("reply streaming", async () => {
@@ -131,6 +164,7 @@ async function run(browser, b, viewName, chat, measured) {
     save("reply streaming", { "reply duration ms": result.ms });
     await input.fill("");
   }
+  if (has("scroll")) await wheel("scrolling back during a reply", Number(o.chars) / 2);
   if (has("tools")) await measure("tool runs", () => page.evaluate(id => bench.tools(id, 60), thread));
   if (has("notes")) await measure("notifications", () => page.evaluate(id => bench.notes(id, 60), thread));
   if (has("older")) {
@@ -155,13 +189,7 @@ async function run(browser, b, viewName, chat, measured) {
       }));
     });
     save("loading older history", { "click to shown ms": loads });
-    const box = await page.locator(".scroll").first().boundingBox();
-    if (!phone) await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await measure("scrolling back", () => page.evaluate(async () => {
-      const s = bench.scroller();
-      s.dispatchEvent(new Event("latest"));
-      for (let k = 0; k < 90; k++) { s.scrollTop -= 160; await new Promise(requestAnimationFrame); }
-    }));
+    await wheel("scrolling back in expanded history");
     await measure("streaming in expanded history", () => page.evaluate(id => bench.stream(id, 3000), thread));
     await measure("return to newest", () => page.evaluate(async () => {
       const s = bench.scroller();
@@ -201,9 +229,9 @@ const browser = await chromium.launch();
 const started = Date.now();
 try {
   // One discarded run per build warms up the browser and the file cache. Builds alternate, and swap who goes first.
-  if (!o.cpuprofile) for (const b of builds) await run(browser, b, views[0], chats[0], false);
-  for (let trial = 0; trial < Number(o.trials); trial++) for (const view of views) for (const chat of chats) {
-    for (const b of trial % 2 ? [...builds].reverse() : builds) await run(browser, b, view, chat, true);
+  if (!o.cpuprofile) for (const b of builds) await run(browser, b, views[0], chats[0], "warm", false);
+  for (let trial = 0; trial < Number(o.trials); trial++) for (const view of views) for (const chat of chats) for (const phase of phases) {
+    for (const b of trial % 2 ? [...builds].reverse() : builds) await run(browser, b, view, chat, phase, true);
   }
 } finally {
   await browser.close();
@@ -212,6 +240,6 @@ try {
 console.log(`Chromium ${browser.version()}, Node ${process.version}, ${cpus().length} × ${cpus()[0].model}, throttle ${o.throttle}×, ${o.reply} reply of ${o.chars} characters, ${o.trials} trials, ${Math.round((Date.now() - started) / 1000)} s`);
 for (const [key, by] of results) {
   if (!Object.values(by).flat().length) continue;
-  console.log(key.padEnd(62), builds.map(b => { const s = by[b.name] ?? []; return `${b.name}: n=${s.length} p50=${quantile(s, 0.5)?.toFixed(1)} p95=${quantile(s, 0.95)?.toFixed(1)} max=${quantile(s, 1)?.toFixed(1)}`; }).join("   "));
+  console.log(key.padEnd(66), builds.map(b => { const s = by[b.name] ?? []; return `${b.name}: n=${s.length} p50=${quantile(s, 0.5)?.toFixed(1)} p95=${quantile(s, 0.95)?.toFixed(1)} max=${quantile(s, 1)?.toFixed(1)}`; }).join("   "));
 }
 if (o.json) writeFileSync(o.json, JSON.stringify(Object.fromEntries(results)));
