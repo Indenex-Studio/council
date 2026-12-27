@@ -195,6 +195,29 @@ pub fn initialize_params() -> Value {
     json!({"clientInfo": {"name": "council", "title": "Council", "version": env!("CARGO_PKG_VERSION")}})
 }
 
+/// For sessions that run turns. Choosing a permission profile after the start (`resting_profile`) is
+/// part of Codex's experimental API; the notifications that adds are of no use here.
+pub fn session_initialize_params() -> Value {
+    let mut p = initialize_params();
+    p["capabilities"] = json!({"experimentalApi": true, "optOutNotificationMethods": ["thread/settings/updated"]});
+    p
+}
+
+/// The permission profile Council defines for each session. Only that session knows it.
+pub const COUNCIL_PROFILE: &str = "council";
+
+/// The built-in profile a chat is left with. Codex saves the profile's name with the chat, and other
+/// apps (ChatGPT) refuse to open a chat whose profile isn't in the user's own config. This is the
+/// profile Council's own one extends.
+pub fn resting_profile(spec: &LaunchSpec) -> &'static str {
+    if sandbox(spec) == "workspace-write" { ":workspace" } else { ":read-only" }
+}
+
+/// Changes the profile of later turns, and the one saved with the chat. A running turn keeps its own.
+pub fn profile_update_params(thread_id: &str, profile: &str) -> Value {
+    json!({"threadId": thread_id, "permissions": profile})
+}
+
 pub fn thread_start_params(spec: &LaunchSpec) -> Value {
     // Always Codex's permission profiles: the older sandbox settings keep a worktree's own Git folder
     // read-only (every `git add`/`git commit` asked the user), and naming it there stops the sandbox
@@ -228,7 +251,7 @@ pub fn thread_start_params(spec: &LaunchSpec) -> Value {
 /// profiles can limit the network by domain; the two don't mix). The same filesystem rules as above, plus
 /// network through Codex's proxy, which lets only the allowed domains through.
 fn with_sites(spec: &LaunchSpec) -> Value {
-    let base = if sandbox(spec) == "workspace-write" { ":workspace" } else { ":read-only" };
+    let base = resting_profile(spec);
     let mut fs = serde_json::Map::new();
     // The system temp folder stays off limits, unless TMPDIR is the worker's own folder in its worktree
     // (":tmpdir" follows TMPDIR, so denying it would block that folder too).
@@ -248,8 +271,8 @@ fn with_sites(spec: &LaunchSpec) -> Value {
         "cwd": spec.cwd,
         "approvalPolicy": approval_policy(spec),
         "config": {
-            "default_permissions": "council",
-            "permissions": {"council": {
+            "default_permissions": COUNCIL_PROFILE,
+            "permissions": {COUNCIL_PROFILE: {
                 "description": "Council worker",
                 "extends": base,
                 "filesystem": fs,
@@ -557,6 +580,8 @@ mod tests {
         assert!(t.get("sandbox").is_none());
         assert_eq!(t["approvalPolicy"], "on-request");
         assert_eq!(thread_resume_params(&s, "tid")["threadId"], "tid");
+        assert_eq!(resting_profile(&s), ":workspace");
+        assert_eq!(session_initialize_params()["capabilities"]["experimentalApi"], true);
         let mut s3 = s.clone();
         s3.writable_roots = vec!["/repo/.git".into(), "/repo/.git/worktrees/x".into()];
         let f = &thread_start_params(&s3)["config"]["permissions"]["council"]["filesystem"];

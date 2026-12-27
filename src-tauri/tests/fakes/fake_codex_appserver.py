@@ -4,7 +4,8 @@
 Each turn: says a few words, runs `echo hi` (completed), asks for approval to `touch /x`, waits for
 the answer, reports it, and completes. `thread/resume` keeps the same thread id. A message containing
 "steer-me" makes the turn wait for a turn/steer before finishing. `features list` and `mcp list`
-print fixed answers.
+print fixed answers. Like Codex, it refuses `permissions` without the experimental API, and a turn must
+run with Council's own profile although the chat rests on a built-in one (`thread/settings/update`).
 """
 import json, sys
 
@@ -19,26 +20,40 @@ def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 def note(m, p): send({"jsonrpc": "2.0", "method": m, "params": p})
 TID = "thread-fake-1"
 turn = 0
+profile, experimental = None, False
 
 def read():
-    line = sys.stdin.readline()
-    if not line: sys.exit(0)
-    return json.loads(line)
+    """The next message, after taking care of settings updates, which can come at any time."""
+    global profile
+    while True:
+        line = sys.stdin.readline()
+        if not line: sys.exit(0)
+        m = json.loads(line)
+        if m.get("method") != "thread/settings/update": return m
+        assert experimental and m["params"]["threadId"] == TID
+        profile = m["params"]["permissions"]
+        assert profile in (":workspace", ":read-only", "council"), profile
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {}})
 
 while True:
     m = read()
     meth, mid = m.get("method"), m.get("id")
-    if meth == "initialize": send({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "fake"}})
+    if meth == "initialize":
+        experimental = m["params"].get("capabilities", {}).get("experimentalApi", False)
+        send({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "fake"}})
     elif meth == "account/rateLimits/read":
         send({"id": mid, "result": {"rateLimits": {"primary": {"usedPercent": 15, "windowDurationMins": 300, "resetsAt": 42}}}})
     elif meth == "model/list":
         send({"id": mid, "result": {"data": [{"model": "fixture-model", "id": "fixture-model", "displayName": "Fake", "hidden": False, "isDefault": True, "inputModalities": ["text", "image"], "supportedReasoningEfforts": [{"reasoningEffort": "medium"}]}], "nextCursor": None}})
     elif meth in ("thread/start", "thread/resume"):
+        profile = m["params"]["config"]["default_permissions"]
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": TID}}})
     elif meth == "turn/interrupt":
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif meth == "turn/start":
         turn += 1; tid = f"turn-{turn}"
+        profile = m["params"].get("permissions", profile)
+        assert profile == "council", f"a turn started with {profile}"
         text = m["params"]["input"][0]["text"]
         send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": tid}}})
         note("turn/started", {"turn": {"id": tid}})
