@@ -193,6 +193,53 @@ pub enum CloudDisconnectCause {
     Unknown,
 }
 
+/// How far the lost turn had got, from what its own stream showed. Ordered.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudPhase {
+    /// The launcher had written nothing on its output.
+    #[default]
+    NoOutput,
+    /// Output, but no receipt that names the task.
+    BeforeReceipt,
+    /// The receipt, but no sign that the turn ran.
+    Receipt,
+    /// The turn had started.
+    TurnStarted,
+    /// The turn had shown progress.
+    Progress,
+    /// Written by a newer build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Which kind of reason the launcher itself gave. Council's label, never its words.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudReason {
+    /// Codex's busy sentence, among output that kept it from counting as a clear rejection.
+    Busy,
+    Capacity,
+    SignIn,
+    StreamLost,
+    /// It said something Council doesn't recognize.
+    Unrecognized,
+    /// It said nothing.
+    None,
+    /// Written by a newer build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The loss that began an unbroken row of them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CloudFirstLoss {
+    pub cause: CloudDisconnectCause,
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
 /// Enum, numbers and validated IDs only, so nothing a CLI printed can be stored here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CloudDisconnect {
@@ -213,11 +260,28 @@ pub struct CloudDisconnect {
     /// Only with `launcher_exit`, and only when the launcher returned a code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// How far the turn had got. Absent when it wasn't observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<CloudPhase>,
+    /// From the start of the launcher to `at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    /// Absent when what the launcher said could not be read in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<CloudReason>,
+    /// How many turns were lost in a row before this one, with no confirmed turn between them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub earlier: u32,
+    /// The first of those. A follow-up that fails at once must not hide it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<CloudFirstLoss>,
     /// The timeline already has this episode's one notice. Stored with the
     /// record, so a restart neither repeats the notice nor loses it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub noticed: bool,
 }
+
+fn is_zero(n: &u32) -> bool { *n == 0 }
 
 impl CloudDisconnect {
     #[allow(clippy::too_many_arguments)]
@@ -225,7 +289,8 @@ impl CloudDisconnect {
         task: Option<&str>, last_progress: Option<i64>, exit_code: Option<i32>) -> Self {
         Self {
             cause, at, turn: turn.map(str::to_owned), item: item.map(str::to_owned),
-            task: task.map(str::to_owned), last_progress, exit_code, noticed: false,
+            task: task.map(str::to_owned), last_progress, exit_code, phase: None, elapsed_ms: None,
+            reason: None, earlier: 0, first: None, noticed: false,
         }.clean()
     }
 
@@ -2597,7 +2662,20 @@ mod tests {
         let dirty = CloudDisconnect::new(Cause::StreamError, 100, Some("token=fixture-secret"),
             Some("/home/fixture/path"), Some("Bearer fixture-secret"), Some(101), Some(7));
         assert_eq!(dirty, CloudDisconnect { cause: Cause::StreamError, at: 100, turn: None, item: None,
-            task: None, last_progress: None, exit_code: None, noticed: false });
+            task: None, last_progress: None, exit_code: None, phase: None, elapsed_ms: None, reason: None,
+            earlier: 0, first: None, noticed: false });
+        // T563: how far the turn got, how fast it failed and what began the row are labels and numbers.
+        let traced = CloudDisconnect { phase: Some(CloudPhase::NoOutput), elapsed_ms: Some(4000),
+            reason: Some(CloudReason::Unrecognized), earlier: 1,
+            first: Some(CloudFirstLoss { cause: Cause::StreamError, at: 50, exit_code: None }), ..d.clone() };
+        let json = serde_json::to_value(&traced).unwrap();
+        assert_eq!(json, serde_json::json!({"cause":"launcher_exit","at":100,"turn":"turn-1","item":"item-1",
+            "task":"cloud-thread-1","last_progress":90,"exit_code":3,"phase":"no_output","elapsed_ms":4000,
+            "reason":"unrecognized","earlier":1,"first":{"cause":"stream_error","at":50}}));
+        assert_eq!(serde_json::from_value::<CloudDisconnect>(json).unwrap(), traced);
+        let newer: CloudDisconnect = serde_json::from_str(
+            r#"{"cause":"launcher_exit","at":9,"phase":"later","reason":"other"}"#).unwrap();
+        assert_eq!((newer.phase, newer.reason), (Some(CloudPhase::Unknown), Some(CloudReason::Unknown)));
         // Whether its notice was written travels with the record.
         let noticed = CloudMonitor { disconnect: Some(CloudDisconnect { noticed: true, ..d.clone() }), ..m.clone() };
         let json = serde_json::to_value(&noticed).unwrap();

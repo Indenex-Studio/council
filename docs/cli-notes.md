@@ -363,6 +363,14 @@ shown as an error by itself; only JSON error events count.
   cursor. Council verifies flags via local help before dispatch. It never uses an empty prompt to
   probe the service. Duplicate item phases are suppressed within a stream. A new turn may reuse IDs.
 
+  **What a lost turn records** (fake CLI tests only). `cloud_monitor.disconnect` holds the cause, `phase` (how far
+  the turn got), `elapsed_ms` since the launcher started, `reason` (`busy`, `capacity`, `sign_in`, `stream_lost`,
+  `unrecognized`, `none`; absent when the diagnostic couldn't be read to its end) and, when several turns were
+  lost in a row, `earlier` and the `first` loss. A follow-up that exits with code 1 seconds later is its own
+  loss and never proves why the first stream ended. None of it is CLI text. Output is read to its end after the
+  launcher exits. One unreadable line doesn't hide a bound `turn.completed` after it, and a bound `turn.failed`
+  is recorded even if a child keeps the output open. A result that never arrived stays unknown.
+
   To compare an authorized test task, match the task ID and branch in Council to the task at
   chatgpt.com/codex. Compare the last event time and last progress category with the last matching
   item in the task view. Council records local receipt times. Later steps, logs and even completion

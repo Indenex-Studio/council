@@ -182,7 +182,9 @@ async fn each_stream_loss_records_its_own_cause_time_and_turn_without_cli_text()
             e["kind"] == "cloud_monitor" && e["monitor"]["disconnect"] == json!(d)), "{prompt}");
         let notices = f.notices();
         assert_eq!(notices.len(), 1, "{prompt}");
-        assert_eq!(notices[0].text, format!("No live cloud stream: {phrase}. Task status unknown. Council cannot \
+        let (early, reason) = (timing(&d), details(&d));
+        assert!(early.contains(" after Council started it to send a follow-up, "), "{prompt}: {early}");
+        assert_eq!(notices[0].text, format!("No live cloud stream: {phrase}{early}.{reason} Task status unknown. Council cannot \
             passively reconnect or replay missed messages and logs. It goes by what the task pushes. Sending a message \
             starts a follow-up turn."), "{prompt}");
         assert_eq!(notices[0].data, Some(json!({"disconnect": d})), "{prompt}");
@@ -1376,4 +1378,183 @@ async fn a_lost_turn_says_when_codex_reported_a_limit() {
     assert!(!f.exposed().contains("fixture-secret"));
     f.stop().await;
     assert_eq!(told(&f), 1);
+}
+
+impl Fixture {
+    /// How often a launcher that carries a prompt was started.
+    fn launches(&self) -> usize {
+        std::fs::read_to_string(self.dir.path().join("launches")).unwrap_or_default().lines().count()
+    }
+
+    fn answers(&self) -> Vec<String> {
+        self.items().into_iter().filter(|i| i.kind == "assistant").map(|i| i.text).collect()
+    }
+}
+
+/// T563: one line that isn't text used to end the reading, and a bound result behind it was lost.
+#[tokio::test]
+async fn a_bound_result_behind_an_undecodable_line_is_kept() {
+    let f = Fixture::new();
+    f.monitor(Some("t563-undecodable-done")).await;
+    f.delivered("t563-undecodable-done", "cloud_sent").await;
+    f.until("idle", |f| f.thread().status == "idle").await;
+    let m = f.thread().cloud_monitor.unwrap();
+    assert_eq!((m.state.as_str(), m.disconnect), ("completed", None));
+    assert_eq!(f.answers(), ["Kept answer"]);
+    assert!(f.notices().is_empty());
+    assert_eq!(f.launches(), 1);
+    f.assert_redacted("undecodable-done");
+    f.stop().await;
+
+    // A failure behind it stays uncertain, as behind any unreadable output.
+    let f = Fixture::new();
+    f.monitor(Some("t563-undecodable-failed")).await;
+    f.delivered("t563-undecodable-failed", "cloud_uncertain").await;
+    f.until("notice", Fixture::noticed).await;
+    assert_eq!(f.thread().cloud_monitor.unwrap().disconnect.unwrap().cause, Cause::ReadFailure);
+    assert_eq!(f.launches(), 1);
+    f.assert_redacted("undecodable-failed");
+    f.stop().await;
+}
+
+/// T563: a confirmed failure used to wait for the output to close, for as long as any child held it.
+#[tokio::test]
+async fn a_confirmed_failure_is_recorded_while_a_child_holds_the_output() {
+    let f = Fixture::new();
+    f.monitor(Some("t563-held-failed")).await;
+    f.delivered("t563-held-failed", "cloud_failed").await;
+    f.until("failed", |f| f.thread().status == "failed").await;
+    let m = f.thread().cloud_monitor.unwrap();
+    assert_eq!((m.state.as_str(), m.disconnect), ("failed", None));
+    assert!(f.notices().is_empty());
+    assert_eq!(f.launches(), 1);
+    f.assert_redacted("held-failed");
+    f.stop().await;
+
+    // A stated transport loss still makes it uncertain, also when the diagnostic never closes.
+    let f = Fixture::new();
+    f.monitor(Some("t563-held-failed-transport")).await;
+    f.delivered("t563-held-failed-transport", "cloud_uncertain").await;
+    f.until("notice", Fixture::noticed).await;
+    assert_eq!(f.thread().cloud_monitor.unwrap().disconnect.unwrap().cause, Cause::StreamError);
+    f.assert_redacted("held-failed-transport");
+    f.stop().await;
+}
+
+/// T563: output is read to its end, also after the launcher has exited with code 1. A final line
+/// counts without a line break, and only when it is whole.
+#[tokio::test]
+async fn a_final_line_after_the_exit_counts_only_when_it_is_whole() {
+    let f = Fixture::new();
+    f.monitor(Some("t563-final-whole")).await;
+    f.delivered("t563-final-whole", "cloud_sent").await;
+    f.until("idle", |f| f.thread().status == "idle").await;
+    assert_eq!(f.answers(), ["Final answer"]);
+    assert!(f.notices().is_empty());
+    assert_eq!(f.launches(), 1);
+    f.stop().await;
+
+    for (prompt, answers) in [("t563-final-cut", vec!["Final answer"]), ("t563-final-unbound", vec![])] {
+        let f = Fixture::new();
+        f.monitor(Some(prompt)).await;
+        f.delivered(prompt, "cloud_uncertain").await;
+        f.until("notice", Fixture::noticed).await;
+        let t = f.thread();
+        assert_eq!(t.status, "working", "{prompt}: no outcome was made up");
+        assert_eq!(t.cloud_monitor.unwrap().disconnect.unwrap().cause, Cause::MalformedStream, "{prompt}");
+        assert_eq!(f.answers(), answers, "{prompt}");
+        assert_eq!(f.launches(), 1, "{prompt}");
+        f.stop().await;
+    }
+}
+
+/// T563, the incident: a stream is lost, and the follow-up sent right after it exits with code 1.
+/// Each kind of quick exit keeps its own label, and none of them hides the first loss.
+#[tokio::test]
+async fn a_follow_up_that_exits_at_once_keeps_the_first_loss_and_says_how_far_it_got() {
+    for (prompt, phase, reason, told) in [
+        ("t563-code1-silent", Phase::NoOutput, Reason::None, "It gave no reason."),
+        ("t563-code1-unknown", Phase::NoOutput, Reason::Unrecognized, "It gave a reason that Council doesn't recognize."),
+        ("t563-code1-busy", Phase::NoOutput, Reason::Busy, "Codex also said that this task has an active turn"),
+        ("t563-code1-event", Phase::Receipt, Reason::Capacity, "This is stream loss 2 in a row."),
+    ] {
+        // `bound` starts the turn in the fake.
+        let phase = if reason == Reason::Capacity { Phase::TurnStarted } else { phase };
+        let f = Fixture::new();
+        f.monitor(Some("d498-lost-event")).await;
+        f.delivered("d498-lost-event", "cloud_uncertain").await;
+        f.until("first loss", Fixture::noticed).await;
+        let first = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+        assert_eq!((first.cause, first.phase, first.earlier, &first.first), (Cause::StreamError, Some(Phase::TurnStarted), 0, &None));
+
+        f.acknowledge(&f.user_item("d498-lost-event"), "cloud_uncertain").await;
+        send(f.st.clone(), f.sink.clone(), &f.id, prompt, "Council").await.unwrap();
+        f.delivered(prompt, "cloud_uncertain").await;
+        f.until("second loss", |f| f.thread().cloud_monitor.is_some_and(|m|
+            m.disconnect.is_some_and(|d| d.noticed && d.turn != first.turn))).await;
+        let d = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+        assert_eq!((d.cause, d.exit_code, d.phase, d.reason), (Cause::LauncherExit, Some(1), Some(phase), Some(reason)), "{prompt}");
+        assert!(d.elapsed_ms.is_some_and(|ms| (0..10_000).contains(&ms)), "{prompt}");
+        if reason == Reason::Capacity {
+            // Its turn did start, so this is a new row of its own.
+            assert_eq!((d.earlier, &d.first), (0, &None), "{prompt}");
+            assert!(f.items().iter().any(|i| i.text.starts_with("Codex reported a usage or rate limit.")), "{prompt}");
+        } else {
+            assert_eq!((d.earlier, d.first.clone()), (1, Some(CloudFirstLoss { cause: Cause::StreamError, at: first.at, exit_code: None })), "{prompt}");
+            let text = f.notices()[1].text.clone();
+            assert!(text.contains(told) && text.contains("before Codex answered.") && text.contains(
+                "This is stream loss 2 in a row. The first was a separate one: Codex reported that its stream was lost."), "{prompt}: {text}");
+        }
+        assert_eq!(json!(f.thread())["cloud_monitor"]["disconnect"]["reason"], json!(reason), "{prompt}");
+        assert_eq!((f.launches(), f.notices().len()), (2, 2), "{prompt}: each message was sent once");
+
+        // Looking on after a restart sends nothing, keeps the record and says nothing new.
+        f.stop().await;
+        f.monitor(None).await;
+        f.until("restored", |f| f.thread().status == "working").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!((f.launches(), f.notices().len()), (2, 2), "{prompt}: watching is not sending");
+        assert_eq!(f.thread().cloud_monitor.unwrap().disconnect, Some(d), "{prompt}");
+        f.assert_redacted(prompt);
+        f.stop().await;
+    }
+}
+
+#[test]
+fn a_loss_is_traced_by_phase_time_and_reason_only_as_far_as_it_was_seen() {
+    let when = |at| When { at, last_progress: None };
+    let mut seen = Tracker::started(100);
+    seen.reach(Phase::Receipt, 200);
+    seen.reach(Phase::BeforeReceipt, 250); // never goes back
+    seen.reach(Phase::Progress, 300);
+    // The exit may be seen before the last output is read. That output still counts.
+    let exit = End { eof: true, exit: Some((false, Some(1), when(150))), at: 400, reason: Some(Reason::None), ..Default::default() };
+    let lost = seen.finish(exit);
+    assert_eq!((lost.cause, lost.phase, lost.elapsed_ms, lost.reason), (Cause::LauncherExit, Some(Phase::Progress), Some(50), Some(Reason::None)));
+    // A loss stated at 250 came before the progress.
+    let lost = seen.finish(End { stream_error: Some(when(250)), ..exit });
+    assert_eq!((lost.cause, lost.phase, lost.elapsed_ms), (Cause::StreamError, Some(Phase::Receipt), Some(150)));
+    // Nothing observed: nothing claimed.
+    let lost = Tracker::default().finish(End::default());
+    assert_eq!((lost.phase, lost.elapsed_ms, lost.reason), (None, None, None));
+
+    // The prompt coming back is not Codex saying that it is busy.
+    let busy = "note\nError: remote thread already has an active turn";
+    assert_eq!(Echo::new("go on").reason(busy), Reason::Busy);
+    assert_eq!(Echo::new("why: remote thread already has an active turn?").reason(busy), Reason::Unrecognized);
+    assert_eq!(Echo::new("go on").reason(" \n"), Reason::None);
+
+    // A row is counted from its first loss, only for one task, and ends with a confirmed turn.
+    let mut m = CloudMonitor::default();
+    for (n, turn) in ["a", "b", "c"].into_iter().enumerate() {
+        record(&mut m, Lost::new(Cause::EofWithoutTerminal, 10 * (n as i64 + 1), None), turn, None, Some("task-1"));
+    }
+    let d = m.disconnect.clone().unwrap();
+    assert_eq!((d.earlier, d.first.map(|f| f.at)), (2, Some(10)));
+    let mut other = m.clone();
+    record(&mut other, Lost::new(Cause::LauncherExit, 40, None), "d", None, Some("task-2"));
+    assert_eq!(other.disconnect.unwrap().first, None);
+    new_turn(&mut m, "d");
+    record(&mut m, Lost::new(Cause::LauncherExit, 40, None), "d", None, Some("task-1"));
+    assert_eq!(m.disconnect.unwrap().earlier, 0);
 }

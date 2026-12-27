@@ -5,6 +5,7 @@ case "$*" in
   "exec --help"|"exec resume --help") echo "--cloud --json"; exit 0;;
 esac
 msg=""; for a in "$@"; do msg="$a"; done
+echo started >> launches
 secret='token=fixture-secret /home/fixture/.codex/auth.json'
 bound() {
   printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.started"}'
@@ -220,6 +221,48 @@ case "$msg" in
     sleep 0.5
     echo "Error: app-server stream disconnected: $secret" >&2
     sleep 0.3
+    exit 1;;
+  t563-undecodable-*)
+    # T563: one line that is not text, then the outcome of the same bound turn.
+    bound
+    printf '\377%s\n' "$secret"
+    case "$msg" in
+      *-done) printf '%s\n' '{"type":"item.completed","item":{"id":"a1","type":"agent_message","text":"Kept answer"}}' '{"type":"turn.completed"}';;
+      *-failed) printf '%s\n' '{"type":"turn.failed","error":{"code":"unauthorized","message":"'"$secret"'"}}'; exit 1;;
+    esac
+    exit 0;;
+  t563-held-failed*)
+    # T563: a confirmed failure. The launcher exits, a child keeps both outputs open.
+    trap '' TERM
+    sleep 30 &
+    echo $! > descendant
+    bound
+    printf '%s\n' '{"type":"turn.failed","error":{"code":"unauthorized","message":"'"$secret"'"}}'
+    case "$msg" in *-transport) echo "transport error: $secret" >&2;; esac
+    exit 1;;
+  t563-final-*)
+    # T563: the launcher has exited. The final line comes later from its child, without a line break.
+    bound
+    (sleep 0.6; case "$msg" in
+      *-whole) printf '%s\n%s' '{"type":"item.completed","item":{"id":"a1","type":"agent_message","text":"Final answer"}}' '{"type":"turn.completed"}';;
+      *-cut) printf '%s\n%s' '{"type":"item.completed","item":{"id":"a1","type":"agent_message","text":"Final answer"}}' '{"type":"turn.compl';;
+      *-unbound) printf '%s' '{"type":"turn.completed","thread_id":"cloud-thread-1"';;
+    esac) &
+    exit 1;;
+  t563-code1-silent)
+    # T563: a follow-up whose launcher gives up at once.
+    exit 1;;
+  t563-code1-unknown)
+    echo "something private: $secret" >&2
+    exit 1;;
+  t563-code1-busy)
+    # The rejection is there, but not alone, so it proves nothing about the prompt.
+    printf '%s\n' "note: $secret" "Error: remote thread already has an active turn" >&2
+    exit 1;;
+  t563-code1-event)
+    # In JSON mode the reason comes as an event.
+    bound
+    printf '%s\n' '{"type":"error","message":"Usage limit reached. '"$secret"'"}'
     exit 1;;
   d498-hold)
     bound; progress

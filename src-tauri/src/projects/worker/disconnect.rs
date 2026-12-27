@@ -5,7 +5,7 @@
 //! network or at what the task did afterwards. A user stop, a provider
 //! failure and a busy rejection have their own outcomes and record nothing.
 
-use crate::store::{CloudDisconnect, CloudDisconnectCause as Cause, CloudMonitor};
+use crate::store::{CloudDisconnect, CloudDisconnectCause as Cause, CloudFirstLoss, CloudMonitor, CloudPhase as Phase, CloudReason as Reason};
 
 /// One lost stream, as handed from the reader to the monitor.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,11 +19,15 @@ pub(super) struct Lost {
     /// A fixed description of the launcher's own diagnostic, if it matched one.
     /// Shown once, in a launch error or beside the notice. Never stored on the monitor.
     pub said: Option<&'static str>,
+    pub phase: Option<Phase>,
+    /// From the start of the launcher to `at`.
+    pub elapsed_ms: Option<i64>,
+    pub reason: Option<Reason>,
 }
 
 impl Lost {
     pub(super) fn new(cause: Cause, at: i64, last_progress: Option<i64>) -> Self {
-        Self { cause, exit_code: None, at, last_progress, said: None }
+        Self { cause, exit_code: None, at, last_progress, said: None, phase: None, elapsed_ms: None, reason: None }
     }
 }
 
@@ -147,6 +151,26 @@ impl Echo {
             // One word can be cut at both ends: `reconnecting` out of `isReconnectingNow`.
             prompt == word || (last == 0 && prompt.contains(word)) || (i == 0 && prompt.ends_with(word)) || (i == last && prompt.starts_with(word))
         }))
+    }
+
+    /// The kind of reason the launcher gave in this text. Only a label for the
+    /// record: it decides neither the cause nor whether anything is sent again.
+    pub(super) fn reason(&self, text: &str) -> Reason {
+        if text.trim().is_empty() { return Reason::None; }
+        let read = self.diagnostic(text);
+        let busy = "remote thread already has an active turn";
+        if read.sign_in {
+            Reason::SignIn
+        } else if read.capacity {
+            Reason::Capacity
+        } else if read.stream_error() {
+            Reason::StreamLost
+        } else if crate::backends::codex::rejected_busy(text)
+            && !self.repeats(&Statement { kind: Kind::Stream, words: busy, limit: None, whole: true }) {
+            Reason::Busy
+        } else {
+            Reason::Unrecognized
+        }
     }
 
     /// Read what the launcher printed. Lines are taken in order while each
@@ -301,6 +325,8 @@ pub(super) struct End {
     pub unrecorded: bool,
     /// See [Diagnostic::said].
     pub said: Option<&'static str>,
+    /// See [Echo::reason]. None when the diagnostic wasn't read to its end.
+    pub reason: Option<Reason>,
     /// When reading stopped, and the provider progress known then.
     pub at: i64,
     pub last_progress: Option<i64>,
@@ -310,21 +336,55 @@ pub(super) struct End {
 /// whatever follows a broken stream is a consequence of it. Its time and the
 /// progress known then are taken with it, so later events cannot move them.
 #[derive(Debug, Default)]
-pub(super) struct Tracker(Option<(Cause, i64, Option<i64>)>);
+pub(super) struct Tracker {
+    first: Option<(Cause, i64, Option<i64>, Option<Phase>)>,
+    /// When the launcher was started.
+    since: Option<i64>,
+    /// How far the turn had got by when.
+    reached: Vec<(Phase, i64)>,
+}
 
 impl Tracker {
+    pub(super) fn started(at: i64) -> Self {
+        Self { first: None, since: Some(at), reached: vec![(Phase::NoOutput, at)] }
+    }
+
+    pub(super) fn reach(&mut self, phase: Phase, now: i64) {
+        if self.reached.last().is_none_or(|(last, _)| *last < phase) { self.reached.push((phase, now)); }
+    }
+
+    fn phase(&self) -> Option<Phase> {
+        self.reached.last().map(|(phase, _)| *phase)
+    }
+
     pub(super) fn note(&mut self, cause: Cause, now: i64, last_progress: Option<i64>) {
-        self.0.get_or_insert((cause, now, last_progress));
+        let phase = self.phase();
+        self.first.get_or_insert((cause, now, last_progress, phase));
     }
 
     /// Only for a stream that ended without a usable terminal event.
     pub(super) fn finish(&self, end: End) -> Lost {
+        let mut lost = self.cause(end);
+        lost.reason = end.reason;
+        lost.elapsed_ms = self.since.map(|since| (lost.at - since).max(0));
+        lost.phase = match (self.first, end.stream_error) {
+            // As far as the turn was when that sign was seen.
+            (Some((cause, at, _, phase)), _) if (cause, at) == (lost.cause, lost.at) => phase,
+            (_, Some(when)) if lost.cause == Cause::StreamError =>
+                self.reached.iter().rev().find(|(_, at)| *at <= when.at).map(|(phase, _)| *phase),
+            // The exit can be seen before the last output is read. All of it came from this turn.
+            _ => self.phase(),
+        };
+        lost
+    }
+
+    fn cause(&self, end: End) -> Lost {
         let lost = |cause, when: When| Lost { said: end.said, ..Lost::new(cause, when.at, when.last_progress) };
         let stopped = When { at: end.at, last_progress: end.last_progress };
         // Trouble in the output and a loss stated in the diagnostic come on
         // two channels. Whichever was seen first is the cause.
         let stated = end.stream_error.map(|when| (Cause::StreamError, when));
-        let output = self.0.map(|(cause, at, last_progress)| (cause, When { at, last_progress }));
+        let output = self.first.map(|(cause, at, last_progress, _)| (cause, When { at, last_progress }));
         match (output, stated) {
             (Some((cause, when)), Some((_, stated))) if when.at <= stated.at => lost(cause, when),
             (Some((cause, when)), None) => lost(cause, when),
@@ -349,8 +409,17 @@ pub(super) fn record(monitor: &mut CloudMonitor, lost: Lost, turn: &str, item: O
         if let Some(task) = task { bind_task(monitor, turn, task); }
         return;
     }
-    monitor.disconnect = Some(CloudDisconnect::new(lost.cause, lost.at, Some(turn), item, task,
-        lost.last_progress, lost.exit_code));
+    let mut record = CloudDisconnect::new(lost.cause, lost.at, Some(turn), item, task, lost.last_progress, lost.exit_code);
+    record.phase = lost.phase;
+    record.elapsed_ms = lost.elapsed_ms;
+    record.reason = lost.reason;
+    // No confirmed turn ended the earlier record, so this loss follows it. Both are
+    // what Council saw. That one came after the other doesn't make it the reason.
+    if let Some(before) = monitor.disconnect.take().filter(|d| d.task.is_none() || task.is_none() || d.task.as_deref() == task) {
+        record.earlier = before.earlier.saturating_add(1);
+        record.first = Some(before.first.unwrap_or(CloudFirstLoss { cause: before.cause, at: before.at, exit_code: before.exit_code }));
+    }
+    monitor.disconnect = Some(record);
 }
 
 /// A stream can be lost before its receipt and still deliver the receipt
@@ -400,10 +469,47 @@ pub(super) fn no_task_id(lost: Lost) -> String {
     format!("No cloud task ID received{why}. Verify the task in Codex before creating another worker.")
 }
 
+/// When and how early the launcher failed, in fixed words and numbers.
+fn timing(d: &CloudDisconnect) -> String {
+    let after = d.elapsed_ms.map(|ms| {
+        let sending = if d.item.is_some() { "to send a follow-up" } else { "with the brief" };
+        let age = match ms { 0..1000 => "less than a second".into(), 1000..120_000 => format!("{} s", ms / 1000), _ => format!("{} min", ms / 60_000) };
+        format!("{age} after Council started it {sending}")
+    });
+    let phase = d.phase.and_then(|phase| Some(match phase {
+        Phase::NoOutput => "before Codex answered",
+        Phase::BeforeReceipt => "before Codex named the task",
+        Phase::Receipt => "before the turn was seen to start",
+        Phase::TurnStarted => "before the turn showed progress",
+        Phase::Progress => "after the turn had shown progress",
+        Phase::Unknown => return None,
+    }));
+    let parts: Vec<String> = after.into_iter().chain(phase.map(Into::into)).collect();
+    if parts.is_empty() { String::new() } else { format!(", {}", parts.join(", ")) }
+}
+
+/// What else is known about the loss, in whole sentences.
+fn details(d: &CloudDisconnect) -> String {
+    let mut out = String::new();
+    // A limit, a sign-in problem and a lost stream are told elsewhere.
+    match d.reason {
+        Some(Reason::Busy) => out += " Codex also said that this task has an active turn, but not clearly enough to send again. Check the task in Codex first.",
+        Some(Reason::Unrecognized) if d.cause == Cause::LauncherExit => out += " It gave a reason that Council doesn't recognize.",
+        Some(Reason::None) if d.cause == Cause::LauncherExit => out += " It gave no reason.",
+        _ => {}
+    }
+    if let Some(first) = &d.first {
+        let why = phrase(first.cause, first.exit_code).unwrap_or_else(|| "the reason is not known".into());
+        out += &format!(" This is stream loss {} in a row. The first was a separate one: {why}.", d.earlier.saturating_add(1));
+    }
+    out
+}
+
 /// The disconnect notice.
 pub(super) fn notice(disconnect: Option<&CloudDisconnect>) -> String {
     let why = disconnect.and_then(|d| phrase(d.cause, d.exit_code)).map(|p| format!(": {p}")).unwrap_or_default();
-    format!("No live cloud stream{why}. Task status unknown. Council cannot passively reconnect or replay missed messages and logs. It goes by what the task pushes. Sending a message starts a follow-up turn.")
+    let (timing, details) = disconnect.map(|d| (timing(d), details(d))).unwrap_or_default();
+    format!("No live cloud stream{why}{timing}.{details} Task status unknown. Council cannot passively reconnect or replay missed messages and logs. It goes by what the task pushes. Sending a message starts a follow-up turn.")
 }
 
 #[cfg(test)]
