@@ -412,7 +412,21 @@ struct Ctx {
     /// This process ended a turn normally.
     finished_turn: bool,
     starts_pending: std::collections::HashSet<u64>,
+    profile: SavedProfile,
     spec: LaunchSpec,
+}
+
+/// Which permission profile Codex has saved with this chat (see `codex::resting_profile`).
+#[derive(Default)]
+struct SavedProfile {
+    /// The chat rests on the built-in profile, so the next turn must ask for Council's.
+    resting: bool,
+    /// Codex goes on by itself while a goal is active, with the saved profile: it must stay Council's.
+    goal: bool,
+    /// Whether this Codex can change the profile of a started chat, once known.
+    supported: Option<bool>,
+    /// Our `thread/settings/update` requests.
+    requests: std::collections::HashSet<u64>,
 }
 
 fn starts_stream_turn(old: &str, new: &str) -> bool {
@@ -485,6 +499,7 @@ impl Ctx {
             queued: vec![],
             codex_inputs: HashMap::new(),
             starts_pending: Default::default(),
+            profile: Default::default(),
             retired: false,
             finished_turn: false,
             turns_due: 0,
@@ -905,7 +920,7 @@ async fn local_events(
         if ctx.kind == BackendKind::Codex {
             ctx.rpc_next = 1;
             ctx.init_id = 1;
-            write_line(&mut stdin, &codex::rpc_request(1, "initialize", codex::initialize_params())).await?;
+            write_line(&mut stdin, &codex::rpc_request(1, "initialize", codex::session_initialize_params())).await?;
         }
 
         let mut lines = BufReader::new(stdout).lines();
@@ -1013,7 +1028,16 @@ async fn send(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), text: Prompt
                 ctx.codex_inputs.insert(ctx.rpc_next, text.text.clone());
                 ctx.turns_due += 1;
                 ctx.starts_pending.insert(ctx.rpc_next);
-                write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", codex::turn_start_params(t, &text)?)).await?;
+                let mut params = codex::turn_start_params(t, &text)?;
+                // An unanswered update may still leave the chat resting: Codex can refuse the message that
+                // asked for Council's profile, and this one mustn't run without it.
+                if std::mem::take(&mut ctx.profile.resting)
+                    || ctx.profile.supported == Some(true)
+                    || !ctx.profile.requests.is_empty()
+                {
+                    params["permissions"] = json!(codex::COUNCIL_PROFILE);
+                }
+                write_line(stdin, &codex::rpc_request(ctx.rpc_next, "turn/start", params)).await?;
             }
         },
     }
@@ -1117,6 +1141,22 @@ async fn interrupt(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin)) -> Resu
     Ok(())
 }
 
+/// Leave the chat with a profile other apps know, also while a turn runs: Council may be stopped, or the
+/// chat opened in ChatGPT, at any time.
+async fn rest_profile(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+    let rest = !ctx.profile.goal;
+    // A turn that is about to start brings Council's profile along; its `turn/started` leads back here.
+    if ctx.profile.supported == Some(false) || ctx.profile.resting == rest || !ctx.starts_pending.is_empty() {
+        return Ok(());
+    }
+    let Some(thread) = ctx.codex_thread.clone() else { return Ok(()) };
+    let profile = if rest { codex::resting_profile(&ctx.spec) } else { codex::COUNCIL_PROFILE };
+    ctx.rpc_next += 1;
+    ctx.profile.requests.insert(ctx.rpc_next);
+    ctx.profile.resting = rest;
+    write_line(stdin, &codex::rpc_request(ctx.rpc_next, "thread/settings/update", codex::profile_update_params(&thread, profile))).await
+}
+
 /// One JSON-RPC message from `codex app-server`.
 async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Value) -> Result<()> {
     events::observe(&ctx.st.store, &ctx.thread_id, ctx.generation, &v)?;
@@ -1126,6 +1166,16 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
         // A response to one of our requests.
         (None, true) => {
             let id = v["id"].as_u64().unwrap_or(0);
+            if ctx.profile.requests.remove(&id) {
+                if v.get("error").is_none() {
+                    ctx.profile.supported = Some(true);
+                } else if ctx.profile.supported.is_none() {
+                    // An older Codex. The chat works as before, but other apps can't open it.
+                    ctx.profile.supported = Some(false);
+                    ctx.profile.resting = false;
+                }
+                return Ok(());
+            }
             if let Some(input) = ctx.codex_inputs.remove(&id) {
                 // Accepted into a turn (start or steer). A rejected request leaves it unread,
                 // so it is retried once this process ends.
@@ -1176,6 +1226,7 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
                 for q in queued {
                     send(ctx, stdin, q).await?;
                 }
+                rest_profile(ctx, stdin).await?;
             } else if let Some(err) = v.get("error") {
                 // A rejected turn/start will never receive a TurnDone.
                 if is_start {
@@ -1187,6 +1238,9 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
                 ctx.add("error", "Codex", err["message"].as_str().unwrap_or("request failed"), None, None, None);
             } else if let Some(turn) = v["result"]["turn"]["id"].as_str() {
                 ctx.codex_turn = Some(turn.to_string());
+            }
+            if is_start {
+                rest_profile(ctx, stdin).await?; // `turn/started` may have come first
             }
         }
         (Some(m), _) => {
@@ -1204,6 +1258,16 @@ async fn codex_line(ctx: &mut Ctx, stdin: &mut (impl AsyncWrite + Unpin), v: Val
                 if !matches!(e, BackendEvent::Started { .. }) {
                     ctx.apply(e);
                 }
+            }
+            // Helpers that Codex starts have chats of their own.
+            let ours = v["params"]["threadId"].as_str().is_none_or(|t| ctx.codex_thread.as_deref() == Some(t));
+            if ours && matches!(m, "turn/started" | "turn/completed" | "thread/goal/updated" | "thread/goal/cleared") {
+                match m {
+                    "thread/goal/updated" => ctx.profile.goal = v["params"]["goal"]["status"] == "active",
+                    "thread/goal/cleared" => ctx.profile.goal = false,
+                    _ => {}
+                }
+                rest_profile(ctx, stdin).await?;
             }
         }
         _ => {}
@@ -1384,6 +1448,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         queued: vec![],
         codex_inputs: HashMap::new(),
         starts_pending: Default::default(),
+        profile: Default::default(),
         retired: false,
             finished_turn: false,
         turns_due: 0,
@@ -2486,6 +2551,86 @@ mod worker_tests {
         let t = st.store.thread(id).unwrap();
         assert_eq!(t.status, "idle");
         assert_eq!(t.session_id.as_deref(), Some("resume-me"));
+    }
+
+    /// ChatGPT refuses to open a chat that was saved with a profile only Council knows.
+    #[tokio::test]
+    async fn codex_chats_rest_on_a_built_in_profile() {
+        async fn line(ctx: &mut Ctx, v: Value) -> Vec<Value> {
+            let mut out = vec![];
+            codex_line(ctx, &mut out, v).await.unwrap();
+            sent(out)
+        }
+        async fn say(ctx: &mut Ctx) -> Value {
+            let mut out = vec![];
+            send(ctx, &mut out, "go".into()).await.unwrap();
+            sent(out).remove(0)
+        }
+        fn sent(out: Vec<u8>) -> Vec<Value> {
+            String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        }
+        let ok = |id: &Value| json!({"id": id, "result": {}});
+        let refused = |id: &Value| json!({"id": id, "error": {"message": "unknown method"}});
+        let started = |id: &Value| json!({"id": id, "result": {"turn": {"id": "t"}}});
+        let note = |m: &str| json!({"method": m, "params": {"threadId": "s", "turn": {"id": "t", "status": "completed", "items": []}}});
+        let goal = |status: &str| json!({"method": "thread/goal/updated", "params": {"threadId": "s", "goal": {"status": status}}});
+        let (state, thread, spec) = fixture();
+        let st = Arc::new(state);
+        let new = || {
+            let mut ctx = Ctx::local(&st, &st.sink(), &thread, &spec.account, &spec);
+            ctx.kind = BackendKind::Codex;
+            ctx.rpc_next = 2;
+            ctx.thread_req_id = 2;
+            ctx
+        };
+        let session = json!({"id": 2, "result": {"thread": {"id": "s"}}});
+
+        // From the start, and again during each turn, which itself runs with Council's profile.
+        let mut ctx = new();
+        let rest = line(&mut ctx, session.clone()).await;
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0]["method"], "thread/settings/update");
+        assert_eq!(rest[0]["params"], json!({"threadId": "s", "permissions": ":read-only"}));
+        assert!(line(&mut ctx, ok(&rest[0]["id"])).await.is_empty());
+        let turn = say(&mut ctx).await;
+        assert_eq!(turn["params"]["permissions"], "council");
+        // Codex may announce the turn before it answers the request. A helper's turn changes nothing.
+        assert!(line(&mut ctx, note("turn/started")).await.is_empty());
+        let rest = line(&mut ctx, started(&turn["id"])).await;
+        assert_eq!(rest[0]["params"]["permissions"], ":read-only");
+        line(&mut ctx, ok(&rest[0]["id"])).await;
+
+        // While a goal is active Codex starts turns itself, so the chat keeps Council's profile.
+        let back = line(&mut ctx, goal("active")).await;
+        assert_eq!(back[0]["params"]["permissions"], "council");
+        assert!(line(&mut ctx, note("turn/completed")).await.is_empty());
+        let mut helper = goal("complete");
+        helper["params"]["threadId"] = json!("another");
+        assert!(line(&mut ctx, helper).await.is_empty());
+        assert_eq!(line(&mut ctx, goal("complete")).await[0]["params"]["permissions"], ":read-only");
+
+        // Two messages before Codex answers anything: it may refuse the first, so the second asks too.
+        let mut ctx = new();
+        let rest = line(&mut ctx, session.clone()).await;
+        let (first, second) = (say(&mut ctx).await, say(&mut ctx).await);
+        for turn in [&first, &second] {
+            assert_eq!(turn["method"], "turn/start");
+            assert_eq!(turn["params"]["permissions"], "council");
+        }
+        line(&mut ctx, ok(&rest[0]["id"])).await;
+        assert!(line(&mut ctx, refused(&first["id"])).await.is_empty());
+        assert_eq!(line(&mut ctx, started(&second["id"])).await[0]["params"]["permissions"], ":read-only");
+
+        // An older Codex: no message to the user, no second try, and turns as before.
+        let mut ctx = new();
+        let rest = line(&mut ctx, session).await;
+        let before = st.store.items(&thread.id, None).unwrap().len();
+        assert!(line(&mut ctx, refused(&rest[0]["id"])).await.is_empty());
+        assert_eq!(st.store.items(&thread.id, None).unwrap().len(), before);
+        let turn = say(&mut ctx).await;
+        assert!(turn["params"].get("permissions").is_none());
+        assert!(line(&mut ctx, started(&turn["id"])).await.is_empty());
+        assert!(line(&mut ctx, note("turn/started")).await.is_empty());
     }
 
     fn fixture() -> (AppState, Thread, LaunchSpec) {
