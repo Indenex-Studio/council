@@ -309,7 +309,7 @@ async fn a_turned_down_commit_gets_no_help() {
     let t = worker(&x, &x.project.id, "https://github.com/org/demo/pull/7", "done");
     crate::projects::autopilot::turn_down(&x.st, &t.id, &format!("{:040}", 7), "review");
     for m in [0, 30, 130] { x.at(m).await; }
-    assert!(x.writes().is_empty(), "{:?}", x.writes());
+    assert_eq!(x.writes(), [off(7)], "only loses the label, once");
 }
 
 #[tokio::test]
@@ -318,10 +318,81 @@ async fn work_that_the_coordinator_holds_gets_no_help() {
     let t = worker(&x, &x.project.id, "https://github.com/org/demo/pull/7", "done");
     crate::projects::auto_publish::set_aside(&x.st, &t.id, "later").unwrap();
     for m in [0, 30, 130] { x.at(m).await; }
-    assert!(x.writes().is_empty(), "{:?}", x.writes());
+    assert!(x.writes().iter().all(|w| *w == off(7)), "{:?}", x.writes());
     crate::projects::auto_publish::release(&x.st, &t.id).unwrap();
-    x.at(140).await;
-    assert_eq!(x.writes(), [update(7)]);
+    let before = x.writes().len();
+    for m in [140, 260] { x.at(m).await; }
+    assert_eq!(x.writes()[before..], [update(7)]);
+}
+
+fn off(number: i64) -> String {
+    format!("DELETE repos/org/demo/issues/{number}/labels/cleared DELETE")
+}
+
+/// GitHub was away when the label had to come off.
+#[tokio::test]
+async fn held_work_loses_the_label_before_a_pass_for_another() {
+    let x = demo(vec![pr(7, "FAILURE"), pr(8, "SUCCESS")]);
+    let t = worker(&x, &x.project.id, "https://github.com/org/demo/pull/8", "done");
+    let head = format!("{:040}", 8);
+    crate::projects::autopilot::settle(&x.st, &t.id, &head);
+    crate::projects::auto_publish::set_aside(&x.st, &t.id, "the user said wait").unwrap();
+    x.at(0).await;
+    x.at(30).await;
+    assert_eq!(x.writes(), [off(8), off(8), PASS.into()]);
+    assert!(x.notes()[0].contains("on hold (the user said wait)"), "{:?}", x.notes());
+    assert!(!crate::projects::autopilot::cleared(&x.st, &t.id, &head), "nobody else took it off");
+}
+
+#[tokio::test]
+async fn a_turned_down_commit_loses_the_label_once_before_a_pass_for_another() {
+    let mut x = demo(vec![pr(7, "FAILURE"), pr(8, "SUCCESS")]);
+    let t = worker(&x, &x.project.id, "https://github.com/org/demo/pull/8", "done");
+    crate::projects::autopilot::turn_down(&x.st, &t.id, &format!("{:040}", 8), "review");
+    x.github["refuse"] = json!("HTTP 500");
+    x.at(0).await;
+    x.at(30).await;
+    assert_eq!(x.writes(), [off(8), off(8)], "no pass while it is on");
+    assert!(x.notes().is_empty());
+    x.github.as_object_mut().unwrap().remove("refuse");
+    x.at(35).await;
+    assert_eq!(x.writes()[2..], [off(8)]);
+    // `at` puts it back, as somebody who means it would.
+    x.at(60).await;
+    assert_eq!(x.writes()[3..], [PASS.to_owned()]);
+    assert!(x.notes().len() == 1 && x.notes()[0].contains("was turned down"), "{:?}", x.notes());
+}
+
+/// The same commit can be turned down for one worker and cleared for the one that took over.
+#[tokio::test]
+async fn a_commit_cleared_for_another_worker_keeps_the_label() {
+    let x = demo(vec![pr(8, "SUCCESS")]);
+    let head = format!("{:040}", 8);
+    let url = "https://github.com/org/demo/pull/8";
+    let old = worker(&x, &x.project.id, url, "done");
+    let new = worker(&x, &x.project.id, url, "done");
+    crate::projects::autopilot::turn_down(&x.st, &old.id, &head, "review");
+    crate::projects::autopilot::settle(&x.st, &new.id, &head);
+    for m in [0, 30] { x.at(m).await; }
+    assert!(!x.writes().contains(&off(8)), "{:?}", x.writes());
+}
+
+/// It stops every pass of the repository, so somebody has to hear of it.
+#[tokio::test]
+async fn a_label_that_doesnt_come_off_is_said_once_a_day() {
+    for refusal in ["Resource not accessible by integration (HTTP 403)", "HTTP 503"] {
+        let mut x = demo(vec![pr(7, "FAILURE"), pr(8, "SUCCESS")]);
+        let t = worker(&x, &x.project.id, "https://github.com/org/demo/pull/8", "done");
+        crate::projects::auto_publish::set_aside(&x.st, &t.id, "later").unwrap();
+        x.github["refuse"] = json!(refusal);
+        for m in [0, 30] { x.at(m).await; }
+        assert!(x.notes().is_empty(), "{refusal}: it may pass");
+        for m in (60..1440).step_by(60) { x.at(m).await; }
+        assert!(x.notes().len() == 1 && x.notes()[0].contains("can't take `cleared` off"), "{refusal}: {:?}", x.notes());
+        x.at(1500).await;
+        assert_eq!(x.notes().len(), 2, "{refusal}");
+        assert!(x.writes().iter().all(|w| *w == off(8)), "{:?}", x.writes());
+    }
 }
 
 /// The pass that another pull request needs would merge a player report's fix along with it.
@@ -332,19 +403,18 @@ async fn a_fix_that_waits_for_the_users_yes_loses_the_label_before_any_pass() {
     crate::projects::player_reports::all(&x.st, &x.project.id, "org/demo").unwrap();
     x.st.store.conn().execute("INSERT INTO player_reports(project_id,repo,number,title,state,thread_id,created_at) VALUES(?1,'org/demo',6,'F8: a','started',?2,1)", [&x.project.id, &t.id]).unwrap();
     x.st.store.conn().execute("UPDATE threads SET issue=6, created_by='coordinator' WHERE id=?1", [&t.id]).unwrap();
-    let off = || "DELETE repos/org/demo/issues/8/labels/cleared DELETE".to_owned();
     // While GitHub refuses to take the label off, nothing starts the robot.
     x.github["refuse"] = json!("HTTP 500");
     x.at(30).await;
-    assert_eq!(x.writes(), [off()]);
+    assert_eq!(x.writes(), [off(8)]);
     x.github.as_object_mut().unwrap().remove("refuse");
     x.at(40).await;
     x.at(60).await;
-    assert_eq!(x.writes(), [off(), off(), off(), PASS.into()], "only then the pass for the other one");
+    assert_eq!(x.writes(), [off(8), off(8), off(8), PASS.into()], "only then the pass for the other one");
     // Alone it gets neither a pass nor main, however often somebody puts the label back.
     x.github["prs"] = json!([pr(8, "FAILURE")]);
     for m in [100, 200, 400] { x.at(m).await; }
-    assert!(x.writes()[4..].iter().all(|w| *w == off()) && x.writes().len() == 7, "{:?}", x.writes());
+    assert!(x.writes()[4..].iter().all(|w| *w == off(8)) && x.writes().len() == 7, "{:?}", x.writes());
     // The user's yes, as `answered` stores it.
     x.st.store.conn().execute("INSERT INTO player_report_cards(thread_id,card,sha,ok_at) VALUES(?1,'card','a',1)", [&t.id]).unwrap();
     x.at(440).await;

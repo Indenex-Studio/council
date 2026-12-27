@@ -135,8 +135,9 @@ looks at each repository's cleared pull requests every five minutes and never me
   two in half an hour, and per pull request one in a day and two in two weeks. A worker that is still at work keeps its branch to itself.
 - Stuck again on the new commit, or a clash with main for two hours: the coordinator is told once and that commit
   is left alone until its checks run again. Checks that take over six hours are reported too. The table `merge_keeper` remembers this across restarts.
-- A fix for a player report that still waits for the user's yes loses `cleared` before any pass starts, since a
-  pass merges whatever has the label. If GitHub doesn't take it off, that repository gets no pass.
+- A pass merges whatever has the label. So work on hold, a commit that was turned down, and a fix for a player
+  report that still waits for the user's yes lose `cleared` first. While GitHub doesn't take it off, that repository gets no
+  pass and no update, and the coordinator is told once a day. Somebody who puts it back on a turned-down commit keeps it.
 - A robot whose pass hangs for an hour, that failed three times in a row or that can't be started is
   reported too.
 

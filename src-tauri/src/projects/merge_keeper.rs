@@ -10,10 +10,11 @@
 //!
 //! What the robot makes of a pull request stays its own decision. One on hold is left alone.
 use super::{auto_publish, autopilot, clear_sweep, coordinator, instructions, player_reports, AppState, Sink};
+use crate::github::clearance;
 use crate::github::publication::Destination;
 use crate::github::robot::{self, Checks, Pr};
 use crate::store::{now_ms, Project, Thread};
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use rusqlite::{params, OptionalExtension};
 use std::sync::Arc;
 
@@ -206,24 +207,37 @@ async fn keep(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, now: i64
     let base = robot::default_branch(st, repo).await?;
     let book = Book { st, repo, configured: destination.configured(), now };
     let mut waiting = vec![];
+    let mut stuck = false;
     for (number, url, head) in robot::cleared(st, repo, &base).await? {
-        // A pass merges whatever has the label, so a fix that waits for the user's yes loses it
-        // first. If that fails, there is no pass.
-        let mut waits = false;
-        for t in book.workers(number, &url)? {
-            if player_reports::ensure_may_merge(st, &t).is_err() {
-                player_reports::keep_uncleared(st, sink, &t, repo, &url).await?;
-                waits = true;
+        // A pass merges whatever has the label, so what must not merge loses it first.
+        let workers = book.workers(number, &url)?;
+        let owner = workers.last().and_then(|t| st.store.project(&t.project_id).ok());
+        let p = owner.as_ref().unwrap_or(p);
+        match unlabel(st, sink, p, &book, &workers, (number, &url, &head)).await {
+            Ok(taken) => {
+                book.drop(number, "", "label-fails")?;
+                if taken {
+                    continue;
+                }
             }
-        }
-        if waits {
-            continue;
+            Err(e) => {
+                stuck = true;
+                eprintln!("council: couldn't take `cleared` off {url}: {e:#}");
+                let since = book.at(number, "", "label-fails")?;
+                if since.is_none() {
+                    book.write(number, "", "label-fails")?;
+                }
+                // GitHub being away for a moment, or a commit pushed just now, is no news.
+                if since.is_some_and(|at| now - at >= HUNG) {
+                    tell_daily(st, sink, p, &book, &format!("label-on:{number}"), format!("{url} must not merge now, but Council can't take `cleared` off it ({e:#}). Until that label is off, Council doesn't start the merge robot of {repo} or help its other cleared pull requests, because the robot would merge this one too. Have the label taken off on GitHub.")).await?;
+                }
+            }
         }
         if book.at(number, &head, "reported")?.is_none() || due(st, &url, now, REPORTED) {
             waiting.push(url);
         }
     }
-    if waiting.is_empty() {
+    if stuck || waiting.is_empty() {
         return Ok(());
     }
     let robot = robot::find(st, repo).await?;
@@ -239,6 +253,47 @@ async fn keep(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str, now: i64
         Some(id) if pass => start(st, sink, p, &book, id, &base).await,
         _ => Ok(()),
     }
+}
+
+/// Take `cleared` off a pull request that Council knows must not merge: GitHub may have been away
+/// when that was to happen. True when it was such a one; an error means that the label may still be on.
+async fn unlabel(st: &Arc<AppState>, sink: &Sink, p: &Project, book: &Book<'_>, workers: &[Thread], (number, url, head): (i64, &str, &str)) -> Result<bool> {
+    // A fix for a player's report that waits for the user's yes.
+    let mut waits = false;
+    for t in workers {
+        if player_reports::ensure_may_merge(st, t).is_err() {
+            player_reports::keep_uncleared(st, sink, t, book.repo, url).await?;
+            waits = true;
+        }
+    }
+    if waits {
+        return Ok(true);
+    }
+    if let Some((t, why)) = workers.iter().find_map(|t| auto_publish::held(st, &t.id).map(|why| (t, why))) {
+        let now = clearance::look(st, book.repo, url).await?;
+        if now.open && now.labelled {
+            // Otherwise it would look as if somebody had taken Council's own label off.
+            for t in workers {
+                autopilot::unsettle(st, &t.id, &now.head);
+            }
+            clearance::remove(st, book.repo, url).await?;
+            tell(st, sink, p, format!("Took `cleared` off {url}: thread {} is on hold ({why}). If it should merge after all, call hold_pr with hold=false for that thread.", t.number)).await;
+        }
+        return Ok(true);
+    }
+    // Turned down for one worker, unless Council cleared this same commit for another.
+    let Some(t) = workers.iter().find(|t| autopilot::turned_down(st, &t.id, head)) else { return Ok(false) };
+    // Taken off once for each commit: whoever puts it back means it.
+    if workers.iter().any(|t| autopilot::cleared(st, &t.id, head)) || book.at(number, head, "unlabelled")?.is_some() {
+        return Ok(false);
+    }
+    if let Some(now) = clearance::remove_at(st, book.repo, url, head).await? {
+        ensure!(!now.open || !now.labelled, "it has just got a new commit");
+        return Ok(true);
+    }
+    let text = format!("Took `cleared` off {url}: its commit {head} was turned down after a review or by the user (thread {}). If somebody cleared it on purpose, they can put the label back, and Council leaves it on for this commit.", t.number);
+    tell_once(st, sink, p, book, (number, head, "unlabelled"), text).await?;
+    Ok(true)
 }
 
 /// See to one pull request. True when it needs a pass of the robot.
