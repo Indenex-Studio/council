@@ -1,0 +1,28 @@
+{
+  "about": "Synthetic sign-in status output for docs/account-provider-compatibility.md. Nothing here came from a real account. 'expect' is what Council should conclude: subscription, other_method, signed_out or unknown. 'wording' says where the shape comes from: documented, recorded (docs/cli-notes.md) or assumed.",
+  "claude": {
+    "subscription": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\",\"email\":\"first@example.com\",\"loginExpiresAt\":\"2030-01-01T00:00:00.000Z\"}\n", "stderr": "", "expect": "subscription", "wording": "recorded"},
+    "second_account": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"pro\",\"email\":\"second@example.com\",\"loginExpiresAt\":null}\n", "stderr": "", "expect": "subscription", "wording": "recorded"},
+    "warning_before_json": {"exit": 0, "stdout": "Synthetic warning line\n{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"team\",\"email\":\"first@example.com\"}\n", "stderr": "", "expect": "subscription", "wording": "recorded"},
+    "api_key": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"api_key\"}\n", "stderr": "", "expect": "other_method", "wording": "documented"},
+    "api_key_helper": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"api_key_helper\"}\n", "stderr": "", "expect": "other_method", "wording": "documented"},
+    "oauth_token": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"oauth_token\"}\n", "stderr": "", "expect": "other_method", "wording": "documented"},
+    "third_party": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"third_party\"}\n", "stderr": "", "expect": "other_method", "wording": "documented"},
+    "signed_out": {"exit": 1, "stdout": "{\"loggedIn\":false,\"authMethod\":\"none\"}\n", "stderr": "", "expect": "signed_out", "wording": "documented"},
+    "signed_out_exit_0": {"exit": 0, "stdout": "{\"loggedIn\":false,\"authMethod\":\"none\"}\n", "stderr": "", "expect": "signed_out", "wording": "recorded"},
+    "unknown_method": {"exit": 0, "stdout": "{\"loggedIn\":true,\"authMethod\":\"something_new\"}\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "method_missing": {"exit": 0, "stdout": "{\"loggedIn\":true}\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "not_json": {"exit": 0, "stdout": "You are logged in\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "crashed": {"exit": 1, "stdout": "", "stderr": "Synthetic failure\n", "expect": "unknown", "wording": "assumed"}
+  },
+  "codex": {
+    "subscription": {"exit": 0, "stdout": "Logged in using ChatGPT\n", "stderr": "", "expect": "subscription", "wording": "recorded"},
+    "subscription_on_stderr": {"exit": 0, "stdout": "", "stderr": "WARNING: synthetic\nLogged in using ChatGPT\n", "expect": "subscription", "wording": "assumed"},
+    "api_key": {"exit": 0, "stdout": "Logged in using an API key - EXAMPLE\n", "stderr": "", "expect": "other_method", "wording": "assumed"},
+    "access_token": {"exit": 0, "stdout": "Logged in using access token\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "signed_out": {"exit": 1, "stdout": "", "stderr": "Not logged in\n", "expect": "signed_out", "wording": "recorded"},
+    "folder_missing": {"exit": 1, "stdout": "", "stderr": "WARNING: synthetic\nError loading configuration: CODEX_HOME points to \"/example\"\n", "expect": "unknown", "wording": "recorded"},
+    "contradiction": {"exit": 1, "stdout": "Logged in using ChatGPT\n", "stderr": "", "expect": "unknown", "wording": "assumed"},
+    "silent": {"exit": 0, "stdout": "", "stderr": "", "expect": "unknown", "wording": "assumed"}
+  }
+}
