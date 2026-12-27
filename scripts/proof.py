@@ -382,15 +382,23 @@ def contents(path):
 
 
 def tree(folder, *skip):
-    """The marks of every file below a folder, and the links to folders in it, which are not followed. A folder that
-    can't be read is as closed to the checks."""
+    """The marks of every file below a folder, and the links in it to folders, which are not followed, and to files of
+    Node's packages. A folder that can't be read is as closed to the checks."""
     found, links = [], []
     for at, folders, files in os.walk(folder, onerror=lambda e: found.append((e.filename, "closed"))):
         folders[:] = sorted(f for f in folders if os.path.join(at, f) not in skip)
         found += [(os.path.join(at, f), marks(os.path.join(at, f))) for f in sorted(files) if os.path.join(at, f) not in skip]
         links += [os.path.join(at, f) for f in folders if os.path.islink(os.path.join(at, f))]
+        links += [link for f in files if os.path.islink(link := os.path.join(at, f)) and packages_of(link)]
         found += [(os.path.join(at, f), "folder") for f in folders]
     return found + [(link, os.readlink(link)) for link in links], links
+
+
+def packages_of(path):
+    """The outermost folder of Node packages that a file or folder really lies in, or None. What lies there can load
+    all that lies beside it."""
+    before, inside, _ = os.path.realpath(path).partition("/node_modules/")
+    return before + "/node_modules" if inside else None
 
 
 def named_paths(value):
@@ -461,10 +469,12 @@ def surroundings(environ):
                 files.append(path)
             elif os.path.isdir(path):
                 folders.append(path)
+        programs = (os.path.join(f, name) for f, marked in found for name, _ in marked)
+        folders += filter(None, (packages_of(path) for path in [*files, *(f for f, _ in found), *filter(os.path.islink, programs)]))
         # Links to folders are followed, too. Each folder is looked at once, so a circle of links ends.
         walked = []
         for folder in folders:
-            real = os.path.realpath(folder)
+            real = packages_of(folder) or os.path.realpath(folder)
             if real in busy or real.startswith(("/proc", "/sys", "/dev")):
                 return None
             if any(Path(real).is_relative_to(done) for done in walked):

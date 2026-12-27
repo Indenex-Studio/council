@@ -96,6 +96,7 @@ STEPS, COLUMNS, AFTER, HEARTBEAT = {"only": (only, "Only check")}, [["only"]], [
 missing = lambda: json.loads(os.environ.get("LACKS", "[]"))
 environment = lambda: "a stand-in"
 root_access = lambda: None if os.environ.get("NO_ROOT") else []
+surroundings = lambda environ: None  # all the tools' files, seconds each time, for a retry: see test_retry.py
 """
 
 

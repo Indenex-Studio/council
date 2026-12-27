@@ -101,8 +101,9 @@ It runs what failed, what belongs with it, and everything the fix can reach. It 
 - **The tools and settings are the same:** this script, every installed system package, the files under `/usr` and `/etc`,
   the folders of Rust, Node and Python with everybody's and the user's own packages, the unpacked crates, every program
   on the path, git's settings, the settings files above the checkout, and every environment variable with the files and
-  folders it names, also in a list and with spaces. Links in those folders are followed; one to a folder that is always
-  in use, such as the home folder, makes the retry run everything. A tool replaced by another of the same version, size
+  folders it names, also in a list and with spaces. Links in those folders are followed, and a link into a `node_modules`
+  folder counts for all of that folder. One to a folder that is always in use, such as the home folder, makes the retry
+  run everything. A tool replaced by another of the same version, size
   and date shows. Four variables that differ from shell to shell don't count (`HARMLESS` in the
   script). Values are only kept as part of one hash. A session that was started again has other variables, so its first
   retry runs everything.
@@ -136,12 +137,12 @@ What that saves, measured in one Claude cloud container in December 2026 with ev
 
 | Run | Time | Taken from earlier passes |
 |---|---|---|
-| Whole proof | 613 s | nothing |
-| `--retry` after a change in `src/` | 374 s | Orchestration without the desktop |
-| `--retry` after a change in `src-tauri/src/` | 580 s | Front-end tests, front-end types |
-| `--retry` on a commit that passed | 12 s | all 8 |
+| Whole proof | 564 s | nothing |
+| `--retry` after a change in `src/` | 365 s | Orchestration without the desktop |
+| `--retry` after a change in `src-tauri/src/` | 567 s | Front-end tests, front-end types |
+| `--retry` on a commit that passed | 13 s | all 8 |
 
-So a retry is worth it after a front-end fix, and hardly after a Rust fix. In a new container there is nothing to
+So a retry is worth it after a front-end fix, and saves nothing after a Rust fix. In a new container there is nothing to
 take, and it takes as long as the whole proof.
 
 Three things always run every check:

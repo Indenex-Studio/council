@@ -76,7 +76,7 @@ planted = set()
 def made_files(name):
     # What `then <path>` asks for is written once the check that says it is over: after a look at what it made.
     found = really_made(name)
-    for check in ("build", "tools"):
+    for check in ("build", "offline"):
         say = (ROOT.parent / "told" / check).read_text() if told(check) else ""
         if say.startswith("then ") and (OUT / f"{check}.log").exists() and check not in planted:
             planted.add(check)
@@ -111,6 +111,9 @@ class Repo(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.home, self.root = Path(folder.name), Path(folder.name) / "repo"
         source = Path(proof.__file__).read_text().replace('\nif __name__ ==', STAND_IN + '\nif __name__ ==')
+        # These checkouts lie below /tmp, where a file of any other program can look like a setting.
+        self.assertIn("for folder in ROOT.parents:", source)
+        source = source.replace("for folder in ROOT.parents:", "for folder in ROOT.parents[:1]:")
         files = {".gitignore": "target/\nnode_modules/\ndist/\nsrc-tauri/gen/\n", "scripts/proof.py": source, "package.json": '{"version": "1.0.0"}\n',
                  "src-tauri/tauri.conf.json": '{"version": "1.0.0"}\n', "src-tauri/Cargo.toml": '[package]\nname = "x"\nversion = "1.0.0"\n',
                  "src-tauri/src/lib.rs": "", "src-tauri/tests/integration.rs": "", "src/main.ts": "", "docs/a.md": "Words enough for git to know this file again after a move.\n" * 3}
@@ -121,8 +124,10 @@ class Repo(unittest.TestCase):
         for tool in ("npm", "rustc", "cargo", "node", "cc", "pkg-config", "dpkg-query"):
             (self.bin / tool).write_text(TOOL)
             (self.bin / tool).chmod(0o755)
+        # Nothing else of this machine's path: every program on it, and its Node packages, would be looked at in every run.
+        (self.bin / "git").symlink_to(shutil.which("git"))
         outside = {k: v for k, v in os.environ.items() if k in ("LANG", "LC_ALL", "TMPDIR")}
-        self.env = {**outside, "HOME": folder.name, "PATH": f"{self.bin}:{os.environ['PATH']}", "COUNCIL_PROOF_CLOUD": "1",
+        self.env = {**outside, "HOME": folder.name, "PATH": str(self.bin), "COUNCIL_PROOF_CLOUD": "1",
                     "CLAUDE_CODE_REMOTE_SESSION_ID": "the author's session", "CLAUDE_CODE_CONTAINER_ID": "the author's container"}
         self.git("init", "-q")
         self.base = self.commit("main")
@@ -843,6 +848,17 @@ class NoReuse(Repo):
             path.write_text("two")
             self.assertEqual(self.retry(NODE_PATH=str(modules))[0], ALL, path)
             self.assertEqual(self.retry(NODE_PATH=str(modules))[0], [], path)
+        # A package can load the ones that lie beside it, whether a link leads to its folder or to one of its files.
+        for n, link in enumerate((modules / "linked", self.bin / "linked", modules / "part.js")):
+            beside = self.home / f"other-tools-{n}/node_modules"
+            (beside / "one").mkdir(parents=True)
+            (beside / "one/main.js").write_text("one")
+            link.symlink_to(beside / ("one" if n == 0 else "one/main.js"))
+            self.assertEqual(self.retry(NODE_PATH=str(modules))[0], ALL, link)
+            (beside / "two").mkdir()
+            (beside / "two/index.js").write_text("one")
+            self.assertEqual(self.retry(NODE_PATH=str(modules))[0], ALL, link)
+            self.assertEqual(self.retry(NODE_PATH=str(modules))[0], [], link)
         # One that leads to a folder that everything uses can't be looked at whole.
         (deeper / "home").symlink_to(self.home)
         for _ in range(2):
@@ -971,8 +987,8 @@ class NoReuse(Repo):
         self.assertIn("the checkout or the tools changed while it last ran", said)
 
     def test_cargos_files_changed_between_two_checks_are_not_taken_for_theirs(self):
-        # While the build works, nothing can tell its files from others. After it, and before Rust starts, all can.
-        for path, says in (("debug/x", {"build": "then debug/x"}), ("core/x.rs", {"tools": "then core/x.rs"})):
+        # While a check works, nothing can tell its files from others. Once it is over, and before the next one, all can.
+        for path, says in (("debug/x", {"build": "then debug/x"}), ("core/x.rs", {"offline": "then core/x.rs"})):
             self.passed()
             self.tell(**says)
             self.passed()
@@ -1319,8 +1335,11 @@ class Telling(unittest.TestCase):
             self.assertIsNone(proof.tool_folders(os.environ))
 
     def test_surroundings_take_in_files_that_settings_name_and_that_lie_above(self):
+        class Near(type(Path())):
+            """Has only its own folder above it: in /tmp, a file of any other program can look like a setting."""
+            parents = property(lambda self: (self.parent,))
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder) / "above/repo"
+            root = Near(folder) / "above/repo"
             root.mkdir(parents=True)
             subprocess.run(["git", "init", "-q", str(root)], check=True)
             named, tools = Path(folder) / "named", Path(folder) / "tools"
@@ -1328,7 +1347,7 @@ class Telling(unittest.TestCase):
             tools.mkdir()
 
             def around():
-                with mock.patch.multiple(proof, ROOT=root, SYSTEM=()):
+                with mock.patch.multiple(proof, ROOT=root, tool_folders=lambda environ: []):
                     return proof.surroundings({**{k: v for k, v in os.environ.items() if k in ("PATH", "HOME")}, "SOME_SETTINGS": str(named), "NODE_PATH": str(tools)})
             seen = [around()]
             self.assertIsNotNone(seen[0])
