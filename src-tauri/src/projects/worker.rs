@@ -2153,7 +2153,18 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             }
                         }
                     }
-                    if done || failure.is_some() { continue; }
+                    if failure.is_some() {
+                        // Later outcomes don't replace a failure. Word of a lost stream contradicts it.
+                        let message = v["error"]["message"].as_str().or(v["message"].as_str())
+                            .or(v["item"]["message"].as_str().filter(|_| v["item"]["type"] == "error")).unwrap_or_default();
+                        if stream_error(message) {
+                            let verified = echo.diagnostic(message).stream_error();
+                            seen.note(if verified { Cause::StreamError } else { Cause::AmbiguousStream }, now_ms(), monitor.last_activity);
+                            outcome_unknown = true;
+                        }
+                        continue;
+                    }
+                    if done { continue; }
                     if kind == "error" || kind == "turn.failed" {
                         let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or_default();
                         // The first reason it gave that Council recognizes, or else that it gave one.
@@ -2174,8 +2185,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             // A loss the launcher already stated in its diagnostic came first, and keeps its time.
                             let stated = said.lock().ok().and_then(|said| said.stream_error(&echo, false));
                             detached(ctx, monitor, Some(seen.finish(disconnect::End { stream_error: stated, ..Default::default() })), item)?;
-                        } else if rejected_busy(message) && message.trim().lines().count() == 1 {
+                        } else if echo.rejection(message) {
                             busy = true;
+                        } else if rejected_busy(message) && message.trim().lines().count() == 1 {
+                            // It may be the prompt coming back, so it neither rejects nor fails the turn.
+                            seen.note(Cause::AmbiguousStream, now_ms(), monitor.last_activity);
+                            outcome_unknown = true;
                         } else if stream.matched && kind == "turn.failed" && !busy {
                             // An unknown cause is still terminal. A retryable hint
                             // never authorizes resending a possibly accepted prompt.
@@ -2365,7 +2380,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         return Ok(Some(CloudTurn::Refused(diagnostic.refusal())));
     }
     let explicit_rejection = if err.trim().is_empty() { busy } else {
-        err.trim().lines().count() == 1 && rejected_busy(&err)
+        echo.rejection(&err)
     };
     if resume && !stream.started && !failed && !retry_unsafe && !outcome_unknown && explicit_rejection {
         return Ok(Some(CloudTurn::Busy));

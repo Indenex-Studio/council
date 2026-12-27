@@ -1558,3 +1558,53 @@ fn a_loss_is_traced_by_phase_time_and_reason_only_as_far_as_it_was_seen() {
     record(&mut m, Lost::new(Cause::LauncherExit, 40, None), "d", None, Some("task-1"));
     assert_eq!(m.disconnect.unwrap().earlier, 0);
 }
+
+/// T563 review: a launcher that prints the prompt back has rejected nothing. Sending again on such a
+/// line could start the turn twice, so the message stays uncertain and is sent once.
+#[tokio::test]
+async fn a_busy_sentence_from_the_prompt_never_sends_again() {
+    for channel in ["stderr", "event", "failed", "both"] {
+        let prompt = format!("t563-echo-{channel} find out why it said:\nremote thread already has an active turn");
+        let f = Fixture::new();
+        f.monitor(Some(&prompt)).await;
+        f.until("settled", |f| f.items().iter().any(|i| i.kind == "user" && i.text == prompt
+            && !matches!(i.status.as_deref(), Some("cloud_queued" | "cloud_sending")))).await;
+        // Longer than every busy retry would take.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(f.user_item(&prompt).status.as_deref(), Some("cloud_uncertain"), "{channel}");
+        assert_eq!(f.launches(), 1, "{channel}");
+        let t = f.thread();
+        let m = t.cloud_monitor.unwrap();
+        assert_eq!((t.status.as_str(), m.last_busy), ("working", None), "{channel}");
+        assert_eq!(m.disconnect.unwrap().reason, Some(Reason::Unrecognized), "{channel}");
+        f.stop().await;
+    }
+}
+
+/// T563 review: word of a lost stream right after a failure contradicts it, as it does before one.
+#[tokio::test]
+async fn a_transport_error_right_after_a_failure_leaves_it_uncertain() {
+    for (prompt, cause) in [
+        ("t563-failed-then-error", Cause::StreamError),
+        ("t563-failed-then-failed", Cause::StreamError),
+        ("t563-failed-then-item", Cause::StreamError),
+    ] {
+        let f = Fixture::new();
+        f.monitor(Some(prompt)).await;
+        f.until("settled", |f| f.items().iter().any(|i| i.kind == "user" && i.text == prompt
+            && !matches!(i.status.as_deref(), Some("cloud_queued" | "cloud_sending")))).await;
+        assert_eq!(f.user_item(prompt).status.as_deref(), Some("cloud_uncertain"), "{prompt}");
+        f.until("notice", Fixture::noticed).await;
+        let t = f.thread();
+        assert_eq!((t.status.as_str(), t.cloud_monitor.unwrap().disconnect.unwrap().cause), ("working", cause), "{prompt}");
+        assert_eq!(f.launches(), 1, "{prompt}");
+        f.assert_redacted(prompt);
+        f.stop().await;
+    }
+    // An ordinary warning after it contradicts nothing.
+    let f = Fixture::new();
+    f.monitor(Some("t563-failed-then-warning")).await;
+    f.delivered("t563-failed-then-warning", "cloud_failed").await;
+    f.assert_redacted("warning");
+    f.stop().await;
+}

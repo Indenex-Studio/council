@@ -5,6 +5,7 @@
 //! network or at what the task did afterwards. A user stop, a provider
 //! failure and a busy rejection have their own outcomes and record nothing.
 
+use crate::backends::codex::rejected_busy;
 use crate::store::{CloudDisconnect, CloudDisconnectCause as Cause, CloudFirstLoss, CloudMonitor, CloudPhase as Phase, CloudReason as Reason};
 
 /// One lost stream, as handed from the reader to the monitor.
@@ -153,20 +154,30 @@ impl Echo {
         }))
     }
 
+    /// One of its lines is Codex's busy sentence, and the prompt doesn't hold that sentence.
+    fn busy(&self, text: &str) -> bool {
+        let words = "remote thread already has an active turn";
+        rejected_busy(text) && !self.repeats(&Statement { kind: Kind::Stream, words, limit: None, whole: true })
+    }
+
+    /// Codex verifiably refused the message as busy: the sentence is all there is, and it can't be
+    /// the prompt coming back. Only this shows that sending again can't start a second turn.
+    pub(super) fn rejection(&self, text: &str) -> bool {
+        text.trim().lines().count() == 1 && self.busy(text)
+    }
+
     /// The kind of reason the launcher gave in this text. Only a label for the
     /// record: it decides neither the cause nor whether anything is sent again.
     pub(super) fn reason(&self, text: &str) -> Reason {
         if text.trim().is_empty() { return Reason::None; }
         let read = self.diagnostic(text);
-        let busy = "remote thread already has an active turn";
         if read.sign_in {
             Reason::SignIn
         } else if read.capacity {
             Reason::Capacity
         } else if read.stream_error() {
             Reason::StreamLost
-        } else if crate::backends::codex::rejected_busy(text)
-            && !self.repeats(&Statement { kind: Kind::Stream, words: busy, limit: None, whole: true }) {
+        } else if self.busy(text) {
             Reason::Busy
         } else {
             Reason::Unrecognized

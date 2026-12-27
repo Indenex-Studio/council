@@ -249,6 +249,28 @@ case "$msg" in
       *-unbound) printf '%s' '{"type":"turn.completed","thread_id":"cloud-thread-1"';;
     esac) &
     exit 1;;
+  t563-echo-*)
+    # T563: the launcher fails and prints a line of the prompt back. That line reads as the busy sentence.
+    line="remote thread already has an active turn"
+    case "$msg" in *-event*|*-failed*|*-both*) printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}';; esac
+    case "$msg" in
+      *-event*|*-both*) printf '%s\n' '{"type":"error","message":"'"$line"'"}';;
+      *-failed*) printf '%s\n' '{"type":"turn.failed","error":{"message":"'"$line"'"}}';;
+    esac
+    case "$msg" in *-stderr*|*-both*) echo "Error: $line" >&2;; esac
+    exit 1;;
+  t563-failed-then-*)
+    # T563: a failure, and just after it word that the stream itself was lost.
+    bound
+    printf '%s\n' '{"type":"turn.failed","error":{"code":"unauthorized","message":"'"$secret"'"}}'
+    sleep 0.05
+    case "$msg" in
+      *-error) printf '%s\n' '{"type":"error","message":"stream disconnected: '"$secret"'"}';;
+      *-failed) printf '%s\n' '{"type":"turn.failed","error":{"message":"transport error: '"$secret"'"}}';;
+      *-item) printf '%s\n' '{"type":"item.completed","item":{"id":"w1","type":"error","message":"Reconnecting: '"$secret"'"}}';;
+      *-warning) printf '%s\n' '{"type":"item.completed","item":{"id":"w1","type":"error","message":"Deprecated: '"$secret"'"}}';;
+    esac
+    exit 1;;
   t563-code1-silent)
     # T563: a follow-up whose launcher gives up at once.
     exit 1;;
