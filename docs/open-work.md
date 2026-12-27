@@ -23,8 +23,8 @@ The proof uses stand-ins for GitHub, Claude and Codex. Check the first real case
   machine. Next: with the latest `main` in the environment's setup chat, run `--setup` and `--check`, publish the
   environment once `--check` passes, and enter its ID in the project's settings ([steps](proof.md#containers-that-cant-run-it)).
   Unknown until then: whether a new task still has the image, and whether the internet setting reaches Docker Hub.
-- **Why Codex launchers exit with code 1.** Streams of cloud reviews drop and the cause is unknown. Council keeps nothing the
-  CLI printed, on purpose. It records when and in which of its own fixed categories a stream was lost, and replaces the review.
+- **Why Codex launchers exit with code 1.** Streams of cloud reviews drop and the cause is unknown. Council keeps nothing that
+  launcher printed, on purpose. It records when and in which of its own fixed categories a stream was lost, and replaces the review.
 - **A "passed" check on GitHub for cloud proofs.** Not started, and not decided. It needs a GitHub App with write access to
   checks and commit statuses, plus key storage, sign-in, posting and proof intake in Council. Local workers run as the user, so they
   must not reach the key. Each merge makes a commit that needs its own proof.

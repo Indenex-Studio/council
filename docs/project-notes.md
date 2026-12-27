@@ -68,7 +68,8 @@ repository is public, so account details, the owner's own data and anything abou
 ### Reviews that found the same mistake again
 
 - Lists of forbidden command options kept leaking (abbreviated long options, odd syntax). `routine::reader_only_reads`
-  allows exact forms instead. The same held for hiding secrets in the CLIs' error output: Council now keeps none of it.
+  allows exact forms instead. The same held for hiding secrets in the CLIs' error output: for Codex cloud launches Council
+  now keeps none of it. Failed local workers and Claude web launches still store a short excerpt.
 - A failed launch is only safe to repeat when `cloud_phase` proves that the provider was never asked.
 - A check on "the worker" has to be made again after every slow read: another turn may have started meanwhile (`same_turn`).
 
@@ -123,7 +124,7 @@ The steps are in [proof.md](proof.md#releases). What went wrong before:
 - A cloud session may not be able to push a tag or edit a release. The tag then has to come from the owner's computer, and the release page
   keeps its default line. Put the notes in the version pull request too.
 - `git tag -a` needs a name and email. Pass them for that one command instead of changing the settings.
-- Tag and build take about 6 minutes with a warm cache. Each merge to `main` also publishes the `edge` prerelease, built
+- Tag and build take about 6 to 10 minutes. Each merge to `main` also publishes the `edge` prerelease, built
   with lighter optimization. Installed copies are never offered it.
 
 ## What each version brought
