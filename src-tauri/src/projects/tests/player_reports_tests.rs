@@ -171,6 +171,42 @@ async fn a_report_closed_or_unreadable_meanwhile_starts_nothing_and_a_daily_limi
     stop_and_wait(&st, &all[0].id).await;
 }
 
+#[tokio::test]
+async fn a_launch_that_council_was_cut_off_from_counts_for_the_day() {
+    let (d, st, sink, p) = fixture().await;
+    setting(&st, &p, |r| r.per_day = 1).unwrap();
+    put(d.path(), &[issue(6, "F8: a", "x"), issue(7, "F8: b", "x")]);
+    pass(&st, &sink).await;
+    sort(&st, &p, json!({"number": 6, "verdict": "bug", "title": "Bug 6", "notes": "Do the thing"})).await.unwrap();
+    pass(&st, &sink).await;
+    let first = workers(&st, &p).remove(0);
+    wait_status(&st, &first.id, &["idle", "failed"]).await;
+    sort(&st, &p, json!({"number": 7, "verdict": "bug", "title": "Bug 7", "notes": "Do the thing"})).await.unwrap();
+    st.store.conn().execute("UPDATE player_reports SET state='starting' WHERE number=6", []).unwrap();
+    pass(&st, &sink).await;
+    assert_eq!(states(&st, &p), [(6, "started".into()), (7, "queued".into())]);
+    assert_eq!(workers(&st, &p).len(), 1);
+    stop_and_wait(&st, &first.id).await;
+}
+
+#[tokio::test]
+async fn a_hold_or_claim_added_after_a_failed_try_is_respected() {
+    let (d, st, sink, p) = fixture().await;
+    let (mut held, mut claimed) = (issue(6, "F8: a", "x"), issue(7, "F8: b", "x"));
+    put(d.path(), &[held.clone(), claimed.clone()]);
+    pass(&st, &sink).await;
+    for n in [6, 7] {
+        sort(&st, &p, json!({"number": n, "verdict": "bug", "title": format!("Bug {n}"), "notes": "Do the thing"})).await.unwrap();
+    }
+    st.store.conn().execute("UPDATE player_reports SET tries=1", []).unwrap();
+    held["labels"] = json!([{"name": "hold"}]);
+    claimed["labels"] = json!([{"name": "claimed"}]);
+    put(d.path(), &[held, claimed]);
+    pass(&st, &sink).await;
+    assert_eq!(states(&st, &p), [(6, "taken".into()), (7, "taken".into())]);
+    assert!(workers(&st, &p).is_empty());
+}
+
 /// The reviewed worker as one that fixes report #6.
 fn on_report(st: &AppState, t: &Thread) -> Project {
     let p = st.store.project(&t.project_id).unwrap();

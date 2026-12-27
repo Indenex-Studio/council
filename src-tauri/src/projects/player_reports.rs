@@ -350,19 +350,20 @@ fn worker_on(threads: &[Thread], issue: i64) -> Option<&Thread> {
 async fn start_ready(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str) -> Result<()> {
     let s = &p.worker_tools.player_reports;
     let Some(seat) = st.store.seat_thread(&p.id, "coordinator")? else { return Ok(()) };
+    // Cut off between asking for the worker and writing it down. Settled first, so that the limits below count it.
+    let threads = st.store.threads(Some(&p.id))?;
+    for r in all(st, &p.id, repo)?.iter().filter(|r| r.state == "starting") {
+        match worker_on(&threads, r.number) {
+            Some(t) => set_state(st, &p.id, repo, r.number, "started", Some(&t.id))?,
+            None => set_state(st, &p.id, repo, r.number, "queued", None)?,
+        }
+    }
     let mut tried = vec![];
     loop {
         let now = now_ms();
         let reports = all(st, &p.id, repo)?;
         let threads = st.store.threads(Some(&p.id))?;
-        // Cut off between asking for the worker and writing it down.
-        for r in reports.iter().filter(|r| r.state == "starting") {
-            match worker_on(&threads, r.number) {
-                Some(t) => set_state(st, &p.id, repo, r.number, "started", Some(&t.id))?,
-                None => set_state(st, &p.id, repo, r.number, "queued", None)?,
-            }
-        }
-        let at_work = reports.iter().filter(|r| matches!(r.state.as_str(), "started" | "starting"))
+        let at_work = reports.iter().filter(|r| r.state == "started")
             .filter_map(|r| worker_on(&threads, r.number)).filter(|t| busy(st, t, now)).count();
         let today = reports.iter().filter(|r| r.state == "started" && r.started_at.is_some_and(|at| now - at < 24 * HOUR_MS)).count();
         if at_work >= s.at_once as usize || today >= s.per_day as usize {
@@ -388,8 +389,8 @@ async fn start_ready(st: &Arc<AppState>, sink: &Sink, p: &Project, repo: &str) -
             set_state(st, &p.id, repo, r.number, "closed", None)?;
             continue;
         }
-        // After a failed try the claim may be Council's own.
-        if r.tries == 0 && taken(&issue.labels) {
+        // Also on a later try: Council claims an issue only once it has a worker, so this claim isn't its own.
+        if taken(&issue.labels) {
             set_state(st, &p.id, repo, r.number, "taken", None)?;
             continue;
         }
