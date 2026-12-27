@@ -199,11 +199,13 @@ pub(crate) fn silence(store: &Store, t: &Thread) -> Result<i64> {
 }
 
 /// Its branch shows hours of silence, but its check-ins weren't read since. It may well be at work,
-/// for example when Council was closed for a while.
+/// for example when Council was closed for a while. Council reads the check-ins only of workers it
+/// hands off by itself (`mind`), so for one whose check-ins it never read the branch alone decides.
 pub(crate) fn unheard(store: &Store, t: &Thread) -> Result<bool> {
     let last = last_event(store, t)?;
-    let silent = |at: Option<i64>| at.is_some_and(|at| at - last >= autopilot::CLAUDE_SILENT_MS);
-    Ok(silent(event_at(store, &t.id, "read")?) && !silent(event_at(store, &t.id, "heard")?))
+    let silent = |at: i64| at - last >= autopilot::CLAUDE_SILENT_MS;
+    let Some(heard) = event_at(store, &t.id, "heard")? else { return Ok(false) };
+    Ok(!silent(heard) && event_at(store, &t.id, "read")?.is_some_and(silent))
 }
 
 /// Council stopped waiting for this session, and nothing has happened with it since. It takes no

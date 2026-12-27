@@ -522,8 +522,6 @@ async fn a_claude_session_is_silent_only_after_its_branch_was_read() {
     autopilot::web_session_read(&st.store, &t.id, None).unwrap();
     assert!(!active());
     parallel(&st, &t, 1);
-    assert_eq!(hold().as_deref(), Some("parallel_limit"), "its check-ins weren't read yet");
-    autopilot::web_session_event(&st.store, &t.id, "heard").unwrap();
     assert_eq!(hold(), None, "it declared nothing and pushed nothing");
     dispatch::attach(&st.store, &t, &serde_json::json!({"files": ["docs"]})).unwrap();
     assert_eq!(hold().as_deref(), Some("file_conflict"));

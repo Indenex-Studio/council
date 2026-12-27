@@ -69,7 +69,7 @@ whose stream was lost, a launch that was never confirmed) gives up its slot and 
 - Nothing at all a day after its last sign, message or push.
 
 Each cloud worker writes only its own branch, so letting go too early costs a merge conflict, never
-work. A web session counts as silent only once its check-ins were read too, or after that day. A message to the worker makes it count as running again. Whether it finished stays open: its
+work. A web session whose check-ins Council reads counts as silent only once they were read too, or after that day. A message to the worker makes it count as running again. Whether it finished stays open: its
 review, its dependents and an unconfirmed launch's entry for the owner don't change.
 
 Coordinators are asked to give every writer its `files`. `spawn_worker` says so when they are missing,
