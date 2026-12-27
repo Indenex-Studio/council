@@ -83,22 +83,27 @@ It runs what failed, what belongs with it, and everything the fix can reach. It 
   once the check has failed, or was started again in a run that never finished.
 - **That run ended whole:** with its report in place, on the commit, the files and the tools it began with. The run
   is written down as finished only after its report, so one that was cut off at any point before that supplies nothing.
-- **Every run since is written down.** Each run is listed in `src-tauri/target/` and in the record. A run that is in
-  only one of them, or a line that can't be read, may have been a failure, so nothing from before it counts.
+- **Every run since is written down.** Each run is listed in `src-tauri/target/` and in the record, and names the run
+  before it. From a pass on, both must tell of the same runs in the same order. Whatever is missing, out of place or
+  unreadable may have been a failure, so nothing from before it counts.
 - **No file the check can read has changed since the commit it passed on.** Every path that differs between
   that commit and this one counts, with both ends of a move and what was deleted. That commit must still be
   in the checkout, and this one must be built on it. The comparison always starts from the commit the check really
   ran on, never from one where it was only left out.
 - **Nothing else in the checkout has changed either,** whatever git was told to ignore. Every file is compared by
-  its contents, so a file hidden by `.gitignore`, `.git/info/exclude`, `assume-unchanged` or `skip-worktree` counts. `dist`
-  and `src-tauri/gen` must be as the last run left them. Only the root's `node_modules`, which every run installs
-  anew, and `src-tauri/target`, which cargo keeps track of, are not looked at.
-- **The tools and settings are the same:** this script, Rust, Node, the compiler, every installed system package, every
-  program on the path, git's settings, the settings files above the checkout, and every environment variable with
-  the file it names. Four variables that differ from shell to shell don't count (`HARMLESS` in the script). Values are
-  only kept as part of one hash.
+  its contents, so a file hidden by `.gitignore`, `.git/info/exclude`, `assume-unchanged` or `skip-worktree` counts. `dist`,
+  `src-tauri/gen` and `src-tauri/target` must be as the last run left them, so after a build or `cargo test` by hand a retry
+  runs everything. Only the root's `node_modules`, which every run installs anew, is not looked at.
+- **The tools and settings are the same:** this script, every installed system package, the files under `/usr` and `/etc`,
+  Rust's and Node's own folders, the unpacked crates, every program on the path, git's settings, the settings files
+  above the checkout, and every environment variable with the files and folders it names. A tool replaced by another of
+  the same version, size and date shows. Four variables that differ from shell to shell don't count (`HARMLESS` in the
+  script). Values are only kept as part of one hash. A session that was started again has other variables, so its first
+  retry runs everything.
+- **All of that still holds at the end.** When anything a reused check relies on changed while the others ran, the
+  retry fails and says so.
 - **Its report, log and pictures from that run are all still there, unchanged.** They are copied to
-  `src-tauri/target/proof/reused/`.
+  `src-tauri/target/proof/reused/`, with a folder for each run they come from.
 
 When any of this is not certain, the check runs. Only two kinds of change are known to stay out of reach of
 some checks:
