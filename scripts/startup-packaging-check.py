@@ -18,7 +18,8 @@ import tempfile
 import time
 from pathlib import Path
 
-import proof
+sys.dont_write_bytecode = True  # a cache folder here would count as an uncommitted change
+import proof  # noqa: E402
 
 OFF = "const SCRIPTS: Option<Scripts> = None;"
 ON = """const SCRIPTS: Option<Scripts> = Some(Scripts {
