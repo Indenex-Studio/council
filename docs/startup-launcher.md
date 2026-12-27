@@ -34,7 +34,7 @@ always writes the same sentence to its own error output. The start-up lock is fr
 and the window has no time limit, since it waits for a person. So it must exit non-zero by itself when it
 can't draw.
 
-**Reasons** (`REASONS` in the launcher is the full list): 
+**Reasons** (`REASONS` in the launcher is the full list):
 `invalid_arguments` `not_on_host` `no_graphical_session` `launcher_stalled` `launcher_error` `state_unwritable`
 `podman_missing` `podman_unresponsive` `podman_error` `distrobox_missing`
 `container_missing` `container_paused` `container_removing` `container_transition_timeout`
@@ -55,3 +55,57 @@ Council needs no change. A start counts in two steps:
 
 If only the first is seen in time, the launcher says so in a notification and leaves Council alone. Anyone
 who changes `mcp::socket_path` or the `mcp`/`node` arguments in `main.rs` has to change the launcher too.
+
+## What a click does
+
+1. Takes a lock. A second click while one is under way ends with a notification. The system drops the lock
+   with the process, so it can't go stale.
+2. If Council already runs, in the box or not, leaves it alone and says so.
+3. Asks Podman for the box's state. It starts a stopped box with `podman start`, and waits for one that is
+   stopping, restarting or being removed. It never stops, removes, creates or unpauses one.
+4. Waits until the box is really ready. Two things have to hold:
+   - Distrobox finished its setup. The sign is its closing loop (`sleep 15` under the box's main process), or
+     for a box with its own init, `systemctl is-system-running`. Failing those, a box up for a minute with
+     `/etc/passwd.done` written since its start, or up for ten minutes. The box's log is never read.
+   - As this user, in the box: the user id matches, the app is executable, `ldd` finds its libraries, and the
+     Wayland socket is there (not required when `DISPLAY` is set).
+5. Looks once more that the box is the same running one, then runs `distrobox enter`, which passes on the
+   desktop's environment as before. Then the handshake above.
+
+| Limit | Seconds |
+|---|---|
+| From the click until the box is ready | 120 |
+| `podman start` / any other Podman question | 45 / 10, never past the limit above |
+| Until Council's process is there / answers | 30 / 45 |
+| The whole start, checked from another thread | about 4 minutes |
+
+Waiting between looks grows from 0.25 to 3 seconds. `podman start` runs again only after one failure, up to
+three times in all: "creating temporary passwd file" with `…/overlay/…/merged/etc/passwd: no such file or
+directory`. Every other failure ends the attempt, exit code 125 included. A `podman start` that ran out of time
+isn't repeated either, because it may still work. After that, only the user's Retry or a new click tries again.
+
+A launch that ran out of time is ended only while no Council process exists. Its process is noted in the lock
+file by pid, start time and boot, so if the launcher is killed, the next one waits for that launch instead of
+starting a second.
+
+## The log
+
+`$XDG_STATE_HOME/council/startup/` (or `~/.local/state/council/startup/`, or `$XDG_RUNTIME_DIR/council-startup/`
+when that can't be written), folder 0700, files 0600. One JSON-lines file per launch, 256 KiB at most, the
+newest ten are kept. A line holds the time, elapsed milliseconds, the step, and fixed words and numbers:
+state, health, attempt, exit code, reason. Text that a program printed never gets in, nor do names or paths.
+
+## What it can't do
+
+- It is tested against stand-ins only. No real Podman box, KDE session or journal was used, and neither the
+  overlay error nor the suppressed journal is proven to be the cause of what was seen on the computer.
+- A Distrobox that also waits for its log line when the box **already runs** (proposed upstream in
+  [#2307](https://github.com/89luca89/distrobox/pull/2307)) could wait forever again. The launcher then ends it
+  after 30 seconds and says so, but Retry won't help. Check the installed version before switching the menu entry.
+- When Council runs but never answers, the user gets a notification and the launcher touches nothing.
+- Something started past all limits (a frozen disk, say) can still come up later. A new click finds it, and
+  Council's own database lock keeps two from running on the same data.
+- A launcher frozen in the system itself keeps the lock, so further clicks only say that Council is opening.
+- The failure window has no time limit. If it hangs without showing, only the log tells.
+
+Tests: `python3 -B -m unittest test_council_launcher` in `scripts/proof_tests`, part of the proof's script tests.
