@@ -297,6 +297,71 @@ class Drift(unittest.TestCase):
         self.assertRegex(rc.fingerprint(base), r"\A[0-9a-f]{64}\Z")
 
 
+class ReviewRegressions(unittest.TestCase):
+    """The two false matches found in the review of cbb2b836."""
+
+    def test_a_hook_that_runs_another_script_is_ambiguous(self):
+        # Before: "pretest": "npm run gen" was accepted, and editing "gen" kept the fingerprint.
+        for hook, text in (("pretest", "npm run gen"), ("posttest", "npm run gen"), ("prebuild", "npx gen"),
+                           ("postbuild", "sh gen.sh"), ("pretest", "node a.js && node b.js"),
+                           ("pretest", "yarn gen"), ("posttest", "")):
+            for gen in ("node a.js", "node b.js"):
+                scripts = {"": {**PINNED_SCRIPTS[""], hook: text, "gen": gen}}
+                report = aligned_report(scripts_by_dir=scripts)
+                entry = report["recipes"]["frontend"]
+                self.assertEqual((entry["status"], entry["fingerprint"]), (rc.AMBIGUOUS, None), (hook, text))
+                self.assertIn("frontend", rc.must_run(set(), report, ALL))
+            with self.assertRaises(rc.Ambiguous):
+                rc.derive("frontend", ALIGNED_TABLE["frontend"], scripts)
+
+    def test_no_fingerprint_survives_a_change_to_any_script_that_runs(self):
+        # Every script text that can run is in the identity; scripts nothing reaches are not.
+        base = {"": {**PINNED_SCRIPTS[""], "pretest": "node a.js", "posttest": "node z.js", "gen": "node a.js"}}
+        first = rc.fingerprint(rc.derive("frontend", ALIGNED_TABLE["frontend"], base))
+        for name in ("pretest", "test", "posttest", "build"):
+            changed = {"": {**base[""], name: base[""][name] + " --changed"}}
+            self.assertNotEqual(rc.fingerprint(rc.derive("frontend", ALIGNED_TABLE["frontend"], changed)), first, name)
+        unreached = {"": {**base[""], "gen": "node b.js"}}
+        self.assertEqual(rc.fingerprint(rc.derive("frontend", ALIGNED_TABLE["frontend"], unreached)), first)
+
+    def test_another_spelling_of_the_same_command_is_not_a_match(self):
+        # Before: these resolved to the same effective command and were reported as a match.
+        scripts = {"": {**PINNED_SCRIPTS[""], "check": "svelte-check --threshold error"}}
+        cases = (
+            ("frontend", {"dir": "", "steps": [["npm", "t"], ["npm", "run", "build"]]}, None),
+            ("frontend", {"dir": "", "steps": [["npm", "tst"], ["npm", "run", "build"]]}, None),
+            ("frontend", {"dir": "", "steps": [["npm", "run", "test"], ["npm", "run", "build"]]}, None),
+            ("frontend", {"dir": "", "steps": [["npm", "test"], ["npm", "run-script", "build"]]}, None),
+            ("frontend", {"dir": "", "steps": [["npm", "test", "--"], ["npm", "run", "build"]]}, None),
+            ("types", {"dir": "", "argv": ["npm", "run-script", "check"]},
+             {**declared(), "types": {"dir": "", "argv": ["npm", "run", "check"]}}),
+        )
+        for recipe, spec, said in cases:
+            table = copy.deepcopy(ALIGNED_TABLE)
+            table[recipe] = spec
+            report = aligned_report(table=table, scripts_by_dir=scripts, declared=said or declared())
+            entry = report["recipes"][recipe]
+            self.assertEqual(entry["status"], rc.MISMATCH, spec)
+            self.assertEqual(kinds(report, recipe), ["argv_drift"], spec)
+            self.assertIs(entry["fresh_required"], True)
+            self.assertEqual(len(entry["declared_steps_not_run_as_declared"]), 1)
+            self.assertEqual(report["fresh_required"], [recipe])
+            self.assertEqual(rc.must_run(set(), report, ALL), {recipe})
+
+    def test_match_means_identical_argument_lists(self):
+        # Whatever the table and declaration are, a match never has differing ordered argv.
+        spellings = (["npm", "test"], ["npm", "t"], ["npm", "tst"], ["npm", "run", "test"],
+                     ["npm", "run-script", "test"], ["npm", "test", "--"], ["npx", "vitest", "run"],
+                     ["vitest", "run"], ["npm", "run", "test", "--"])
+        for said, ran in itertools.product(spellings, spellings):
+            report = rc.check({"frontend": {"dir": "", "steps": [ran]}}, {"frontend": {"dir": "", "steps": [said]}},
+                              PINNED_SCRIPTS)
+            entry = report["recipes"]["frontend"]
+            self.assertEqual(entry["status"] == rc.MATCH, said == ran, (said, ran))
+            self.assertEqual(entry["fresh_required"], said != ran)
+            self.assertEqual(bool(entry["reasons"]), said != ran)
+
+
 class Ambiguity(unittest.TestCase):
     def assert_ambiguous(self, recipe, spec, **changes):
         table = copy.deepcopy(ALIGNED_TABLE)

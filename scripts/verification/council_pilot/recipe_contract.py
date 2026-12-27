@@ -23,7 +23,9 @@ checkout), the build profile, and the package scripts the command resolves to:
 
 - ``npm test`` and ``npm run <name>`` resolve to the script text in the
   ``package.json`` of the step's folder, with its ``pre``/``post`` hooks. The
-  *effective* command is the script's words plus anything after ``--``.
+  *effective* command is the script's words plus anything after ``--``. A
+  script or hook that starts npm, npx or a shell would run further scripts
+  that are not part of the identity, so it is ambiguous.
 - ``npx <tool> ...`` is the tool invocation itself.
 - ``cargo``: ``--release`` / ``--profile`` set the profile, otherwise the
   subcommand's default (``dev`` for ``test``).
@@ -33,8 +35,8 @@ argument, another folder or an edited script gives another fingerprint.
 
 Verdicts
 --------
-Per recipe: ``match`` (declared steps and actual steps are identical, in
-order), ``mismatch`` (they differ; ``reasons`` say how), or ``ambiguous`` (an
+Per recipe: ``match`` (declared steps and actual steps have identical argument
+lists, folders and profiles, in order; ``npm t`` is not ``npm test``), ``mismatch`` (they differ; ``reasons`` say how), or ``ambiguous`` (an
 identity could not be established: a script with shell syntax, a missing
 script, a command given as a string, an unreadable declaration, ...). Mismatch
 and ambiguity both require a fresh run. If the declaration and the table don't
@@ -123,6 +125,14 @@ def _words(text, what: str) -> list[str]:
     return text.split()
 
 
+def _script_words(text) -> list[str]:
+    """A package script as plain words. One that starts another launcher hides what really runs."""
+    words = _words(text, "package_script")
+    if words[0] in _OPAQUE or words[0] in ("npm", "npx"):
+        raise Ambiguous("package_script_runs_another_launcher")
+    return words
+
+
 def _profile(effective: list[str], env: dict) -> str | None:
     program, rest = effective[0], effective[1:]
     if program == "cargo":
@@ -180,10 +190,11 @@ def _step(argv, cwd, scripts_by_dir: dict, env: dict) -> dict:
             if hook in table:
                 if type(table[hook]) is not str:
                     raise Ambiguous(f"package_script_not_text:{hook}")
+                # Hooks run too. One that starts npm, npx or a shell would run scripts
+                # this identity doesn't hold, so it is refused like the script itself.
+                _script_words(table[hook])
                 scripts[hook] = table[hook]
-        effective = _words(table[name], "package_script") + rest[1:]
-        if effective[0] in _OPAQUE or effective[0] in ("npm", "npx"):
-            raise Ambiguous("package_script_runs_another_launcher")
+        effective = _script_words(table[name]) + rest[1:]
         launcher = "npm-script"
     elif program == "npx":
         if len(argv) < 2 or argv[1].startswith("-"):
@@ -362,7 +373,7 @@ def _compare(declared: list, actual: list) -> tuple[list, list]:
             reasons.append({"kind": "declared_step_not_run", "declared": want["argv"]})
             continue
         extra.remove(twin)
-        pair = {"declared": want["argv"], "actual": twin["argv"]}
+        pair, before = {"declared": want["argv"], "actual": twin["argv"]}, len(reasons)
         if want["effective"] != twin["effective"]:
             reasons.append({"kind": "flag_drift", **pair, "declared_effective": want["effective"],
                             "actual_effective": twin["effective"]})
@@ -375,7 +386,11 @@ def _compare(declared: list, actual: list) -> tuple[list, list]:
                             "actual_profile": twin["profile"]})
         if want["scripts"] != twin["scripts"]:
             reasons.append({"kind": "script_drift", **pair, "detail": "the two resolve different package scripts"})
+        if len(reasons) == before:  # another spelling of the same command is still another command
+            reasons.append({"kind": "argv_drift", **pair})
     reasons += [{"kind": "undeclared_step_run", "actual": e["argv"]} for e in extra]
+    if not reasons:  # the steps differ, so there is always a reason
+        reasons.append({"kind": "steps_differ"})
     return reasons, [s["argv"] for s in missing]
 
 
@@ -424,7 +439,7 @@ def check(table, declared, scripts_by_dir=None, env=None, pinned=None) -> dict:
             if pinned is not None and pinned.get(recipe) != entry["fingerprint"]:
                 reasons.append({"kind": "fingerprint_drift" if recipe in pinned else "fingerprint_not_pinned"})
             entry["reasons"] = reasons
-            entry["status"] = MISMATCH if reasons else MATCH
+            entry["status"] = MISMATCH if reasons or entry["declared_steps_not_run_as_declared"] else MATCH
         except Ambiguous as problem:
             entry["reasons"] = [{"kind": "ambiguous", "detail": str(problem)}]
         except Exception as problem:  # never let a surprise read as a match
