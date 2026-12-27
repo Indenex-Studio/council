@@ -1276,6 +1276,8 @@ mod tests {
             f.wake().await;
             assert!(f.delivered().is_empty(), "it is known to be away");
         }
+        // Coming back in the same millisecond as the last try would count as before it.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         net::seen(&f.st, &f.sink, true).await;
         for f in [&mut f, &mut other] {
             for _ in 0..100 {
