@@ -192,6 +192,15 @@ for (let t = -warmup; t < trials; t++) {
 for (const b of builds) { b.server.closeAllConnections(); b.server.close(); }
 
 const quantile = (xs, q) => { const s = [...xs].sort((a, b) => a - b), i = (s.length - 1) * q, lo = Math.floor(i); return s[lo] + (s[Math.ceil(i)] - s[lo]) * (i - lo); };
+// 95% interval for the median of the paired differences, from the binomial distribution of ranks: no
+// random resampling and no assumption about their shape. Null when there are too few trials for one.
+function interval(diffs) {
+  const s = [...diffs].sort((a, b) => a - b), n = s.length;
+  let k = 0;
+  for (let p = 0.5 ** n, tail = p; tail <= 0.025; k++) tail += (p *= (n - k) / (k + 1));
+  return k ? [s[k - 1], s[n - k]] : null;
+}
+const signed = x => (x > 0 ? "+" : "") + x.toFixed(1);
 const LABELS = { listed: "Projects listed", chat: "Project chat usable", blocked: "Long tasks over 50 ms", scriptKB: "Script loaded by then (kB)",
   firstText: "Code file, 1st open: text", firstColour: "Code file, 1st open: colours", againText: "Code file, 2nd open: text", againColour: "Code file, 2nd open: colours" };
 console.log(`Chromium ${chromium}, Node ${process.version}, ${cpus()[0].model} x${cpus().length}, CPU slowdown ${cpu}x, network ${opt.net ?? "loopback"}`);
@@ -201,12 +210,21 @@ for (const b of builds) {
   console.log(`${b.name}: build sha256 ${hash.digest("hex").slice(0, 16)}`);
 }
 console.log(`\nn = ${trials} per cell, interleaved, after ${warmup} discarded rounds. ms, median / p95.\n`);
+console.log("Change: median of the paired differences against the first build, with its 95% interval.\n");
+const [first, ...others] = builds;
 for (const phase of ["cold", "warm"]) {
-  console.log(`| ${phase} | ${builds.map(b => b.name).join(" | ")} |${builds.length > 1 ? " median change |" : ""}\n|---|${builds.map(() => "---:|").join("")}${builds.length > 1 ? "---:|" : ""}`);
+  const heads = [...builds.map(b => b.name), ...others.map(b => `${b.name} change`)];
+  console.log(`| ${phase} | ${heads.join(" | ")} |\n|---|${heads.map(() => "---:|").join("")}`);
   for (const [key, label] of Object.entries(LABELS)) {
-    const at = q => builds.map(b => quantile(samples[b.name][phase].map(r => r[key]), q));
-    const mid = at(0.5), tail = at(0.95), diff = mid.at(-1) - mid[0];
-    console.log(`| ${label} | ${mid.map((m, i) => `${m.toFixed(1)} / ${tail[i].toFixed(1)}`).join(" | ")} |${builds.length > 1 ? ` ${diff > 0 ? "+" : ""}${diff.toFixed(1)}${mid[0] ? ` (${(diff / mid[0] * 100).toFixed(0)}%)` : ""} |` : ""}`);
+    const values = b => samples[b.name][phase].map(r => r[key]);
+    const before = values(first);
+    const cells = builds.map(b => `${quantile(values(b), 0.5).toFixed(1)} / ${quantile(values(b), 0.95).toFixed(1)}`);
+    for (const b of others) {
+      const diffs = values(b).map((x, i) => x - before[i]);
+      const range = interval(diffs);
+      cells.push(signed(quantile(diffs, 0.5)) + (range ? ` [${range.map(signed).join(", ")}]` : ""));
+    }
+    console.log(`| ${label} | ${cells.join(" | ")} |`);
   }
   console.log();
 }

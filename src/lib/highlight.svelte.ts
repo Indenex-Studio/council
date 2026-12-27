@@ -1,5 +1,5 @@
 // Syntax highlighting, loaded with the first code preview instead of at startup: highlight.js is about
-// a third of the app's script, and most sessions start in a chat.
+// a fifth of the app's own script, and most sessions start in a chat.
 type Highlighter = typeof import("highlight.js/lib/common").default;
 
 let ready = $state.raw<Highlighter | null>(null);
