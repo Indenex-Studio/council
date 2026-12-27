@@ -385,7 +385,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
             "  Run only read-only checks against the reviewed snapshot. If required evidence is unavailable, report the gap and leave the review pending. A check that couldn't run is never by itself a reason to fail a review.\n",
             "  To build or test the reviewed commit, call Council's `verify` tool with its full SHA as commit: it runs in Council's own clean checkout and reuses a passing result for exactly that tree.\n",
             "  Recheck both refs immediately before your verdict. If either moved, review again.\n",
-            "  For a completed review, call `record_review` once with the target worker id, the reviewed head's full lowercase 40-character SHA as expected_sha, passed true/false a summary and the report. The end of your task holds the checklist and the form of the report. If it holds none, call `review_checklist` with the worker's id and the pinned head before you start, and follow what it says.\n",
+            "  For a completed review, call `record_review` once with the target worker id, the reviewed head's full lowercase 40-character SHA as expected_sha, passed true/false, a summary and the report. The end of your task holds the checklist and the form of the report. If it holds none, call `review_checklist` with the worker's id and the pinned head before you start, and follow what it says.\n",
         ));
         return s;
     }

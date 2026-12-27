@@ -61,17 +61,12 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// What kind of item this is. None when it isn't on the checklist.
     pub fn check(&self, id: &str) -> Option<Kind> {
-        self.kind_in(id, self.files.as_deref().unwrap_or_default())
-    }
-
-    pub fn kind_of(&self, id: &str) -> Option<Kind> {
-        self.check(id)
-    }
-
-    pub fn kind_in(&self, id: &str, files: &[String]) -> Option<Kind> {
+        let files = self.files.as_deref().unwrap_or_default();
         self.checks.iter().find(|c| c.id == id).map(|c| c.kind).or_else(|| file_ids(files).iter().any(|f| f == id).then_some(Kind::File))
     }
+
 
     /// Every id a report has to answer.
     pub fn ids(&self, files: &[String]) -> Vec<String> {

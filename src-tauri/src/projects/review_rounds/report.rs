@@ -282,7 +282,7 @@ fn coverage(spec: &Spec, r: &Report, files: &[String], out: &mut Vec<String>) {
                 if !says_something(&e.reason) {
                     unexplained.push(id.to_string());
                 }
-                if e.status == "not_applicable" && spec.kind_of(id).is_some_and(|k| k == Kind::File) || (e.status == "not_applicable" && id == "proof") {
+                if e.status == "not_applicable" && (id == "proof" || spec.check(id) == Some(Kind::File)) {
                     skipped.push(id.to_string());
                 }
             }
@@ -357,7 +357,7 @@ fn findings(spec: &Spec, r: &Report, out: &mut Vec<String>) {
         let check = f.check.trim();
         if let Some(newer) = spec.superseded(check) {
             out.push(format!("{name} rests on {check}, which the user replaced with {newer}. Judge the commit by {newer}."));
-        } else if spec.kind_in(check, spec.files.as_deref().unwrap_or_default()).is_none() {
+        } else if spec.check(check).is_none() {
             out.push(format!("{name} names no item of the checklist in `check`."));
         }
     }

@@ -1176,7 +1176,7 @@ async fn t197_critical_publication_requires_current_independent_verdicts() {
         .unwrap();
     let root=tempfile::tempdir().unwrap();
     let dir=root.path();
-    for args in [&["init","-b","fixture"][..],&["-c","user.name=Fixture","-c","user.email=test@example.invalid","commit","--allow-empty","-m","test"],&["remote","add","origin","https://github.com/fake/repo.git"]] {
+    for args in [&["init","-b","fixture"][..],&["-c","user.name=Fixture","-c","user.email=test@example.invalid","commit","--allow-empty","-m","test"],&["branch","main"],&["remote","add","origin","https://github.com/fake/repo.git"]] {
         projects::git::git(dir,args).unwrap();
     }
     let mut cfg=ProjectInput{name:"Fake".into(),short:"fk".into(),..Default::default()};

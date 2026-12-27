@@ -211,6 +211,7 @@ fn cloud_excerpts_hold_no_private_details() {
         assert!(!safe.contains(gone), "{gone}: {safe}");
     }
     assert!(safe.contains("src/main.rs") && safe.contains(HEAD) && safe.contains("token: [withheld]"), "{safe}");
+    assert_eq!(cloud_safe("1+a@users.noreply.github.com"), "1+a@users.noreply.github.com");
     let plain = "Read docs/a.md, then\n  run `cargo test --lib`. The user:\tyes";
     assert_eq!(cloud_safe(plain), plain);
     assert_eq!(date(1_782_914_700_000), "2026-07-01 14:05 UTC");
@@ -324,13 +325,17 @@ fn only_reviews_under_way_at_the_update_are_legacy() {
     let done = thread("read_only", "worker", "done");
     let editor = thread("edit_in_worktree", "worker", "working");
     let answered = thread("read_only", "worker", "idle");
-    s.add_item(&t.id, "review", "R", "ok", Some(&json!({"by_thread": answered})), Some("passed"), None).unwrap();
+    let resting = thread("read_only", "reviewer", "idle");
+    // The second seat is there for good: it may have judged something before what it judges now.
+    for by in [&answered, &seat] {
+        s.add_item(&t.id, "review", "R", "ok", Some(&json!({"by_thread": by})), Some("passed"), None).unwrap();
+    }
     // The database as the version before left it.
     s.conn().execute_batch("DROP TABLE review_findings; DROP TABLE review_reports; DROP TABLE review_rounds;").unwrap();
     init(&s.conn()).unwrap();
     init(&s.conn()).unwrap();
     let later = thread("read_only", "worker", "working");
-    for (id, want) in [(&running, true), (&queued, true), (&seat, true), (&done, false), (&editor, false), (&answered, false), (&later, false)] {
+    for (id, want) in [(&running, true), (&queued, true), (&seat, true), (&done, false), (&editor, false), (&answered, false), (&resting, false), (&later, false)] {
         assert_eq!(store::legacy(&s, id, &t.id, HEAD).unwrap(), want, "{id}");
     }
     store::use_legacy(&s, &running, &t.id, HEAD).unwrap();

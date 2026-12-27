@@ -181,9 +181,14 @@ pub fn parse_verdict(text: &str) -> Option<(Outcome, String)> {
 
 fn review_brief(project: &Project, thread: &Thread, rules: &str) -> String {
     let mut s = format!("You are an independent cloud reviewer for Council on the project \"{}\", running in your cloud environment's checkout of the repository.\n", project.name);
-    s.push_str(rules);
+    let mut own = rules.to_string();
     if !project.instructions.trim().is_empty() {
-        s.push_str(&format!("\nProject instructions:\n{}\n", project.instructions.trim()));
+        own.push_str(&format!("\nProject instructions:\n{}\n", project.instructions.trim()));
+    }
+    let safe = super::review_rounds::cloud_safe(&own);
+    s.push_str(&safe);
+    if safe != own {
+        s.push_str("(Council withheld private details from this text, each marked [withheld].)\n");
     }
     // A web session's reply never reaches Council: its verdict is a commit message (claude_cloud).
     let (writes, end) = if super::claude_cloud::applies(thread) {

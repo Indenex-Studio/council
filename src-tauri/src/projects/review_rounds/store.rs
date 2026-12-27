@@ -56,7 +56,8 @@ CREATE TABLE review_findings(
 ";
 
 /// The first start with reports. Reviews that were under way then were briefed without one, so
-/// they finish by the rules they were started under: version 0, for one commit each.
+/// they finish by the rules they were started under: version 0, for one commit each. One that is
+/// at work now may have judged something else before; one that isn't has finished with its verdict.
 pub(crate) fn init(c: &Connection) -> Result<()> {
     let known: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_rounds')", [], |r| r.get(0))?;
     if known {
@@ -67,9 +68,9 @@ pub(crate) fn init(c: &Connection) -> Result<()> {
     tx.execute(
         "INSERT INTO review_rounds(id,reviewer,version,created_at)
          SELECT 'legacy:'||id, id, 0, ?1 FROM threads
-         WHERE ((kind='worker' AND profile='read_only' AND status<>'done') OR (kind='reviewer' AND status='working'))
-           AND id NOT IN (SELECT json_extract(data,'$.by_thread') FROM thread_items
-                          WHERE kind='review' AND json_valid(data) AND json_extract(data,'$.by_thread') IS NOT NULL)",
+         WHERE (kind='reviewer' OR (kind='worker' AND profile='read_only' AND status<>'done'))
+           AND (status IN ('starting','working','waiting_for_you') OR kind='worker' AND id NOT IN (SELECT json_extract(data,'$.by_thread') FROM thread_items
+                          WHERE kind='review' AND json_valid(data) AND json_extract(data,'$.by_thread') IS NOT NULL))",
         [now_ms()],
     )?;
     tx.commit()?;

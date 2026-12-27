@@ -14,6 +14,8 @@ pub(crate) mod fixture;
 mod tests;
 
 pub(crate) use brief::Route;
+pub(crate) use decisions::cloud_safe;
+pub(crate) use report::VERSION;
 pub(crate) use store::{init, is_legacy};
 
 use super::cloud::Outcome;
@@ -55,7 +57,7 @@ pub(crate) async fn open_for(st: &AppState, t: &Thread, head: &str, route: Route
 
 async fn plan(st: &AppState, t: &Thread, head: &str, cloud: bool, reviewer: Option<&str>) -> Result<(Spec, brief::Background)> {
     let task = super::player_reports::without_report(&t.task);
-    let (task, mut checks) = checklist::requirements(&if cloud { decisions::cloud_safe(&task) } else { task });
+    let (task, mut checks) = checklist::requirements(&if cloud { cloud_safe(&task) } else { task });
     // Another reviewer's findings on this same commit are not mentioned: reviews stay independent.
     // Only an unfinished one leaves its notes to whoever takes over.
     let reports = store::reports(&st.store, &t.id)?;
@@ -67,7 +69,7 @@ async fn plan(st: &AppState, t: &Thread, head: &str, cloud: bool, reviewer: Opti
         if k.finding.blocking() {
             let f = &k.finding;
             let text = format!("[R{}] {} [{}] Where: {}. Reproduce: {} Fixed when: {}", k.n, f.title, f.kind, f.locations.join("; "), f.reproduction, f.acceptance);
-            checks.push(Check { id: format!("R{}", k.n), kind: Kind::Earlier, text: if cloud { decisions::cloud_safe(&text) } else { text } });
+            checks.push(Check { id: format!("R{}", k.n), kind: Kind::Earlier, text: if cloud { cloud_safe(&text) } else { text } });
         } else {
             back.follow_ups.push(k);
         }

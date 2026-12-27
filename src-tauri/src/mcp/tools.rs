@@ -414,7 +414,7 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         Err(e) => {
             // Incomplete, but it says that something must change: nothing is merged on the strength
             // of an earlier pass until a complete review settles it.
-            if failed {
+            if failed || review_rounds::held(&st.store, &t.id, expected)?.is_some() {
                 projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
             }
             return Err(e);
@@ -430,7 +430,7 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
     projects::verify_review_sha(Some(expected), &projects::current_head(st, t).await?)?;
     let mut data = json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch});
     if let Some(a) = &accepted {
-        data["report"] = json!({"id": a.id, "version": 1, "follow_ups": a.follow_ups});
+        data["report"] = json!({"id": a.id, "version": review_rounds::VERSION, "follow_ups": a.follow_ups});
     }
     let it = st.store.add_item(&t.id, "review", by, summary, Some(&data), Some(if passed { "passed" } else { "failed" }), None)?;
     emit(&sink, &t.id, "item", json!({"item": it}));

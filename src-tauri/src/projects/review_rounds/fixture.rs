@@ -12,7 +12,9 @@ pub async fn round(st: &AppState, reviewer: &str, target: &str, head: &str) -> O
         open_for(st, &t, head, route(r.cloud, &r.backend), Some(&r.id)).await.ok()?;
     }
     let mut round = find()?;
-    resolve(st, &t, &mut round.spec).await.ok()?;
+    resolve(st, &t, &mut round.spec).await.inspect_err(|e| eprintln!("no report for {head}: {e:#}")).ok()?;
+    let notes = decisions::collect(&st.store, &t, &st.settings().user_name, round.spec.cloud, Some(&round.spec.notes)).unwrap();
+    round.spec.add_notes(notes);
     Some(round)
 }
 

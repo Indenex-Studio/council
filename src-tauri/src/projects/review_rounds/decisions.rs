@@ -147,7 +147,7 @@ fn private(word: &str) -> bool {
     let low = word.to_lowercase();
     let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
     let folder = ["/home/", "/users/", "/root/", "/run/media/", "/run/user/", "/mnt/", "\\users\\"].iter().any(|p| low.contains(p)) || word.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '~').starts_with("~/");
-    let mail = bare.split_once('@').is_some_and(|(a, b)| !a.is_empty() && a != "git" && b.contains('.'));
+    let mail = bare.split_once('@').is_some_and(|(a, b)| !a.is_empty() && a != "git" && b.contains('.') && b != "users.noreply.github.com");
     let token = ["ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "sk-", "xoxb-", "xoxp-", "akia", "glpat-", "eyj"].iter().any(|p| bare.len() >= 16 && bare.to_lowercase().starts_with(p));
     let assigned = low.split_once(['=', ':']).is_some_and(|(name, value)| !value.is_empty() && secret_name(name.trim_matches(|c: char| !c.is_alphanumeric())));
     // Long random text. Commits and hashes are hexadecimal, and paths have separators.

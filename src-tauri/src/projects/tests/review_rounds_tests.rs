@@ -110,6 +110,22 @@ async fn the_brief_holds_the_checklist_on_every_route() {
     }
 }
 
+/// The project's instructions and the house rules reach every reviewer. What leaves this computer
+/// holds no private folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_instructions_reach_every_reviewer() {
+    for route in ROUTES {
+        let v = start(route).await;
+        let mut p = v.st.store.project(&v.t.project_id).unwrap();
+        p.instructions = "Test in /home/ana/council-test only. Never lower a limit.".into();
+        let rules = "\nHouse rules:\nWrite plain English.\n";
+        let brief = if route == "local" { super::super::brief(&p, &v.r, PermissionProfile::ReadOnly, rules) } else { cloud::brief(&p, &v.r, rules).unwrap() };
+        assert!(brief.contains("Never lower a limit.") && brief.contains("Write plain English."), "{route}: {brief}");
+        assert_eq!(brief.contains("/home/ana"), route == "local", "{route}");
+        v.end().await;
+    }
+}
+
 /// Omissions, fake completion, contradictions, missing evidence and no report at all: none passes or
 /// fails anything, the reviewer is told exactly what is missing, and its complete report then counts.
 #[tokio::test(flavor = "multi_thread")]
@@ -277,20 +293,26 @@ async fn a_decision_during_the_review_joins_the_checklist() {
 /// complete review settles it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unfinished_failure_holds_what_had_passed() {
-    let v = start("local").await;
-    let pass = v.report("PASS", "").await;
-    assert_eq!(v.answer("PASS", &v.head, "All good.", Some(&pass)).await, None);
-    review_gate(&v.st, &v.t).await.unwrap();
-    let mut fail = v.report("FAIL", "Loses the last line").await;
-    fail["checks"].as_array_mut().unwrap().pop();
-    assert!(v.answer("FAIL", &v.head, "Broken.", Some(&fail)).await.is_some());
-    assert_eq!(v.verdicts(), ["passed"], "no failure is recorded");
-    let e = review_gate(&v.st, &v.t).await.err().unwrap().to_string();
-    assert!(e.contains("must change"), "{e}");
-    std::thread::sleep(Duration::from_millis(2));
-    assert_eq!(v.answer("PASS", &v.head, "It was a mistake.", Some(&pass)).await, None);
-    review_gate(&v.st, &v.t).await.unwrap();
-    v.end().await;
+    for word in ["FAIL", "PASS"] {
+        let v = start("local").await;
+        let pass = v.report("PASS", "").await;
+        assert_eq!(v.answer("PASS", &v.head, "All good.", Some(&pass)).await, None);
+        review_gate(&v.st, &v.t).await.unwrap();
+        // Unfinished, or a pass that names something that must change.
+        let mut fail = v.report("FAIL", "Loses the last line").await;
+        fail["verdict"] = json!(word);
+        if word == "FAIL" {
+            fail["checks"].as_array_mut().unwrap().pop();
+        }
+        assert!(v.answer(word, &v.head, "Broken.", Some(&fail)).await.is_some());
+        assert_eq!(v.verdicts(), ["passed"], "nothing is recorded");
+        let e = review_gate(&v.st, &v.t).await.err().unwrap().to_string();
+        assert!(e.contains("must change"), "{e}");
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(v.answer("PASS", &v.head, "It was a mistake.", Some(&pass)).await, None);
+        review_gate(&v.st, &v.t).await.unwrap();
+        v.end().await;
+    }
 }
 
 /// The second seat has no task with a checklist: it asks for one.

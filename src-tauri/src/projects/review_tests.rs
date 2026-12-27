@@ -60,6 +60,7 @@ async fn project_review_reads() {
         git::git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_owned()
     };
     let first = commit("first");
+    git::git(&repo, &["branch", "main"]).unwrap();
     let second = commit("second");
     let p = st
         .store
