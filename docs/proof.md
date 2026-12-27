@@ -22,6 +22,7 @@ python3 scripts/proof.py --setup   # once per container
 python3 scripts/proof.py --check   # seconds: can this container run it?
 python3 scripts/proof.py
 python3 scripts/proof.py --result  # after a lost connection
+python3 scripts/proof.py --retry   # an author after a fix: see "After a fix"
 ```
 
 | Exit code | Meaning |
@@ -63,6 +64,57 @@ the proof again while it is still going follows the same run instead of starting
 prints what is still being worked on, so a long compile doesn't look like a dead worker.
 
 The result is lost with the container. A reviewer whose container is gone has to prove the commit again.
+
+## After a fix
+
+`python3 scripts/proof.py` always runs every check. An author who has fixed something can ask for less:
+
+```bash
+python3 scripts/proof.py --retry
+```
+
+It runs what failed and everything the fix can reach. It leaves a check out only when all of this holds:
+
+- **The check last ran here, and passed.** Here means this worker, in this container, on this checkout. The
+  record is kept under the home folder, outside the checkout, and names all three. A copied checkout, a restored
+  container or another worker brings no passes along. Only Claude cloud names its worker and container: in Codex
+  cloud and in the Docker image `--retry` runs every check. Only a check's last run counts. An older pass is void
+  once the check has failed, or was started again in a run that never finished.
+- **That run ended whole:** with a report, on the commit, the files and the tools it began with. Nothing from a
+  run that was cut off is used.
+- **No file the check can read has changed since the commit it passed on.** Every path that differs between
+  that commit and this one counts, with both ends of a move and what was deleted. That commit must still be
+  in the checkout, and this one must be built on it. The comparison always starts from the commit the check really
+  ran on, never from one where it was only left out.
+- **The tools are the same:** this script, Rust, Node, the compiler, every installed system package, and the
+  settings they read.
+- **Its log and pictures from that run are still there, unchanged.** They are copied to
+  `src-tauri/target/proof/reused/`.
+
+When any of this is not certain, the check runs. Only two kinds of change are known to stay out of reach of
+some checks:
+
+| A change only in | Does not reach |
+|---|---|
+| `src-tauri/src/` and `src-tauri/tests/`, except front-end files there | Front-end tests, front-end types |
+| `src/`, except `.rs` files there | Orchestration without the desktop |
+
+A change to anything else reaches every check: manifests, lock files, build settings, `scripts/`, `docs/`, the
+workflows, a file in a new place. The Rust tests read across the checkout (recorded samples in `docs/`, scripts,
+`node_modules`) and the app holds the front end, so no change is kept from them. The Rust check and the two
+window checks use the app and front end that the build makes, so when one of them runs, the build runs first in
+the same run.
+
+Three things always run every check:
+
+- **A review.** A reviewer never passes `--retry`, and never counts a check that the author's report lists as not
+  run again. The author's passes are not in the reviewer's container either.
+- **A commit that changes Council's version,** also when that very commit passed a moment ago.
+- **`--landed`,** which refuses a proof that left checks out.
+
+The report says in its first line how many checks were taken from earlier passes. It lists them apart from the
+checks that ran, each with the full commit it passed on, and then says why every other check ran again. Put
+that report in the pull request as it is.
 
 ## Containers that can't run it
 

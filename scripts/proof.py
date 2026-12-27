@@ -4,6 +4,7 @@
     python3 scripts/proof.py --setup     # once per container: system libraries, Rust, downloads
     python3 scripts/proof.py --check     # seconds: can this container run the proof at all?
     python3 scripts/proof.py             # run every check, write the report
+    python3 scripts/proof.py --retry     # an author after a fix: run what failed and what the fix can reach
     python3 scripts/proof.py --result    # after a lost connection: wait for the run, show its report
     python3 scripts/proof.py --landed    # after the merge: is main exactly what was proven?
 
@@ -35,6 +36,10 @@ APP = OUT / "council"
 LOCK = ROOT / "src-tauri/target/proof.lock"
 RUN_LOG = ROOT / "src-tauri/target/proof-run.log"
 EARLIER = ROOT / "src-tauri/target/proof-runs.jsonl"
+# What --retry relies on: each run's own checks here, and the files they left. Outside the checkout, so a copy
+# of the checkout never carries passes along. See `identity` for what else ties it to this worker.
+STORE = Path.home() / ".cache/council-proof" / hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
+KEPT_RUNS = 12
 PACKAGES = """build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev
  libjavascriptcoregtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libssl-dev libxdo-dev cmake clang
  libclang-dev libvulkan-dev glslc gstreamer1.0-plugins-base gstreamer1.0-plugins-good xvfb dbus-x11
@@ -229,6 +234,17 @@ STEPS = {
 }
 COLUMNS = [["frontend", "types", "tools"], ["build", "rust", "offline"]]
 AFTER = ["sandbox", "restart"]  # need the built app, and a quiet machine to draw in time
+# For --retry. What a check uses that only another check of the same run makes: the built app, and the built
+# front end that the Rust library compiles in. Such a check never runs on what an earlier run left behind.
+NEEDS = {"rust": ["build"], "sandbox": ["build"], "restart": ["build"]}
+# For --retry. The only changes known to stay out of reach of some checks; any other path reaches every check.
+# The front-end checks read src/ and the root's settings, never the Rust side. The headless build has no Tauri and
+# so no front end. Everything else reads across the checkout: the Rust tests take in docs/samples, scripts and
+# node_modules, and the app holds the front end. scripts/proof_tests/test_retry.py holds these to the files.
+FRONT_END_FILE = r"\.([cm]?[jt]sx?|svelte)$"  # on the Rust side, vitest and svelte-check would still pick these up
+SPARED = [(("src-tauri/src/", "src-tauri/tests/"), FRONT_END_FILE, {"frontend", "types"}), (("src/",), r"\.rs$", {"offline"})]
+PICTURES = {"restart": ["window-1.png", "window-2.png"]}
+VERSIONED = ("package.json", "src-tauri/tauri.conf.json", "src-tauri/Cargo.toml")
 
 
 def refuse_reason(environ, dirty, has_base, base):
@@ -306,8 +322,179 @@ def earlier(run_id, commit):
     return list(runs.values())
 
 
+def identity(environ):
+    """This worker, in this container, on this checkout, as one value. None when any part of it is unknown:
+    then nothing is reused. A reviewer is another worker in another container, so an author's passes are
+    never there for a review, and a copied checkout, home folder or container image doesn't bring them."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        folder = os.stat((ROOT / git("rev-parse", "--git-dir")).resolve())
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    # Claude cloud names both. Codex cloud names neither, and the Docker image is a new container each time.
+    parts = [boot, socket.gethostname(), environ.get("CLAUDE_CODE_REMOTE_SESSION_ID"), environ.get("CLAUDE_CODE_CONTAINER_ID"),
+             str(ROOT), folder.st_dev, folder.st_ino, os.getuid()]
+    if INSIDE or not all(str(p or "") for p in parts[:5]):
+        return None
+    return hashlib.sha256("\n".join(map(str, parts)).encode()).hexdigest()
+
+
+def surroundings(environ):
+    """Everything outside the commit that a check's result can hang on, as one value: this script, the tools
+    and system packages, and the settings they read. None when a tool doesn't answer."""
+    tools = [answers(c) for c in (["rustc", "-vV"], ["cargo", "--version"], ["node", "--version"], ["npm", "--version"],
+                                  ["cc", "--version"], ["pkg-config", "--modversion", *LIBRARIES])]
+    # Every installed package with its version. Where there is no dpkg, the tools above have to do.
+    packages = answers(["dpkg-query", "-W"]) if shutil.which("dpkg-query") else "no dpkg"
+    if None in tools or packages is None:
+        return None
+    reads = ("CARGO", "RUST", "NODE_", "NPM_", "npm_", "COUNCIL_", "PKG_CONFIG", "LD_", "LC_", "XDG_", "WEBKIT", "LIBGL", "GDK_", "GTK_")
+    named = ("CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS", "CI", "PATH", "LANG", "TMPDIR", "HOME", "DISPLAY")
+    settings = sorted((k, v) for k, v in environ.items() if k.startswith(reads) or k in named)
+    files = [f.read_bytes() if f.is_file() else None for f in
+             (Path(__file__), *(Path.home() / ".cargo" / n for n in ("config.toml", "config")), Path.home() / ".npmrc")]
+    # Only ever as a hash: settings can hold passwords.
+    return hashlib.sha256(repr((tools, packages, sys.version, os.uname().machine, settings, files)).encode()).hexdigest()
+
+
+def record(entry):
+    """Add a line to the record of runs. Whether it was written."""
+    try:
+        STORE.mkdir(parents=True, exist_ok=True)
+        with open(STORE / "runs.jsonl", "a") as runs:
+            runs.write("\n" + json.dumps(entry) + "\n")  # a new line first, as in note_run
+        return True
+    except OSError:
+        return False
+
+
+def last_runs(mine, around):
+    """For each check, how it last ran here: its pass (a dict), when that can still be relied on, or else why
+    not (a sentence). Only a check's last run counts: an older pass says nothing once it has failed since, or
+    was started again and never finished."""
+    last, planned = {}, {}
+    try:
+        lines = (STORE / "runs.jsonl").read_text().splitlines()
+    except (OSError, ValueError):
+        lines = []
+    for line in filter(str.strip, lines):
+        try:
+            entry = json.loads(line)
+            run, fresh = entry["run"], planned.get(entry["run"])
+            if entry["event"] == "start":
+                planned[run] = [str(n) for n in entry["fresh"]]
+                last.update(dict.fromkeys(planned[run], "its last run here was cut off"))
+            elif fresh is not None:
+                del planned[run]  # a run ends once
+                for name in fresh:
+                    passed = entry["passed"].get(name)
+                    if entry["sealed"] is not True:
+                        last[name] = "the checkout or the tools changed while it last ran"
+                    elif not passed:
+                        last[name] = "it did not pass the last time it ran here"
+                    elif not mine or entry["identity"] != mine:
+                        last[name] = "its last pass is not this worker's, in this container, on this checkout"
+                    elif not around or entry["surroundings"] != around:
+                        last[name] = "the tools, system packages, settings or this script changed since its last pass"
+                    else:
+                        last[name] = {"commit": str(entry["commit"]), "tree": str(entry["tree"]), "run": str(run), "detail": str(passed["detail"]),
+                                      "seconds": int(passed["seconds"]), "files": {str(k): str(v) for k, v in passed["files"].items()}}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            # A line that can't be read may have been a failure. Nothing before it counts.
+            last, planned = dict.fromkeys(STEPS, "the record of earlier runs here is damaged"), {}
+    return last
+
+
+def changed(passed, tree, commit):
+    """Every path that differs between a commit that passed and this one, or None when that can't be known for
+    sure: the commit is gone, isn't named in full, isn't the tree that passed, or this one isn't built on it."""
+    def asks(*args):
+        return subprocess.run(["git", "--no-replace-objects", *args], cwd=ROOT, capture_output=True, text=True)
+    for args, wanted in ((("rev-parse", "--verify", "--quiet", "--end-of-options", passed + "^{commit}"), passed),
+                         (("rev-parse", "--verify", "--quiet", "--end-of-options", passed + "^{tree}"), tree),
+                         (("merge-base", "--is-ancestor", passed, commit), ""), (("status", "--porcelain"), "")):
+        got = asks(*args)
+        if got.returncode or got.stdout.strip() != wanted:
+            return None
+    # Plumbing, so no setting hides a change; and a rename is the old path gone and the new one added.
+    got = asks("diff-tree", "-r", "--no-renames", "--name-only", "-z", "--end-of-options", passed, commit)
+    return None if got.returncode else [p for p in got.stdout.split("\0") if p]
+
+
+def reaches(path):
+    """The checks a changed file can reach: all of them, unless it is known to stay out of reach of some."""
+    for under, unless, spared in SPARED:
+        if path.startswith(under) and not re.search(unless, path):
+            return [n for n in STEPS if n not in spared]
+    return list(STEPS)
+
+
+def release(base_commit, commit):
+    """Whether this commit changes Council's version against main: the commit that gets tagged and shipped.
+    It is always proven whole, also on a repeat. Not known counts as yes."""
+    def versions(at):
+        texts = [git("show", f"{at}:{path}") for path in VERSIONED]
+        return [json.loads(texts[0])["version"], json.loads(texts[1])["version"], re.search(r'(?m)^version = "([^"]*)"', texts[2])[1]]
+    try:
+        return versions(base_commit) != versions(commit) or git("log", "-1", "--format=%s", commit).startswith("release:")
+    except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+        return True
+
+
+def keep(run_id, name):
+    """Put a check's log and pictures beside the record, where the next run doesn't clear them: {file: sha256}."""
+    files = [f for f in sorted(OUT.iterdir()) if f.is_file() and (f.name.startswith((name + ".", name + "-")) or f.name in PICTURES.get(name, []))]
+    (STORE / "runs" / run_id).mkdir(parents=True, exist_ok=True)
+    for f in files:
+        shutil.copy2(f, STORE / "runs" / run_id / f.name)
+    return {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
+
+
+def kept(passed):
+    """The files of a pass, when all of them are still as they were written. Otherwise None."""
+    files = {name: STORE / "runs" / passed["run"] / name for name in passed["files"]}
+    try:
+        return files if all(hashlib.sha256(f.read_bytes()).hexdigest() == passed["files"][n] for n, f in files.items()) else None
+    except OSError:
+        return None
+
+
+def plan(commit, base_commit, mine, around):
+    """For --retry. ({check: its earlier pass, which stands}, {check: why it runs again})."""
+    never = ("this worker and container can't be told from any other, so nothing is reused" if not mine else
+             "the tools here don't all answer, so nothing is reused" if not around else
+             "a commit that changes the version is always proven whole" if release(base_commit, commit) else None)
+    if never:
+        return {}, dict.fromkeys(STEPS, never)
+    last, reused, why = last_runs(mine, around), {}, {}
+    for name in STEPS:
+        passed = last.get(name, "it has not run here before")
+        if isinstance(passed, str):
+            why[name] = passed
+            continue
+        paths = changed(passed["commit"], passed["tree"], commit)
+        hits = [p for p in paths or [] if name in reaches(p)]
+        if paths is None:
+            why[name] = f"its pass on `{passed['commit']}` can't be compared with this commit"
+        elif hits:
+            why[name] = f"`{hits[0]}`{f' and {len(hits) - 1} more' if hits[1:] else ''} changed since its pass on `{passed['commit']}`"
+        elif kept(passed) is None:
+            why[name] = f"the log or pictures of its pass on `{passed['commit']}` are gone or were changed"
+        else:
+            reused[name] = passed
+    for name, makers in NEEDS.items():
+        for maker in makers if name not in reused else []:
+            if reused.pop(maker, None):
+                why[maker] = f"{STEPS[name][1]} runs again and needs what this makes"
+    return reused, why
+
+
 def report(result):
-    lines = [f"**Council proof: {'PASS' if result['pass'] else 'FAIL'}**", "",
+    reused = result.get("reused", [])
+    headline = "PASS" if result["pass"] else "FAIL"
+    if reused:
+        headline += f", on a retry that took {len(reused)} of {len(reused) + len(result['steps'])} checks from earlier passes"
+    lines = [f"**Council proof: {headline}**", "",
              f"Commit `{result['commit']}`, tree `{result['tree']}`, on top of {result['base']} `{result['base_commit']}`.", ""]
     if result.get("environment"):
         lines += [f"Ran with {result['environment']}.", ""]
@@ -316,6 +503,16 @@ def report(result):
     lines += ["| Check | Result | Time |", "|---|---|---|"]
     for s in result["steps"]:
         lines.append(f"| {s['title']} | {'pass' if s['pass'] else '**FAIL**'}: {s['detail']} | {s['seconds']} s |")
+    if reused:
+        lines += ["", "**Not run again.** Each of these last ran in this worker's own container on the commit named, passed, and no "
+                  "file it can read has changed since. Their logs and pictures from then are in `reused/`.", "",
+                  "| Check | Passed on commit | Result then | Time then |", "|---|---|---|---|"]
+        lines += [f"| {s['title']} | `{s['commit']}` | {s['detail']} | {s['seconds']} s |" for s in reused]
+    if result.get("retry"):
+        ran = [f"{s['title']}: {result['why'][s['name']]}" for s in result["steps"] if s["name"] in result["why"]]
+        lines += ["", ("Run again, and why. " if reused else "Asked to retry, but nothing could be taken from an earlier pass. ") + "; ".join(ran) + ".",
+                  "", "The checks above the reused ones ran on this commit; the reused ones did not. A review, and a commit that changes "
+                  "the version, run every check: `python3 scripts/proof.py`."]
     return "\n".join(lines) + "\n"
 
 
@@ -523,26 +720,27 @@ def lock(wait=False):
         return None
 
 
-def start(base, image=False):
+def start(base, image=False, retry=False):
     """Run the checks in a process of their own. A lost connection ends this command, not that one."""
     held = lock()
+    mode = ["--retry"] if retry else []
     if not held:
-        running = LOCK.read_text().strip()
-        if running != git("rev-parse", "HEAD"):
-            cannot(f"Another proof is running in this container, for commit {running}. Wait for it with --result.")
+        running = LOCK.read_text().split()
+        if running != [git("rev-parse", "HEAD"), *mode]:
+            cannot(f"Another proof is running in this container, for commit {' '.join(running)}. Wait for it with --result.")
         print("A proof of this commit is already running here. Following it.", flush=True)
         return
     # Before anything of the last run is cleared: this can still find that the proof can't run.
-    command = [sys.executable, str(Path(__file__).resolve()), "--run", "--base", base]
+    command = [sys.executable, str(Path(__file__).resolve()), "--run", "--base", base, *mode]
     name = "council-proof-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
     if image:
         # Nobody holds the lock, so a container left from a run whose `docker` was killed is of no use.
         answers(["docker", "rm", "-f", name])
-        command = in_image("--run", "--base", base, name=name)
+        command = in_image("--run", "--base", base, *mode, name=name)
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
     held.truncate(0)
-    held.write(git("rev-parse", "HEAD") + "\n")
+    held.write(" ".join([git("rev-parse", "HEAD"), *mode]) + "\n")
     held.flush()
     with open(RUN_LOG, "w") as log:
         # It inherits the lock, which is free again when that process ends, however it ends.
@@ -560,7 +758,7 @@ def follow():
             ended = lock()
             print(log.read(), end="", flush=True)
             if ended:
-                commit = LOCK.read_text().strip()
+                commit = LOCK.read_text().split()[0]
                 ended.close()
                 break
             time.sleep(1)
@@ -578,23 +776,50 @@ def landed(base):
     proof = json.loads((OUT / "proof.json").read_text())
     git("fetch", "-q", "origin", "main")
     tree = git("rev-parse", f"{base}^{{tree}}")
+    if proof.get("reused"):
+        raise SystemExit(f"NOT PROVEN: the proof here took {len(proof['reused'])} checks from earlier passes. Run scripts/proof.py, which runs every check.")
     if not proof["pass"] or tree != proof["tree"]:
         raise SystemExit(f"NOT PROVEN: {base} is tree {tree}; the proof ({'pass' if proof['pass'] else 'fail'}) is for {proof['tree']}.\n"
                          "If something else merged first, check out main and run the proof there.")
     print(f"PROVEN: {base} is exactly the proven tree {tree}")
 
 
-def prove(base):
+def prove(base, retry=False):
     commit, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
     base_commit = git("rev-parse", base)
     run_id = f"{os.getpid()}-{time.time_ns()}"
     note_run(run_id, commit, "cut off")
     done, active = {}, {}
+    mine, around = identity(os.environ), surroundings(os.environ)
+    reused, why = plan(commit, base_commit, mine, around) if retry else ({}, {})
+    # Written before any check starts: from here on, a check that runs has no earlier pass to fall back on.
+    if not record({"event": "start", "run": run_id, "commit": commit, "fresh": [n for n in STEPS if n not in reused]}) and reused:
+        reused, why = {}, dict.fromkeys(STEPS, "this run can't be written down, so nothing is reused")
+    for name, passed in reused.items():
+        for file, source in kept(passed).items():
+            (OUT / "reused").mkdir(exist_ok=True)
+            shutil.copy2(source, OUT / "reused" / file)
+        print(f"kept  {name}: passed on {passed['commit']}, nothing it reads has changed", flush=True)
 
     def finish(steps):
         failed = ", ".join(s["name"] for s in steps if not s["pass"])
         result = {"pass": not failed, "commit": commit, "tree": tree, "base": base, "base_commit": base_commit,
                   "environment": environment(), "earlier": earlier(run_id, commit), "steps": steps}
+        if retry:
+            result |= {"retry": True, "why": why, "reused": [{"name": n, "title": STEPS[n][1], "commit": p["commit"], "tree": p["tree"],
+                                                            "detail": p["detail"], "seconds": p["seconds"]} for n, p in reused.items()]}
+        # A pass only counts later if the run ended on the checkout, the tools and the worker it began with.
+        sealed = not any(s["name"] == "unchanged" for s in steps) and bool(mine and around) \
+            and (identity(os.environ), surroundings(os.environ)) == (mine, around)
+        try:
+            passed = {s["name"]: {"detail": s["detail"], "seconds": s["seconds"], "files": keep(run_id, s["name"])}
+                      for s in steps if s["pass"] and s["name"] in STEPS} if sealed else {}
+        except OSError:
+            passed = {}
+        record({"event": "end", "run": run_id, "commit": commit, "tree": tree, "identity": mine, "surroundings": around,
+                "sealed": sealed, "passed": passed})
+        for old in sorted((STORE / "runs").glob("*"), key=lambda f: f.stat().st_mtime)[:-KEPT_RUNS] if (STORE / "runs").is_dir() else []:
+            shutil.rmtree(old, ignore_errors=True)
         note_run(run_id, commit, f"FAIL ({failed})" if failed else "PASS")
         (OUT / "proof.md").write_text(report(result))
         # Last: this file is what says that the run finished.
@@ -615,7 +840,7 @@ def prove(base):
                         "detail": f"package.json and package-lock.json can't be installed as committed, so no other check ran (log: {log})"}])
 
     def column(names):
-        for name in names:
+        for name in [n for n in names if n not in reused]:
             began = active[name] = time.monotonic()
             try:
                 detail, ok = STEPS[name][0](name), True
@@ -644,7 +869,7 @@ def prove(base):
         t.join()
     column(AFTER)
     over.set()
-    steps = [done[n] for n in STEPS]
+    steps = [done[n] for n in STEPS if n not in reused]
     if git("rev-parse", "HEAD") != commit or git("status", "--porcelain"):
         steps.append({"name": "unchanged", "title": "Checkout unchanged", "pass": False, "seconds": 0,
                       "detail": "files or the commit changed while the checks ran"})
@@ -657,6 +882,7 @@ def main():
     for flag in ("--setup", "--check", "--result", "--landed"):
         what.add_argument(flag, action="store_true")
     what.add_argument("--run", action="store_true", help=argparse.SUPPRESS)  # the process that start() leaves running
+    parser.add_argument("--retry", action="store_true", help="an author after a fix: don't run again what passed here and the fix can't reach")
     parser.add_argument("--base", default="origin/main", help="without an origin remote: the main commit this one must contain")
     args = parser.parse_args()
     # Where rustup puts cargo. A shell that started before --setup, or a new one after it, may not have it.
@@ -664,7 +890,9 @@ def main():
     if args.landed:
         return landed(args.base)
     if args.run:
-        return prove(args.base)
+        return prove(args.base, args.retry)
+    if args.retry and (args.setup or args.check or args.result):
+        parser.error("--retry goes with a run, not with --setup, --check or --result")
     if args.setup or args.check or args.result:
         reason = refuse_reason(os.environ, "", True, args.base)
         if reason:
@@ -684,7 +912,7 @@ def main():
     reason = refuse_reason(os.environ, git("status", "--porcelain"), has_base, args.base)
     if reason:
         cannot(reason)
-    start(args.base, check(build=True))
+    start(args.base, check(build=True), args.retry)
     return follow()
 
 
