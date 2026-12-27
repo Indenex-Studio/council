@@ -1,12 +1,17 @@
 <script lang="ts">
   // Code with syntax highlighting and line numbers. highlight.js escapes the text; its output is
-  // only spans with classes.
-  import hljs from "highlight.js/lib/common";
+  // only spans with classes. The text shows at once; colours follow when the highlighter has loaded.
+  import { onMount } from "svelte";
   import DOMPurify from "dompurify";
+  import { highlighter, loadHighlighter } from "./highlight.svelte";
 
   let { code, lang = null }: { code: string; lang?: string | null } = $props();
 
+  onMount(() => void loadHighlighter());
+
   const html = $derived.by(() => {
+    const hljs = highlighter();
+    if (!hljs) return null;
     let out: string;
     try {
       out = lang && hljs.getLanguage(lang) ? hljs.highlight(code, { language: lang }).value : hljs.highlightAuto(code.slice(0, 200_000)).value;
@@ -20,7 +25,7 @@
 
 <div class="code">
   <pre class="nums" aria-hidden="true">{Array.from({ length: lines }, (_, i) => i + 1).join("\n")}</pre>
-  <pre class="src"><code class="hljs">{@html html}</code></pre>
+  <pre class="src"><code class="hljs">{#if html === null}{code}{:else}{@html html}{/if}</code></pre>
 </div>
 
 <style>
