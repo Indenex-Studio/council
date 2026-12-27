@@ -1167,24 +1167,32 @@ async fn a_cloud_review_whose_stream_was_lost_is_asked_for_its_verdict() {
     assert_eq!((l.asked().len(), l.questions()), (5, 1));
 }
 
-/// The stream is lost again on the question itself: acknowledged, and asked once more.
+/// Codex takes the question and starts a turn on it, and that stream is lost too. The turn may still
+/// run, so nothing more is sent, however long Council waits and also after the question is withdrawn.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_question_whose_stream_is_lost_too_is_asked_again() {
+async fn a_question_that_codex_took_and_whose_stream_was_lost_is_not_repeated() {
     let l = lost_review(false).await;
+    // Nothing can take its place: a review of this commit was replaced before.
+    l.step("lost:gone", None);
     l.touch("drop");
     l.touch("finished");
     l.quiet(6);
     l.pass().await;
     assert_eq!((l.waiting().as_deref(), l.asked().len()), (Some("cloud_uncertain"), 1));
-    l.quiet(11);
-    l.pass().await;
-    l.reviewed().await;
-    assert_eq!((l.asked().len(), l.questions()), (2, 2));
+    let m = l.reviewer().cloud_monitor.unwrap();
+    assert!(m.receipt_item.is_some() && m.disconnected, "taken, then lost: {m:?}");
+    for _ in 0..5 {
+        l.quiet(41);
+        l.pass().await;
+    }
+    assert_eq!((l.waiting(), l.asked().len(), l.questions()), (None, 1, 1));
+    assert!(l.verdicts().is_empty());
+    assert_eq!(l.worker(), "idle");
 }
 
-/// The answer is lost twice as well: Claude reviews the same commit instead, and passes it.
+/// The answer is lost as well: Claude reviews the same commit instead, and passes it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_review_whose_answers_are_lost_too_is_replaced_by_claude() {
+async fn a_review_whose_answer_is_lost_too_is_replaced_by_claude() {
     let l = lost_review(false).await;
     let root = l.d.path();
     fs::create_dir(root.join("branches")).unwrap();
@@ -1194,13 +1202,10 @@ async fn a_review_whose_answers_are_lost_too_is_replaced_by_claude() {
         let mut s = l.st.settings.write().unwrap();
         s.claude_path = root.join("fake").display().to_string();
     }
-    for n in 1..=2 {
-        assert_eq!(reviewers(&l.st, &l.t).len(), 1);
-        l.touch("drop");
-        l.quiet(11);
-        l.pass().await;
-        assert_eq!((l.waiting().as_deref(), l.asked().len()), (Some("cloud_uncertain"), n));
-    }
+    l.touch("drop");
+    l.quiet(11);
+    l.pass().await;
+    assert_eq!((l.waiting().as_deref(), l.asked().len()), (Some("cloud_uncertain"), 1));
     autopilot::reconcile(&l.st, &l.sink).await;
     let new: Vec<_> = reviewers(&l.st, &l.t).into_iter().filter(|r| r.id != l.id).collect();
     assert_eq!(new.len(), 1, "{:?}", autopilot::history(&l.st, &l.t.id));
@@ -1508,9 +1513,13 @@ impl LostReview {
         self.sql("UPDATE autopilot_actions SET created_at=created_at-?2 WHERE thread_id=?1", rusqlite::params![self.t.id, minutes * 60_000]);
     }
 
-    /// The reviewer's message, sent `minutes` ago, with nothing heard since.
+    /// A message on the reviewer's timeline from `minutes` ago. The task's own is its final answer.
     fn said(&self, kind: &str, label: &str, text: &str, minutes: i64) {
-        let item = self.st.store.add_item(&self.id, kind, label, text, None, None, None).unwrap();
+        self.says(kind, label, text, minutes, (kind == "assistant").then(|| json!({"final": true})));
+    }
+
+    fn says(&self, kind: &str, label: &str, text: &str, minutes: i64, data: Option<serde_json::Value>) {
+        let item = self.st.store.add_item(&self.id, kind, label, text, data.as_ref(), None, None).unwrap();
         self.sql("UPDATE thread_items SET created_at=created_at-?2 WHERE id=?1", rusqlite::params![item.id, minutes * 60_000]);
     }
 
@@ -1634,7 +1643,7 @@ async fn a_verdict_sent_before_the_stream_was_lost_is_recorded_without_a_questio
             eventually("the correction", || l.steps("correct") == 1).await;
         }
     }
-    for case in ["another commit", "worked on", "written to", "quoted"] {
+    for case in ["another commit", "worked on", "written to", "quoted", "progress", "unmarked", "progress since"] {
         let l = lost_review(false).await;
         l.touch("die");
         let text = match case {
@@ -1642,8 +1651,13 @@ async fn a_verdict_sent_before_the_stream_was_lost_is_recorded_without_a_questio
             "quoted" => format!("{}\nI still have to run the tests.", l.verdict_line("PASS")),
             _ => l.verdict_line("PASS"),
         };
-        l.said("assistant", "Codex", &text, 9);
         match case {
+            "progress" => l.says("assistant", "Codex", &text, 9, Some(json!({"final": false}))),
+            "unmarked" => l.says("assistant", "Codex", &text, 9, None),
+            _ => l.said("assistant", "Codex", &text, 9),
+        }
+        match case {
+            "progress since" => l.says("assistant", "Codex", "I will run one more check.", 8, Some(json!({"final": false}))),
             "worked on" => l.said("tool", "Codex", "cargo test", 8),
             "written to" => l.said("user", "Coordinator", "Look at the tests too", 8),
             _ => {}
@@ -1782,6 +1796,33 @@ async fn a_failure_after_a_pass_counts_and_a_pass_after_a_failure_does_not() {
             cloud_says(&l.st, &l.sink, &l.reviewer(), &l.head, word, "Checked it.").await;
         }
         assert_eq!(l.verdicts(), recorded, "{first} {second}");
+    }
+}
+
+/// The same while disconnected: the review passed the commit, was asked for more, and its stream was
+/// lost after it had sent the opposite. The failure counts, also once the worker is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_sent_before_the_stream_was_lost_counts_after_an_earlier_pass() {
+    for (first, second, recorded) in [(true, "FAIL", &[true, false][..]), (true, "PASS", &[true]), (false, "PASS", &[false])] {
+        for done in [false, true] {
+            let l = lost_review(false).await;
+            l.critical();
+            let r = l.reviewer();
+            l.st.store.add_item(&l.t.id, "review", "Reviewer", "Checked it.", Some(&json!({"passed":first,"commit":l.head,"expected_sha":l.head,
+                "by_thread":r.id,"by_account":r.account_id,"by_backend":"codex","branch":"codex/work"})), Some(if first { "passed" } else { "failed" }), None).unwrap();
+            if done { l.sql("UPDATE threads SET status='done' WHERE id=?1", [&l.t.id]); }
+            // Progress alone changes nothing.
+            l.says("assistant", "Codex", &l.verdict_line(second), 9, Some(json!({"final": false})));
+            l.quiet(6);
+            l.pass().await;
+            assert_eq!(l.verdicts(), [first]);
+            l.said("assistant", "Codex", &l.verdict_line(second), 7);
+            l.quiet(6);
+            for _ in 0..2 { l.pass().await; }
+            assert_eq!(l.verdicts(), recorded, "{first} {second} {done}");
+            assert!(l.asked().is_empty(), "{:?}", l.asked());
+            assert_eq!(l.reviewer().status, "done");
+        }
     }
 }
 

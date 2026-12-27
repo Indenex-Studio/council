@@ -54,7 +54,7 @@
 //! A cloud reviewer whose stream was lost has an unknown outcome: its remote turn may still run, and
 //! Council can't look passively. A verdict it had sent before that is recorded as it is
 //! (`recover_verdict`). Otherwise, while Council still monitors the task, it asks for the verdict a few
-//! times (`ask_lost_review`), and no more once a question had no answer of any kind (`asking_over`).
+//! times (`ask_lost_review`), and no more once the outcome of a question is unknown too (`asking_over`).
 //! When that brings nothing, and no other review of that head is under way, Council starts another one
 //! with another provider, or wherever one can run after `LOST_REVIEW_MS` without a sign
 //! (`replace_lost`): a review only reads, so a second one can't do harm. When that one is lost too,
@@ -90,15 +90,8 @@ const LOST_REVIEW_MS: i64 = CloudMonitor::QUIET_MS;
 /// after each question (5, 10, 20, 40 minutes): the last one still comes before [`LOST_REVIEW_MS`].
 const ASK_LOST_MS: i64 = 5 * 60_000;
 const ASKS: usize = 4;
-/// Questions that Codex took and whose answer was lost before Council asks no more. One question that
-/// Codex never answered for at all is enough (see [`asking_over`]).
-const LOST_QUESTIONS: usize = 2;
-/// How long Council waits for the record of why a question's stream ended before it goes without.
-const LOSS_RECORD_MS: i64 = 60_000;
-/// The step that records, on the reviewer, that a question (its id follows) has an unknown outcome,
-/// and in its detail whether Codex had answered for the task with that message.
+/// The step that records, on the reviewer, that a question (its id follows) has an unknown outcome.
 const LOST_ANSWER: &str = "lost-answer:";
-const UNACKNOWLEDGED: &str = "unacknowledged";
 /// How long after its turn a review that the coordinator started may still get its verdict recorded,
 /// or be written to, before it counts as one without a verdict.
 const NO_VERDICT_MS: i64 = 10 * 60_000;
@@ -1558,41 +1551,17 @@ fn review_head(st: &AppState, r: &Thread, target: &str) -> Result<Option<String>
 }
 
 /// Another question can't settle this review. A question whose outcome is unknown may be running in
-/// the task, so Council sends no more after one that Codex never answered for (the launcher failed at
-/// once, say) or after [`LOST_QUESTIONS`] that it did. Nor does it ask for a verdict that it has read
-/// and that was refused. Decided from saved steps alone, so a restart changes nothing.
+/// the task, whether or not Codex was seen to take it, so Council never sends another one after it.
+/// Nor does it ask for a verdict that it has read and that was refused. Decided from saved steps
+/// alone, so a restart changes nothing.
 fn asking_over(st: &AppState, r: &Thread) -> Result<bool> {
     let steps = history(st, &r.id)?;
-    let lost: Vec<_> = steps.iter().filter(|c| c.action.starts_with(LOST_ANSWER)).collect();
-    if lost.iter().any(|c| c.detail.as_deref() == Some(UNACKNOWLEDGED)) {
+    let open = st.store.cloud_open(&r.id)?;
+    if steps.iter().any(|c| c.action.starts_with(LOST_ANSWER)) || own_question(&open).is_some_and(|m| m.status.as_deref() == Some("cloud_uncertain")) {
         return Ok(true);
     }
-    let unrecorded = st.store.cloud_open(&r.id)?.iter()
-        .filter(|m| m.label == "Council" && m.text == ASK_VERDICT && m.status.as_deref() == Some("cloud_uncertain"))
-        .filter(|m| !lost.iter().any(|c| c.action.strip_prefix(LOST_ANSWER) == Some(m.id.as_str())))
-        .count();
-    if lost.len() + unrecorded >= LOST_QUESTIONS {
-        return Ok(true);
-    }
-    let refused = steps.iter().any(|c| c.action == "cloud-verdict" && c.completed);
-    Ok(refused && assignment(st, r)?.is_some_and(|(_, head)| steps.iter().any(|c| c.action == "cloud-verdict" && c.completed && c.sha == head)))
-}
-
-/// Record the unknown outcome of Council's question, once. Whether Codex had taken it is read from
-/// the monitor's own record of that message: its receipt, or progress since.
-fn note_lost_answer(st: &AppState, r: &Thread, head: &str, m: &Item, now: i64) -> Result<()> {
-    let Some(monitor) = &r.cloud_monitor else { return Ok(()) };
-    let loss = monitor.disconnect.as_ref().filter(|d| d.item.as_deref() == Some(m.id.as_str()));
-    // The monitor saves why the stream ended just after the message is held.
-    if loss.is_none() && now - last_sign(r, now) < LOSS_RECORD_MS {
-        return Ok(());
-    }
-    let taken = loss.is_some_and(|d| monitor.receipt_item.as_deref() == Some(m.id.as_str()) || d.last_progress.is_some_and(|at| at >= m.created_at));
-    let step = format!("{LOST_ANSWER}{}", m.id);
-    if claim(st, &r.id, head, &step, Some(if taken { "taken" } else { UNACKNOWLEDGED }))? {
-        complete(st, &r.id, head, &step);
-    }
-    Ok(())
+    let refused = |head: &str| steps.iter().any(|c| c.action == "cloud-verdict" && c.completed && c.sha == head);
+    Ok(assignment(st, r)?.is_some_and(|(_, head)| refused(&head)))
 }
 
 /// The reviews of this commit decide it: one failed it, or it has every pass it needs. Critical work
@@ -2317,10 +2286,9 @@ async fn recover_verdict(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<
         return Ok(());
     }
     let Some((target, _)) = assignment(st, r)?.filter(|(t, _)| !archived(t)) else { return Ok(()) };
+    // Read even if it has a verdict already: a failure after its own pass still counts.
+    cloud_verdict(st, r, &target).await?;
     let answered = || -> Result<bool> { Ok(verdicts(&st.store.items(&target, None)?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, &target, &r.id)) };
-    if !answered()? {
-        cloud_verdict(st, r, &target).await?;
-    }
     let now = st.store.thread(&r.id)?;
     if !answered()? || now.status == "done" || !super::same_run(st, r)? {
         return Ok(());
@@ -2358,7 +2326,11 @@ async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<
     let Some((target, head)) = assignment(st, r)? else { return withdraw_question(st, sink, r).await };
     let now = now_ms();
     if let Some(m) = own.filter(|m| m.status.as_deref() == Some("cloud_uncertain")) {
-        note_lost_answer(st, r, &head, m, now)?;
+        // Kept after the question itself is withdrawn.
+        let step = format!("{LOST_ANSWER}{}", m.id);
+        if claim(st, &r.id, &head, &step, None)? {
+            complete(st, &r.id, &head, &step);
+        }
     }
     let steps: Vec<_> = history(st, &r.id)?.into_iter().filter(|c| c.action.starts_with("ask-verdict:")).collect();
     let quiet = now - steps.iter().map(|c| c.created_at).max().unwrap_or(0).max(last_sign(r, now));
@@ -2387,11 +2359,6 @@ async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<
     }
     let sent = async {
         match own.and_then(|m| m.status.as_deref().map(|s| (m, s))) {
-            // Codex took the question and its stream was lost again: safe to ask once more.
-            Some((m, s @ "cloud_uncertain")) => {
-                super::recover_cloud(st, sink, &r.id, r.generation, &m.id, s).await?;
-                super::send(st.clone(), sink.clone(), &r.id, ASK_VERDICT, "Council").await
-            }
             // Refused as busy, or held for want of a slot: the same message again.
             Some((m, s)) => super::recover_cloud(st, sink, &r.id, r.generation, &m.id, s).await,
             None => super::send(st.clone(), sink.clone(), &r.id, ASK_VERDICT, "Council").await,
@@ -3035,8 +3002,9 @@ fn cloud_reviewer_target(st: &AppState, t: &Thread) -> Option<String> {
 
 /// The message that a reviewer's verdict is read from. After a completed turn that is its newest one,
 /// also when only its monitor was stopped since. A Codex turn whose stream was lost may have sent its
-/// report first: that one counts when the task said and did nothing after it, nobody else wrote to
-/// it since and it has been quiet for [`ASK_LOST_MS`].
+/// report first: that one counts only when Codex itself marked it as the turn's final answer (a
+/// progress message can end with a verdict line too), the task said and did nothing after it, nobody
+/// else wrote to it since and it has been quiet for [`ASK_LOST_MS`].
 fn final_answer(st: &AppState, r: &Thread) -> Result<Option<Item>> {
     let web = super::claude_cloud::applies(r);
     let completed = r.cloud && matches!(r.status.as_str(), "idle" | "stopped") && cloud_turn_completed(r);
@@ -3049,7 +3017,8 @@ fn final_answer(st: &AppState, r: &Thread) -> Result<Option<Item>> {
     }
     let now = now_ms();
     let last = items.find(|i| i.kind != "system" && !(i.kind == "user" && i.label == "Council" && i.text == ASK_VERDICT));
-    Ok(last.filter(|i| i.kind == "assistant" && now - i.created_at.max(last_sign(r, now)) >= ASK_LOST_MS))
+    let marked = |i: &Item| i.kind == "assistant" && i.data.as_ref().is_some_and(|d| d["final"] == true);
+    Ok(last.filter(|i| marked(i) && now - i.created_at.max(last_sign(r, now)) >= ASK_LOST_MS))
 }
 
 /// Record a cloud reviewer's verdict from the end of its turn ([`final_answer`]), once. The verdict
