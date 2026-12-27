@@ -120,7 +120,11 @@ def state_folder():
     """Where the log and the lock live. Every launcher has to pick the same one."""
     base = os.environ.get("XDG_STATE_HOME", "")
     if not os.path.isabs(base):
-        base = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local/state")
+        # HOME decides, as for every other program. The account's own folder only when HOME can't be one.
+        home = os.environ.get("HOME", "")
+        if not (os.path.isabs(home) and os.path.isdir(home)):
+            home = pwd.getpwuid(os.getuid()).pw_dir
+        base = os.path.join(home, ".local/state")
     choices = [os.path.join(base, "council", "startup")]
     runtime = os.environ.get("XDG_RUNTIME_DIR", "")
     if os.path.isabs(runtime):

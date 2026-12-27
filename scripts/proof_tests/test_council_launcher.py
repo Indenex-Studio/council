@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "council-launcher.py"
 spec = importlib.util.spec_from_file_location("council_launcher", LAUNCHER)
@@ -620,6 +621,35 @@ class Telling(Fixture):
         log("result", reason=SECRET)
         self.assertLess(os.path.getsize(log.path), launcher.MAX_LOG + 1000)
         self.assertEqual(json.loads(Path(log.path).read_text().splitlines()[-1])["reason"], "other")
+
+    def test_without_a_state_folder_set_the_log_goes_below_home(self):
+        # HOME isn't this account's folder here. That one must stay untouched.
+        account = Path(launcher.pwd.getpwuid(os.getuid()).pw_dir)
+        self.assertNotEqual(account.resolve(), self.root)
+        theirs = account / ".local/state/council/startup"
+        before = sorted(theirs.iterdir()) if theirs.exists() else None
+        self.plan(there=False)
+        for unset in (None, "", "relative/state"):
+            self.assertEqual(self.launch(env={"XDG_STATE_HOME": unset}).wait(10), 1)
+        folder = self.root / ".local/state/council/startup"
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        logs = list(folder.glob("startup-*.log"))
+        self.assertEqual(len(logs), 3)
+        for path in [*logs, folder / "launcher.lock"]:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(theirs.iterdir()) if theirs.exists() else None, before)
+        self.assertFalse((self.root / "state/council").exists())
+
+    def test_a_home_that_cannot_be_one_gives_way_to_the_accounts_folder(self):
+        account = self.root / "account"
+        account.mkdir()
+        entry = mock.Mock(pw_dir=str(account))
+        for home in (None, "", "relative", str(self.root / "nowhere")):
+            env = {} if home is None else {"HOME": home}
+            with self.subTest(home), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(launcher.pwd, "getpwuid", return_value=entry):
+                self.assertEqual(launcher.state_folder(), str(account / ".local/state/council/startup"))
+        self.assertFalse((self.root / "nowhere").exists())
 
     def test_a_folder_that_cannot_be_used_falls_back_to_the_runtime_folder(self):
         (self.root / "state/council").write_text("a file in the way")

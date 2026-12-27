@@ -53,6 +53,13 @@ Council needs no change. A start counts in two steps:
 2. **Opened.** `$XDG_RUNTIME_DIR/council/mcp.sock` was made after this launch and accepts a connection. Council
    makes it after opening its database and creating its window.
 
+The lock on `council.db`, which the packaging notes suggest, isn't used: it comes before the window, and another
+program that has the database open looks the same. With the real app of v0.1.69's code on a virtual display the
+lock was there after 0.36 s and the socket after 0.69 s, and the window was fully drawn when the launcher called
+it open. A Retry needs no look at the lock either, because it first looks for Council's process. For the same
+reason an update that restarts Council counts as opened, although the first copy ends within seconds. A box with
+its own init has its own runtime folder, so there only the first step counts.
+
 If only the first is seen in time, the launcher says so in a notification and leaves Council alone. Anyone
 who changes `mcp::socket_path` or the `mcp`/`node` arguments in `main.rs` has to change the launcher too.
 
@@ -90,8 +97,9 @@ starting a second.
 
 ## The log
 
-`$XDG_STATE_HOME/council/startup/` (or `~/.local/state/council/startup/`, or `$XDG_RUNTIME_DIR/council-startup/`
-when that can't be written), folder 0700, files 0600. One JSON-lines file per launch, 256 KiB at most, the
+`$XDG_STATE_HOME/council/startup/`, or `$HOME/.local/state/council/startup/` when that isn't set. The account's
+own home folder is used only when `HOME` isn't an existing absolute folder, and
+`$XDG_RUNTIME_DIR/council-startup/` when the chosen one can't be written. Folder 0700, files 0600. One JSON-lines file per launch, 256 KiB at most, the
 newest ten are kept. A line holds the time, elapsed milliseconds, the step, and fixed words and numbers:
 state, health, attempt, exit code, reason. Text that a program printed never gets in, nor do names or paths.
 
