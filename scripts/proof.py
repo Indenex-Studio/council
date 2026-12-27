@@ -237,12 +237,17 @@ AFTER = ["sandbox", "restart"]  # need the built app, and a quiet machine to dra
 # For --retry. What a check uses that only another check of the same run makes: the built app, and the built
 # front end that the Rust library compiles in. Such a check never runs on what an earlier run left behind.
 NEEDS = {"rust": ["build"], "sandbox": ["build"], "restart": ["build"]}
-# For --retry. The only changes known to stay out of reach of some checks; any other path reaches every check.
-# The front-end checks read src/ and the root's settings, never the Rust side. The headless build has no Tauri and
-# so no front end. Everything else reads across the checkout: the Rust tests take in docs/samples, scripts and
-# node_modules, and the app holds the front end. scripts/proof_tests/test_retry.py holds these to the files.
-FRONT_END_FILE = r"\.([cm]?[jt]sx?|svelte)$"  # on the Rust side, vitest and svelte-check would still pick these up
-SPARED = [(("src-tauri/src/", "src-tauri/tests/"), FRONT_END_FILE, {"frontend", "types"}), (("src/",), r"\.rs$", {"offline"})]
+# For --retry. Which checks a changed path can stay out of reach of. Every path reaches every check, except
+# plain source files that match a line of SOURCES in full and nothing in GLOBAL, which is looked at first.
+# GLOBAL: what decides how anything is built or run, wherever it lies: manifests, lock files, build scripts,
+# settings for tools, hidden files and folders, and folders of installed or built things.
+# SOURCES: the front-end checks read src/ and the root's settings, never Rust files. The headless build has no
+# Tauri and so no front end. Everything else reads across the checkout: the Rust tests take in docs/samples,
+# scripts and node_modules, and the app holds the front end. scripts/proof_tests/test_retry.py holds these to the files.
+GLOBAL = (r"(?i)(^|/)(\.[^/]*|node_modules|target|dist|gen|build\.rs|cargo\.[^/]*|package[^/]*\.json|rust-toolchain[^/]*|"
+          r"[^/]*\.(lock|toml)|[^/]*(config|setup|workspace)[^/]*)(/|$)")
+SOURCES = [(r"src-tauri/(src|tests)/([\w-]+/)*[\w-]+\.rs", {"frontend", "types"}),
+           (r"src/([\w-]+/)*[\w-]+(\.[\w-]+)*\.(ts|svelte|css)", {"offline"})]
 PICTURES = {"restart": ["window-1.png", "window-2.png"]}
 VERSIONED = ("package.json", "src-tauri/tauri.conf.json", "src-tauri/Cargo.toml")
 
@@ -407,7 +412,8 @@ def last_runs(mine, around):
 
 def changed(passed, tree, commit):
     """Every path that differs between a commit that passed and this one, or None when that can't be known for
-    sure: the commit is gone, isn't named in full, isn't the tree that passed, or this one isn't built on it."""
+    sure: the commit is gone, isn't named in full, isn't the tree that passed, or this one isn't built on it.
+    Also None when anything but a plain file changed: a link or another repository can stand for any path."""
     def asks(*args):
         return subprocess.run(["git", "--no-replace-objects", *args], cwd=ROOT, capture_output=True, text=True)
     for args, wanted in ((("rev-parse", "--verify", "--quiet", "--end-of-options", passed + "^{commit}"), passed),
@@ -417,14 +423,16 @@ def changed(passed, tree, commit):
         if got.returncode or got.stdout.strip() != wanted:
             return None
     # Plumbing, so no setting hides a change; and a rename is the old path gone and the new one added.
-    got = asks("diff-tree", "-r", "--no-renames", "--name-only", "-z", "--end-of-options", passed, commit)
-    return None if got.returncode else [p for p in got.stdout.split("\0") if p]
+    got = asks("diff-tree", "-r", "--no-renames", "-z", "--end-of-options", passed, commit)
+    entries = got.stdout.split("\0")[:-1]  # ":mode before, mode after, ..." and then its path, in turn
+    plain = all(set(e.split()[:2]) <= {":000000", ":100644", ":100755", "000000", "100644", "100755"} for e in entries[::2])
+    return None if got.returncode or len(entries) % 2 or not plain else entries[1::2]
 
 
 def reaches(path):
     """The checks a changed file can reach: all of them, unless it is known to stay out of reach of some."""
-    for under, unless, spared in SPARED:
-        if path.startswith(under) and not re.search(unless, path):
+    for source, spared in [] if re.search(GLOBAL, path) else SOURCES:
+        if re.fullmatch(source, path):
             return [n for n in STEPS if n not in spared]
     return list(STEPS)
 

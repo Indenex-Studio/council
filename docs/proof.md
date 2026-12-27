@@ -94,16 +94,20 @@ It runs what failed and everything the fix can reach. It leaves a check out only
 When any of this is not certain, the check runs. Only two kinds of change are known to stay out of reach of
 some checks:
 
-| A change only in | Does not reach |
+| A change only to | Does not reach |
 |---|---|
-| `src-tauri/src/` and `src-tauri/tests/`, except front-end files there | Front-end tests, front-end types |
-| `src/`, except `.rs` files there | Orchestration without the desktop |
+| Rust files (`.rs`) under `src-tauri/src/` and `src-tauri/tests/` | Front-end tests, front-end types |
+| `.ts`, `.svelte` and `.css` files under `src/` | Orchestration without the desktop |
 
-A change to anything else reaches every check: manifests, lock files, build settings, `scripts/`, `docs/`, the
-workflows, a file in a new place. The Rust tests read across the checkout (recorded samples in `docs/`, scripts,
-`node_modules`) and the app holds the front end, so no change is kept from them. The Rust check and the two
-window checks use the app and front end that the build makes, so when one of them runs, the build runs first in
-the same run.
+A change to anything else reaches every check. That is decided before the table is looked at, wherever the
+file lies, for manifests, lock files, build scripts (`build.rs`), settings for tools (a name with `config`, `setup`
+or `workspace` in it, any `.toml`), hidden files and folders, and folders named `node_modules`, `target`, `dist` or
+`gen`. It also holds for every other kind of file in those two folders, such as a test's stand-in script or a
+recorded result, and for `scripts/`, `docs/`, the workflows and a file in a new place. A link or another
+repository among the changes reaches every check too, because it can stand for any path. The Rust tests read
+across the checkout (recorded samples in `docs/`, scripts, `node_modules`) and the app holds the front end, so no
+change is kept from them. The Rust check and the two window checks use the app and front end that the build
+makes, so when one of them runs, the build runs first in the same run.
 
 Three things always run every check:
 

@@ -233,11 +233,58 @@ class NoReuse(Repo):
         self.commit("move")
         self.assertEqual(self.retry()[0], ALL)
         self.git("rm", "-q", "src/a.md")
-        self.commit("delete")
+        self.commit("delete what is no source file")
+        self.assertEqual(self.retry()[0], ALL)
+        self.change("src/lib/a.ts")
+        self.assertEqual(self.retry()[0], sorted(set(ALL) - {"offline"}))
+        self.git("rm", "-q", "src/lib/a.ts")
+        self.commit("delete a source file")
         self.assertEqual(self.retry()[0], sorted(set(ALL) - {"offline"}))
         self.git("mv", "src/main.ts", "src-tauri/src/main.rs")
         self.commit("move across")
         self.assertEqual(self.retry()[0], ALL)
+
+    def test_a_manifest_lock_file_or_setting_inside_the_source_folders_reaches_every_check(self):
+        self.passed()
+        nested = ("src/package-lock.json", "src/lib/package.json", "src-tauri/tests/fixture/Cargo.lock", "src-tauri/src/x/Cargo.toml",
+                  "src-tauri/src/build.rs", "src/vite.config.ts", "src/lib/vitest.setup.ts", "src-tauri/src/.cargo/config.toml", "src/.npmrc")
+        for path in nested:  # added, then changed
+            for _ in range(2):
+                self.change(path)
+                ran, said = self.retry()
+                self.assertEqual(ran, ALL, path)
+                self.assertIn(f"`{path}` changed since its pass on", said)
+        # Moved to where it would be a source file, and a source file moved to where it is one of these.
+        for before, after in (("src-tauri/src/build.rs", "src-tauri/src/built.rs"), ("src-tauri/src/built.rs", "src-tauri/src/x/build.rs"),
+                              ("src/vite.config.ts", "src/vite.ts"), ("src/vite.ts", "src/lib/setup.ts"), ("src/main.ts", "src/package.json"),
+                              ("src-tauri/tests/fixture/Cargo.lock", "src-tauri/tests/fixture/lock.rs")):
+            self.git("mv", before, after)
+            self.commit(f"move {before}")
+            self.assertEqual(self.retry()[0], ALL, before)
+        # Deleted.
+        for path in ("src/package-lock.json", "src/lib/package.json", "src-tauri/src/x/Cargo.toml", "src-tauri/src/x/build.rs", "src/lib/setup.ts",
+                     "src-tauri/src/.cargo/config.toml", "src/.npmrc"):
+            self.git("rm", "-q", path)
+            self.commit(f"delete {path}")
+            self.assertEqual(self.retry()[0], ALL, path)
+        # With all of that behind, a plain source file is still told apart.
+        self.change("src-tauri/src/lib.rs")
+        self.assertEqual(self.retry()[0], sorted(set(ALL) - {"frontend", "types"}))
+
+    def test_a_link_or_another_repository_among_the_changes_reaches_every_check(self):
+        self.passed()
+        (self.root / "src/lib").mkdir()
+        (self.root / "src/lib/linked.ts").symlink_to("../../package.json")
+        self.commit("a link that looks like a source file")
+        ran, said = self.retry()
+        self.assertEqual(ran, ALL)
+        self.assertIn("can't be compared with this commit", said)
+        (self.root / "src/lib/linked.ts").unlink()
+        self.write("src/lib/linked.ts", "now a file")
+        self.commit("the link becomes a file")
+        self.assertEqual(self.retry()[0], ALL)
+        self.change("src/lib/linked.ts")
+        self.assertEqual(self.retry()[0], sorted(set(ALL) - {"offline"}))
 
     def test_an_older_pass_is_stale_once_the_check_failed_since(self):
         self.passed()
@@ -440,25 +487,51 @@ class Deciding(unittest.TestCase):
     def test_which_checks_a_path_reaches(self):
         every = list(proof.STEPS)
         rust_side, front = [n for n in every if n not in ("frontend", "types")], [n for n in every if n != "offline"]
-        for path, reached in (("src-tauri/src/projects/mod.rs", rust_side), ("src-tauri/tests/fakes/fake_gh.sh", rust_side),
-                              ("src-tauri/src/optimization/routing.snapshot.json", rust_side),
-                              ("src/lib/api.svelte.ts", front), ("src/App.svelte", front), ("src/app.css", front), ("src/a.rs", every),
-                              # What only looks like one of those.
-                              ("src-tauri/src/x.test.ts", every), ("src-tauri/tests/x.spec.mjs", every), ("src-tauri/src/a.svelte", every),
-                              ("src-tauri/Cargo.toml", every), ("src-tauri/Cargo.lock", every), ("src-tauri/build.rs", every),
-                              ("src-tauri/tauri.conf.json", every), ("src-tauri/capabilities/default.json", every), ("src-tauri/srcs/a.rs", every),
-                              ("srcs/a.ts", every), ("src", every), ("package.json", every), ("package-lock.json", every), ("tsconfig.json", every),
-                              ("vite.config.ts", every), ("vitest.config.ts", every), ("svelte.config.js", every), ("index.html", every),
-                              ("public/sw.js", every), ("scripts/proof.py", every), ("scripts/proof_tests/test_retry.py", every),
-                              ("scripts/orchestration-offline.py", every), ("docs/samples/claude-chat.jsonl", every), ("docs/proof.md", every),
-                              ("AGENTS.md", every), (".github/workflows/main.yml", every), (".gitignore", every), ("rust-toolchain.toml", every),
-                              (".cargo/config.toml", every), ("docs/src/a.rs", every), ("x/src-tauri/src/a.rs", every)):
-            self.assertEqual(proof.reaches(path), reached, path)
+        for path in ("src-tauri/src/lib.rs", "src-tauri/src/projects/mod.rs", "src-tauri/src/projects/worker/disconnect/tests.rs",
+                     "src-tauri/tests/integration.rs", "src-tauri/src/orchestration/handler_tests.rs"):
+            self.assertEqual(proof.reaches(path), rust_side, path)
+        for path in ("src/main.ts", "src/lib/api.svelte.ts", "src/App.svelte", "src/app.css", "src/vite-env.d.ts", "src/lib/chat.mounted.test.ts",
+                     "src/views/Settings.svelte", "src/lib/optimization/types.ts"):
+            self.assertEqual(proof.reaches(path), front, path)
+
+    def test_everything_else_reaches_every_check(self):
+        for path in (
+                # Manifests, lock files and build scripts, also deep inside the source folders and under other names.
+                "src/package-lock.json", "src/package.json", "src/lib/package.json", "src/lib/x/package-lock.json", "src/yarn.lock", "src/pnpm-lock.yaml",
+                "src-tauri/tests/fixture/Cargo.lock", "src-tauri/tests/fixture/Cargo.toml", "src-tauri/src/Cargo.toml", "src-tauri/src/x/Cargo.lock",
+                "src-tauri/src/build.rs", "src-tauri/src/x/build.rs", "src-tauri/tests/build.rs", "src-tauri/src/BUILD.RS", "src-tauri/tests/cargo.LOCK",
+                "src-tauri/src/Build.rs", "src-tauri/src/Cargo.rs", "src/Config.ts", "src/lib/Setup.ts", "src/lib/viteConfig.ts", "src/Package.json",
+                "src-tauri/Cargo.toml", "src-tauri/Cargo.lock", "src-tauri/build.rs", "package.json", "package-lock.json",
+                # Settings for tools, and tools.
+                "src/vite.config.ts", "src/lib/vitest.config.ts", "src/svelte.config.ts", "src/tsconfig.ts", "src/lib/setup.ts", "src/vitest.setup.ts",
+                "src/vitest.workspace.ts", "src/lib/config/a.ts", "src-tauri/src/config.rs", "src-tauri/tests/config/a.rs", "src/tsconfig.json",
+                "src-tauri/src/rust-toolchain.rs", "src-tauri/src/x/rust-toolchain.toml", "src-tauri/src/clippy.toml", "src-tauri/tauri.conf.json",
+                "src-tauri/capabilities/default.json", "tsconfig.json", "vite.config.ts", "vitest.config.ts", "svelte.config.js", "rust-toolchain.toml",
+                # Hidden files and folders, and folders of installed or built things.
+                "src/.npmrc", "src/lib/.env.ts", "src/.hidden/a.ts", "src-tauri/src/.cargo/config.toml", "src-tauri/src/.cargo/a.rs", "src-tauri/tests/.a.rs",
+                "src/node_modules/x/index.ts", "src/lib/dist/a.ts", "src-tauri/src/target/a.rs", "src-tauri/src/gen/a.rs", ".cargo/config.toml", ".gitignore",
+                ".github/workflows/main.yml",
+                # A kind of file the table doesn't name, where it does name the folder.
+                "src-tauri/src/optimization/routing.snapshot.json", "src-tauri/tests/fakes/fake_gh.sh", "src-tauri/tests/fakes/fake_routed.py",
+                "src-tauri/src/x.test.ts", "src-tauri/tests/x.spec.mjs", "src-tauri/src/a.svelte", "src-tauri/src/a.rs.bak", "src-tauri/src/a.test.rs",
+                "src-tauri/src/a", "src/a.rs", "src/a.js", "src/a.json", "src/a.md", "src/lib/a.html", "src/lib/a.tsx", "src/a.ts.orig", "src/a", "src/a.wasm",
+                "src/a b/c.ts", "src/lib/x.y/a.ts", "src-tauri/src/a b/c.rs", "src-tauri/src/x.y/a.rs", "src/lib/a b.ts", "src/lib/a\n.ts", "src-tauri/src/a\nb.rs", "src/lib/../../package.ts",
+                # A folder the table doesn't name, also when it only looks like one that it does.
+                "src-tauri/srcs/a.rs", "src-tauri/src", "src-tauri/a.rs", "src-tauri/icons/a.rs", "srcs/a.ts", "src", "src/", "x/src/a.ts", "x/src-tauri/src/a.rs",
+                "docs/src/a.rs", "docs/src-tauri/src/a.rs", "/src/a.ts", "./src/a.ts", "Src/a.ts", "src-tauri/SRC/a.rs", "",
+                "index.html", "public/sw.js", "scripts/proof.py", "scripts/proof_tests/test_retry.py", "scripts/orchestration-offline.py",
+                "docs/samples/claude-chat.jsonl", "docs/proof.md", "AGENTS.md", "README.md", "new-at-the-top"):
+            self.assertEqual(proof.reaches(path), list(proof.STEPS), path)
+        # Each rule is there, and looked at before any folder is.
+        for path in ("src/lib/.a.ts", "src/node_modules/a.ts", "src-tauri/src/target/a.rs", "src-tauri/src/build.rs", "src/cargo.ts",
+                     "src/package.json", "src-tauri/src/rust-toolchain.rs", "src/a.lock", "src/a.toml", "src/config.ts", "src/setup.ts", "src/workspace.ts"):
+            self.assertTrue(re.search(proof.GLOBAL, path), path)
+        self.assertEqual([sorted(spared) for _, spared in proof.SOURCES], [["frontend", "types"], ["offline"]])
 
     def test_the_built_app_and_front_end_are_never_left_over_from_another_run(self):
         self.assertEqual(proof.NEEDS, {"rust": ["build"], "sandbox": ["build"], "restart": ["build"]})
         self.assertEqual(set(proof.NEEDS) | {"build", "offline", "frontend", "types", "tools"}, set(proof.STEPS))
-        self.assertEqual(sorted(n for *_, spared in proof.SPARED for n in spared), ["frontend", "offline", "types"])
+        self.assertEqual(sorted(n for _, spared in proof.SOURCES for n in spared), ["frontend", "offline", "types"])
 
     def test_what_the_spared_checks_can_read_is_as_the_table_says(self):
         # The front-end checks: only src/, by the settings in the root, and nothing there names the Rust side.
@@ -466,9 +539,6 @@ class Deciding(unittest.TestCase):
         naming = [str(f.relative_to(REPO)) for f in [*(REPO / "src").rglob("*"), *REPO.glob("*.ts"), *REPO.glob("*.js"), REPO / "index.html"]
                   if f.is_file() and f.suffix in (".ts", ".js", ".svelte", ".html", ".css") and re.search(r"src-tauri/|\.\./\.\./(docs|scripts)", f.read_text())]
         self.assertEqual(naming, [])
-        # No front-end test lives on the Rust side, where a change is taken not to reach the front-end checks.
-        self.assertEqual([f for f in subprocess.run(["git", "ls-files", "src-tauri"], cwd=REPO, capture_output=True, text=True).stdout.split()
-                          if re.search(proof.FRONT_END_FILE, f)], [])
         # The headless build: no Tauri, and it only leaves the Rust side for the tests' fakes and the recorded samples.
         generator = (REPO / "scripts/orchestration-offline.py").read_text()
         self.assertIn('if not line.startswith(("tauri", "webkit", "whisper", "gtk"))', generator)
@@ -521,6 +591,18 @@ class Comparing(Repo):
         (self.root / "src-tauri/src/lib.rs").chmod(0o755)
         self.commit("mode")
         self.assertEqual(self.changed(before, self.git("rev-parse", f"{before}^{{tree}}")), ["src-tauri/src/lib.rs"])
+        # A link, or another repository, can stand for any path: added, changed, replaced by a file, or removed.
+        for step, (make, undo) in enumerate(((lambda: (self.root / "src/a.ts").symlink_to("main.ts"), lambda: (self.root / "src/a.ts").unlink()),
+                                             (lambda: self.git("update-index", "--add", "--cacheinfo", f"160000,{self.first},src/sub"),
+                                              lambda: self.git("rm", "-q", "--cached", "src/sub")))):
+            before = self.git("rev-parse", "HEAD")
+            make()
+            there = self.commit(f"special {step}") if step == 0 else (self.git("commit", "-qm", "sub"), self.git("rev-parse", "HEAD"))[1]
+            self.assertIsNone(self.changed(before, self.git("rev-parse", f"{before}^{{tree}}")), step)
+            undo()
+            gone = self.commit(f"gone {step}") if step == 0 else (self.git("commit", "-qm", "sub gone"), self.git("rev-parse", "HEAD"))[1]
+            self.assertIsNone(self.changed(there, self.git("rev-parse", f"{there}^{{tree}}")), step)
+            self.assertEqual(self.changed(gone, self.git("rev-parse", f"{gone}^{{tree}}")), [])
 
     def test_gives_no_answer_when_the_pass_cant_be_placed(self):
         second = self.change("src/main.ts")
