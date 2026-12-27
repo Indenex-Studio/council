@@ -19,28 +19,32 @@ declaration.
 Command identity
 ----------------
 One step is: the ordered argument list, the folder it runs in (relative to the
-checkout), the build profile, and the package scripts the command resolves to:
+checkout), the build profile, and the package scripts of that folder:
 
 - ``npm test`` and ``npm run <name>`` resolve to the script text in the
   ``package.json`` of the step's folder, with its ``pre``/``post`` hooks. The
-  *effective* command is the script's words plus anything after ``--``. A
-  script or hook that starts npm, npx or a shell would run further scripts
-  that are not part of the identity, so it is ambiguous.
+  *effective* command is the script's words plus anything after ``--``.
 - ``npx <tool> ...`` is the tool invocation itself.
 - ``cargo``: ``--release`` / ``--profile`` set the profile, otherwise the
   subcommand's default (``dev`` for ``test``).
+- A command, script or hook that hands the work to something this module can't
+  follow (a shell, another package manager, a task runner, ``npm`` or ``npx``
+  inside a script, ``node --run``) is ambiguous.
+- Every step also carries a digest of the *whole* scripts table of its folder,
+  so a script reached in a way not resolved here still changes the identity.
 
-``fingerprint`` is a SHA-256 over that identity. A changed flag, a reordered
-argument, another folder or an edited script gives another fingerprint.
+A recipe's identity is its steps, its preflight and its tool probes (each
+resolved the same way as a step), every other value of its table entry, and
+the fixed environment. ``fingerprint`` is a SHA-256 over all of it.
 
 Verdicts
 --------
 Per recipe: ``match`` (declared steps and actual steps have identical argument
-lists, folders and profiles, in order; ``npm t`` is not ``npm test``), ``mismatch`` (they differ; ``reasons`` say how), or ``ambiguous`` (an
-identity could not be established: a script with shell syntax, a missing
-script, a command given as a string, an unreadable declaration, ...). Mismatch
-and ambiguity both require a fresh run. If the declaration and the table don't
-even name the same recipes, every recipe requires a fresh run.
+lists, folders and profiles, in order; ``npm t`` is not ``npm test``),
+``mismatch`` (they differ; ``reasons`` say how), or ``ambiguous`` (an identity
+could not be established). Mismatch and ambiguity both require a fresh run. If
+the declaration and the table don't even name the same recipes, every recipe
+requires a fresh run.
 
 A fresh run does not repair a mismatch: a declared step that the driver never
 runs (``declared_steps_not_run_as_declared``) stays unverified until the
@@ -48,12 +52,25 @@ declaration or the table is corrected.
 
 Integration (for the driver; this module edits nothing)
 --------------------------------------------------------
-- ``check_checkout(pilot_dir, repo_root)`` reads ``inputs.py``'s docstring,
-  ``run.py``'s ``RECIPES`` and ``FIXED_ENV`` (parsed as literals, never
-  imported or executed) and the ``package.json`` files, and returns a report.
+- ``check_live(table, inputs_doc, repo_root, env)`` is the entry for the
+  driver: the table it is about to execute (``Pilot.table``), the selector
+  module's ``__doc__``, the checkout whose ``package.json`` files npm will
+  read, and the environment it will run with, at the moment it runs. ``check``
+  is the same with the declaration and scripts already in hand. Only these
+  reports (``basis: live_table``) can clear a recipe.
+- ``check_checkout(pilot_dir, repo_root)`` is an offline audit: it reads
+  ``inputs.py``'s docstring, ``run.py``'s ``RECIPES`` and ``FIXED_ENV`` (parsed
+  as literals, never imported or executed) and the ``package.json`` files. A
+  source file cannot prove what finally runs, so its report (``basis:
+  static_source``) finds mismatches but clears nothing: every recipe requires
+  a fresh run. It also refuses the literals outright when the file itself
+  shows they can change after they are defined (a second binding,
+  ``RECIPES[...]``, a method call, an alias, a write to an ``argv``).
 - ``must_run(affected, report, known)`` returns ``affected`` plus every recipe
   the report does not clear. It never returns less than ``affected``, and
-  returns all of ``known`` for anything it does not recognise.
+  returns all of ``known`` for anything it does not recognise, including a
+  static report and a selector answer that is not a ``set`` or ``frozenset``
+  (the driver's rule).
 - ``check(..., pinned={recipe: fingerprint})`` also requires a fresh run when a
   recipe's fingerprint differs from the one a record was made with.
 
@@ -63,9 +80,15 @@ Limits
   list in the shape ``inputs.py`` uses today and treats anything else as
   ambiguous. Free comments in parentheses are not interpreted. A caller with a
   structured declaration should pass that instead.
-- Static: it does not see what a tool does with its arguments, configuration
-  files, environment beyond the profile variables named below, or whether a
-  binary on PATH is the expected one.
+- The offline audit sees one file. It cannot see a table handed to ``Pilot``
+  by a caller, a change made to the driver's own deep copy at run time, or
+  another module that changes ``run.RECIPES``; that is why it clears nothing.
+- A live report describes the table it was given. That the driver executes
+  exactly that table, unchanged, is the driver's to guarantee.
+- It does not see what a tool does with its arguments or which files it reads
+  (configuration, source, another folder's manifest); those are the tree's and
+  the toolchain's part of a record. Only the environment variables named in
+  this file are judged.
 - Comparison is exact. Flags that happen to be harmless (an explicit default)
   still count as drift.
 """
@@ -79,23 +102,36 @@ import re
 import sys
 from pathlib import Path
 
-SCHEMA = "council-pilot-recipe-contract-v1"
+SCHEMA = "council-pilot-recipe-contract-v2"
 MATCH, MISMATCH, AMBIGUOUS = "match", "mismatch", "ambiguous"
+LIVE, STATIC = "live_table", "static_source"
 
 _ID = re.compile(r"[a-z][a-z0-9_]*\Z")
 _SEGMENT = re.compile(r"[A-Za-z0-9_@.][A-Za-z0-9._@-]*\Z")
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _SHELL = frozenset("&|;<>$`(){}[]*?~#!\\\"'\n\r\t=")
 # Programs whose real work is decided somewhere this module can't read.
-_OPAQUE = frozenset({"yarn", "pnpm", "bun", "make", "just", "sh", "bash", "zsh", "env", "xargs", "sudo"})
+_OPAQUE = frozenset({
+    "yarn", "pnpm", "bun", "bunx", "pnpx", "corepack", "make", "just", "sh", "bash", "zsh", "dash", "ksh",
+    "fish", "env", "xargs", "sudo", "exec", "command", "time", "nice", "timeout", "nohup", "script", "watch",
+    "npm-run-all", "npm-run-all2", "run-s", "run-p", "concurrently", "turbo", "nx", "lerna", "wireit",
+    "cross-env", "cross-env-shell", "dotenv", "env-cmd", "nodemon", "tauri"})
 _CARGO_DEV = frozenset({"build", "check", "test", "run", "rustc", "doc", "clippy"})
 _CARGO_RELEASE = frozenset({"bench", "install"})
 _NODE_TOOLS = frozenset({"vite", "vitest", "svelte-check", "node", "tsc"})
-_CARGO_ENV = ("CARGO_PROFILE_", "CARGO_BUILD_", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")
+_CARGO_ENV_OK = frozenset({"CARGO_NET_OFFLINE", "CARGO_TARGET_DIR", "CARGO_HOME", "CARGO_TERM_COLOR"})
+_NPM_ENV_OK = frozenset({"npm_config_offline", "npm_config_update_notifier", "npm_config_fund"})
+_NOTES = ("profile", "tool", "scripts")
+_TABLE_KEYS = frozenset({"dir", "argv", "steps", "preflight", "tools"})
+_DECLARED_KEYS = frozenset({"dir", "argv", "steps", *_NOTES})
 
 
 class Ambiguous(ValueError):
     """An identity or a declaration could not be established."""
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _argv(value) -> list[str]:
@@ -118,6 +154,11 @@ def _cwd(value) -> str:
     return value
 
 
+def _name(word: str) -> str:
+    """The program a word names, however it is spelled (``/usr/bin/npm`` is ``npm``)."""
+    return word.rsplit("/", 1)[-1]
+
+
 def _words(text, what: str) -> list[str]:
     """A command written as plain words. Shell syntax or quoting is not interpreted."""
     if type(text) is not str or not text.strip() or not _SHELL.isdisjoint(text):
@@ -125,19 +166,50 @@ def _words(text, what: str) -> list[str]:
     return text.split()
 
 
+def _followable(words: list[str], what: str) -> list[str]:
+    """Refuses a command that hands its work to something not resolved here."""
+    program = _name(words[0])
+    if program in _OPAQUE:
+        raise Ambiguous(f"{what}_opaque_launcher")
+    if program == "node" and any(w == "--run" or w.startswith("--run=") for w in words[1:]):
+        raise Ambiguous(f"{what}_runs_a_package_script_indirectly")
+    return words
+
+
 def _script_words(text) -> list[str]:
-    """A package script as plain words. One that starts another launcher hides what really runs."""
-    words = _words(text, "package_script")
-    if words[0] in _OPAQUE or words[0] in ("npm", "npx"):
+    """A package script or hook as plain words that start no other launcher."""
+    words = _followable(_words(text, "package_script"), "package_script")
+    if _name(words[0]) in ("npm", "npx"):
         raise Ambiguous("package_script_runs_another_launcher")
     return words
 
 
-def _profile(effective: list[str], env: dict) -> str | None:
-    program, rest = effective[0], effective[1:]
+def _scripts_table(scripts_by_dir, cwd: str):
+    """The scripts of a folder's package.json; None when the folder has none known."""
+    if scripts_by_dir is None:
+        return None
+    if type(scripts_by_dir) is not dict:
+        raise Ambiguous("package_scripts_not_understood")
+    table = scripts_by_dir.get(cwd)
+    if table is None:
+        return None
+    if type(table) is not dict or not all(type(k) is str and type(v) is str for k, v in table.items()):
+        raise Ambiguous("package_scripts_not_understood")
+    return table
+
+
+def _profile(effective: list[str], env: dict, through_npm: bool) -> str | None:
+    program, rest = _name(effective[0]), effective[1:]
+    if through_npm or program in _NODE_TOOLS:
+        for key in env:
+            low = key.lower()
+            if (key in ("NODE_ENV", "MODE", "NODE_OPTIONS") or key.startswith(("VITE_", "VITEST"))
+                    or (low.startswith("npm_config_") and low not in _NPM_ENV_OK)):
+                raise Ambiguous("environment_changes_node_or_npm_behaviour")
     if program == "cargo":
-        if any(k.startswith(_CARGO_ENV) for k in env):
-            raise Ambiguous("environment_changes_cargo_profile")
+        for key in env:
+            if (key.startswith("CARGO_") and key not in _CARGO_ENV_OK) or key.startswith(("RUSTFLAGS", "RUSTC", "RUSTDOC")):
+                raise Ambiguous("environment_changes_cargo_profile")
         found = []
         for i, word in enumerate(rest):
             if word in ("--release", "-r"):
@@ -155,8 +227,6 @@ def _profile(effective: list[str], env: dict) -> str | None:
         sub = next((w for w in rest if not w.startswith(("-", "+"))), None)
         return "dev" if sub in _CARGO_DEV else "release" if sub in _CARGO_RELEASE else None
     if program in _NODE_TOOLS:
-        if "NODE_ENV" in env or "MODE" in env:
-            raise Ambiguous("environment_changes_node_mode")
         modes = [rest[i + 1] if w == "--mode" and i + 1 < len(rest) else w.split("=", 1)[1]
                  for i, w in enumerate(rest) if w == "--mode" or w.startswith("--mode=")]
         if len(modes) > 1 or (modes and (not modes[0] or modes[0] == "--mode")):
@@ -165,12 +235,13 @@ def _profile(effective: list[str], env: dict) -> str | None:
     return None
 
 
-def _step(argv, cwd, scripts_by_dir: dict, env: dict) -> dict:
+def _step(argv, cwd, scripts_by_dir, env: dict) -> dict:
     argv, cwd = _argv(argv), _cwd(cwd)
-    program, scripts, launcher, effective = argv[0], {}, "direct", list(argv)
-    if program in _OPAQUE:
-        raise Ambiguous("opaque_launcher")
-    if program == "npm":
+    table = _scripts_table(scripts_by_dir, cwd)
+    program, scripts, launcher, effective = _name(argv[0]), {}, "direct", list(argv)
+    if program in ("npm", "npx") and argv[1:] in (["--version"], ["-v"]):
+        pass  # a version probe runs no script
+    elif program == "npm":
         if len(argv) < 2:
             raise Ambiguous("npm_without_subcommand")
         if argv[1] in ("test", "t", "tst"):
@@ -181,17 +252,14 @@ def _step(argv, cwd, scripts_by_dir: dict, env: dict) -> dict:
             raise Ambiguous("npm_subcommand_not_understood")
         if rest and rest[0] != "--":
             raise Ambiguous("npm_options_not_understood")
-        table = scripts_by_dir.get(cwd) if type(scripts_by_dir) is dict else None
-        if type(table) is not dict:
+        if table is None:
             raise Ambiguous("package_scripts_unavailable")
-        if type(table.get(name)) is not str:
+        if name not in table:
             raise Ambiguous(f"package_script_missing:{name}")
         for hook in (f"pre{name}", name, f"post{name}"):
             if hook in table:
-                if type(table[hook]) is not str:
-                    raise Ambiguous(f"package_script_not_text:{hook}")
                 # Hooks run too. One that starts npm, npx or a shell would run scripts
-                # this identity doesn't hold, so it is refused like the script itself.
+                # this step doesn't resolve, so it is refused like the script itself.
                 _script_words(table[hook])
                 scripts[hook] = table[hook]
         effective = _script_words(table[name]) + rest[1:]
@@ -200,30 +268,47 @@ def _step(argv, cwd, scripts_by_dir: dict, env: dict) -> dict:
         if len(argv) < 2 or argv[1].startswith("-"):
             raise Ambiguous("npx_options_not_understood")
         effective, launcher = argv[1:], "npx"
-        if effective[0] in _OPAQUE:
-            raise Ambiguous("opaque_launcher")
-    return {"argv": argv, "cwd": cwd, "profile": _profile(effective, env), "launcher": launcher,
-            "scripts": scripts, "effective": effective}
+    _followable(effective, "command")
+    return {"argv": argv, "cwd": cwd, "profile": _profile(effective, env, launcher != "direct"),
+            "launcher": launcher, "scripts": scripts, "effective": effective,
+            "package_scripts_sha256": None if table is None else _digest(table)}
 
 
-def _spec_steps(spec) -> list[tuple]:
+def _notes(notes: dict) -> dict:
+    if "profile" in notes and not (notes["profile"] is None or (type(notes["profile"]) is str and notes["profile"])):
+        raise Ambiguous("declared_profile_not_understood")
+    if "tool" in notes and not (type(notes["tool"]) is str and notes["tool"]):
+        raise Ambiguous("declared_tool_not_understood")
+    pins = notes.get("scripts", {})
+    if type(pins) is not dict or not all(type(k) is str and type(v) is str for k, v in pins.items()):
+        raise Ambiguous("declared_scripts_not_understood")
+    return notes
+
+
+def _spec_steps(spec, declared: bool) -> list[tuple]:
     """(argv, folder, declared notes) for a table entry or a declaration."""
-    if type(spec) is not dict:
+    if type(spec) is not dict or not all(type(k) is str for k in spec):
         raise Ambiguous("recipe_not_described")
+    if declared and not set(spec) <= _DECLARED_KEYS:
+        raise Ambiguous("declaration_keys_not_understood")
+    if not declared and not set(spec).isdisjoint(_NOTES):
+        raise Ambiguous("table_entry_keys_not_understood")
     folder = spec.get("dir", "")
     if ("argv" in spec) == ("steps" in spec):
         raise Ambiguous("recipe_needs_argv_or_steps")
+    notes = {k: spec[k] for k in _NOTES if k in spec}
     if "argv" in spec:
-        return [(spec["argv"], folder, {})]
+        return [(spec["argv"], folder, _notes(notes))]
+    if notes:
+        raise Ambiguous("requirements_must_be_given_per_step")
     if type(spec["steps"]) not in (list, tuple) or not spec["steps"]:
         raise Ambiguous("recipe_has_no_steps")
-    out = []
+    out, allowed = [], {"argv", "dir", *(_NOTES if declared else ())}
     for step in spec["steps"]:
         if type(step) is dict:
-            if "argv" not in step or not set(step) <= {"argv", "dir", "profile", "tool", "scripts"}:
+            if "argv" not in step or not set(step) <= allowed:
                 raise Ambiguous("step_not_understood")
-            out.append((step["argv"], step.get("dir", folder),
-                        {k: step[k] for k in ("profile", "tool", "scripts") if k in step}))
+            out.append((step["argv"], step.get("dir", folder), _notes({k: step[k] for k in _NOTES if k in step})))
         else:
             out.append((step, folder, {}))
     return out
@@ -237,27 +322,48 @@ def _env(env) -> dict:
     return env
 
 
-def derive(recipe: str, spec: dict, scripts_by_dir: dict | None = None, env: dict | None = None) -> dict:
+def _plain(value) -> bool:
+    return value is None or type(value) in (str, int, float, bool)
+
+
+def _other(spec: dict) -> dict:
+    """Everything else in a table entry. Part of the identity; a container could hide a command."""
+    out = {}
+    for key, value in spec.items():
+        if key in _TABLE_KEYS:
+            continue
+        if not (_plain(value) or (type(value) in (list, tuple) and key == "needs" and all(type(v) is str for v in value))):
+            raise Ambiguous(f"table_entry_value_not_understood:{key}")
+        out[key] = list(value) if type(value) in (list, tuple) else value
+    return out
+
+
+def derive(recipe: str, spec: dict, scripts_by_dir: dict | None = None, env: dict | None = None,
+           declared: bool = False) -> dict:
     """The identity of what a recipe would execute. Raises ``Ambiguous`` when it can't be told.
 
     ``spec`` is a ``run.py`` table entry (``dir``, ``argv``, optional
-    ``preflight``) or ``{"dir": ..., "steps": [argv, ...]}``. ``scripts_by_dir``
-    maps a folder ("" is the checkout root) to its ``package.json`` scripts.
+    ``preflight`` and ``tools``, other plain values) or ``{"dir": ..., "steps":
+    [argv, ...]}``. ``scripts_by_dir`` maps a folder ("" is the checkout root)
+    to its ``package.json`` scripts. With ``declared`` the entry is a
+    declaration and may carry ``profile``, ``tool`` and ``scripts`` requirements.
     """
     if type(recipe) is not str or not _ID.match(recipe):
         raise Ambiguous("recipe_id_not_understood")
     env = _env(env)
-    steps = [_step(argv, folder, scripts_by_dir or {}, env) for argv, folder, _ in _spec_steps(spec)]
-    preflight = spec.get("preflight")
+    steps = [_step(argv, folder, scripts_by_dir, env) for argv, folder, _ in _spec_steps(spec, declared)]
+    folder, preflight, tools = spec.get("dir", ""), spec.get("preflight"), spec.get("tools", {})
+    if type(tools) is not dict or not all(type(k) is str for k in tools):
+        raise Ambiguous("tools_not_understood")
     return {"recipe": recipe, "steps": steps,
-            "preflight": _argv(preflight) if preflight is not None else None}
+            "preflight": _step(preflight, folder, scripts_by_dir, env) if preflight is not None else None,
+            "tools": {name: _step(argv, folder, scripts_by_dir, env) for name, argv in sorted(tools.items())},
+            "other": {} if declared else _other(spec), "env": sorted(env.items())}
 
 
 def fingerprint(identity: dict) -> str:
     """SHA-256 of an identity from ``derive``."""
-    body = {"schema": SCHEMA, "recipe": identity["recipe"], "steps": identity["steps"],
-            "preflight": identity["preflight"]}
-    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return _digest({"schema": SCHEMA, **{k: identity[k] for k in ("recipe", "steps", "preflight", "tools", "other", "env")}})
 
 
 # ---- the declaration ------------------------------------------------------
@@ -339,19 +445,17 @@ def _key(step: dict) -> tuple:
 def _declared_identity(recipe: str, spec, scripts_by_dir, env) -> tuple[dict, list]:
     if type(spec) is dict and "ambiguous" in spec:
         raise Ambiguous(f"declaration:{spec['ambiguous']}")
-    identity = derive(recipe, spec, scripts_by_dir, env)
+    identity = derive(recipe, spec, scripts_by_dir, env, declared=True)
     reasons = []
-    for step, (_, _, notes) in zip(identity["steps"], _spec_steps(spec)):
+    for step, (_, _, notes) in zip(identity["steps"], _spec_steps(spec, True)):
         if "profile" in notes and notes["profile"] != step["profile"]:
             raise Ambiguous("declared_profile_contradicts_declared_command")
-        if "tool" in notes and notes["tool"] != step["effective"][0]:
+        if "tool" in notes and notes["tool"] != _name(step["effective"][0]):
             reasons.append({"kind": "script_drift", "declared": step["argv"],
                             "detail": f"declared tool {notes['tool']!r}, resolves to {step['effective'][0]!r}"})
-        pins = notes.get("scripts", {})
-        if type(pins) is not dict:
-            raise Ambiguous("declared_scripts_not_understood")
-        for name, text in sorted(pins.items()):
-            if step["scripts"].get(name) != text:
+        table = _scripts_table(scripts_by_dir, step["cwd"]) or {}
+        for name, text in sorted(notes.get("scripts", {}).items()):
+            if table.get(name) != text:
                 reasons.append({"kind": "script_drift", "declared": step["argv"],
                                 "detail": f"package script {name!r} is not the declared text"})
     return identity, reasons
@@ -368,7 +472,7 @@ def _compare(declared: list, actual: list) -> tuple[list, list]:
     if not missing and not extra:
         reasons.append({"kind": "step_order_or_count_drift"})
     for want in missing:
-        twin = next((e for e in extra if e["effective"][0] == want["effective"][0]), None)
+        twin = next((e for e in extra if _name(e["effective"][0]) == _name(want["effective"][0])), None)
         if twin is None:
             reasons.append({"kind": "declared_step_not_run", "declared": want["argv"]})
             continue
@@ -415,6 +519,8 @@ def check(table, declared, scripts_by_dir=None, env=None, pinned=None) -> dict:
             type(v) is str and _HEX.match(v) for v in pinned.values())):
         problems.append("pinned_fingerprints_not_understood")
         pinned = None
+    if scripts_by_dir is not None and type(scripts_by_dir) is not dict:
+        problems.append("package_scripts_not_understood")
     try:
         env = _env(env)
     except Ambiguous as problem:
@@ -428,26 +534,26 @@ def check(table, declared, scripts_by_dir=None, env=None, pinned=None) -> dict:
         try:
             if recipe not in _ids(table):
                 raise Ambiguous("declared_but_not_in_table")
-            entry["actual"] = derive(recipe, table[recipe], scripts_by_dir, env)
-            entry["fingerprint"] = fingerprint(entry["actual"])
+            actual = derive(recipe, table[recipe], scripts_by_dir, env)
             if recipe not in _ids(declared):
                 raise Ambiguous("in_table_but_not_declared")
-            entry["declared"], reasons = _declared_identity(recipe, declared[recipe], scripts_by_dir, env)
-            more, entry["declared_steps_not_run_as_declared"] = _compare(
-                entry["declared"]["steps"], entry["actual"]["steps"])
+            said, reasons = _declared_identity(recipe, declared[recipe], scripts_by_dir, env)
+            more, not_run = _compare(said["steps"], actual["steps"])
             reasons += more
-            if pinned is not None and pinned.get(recipe) != entry["fingerprint"]:
+            print_now = fingerprint(actual)
+            if pinned is not None and pinned.get(recipe) != print_now:
                 reasons.append({"kind": "fingerprint_drift" if recipe in pinned else "fingerprint_not_pinned"})
-            entry["reasons"] = reasons
-            entry["status"] = MISMATCH if reasons or entry["declared_steps_not_run_as_declared"] else MATCH
+            entry.update(actual=actual, declared=said, fingerprint=print_now, reasons=reasons,
+                         declared_steps_not_run_as_declared=not_run,
+                         status=MISMATCH if reasons or not_run else MATCH)
         except Ambiguous as problem:
             entry["reasons"] = [{"kind": "ambiguous", "detail": str(problem)}]
         except Exception as problem:  # never let a surprise read as a match
-            entry["status"], entry["reasons"] = AMBIGUOUS, [{"kind": "ambiguous",
-                                                             "detail": f"error:{type(problem).__name__}"}]
+            entry.update(status=AMBIGUOUS, fingerprint=None,
+                         reasons=[{"kind": "ambiguous", "detail": f"error:{type(problem).__name__}"}])
         entry["fresh_required"] = bool(problems) or entry["status"] != MATCH
     statuses = {e["status"] for e in recipes.values()}
-    return {"schema": SCHEMA, "observation_only": True, "authorizes_reuse": False,
+    return {"schema": SCHEMA, "observation_only": True, "authorizes_reuse": False, "basis": LIVE,
             "status": (AMBIGUOUS if problems or AMBIGUOUS in statuses or not recipes
                        else MISMATCH if MISMATCH in statuses else MATCH),
             "global_reasons": problems,
@@ -458,18 +564,22 @@ def check(table, declared, scripts_by_dir=None, env=None, pinned=None) -> dict:
 def must_run(affected, report, known) -> set:
     """``affected`` plus every recipe of ``known`` that ``report`` does not clear.
 
-    Only ever adds. Anything unrecognised (the report, ``affected``, a recipe
-    the report doesn't cover) returns all of ``known``.
+    Only ever adds. ``affected`` is the selector's answer and, as in the
+    driver, must be a ``set`` or ``frozenset`` of known recipe ids: a list, a
+    tuple or anything else is a malformed answer and returns all of ``known``,
+    as does an unrecognised report, a report read from source files instead
+    of the live table, or a recipe the report doesn't cover.
     """
     if type(known) not in (set, frozenset, list, tuple) or not known or not all(
             type(k) is str and _ID.match(k) for k in known):
         raise ValueError("known must be a non-empty collection of recipe ids")
     known = set(known)
     try:
-        if type(affected) not in (set, frozenset, list, tuple) or not set(affected) <= known:
+        if type(affected) not in (set, frozenset) or not all(type(x) is str and x in known for x in affected):
             return known
         recipes = report.get("recipes") if type(report) is dict else None
         if (type(recipes) is not dict or report.get("schema") != SCHEMA
+                or report.get("basis") != LIVE
                 or report.get("authorizes_reuse") is not False or report.get("global_reasons") != []
                 or set(recipes) != known):
             return known
@@ -488,13 +598,203 @@ def must_run(affected, report, known) -> set:
 
 # ---- reading a checkout (no import, no execution) -------------------------
 
+_REFLECTION = frozenset({"globals", "vars", "locals", "setattr", "delattr", "exec", "eval", "compile", "__import__"})
+_MUTATORS = frozenset({"append", "extend", "insert", "remove", "pop", "clear", "sort", "reverse", "update",
+                       "setdefault", "popitem", "__setitem__", "__delitem__", "__ior__", "__iadd__"})
+_READERS = frozenset({"set", "sorted", "list", "tuple", "frozenset", "len"})
+_COPIERS = {"copy": "deepcopy", "json": "dumps"}
+_COMMAND_KEYS = frozenset({"argv", "steps", "dir", "preflight", "tools"})
+
+
+class _Unstable(ValueError):
+    """A literal that something in the file may change after it is defined."""
+
+
+def _bindings(tree: ast.AST) -> dict:
+    """How often each name is bound anywhere in the file."""
+    count: dict = {}
+
+    def add(name, times=1):
+        count[name] = count.get(name, 0) + times
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            add(node.name)
+        elif isinstance(node, ast.arg):
+            add(node.arg)
+        elif isinstance(node, ast.alias):
+            add((node.asname or node.name).split(".")[0])
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            for name in node.names:
+                add(name, 2)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            add(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            add(node.rest)
+    return count
+
+
+def _written(node: ast.AST, parents: dict) -> bool:
+    """Is this subscript, or something inside what it yields, assigned, deleted or changed in place?"""
+    while True:
+        if not isinstance(getattr(node, "ctx", ast.Load()), ast.Load):
+            return True
+        parent = parents.get(node)
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            node = parent
+        elif isinstance(parent, ast.Attribute) and parent.value is node:
+            call = parents.get(parent)
+            return parent.attr in _MUTATORS and isinstance(call, ast.Call) and call.func is parent
+        else:
+            return isinstance(parent, ast.AugAssign) and parent.target is node
+
+
+def _read_only(node: ast.AST, parents: dict, tree: ast.Module, bound: dict, flat: bool, depth: int = 0) -> bool:
+    """Is this use of a name a read that cannot leave anyone holding the object itself?"""
+    child, parent = node, parents.get(node)
+    while True:
+        if isinstance(parent, ast.IfExp):
+            if child is parent.test:
+                return True
+        elif isinstance(parent, ast.Dict):
+            index = next((i for i, v in enumerate(parent.values) if v is child), None)
+            if index is None:
+                return False
+            if parent.keys[index] is None:  # {**name}: a copy of the top level only
+                return flat and child is node
+        elif isinstance(parent, ast.keyword):
+            pass
+        elif isinstance(parent, ast.Compare):
+            return True
+        elif isinstance(parent, (ast.For, ast.comprehension)):
+            return child is parent.iter  # iterating a dict gives its keys
+        elif isinstance(parent, ast.Call) and child is not parent.func:
+            return _call_only_reads(parent, child, parents, tree, bound, flat, depth)
+        else:
+            return False
+        child, parent = parent, parents.get(parent)
+
+
+def _call_only_reads(call: ast.Call, arg: ast.AST, parents: dict, tree: ast.Module, bound: dict,
+                     flat: bool, depth: int) -> bool:
+    func = call.func
+    if isinstance(func, ast.Name) and func.id in _READERS and func.id not in bound:
+        return True
+    if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+            and _COPIERS.get(func.value.id) == func.attr and bound.get(func.value.id) == 1
+            and any(isinstance(n, ast.Import) and any(a.name == func.value.id and a.asname is None for a in n.names)
+                    for n in tree.body)):
+        return True
+    # A function of this file: follow the parameter the value arrives in.
+    if not isinstance(func, ast.Name) or bound.get(func.id) != 1 or depth >= 3:
+        return False
+    target = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == func.id), None)
+    if target is None or target.decorator_list or any(isinstance(a, ast.Starred) for a in call.args):
+        return False
+    names = [a.arg for a in target.args.posonlyargs + target.args.args]
+    if isinstance(arg, ast.keyword):
+        param = arg.arg if arg.arg in names + [a.arg for a in target.args.kwonlyargs] else None
+    else:
+        index = next((i for i, a in enumerate(call.args) if a is arg), None)
+        param = names[index] if index is not None and index < len(names) else None
+    if param is None:
+        return False
+    uses = [n for n in ast.walk(target) if isinstance(n, ast.Name) and n.id == param]
+    return all(isinstance(n.ctx, ast.Load) and _read_only(n, parents, tree, bound, flat, depth + 1) for n in uses)
+
+
 def _literal(tree: ast.Module, name: str):
-    for node in tree.body:
-        targets = (node.targets if isinstance(node, ast.Assign) else
-                   [node.target] if isinstance(node, ast.AnnAssign) and node.value is not None else [])
-        if any(isinstance(t, ast.Name) and t.id == name for t in targets):
-            return ast.literal_eval(node.value)
-    raise KeyError(name)
+    """A top-level literal, accepted only when nothing in the file can change it afterwards.
+
+    Raises ``KeyError`` when the name is not assigned a literal at the top
+    level, ``_Unstable`` when it is bound more than once, reached by reflection,
+    or used in any way other than a read that copies.
+    """
+    found = [n for n in tree.body
+             if (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets))
+             or (isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == name)]
+    if not found:
+        raise KeyError(name)
+    node = found[0]
+    if len(found) != 1 or (isinstance(node, ast.Assign) and len(node.targets) != 1) or node.value is None:
+        raise _Unstable(name)
+    value = ast.literal_eval(node.value)
+    bound = _bindings(tree)
+    if bound.get(name) != 1 or "*" in bound:
+        raise _Unstable(name)
+    flat = type(value) is dict and all(_plain(v) for v in value.values())
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    for other in ast.walk(tree):
+        if isinstance(other, ast.Name):
+            if other.id in _REFLECTION or (other.id == name and isinstance(other.ctx, ast.Load)
+                                           and not _read_only(other, parents, tree, bound, flat)):
+                raise _Unstable(name)
+        elif isinstance(other, ast.Attribute) and other.attr in (name, "__dict__"):
+            raise _Unstable(name)
+        elif isinstance(other, ast.Constant) and type(other.value) is str and other.value == name:
+            raise _Unstable(name)
+        elif (isinstance(other, ast.Subscript) and isinstance(other.slice, ast.Constant)
+              and other.slice.value in _COMMAND_KEYS and _written(other, parents)):
+            raise _Unstable(name)
+    return value
+
+
+def _no_duplicates(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def read_scripts(repo_root, folders) -> dict:
+    """``{folder: scripts}`` for the folders that have a ``package.json``.
+
+    A manifest that can't be read reliably (not JSON, a repeated key, an
+    ``.npmrc`` beside it) gives a value that makes every step there ambiguous.
+    """
+    repo_root, out = Path(repo_root), {}
+    for folder in sorted({_cwd(f) for f in folders}):
+        try:
+            text = (repo_root / folder / "package.json").read_text()
+        except OSError:
+            continue
+        try:
+            scripts = json.loads(text, object_pairs_hook=_no_duplicates).get("scripts", {})
+            if (repo_root / folder / ".npmrc").exists():
+                raise ValueError("npm configuration beside the manifest is not read")
+            out[folder] = scripts
+        except (ValueError, AttributeError, RecursionError):
+            out[folder] = "unreadable"  # there is a manifest, and it can't be trusted
+    return out
+
+
+def _folders(*sources) -> set:
+    folders = {""}
+    for source, said in sources:
+        for spec in source.values() if type(source) is dict else ():
+            try:
+                folders |= {_cwd(folder) for _, folder, _ in _spec_steps(spec, said)}
+                folders.add(_cwd(spec.get("dir", "")))
+            except Ambiguous:
+                pass
+    return folders
+
+
+def check_live(table, inputs_doc, repo_root, env=None, pinned=None) -> dict:
+    """``check`` for the driver: its live table, the selector's ``__doc__`` and the checkout npm reads.
+
+    Never raises. Reads only ``package.json`` (and notices ``.npmrc``) in the folders the steps run in.
+    """
+    try:
+        declared = declared_from_doc(inputs_doc)
+        scripts = read_scripts(repo_root, _folders((table, False), (declared, True)))
+    except Exception:
+        declared, scripts = None, "unreadable"
+    return check(table, declared, scripts, env, pinned)
 
 
 def read_pilot(pilot_dir, repo_root) -> dict:
@@ -502,7 +802,11 @@ def read_pilot(pilot_dir, repo_root) -> dict:
     pilot_dir, repo_root = Path(pilot_dir), Path(repo_root)
     out = {"table": None, "declared": None, "scripts": {}, "env": None, "problems": []}
     try:
-        out["declared"] = declared_from_doc(ast.get_docstring(ast.parse((pilot_dir / "inputs.py").read_text())))
+        tree = ast.parse((pilot_dir / "inputs.py").read_text())
+        if any(isinstance(n, ast.Name) and n.id == "__doc__" for n in ast.walk(tree)):
+            out["problems"].append("inputs_py_docstring_may_change_after_definition")
+        else:
+            out["declared"] = declared_from_doc(ast.get_docstring(tree))
     except (OSError, SyntaxError, ValueError):
         out["problems"].append("inputs_py_unreadable")
     try:
@@ -512,27 +816,22 @@ def read_pilot(pilot_dir, repo_root) -> dict:
             out["env"] = _literal(tree, "FIXED_ENV")
         except KeyError:
             out["env"] = {}
-    except (OSError, SyntaxError, ValueError, KeyError):
+    except _Unstable as problem:
+        out["table"] = None
+        out["problems"].append(f"run_py_may_change_after_definition:{problem}")
+    except (OSError, SyntaxError, ValueError, KeyError, RecursionError):
+        out["table"] = None
         out["problems"].append("run_py_unreadable")
-    folders = {""}
-    for source in (out["table"], out["declared"]):
-        for spec in source.values() if type(source) is dict else ():
-            try:
-                folders |= {_cwd(folder) for _, folder, _ in _spec_steps(spec)}
-            except Ambiguous:
-                pass
-    for folder in sorted(folders):
-        try:
-            scripts = json.loads((repo_root / folder / "package.json").read_text()).get("scripts")
-            if type(scripts) is dict:
-                out["scripts"][folder] = scripts
-        except (OSError, ValueError, AttributeError):
-            pass
+    out["scripts"] = read_scripts(repo_root, _folders((out["table"], False), (out["declared"], True)))
     return out
 
 
 def check_checkout(pilot_dir, repo_root, pinned=None) -> dict:
-    """``check`` over the files of a checkout. Never raises; an unreadable file is ambiguous."""
+    """Offline audit of a checkout's files. Never raises; an unreadable file is ambiguous.
+
+    The statuses say whether the source as written matches its declaration.
+    The report clears nothing: every recipe is ``fresh_required``.
+    """
     try:
         found = read_pilot(pilot_dir, repo_root)
     except Exception as problem:
@@ -542,9 +841,10 @@ def check_checkout(pilot_dir, repo_root, pinned=None) -> dict:
     if found["problems"]:
         report["global_reasons"] = found["problems"] + report["global_reasons"]
         report["status"] = AMBIGUOUS
-        for entry in report["recipes"].values():
-            entry["fresh_required"] = True
-        report["fresh_required"] = sorted(report["recipes"])
+    report["basis"] = STATIC
+    for entry in report["recipes"].values():
+        entry["fresh_required"] = True
+    report["fresh_required"] = sorted(report["recipes"])
     return report
 
 
@@ -556,8 +856,10 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     report = check_checkout(args.pilot_dir, args.repo)
     sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
-    print(f"recipe contract: {report['status']}; fresh run required for "
-          f"{', '.join(report['fresh_required']) or 'nothing'} (observation only)", file=sys.stderr)
+    differ = sorted(r for r, e in report["recipes"].items() if e["status"] != MATCH)
+    print(f"recipe contract: {report['status']}; not matching the declaration: "
+          f"{', '.join(differ) or 'nothing'} (offline audit of source, clears nothing, observation only)",
+          file=sys.stderr)
     return 0 if report["status"] == MATCH else 1
 
 

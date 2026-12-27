@@ -37,13 +37,30 @@ The answer is the union over every path given.
 - ``rust`` means the dev-profile unit tests. A release or ``tauri build`` is something else.
 """
 PINNED_TABLE = {
-    "rust": {"dir": "src-tauri", "argv": ["cargo", "test", "--lib"],
-             "preflight": ["cargo", "metadata", "--offline", "--format-version", "1"]},
-    "frontend": {"dir": "", "argv": ["npm", "test"]},
-    "types": {"dir": "", "argv": ["npm", "run", "check"]},
-    "environment": {"dir": "", "argv": ["python3", "-EsB", "-m", "unittest", "discover", "-s",
-                                        "scripts/verification/environment", "-p", "test_*.py"]},
+    "rust": {
+        "dir": "src-tauri", "argv": ["cargo", "test", "--lib"], "timeout_s": 2700,
+        "tools": {"cargo": ["cargo", "-V"], "rustc": ["rustc", "-vV"]},
+        "preflight": ["cargo", "metadata", "--offline", "--format-version", "1"],
+        "preflight_missing": "cargo_dependencies", "needs": [],
+    },
+    "frontend": {
+        "dir": "", "argv": ["npm", "test"], "timeout_s": 900,
+        "tools": {"node": ["node", "--version"], "npm": ["npm", "--version"]},
+        "needs": ["node_modules"],
+    },
+    "types": {
+        "dir": "", "argv": ["npm", "run", "check"], "timeout_s": 900,
+        "tools": {"node": ["node", "--version"], "npm": ["npm", "--version"]},
+        "needs": ["node_modules"],
+    },
+    "environment": {
+        "dir": "", "timeout_s": 900,
+        "argv": ["python3", "-EsB", "-m", "unittest", "discover", "-s",
+                 "scripts/verification/environment", "-p", "test_*.py"],
+        "tools": {"python3": ["python3", "--version"]}, "needs": [],
+    },
 }
+IN_ROOT = ["environment", "frontend", "types"]  # the recipes that run where the root package.json is
 PINNED_SCRIPTS = {"": {"dev": "vite", "build": "vite build",
                        "check": "svelte-check --tsconfig ./tsconfig.json",
                        "test": "vitest run", "tauri": "tauri"}}
@@ -75,6 +92,14 @@ def pinned_report(**changes):
 
 def aligned_report(**changes):
     return pinned_report(**{"table": copy.deepcopy(ALIGNED_TABLE), **changes})
+
+
+def differing(report):
+    return sorted(r for r, e in report["recipes"].items() if e["status"] != rc.MATCH)
+
+
+def verdicts(report):
+    return {r: (e["status"], e["fingerprint"], e["reasons"]) for r, e in report["recipes"].items()}
 
 
 def kinds(report, recipe):
@@ -160,9 +185,13 @@ class PinnedMismatch(unittest.TestCase):
         entry = self.report["recipes"]["rust"]
         self.assertEqual((entry["status"], entry["fresh_required"], entry["reasons"]), (rc.MATCH, False, []))
         self.assertEqual(entry["actual"]["steps"], [{
-            "argv": ["cargo", "test", "--lib"], "cwd": "src-tauri", "profile": "dev",
-            "launcher": "direct", "scripts": {}, "effective": ["cargo", "test", "--lib"]}])
-        self.assertEqual(entry["actual"]["preflight"], ["cargo", "metadata", "--offline", "--format-version", "1"])
+            "argv": ["cargo", "test", "--lib"], "cwd": "src-tauri", "profile": "dev", "launcher": "direct",
+            "scripts": {}, "effective": ["cargo", "test", "--lib"], "package_scripts_sha256": None}])
+        self.assertEqual(entry["actual"]["preflight"]["argv"],
+                         ["cargo", "metadata", "--offline", "--format-version", "1"])
+        self.assertEqual(sorted(entry["actual"]["tools"]), ["cargo", "rustc"])
+        self.assertEqual(entry["actual"]["other"],
+                         {"timeout_s": 2700, "preflight_missing": "cargo_dependencies", "needs": []})
 
     def test_must_run_adds_the_mismatched_recipes(self):
         self.assertEqual(rc.must_run(set(), self.report, ALL), {"environment", "frontend", "types"})
@@ -255,11 +284,14 @@ class Drift(unittest.TestCase):
                         {**PINNED_SCRIPTS[""], "pretest": "node scripts/prepare.js"},
                         {**PINNED_SCRIPTS[""], "postbuild": "node scripts/after.js"}):
             report = aligned_report(scripts_by_dir={"": scripts}, pinned=pins)
-            self.assertEqual(report["fresh_required"], ["frontend"], scripts)
+            self.assertEqual(report["fresh_required"], IN_ROOT, scripts)
             self.assertEqual(kinds(report, "frontend"), ["fingerprint_drift"])
             self.assertNotEqual(report["recipes"]["frontend"]["fingerprint"], pins["frontend"])
-        untouched = aligned_report(scripts_by_dir={"": {**PINNED_SCRIPTS[""], "dev": "vite --host"}}, pinned=pins)
-        self.assertEqual(untouched["status"], rc.MATCH)
+        # A script no step resolves could still be reached indirectly: it counts too.
+        other = aligned_report(scripts_by_dir={"": {**PINNED_SCRIPTS[""], "dev": "vite --host"}}, pinned=pins)
+        self.assertEqual(other["fresh_required"], IN_ROOT)
+        same = aligned_report(scripts_by_dir=copy.deepcopy(PINNED_SCRIPTS), pinned=pins)
+        self.assertEqual(same["status"], rc.MATCH)
 
     def test_declared_script_text_pins(self):
         structured = declared()
@@ -322,7 +354,7 @@ class ReviewRegressions(unittest.TestCase):
             changed = {"": {**base[""], name: base[""][name] + " --changed"}}
             self.assertNotEqual(rc.fingerprint(rc.derive("frontend", ALIGNED_TABLE["frontend"], changed)), first, name)
         unreached = {"": {**base[""], "gen": "node b.js"}}
-        self.assertEqual(rc.fingerprint(rc.derive("frontend", ALIGNED_TABLE["frontend"], unreached)), first)
+        self.assertNotEqual(rc.fingerprint(rc.derive("frontend", ALIGNED_TABLE["frontend"], unreached)), first)
 
     def test_another_spelling_of_the_same_command_is_not_a_match(self):
         # Before: these resolved to the same effective command and were reported as a match.
@@ -571,7 +603,13 @@ class ReadingACheckout(unittest.TestCase):
             self.assertEqual(found["declared"], declared())
             self.assertEqual(found["scripts"], PINNED_SCRIPTS)
             self.assertEqual(found["env"], PINNED_ENV)
-            self.assertEqual(rc.check_checkout(pilot, root), pinned_report())
+            audit = rc.check_checkout(pilot, root)
+            self.assertEqual(verdicts(audit), verdicts(pinned_report()))
+            self.assertEqual((audit["basis"], audit["status"]), (rc.STATIC, rc.MISMATCH))
+            self.assertEqual(set(audit["fresh_required"]), ALL)
+            live = rc.check_live(PINNED_TABLE, PINNED_DOC, root, PINNED_ENV)
+            self.assertEqual(live, pinned_report())
+            self.assertEqual(live["basis"], rc.LIVE)
             self.assertFalse(Path(marker).exists())
             self.assertEqual(sorted(p.name for p in pilot.iterdir()), ["inputs.py", "run.py"])
 
@@ -593,12 +631,35 @@ class ReadingACheckout(unittest.TestCase):
                 self.assertEqual(rc.must_run(set(), report, ALL), ALL)
 
     def test_missing_or_broken_package_json_is_ambiguous_for_npm_recipes(self):
-        for package in (None, "not json", "[]", json.dumps({"scripts": ["x"]})):
+        duplicate = '{"scripts": {"test": "vitest run", "build": "vite build", "test": "jest"}}'
+        for package, fresh in ((None, ["frontend"]), ("not json", IN_ROOT), ("[]", IN_ROOT),
+                               (json.dumps({"scripts": ["x"]}), IN_ROOT), (duplicate, IN_ROOT),
+                               (json.dumps({"scripts": {"test": 1}}), IN_ROOT), ("{}", ["frontend"])):
             with tempfile.TemporaryDirectory() as tmp:
                 pilot, _ = self.make(Path(tmp), inputs=f'"""{PINNED_DOC}"""\n', run=self.run_py(ALIGNED_TABLE),
                                      package=package)
                 report = rc.check_checkout(pilot, Path(tmp))
-                self.assertEqual(report["fresh_required"], ["frontend"], package)
+                self.assertEqual(differing(report), fresh, package)
+                live = rc.check_live(ALIGNED_TABLE, PINNED_DOC, Path(tmp), PINNED_ENV)
+                self.assertEqual(live["fresh_required"], fresh, package)
+
+    def test_npm_configuration_beside_the_manifest_is_not_trusted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pilot, _ = self.make(Path(tmp), inputs=f'"""{PINNED_DOC}"""\n', run=self.run_py(ALIGNED_TABLE),
+                                 package=json.dumps({"scripts": PINNED_SCRIPTS[""]}))
+            self.assertEqual(rc.check_checkout(pilot, Path(tmp))["status"], rc.MATCH)
+            (Path(tmp) / ".npmrc").write_text("ignore-scripts=true\n")
+            self.assertEqual(differing(rc.check_checkout(pilot, Path(tmp))), IN_ROOT)
+            self.assertEqual(rc.check_live(ALIGNED_TABLE, PINNED_DOC, tmp, PINNED_ENV)["fresh_required"], IN_ROOT)
+
+    def test_check_live_never_raises(self):
+        for table, doc, root in ((None, None, None), (ALIGNED_TABLE, 5, "/nonexistent"), ({}, "", 7),
+                                 ("x", PINNED_DOC, b"x"), (ALIGNED_TABLE, PINNED_DOC, b"x")):
+            report = rc.check_live(table, doc, root)
+            self.assertNotEqual(report["status"], rc.MATCH)
+            self.assertEqual(set(report["fresh_required"]), set(report["recipes"]))
+        nowhere = rc.check_live(ALIGNED_TABLE, PINNED_DOC, "/nonexistent")  # no manifest: npm steps can't resolve
+        self.assertEqual(nowhere["fresh_required"], ["frontend"])
 
     def test_command_line(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -613,6 +674,385 @@ class ReadingACheckout(unittest.TestCase):
                     self.assertEqual(rc.main(["--pilot-dir", str(pilot), "--repo", tmp]), code)
                 self.assertEqual(json.loads(out.getvalue())["schema"], rc.SCHEMA)
                 self.assertIn("observation only", err.getvalue())
+
+
+# What run.py at the pilot's integration commit does with its table and environment, in small.
+RUN_PY = """import copy
+import hashlib
+import json
+import os
+
+RECIPES = {table!r}
+FIXED_ENV = {env!r}
+CASES = ("cold",)
+
+
+def digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+class Pilot:
+    def __init__(self, table=None):
+        self.table = copy.deepcopy(table if table is not None else RECIPES)
+        self.recipes = list(self.table)
+        passed = {{k: os.environ[k] for k in ("PATH",) if k in os.environ}}
+        self.env = {{**passed, **FIXED_ENV}}
+        self.environment = digest({{"fixed": FIXED_ENV, "passed": sorted(passed)}})
+
+    def policy(self):
+        return digest({{"recipes": self.table, "fixed_env": FIXED_ENV}})
+
+    def fresh(self, recipe):
+        spec = self.table[recipe]
+        for argv in list(spec["tools"].values()) + [spec["argv"]]:
+            print(argv[0])
+        return {{"dir": spec["dir"], "command": spec["argv"]}}
+
+    def full(self):
+        return set(self.recipes) == set(RECIPES) and sorted(RECIPES) == list(RECIPES)
+"""
+
+
+class ThirdReview(unittest.TestCase):
+    """The four findings in the review of 1fea213b."""
+
+    # ---- the table or environment changes after it is defined ------------
+
+    def static(self, table, tail="", inputs=None, env=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pilot = root / "scripts" / "verification" / "council_pilot"
+            pilot.mkdir(parents=True)
+            full = {r: {"tools": {}, **s} for r, s in table.items()}
+            (pilot / "run.py").write_text(RUN_PY.format(table=full, env=PINNED_ENV if env is None else env) + tail)
+            (pilot / "inputs.py").write_text(inputs or f'"""{PINNED_DOC}"""\n')
+            (root / "package.json").write_text(json.dumps({"scripts": PINNED_SCRIPTS[""]}))
+            return rc.check_checkout(pilot, root)
+
+    def test_control_the_drivers_own_uses_are_read_only(self):
+        report = self.static(ALIGNED_TABLE)
+        self.assertEqual((report["status"], report["global_reasons"], differing(report)), (rc.MATCH, [], []))
+        report = self.static(PINNED_TABLE)
+        self.assertEqual((report["status"], differing(report)), (rc.MISMATCH, IN_ROOT))
+        self.assertEqual(report["recipes"]["rust"]["actual"]["steps"][0]["profile"], "dev")
+
+    def test_a_table_changed_after_its_definition_is_never_a_match(self):
+        release = 'RECIPES["rust"]["argv"].append("--release")\n'
+        tails = (
+            release,  # the reviewed reproduction: was a dev-profile match with an unchanged fingerprint
+            'RECIPES["rust"]["argv"] += ["--release"]\n',
+            'RECIPES["rust"]["argv"] = ["cargo", "test", "--lib", "--release"]\n',
+            'RECIPES["rust"] = {"dir": "src-tauri", "argv": ["cargo", "test", "--release"], "tools": {}}\n',
+            'RECIPES = {**RECIPES, "rust": {"dir": "", "argv": ["cargo", "test", "--release"], "tools": {}}}\n',
+            'RECIPES.update(rust={"dir": "", "argv": ["cargo", "bench"], "tools": {}})\n',
+            'RECIPES |= {"rust": {"dir": "", "argv": ["cargo", "bench"], "tools": {}}}\n',
+            'RECIPES.get("rust")["argv"].append("--release")\n',
+            'RECIPES.setdefault("rust", {})["argv"].append("--release")\n',
+            'del RECIPES["types"]\n',
+            'del RECIPES\n',
+            'alias = RECIPES\nalias["rust"]["argv"].append("--release")\n',
+            'spec = RECIPES["rust"]\nwords = spec["argv"]\nwords.append("--release")\n',
+            'for spec in RECIPES.values():\n    spec["argv"].append("--release")\n',
+            'for name, spec in RECIPES.items():\n    spec["argv"].insert(1, "--release")\n',
+            '[spec["argv"].append("--release") for spec in RECIPES.values()]\n',
+            'def tweak():\n    global RECIPES\n    RECIPES = {}\n',
+            'def tweak(RECIPES):\n    return RECIPES\n',
+            'def touch(table):\n    table["rust"]["argv"].append("--release")\n\n\ntouch(RECIPES)\n',
+            'def keep(table):\n    return table\n\n\nkeep(RECIPES)["rust"]["argv"].append("--release")\n',
+            'def set(table):\n    table["rust"]["argv"].append("--release")\n',
+            'copy = None\n',
+            'import json as copy\n',
+            'def digest(value):\n    value["recipes"]["rust"]["argv"].append("--release")\n',
+            'globals()["RECIPES"]["rust"]["argv"].append("--release")\n',
+            'vars()["RECIPES"] = {}\n',
+            'import sys\nsys.modules[__name__].RECIPES = {}\n',
+            'import sys\nsetattr(sys.modules[__name__], "RECIPES", {})\n',
+            'import sys\ngetattr(sys.modules[__name__], "RECIPES")["rust"]["argv"].append("--release")\n',
+            'exec("RECIPES[chr(114) + chr(117) + chr(115) + chr(116)][chr(97) + \'rgv\'].append(\'--release\')")\n',
+            'from os import *\n',
+            'import os as RECIPES\n',
+            'class RECIPES:\n    pass\n',
+            'dict(RECIPES)["rust"]["argv"].append("--release")\n',
+            'tuple(RECIPES.values())[0]["argv"].append("--release")\n',
+            'Pilot.table = RECIPES\n',
+            '(lambda t: t["rust"]["argv"].append("--release"))(RECIPES)\n',
+            'x = [RECIPES]\nx[0]["rust"]["argv"].append("--release")\n',
+            'x = {"t": RECIPES}\nx["t"]["rust"]["argv"].append("--release")\n',
+            'x = RECIPES if CASES else None\n',
+            'with open(os.devnull) as RECIPES:\n    pass\n',
+            # the driver's own copy, changed where the static reader can still see it
+            'def late(pilot):\n    pilot.table["rust"]["argv"].append("--release")\n',
+            'def late(pilot):\n    pilot.table["rust"]["argv"] = ["cargo", "bench"]\n',
+            'def late(spec):\n    spec["argv"][0] = "sh"\n',
+            'def late(spec):\n    spec["dir"] = "elsewhere"\n',
+            'def late(spec):\n    spec["tools"].update(x=["npm", "run", "gen"])\n',
+            'def late(spec):\n    del spec["preflight"]\n',
+            # the fixed environment
+            'FIXED_ENV["RUSTFLAGS"] = "-C opt-level=3"\n',
+            'FIXED_ENV.update(NODE_ENV="production")\n',
+            'FIXED_ENV = {}\n',
+            'env = FIXED_ENV\nenv["NODE_ENV"] = "production"\n',
+            'FIXED_ENV.pop("npm_config_offline")\n',
+        )
+        clean = self.static(ALIGNED_TABLE)
+        for tail in tails:
+            report = self.static(ALIGNED_TABLE, tail)
+            self.assertEqual(report["status"], rc.AMBIGUOUS, tail)
+            self.assertEqual(set(report["fresh_required"]), ALL, tail)
+            self.assertTrue(any(r.startswith("run_py_") for r in report["global_reasons"]), tail)
+            self.assertEqual(rc.must_run(set(), report, ALL), ALL, tail)
+            self.assertTrue(all(e["fresh_required"] for e in report["recipes"].values()), tail)
+            self.assertEqual(clean["status"], rc.MATCH)
+
+    def test_a_report_read_from_source_clears_nothing_even_when_it_matches(self):
+        # No scan of a file proves what the driver finally executes, so only a live report clears.
+        audit = self.static(ALIGNED_TABLE)
+        self.assertEqual((audit["status"], audit["basis"]), (rc.MATCH, rc.STATIC))
+        self.assertEqual(set(audit["fresh_required"]), ALL)
+        self.assertTrue(all(e["fresh_required"] for e in audit["recipes"].values()))
+        for affected in (set(), {"rust"}, set(ALL)):
+            self.assertEqual(rc.must_run(affected, audit, ALL), ALL)
+        forged = copy.deepcopy(audit)
+        forged["fresh_required"] = []
+        for entry in forged["recipes"].values():
+            entry["fresh_required"] = False
+        self.assertEqual(rc.must_run(set(), forged, ALL), ALL)
+        live = aligned_report()
+        self.assertEqual(live["basis"], rc.LIVE)
+        self.assertEqual(rc.must_run(set(), live, ALL), set())
+        for basis in (None, "static_source", "live", True):
+            other = copy.deepcopy(live)
+            other["basis"] = basis
+            self.assertEqual(rc.must_run(set(), other, ALL), ALL, basis)
+        del other["basis"]
+        self.assertEqual(rc.must_run(set(), other, ALL), ALL)
+
+    def test_a_table_defined_in_a_way_that_is_not_one_plain_literal(self):
+        for definition in ('RECIPES = OTHER = {table!r}\n', 'RECIPES: dict = {table!r}\nRECIPES: dict = {table!r}\n',
+                           'if True:\n    RECIPES = {table!r}\n', 'RECIPES = dict({table!r})\n',
+                           'RECIPES: dict\n', 'RECIPES, X = {table!r}, 1\n'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pilot = root / "scripts" / "verification" / "council_pilot"
+                pilot.mkdir(parents=True)
+                (pilot / "run.py").write_text(definition.format(table=ALIGNED_TABLE))
+                (pilot / "inputs.py").write_text(f'"""{PINNED_DOC}"""\n')
+                (root / "package.json").write_text(json.dumps({"scripts": PINNED_SCRIPTS[""]}))
+                report = rc.check_checkout(pilot, root)
+                self.assertEqual(report["status"], rc.AMBIGUOUS, definition)
+                self.assertEqual(rc.must_run(set(), report, ALL), ALL, definition)
+
+    def test_a_declaration_changed_after_its_definition(self):
+        for tail in ('__doc__ = __doc__.replace("npx svelte-check --threshold error", "npm run check")\n',
+                     '__doc__ += "more"\n', 'print(__doc__)\n'):
+            report = self.static(ALIGNED_TABLE, inputs=f'"""{PINNED_DOC}"""\n{tail}')
+            self.assertEqual(report["status"], rc.AMBIGUOUS, tail)
+            self.assertEqual(rc.must_run(set(), report, ALL), ALL, tail)
+
+    def test_the_live_table_shows_the_change_itself(self):
+        table = copy.deepcopy(ALIGNED_TABLE)
+        before = aligned_report()
+        table["rust"]["argv"].append("--release")
+        report = aligned_report(table=table)
+        self.assertEqual(kinds(report, "rust"), ["flag_drift", "profile_drift"])
+        self.assertEqual(report["recipes"]["rust"]["actual"]["steps"][0]["profile"], "release")
+        self.assertNotEqual(report["recipes"]["rust"]["fingerprint"], before["recipes"]["rust"]["fingerprint"])
+
+    # ---- scripts reached indirectly, and preflights ----------------------
+
+    def test_node_run_is_never_followed_silently(self):
+        # Reproduction: "test": "node --run gen" kept its fingerprint when "gen" changed.
+        for text in ("node --run gen", "node --run=gen", "node --no-warnings --run gen"):
+            for where in ("test", "pretest", "posttest"):
+                scripts = {"": {**PINNED_SCRIPTS[""], where: text, "gen": "node a.js"}}
+                report = aligned_report(scripts_by_dir=scripts)
+                entry = report["recipes"]["frontend"]
+                self.assertEqual((entry["status"], entry["fingerprint"]), (rc.AMBIGUOUS, None), (where, text))
+        for argv in (["node", "--run", "gen"], ["node", "--run=gen"], ["npx", "node", "--run", "gen"],
+                     ["/usr/bin/node", "--run", "gen"]):
+            for key in ("argv", "preflight", "tool"):
+                table = copy.deepcopy(ALIGNED_TABLE)
+                if key == "tool":
+                    table["types"]["tools"] = {"probe": argv}
+                else:
+                    table["types"][key] = argv
+                report = aligned_report(table=table, scripts_by_dir={"": {**PINNED_SCRIPTS[""], "gen": "node a.js"}})
+                self.assertEqual(report["recipes"]["types"]["status"], rc.AMBIGUOUS, (key, argv))
+                self.assertIsNone(report["recipes"]["types"]["fingerprint"])
+
+    def test_an_npm_preflight_is_resolved_like_a_step(self):
+        # Reproduction: "preflight": ["npm", "run", "gen"] kept its fingerprint when "gen" changed.
+        table = copy.deepcopy(ALIGNED_TABLE)
+        table["types"]["preflight"] = ["npm", "run", "gen"]
+        prints = set()
+        for gen in ("node a.js", "node b.js", "node a.js --flag"):
+            scripts = {"": {**PINNED_SCRIPTS[""], "gen": gen}}
+            report = aligned_report(table=table, scripts_by_dir=scripts)
+            entry = report["recipes"]["types"]
+            self.assertEqual(entry["status"], rc.MATCH)
+            self.assertEqual(entry["actual"]["preflight"]["scripts"], {"gen": gen})
+            self.assertEqual(entry["actual"]["preflight"]["effective"], gen.split())
+            prints.add(entry["fingerprint"])
+        self.assertEqual(len(prints), 3)
+        pins = {r: e["fingerprint"] for r, e in aligned_report(
+            table=table, scripts_by_dir={"": {**PINNED_SCRIPTS[""], "gen": "node a.js"}})["recipes"].items()}
+        drifted = aligned_report(table=table, scripts_by_dir={"": {**PINNED_SCRIPTS[""], "gen": "node b.js"}},
+                                 pinned=pins)
+        self.assertIn("types", drifted["fresh_required"])
+        self.assertIn("fingerprint_drift", kinds(drifted, "types"))
+        for bad in ({}, {"gen": "npm run other", "other": "node a.js"}, {"gen": "node --run other"},
+                    {"gen": "sh gen.sh"}, {"gen": "node a.js", "pregen": "npx other"}):
+            report = aligned_report(table=table, scripts_by_dir={"": {**PINNED_SCRIPTS[""], **bad}})
+            self.assertEqual(report["recipes"]["types"]["status"], rc.AMBIGUOUS, bad)
+        for preflight in ("npm run gen", ["sh", "-c", "x"], [], ["npm", "ci"]):
+            table["types"]["preflight"] = preflight
+            report = aligned_report(table=table)
+            self.assertEqual(report["recipes"]["types"]["status"], rc.AMBIGUOUS, preflight)
+
+    def test_tool_probes_are_commands_too(self):
+        table = copy.deepcopy(ALIGNED_TABLE)
+        table["types"]["tools"] = {"gen": ["npm", "run", "gen"]}
+        prints = {aligned_report(table=table, scripts_by_dir={"": {**PINNED_SCRIPTS[""], "gen": gen}})
+                  ["recipes"]["types"]["fingerprint"] for gen in ("node a.js", "node b.js")}
+        self.assertEqual(len(prints), 2)
+        self.assertNotIn(None, prints)
+        for tools in ({"x": "node --version"}, {"x": ["yarn", "--version"]}, ["node"], {1: ["node"]}, "node"):
+            table["types"]["tools"] = tools
+            self.assertEqual(aligned_report(table=table)["recipes"]["types"]["status"], rc.AMBIGUOUS, tools)
+        table["types"]["tools"] = {"node": ["node", "--version"], "npm": ["npm", "--version"]}
+        self.assertEqual(aligned_report(table=table)["recipes"]["types"]["status"], rc.MATCH)
+
+    def test_any_script_of_the_folder_changes_every_fingerprint_made_there(self):
+        before = aligned_report(scripts_by_dir={"": {**PINNED_SCRIPTS[""], "gen": "node a.js"}})
+        after = aligned_report(scripts_by_dir={"": {**PINNED_SCRIPTS[""], "gen": "node b.js"}})
+        for recipe in IN_ROOT:
+            self.assertNotEqual(before["recipes"][recipe]["fingerprint"], after["recipes"][recipe]["fingerprint"])
+        self.assertEqual(before["recipes"]["rust"]["fingerprint"], after["recipes"]["rust"]["fingerprint"])
+
+    def test_a_program_spelled_with_a_path_is_still_that_program(self):
+        table = copy.deepcopy(ALIGNED_TABLE)
+        table["types"] = {"dir": "", "argv": ["/usr/bin/npm", "run", "check"]}
+        entry = aligned_report(table=table)["recipes"]["types"]
+        self.assertEqual(entry["actual"]["steps"][0]["launcher"], "npm-script")
+        self.assertEqual(entry["actual"]["steps"][0]["scripts"], {"check": PINNED_SCRIPTS[""]["check"]})
+        for argv in (["/bin/sh", "-c", "x"], ["./node_modules/.bin/yarn", "test"], ["node_modules/.bin/tauri", "build"]):
+            table["types"] = {"dir": "", "argv": argv}
+            self.assertEqual(aligned_report(table=table)["recipes"]["types"]["status"], rc.AMBIGUOUS, argv)
+        scripts = {"": {**PINNED_SCRIPTS[""], "test": "./node_modules/.bin/npm run gen", "gen": "node a.js"}}
+        self.assertEqual(aligned_report(scripts_by_dir=scripts)["recipes"]["frontend"]["status"], rc.AMBIGUOUS)
+
+    def test_more_launchers_that_hide_what_runs(self):
+        for text in ("run-s gen build", "npm-run-all gen", "concurrently gen", "cross-env A=1 vitest run",
+                     "cross-env vitest run", "turbo run test", "tauri build", "corepack npm test", "bunx vitest",
+                     "timeout 5 vitest run", "exec vitest run", "dotenv vitest run"):
+            scripts = {"": {**PINNED_SCRIPTS[""], "test": text}}
+            self.assertEqual(aligned_report(scripts_by_dir=scripts)["recipes"]["frontend"]["status"],
+                             rc.AMBIGUOUS, text)
+
+    def test_every_value_of_a_table_entry_is_in_the_identity(self):
+        base = aligned_report()["recipes"]["types"]["fingerprint"]
+        seen = {base}
+        for extra in ({"timeout_s": 5}, {"needs": ["node_modules"]}, {"pass_evidence": "^ok"}, {"retries": 2},
+                      {"shell": True}, {"note": None}):
+            table = copy.deepcopy(ALIGNED_TABLE)
+            table["types"].update(extra)
+            entry = aligned_report(table=table)["recipes"]["types"]
+            self.assertEqual(entry["status"], rc.MATCH, extra)
+            seen.add(entry["fingerprint"])
+        self.assertEqual(len(seen), 7)
+        for extra in ({"before": ["npm", "run", "gen"]}, {"env": {"NODE_ENV": "production"}}, {"wrap": ("sh", "-c")},
+                      {"needs": [["x"]]}, {"needs": {"a": 1}}, {"profile": "dev"}, {"tool": "x"}, {"scripts": {}},
+                      {1: "x"}):
+            table = copy.deepcopy(ALIGNED_TABLE)
+            table["types"].update(extra)
+            self.assertEqual(aligned_report(table=table)["recipes"]["types"]["status"], rc.AMBIGUOUS, extra)
+
+    def test_environment_that_changes_what_npm_or_cargo_do(self):
+        for env, hit in (({"npm_config_ignore_scripts": "true"}, {"frontend", "types"}),
+                         ({"NPM_CONFIG_SCRIPT_SHELL": "/bin/x"}, {"frontend", "types"}),
+                         ({"NODE_OPTIONS": "--require ./x.js"}, {"frontend", "types"}),
+                         ({"VITE_FLAG": "1"}, {"frontend", "types"}),
+                         ({"CARGO_BUILD_TARGET": "x"}, {"rust"}), ({"RUSTC_WRAPPER": "x"}, {"rust"}),
+                         ({"CARGO_INCREMENTAL": "0"}, {"rust"})):
+            report = aligned_report(env={**PINNED_ENV, **env})
+            self.assertEqual({r for r in ALL if report["recipes"][r]["status"] == rc.AMBIGUOUS}, hit, env)
+        calm, loud = aligned_report(), aligned_report(env={**PINNED_ENV, "NO_COLOR": "0"})
+        self.assertEqual(loud["status"], rc.MATCH)
+        for recipe in ALL:  # the environment is part of the identity even when it is harmless
+            self.assertNotEqual(calm["recipes"][recipe]["fingerprint"], loud["recipes"][recipe]["fingerprint"])
+
+    # ---- requirements on single-command declarations ---------------------
+
+    def structured(self, **changes):
+        said = {r: {"dir": s["dir"], "steps": [s["argv"]] if "argv" in s else s["steps"]}
+                for r, s in ALIGNED_TABLE.items()}
+        said.update(changes)
+        return aligned_report(declared=said)
+
+    def test_profile_on_an_argv_declaration_is_enforced(self):
+        # Reproduction: {"argv": [...], "profile": "release"} was a match for the dev-profile run.
+        rust = {"dir": "src-tauri", "argv": ["cargo", "test", "--lib"]}
+        self.assertEqual(self.structured(rust={**rust, "profile": "dev"})["status"], rc.MATCH)
+        for profile in ("release", "ci", None):
+            for said in ({**rust, "profile": profile},
+                         {"dir": "src-tauri", "steps": [{"argv": rust["argv"], "profile": profile}]}):
+                report = self.structured(rust=said)
+                self.assertEqual(report["fresh_required"], ["rust"], said)
+                self.assertNotEqual(report["recipes"]["rust"]["status"], rc.MATCH)
+        release = {"dir": "src-tauri", "argv": ["cargo", "test", "--lib", "--release"], "profile": "release"}
+        report = self.structured(rust=release)
+        self.assertEqual(kinds(report, "rust"), ["flag_drift", "profile_drift"])
+
+    def test_tool_and_script_requirements_on_an_argv_declaration_are_enforced(self):
+        build = {"dir": "", "steps": [["npm", "test"], ["npm", "run", "build"]]}
+        table = copy.deepcopy(ALIGNED_TABLE)
+        table["frontend"] = {"dir": "", "argv": ["npm", "test"]}
+
+        def report(said):
+            declared_ = {r: {"dir": s["dir"], "steps": [s["argv"]] if "argv" in s else s["steps"]}
+                         for r, s in ALIGNED_TABLE.items()}
+            declared_["frontend"] = said
+            return aligned_report(table=table, declared=declared_)
+
+        self.assertEqual(report({"dir": "", "argv": ["npm", "test"]})["status"], rc.MATCH)
+        ok = {"dir": "", "argv": ["npm", "test"], "tool": "vitest", "scripts": {"test": "vitest run"}}
+        self.assertEqual(report(ok)["status"], rc.MATCH)
+        for said in ({**ok, "tool": "jest"}, {**ok, "scripts": {"test": "vitest run --coverage"}},
+                     {**ok, "scripts": {"pretest": "node prepare.js"}}, {**ok, "scripts": {"build": "vite"}}):
+            for form in (said, {"dir": "", "steps": [{k: v for k, v in said.items() if k != "dir"}]}):
+                result = report(form)
+                self.assertEqual(result["fresh_required"], ["frontend"], form)
+                self.assertEqual(kinds(result, "frontend"), ["script_drift"], form)
+        self.assertEqual(build["steps"][0], ["npm", "test"])
+
+    def test_requirements_that_cannot_be_read_are_ambiguous(self):
+        rust = {"dir": "src-tauri", "argv": ["cargo", "test", "--lib"]}
+        for extra in ({"profile": 3}, {"profile": ""}, {"profile": ["dev"]}, {"tool": ""}, {"tool": 1},
+                      {"scripts": ["test"]}, {"scripts": {"test": 1}}, {"scripts": "vitest run"}, {"mode": "dev"},
+                      {"preflight": ["cargo", "metadata"]}, {"tools": {}}):
+            report = self.structured(rust={**rust, **extra})
+            self.assertEqual(report["recipes"]["rust"]["status"], rc.AMBIGUOUS, extra)
+            self.assertIn("rust", report["fresh_required"])
+        report = self.structured(rust={"dir": "src-tauri", "steps": [rust["argv"]], "profile": "dev"})
+        self.assertEqual(report["recipes"]["rust"]["status"], rc.AMBIGUOUS)  # which step it is for is not said
+
+    # ---- selector answers ------------------------------------------------
+
+    def test_only_a_set_is_a_selector_answer(self):
+        # The driver treats anything but a set or frozenset of known ids as uncertain and runs everything.
+        report = aligned_report()
+
+        class Mine(set):
+            pass
+
+        for affected in ([], ["types"], (), ("types",), {"types": True}, Mine({"types"}), iter({"types"}),
+                         (x for x in ["types"]), "types", b"types", None, 0, {"types", 1}, {"types", None},
+                         {("types",)}, frozenset({"lint"}), {"Types"}, range(0)):
+            self.assertEqual(rc.must_run(affected, report, ALL), ALL, repr(affected))
+        self.assertEqual(rc.must_run({"types"}, report, ALL), {"types"})
+        self.assertEqual(rc.must_run(frozenset({"types"}), report, ALL), {"types"})
+        self.assertEqual(rc.must_run(set(), report, ALL), set())
+        self.assertEqual(rc.must_run(frozenset(), report, sorted(ALL)), set())
 
 
 def real_checkout():
@@ -638,19 +1078,23 @@ class RealCheckout(unittest.TestCase):
         self.assertEqual({r: {k: s[k] for k in ("dir", "argv")} for r, s in self.found["table"].items()},
                          {r: {k: s[k] for k in ("dir", "argv")} for r, s in PINNED_TABLE.items()})
         self.assertEqual(self.found["table"]["rust"]["preflight"], PINNED_TABLE["rust"]["preflight"])
+        self.assertEqual({r: s["tools"] for r, s in self.found["table"].items()},
+                         {r: s["tools"] for r, s in PINNED_TABLE.items()})
         self.assertEqual(self.found["scripts"], PINNED_SCRIPTS)
         self.assertEqual(self.found["env"], PINNED_ENV)
 
     def test_the_recorded_mismatch_is_detected(self):
         self.assertEqual(self.report["status"], rc.MISMATCH)
-        self.assertEqual(self.report["fresh_required"], ["environment", "frontend", "types"])
+        self.assertEqual(self.report["global_reasons"], [])
+        self.assertEqual(differing(self.report), ["environment", "frontend", "types"])
         self.assertEqual(kinds(self.report, "frontend"), ["declared_step_not_run"])
         self.assertEqual(kinds(self.report, "types"), ["flag_drift", "launcher_drift", "script_drift"])
         self.assertEqual(kinds(self.report, "environment"), ["flag_drift"])
         self.assertEqual(self.report["recipes"]["rust"]["status"], rc.MATCH)
-        pinned = pinned_report()
-        self.assertEqual({r: e["fingerprint"] for r, e in self.report["recipes"].items()},
-                         {r: e["fingerprint"] for r, e in pinned["recipes"].items()})
+        if self.found["table"] == PINNED_TABLE:  # the integration commit itself; later commits add keys
+            pinned = pinned_report()
+            self.assertEqual({r: e["fingerprint"] for r, e in self.report["recipes"].items()},
+                             {r: e["fingerprint"] for r, e in pinned["recipes"].items()})
 
     def test_the_evidence_file_records_this_mismatch(self):
         path = self.pilot / "evidence" / "combined.json"
@@ -665,9 +1109,12 @@ class RealCheckout(unittest.TestCase):
         known = set(ast.literal_eval(next(
             n.value for n in ast.parse((self.pilot / "run.py").read_text()).body
             if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "RECIPES")))
+        doc = ast.get_docstring(ast.parse((self.pilot / "inputs.py").read_text()))
+        live = rc.check_live(self.found["table"], doc, self.root, self.found["env"])
+        self.assertEqual(verdicts(live), verdicts(self.report))
         for affected in (set(), {"rust"}, {"types"}, set(known)):
-            result = rc.must_run(affected, self.report, known)
-            self.assertEqual(result, affected | {"environment", "frontend", "types"})
+            self.assertEqual(rc.must_run(affected, live, known), affected | {"environment", "frontend", "types"})
+            self.assertEqual(rc.must_run(affected, self.report, known), known)  # read from source: clears nothing
 
 
 class Hygiene(unittest.TestCase):
