@@ -1,8 +1,9 @@
 # The Rust check and the headless check, compared
 
-Why `scripts/proof.py` runs most headless tests only once ([proof.md](proof.md), "One library, two builds").
-Measured on `main` at `6de0dffee9a9478b9aa01b8787ce5d9315952998` in one Claude cloud container
-(Ubuntu 24.04.5, rustc 1.100.1, 4 cores). A same name alone was not taken as proof of anything.
+The headless check repeats, by name, 1180 of the tests the Rust check runs. This is the comparison of the
+two, and why `scripts/proof.py` still runs both whole. Measured on `main` at
+`6de0dffee9a9478b9aa01b8787ce5d9315952998` in one Claude cloud container (Ubuntu 24.04.5, rustc 1.100.1,
+4 cores). A same name alone was not taken as proof of anything.
 
 ## What each check runs
 
@@ -87,21 +88,21 @@ store::settings_real_copy::loads_a_copy_of_installed_settings
   uses 115, every one at the same version. 25 of them have more features switched on in the app's build
   (pulled in by Tauri), none has more in the headless build: `bitflags bytes futures-util getrandom hyper
   hyper-util icu_properties indexmap libc once_cell proc-macro2 serde serde_core serde_json smallvec
-  stable_deref_trait sync_wrapper tokio tokio-util toml_parser tower typenum url uuid winnow`. So the app's
-  build is the one with what ships.
+  stable_deref_trait sync_wrapper tokio tokio-util toml_parser tower typenum url uuid winnow`. So every
+  shared test runs against two different builds of those 25 crates, and only the app's is what ships.
 - **Stand-ins.** In the headless build `tauri` is the crate itself: `tauri::http` and `tauri::Url` are the
   same `http` and `url` crates Tauri re-exports. The rest are stand-ins: `AppHandle` and `Emitter::emit`
   (does nothing), `remote::publish` (does nothing; the real one sends to paired devices when one listens),
   `async_runtime::spawn` and `spawn_blocking` (Tokio's, on the test's own runtime instead of Tauri's) and
-  `async_runtime::block_on`. The shared files use them in nine places, which `STAND_IN_USES` in
-  `scripts/proof.py` lists: `backup.rs` (1), `chats.rs` (3, all in `tauri_sink`), `knowledge.rs` (3),
+  `async_runtime::block_on`. The shared files use them in nine places: `backup.rs` (1), `chats.rs` (3, all in `tauri_sink`), `knowledge.rs` (3),
   `parking.rs` (1), `projects/coordinator.rs` (1).
 - **Mocks.** The tests bring their own stand-in CLIs and `gh`; those are the same files in both builds.
 - **Other.** The headless crate root lacks the app's `eprintln!` replacement, which only changes where a
   log line goes when nobody reads it. `CARGO_MANIFEST_DIR` is `target/core`, with `tests` and `../docs`
   linked back to the same files.
 
-So a shared test can only behave differently where it reaches one of those nine places.
+So a shared test runs different code where it reaches one of those nine places, and different builds of 25
+crates everywhere.
 
 ## Which shared tests reach a stand-in
 
@@ -123,25 +124,30 @@ the same result: 11 tests reach a stand-in, 3 of them headless-only.
 No test reaches `spawn_blocking`, `block_on` or `emit` except through the headless-only tests. The other
 1172 shared tests ran the same source against the same dependency versions without touching a stand-in.
 
-The proof keeps the whole module of each of those eight in the headless check (`HEADLESS`): 44 shared
-tests, which with the 9 headless-only ones makes 53 run there (13 s when run one by one, of 631 s for all
-1189). The other 1136 run once, in the app's build.
+## Why both still run whole
 
-## What guards it
+Running each repeated test once was tried (commit `2f095a9` on the branch of this change): the headless
+check ran its 9 own tests and the modules of the eight above, 53 tests, and left the other 1136 to the Rust
+check when that had passed them by name in the same run. With everything built, the headless check took 14 s
+instead of 220 s. It was taken out again, because it is not shown to be safe:
 
-- A test is left to the Rust check only if that check, in the same proof run, printed `test <name> ... ok`
-  for it, its closing line says `0 failed` and `0 filtered out`, and the count of such lines is the count
-  it reports. Otherwise the test, or the whole suite, runs headless.
-- The headless run must report exactly the planned tests as passed, none ignored, and as many filtered
-  out as the listing has beyond the plan. A test that didn't run, or one nobody accounted for, fails.
-- The whole headless library, tests included, is still compiled, and the queue contract still checked.
-- `STAND_IN_USES` and the hash of the stand-ins (`STAND_INS`) are compared with the source on every run.
-  A difference runs the whole headless suite and says so in the report, and the script tests fail on it.
+- **A trace is not a proof.** The table says what those tests reached in two runs of this commit. A new
+  test, or an old one whose helper starts to call `notify_desktop`, `parking::trigger` or one of the other
+  seven places, reaches a stand-in without any of those nine lines changing, and looks like every other
+  shared name. Nothing short of running it headless, or a call graph of the crate, shows which kind it is.
+  Pinning the whole source tree that was traced would be sound, but stops applying with the first change
+  to any Rust file.
+- **The builds differ everywhere, not only at the stand-ins.** The 25 crates above are built with
+  different features. Cargo features are meant to only add, but that is a convention, not something
+  measured here, and the stand-ins can't be given Tauri's features without changing the headless build.
+- **Two runs do find things one doesn't.** In the first proof of `6de0dff` in this container
+  `projects::autopilot_failure_tests::a_worker_that_is_about_to_go_on_gets_no_second_message` failed in
+  the app's build and passed headless; in the second it passed in both. It reaches no stand-in, so that is
+  the test's own timing. Run once, such a test gets half the tries.
 
-Not covered: see "What this gives up" in [proof.md](proof.md). The first proof of `6de0dff` in this
-container showed the first of those two: `projects::autopilot_failure_tests::a_worker_that_is_about_to_go_on_gets_no_second_message`
-failed in the app's build and passed in the headless build in the same run, and passed in both in the next.
-It reaches no stand-in, so this is the test's own timing, not a difference between the builds.
+So no test is known to be redundant, and the proof runs both suites as before. The script tests
+(`OneLibraryTwoBuilds`) fail if either is given a filter, or if what passed in the Rust check starts to
+decide what runs headless.
 
 ## Repeating it
 

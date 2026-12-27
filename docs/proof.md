@@ -44,7 +44,7 @@ pass `--base <commit>`, the `origin/main` commit named in the author's report. W
 | Script tests | The proof script, orchestration bench and verification environment tests |
 | Whole app build | The front end and the app build together |
 | Rust, coordinator and worker, and device tests | Unit tests, then a coordinator running workers through the real `council mcp` helper, and a worker on another computer. The CLIs are stand-ins |
-| Orchestration without the desktop | The queue contract, that the library compiles without the desktop, and the tests only that build shows. See "One library, two builds" |
+| Orchestration without the desktop | The offline harness and its queue contract |
 | Artifact sandbox in the real app | The app window blocks every escape attempt, and the probe does catch a sandbox weakened on purpose |
 | Real app opens, closes and reopens | The window draws on both starts, and Everything (`auto_approve = "all"`) is still set after. Pictures: `src-tauri/target/proof/window-1.png` and `window-2.png` |
 
@@ -55,27 +55,8 @@ A failed check, a check that ran no tests or only some of them, a missing tool o
 in the container, and how the earlier ones went. If a test fails and then passes, name the test in the
 pull request.
 
-## One library, two builds
-
-`scripts/orchestration-offline.py` builds the app's library a second time without Tauri, from the same
-source files, with a few stand-ins for what Tauri provides. Most of its tests are therefore the same tests
-as the Rust check's, running the same code. Each of those runs once, in the Rust check. The headless check
-still builds the whole headless library with all its tests, checks the queue contract, and runs:
-
-- the tests that exist only there (the command handlers),
-- every test in a module where a test reaches a stand-in (`HEADLESS` in `scripts/proof.py`), where the
-  two builds do behave differently,
-- any test that the Rust check of this same run did not pass under exactly that name.
-
-Its line in the report says how many ran there and how many were left to the Rust check. It runs the whole
-headless suite, as it used to, when the Rust check failed or ran with a filter, or when the stand-ins or the
-places that use them (`STAND_IN_USES`) are not the ones that were looked at. A planned test that didn't
-run, or a listed test that nobody accounted for, fails the check.
-
-What this gives up: a test that fails only now and then got two tries per proof and now gets one. And a new
-test outside the `HEADLESS` modules that reaches one of the known stand-in uses runs against real Tauri
-only. Add its module to `HEADLESS` then. The comparison behind this, and how to repeat it, is in
-[proof-two-builds.md](proof-two-builds.md).
+The headless check repeats most of the Rust check's library tests by name, in a build without Tauri. Both
+run whole: [proof-two-builds.md](proof-two-builds.md) has the comparison and why neither is shortened.
 
 ## When the connection drops
 
