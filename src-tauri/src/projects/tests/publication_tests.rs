@@ -1371,7 +1371,7 @@ async fn local_work_is_pushed_for_a_cloud_review_only_with_writes_allowed() {
 }
 
 /// A reviewed worker whose repository merges pull requests that carry `cleared`.
-fn clearing_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
+pub(super) fn clearing_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
     let (d, st, sink, t, _) = local_fixture();
     {
         let mut s = st.settings.write().unwrap();
@@ -1387,7 +1387,7 @@ fn clearing_fixture() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String
 }
 
 /// Commit, record a pass for it and let GitHub report it as the head.
-fn reviewed_commit(d: &tempfile::TempDir, st: &AppState, t: &Thread) -> String {
+pub(super) fn reviewed_commit(d: &tempfile::TempDir, st: &AppState, t: &Thread) -> String {
     git::git(&d.path().join("worker"), &["commit", "--allow-empty", "-qm", "work"]).unwrap();
     let sha = publication::local_head(t).unwrap();
     verdict(st, t, &sha, true);
@@ -1395,19 +1395,19 @@ fn reviewed_commit(d: &tempfile::TempDir, st: &AppState, t: &Thread) -> String {
     sha
 }
 
-fn label_writes(root: &Path) -> Vec<String> {
+pub(super) fn label_writes(root: &Path) -> Vec<String> {
     fs::read_to_string(root.join("label-writes")).unwrap_or_default().lines().map(String::from).collect()
 }
 
-fn cleared(root: &Path) -> bool {
+pub(super) fn cleared(root: &Path) -> bool {
     root.join("labels").exists()
 }
 
-fn said(st: &AppState, t: &Thread, text: &str) -> bool {
+pub(super) fn said(st: &AppState, t: &Thread, text: &str) -> bool {
     st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "system" && i.text.contains(text))
 }
 
-async fn publish(st: &AppState, sink: &Sink, t: &Thread) -> Result<String> {
+pub(super) async fn publish(st: &AppState, sink: &Sink, t: &Thread) -> Result<String> {
     let t = st.store.thread(&t.id).unwrap();
     let approved = review_gate(st, &t).await?;
     publish_reviewed(st, sink, &t, &approved, "Work", false, t.pr_url.as_deref()).await
@@ -1700,7 +1700,7 @@ async fn an_ordinary_comment_is_not_a_label() {
 
 /// A done worker whose pull request an older Council opened as a draft and never cleared. Its
 /// checkout is gone, and it started before handoffs were on.
-async fn old_pull_request() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
+pub(super) async fn old_pull_request() -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
     let (d, st, sink, t, sha) = clearing_fixture();
     let root = d.path();
     let label = fs::read(root.join("uses-cleared")).unwrap();
@@ -1937,7 +1937,7 @@ async fn a_labelled_pull_request_is_not_reported_as_uncleared() {
 
 /// A worker whose review passed, in a project where Council opens pull requests by itself.
 /// `older`: the worker was there before Council did that.
-async fn unpublished(older: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
+pub(super) async fn unpublished(older: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Thread, String) {
     let (d, st, sink, t, sha) = clearing_fixture();
     st.settings.write().unwrap().autonomous_handoffs = true;
     autopilot::sync_enabled(&st);
@@ -1950,11 +1950,11 @@ async fn unpublished(older: bool) -> (tempfile::TempDir, Arc<AppState>, Sink, Th
     (d, st, sink, t, sha)
 }
 
-fn creates(root: &Path) -> usize {
+pub(super) fn creates(root: &Path) -> usize {
     fs::read_to_string(root.join("creates")).unwrap_or_default().lines().count()
 }
 
-async fn sweep(st: &Arc<AppState>, sink: &Sink) {
+pub(super) async fn sweep(st: &Arc<AppState>, sink: &Sink) {
     st.claude_polls.lock().unwrap().clear();
     auto_publish::run(st, sink).await;
 }

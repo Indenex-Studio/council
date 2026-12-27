@@ -62,6 +62,7 @@ pub fn overview(st: &AppState, p: &Project) -> Value {
                 "repo_settings (Claude loads the repo's CLAUDE.md/skills/.claude settings)": p.worker_tools.repo_settings,
                 "coordinator_approves (you may approve routine worker commands)": p.worker_tools.coordinator_approves,
                 "codex_browser (Codex's built-in browser)": p.worker_tools.codex_browser,
+                "player_reports (Council imports problems players report and starts workers on the bugs)": p.worker_tools.player_reports,
                 "codex_computer_use (user-only)": p.worker_tools.codex_computer_use,
                 "account_connectors (user-only)": p.worker_tools.account_connectors,
             },
@@ -190,6 +191,17 @@ pub fn project_change(st: &AppState, p: &Project, a: &Value) -> Result<(ProjectI
                 diff.push(format!("{label}: {} → {}", if *field { "on" } else { "off" }, if v { "on" } else { "off" }));
                 *field = v;
             }
+        }
+    }
+    let r = &mut i.worker_tools.player_reports;
+    if let Some(v) = a["player_reports"].as_bool().filter(|v| *v != r.enabled) {
+        diff.push(format!("Start work on player reports automatically: {} → {}", if r.enabled { "on" } else { "off" }, if v { "on" } else { "off" }));
+        r.enabled = v;
+    }
+    for (key, label, field) in [("player_reports_title", "Player reports have a title that starts with", &mut r.title_prefix), ("player_reports_label", "Player reports have the label", &mut r.label)] {
+        if let Some(v) = a[key].as_str().map(str::trim).filter(|v| v != field) {
+            diff.push(format!("{label}: {} → {}", if field.is_empty() { "(any)" } else { field.as_str() }, if v.is_empty() { "(any)" } else { v }));
+            *field = v.to_owned();
         }
     }
     let known: Vec<String> = st.settings().mcp_servers.iter().map(|m| m.name.clone()).collect();

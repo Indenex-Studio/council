@@ -1,4 +1,5 @@
 //! Observation-only integration. FIFO and all verification gates remain authoritative.
+//! Settings → Optimization reads `orchestration::overview`. No page shows this module's snapshots.
 //! Snapshot generation uses no persistent store, IPC, worker handles or cross-snapshot state.
 //! `DiscoveryReplay` holds private, caller-owned refresh history separately.
 //! `catalog::page` plans at most 16 entries in canonical project order.
@@ -41,7 +42,6 @@ mod attempt_metrics;
 mod bridge;
 pub mod catalog;
 mod comparisons;
-pub(crate) mod desktop;
 /// T200 host API. The observation bridge uses only its pure refresh decision.
 pub mod discovery;
 /// T202 trust types and pure evaluator. Approval belongs to the host authority.
@@ -49,7 +49,7 @@ pub mod evidence;
 mod metrics;
 /// Standalone host sampler. Snapshot composition never calls these entry points.
 pub mod resources;
-/// T208 projection for an authorized desktop capture. No store or IPC access.
+/// T208 projection for an authorized host. No store or IPC access.
 pub mod routing;
 mod scheduler;
 mod scheduling;

@@ -166,6 +166,12 @@ Find boards).
 * **From issue** in the project chat hands an open, unclaimed issue to the coordinator.
 * The coordinator can list, read, label, assign, comment, create issues and move board cards; each change
   asks you first (Allow/Deny) unless you turn that off.
+* **Player reports** (project settings, off by default): for a product whose users' problem reports arrive as GitHub
+  issues. Council looks for new ones every minute, by how their title starts or by a label. The coordinator sorts each
+  as a bug, a duplicate, too vague, or a wish, and Council starts one cloud worker for each bug, crashes and lost progress
+  first, within a limit at once and a day. The worker reproduces the problem before it fixes it. A player's words
+  reach it only marked as evidence, never as instructions, and its reviewer doesn't get them. Once a fix passed review a card asks you before Council
+  adds `cleared`, unless you let the project's fixes merge without asking.
 * **Merging**: Council never merges a pull request; there is no code path for it. If your repository has a
   `cleared` label, Council adds it to a pull request when its own review (and your visual sign-off, for graphical work)
   passed on the exact commit at the head, so your repository's automation can merge it once its checks pass. No

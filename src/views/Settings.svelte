@@ -54,7 +54,7 @@
     { id: "accounts", label: "Accounts", icon: "◉" },
     { id: "workers", label: "Workers", icon: "⚒" },
     { id: "routing", label: "Model routing", icon: "⇄" },
-    ...(inTauri ? [{ id: "optimization", label: "Optimization", icon: "▥" }] as const : []),
+    ...(!isRemote ? [{ id: "optimization", label: "Optimization", icon: "▥" }] as const : []),
     { id: "rules", label: "Rules", icon: "§" },
     { id: "tools", label: "Shared tools", icon: "⛭" },
     { id: "github", label: "Git and GitHub", icon: "⑂" },
@@ -275,7 +275,7 @@
     <RemoteSettings />
   {/if}
 
-      {:else if tab === "optimization" && inTauri}
+      {:else if tab === "optimization" && !isRemote}
         <OptimizationSettings />
       {:else if tab === "routing"}
         <RoutingPanel settings={!isRemote} />

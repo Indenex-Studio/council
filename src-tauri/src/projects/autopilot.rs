@@ -129,7 +129,7 @@ pub fn enabled(st: &AppState) -> bool {
     st.settings().autonomous_handoffs
 }
 
-pub(super) fn init(c: &rusqlite::Connection) -> Result<()> {
+pub(crate) fn init(c: &rusqlite::Connection) -> Result<()> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS autopilot_actions(
             thread_id TEXT NOT NULL, sha TEXT NOT NULL, action TEXT NOT NULL,
@@ -2443,7 +2443,7 @@ pub(crate) async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &cr
          Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question. \
          Never fail it only because a check couldn't run: run it through `verify` first, and if it still can't run, judge the work on what you could inspect and name the check you couldn't run in your summary. \
          For a failure, state exactly what must change.",
-        number = t.number, title = t.title, id = t.id, task = t.task,
+        number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task),
     );
     // Local only for lack of usage: that is no reason to build here.
     let task = if light { format!("{task}\n\n{NO_LOCAL_BUILDS}") } else { task };
@@ -2591,7 +2591,7 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
          Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question. \
          For a failure, state exactly what must change. End with `COUNCIL_VERDICT: PASS {head}` or `COUNCIL_VERDICT: FAIL {head}`, \
          or with `COUNCIL_VERDICT: BLOCKED {head}` when you found nothing wrong but this environment can't run a check the repository requires.",
-        number = t.number, title = t.title, id = t.id, task = t.task,
+        number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task),
     );
     let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
     let mut facts = json!({"task_kind":"review","review_of":t.id});
