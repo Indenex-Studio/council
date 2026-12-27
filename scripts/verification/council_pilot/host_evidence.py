@@ -45,14 +45,22 @@ result binding, aggregate), revision, policy or run.
 Where the trust is, and what this module cannot do
 --------------------------------------------------
 Facts enter only through a call on an ``Authority`` handle, never as data.
-Handles are issued by ``bind_host`` (at most once per process) or
-``bind_synthetic`` (test doubles). Python cannot authenticate its caller: code
-in the same process can call ``bind_host``. So ``bind_host`` is for a host-only
-entry point that does not exist yet. Nothing in this repository calls it, there
-is no bridge from the Rust host to this module, ``eligibility.rs`` has no wire
-format, and Council has no production implementation of its ``Host`` trait. No
-live reuse has been observed or is claimed. With a synthetic authority the
-outcome says ``synthetic: True`` and ``reusable`` stays ``False``.
+The only handles that work today come from ``bind_synthetic`` (test doubles),
+and their outcomes say ``synthetic: True`` with ``reusable`` false.
+
+``bind_host`` always returns ``None``. A callback proves nothing about who
+supplies it, and Council has no authenticated channel from its host to this
+module: ``eligibility.rs`` has no wire format, Council has no production
+implementation of its ``Host`` trait, and nothing signs or seals a snapshot. So
+host authority is unavailable, every non-synthetic path fails closed, and
+``Outcome.reusable`` is false for every outcome this module can produce. No
+live reuse has been observed or is claimed. Making ``bind_host`` work needs a
+host-side authentication contract first; that is a production trust change and
+outside this pilot.
+
+Each snapshot is used once: an authority refuses a snapshot whose host clock is
+not later than the last one it read, so a stored or repeated snapshot is a
+replay even while its facts are still fresh.
 
 That a receipt's ``run.run_id`` is the id of a verify run is this pilot's
 requirement on the host, not something Council does today. Producer and
@@ -80,7 +88,8 @@ reviewer      approval ``principal``              the same
 ============  ==================================  ===================================
 
 ``completed_ms`` is the receipt's; ``expires_ms`` is the earliest
-``valid_until_ms`` of the receipt, the reviews and the approval, never extended.
+``valid_until_ms`` of every required receipt, the reviews and the approval,
+never extended.
 """
 
 import hashlib
@@ -256,8 +265,8 @@ class Outcome(NamedTuple):
 
     @property
     def reusable(self) -> bool:
-        """True only for an accepted outcome from a host authority. Never for a synthetic one."""
-        return self.accepted is True and self.synthetic is False and self.basis == "host_process"
+        """Always false: reuse needs an authenticated host authority, and none can be issued yet."""
+        return False
 
 
 def verify_run_from_row(row) -> VerifyRun:
@@ -282,7 +291,7 @@ def verify_key(project: str, tree: str, folder: str, argv: list, toolchain: str,
 # ---- authority --------------------------------------------------------------
 
 class Authority:
-    """Opaque handle. Only ``bind_host`` and ``bind_synthetic`` make one that works."""
+    """Opaque handle. Only ``bind_synthetic`` makes one that works; see ``bind_host``."""
     __slots__ = ()
 
     def __init_subclass__(cls, **kwargs):
@@ -303,7 +312,6 @@ class _State:
 
 _LOCK = threading.RLock()
 _ISSUED = {}
-_HOST_BOUND = False
 
 
 def _issue(snapshot, basis):
@@ -315,20 +323,12 @@ def _issue(snapshot, basis):
 
 
 def bind_host(snapshot):
-    """For the Council host process only: bind its snapshot function, once per process.
+    """Always ``None``: there is no authenticated host authority to bind yet.
 
-    ``snapshot()`` must return a ``Snapshot`` the host built from its own
-    authenticated state. Returns the handle, or ``None`` if a host was already
-    bound (even if since revoked) or ``snapshot`` is not callable. This module
-    cannot check who calls it; see the module docstring.
+    This module cannot tell the Council host from any other caller, so it
+    accepts no callback as host authority. See the module docstring.
     """
-    global _HOST_BOUND
-    with _LOCK:
-        if _HOST_BOUND:
-            return None
-        handle = _issue(snapshot, "host_process")
-        _HOST_BOUND = handle is not None
-        return handle
+    return None
 
 
 def bind_synthetic(snapshot):
@@ -452,22 +452,25 @@ def _record_current(r: Record, live: Current, binding: Binding, completed_ms: in
 
 def _eligible(snap: Snapshot, state: _State):
     """``eligibility::verify`` over the whole snapshot. Returns (live, policy, binding, attested, receipts)."""
-    _need(type(snap.decision) is str and snap.decision == SHADOW_READY, "host_decision")
     live = snap.current
     _need(_is(live, Current) and _target_ok(live.target) and _actor_ok(live.worker) and _time(live.now_ms),
           "unknown_target")
-    _need(type(live.ci) is str and live.ci == CI_EXISTING, "no_existing_ci")
-    _need(live.shadow_enabled is True, "shadow_disabled")
     target = live.target
 
-    # Replay: a host clock or head generation that goes back, or a generation used for two targets.
-    _need(live.now_ms >= state.now_ms, "replayed_clock")
+    # Replay, checked and recorded before anything else so that a refused snapshot is spent too:
+    # a snapshot this authority already read (its host clock is not later than the last one),
+    # a head generation that goes back, or a generation used for two targets.
+    _need(live.now_ms > state.now_ms, "replayed_snapshot")
+    state.now_ms = live.now_ms
     seen = state.generations.get(target.scope)
     if seen is not None:
         _need(target.head_generation >= seen[0], "replayed_generation")
         _need(target.head_generation > seen[0] or target == seen[1], "replayed_generation")
-    state.now_ms = live.now_ms
     state.generations[target.scope] = (target.head_generation, target)
+
+    _need(type(snap.decision) is str and snap.decision == SHADOW_READY, "host_decision")
+    _need(type(live.ci) is str and live.ci == CI_EXISTING, "no_existing_ci")
+    _need(live.shadow_enabled is True, "shadow_disabled")
 
     policy = snap.policy
     _need(_is(policy, Policy) and _digest(policy.revision) and _digest(policy.plan_binding)
@@ -579,7 +582,8 @@ def _project(snap: Snapshot, state: _State, request: dict):
     _need(run.key == key, "run_key")
 
     approval = snap.approval
-    expires = min([receipt.valid_until_ms, approval.record.valid_until_ms]
+    # Eligibility rests on every required receipt, so the earliest expiry of any of them ends reuse.
+    expires = min([r.valid_until_ms for r in by_check.values()] + [approval.record.valid_until_ms]
                   + [review.record.valid_until_ms for review in snap.reviews.reviews])
     expected = {
         "recipe": recipe, "revision": request["revision"], "tree": request["tree"],
@@ -640,9 +644,9 @@ def assess(authority, request) -> Outcome:
     uses it; may be empty), ``command`` (argument list), ``dir`` (folder in the
     checkout, "" for the top) and ``now_ms`` (the caller's clock).
 
-    ``Outcome.accepted`` says every rule held. ``Outcome.reusable`` is true only
-    if, in addition, the authority came from ``bind_host``. Neither is an
-    approval: ``authorizes_activation`` is always false.
+    ``Outcome.accepted`` says every rule held. ``Outcome.reusable`` would also
+    need an authenticated host authority, which does not exist yet, so it is
+    false. Neither is an approval: ``authorizes_activation`` is always false.
     """
     basis = "none"
     try:
@@ -675,5 +679,5 @@ def assess(authority, request) -> Outcome:
 
 
 def reusable(authority, request) -> bool:
-    """``assess(...).reusable``: false for anything but an accepted host outcome."""
+    """``assess(...).reusable``, which is false until an authenticated host authority exists."""
     return assess(authority, request).reusable is True

@@ -127,7 +127,7 @@ def assess(view=None, req=DEFAULT, module=he):
 
 
 def fresh_module(case, with_evidence=True):
-    """A private copy of the module, so process-wide state (bind_host) starts clean."""
+    """A private copy of the module in its own folder, with or without evidence.py beside it."""
     folder = Path(tempfile.mkdtemp(prefix="council-pilot-host-evidence-"))
     case.addCleanup(shutil.rmtree, folder, True)
     shutil.copy(HERE / "host_evidence.py", folder / "host_evidence.py")
@@ -211,19 +211,12 @@ class Accepts(unittest.TestCase):
         out = assess(view, request(recipe="types", command=["npm", "run", "check"]))
         self.assertEqual((out.accepted, out.record["run_id"]), (True, "vsynthetic002"))
 
-    def test_host_bound_authority_in_a_private_module_copy(self):
-        # A test double bound through bind_host, in a throwaway copy of the module. Still synthetic data.
-        module = fresh_module(self)
-        view = rebuilt(module, parts())
-        authority = module.bind_host(lambda: module.Snapshot(**view))
-        out = module.assess(authority, request())
-        self.assertEqual((out.accepted, out.basis, out.synthetic), (True, "host_process", False))
-        self.assertTrue(out.reusable)
-        self.assertFalse(out.authorizes_activation)
-        self.assertIsNone(module.bind_host(lambda: module.Snapshot(**view)), "a second host must not bind")
-        module.revoke(authority)
-        self.assertEqual(module.assess(authority, request()).reason, "no_host_authority")
-        self.assertIsNone(module.bind_host(lambda: module.Snapshot(**view)), "revoking must not free the slot")
+    def test_expiry_counts_every_required_receipt(self):
+        view = two_checks()
+        view["receipts"] = (view["receipts"][0], view["receipts"][1]._replace(valid_until_ms=NOW + 7))
+        self.assertEqual(assess(view).record["expires_ms"], NOW + 7)
+        out = assess(view, request(recipe="types", command=["npm", "run", "check"]))
+        self.assertEqual(out.record["expires_ms"], NOW + 7)
 
 
 class Authority(unittest.TestCase):
@@ -255,6 +248,26 @@ class Authority(unittest.TestCase):
         with self.assertRaises(TypeError):
             class Mine(he.Authority):
                 pass
+
+    def test_no_callback_becomes_host_authority(self):
+        view = parts()
+        for module in (he, fresh_module(self, with_evidence=HAVE_EVIDENCE)):
+            mine = rebuilt(module, view)
+            for name, value in [("snapshot function", lambda: module.Snapshot(**mine)), ("snapshot", mine),
+                                ("claim", "host_process"), ("nothing", None)]:
+                with self.subTest(name, module=module.__name__):
+                    handle = module.bind_host(value)
+                    self.assertIsNone(handle)
+                    out = module.assess(handle, request())
+                    self.assertEqual((out.accepted, out.reusable, out.reason), (False, False, "no_host_authority"))
+            self.assertFalse(hasattr(module, "_HOST_BOUND"))
+
+    @needs_evidence
+    def test_no_accepted_outcome_is_reusable(self):
+        out = assess()
+        self.assertEqual((out.accepted, out.basis, out.reusable), (True, "synthetic", False))
+        for forged in (out._replace(synthetic=False), out._replace(synthetic=False, basis="host_process")):
+            self.assertFalse(forged.reusable)
 
     def test_revoked_handle(self):
         handle = he.bind_synthetic(lambda: Snapshot(**parts()))
@@ -417,6 +430,7 @@ HOST_NEGATIVES = [
     ("expired between the host's clock and the caller's", change_receipt(valid_until_ms=NOW - 500),
      "evidence_refused"),
     ("approval expired between the two clocks", change_approval(valid_until_ms=NOW), "evidence_refused"),
+    ("review expired between the two clocks", change_review(valid_until_ms=NOW), "evidence_refused"),
     ("run finished after the receipt was checked", change_run(finished_ms=NOW - 39_999), "run_time"),
     ("run never started", change_run(started_ms=None), "run_time"),
     # replayed
@@ -550,45 +564,79 @@ class FailsClosed(unittest.TestCase):
         view["receipts"] = (view["receipts"][0], view["receipts"][1]._replace(exit_code=1))
         self.assertEqual(assess(view).reason, "receipt_failed")
 
-    def test_replayed_snapshots_on_one_authority(self):
-        views = [parts()]
+    def test_another_required_receipt_expired_between_the_two_clocks(self):
+        # The requested recipe's own receipt is fresh; the other required one ran out before the caller's now.
+        for other_expiry in (NOW - 500, NOW):
+            with self.subTest(other_expiry=other_expiry):
+                view = two_checks()
+                view["receipts"] = (view["receipts"][0], view["receipts"][1]._replace(valid_until_ms=other_expiry))
+                out = assess(view)
+                self.assertEqual((out.accepted, out.reason), (False, "evidence_refused"))
+        view = two_checks()
+        view["receipts"] = (view["receipts"][0], view["receipts"][1]._replace(valid_until_ms=HOST_NOW))
+        self.assertEqual(assess(view).reason, "receipt_expired")
+        view = two_checks()
+        view["receipts"] = (view["receipts"][0], view["receipts"][1]._replace(valid_until_ms=NOW + 1))
+        self.assertEqual(assess(view).reason, "ok")
+
+    def series(self):
+        """One authority and a host clock that the test moves by hand."""
+        views = []
         authority = he.bind_synthetic(lambda: Snapshot(**views[-1]))
 
-        def reason(view, now=NOW):
+        def reason(view, host_now=None):
+            if host_now is not None:
+                view["current"] = view["current"]._replace(now_ms=host_now)
             views.append(view)
-            return he.assess(authority, request(now_ms=now)).reason
+            return he.assess(authority, request()).reason
 
-        self.assertEqual(he.assess(authority, request()).reason, "ok")
-        self.assertEqual(reason(parts()), "ok", "the same snapshot may be read again while it is fresh")
-        older = parts()
-        change("current", now_ms=HOST_NOW - 1)(older)
-        self.assertEqual(reason(older), "replayed_clock")
+        return reason
+
+    def test_a_snapshot_is_used_once(self):
+        reason = self.series()
+        first = parts()
+        self.assertEqual(reason(first), "ok")
+        self.assertEqual(reason(first), "replayed_snapshot", "the very same snapshot again")
+        self.assertEqual(reason(parts()), "replayed_snapshot", "an equal snapshot again")
+        self.assertEqual(reason(parts(), HOST_NOW - 1), "replayed_snapshot", "an earlier snapshot")
+        self.assertEqual(reason(parts(), HOST_NOW + 1), "ok", "a later snapshot from the host")
+        self.assertEqual(reason(parts(), HOST_NOW + 1), "replayed_snapshot")
+        self.assertEqual(reason(parts(), HOST_NOW), "replayed_snapshot")
+
+    def test_a_refused_snapshot_is_spent_too(self):
+        reason = self.series()
+        stopped = parts()
+        change("current", shadow_enabled=False)(stopped)
+        self.assertEqual(reason(stopped), "shadow_disabled")
+        self.assertEqual(reason(parts()), "replayed_snapshot")
+
+    def test_replayed_head_generations_on_one_authority(self):
+        reason = self.series()
 
         def at_generation(generation, target=TARGET):
             target = target._replace(head_generation=generation)
             binding, att = Binding(target, AGG), attestation()
             record = Record(binding, WORKER, NOW - 30_000, NOW + 300_000)
-            return parts(current=Current(target, WORKER, HOST_NOW, he.CI_EXISTING, True),
-                         receipts=(receipt(att, head_generation=generation),), evidence=Ready(binding, (att,)),
-                         reviews=Passes((FormalReview(record, REVIEWER),)), approval=Approval(record, APPROVER))
+            return parts(receipts=(receipt(att, head_generation=generation),), evidence=Ready(binding, (att,)),
+                         reviews=Passes((FormalReview(record, REVIEWER),)), approval=Approval(record, APPROVER),
+                         current=Current(target, WORKER, HOST_NOW, he.CI_EXISTING, True))
 
-        self.assertEqual(reason(at_generation(8)), "ok")
-        self.assertEqual(reason(at_generation(7)), "replayed_generation", "an earlier head must not come back")
-        self.assertEqual(reason(parts()), "replayed_generation")
+        self.assertEqual(reason(parts(), HOST_NOW + 1), "ok")
+        self.assertEqual(reason(at_generation(8), HOST_NOW + 2), "ok")
+        self.assertEqual(reason(at_generation(7), HOST_NOW + 3), "replayed_generation",
+                         "an earlier head must not come back")
+        self.assertEqual(reason(parts(), HOST_NOW + 4), "replayed_generation")
         moved = at_generation(8, TARGET._replace(branch="synthetic-other-branch"))
-        self.assertEqual(reason(moved), "replayed_generation", "one generation must not name two targets")
-        self.assertEqual(reason(at_generation(8)), "ok")
-        self.assertEqual(reason(at_generation(9)), "ok")
+        self.assertEqual(reason(moved, HOST_NOW + 5), "replayed_generation", "one generation must not name two targets")
+        self.assertEqual(reason(at_generation(8), HOST_NOW + 6), "ok")
+        self.assertEqual(reason(at_generation(9), HOST_NOW + 7), "ok")
 
     def test_refusals_leave_no_way_back_in_for_a_later_good_snapshot_of_an_old_head(self):
-        views = [parts()]
-        authority = he.bind_synthetic(lambda: Snapshot(**views[-1]))
+        reason = self.series()
         ahead = parts()
         current_target(head_generation=9)(ahead)  # refused later (evidence names generation 7) but seen
-        views.append(ahead)
-        self.assertEqual(he.assess(authority, request()).reason, "evidence")
-        views.append(parts())
-        self.assertEqual(he.assess(authority, request()).reason, "replayed_generation")
+        self.assertEqual(reason(ahead, HOST_NOW + 1), "evidence")
+        self.assertEqual(reason(parts(), HOST_NOW + 2), "replayed_generation")
 
     def test_never_raises_on_hostile_values(self):
         class Hostile:
