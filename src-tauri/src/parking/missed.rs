@@ -75,7 +75,8 @@ async fn quiet(st: &AppState, project: &str, kind: &str, source: &str) -> Result
     Ok(c.project_id.as_deref() == Some(project) && c.kind == "group" && !st.store.has_running_message(source)? && !st.engines.lock().await.contains_key(source))
 }
 
-/// Everything in the project that may already be taking care of a request: (title, text).
+/// Everything in the project that may already be taking care of a request: (title, text). A short
+/// note counts as a title.
 fn other_work(st: &AppState, project: &str, since: i64) -> Result<Vec<(String, String)>> {
     let mut v: Vec<(String, String)> = vec![];
     for t in st.store.threads(Some(project))? {
@@ -83,9 +84,9 @@ fn other_work(st: &AppState, project: &str, since: i64) -> Result<Vec<(String, S
             v.push((t.title, t.task));
         }
     }
-    v.extend(st.store.pending_followups(Some(project))?.into_iter().map(|f| (String::new(), f.note)));
-    v.extend(st.store.project_decisions(project, true)?.into_iter().map(|d| (String::new(), d.question)));
-    v.extend(st.store.coordinator_notes()?.into_iter().filter(|n| n.project_id == project).map(|n| (String::new(), n.text)));
+    v.extend(st.store.pending_followups(Some(project))?.into_iter().map(|f| (f.note, String::new())));
+    v.extend(st.store.project_decisions(project, true)?.into_iter().map(|d| (d.question, String::new())));
+    v.extend(st.store.coordinator_notes()?.into_iter().filter(|n| n.project_id == project).map(|n| (n.text, String::new())));
     v.extend(st.store.parked(project)?.into_iter().map(|p| (p.title, p.detail)));
     v.extend(st.store.park_dismissed(project)?.into_iter().map(|d| (d.0, String::new())));
     Ok(v)

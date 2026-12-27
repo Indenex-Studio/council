@@ -511,7 +511,7 @@ Project settings: with a GitHub repo set and no usable folder, "Clone from GitHu
 
 ### Parking lot (v0.1.23)
 
-Migration 14 (`parked`, `park_scans`). `parking.rs` scans a conversation's new messages (cursor per source, at most every 90 s, one scan at a time) after a worker or the coordinator goes idle and after a project group-chat round; one ephemeral seat on the coordinator's account returns JSON ideas, deduplicated by normalized title. MCP: `park_idea` (everyone), `list_parked` and `update_parked` (not workers). View: `views/ParkingLot.svelte`; "Park" on project-chat, worker and group-chat messages.
+Migration 14 (`parked`, `park_scans`). `parking.rs` scans a conversation's new messages (cursor per source, at most every 90 s, one scan at a time) after a worker or the coordinator goes idle and after a project group-chat round; one ephemeral seat on the coordinator's account returns JSON ideas, deduplicated by normalized title. Since then only the user's own ideas are parked, and overlooked requests are kept apart: see [parking-lot.md](parking-lot.md). MCP: `park_idea` (everyone), `list_parked` and `update_parked` (not workers). View: `views/ParkingLot.svelte`; "Park" on project-chat, worker and group-chat messages.
 
 ### Settings sections, chat navigation (v0.1.23)
 

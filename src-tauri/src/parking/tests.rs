@@ -1,0 +1,404 @@
+use super::*;
+use crate::backends::{turn::tests::fake_cli, BackendKind};
+use crate::store::{now_ms, NewMessage, NewParked, ProjectInput, Store, LEGACY, MISSED};
+use rusqlite::params;
+use serde_json::{json, Value};
+
+const HOUR: i64 = 3_600_000;
+
+struct Fx {
+    tmp: tempfile::TempDir,
+    st: Arc<AppState>,
+    p: String,
+    /// The project chat.
+    c: String,
+}
+
+fn project(st: &AppState, name: &str) -> (String, String) {
+    let a = st.store.accounts().unwrap()[0].id.clone();
+    let p = st.store.create_project(&ProjectInput { name: name.into(), short: name.to_lowercase(), coordinator_account_id: Some(a.clone()), ..Default::default() }).unwrap().id;
+    let c = st.store.create_thread_kind(&p, "Coordinator", "chat", "claude", &a, None, "read_only", "user", "coordinator").unwrap().id;
+    st.store.set_thread_status(&c, "idle", None).unwrap();
+    (p, c)
+}
+
+/// The model is a script: it keeps each prompt and prints the answer the test wrote.
+fn fx() -> Fx {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().display().to_string();
+    let paths = crate::paths::Paths::under(tmp.path());
+    paths.ensure().unwrap();
+    let cli = fake_cli(tmp.path(), "claude", &format!("cat > '{d}/prompt'; echo x >> '{d}/calls'\nif grep -q 'things that were overlooked' '{d}/prompt'; then cat '{d}/review'; else cat '{d}/ideas'; fi"));
+    let s = crate::settings::Settings { claude_path: cli.display().to_string(), ..Default::default() };
+    let st = Arc::new(AppState::new(paths, Store::in_memory().unwrap(), s));
+    st.store.add_account(BackendKind::Claude, "Claude", None).unwrap();
+    let (p, c) = project(&st, "Hearthwood");
+    let f = Fx { tmp, st, p, c };
+    f.answer("ideas", json!({}));
+    f.answer("review", json!({}));
+    f
+}
+
+impl Fx {
+    fn answer(&self, which: &str, v: Value) {
+        let sample = std::fs::read_to_string(format!("{}/../docs/samples/claude-chat.jsonl", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let text = serde_json::to_string(&v.to_string()).unwrap();
+        std::fs::write(self.tmp.path().join(which), sample.replace("\"pong\"", &text)).unwrap();
+    }
+    fn calls(&self) -> usize {
+        std::fs::read_to_string(self.tmp.path().join("calls")).unwrap_or_default().lines().count()
+    }
+    fn age(&self, id: &str, hours: i64) {
+        for t in ["thread_items", "messages"] {
+            self.st.store.conn().execute(&format!("UPDATE {t} SET created_at = ?1 WHERE id = ?2"), params![now_ms() - hours * HOUR, id]).unwrap();
+        }
+    }
+    /// Typed by the user in a message box of `project`.
+    fn typed(&self, project: &str, thread: &str, text: &str, hours: i64) -> String {
+        let send = uuid::Uuid::new_v4();
+        self.st.store.record_human_send(&send.to_string(), project).unwrap();
+        let id = self.st.store.add_item(thread, "user", "You", text, None, Some("sent"), Some(&format!("send-{send}"))).unwrap().id;
+        self.age(&id, hours);
+        id
+    }
+    fn user(&self, text: &str, hours: i64) -> String {
+        self.typed(&self.p, &self.c, text, hours)
+    }
+    fn says(&self, text: &str, hours: i64) -> String {
+        let id = self.st.store.add_item(&self.c, "assistant", "Coordinator", text, None, None, None).unwrap().id;
+        self.age(&id, hours);
+        id
+    }
+    fn cards(&self) -> Vec<crate::store::Parked> {
+        self.st.store.parked(&self.p).unwrap()
+    }
+    async fn look(&self) -> usize {
+        scan(&self.st, Some(&self.p), "thread", &self.c, For::Parking).await.unwrap().1
+    }
+    async fn look_in(&self, kind: &str, id: &str) -> usize {
+        scan(&self.st, Some(&self.p), kind, id, For::Parking).await.unwrap().1
+    }
+}
+
+fn idea(source: usize, title: &str, quote: &str) -> Value {
+    json!({"ideas": [{"source": source, "title": title, "detail": "d", "quote": quote}]})
+}
+fn overlooked(source: usize, moved_on: usize, title: &str, quote: &str) -> Value {
+    json!({"missed": [{"source": source, "title": title, "detail": "Nobody came back to it.", "quote": quote, "moved_on": moved_on, "certain": true}]})
+}
+
+const LONG: &str = "Done. The lamps now cast shadows, and the frame time stays under four milliseconds on the laptop. I also cleaned up the light culling code.";
+
+#[test]
+fn parses_fenced_json() {
+    let v = parse("Here you go:\n```json\n{\"topics\": [{\"title\": \"Loot rarity rolls\", \"category\": \"Economy\", \"tags\": [\"loot\"], \"quote\": \"how should loot\"}], \"ideas\": [{\"title\": \"Day/night cycle\", \"detail\": \"later\", \"quote\": \"maybe a day night\"}]}\n```").unwrap();
+    assert_eq!((v.topics.len(), v.ideas[0].title.as_str(), v.ideas[0].source), (1, "Day/night cycle", 0));
+    let only = parse("{\"topics\": []}").unwrap();
+    assert!(only.topics.is_empty() && only.ideas.is_empty());
+    assert!(parse("nothing").is_none());
+}
+
+#[tokio::test]
+async fn the_users_own_idea_is_mine_and_a_second_scan_adds_nothing() {
+    let f = fx();
+    let said = f.user("Fix the lamps. Later we should add a fishing minigame by the river.", 0);
+    f.says(LONG, 0);
+    f.answer("ideas", idea(1, "Fishing minigame", "we should add a fishing minigame"));
+    assert_eq!(f.look().await, 1);
+    let card = f.cards().remove(0);
+    assert_eq!((card.category.as_deref(), card.source_kind.as_deref(), card.source_id.as_deref(), card.source_item.as_deref()), (Some(MINE), Some("thread"), Some(f.c.as_str()), Some(said.as_str())));
+    assert_eq!(serde_json::to_value(&card).unwrap()["category"], "mine");
+    // A scan cut off before it saved its place reads the message again, and the model words it anew.
+    f.st.store.set_park_scan(&format!("ideas:{}", f.c), 0).unwrap();
+    f.answer("ideas", idea(1, "Catching fish at the river", "add a fishing minigame by the river"));
+    assert_eq!(f.look().await, 0);
+    // Deleted by the user: gone for good, as far as Council is concerned.
+    f.st.store.delete_parked(&card.id).unwrap();
+    f.st.store.set_park_scan(&format!("ideas:{}", f.c), 0).unwrap();
+    assert_eq!(f.look().await, 0);
+    assert!(f.cards().is_empty());
+}
+
+#[tokio::test]
+async fn stored_as_user_is_not_enough() {
+    let f = fx();
+    // A worker's brief, the coordinator's message, Council's own prompt, a button's ready-made text.
+    let w = f.st.store.create_thread(&f.p, "Lamps", "task", "claude", "a", None, "read_only", "coordinator").unwrap().id;
+    let words = "Fix the lamps. Later we should add a fishing minigame by the river, once the lamps, the shadows and the culling are all done and measured.";
+    for (label, ref_) in [("Coordinator", None), ("Coordinator", Some("send-a")), ("Council", Some("send-b")), ("You", Some("send-c")), ("You", None)] {
+        f.st.store.add_item(&w, "user", label, words, None, Some("sent"), ref_).unwrap();
+    }
+    f.st.store.add_item(&w, "assistant", "Worker", "TODO: later we should add a fishing minigame", None, None, None).unwrap();
+    for n in 1..=6 {
+        f.answer("ideas", idea(n, "Fishing minigame", "we should add a fishing minigame"));
+        f.st.store.set_park_scan(&format!("ideas:{w}"), 0).unwrap();
+        assert_eq!(f.look_in("thread", &w).await, 0);
+    }
+    assert_eq!(f.calls(), 0, "nothing the user typed, so no model call either");
+
+    // With one real message in the scan, the others still can't be a source, nor can a wrong quote.
+    let real = f.typed(&f.p, &w, "How is it going with the lamps, are they done?", 0);
+    for (n, q) in [(1, "we should add a fishing minigame"), (6, "we should add a fishing minigame"), (7, "we should add a fishing minigame"), (0, "going with the lamps"), (99, "going with the lamps")] {
+        f.answer("ideas", idea(n, "Fishing minigame", q));
+        f.st.store.set_park_scan(&format!("ideas:{w}"), 0).unwrap();
+        assert_eq!(f.look_in("thread", &w).await, 0, "{n} {q}");
+    }
+    assert!(f.calls() > 0 && f.cards().is_empty());
+    assert!(f.st.store.human_items(&f.p, "thread", &w).unwrap().contains(&real));
+}
+
+#[tokio::test]
+async fn pasting_an_assistants_words_back_is_not_proposing_them() {
+    let f = fx();
+    f.says(&format!("{LONG} We could add a fishing minigame by the river."), 1);
+    f.user("We could add a fishing minigame by the river. What did you mean with that?", 0);
+    f.answer("ideas", idea(2, "Fishing minigame", "add a fishing minigame by the river"));
+    assert_eq!(f.look().await, 0);
+}
+
+#[tokio::test]
+async fn cards_never_cross_projects() {
+    let f = fx();
+    let (other, oc) = project(&f.st, "Other");
+    let theirs = f.typed(&other, &oc, "Later we should add a fishing minigame by the river.", 0);
+    let propose = |project: &str, source: &str| f.st.store.add_proposed(&Proposal {
+        project_id: project, title: "Fishing", detail: "", category: MINE, kind: "thread", source_id: source, item: &theirs,
+        said: Said::ByUser, quote: "add a fishing minigame", by_label: "x", siblings: None,
+    });
+    assert!(propose(&f.p, &oc).is_err() && propose(&f.p, &f.c).is_err());
+    assert!(propose(&other, &oc).unwrap().is_some());
+    f.answer("ideas", idea(1, "Fishing", "add a fishing minigame"));
+    assert_eq!(f.look_in("thread", &oc).await, 0);
+    let s = &f.st.store;
+    assert!(s.check_park_source(&f.p, Some("thread"), Some(&oc), None).is_err());
+    assert!(s.check_park_source(&f.p, Some("thread"), Some(&f.c), Some(&theirs)).is_err());
+    s.check_park_source(&other, Some("thread"), Some(&oc), Some(&theirs)).unwrap();
+    s.check_park_source(&f.p, None, None, None).unwrap();
+
+    // A group chat that moved to this project brings along what was said for the other one.
+    let g = s.create_chat("group", "Talk").unwrap().id;
+    s.set_chat_project(&g, &other).unwrap();
+    let send = uuid::Uuid::new_v4().to_string();
+    s.record_human_send(&send, &other).unwrap();
+    let attempt = crate::outgoing::Attempt::begin(Some(&send)).unwrap();
+    s.post_group_once(&attempt, &s.chat(&g).unwrap(), "You", &format!("Later we should add a fishing minigame. {LONG}"), &[]).unwrap();
+    assert_eq!(s.human_items(&other, "chat", &g).unwrap().len(), 1);
+    s.set_chat_project(&g, &f.p).unwrap();
+    assert!(s.human_items(&f.p, "chat", &g).unwrap().is_empty());
+    assert_eq!(f.look_in("chat", &g).await, 0);
+    assert!(f.cards().is_empty());
+}
+
+#[tokio::test]
+async fn park_idea_needs_the_users_words() {
+    let f = fx();
+    f.user("Not now, but I want a photo mode at some point. And maybe a map editor for players.", 1);
+    f.says("Sure. We could add a replay system too.", 1);
+    let park = |title: &str, quote: &str| park_said(&f.st, &f.p, &f.c, title, "", quote, "Coordinator");
+    assert!(park("Replay system", "add a replay system").unwrap_err().to_string().contains("Not parked"));
+    assert!(park("Photo mode", "").is_err());
+    let card = park("Photo mode", "I want a photo mode").unwrap().unwrap();
+    assert_eq!((card.category.as_deref(), card.by_label.as_str()), (Some(MINE), "Coordinator"));
+    assert!(card.source_item.is_some());
+    assert!(park("Map editor", "a map editor for players").unwrap().is_some(), "two ideas in one message");
+    assert!(park("photo mode!", "I want a photo mode").unwrap().is_none());
+}
+
+#[test]
+fn saving_by_hand_works_for_any_message_and_brings_a_hidden_card_back() {
+    let f = fx();
+    let item = f.says("We could add a replay system.", 0);
+    let new = |title| NewParked { project_id: &f.p, title, source_kind: Some("thread"), source_id: Some(&f.c), source_item: Some(&item), by_label: "Justin", ..Default::default() };
+    let c = f.st.store.add_parked(new("Replay system")).unwrap().unwrap();
+    assert_eq!((c.category.as_deref(), c.source_item.as_deref()), (Some(MINE), Some(item.as_str())));
+    f.st.store.conn().execute("UPDATE parked SET category = 'legacy', status = 'next'", []).unwrap();
+    assert!(f.st.store.add_parked(new("Replay system")).unwrap().is_none());
+    let c = f.cards().remove(0);
+    assert_eq!((c.category.as_deref(), c.status.as_str()), (Some(MINE), "next"));
+}
+
+/// Asked long ago, then the talk went elsewhere. Lines: 1 ask, 2 reply, 3 other subject, 4 reply.
+fn neglected(f: &Fx) -> String {
+    let id = f.user("Please check why the savegame loses the quest log.", 50);
+    f.says("First the lamps.", 49);
+    f.user("The lamps look great now, make the shadows softer.", 30);
+    f.says(LONG, 29);
+    id
+}
+const ASK: &str = "check why the savegame loses the quest log";
+
+#[tokio::test]
+async fn an_overlooked_request_is_kept_apart_and_a_later_reply_settles_it() {
+    let f = fx();
+    let ask = neglected(&f);
+    f.answer("review", overlooked(1, 3, "Quest log lost in savegame", ASK));
+    assert_eq!(f.look().await, 1);
+    let card = f.cards().remove(0);
+    assert_eq!((card.category.as_deref(), card.source_item.as_deref()), (Some(MISSED), Some(ask.as_str())));
+    assert!(card.detail.contains(ASK));
+    let calls = f.calls();
+    assert_eq!(f.look().await, 0, "found once");
+    assert_eq!(f.calls(), calls, "and nothing left to ask about");
+
+    // The answer comes long after both cursors passed the request.
+    let created = now_ms() - 2 * HOUR;
+    f.st.store.conn().execute("UPDATE parked SET created_at = ?1, updated_at = ?1", [created]).unwrap();
+    f.says("The savegame keeps the quest log now, it was a missing field.", 1);
+    f.answer("review", json!({"resolved": [{"card": 1, "line": 4, "quote": "The lamps now cast shadows"}]}));
+    f.look().await;
+    assert_eq!(f.cards()[0].status, "parked", "a message from before the card settles nothing");
+    f.answer("review", json!({"resolved": [{"card": 1, "line": 5, "quote": "The savegame keeps the quest log now"}]}));
+    f.look().await;
+    assert_eq!((f.cards()[0].status.as_str(), f.cards().len()), ("done", 1));
+}
+
+#[tokio::test]
+async fn what_the_user_decided_about_a_card_stays() {
+    let f = fx();
+    neglected(&f);
+    f.answer("review", overlooked(1, 3, "Quest log lost in savegame", ASK));
+    f.look().await;
+    let c = f.cards().remove(0);
+    f.st.store.conn().execute("UPDATE parked SET created_at = created_at - 10000", []).unwrap();
+    f.st.store.update_parked(&c.id, &c.title, &c.detail, "parked").unwrap();
+    assert!(!f.st.store.settle_missed(&f.p, &c.id).unwrap(), "touched");
+    f.st.store.update_parked(&c.id, &c.title, &c.detail, "dropped").unwrap();
+    f.answer("review", overlooked(1, 3, "Other words entirely", ASK));
+    assert_eq!(f.look().await, 0);
+    assert_eq!(f.cards()[0].status, "dropped");
+    f.st.store.delete_parked(&c.id).unwrap();
+    assert_eq!(f.look().await, 0);
+    assert!(f.cards().is_empty());
+}
+
+#[tokio::test]
+async fn an_interrupted_conversation_is_not_an_overlooked_one() {
+    let f = fx();
+    f.user("Please check why the savegame loses the quest log.", 50);
+    f.st.store.set_thread_status(&f.c, "stopped", None).unwrap();
+    f.answer("review", overlooked(1, 1, "Quest log", ASK));
+    assert_eq!((f.look().await, f.calls()), (0, 0), "cut off, and nothing said since");
+    // The user went on with something else. Only once that was answered can it count.
+    f.user("The lamps look great now, make the shadows softer.", 30);
+    f.answer("review", overlooked(1, 2, "Quest log", ASK));
+    assert_eq!(f.look().await, 0);
+    f.says(LONG, 29);
+    assert_eq!(f.look().await, 1);
+}
+
+#[tokio::test]
+async fn nothing_is_overlooked_while_it_is_young_busy_or_taken_care_of() {
+    let ask = || overlooked(1, 3, "Quest log lost in savegame", ASK);
+    let try_ = |change: fn(&Fx)| async move {
+        let f = fx();
+        neglected(&f);
+        change(&f);
+        f.answer("review", ask());
+        f.look().await
+    };
+    assert_eq!(try_(|_| {}).await, 1, "the control");
+    assert_eq!(try_(|f| { f.st.store.conn().execute("UPDATE thread_items SET created_at = ?1", [now_ms() - 5 * HOUR]).unwrap(); }).await, 0, "young");
+    for s in ["working", "waiting_for_you", "queued", "usage_limit", "failed"] {
+        let f = fx();
+        neglected(&f);
+        f.st.store.set_thread_status(&f.c, s, None).unwrap();
+        f.answer("review", ask());
+        assert_eq!(f.look().await, 0, "{s}");
+    }
+    assert_eq!(try_(|f| { f.st.store.add_item(&f.c, "approval", "Bash", "x", None, Some("open"), None).unwrap(); }).await, 0, "waiting");
+    assert_eq!(try_(|f| { f.st.store.add_item(&f.c, "user", "You", "x", None, Some("sending"), None).unwrap(); }).await, 0, "half sent");
+    assert_eq!(try_(|f| { f.st.store.create_thread(&f.p, "Savegame drops the quest log", "t", "claude", "a", None, "read_only", "coordinator").unwrap(); }).await, 0, "a worker has it");
+    assert_eq!(try_(|f| { f.st.store.add_followup(&f.p, now_ms() + HOUR, "check the quest log in the savegame").unwrap(); }).await, 0, "scheduled");
+    assert_eq!(try_(|f| { f.st.store.add_decision(&f.p, &f.c, "Coordinator", "Should the savegame keep the whole quest log?", &[], None).unwrap(); }).await, 0, "asked back");
+    assert_eq!(try_(|f| { f.st.store.add_parked(NewParked { project_id: &f.p, title: "Savegame and quest log", by_label: "You", ..Default::default() }).unwrap(); }).await, 0, "on the board");
+}
+
+#[tokio::test]
+async fn a_finding_that_does_not_hold_up_is_dropped() {
+    let f = fx();
+    neglected(&f);
+    let mut unsure = overlooked(1, 3, "Quest log", ASK);
+    unsure["missed"][0]["certain"] = json!(false);
+    for bad in [unsure, overlooked(1, 3, "Quest log", "rewrite the savegame format"), overlooked(1, 1, "Quest log", ASK), overlooked(1, 4, "Quest log", ASK), overlooked(1, 0, "Quest log", ASK), overlooked(2, 3, "Lamps", "First the lamps"), overlooked(3, 3, "Shadows", "make the shadows softer"), overlooked(0, 3, "x", ASK)] {
+        f.answer("review", bad.clone());
+        assert_eq!(f.look().await, 0, "{bad}");
+    }
+    // Something was said while the model was reading.
+    let now = now_ms();
+    let r = missed::prepare(&f.st, &f.p, "thread", &f.c, now).await.unwrap().unwrap();
+    f.says("About the savegame: fixed.", 0);
+    let a = serde_json::from_value(overlooked(1, 3, "Quest log", ASK)).unwrap();
+    assert_eq!(missed::apply(&f.st, &f.p, "thread", &f.c, &r, a, now).await.unwrap(), (0, 0));
+}
+
+#[tokio::test]
+async fn a_promise_counts_only_when_it_was_made_to_the_user() {
+    let f = fx();
+    let early = f.says("I'll look into the savegame bug afterwards.", 60);
+    f.user("How are the lamps?", 50);
+    let promise = f.says("Nearly done. I'll look into the savegame bug afterwards.", 49);
+    f.user("Make the shadows softer please.", 30);
+    f.says(LONG, 29);
+    f.answer("review", overlooked(1, 4, "Savegame bug", "I'll look into the savegame bug"));
+    assert_eq!(f.look().await, 0, "nobody was there yet: {early}");
+    f.answer("review", overlooked(3, 4, "Savegame bug", "I'll look into the savegame bug"));
+    assert_eq!(f.look().await, 1);
+    assert_eq!(f.cards()[0].source_item.as_deref(), Some(promise.as_str()));
+
+    // The same words between a worker and the user are the worker's own to-do.
+    let w = f.st.store.create_thread(&f.p, "Lamps", "t", "claude", "a", None, "read_only", "user").unwrap().id;
+    f.st.store.set_thread_status(&w, "idle", None).unwrap();
+    assert!(missed::prepare(&f.st, &f.p, "thread", &w, now_ms()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn group_chats_are_read_for_ideas_and_indexing_stays_separate() {
+    let f = fx();
+    let s = &f.st.store;
+    let g = s.create_chat("group", "Talk").unwrap().id;
+    s.set_chat_project(&g, &f.p).unwrap();
+    // Copied in from the project chat: the original is the source, not the copy.
+    s.add_message(NewMessage { chat_id: &g, seat_id: None, speaker: "user", label: "You", text: &format!("Later we should add a fishing minigame. {LONG}"), status: "done", exchange: 0 }).unwrap();
+    f.answer("ideas", json!({"topics": [{"title": "Lamp shadows", "category": "Art", "tags": ["lamps"], "quote": "The lamps now cast shadows"}], "ideas": [{"source": 1, "title": "Fishing", "quote": "add a fishing minigame"}]}));
+    assert_eq!(scan(&f.st, Some(&f.p), "chat", &g, For::Index).await.unwrap(), (1, 0));
+    assert!(s.park_scan(&g).unwrap().is_some() && s.park_scan(&format!("ideas:{g}")).unwrap().is_none(), "indexing leaves the ideas for later");
+    let send = uuid::Uuid::new_v4().to_string();
+    s.record_human_send(&send, &f.p).unwrap();
+    let attempt = crate::outgoing::Attempt::begin(Some(&send)).unwrap();
+    s.post_group_once(&attempt, &s.chat(&g).unwrap(), "You", "Some day I want a map editor for players.", &[]).unwrap();
+    f.answer("ideas", json!({"topics": [{"title": "Never asked for", "quote": "x"}], "ideas": [{"source": 1, "title": "Fishing", "quote": "add a fishing minigame"}, {"source": 2, "title": "Map editor", "quote": "I want a map editor"}]}));
+    assert_eq!(scan(&f.st, Some(&f.p), "chat", &g, For::Parking).await.unwrap(), (0, 1));
+    assert_eq!((f.cards()[0].title.as_str(), f.cards()[0].source_kind.as_deref()), ("Map editor", Some("chat")));
+}
+
+#[test]
+fn older_boards_keep_every_card_and_get_a_careful_category() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("old.sqlite");
+    drop(Store::open(&path).unwrap());
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch("ALTER TABLE parked DROP COLUMN category; DROP TABLE human_sends; DROP TABLE park_dismissed;
+        INSERT INTO projects(id, name, created_at) VALUES('p', 'P', 1);
+        INSERT INTO park_scans VALUES('t', 7, 8);").unwrap();
+    let labels = [("Justin", MINE), ("Caught automatically", LEGACY), ("Coordinator", LEGACY), ("Reviewer", LEGACY), ("Worker", LEGACY), ("Thread 12: Fix: lamps", LEGACY), ("", LEGACY)];
+    for (n, (label, _)) in labels.iter().enumerate() {
+        c.execute("INSERT INTO parked(id, project_id, title, detail, status, source_kind, source_id, source_item, by_label, dedupe, created_at, updated_at)
+            VALUES(?1, 'p', ?1, 'd', 'next', 'thread', 't', 'i', ?2, ?1, 1, 2)", params![format!("c{n}"), label]).unwrap();
+    }
+    drop(c);
+    for round in 0..2 {
+        let s = Store::open(&path).unwrap();
+        for (n, (label, want)) in labels.iter().enumerate() {
+            let p = s.parked_one(&format!("c{n}")).unwrap();
+            assert_eq!(p.category.as_deref(), Some(*want), "{label}");
+            assert_eq!((p.status.as_str(), p.source_item.as_deref(), p.updated_at, p.by_label.as_str()), ("next", Some("i"), 2, *label));
+        }
+        assert_eq!(s.park_scan("ideas:t").unwrap(), Some((7, 8)));
+        // A category this version doesn't know is left as it is.
+        if round == 0 {
+            s.conn().execute("INSERT INTO parked(id, project_id, title, category, created_at, updated_at) VALUES('new', 'p', 'n', 'later', 1, 1)", []).unwrap();
+        } else {
+            assert_eq!(s.parked_one("new").unwrap().category.as_deref(), Some("later"));
+        }
+    }
+}
