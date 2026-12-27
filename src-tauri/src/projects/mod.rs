@@ -18,6 +18,7 @@ pub(crate) mod delivery_notices;
 pub mod files;
 pub mod git;
 mod launch;
+mod merge_keeper;
 pub(crate) mod overflow;
 pub mod overtaken;
 pub mod placement;
@@ -2085,6 +2086,7 @@ impl Account {
 
 #[cfg(test)]
 mod tests {
+    mod merge_keeper_tests;
     mod publication_tests;
     mod review_routing_tests;
     mod cloud_autopilot_tests;

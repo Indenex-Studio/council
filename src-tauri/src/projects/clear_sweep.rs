@@ -80,13 +80,17 @@ fn due_every(st: &AppState, key: String, every: i64) -> bool {
     true
 }
 
-pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
+/// Council's own writes: only with handoffs on and without "Ask before changing GitHub".
+pub(super) fn allowed(st: &AppState) -> bool {
     let s = st.settings();
-    if !s.github_enabled {
+    autopilot::enabled(st) && s.github_enabled && !s.github_confirm_writes
+}
+
+pub(super) async fn run(st: &Arc<AppState>, sink: &Sink) {
+    if !st.settings().github_enabled {
         return;
     }
-    // Council's own writes: only with handoffs on and without "Ask before changing GitHub".
-    let may_clear = autopilot::enabled(st) && !s.github_confirm_writes;
+    let may_clear = allowed(st);
     let mut read = 0;
     for t in st.store.threads(None).unwrap_or_default() {
         let Some(url) = t.pr_url.as_deref().filter(|_| t.kind == "worker") else { continue };
@@ -139,6 +143,16 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     let head = pr.head.as_str();
     // Settled for this commit only: one pushed later still needs its own review.
     if autopilot::settled(st, &t.id, head) {
+        // Somebody took the label off. That may have been a hold that has since ended, and nobody
+        // else would notice that the pull request waits for good.
+        let gone = !pr.labelled && !pr.held && !pr.draft && !autopilot::turned_down(st, &t.id, head) && !crate::orchestration::archive::is_archived(&st.store.conn(), &t.id);
+        if gone {
+            let text = format!(
+                "Somebody took `cleared` off {url} of thread {} \"{}\" after Council had cleared its commit {head}, so GitHub doesn't merge it. That is a hold, so leave it off. Look for the reason in the pull request's comments and pass it on to the user. Only when the comments say that the hold is over, or the user says so, call hold_pr with hold=false for that thread: Council then clears it again without a new review. If there is no comment, ask the user.",
+                t.number, t.title,
+            );
+            autopilot::report_once(st, sink, &t, head, "label-taken-off", &text)?;
+        }
         return Ok(false);
     }
     // Looked at again later: a repository can start to use the label, and a hold can end.

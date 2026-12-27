@@ -433,11 +433,14 @@ pub(crate) async fn withdraw_clearance(st: &Arc<AppState>, sink: &Sink, t: &Thre
     if t.pr_url.is_none() || !st.settings().github_enabled {
         return;
     }
+    // Council cleared this commit. If GitHub or a merge robot has merged the main branch into it since,
+    // the label went along to the new commit, and comes off there too.
+    let cleared = super::autopilot::cleared(st, &t.id, sha);
     // From here on `clear_sweep` needs newer evidence to clear this commit.
     super::autopilot::turn_down(st, &t.id, sha, why.evidence());
     let latest = move |st: &AppState, id: &str| super::autopilot::newest(st, id, why.evidence());
     let before = latest(st, &t.id);
-    if withdraw(st, sink, t, sha, why, Try::First).await {
+    if withdraw(st, sink, t, sha, why, cleared, Try::First).await {
         return;
     }
     let (st, sink, t, sha) = (st.clone(), sink.clone(), t.clone(), sha.to_owned());
@@ -453,7 +456,7 @@ pub(crate) async fn withdraw_clearance(st: &Arc<AppState>, sink: &Sink, t: &Thre
                 return;
             }
             let turn = if n + 1 == WITHDRAW_WAITS.len() { Try::Last } else { Try::Again };
-            if withdraw(&st, &sink, &t, &sha, why, turn).await {
+            if withdraw(&st, &sink, &t, &sha, why, cleared, turn).await {
                 return;
             }
         }
@@ -473,11 +476,26 @@ const WITHDRAW_WAITS: [Duration; 4] = [Duration::from_secs(3), Duration::from_se
 const WITHDRAW_WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_secs(3)];
 
 /// One try. False when it isn't known whether the label is off: the first and last try report that.
-async fn withdraw(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str, why: Withdrawn, turn: Try) -> bool {
+async fn withdraw(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str, why: Withdrawn, cleared: bool, turn: Try) -> bool {
+    let evidence = why.evidence();
     let why = why.why();
     let url = t.pr_url.as_deref().unwrap_or_default();
     let repo = url.strip_prefix("https://github.com/").and_then(|r| r.split_once("/pull/")).map(|(r, _)| r).unwrap_or_default();
-    let (settled, text) = match github::clearance::remove_at(st, repo, url, sha).await {
+    let mut seen = github::clearance::remove_at(st, repo, url, sha).await;
+    // The label on a later commit that Council never cleared was put on for `sha`.
+    let carried = match &seen {
+        Ok(Some(pr)) if cleared && pr.head != sha && (pr.labelled || pr.merged) && !super::autopilot::cleared(st, &t.id, &pr.head) => Some(pr.head.clone()),
+        _ => None,
+    };
+    if let (Some(head), Ok(Some(pr))) = (&carried, &seen) {
+        if pr.open {
+            super::autopilot::turn_down(st, &t.id, head, evidence);
+            seen = github::clearance::remove_at(st, repo, url, head).await;
+        }
+    }
+    let (settled, text) = match seen {
+        Ok(Some(pr)) if pr.merged && carried.as_ref() == Some(&pr.head) => (true, format!("{url} was already merged at {}, which followed on {sha}, though {why}. Decide whether that has to be undone.", pr.head)),
+        Ok(None) if carried.is_some() => (true, format!("Took `cleared` off {url}: {why}. That was about {sha}. Its label had stayed on the later commit {}, which nobody cleared.", carried.unwrap_or_default())),
         Ok(Some(pr)) if pr.merged && pr.head == sha => (true, format!("{url} was already merged at {sha}, though {why}. Decide whether that has to be undone.")),
         Ok(Some(_)) if turn == Try::First => return true,
         // The first try said that Council would report back.

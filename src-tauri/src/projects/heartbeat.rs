@@ -148,6 +148,8 @@ pub async fn tick(st: &Arc<AppState>, sink: &Sink, now: i64, full: bool) {
     steps::run(st, sink, "publishing".into(), PART, |st, sink| Box::pin(async move { super::auto_publish::run(&st, &sink).await })).await;
     // Pull requests from before Council cleared them by itself.
     steps::run(st, sink, "clearing".into(), PART, |st, sink| Box::pin(async move { super::clear_sweep::run(&st, &sink).await })).await;
+    // Cleared pull requests that the repository's own merge robot leaves behind.
+    steps::run(st, sink, "merging".into(), PART, |st, sink| Box::pin(async move { super::merge_keeper::run(&st, &sink).await })).await;
     // New problems that players reported, and workers for them.
     steps::run(st, sink, "reports".into(), PART, |st, sink| Box::pin(async move { super::player_reports::run(&st, &sink).await })).await;
     // Workers stopped to save memory: prompt their coordinator once it has recovered.

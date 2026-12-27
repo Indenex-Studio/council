@@ -770,7 +770,7 @@ pub(crate) fn take_for_tool(st: &AppState, sink: &Sink, coordinator_id: &str) ->
 }
 
 /// `cut`: its last turn lost its connection, so it is told to go on (see [cut_off]).
-async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread, cut: bool) {
+pub(super) async fn flush_notes(st: &Arc<AppState>, sink: &Sink, coordinator: &Thread, cut: bool) {
     let workers = st.workers.lock().await;
     let Some(seat) = workers.get(&coordinator.id).filter(|e| e.accepts_notes(coordinator.generation)) else {
         // Not registered at all: it just exited, and the next wake starts it.

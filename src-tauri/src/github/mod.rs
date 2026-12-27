@@ -7,6 +7,7 @@ pub mod board;
 pub(crate) mod clearance;
 pub(crate) mod publication;
 pub(crate) mod reservation;
+pub(crate) mod robot;
 
 pub mod review;
 
@@ -64,6 +65,9 @@ fn check_args(args: &[String]) -> Result<()> {
         for l in labels {
             check_label(l)?;
         }
+    }
+    if args.first().is_some_and(|x| x == "api") && args.iter().map(|p| p.trim_matches('/')).any(|p| p.starts_with("repos/") && p.contains("/pulls/") && p.ends_with("/merge")) {
+        bail!("Council never merges pull requests");
     }
     if joined.contains("mergepullrequest") || joined.contains("enablepullrequestautomerge") {
         bail!("Council never merges pull requests");
@@ -590,6 +594,9 @@ mod tests {
         assert!(check_args(&a(&["issue", "edit", "5", "--add-label", "Cleared"])).is_err());
         assert!(check_args(&a(&["pr", "create", "--label", "cleared"])).is_err());
         assert!(check_args(&a(&["api", "graphql", "-f", "query=mutation{mergePullRequest(input:{})}"])).is_err());
+        assert!(check_args(&a(&["api", "repos/X/H/pulls/5/merge", "--method", "PUT"])).is_err());
+        assert!(check_args(&a(&["api", "--method", "PUT", "/repos/X/H/pulls/5/merge"])).is_err());
+        assert!(check_args(&a(&["api", "repos/X/H/pulls/5/update-branch", "--method", "PUT"])).is_ok());
         assert!(check_args(&a(&["issue", "edit", "5", "--add-label", "claimed"])).is_ok());
         assert!(check_args(&a(&["issue", "edit", "5", "--remove-label", "cleared"])).is_ok(), "removing is fine");
     }

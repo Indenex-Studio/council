@@ -176,8 +176,13 @@ pub(super) fn settle(st: &AppState, thread: &str, sha: &str) {
     complete(st, thread, sha, "clear");
 }
 
+/// Council put the label on for this commit, and nothing has turned the commit down since.
+pub(super) fn cleared(st: &AppState, thread: &str, sha: &str) -> bool {
+    completed_at(st, thread, sha, "clear").is_some()
+}
+
 pub(super) fn settled(st: &AppState, thread: &str, sha: &str) -> bool {
-    completed_at(st, thread, sha, "clear").is_some() || turned_down(st, thread, sha)
+    cleared(st, thread, sha) || turned_down(st, thread, sha)
 }
 
 /// The worker's newest timeline entry of this kind.
