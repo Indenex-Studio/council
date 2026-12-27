@@ -431,7 +431,7 @@ send another prompt. The project heartbeat reports new pushes to an existing coo
 when GitHub confirms it descends from the launch commit. A checkpoint may still change.
 After confirming completion, have a local reviewer inspect that exact commit and pass its
 full SHA to `record_review` as `expected_sha`. Every backend requires this field for both
-verdicts. Capture the 40-character lowercase SHA before review. A new push or an older verdict
+verdicts, and a complete report ([review-rounds.md](review-rounds.md)). Capture the 40-character lowercase SHA before review. A new push or an older verdict
 without a recorded `expected_sha` requires another review.
 
 #### Ownership, recovery and draft PRs

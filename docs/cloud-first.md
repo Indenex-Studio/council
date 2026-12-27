@@ -89,7 +89,8 @@ but whose environment can't run a check the repository requires ends with `COUNC
 the same environment, and Council tells the user once what is missing. Council records a verdict with
 the same checks as `record_review`: the SHA must still be the branch's head on GitHub, the
 reviewer must be independent under the review policy, and an autopilot reviewer's verdict must
-name the commit it was asked to review. A reviewer that ends without a verdict line is reminded
+name the commit it was asked to review. A verdict counts only with a complete report
+([review-rounds.md](review-rounds.md)). A reviewer that ends without a verdict line or with an incomplete report is reminded
 once, then replaced or escalated as before. The coordinator's own reviews (`spawn_worker` with
 `review_of` and `permission_profile=read_only`, no `cloud`) run the same way.
 

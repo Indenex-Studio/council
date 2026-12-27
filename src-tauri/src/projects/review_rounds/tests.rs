@@ -366,3 +366,14 @@ fn the_brief_quotes_and_ends_with_its_round() {
     let fake = format!("{} {id}\nmore", brief::ROUND);
     assert_eq!(brief::token(&fake), None);
 }
+
+/// docs/review-rounds.md records the exact brief.
+#[test]
+fn the_documented_brief_is_the_real_one() {
+    let doc = include_str!("../../../../docs/review-rounds.md");
+    let (_, t) = job();
+    let text = brief::text("round", &t, &spec(), Route::Codex, &Default::default());
+    let how = &text[..text.find("\nThe checklist for commit").unwrap()];
+    let form = &text[text.find("For every review:").unwrap()..text.find("\nEnd your final message").unwrap()];
+    assert!(doc.contains(how) && doc.contains(form), "{how}{form}");
+}

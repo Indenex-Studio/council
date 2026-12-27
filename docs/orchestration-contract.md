@@ -192,7 +192,7 @@ The router consumes the planner’s risk classification. Routine maps to low, st
 
 ## Review and publication
 
-Every MCP `record_review` verdict, pass or fail, requires **`id`, `expected_sha`, `passed` and `summary`**. Use the target worker’s ID or number as a string, a boolean verdict and a nonempty summary of the checks and findings. For a failure, include what must change.
+Every MCP `record_review` verdict, pass or fail, requires **`id`, `expected_sha`, `passed` and `summary`**. Use the target worker’s ID or number as a string, a boolean verdict and a nonempty summary of the checks and findings. For a failure, include what must change. The verdict counts only with a complete `report` ([review-rounds.md](review-rounds.md)). `review_checklist` returns the checklist and the form of the report.
 
 Capture the full lowercase hexadecimal head SHA (`^[a-f0-9]{40}$`) **before** review and inspect that immutable commit against its base. For GitHub reviews, [resolve both refs](../src-tauri/src/projects/review.rs) before inspecting the diff and check them again just before recording the verdict. Repeat the review if either moved. Replace the illustrative hash with the inspected head.
 
