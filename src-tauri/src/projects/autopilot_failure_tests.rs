@@ -178,7 +178,7 @@ impl Rig {
                     let passed = act == Act::Pass;
                     let grant = Grant { owner: Owner::Worker, project_id: target.project_id.clone(), thread_id: reviewer.id.clone() };
                     let summary = if passed { "Checked the diff; looks right." } else { "Empty input panics in parse(); handle it and add a regression test." };
-                    crate::mcp::tools::call(self.st(), &grant, "record_review", &json!({"id": target.id, "expected_sha": sha, "passed": passed, "summary": summary}))
+                    crate::projects::review_rounds::fixture::record(self.st(), &grant, &json!({"id": target.id, "expected_sha": sha, "passed": passed, "summary": summary}))
                         .await
                         .unwrap();
                     std::fs::write(&release, "").unwrap();
@@ -410,7 +410,7 @@ async fn a_correction_waits_for_a_slot_and_goes_ahead_of_new_work() {
     let target = r.st().store.thread(&a).unwrap();
     let sha = current_head(r.st(), &target).await.unwrap();
     let grant = Grant { owner: Owner::Worker, project_id: r.project.id.clone(), thread_id: rv.id.clone() };
-    crate::mcp::tools::call(r.st(), &grant, "record_review", &json!({"id": a, "expected_sha": sha, "passed": false, "summary": "Empty input panics in parse()."}))
+    crate::projects::review_rounds::fixture::record(r.st(), &grant, &json!({"id": a, "expected_sha": sha, "passed": false, "summary": "Empty input panics in parse()."}))
         .await
         .unwrap();
     until("the correction to wait for a slot", LIMIT, || {
@@ -958,7 +958,7 @@ impl CloudReview {
     /// The reviewer's turn is verified as completed with this verdict line.
     async fn completes(&self, verdict: &str) {
         let now = crate::store::now_ms();
-        self.r.st().store.add_item(&self.reviewer, "assistant", "Codex", &format!("Checked it.\nCOUNCIL_VERDICT: {verdict} {}", self.head), None, None, None).unwrap();
+        self.r.st().store.add_item(&self.reviewer, "assistant", "Codex", &crate::projects::review_rounds::fixture::message(self.r.st(), &self.reviewer, &self.worker, verdict, &self.head, "Checked it.").await, None, None, None).unwrap();
         self.set("idle", 1, json!({"state":"completed","disconnected":true,"since":now,"last_event":now,"last_activity":now}));
         autopilot::advance(self.r.st(), &self.r.st().sink(), &self.reviewer).await;
     }
@@ -1331,7 +1331,7 @@ async fn a_manual_review_finishes_a_worker_whose_cloud_review_was_lost() {
     let st = f.r.st();
     let manual = st.store.create_thread(&f.r.project.id, "Manual review", "Review it.", "claude", &f.r.reviewers[0].id, None, "read_only", "user").unwrap();
     let grant = Grant { owner: Owner::Worker, project_id: f.r.project.id.clone(), thread_id: manual.id };
-    crate::mcp::tools::call(st, &grant, "record_review", &json!({"id": f.worker, "expected_sha": f.head, "passed": true, "summary": "Checked by hand."})).await.unwrap();
+    crate::projects::review_rounds::fixture::record(st, &grant, &json!({"id": f.worker, "expected_sha": f.head, "passed": true, "summary": "Checked by hand."})).await.unwrap();
     until("the worker to be done", LIMIT, || (f.r.status(&f.worker) == "done").then_some(())).await;
     assert_eq!(f.r.status(&f.reviewer), "working", "the lost review is left as it is");
     assert_eq!(f.told().len(), 1);

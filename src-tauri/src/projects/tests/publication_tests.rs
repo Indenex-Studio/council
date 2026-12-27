@@ -852,7 +852,7 @@ async fn record_review(st: &Arc<AppState>, t: &Thread, sha: &str) -> Result<Stri
         project_id: t.project_id.clone(),
     };
     let args = json!({"id":t.id, "passed":true, "summary":"Checked", "expected_sha":sha});
-    crate::mcp::tools::call(st, &grant, "record_review", &args).await
+    crate::projects::review_rounds::fixture::record(st, &grant, &args).await
 }
 
 fn reviews(st: &AppState, t: &Thread) -> usize {
@@ -1475,7 +1475,7 @@ async fn a_later_failed_review_takes_the_label_off_the_same_commit_only() {
     assert!(cleared(root));
     let reviewer = st.store.create_thread(&t.project_id, "Review", "task", "claude", "a", None, "read_only", "user").unwrap();
     let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: reviewer.id, project_id: t.project_id.clone() };
-    crate::mcp::tools::call(&st, &grant, "record_review", &json!({"id":t.id,"passed":false,"summary":"broken","expected_sha":sha})).await.unwrap();
+    crate::projects::review_rounds::fixture::record(&st, &grant, &json!({"id":t.id,"passed":false,"summary":"broken","expected_sha":sha})).await.unwrap();
     assert!(!cleared(root));
     assert!(said(&st, &t, "Took `cleared` off"));
 }
@@ -1569,7 +1569,7 @@ async fn a_late_failed_review_clears_the_label_of_the_commit_github_has() {
     git::git(&d.path().join("worker"), &["commit", "--allow-empty", "-qm", "next"]).unwrap();
     let reviewer = st.store.create_thread(&t.project_id, "Review", "task", "claude", "a", None, "read_only", "user").unwrap();
     let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: reviewer.id, project_id: t.project_id.clone() };
-    let out = crate::mcp::tools::call(&st, &grant, "record_review", &json!({"id":t.id,"passed":false,"summary":"broken","expected_sha":sha})).await;
+    let out = crate::projects::review_rounds::fixture::record(&st, &grant, &json!({"id":t.id,"passed":false,"summary":"broken","expected_sha":sha})).await;
     println!("{out:?}");
     assert!(!cleared(d.path()), "GitHub's head is still the commit that just failed, and it is still cleared");
 }
@@ -1920,7 +1920,7 @@ async fn an_old_pull_request_is_cleared_when_it_passes_after_a_failure() {
             st.settings.write().unwrap().autonomous_handoffs = false;
             // Without leave to write, the pass itself clears nothing: that is left to the sweep.
             st.settings.write().unwrap().github_confirm_writes = true;
-            crate::mcp::tools::call(&st, &grant, "record_review", &json!({"id":t.id,"passed":passed,"summary":"checked","expected_sha":sha})).await.unwrap();
+            crate::projects::review_rounds::fixture::record(&st, &grant, &json!({"id":t.id,"passed":passed,"summary":"checked","expected_sha":sha})).await.unwrap();
             st.settings.write().unwrap().autonomous_handoffs = true;
             st.settings.write().unwrap().github_confirm_writes = false;
             assert!(!cleared(root));

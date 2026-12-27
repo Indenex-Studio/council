@@ -90,6 +90,7 @@ impl Store {
         }
         crate::projects::throughput::init(&conn)?;
         coordinator_notes::init(&conn)?;
+        crate::projects::review_rounds::init(&conn)?;
         Ok(Self { conn: Mutex::new(conn), handoffs: Default::default(), files: None })
     }
 

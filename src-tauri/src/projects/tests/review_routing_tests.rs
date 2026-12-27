@@ -4,7 +4,7 @@ use super::*;
 use std::fs;
 
 /// A pushed Codex cloud worker with both "run on the web" project settings and cloud first on.
-async fn pushed() -> (tempfile::TempDir, Arc<AppState>, Thread, String) {
+pub(super) async fn pushed() -> (tempfile::TempDir, Arc<AppState>, Thread, String) {
     let (d, mut st, _sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
     Arc::get_mut(&mut st).unwrap().selftest = Some("offline-cloud-queue".into());
     let root = d.path();
@@ -38,7 +38,7 @@ async fn pushed() -> (tempfile::TempDir, Arc<AppState>, Thread, String) {
     (d, st, t, head)
 }
 
-async fn spawn(st: &Arc<AppState>, t: &Thread, args: serde_json::Value) -> Result<(Thread, serde_json::Value)> {
+pub(super) async fn spawn(st: &Arc<AppState>, t: &Thread, args: serde_json::Value) -> Result<(Thread, serde_json::Value)> {
     let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: t.project_id.clone(), thread_id: "fixture".into() };
     let row: serde_json::Value = serde_json::from_str(&crate::mcp::tools::call(st, &grant, "spawn_worker", &args).await?)?;
     Ok((st.store.thread(row["id"].as_str().unwrap())?, row))
@@ -54,30 +54,30 @@ async fn a_read_only_claude_worker_on_the_branch_can_review_without_routing_evid
     assert!(!r.cloud && r.backend == "claude" && r.profile == "read_only", "{row}");
     assert_eq!(git::git(Path::new(r.worktree_path.as_deref().unwrap()), &["rev-parse", "HEAD"]).unwrap().trim(), head);
     let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: r.id.clone(), project_id: t.project_id.clone() };
-    crate::mcp::tools::call(&st, &grant, "record_review", &json!({"id":t.id,"passed":true,"summary":"ok","expected_sha":head})).await.unwrap();
+    crate::projects::review_rounds::fixture::record(&st, &grant, &json!({"id":t.id,"passed":true,"summary":"ok","expected_sha":head})).await.unwrap();
     let items = st.store.items(&t.id, None).unwrap();
     assert!(items.iter().any(|i| i.kind == "review" && i.status.as_deref() == Some("passed")));
     review_gate(&st, &t).await.unwrap();
     stop_and_wait(&st, &r.id).await;
 }
 
-fn weekly_left(st: &AppState, account: &Account, pct: f64) {
+pub(super) fn weekly_left(st: &AppState, account: &Account, pct: f64) {
     let row = json!({"account_id":account.id,"provider":account.kind.as_str(),"observed_at_ms":crate::store::now_ms(),
         "weekly_remaining_pct":pct,"weekly_reset_at_ms":crate::store::now_ms() + 86_400_000,"thread_id":null});
     st.store.conn().execute("INSERT INTO orchestration_usage VALUES(?1,?2)", rusqlite::params![account.id, row.to_string()]).unwrap();
 }
 
-fn account(st: &AppState, kind: BackendKind) -> Account {
+pub(super) fn account(st: &AppState, kind: BackendKind) -> Account {
     st.store.accounts().unwrap().into_iter().find(|a| a.kind == kind).unwrap()
 }
 
-fn review(t: &Thread, extra: serde_json::Value) -> serde_json::Value {
+pub(super) fn review(t: &Thread, extra: serde_json::Value) -> serde_json::Value {
     let mut a = json!({"title":"Review","task":"Review it","permission_profile":"read_only","review_of":t.id,"task_kind":"review","risk":"high"});
     a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     a
 }
 
-fn texts(st: &AppState, id: &str) -> Vec<String> {
+pub(super) fn texts(st: &AppState, id: &str) -> Vec<String> {
     st.store.items(id, None).unwrap().into_iter().map(|i| i.text).collect()
 }
 
@@ -98,7 +98,7 @@ async fn an_assigned_review_starts_without_confirmed_coverage() {
 }
 
 /// Each branch gets its own head on the fake GitHub, and Claude its web sessions.
-fn web(d: &tempfile::TempDir, st: &AppState, head: &str) {
+pub(super) fn web(d: &tempfile::TempDir, st: &AppState, head: &str) {
     fs::create_dir(d.path().join("branches")).unwrap();
     fs::create_dir(d.path().join("messages")).unwrap();
     fs::write(d.path().join("branches/codex+work"), head).unwrap();
@@ -108,12 +108,12 @@ fn web(d: &tempfile::TempDir, st: &AppState, head: &str) {
 }
 
 /// The web session pushes a commit with this message to `branch`.
-fn commit(d: &tempfile::TempDir, branch: &str, sha: &str, message: &str) {
+pub(super) fn commit(d: &tempfile::TempDir, branch: &str, sha: &str, message: &str) {
     fs::write(d.path().join("messages").join(sha), message).unwrap();
     fs::write(d.path().join("branches").join(branch.replace('/', "+")), sha).unwrap();
 }
 
-fn verdicts(st: &AppState, t: &Thread) -> Vec<(String, String)> {
+pub(super) fn verdicts(st: &AppState, t: &Thread) -> Vec<(String, String)> {
     st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.kind == "review")
         .map(|i| (i.status.unwrap(), i.data.unwrap()["by_thread"].as_str().unwrap().to_string())).collect()
 }
@@ -141,7 +141,7 @@ async fn a_review_moves_to_claude_on_the_web_when_codex_is_nearly_out() {
         assert!(verdicts(&st, &t).is_empty());
         assert_eq!(st.store.thread(&r.id).unwrap().status, "cloud_pending");
 
-        commit(&d, &branch, &"3".repeat(40), &format!("Review\n\nRead it all.\n\n{}\nCOUNCIL_VERDICT: PASS {head}\n\nCo-Authored-By: Claude <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_x", claude_cloud::done_line(&r, 0)));
+        commit(&d, &branch, &"3".repeat(40), &format!("Review\n\nRead it all.\n\n{}\n{}\nCOUNCIL_VERDICT: PASS {head}\n\nCo-Authored-By: Claude <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_x", crate::projects::review_rounds::fixture::block(&st, &r.id, &t.id, "PASS", &head, "Read it all.").await, claude_cloud::done_line(&r, 0)));
         autopilot::advance(&st, &st.sink(), &r.id).await;
         assert_eq!(verdicts(&st, &t), [("passed".to_string(), r.id.clone())]);
         assert_eq!(st.store.thread(&r.id).unwrap().status, "done");
@@ -198,8 +198,8 @@ async fn a_web_reviewer_without_a_verdict_is_asked_once_then_retired() {
         // It is working on that: nothing more is sent, and it isn't retired.
         autopilot::advance(&st, &st.sink(), &r.id).await;
         assert_eq!(st.store.thread(&r.id).unwrap().status, "cloud_pending");
-        let last = if answers { format!("\nCOUNCIL_VERDICT: FAIL {head}") } else { String::new() };
-        commit(&d, &branch, &"7".repeat(40), &format!("Review\n\n{}{last}", claude_cloud::done_line(&r, 1)));
+        let (report, last) = if answers { (crate::projects::review_rounds::fixture::block(&st, &r.id, &t.id, "FAIL", &head, "Read it all.").await, format!("\nCOUNCIL_VERDICT: FAIL {head}")) } else { Default::default() };
+        commit(&d, &branch, &"7".repeat(40), &format!("Review\n\n{report}\n{}{last}", claude_cloud::done_line(&r, 1)));
         autopilot::advance(&st, &st.sink(), &r.id).await;
         assert_eq!(st.store.thread(&r.id).unwrap().status, "done");
         assert_eq!(verdicts(&st, &t).len(), answers as usize);
@@ -227,7 +227,7 @@ async fn autopilot_reviews_on_claude_when_codex_is_nearly_out() {
     assert!(r.cloud && r.backend == "claude" && r.status == "cloud_pending", "{r:?}");
     autopilot::advance(&st, &st.sink(), &t.id).await;
     assert_eq!(of().len(), 1);
-    commit(&d, r.branch.as_deref().unwrap(), &"8".repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {head}", claude_cloud::done_line(r, 0)));
+    commit(&d, r.branch.as_deref().unwrap(), &"8".repeat(40), &format!("Review\n\n{}\n{}\nCOUNCIL_VERDICT: PASS {head}", crate::projects::review_rounds::fixture::block(&st, &r.id, &t.id, "PASS", &head, "Read it all.").await, claude_cloud::done_line(r, 0)));
     autopilot::advance(&st, &st.sink(), &r.id).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while [&r.id, &t.id].iter().any(|id| st.store.thread(id).unwrap().status != "done") {
@@ -249,8 +249,14 @@ async fn a_review_the_web_cannot_take_runs_here_on_claude() {
         assert_eq!(git::git(Path::new(r.worktree_path.as_deref().unwrap()), &["rev-parse", "HEAD"]).unwrap().trim(), head);
         assert!(r.task.contains(&head) && r.task.contains("don't build or test here"), "{}", r.task);
         let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: r.id.clone(), project_id: t.project_id.clone() };
-        crate::mcp::tools::call(&st, &grant, "record_review", &json!({"id":t.id,"passed":true,"summary":"ok","expected_sha":head})).await.unwrap();
-        review_gate(&st, &t).await.unwrap();
+        // Nothing may be built here, so no proof can have run: a pass that claims one doesn't count.
+        let args = json!({"id":t.id,"passed":true,"summary":"ok","expected_sha":head});
+        let e = crate::projects::review_rounds::fixture::record(&st, &grant, &args).await.unwrap_err().to_string();
+        assert!(e.contains("nothing may be built or tested"), "{e}");
+        let round = crate::projects::review_rounds::fixture::round(&st, &r.id, &t.id, &head).await.unwrap();
+        let args = json!({"id":t.id,"passed":false,"summary":"Read it all.","expected_sha":head,"report":crate::projects::review_rounds::fixture::report(&round.spec, "BLOCKED", "no build allowed on this computer")});
+        assert!(crate::mcp::tools::call(&st, &grant, "record_review", &args).await.unwrap().contains("blocked"));
+        assert!(verdicts(&st, &t).is_empty() && review_gate(&st, &t).await.is_err());
         stop_and_wait(&st, &r.id).await;
     }
 }
@@ -497,7 +503,7 @@ async fn a_lost_review_the_coordinator_asked_for_is_replaced_by_claude() {
     assert!(new[0].cloud && new[0].backend == "claude" && new[0].task.contains(&head), "{:?}", new[0]);
     assert_eq!(st.store.coordinator_notes().unwrap().iter().filter(|n| n.text.contains("starts another review by itself")).count(), 1);
 
-    commit(&d, new[0].branch.as_deref().unwrap(), &"3".repeat(40), &format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {head}", claude_cloud::done_line(&new[0], 0)));
+    commit(&d, new[0].branch.as_deref().unwrap(), &"3".repeat(40), &format!("Review\n\n{}\n{}\nCOUNCIL_VERDICT: PASS {head}", crate::projects::review_rounds::fixture::block(&st, &new[0].id, &t.id, "PASS", &head, "Read it all.").await, claude_cloud::done_line(&new[0], 0)));
     autopilot::reconcile(&st, &st.sink()).await;
     assert_eq!(verdicts(&st, &t), [("passed".to_string(), new[0].id.clone())]);
 }

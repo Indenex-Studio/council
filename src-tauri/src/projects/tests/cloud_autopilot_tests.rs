@@ -6,7 +6,7 @@ use super::*;
 use crate::store::{now_ms, CloudMonitor};
 use std::fs;
 
-fn completed_turn(st: &AppState, t: &Thread) {
+pub(super) fn completed_turn(st: &AppState, t: &Thread) {
     let monitor = CloudMonitor { state: "completed".into(), since: now_ms(), last_event: Some(now_ms()), ..Default::default() };
     st.store
         .conn()
@@ -54,7 +54,7 @@ pub(super) async fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
 
 /// The fake launcher fails a reviewer's launch (or reminder) in the background. Landing after the test's own
 /// verdict, that failure would count as a dead reviewer and start another.
-async fn launch_settled(st: &AppState, r: &Thread) {
+pub(super) async fn launch_settled(st: &AppState, r: &Thread) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while crate::projects::is_running(st, &r.id).await {
         assert!(std::time::Instant::now() < deadline, "the reviewer's launch never ended");
@@ -65,7 +65,7 @@ async fn launch_settled(st: &AppState, r: &Thread) {
 async fn verdict(st: &Arc<AppState>, reviewer: &Thread, t: &Thread, sha: &str, passed: bool, summary: &str) {
     let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: reviewer.id.clone(), project_id: t.project_id.clone() };
     let args = json!({"id":t.id, "passed":passed, "summary":summary, "expected_sha":sha});
-    crate::mcp::tools::call(st, &grant, "record_review", &args).await.unwrap();
+    crate::projects::review_rounds::fixture::record(st, &grant, &args).await.unwrap();
 }
 
 /// Cloud first: a Codex cloud worker's pushed commit is reviewed by a read-only Codex cloud task
@@ -122,7 +122,7 @@ async fn codex_cloud_worker_is_reviewed_in_the_cloud() {
     let r = st.store.thread(&r.id).unwrap();
     // A verdict for another commit counts for nothing.
     let other = "b".repeat(40);
-    st.store.add_item(&r.id, "assistant", "Codex", &format!("Looks fine.\nCOUNCIL_VERDICT: PASS {other}"), None, None, None).unwrap();
+    st.store.add_item(&r.id, "assistant", "Codex", &crate::projects::review_rounds::fixture::message(&st, &r.id, &t.id, "PASS", &other, "Looks fine.").await, None, None, None).unwrap();
     completed_turn(&st, &r);
     autopilot::advance(&st, &sink, &r.id).await;
     assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "review"));
@@ -135,7 +135,7 @@ async fn codex_cloud_worker_is_reviewed_in_the_cloud() {
     }
     st.store.conn().execute("UPDATE threads SET pr_url='https://github.com/org/demo/pull/7' WHERE id=?1", [&t.id]).unwrap();
     // The verdict for the reviewed commit is recorded and completes the worker.
-    st.store.add_item(&r.id, "assistant", "Codex", &format!("Built and ran the tests.\nCOUNCIL_VERDICT: PASS {head}"), None, None, None).unwrap();
+    st.store.add_item(&r.id, "assistant", "Codex", &crate::projects::review_rounds::fixture::message(&st, &r.id, &t.id, "PASS", &head, "Built and ran the tests.").await, None, None, None).unwrap();
     completed_turn(&st, &r);
     autopilot::advance(&st, &sink, &r.id).await;
     let reviews: Vec<_> = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.kind == "review").collect();
@@ -281,7 +281,10 @@ async fn cloud_says(st: &Arc<AppState>, sink: &Sink, r: &Thread, sha: &str, word
         st.store.pin_codex_session(&r.id, r.generation, &format!("cloud-review-{}", &sha[..6])).unwrap();
     }
     let r = st.store.thread(&r.id).unwrap();
-    st.store.add_item(&r.id, "assistant", "Codex", &format!("{text}\nCOUNCIL_VERDICT: {word} {sha}"), None, None, None).unwrap();
+    let target = crate::orchestration::dispatch::facts(&st.store, &r.id).unwrap()["review_of"].as_str().map(String::from)
+        .or_else(|| autopilot::review_target(st, &r)).unwrap();
+    let message = crate::projects::review_rounds::fixture::message(st, &r.id, &target, word, sha, text).await;
+    st.store.add_item(&r.id, "assistant", "Codex", &message, None, None, None).unwrap();
     completed_turn(st, &r);
     autopilot::advance(st, sink, &r.id).await;
 }
@@ -834,7 +837,7 @@ async fn coordinator_cloud_review_counts_only_for_its_start_commit() {
     }
     // A read-only worker is never reviewed (its branch is never published).
     let mut reviewer_as_target = st.store.thread(&r.id).unwrap();
-    assert!(crate::mcp::tools::record_verdict(&st, &t, &mut reviewer_as_target, true, "x", &head, "codex", "x").await.unwrap_err().to_string().contains("never reviewed"));
+    assert!(crate::mcp::tools::record_verdict(&st, &t, &mut reviewer_as_target, &crate::projects::review_rounds::Given::arguments(true, "x", None), &head, "codex", "x").await.unwrap_err().to_string().contains("never reviewed"));
 
     // The reviewer pushes its own commit to the branch and passes it: not recorded.
     let own = push(root, &work, "reviewer-change");
@@ -846,7 +849,7 @@ async fn coordinator_cloud_review_counts_only_for_its_start_commit() {
     // Back at the start commit, its verdict for that commit is recorded, with handoffs off.
     git::git(&work, &["push", "-q", "-f", "origin", &format!("{head}:refs/heads/codex/work")]).unwrap();
     fs::write(root.join("head"), &head).unwrap();
-    st.store.add_item(&r.id, "assistant", "Codex", &format!("Checked.\nCOUNCIL_VERDICT: FAIL {head}"), None, None, None).unwrap();
+    st.store.add_item(&r.id, "assistant", "Codex", &crate::projects::review_rounds::fixture::message(&st, &r.id, &t.id, "FAIL", &head, "Checked.").await, None, None, None).unwrap();
     completed_turn(&st, &r);
     autopilot::advance(&st, &sink, &r.id).await;
     let reviews: Vec<_> = st.store.items(&t.id, None).unwrap().into_iter().filter(|i| i.kind == "review").collect();
@@ -1019,7 +1022,7 @@ dir=$(dirname "$0")
 receipt='{"type":"thread.started","thread_id":"cloud-review-1"}'
 verdict() {
   printf '%s\n' '{"type":"turn.started"}' \
-    '{"type":"item.completed","item":{"id":"a2","type":"agent_message","text":"Read it all.\nCOUNCIL_VERDICT: PASS '"$(cat "$dir/head")"'"}}' \
+    '{"type":"item.completed","item":{"id":"a2","type":"agent_message","text":'"$(cat "$dir/answer")"'}}' \
     '{"type":"turn.completed"}'
 }
 case "$*" in
@@ -1064,6 +1067,9 @@ exit 1
     autopilot::advance(&st, &sink, &t.id).await;
     let id = reviewers(&st, &t)[0].id.clone();
     let l = LostReview { d, st, sink, t, id, head };
+    // What it answers when it gets to it.
+    let answer = crate::projects::review_rounds::fixture::message(&l.st, &l.id, &l.t.id, "PASS", &l.head, "Read it all.").await;
+    fs::write(l.d.path().join("answer"), json!(answer).to_string()).unwrap();
     if attached {
         eventually("the task's ID", || l.reviewer().session_id.is_some()).await;
     } else {
@@ -1209,7 +1215,7 @@ async fn a_review_whose_answers_are_lost_too_is_replaced_by_claude() {
     assert!(autopilot::history(&l.st, &l.t.id).unwrap().iter().all(|c| !c.action.starts_with("lost-review:")));
     assert_eq!(reviewers(&l.st, &l.t).len(), 2);
     let sha = "3".repeat(40);
-    fs::write(root.join("messages").join(&sha), format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {}", claude_cloud::done_line(&new[0], 0), l.head)).unwrap();
+    fs::write(root.join("messages").join(&sha), format!("Review\n\n{}\n{}\nCOUNCIL_VERDICT: PASS {}", crate::projects::review_rounds::fixture::block(&l.st, &new[0].id, &l.t.id, "PASS", &l.head, "Read it all.").await, claude_cloud::done_line(&new[0], 0), l.head)).unwrap();
     fs::write(root.join("branches").join(new[0].branch.as_deref().unwrap().replace('/', "+")), sha).unwrap();
     autopilot::reconcile(&l.st, &l.sink).await;
     autopilot::reconcile(&l.st, &l.sink).await;
@@ -1361,7 +1367,7 @@ async fn a_failed_review_that_cannot_be_recorded_still_takes_the_label_off() {
     fs::write(&down, "").unwrap();
     let reviewer = st.store.create_thread(&t.project_id, "Review", "task", "claude", "a", None, "read_only", "user").unwrap();
     let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: reviewer.id, project_id: t.project_id.clone() };
-    let out = crate::mcp::tools::call(&st, &grant, "record_review", &json!({"id":t.id,"passed":false,"summary":"broken","expected_sha":sha})).await;
+    let out = crate::projects::review_rounds::fixture::record(&st, &grant, &json!({"id":t.id,"passed":false,"summary":"broken","expected_sha":sha})).await;
     println!("verdict: {out:?}");
     assert!(out.is_err());
     fs::remove_file(&down).unwrap();
@@ -1444,7 +1450,7 @@ async fn an_asked_review_of_a_finished_worker_is_replaced_once() {
         assert_eq!(l.st.store.thread(&new.id).unwrap().status, "cloud_pending", "{case}");
         if case != "no verdict" {
             let sha = "3".repeat(40);
-            fs::write(root.join("messages").join(&sha), format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {}", claude_cloud::done_line(new, 0), l.head)).unwrap();
+            fs::write(root.join("messages").join(&sha), format!("Review\n\n{}\n{}\nCOUNCIL_VERDICT: PASS {}", crate::projects::review_rounds::fixture::block(&l.st, &new.id, &l.t.id, "PASS", &l.head, "Read it all.").await, claude_cloud::done_line(new, 0), l.head)).unwrap();
             fs::write(root.join("branches").join(new.branch.as_deref().unwrap().replace('/', "+")), sha).unwrap();
             l.st.claude_polls.lock().unwrap().clear();
             autopilot::reconcile(&l.st, &l.sink).await;

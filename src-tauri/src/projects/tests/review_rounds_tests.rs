@@ -1,0 +1,356 @@
+//! Reports on every route a verdict can take: this computer, Codex cloud and Claude on the web.
+use super::cloud_autopilot_tests::{claude_fixture, completed_turn, enable_handoffs, launch_settled, reviewers};
+use super::review_routing_tests::*;
+use super::*;
+use crate::projects::review_rounds::fixture;
+use serde_json::Value;
+use std::fs;
+
+const ROUTES: [&str; 3] = ["local", "codex", "web"];
+
+/// One review of a pushed cloud worker, started the way the coordinator starts it.
+struct Review {
+    d: tempfile::TempDir,
+    st: Arc<AppState>,
+    t: Thread,
+    r: Thread,
+    head: String,
+    route: &'static str,
+    turn: std::cell::Cell<i64>,
+}
+
+/// The stand-in launcher ends in the background; the task has its name as after a real launch.
+async fn named(st: &AppState, r: &Thread) {
+    launch_settled(st, r).await;
+    if st.store.thread(&r.id).unwrap().session_id.is_none() {
+        let _ = st.store.begin_cloud_dispatch(&r.id);
+        st.store.pin_codex_session(&r.id, r.generation, &format!("cloud-{}", &r.id[..8])).unwrap();
+    }
+}
+
+async fn start(route: &'static str) -> Review {
+    let (d, st, t, head) = pushed().await;
+    let r = if route == "local" {
+        spawn(&st, &t, json!({"title":"Review","task":"Review it","backend":"claude","permission_profile":"read_only","cloud":false,"start_from_branch":"codex/work","review_of":t.id,"task_kind":"review"})).await.unwrap().0
+    } else {
+        web(&d, &st, &head);
+        if route == "web" {
+            weekly_left(&st, &account(&st, BackendKind::Codex), 1.);
+        }
+        spawn(&st, &t, review(&t, json!({}))).await.unwrap().0
+    };
+    assert_eq!((r.cloud, r.backend.as_str()), (route != "local", if route == "codex" { "codex" } else { "claude" }), "{route}");
+    if route == "codex" {
+        named(&st, &r).await;
+    }
+    Review { d, st, t, r, head, route, turn: Default::default() }
+}
+
+impl Review {
+    async fn report(&self, word: &str, summary: &str) -> Value {
+        fixture::report(&fixture::round(&self.st, &self.r.id, &self.t.id, &self.head).await.unwrap().spec, word, summary)
+    }
+
+    /// Hand in a verdict on `sha`, and return what the reviewer is told if it doesn't count.
+    async fn answer(&self, word: &str, sha: &str, summary: &str, report: Option<&Value>) -> Option<String> {
+        let block = report.map(|r| format!("```council-review\n{r}\n```")).unwrap_or_default();
+        let n = self.turn.get();
+        self.turn.set(n + 1);
+        match self.route {
+            "local" => {
+                let g = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: self.r.id.clone(), project_id: self.t.project_id.clone() };
+                let mut args = json!({"id": self.t.id, "expected_sha": sha, "passed": word == "PASS", "summary": summary});
+                if let Some(r) = report {
+                    args["report"] = r.clone();
+                }
+                return crate::mcp::tools::call(&self.st, &g, "record_review", &args).await.err().map(|e| e.to_string());
+            }
+            "codex" => {
+                launch_settled(&self.st, &self.r).await;
+                self.st.store.add_item(&self.r.id, "assistant", "Codex", &format!("{summary}\n{block}\nCOUNCIL_VERDICT: {word} {sha}"), None, None, None).unwrap();
+                completed_turn(&self.st, &self.r);
+            }
+            _ => commit(&self.d, self.r.branch.as_deref().unwrap(), &format!("{:040x}", n + 1), &format!("Review\n\n{summary}\n{block}\n{}\nCOUNCIL_VERDICT: {word} {sha}", claude_cloud::done_line(&self.r, n))),
+        }
+        let told = || self.st.store.items(&self.r.id, None).unwrap().into_iter().filter(|i| i.kind == "user" && i.label == "Council").map(|i| i.text).collect::<Vec<_>>();
+        let before = told().len();
+        autopilot::advance(&self.st, &self.st.sink(), &self.r.id).await;
+        if self.route == "codex" {
+            launch_settled(&self.st, &self.r).await;
+        }
+        told().into_iter().nth(before)
+    }
+
+    fn verdicts(&self) -> Vec<String> {
+        verdicts(&self.st, &self.t).into_iter().map(|(v, _)| v).collect()
+    }
+
+    /// The worker was asked for nothing, and nothing may be published.
+    async fn counts_for_nothing(&self, case: &str) {
+        assert!(self.verdicts().is_empty(), "{case}");
+        assert!(review_gate(&self.st, &self.t).await.is_err(), "{case}");
+        assert!(!autopilot::history(&self.st, &self.t.id).unwrap().iter().any(|c| c.action == "correct"), "{case}");
+        assert!(!texts(&self.st, &self.t.id).iter().any(|x| x.contains("independent review of your commit")), "{case}");
+    }
+
+    async fn end(self) {
+        stop_and_wait(&self.st, &self.r.id).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_brief_holds_the_checklist_on_every_route() {
+    for route in ROUTES {
+        let v = start(route).await;
+        for part in ["Review it", "Take inventory first", "[REQ-1]", "[upgrades]", "data_damage", v.head.as_str(), "\nReview round: "] {
+            assert!(v.r.task.contains(part), "{route}: {part} in {}", v.r.task);
+        }
+        assert_eq!(v.r.task.contains("```council-review"), route != "local");
+        v.end().await;
+    }
+}
+
+/// Omissions, fake completion, contradictions, missing evidence and no report at all: none passes or
+/// fails anything, the reviewer is told exactly what is missing, and its complete report then counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_that_is_not_complete_counts_for_nothing() {
+    for route in ROUTES {
+        for case in ["omission", "fake", "contradiction", "evidence", "none"] {
+            let name = format!("{route}, {case}");
+            let v = start(route).await;
+            let mut report = v.report("PASS", "").await;
+            let (mut word, want) = ("PASS", match case {
+                "omission" => { report["checks"].as_array_mut().unwrap().retain(|e| e["id"] != "upgrades"); "Not covered: upgrades" }
+                "fake" => { for e in report["checks"].as_array_mut().unwrap() { e["evidence"] = json!("Looks good"); } "without saying what was seen: REQ-1" }
+                "contradiction" => "The report's verdict is",
+                "evidence" => { report["proof"] = json!({}); "The proof lists no run" }
+                _ => "report",
+            });
+            if case == "contradiction" { word = "FAIL"; }
+            let told = v.answer(word, &v.head, "All good.", (case != "none").then_some(&report)).await.unwrap_or_else(|| panic!("{name}: nobody told the reviewer"));
+            assert!(told.contains(want) && told.contains("doesn't count"), "{name}: {told}");
+            v.counts_for_nothing(&name).await;
+            let saved = fixture::saved(&v.st.store, &v.t.id);
+            assert_eq!((saved.len(), saved[0].0.as_str(), saved[0].1.as_str()), (1, "incomplete", word), "{name}");
+            // The same reviewer completes it.
+            let report = v.report("PASS", "").await;
+            assert_eq!(v.answer("PASS", &v.head, "All of it now.", Some(&report)).await, None, "{name}");
+            assert_eq!(v.verdicts(), ["passed"], "{name}");
+            review_gate(&v.st, &v.t).await.unwrap();
+            v.end().await;
+        }
+    }
+}
+
+/// Several planted problems reach the worker's record together, whole, each with a lasting number.
+/// Follow-ups alone pass and stay visible.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_findings_are_recorded_at_once_with_their_numbers() {
+    for route in ROUTES {
+        let v = start(route).await;
+        let mut report = v.report("FAIL", "Panics on empty input").await;
+        let first = report["findings"][0].clone();
+        let long = format!("Loses the last line of {} and more", "a very long file name ".repeat(250));
+        for (id, title, kind, severity) in [("F2", long.as_str(), "data_damage", "blocking"), ("F3", "Old settings aren't read", "broken_upgrade", "blocking"), ("F4", "Rename this helper", "other", "follow_up")] {
+            let mut f = first.clone();
+            f["id"] = json!(id);
+            f["title"] = json!(title);
+            f["kind"] = json!(kind);
+            f["severity"] = json!(severity);
+            f["locations"] = json!(["src/a.rs:1", "src/b.rs:2"]);
+            report["findings"].as_array_mut().unwrap().push(f);
+        }
+        assert_eq!(v.answer("FAIL", &v.head, "Three problems.", Some(&report)).await, None, "{route}");
+        let item = v.st.store.items(&v.t.id, None).unwrap().into_iter().find(|i| i.kind == "review").unwrap();
+        for part in ["R1 [broken_feature] Panics", "R2 [data_damage]", long.as_str(), "R3 [broken_upgrade]", "Follow-ups, not required now:\nR4 [other]", "src/a.rs:1; src/b.rs:2"] {
+            assert!(item.text.contains(part), "{route}: {part}");
+        }
+        let data = item.data.unwrap();
+        assert_eq!((&data["report"]["follow_ups"], &data["expected_sha"]), (&json!(1), &json!(v.head)));
+        // Read back whole.
+        let g = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: v.t.project_id.clone(), thread_id: "fixture".into() };
+        let all: Value = serde_json::from_str(&crate::mcp::tools::call(&v.st, &g, "review_reports", &json!({"id": v.t.id})).await.unwrap()).unwrap();
+        assert_eq!(all["reports"][0]["report"]["checks"], report["checks"], "{route}");
+        assert_eq!(all["findings"].as_array().unwrap().len(), 4);
+        v.end().await;
+
+        let v = start(route).await;
+        let mut report = v.report("PASS", "").await;
+        let mut f = first.clone();
+        f["severity"] = json!("follow_up");
+        f["kind"] = json!("other");
+        report["findings"] = json!([f]);
+        assert_eq!(v.answer("PASS", &v.head, "One note.", Some(&report)).await, None);
+        assert_eq!(v.verdicts(), ["passed"], "{route}");
+        let approval = review_gate(&v.st, &v.t).await.unwrap();
+        assert!(approval.review.text.contains("Follow-ups, not required now:\nR1 [other]"));
+        v.end().await;
+    }
+}
+
+/// A complete report for a commit the worker has replaced is kept, and counts for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_on_a_replaced_commit_does_not_count() {
+    for route in ROUTES {
+        let v = start(route).await;
+        let report = v.report("PASS", "").await;
+        let moved = "4".repeat(40);
+        fs::write(v.d.path().join("head"), &moved).unwrap();
+        if route != "local" {
+            commit(&v.d, "codex/work", &moved, "more");
+        }
+        v.answer("PASS", &v.head, "All good.", Some(&report)).await;
+        v.counts_for_nothing(route).await;
+        let saved = fixture::saved(&v.st.store, &v.t.id);
+        assert_eq!((saved.len(), saved[0].0.as_str()), (1, "refused"), "{route}: {saved:?}");
+        // Naming the new commit with the old report doesn't help.
+        v.answer("PASS", &moved, "All good.", Some(&report)).await;
+        v.counts_for_nothing(route).await;
+        v.end().await;
+    }
+}
+
+/// A missing tool is neither a pass nor a failure of the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_review_is_kept_apart_from_a_failure() {
+    for route in ROUTES {
+        let v = start(route).await;
+        v.st.store.create_thread_kind(&v.t.project_id, "Coordinator", "-", "claude", v.r.account_id.as_deref().unwrap(), None, "read_only", "user", "coordinator").unwrap();
+        let report = v.report("BLOCKED", "libwebkit isn't installed").await;
+        assert_eq!(v.answer("BLOCKED", &v.head, "Read all of it.", Some(&report)).await, None, "{route}");
+        v.counts_for_nothing(route).await;
+        assert!(autopilot::history(&v.st, &v.t.id).unwrap().iter().any(|c| c.action == format!("blocked:{}", v.r.id) && c.detail.as_deref().unwrap().contains("libwebkit")), "{route}");
+        assert!(v.st.store.coordinator_notes().unwrap().iter().any(|n| n.text.contains("neither passed nor failed") && n.text.contains("libwebkit")), "{route}");
+        assert_eq!(fixture::saved(&v.st.store, &v.t.id)[0].0, "complete");
+        v.end().await;
+    }
+}
+
+/// A review that was under way at the update ends as it was told to, without a report.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_from_before_reports_still_counts() {
+    for route in ROUTES {
+        for word in ["PASS", "FAIL"] {
+            let v = start(route).await;
+            fixture::legacy(&v.st.store, &v.r.id);
+            assert_eq!(v.answer(word, &v.head, "Read it all.", None).await, None, "{route}");
+            assert_eq!(v.verdicts(), [if word == "PASS" { "passed" } else { "failed" }], "{route}");
+            assert_eq!(review_gate(&v.st, &v.t).await.is_ok(), word == "PASS");
+            assert!(fixture::saved(&v.st.store, &v.t.id).is_empty());
+            v.end().await;
+        }
+    }
+}
+
+/// What the user decides while the review runs is judged too: the old choice doesn't fail the work, and
+/// the new one has to be looked at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_during_the_review_joins_the_checklist() {
+    for route in ROUTES {
+        let v = start(route).await;
+        let old = v.report("PASS", "").await;
+        let ask = |answer: &str| {
+            let d = v.st.store.add_decision(&v.t.project_id, &v.t.id, "Worker", "Which red?", &["Dark".into(), "Bright".into()], None).unwrap();
+            v.st.store.answer_decision(&d.id, answer).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        ask("Dark");
+        ask("Either is fine");
+        let told = v.answer("PASS", &v.head, "All good.", Some(&old)).await.unwrap();
+        assert!(told.contains("DEC-2 is new") && told.contains("Either is fine") && !told.contains("DEC-1 is new"), "{route}: {told}");
+        v.counts_for_nothing(route).await;
+        let mut fail = v.report("FAIL", "The button isn't dark").await;
+        fail["findings"][0]["check"] = json!("DEC-1");
+        if route == "local" {
+            let told = v.answer("FAIL", &v.head, "Not dark.", Some(&fail)).await.unwrap();
+            assert!(told.contains("the user replaced with DEC-2"), "{told}");
+            v.counts_for_nothing(route).await;
+        }
+        let now = v.report("PASS", "").await;
+        assert_eq!(v.answer("PASS", &v.head, "All good.", Some(&now)).await, None, "{route}");
+        assert_eq!(v.verdicts(), ["passed"], "{route}");
+        v.end().await;
+    }
+}
+
+/// An unfinished report that says something must change holds a commit that had passed, until a
+/// complete review settles it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_failure_holds_what_had_passed() {
+    let v = start("local").await;
+    let pass = v.report("PASS", "").await;
+    assert_eq!(v.answer("PASS", &v.head, "All good.", Some(&pass)).await, None);
+    review_gate(&v.st, &v.t).await.unwrap();
+    let mut fail = v.report("FAIL", "Loses the last line").await;
+    fail["checks"].as_array_mut().unwrap().pop();
+    assert!(v.answer("FAIL", &v.head, "Broken.", Some(&fail)).await.is_some());
+    assert_eq!(v.verdicts(), ["passed"], "no failure is recorded");
+    let e = review_gate(&v.st, &v.t).await.err().unwrap().to_string();
+    assert!(e.contains("must change"), "{e}");
+    std::thread::sleep(Duration::from_millis(2));
+    assert_eq!(v.answer("PASS", &v.head, "It was a mistake.", Some(&pass)).await, None);
+    review_gate(&v.st, &v.t).await.unwrap();
+    v.end().await;
+}
+
+/// The second seat has no task with a checklist: it asks for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewer_without_a_checklist_can_ask_for_it() {
+    let v = start("local").await;
+    let seat = v.st.store.create_thread_kind(&v.t.project_id, "Reviewer", "-", "claude", v.r.account_id.as_deref().unwrap(), None, "read_only", "user", "reviewer").unwrap();
+    let g = crate::mcp::Grant { owner: crate::mcp::Owner::Reviewer, thread_id: seat.id.clone(), project_id: v.t.project_id.clone() };
+    let args = json!({"id": v.t.id, "expected_sha": v.head});
+    let text = crate::mcp::tools::call(&v.st, &g, "review_checklist", &args).await.unwrap();
+    assert!(text.contains("[REQ-1]") && text.contains("record_review"), "{text}");
+    let e = crate::mcp::tools::call(&v.st, &g, "record_review", &json!({"id": v.t.id, "expected_sha": v.head, "passed": true, "summary": "Fine"})).await.unwrap_err().to_string();
+    assert!(e.contains("review_checklist"), "{e}");
+    fixture::record(&v.st, &g, &json!({"id": v.t.id, "expected_sha": v.head, "passed": true, "summary": "Fine"})).await.unwrap();
+    assert_eq!(v.verdicts(), ["passed"]);
+    // Not for the author, nor for a worker that may edit.
+    let own = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: v.t.id.clone(), project_id: v.t.project_id.clone() };
+    assert!(crate::mcp::tools::call(&v.st, &own, "review_checklist", &args).await.is_err());
+    v.end().await;
+}
+
+/// Council's own reviewer never completes its report: the worker isn't charged, and the next reviewer
+/// starts with what the first one left.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_review_is_left_to_the_next_reviewer() {
+    let (d, st, sink, t) = claude_fixture().await;
+    let head = "c".repeat(40);
+    fs::write(d.path().join("head"), &head).unwrap();
+    fs::write(d.path().join("message"), claude_cloud::done_line(&t, 0)).unwrap();
+    enable_handoffs(&st, &t);
+    autopilot::advance(&st, &sink, &t.id).await;
+    let first = reviewers(&st, &t).remove(0);
+    let mut fail = fixture::report(&fixture::round(&st, &first.id, &t.id, &head).await.unwrap().spec, "FAIL", "Loses the last line");
+    fail["checks"].as_array_mut().unwrap().retain(|e| e["id"] != "rules");
+    for turn in 0..3 {
+        named(&st, &first).await;
+        if turn < 2 {
+            st.store.add_item(&first.id, "assistant", "Codex", &format!("Broken.\n```council-review\n{fail}\n```\nCOUNCIL_VERDICT: FAIL {head}"), None, None, None).unwrap();
+        }
+        completed_turn(&st, &first);
+        std::thread::sleep(Duration::from_millis(2));
+        // The stand-in launcher doesn't deliver what Council says to it.
+        st.store.conn().execute("UPDATE thread_items SET status='delivered' WHERE thread_id=?1 AND kind='user'", [&first.id]).unwrap();
+        st.store.conn().execute("UPDATE threads SET updated_at=?2 WHERE id=?1", rusqlite::params![first.id, crate::store::now_ms()]).unwrap();
+        autopilot::advance(&st, &sink, &first.id).await;
+    }
+    let all = reviewers(&st, &t);
+    assert_eq!(all.len(), 2, "{:?} {:?}", autopilot::history(&st, &t.id), autopilot::history(&st, &first.id));
+    let history = autopilot::history(&st, &t.id).unwrap();
+    assert!(!history.iter().any(|c| c.action == "correct" || c.action == "escalate"), "{history:?}");
+    let next = all.into_iter().find(|r| r.id != first.id).unwrap();
+    for part in ["didn't finish", "It had covered: REQ-1", "R1 [broken_feature] Loses the last line", "nobody confirmed"] {
+        assert!(next.task.contains(part), "{part}: {}", next.task);
+    }
+    assert!(texts(&st, &first.id).iter().any(|x| x.contains("Not covered: rules")));
+    // Its complete report settles the commit: the finding wasn't right.
+    named(&st, &next).await;
+    let text = fixture::message(&st, &next.id, &t.id, "PASS", &head, "All good.").await;
+    st.store.add_item(&next.id, "assistant", "Codex", &text, None, None, None).unwrap();
+    completed_turn(&st, &next);
+    autopilot::advance(&st, &sink, &next.id).await;
+    super::cloud_autopilot_tests::eventually("the worker to be done", || st.store.thread(&t.id).unwrap().status == "done").await;
+}

@@ -131,7 +131,7 @@ pub fn done_line(t: &Thread, turn: i64) -> String {
 fn review_rule(t: &Thread, turn: i64) -> String {
     let branch = t.branch.as_deref().unwrap_or_default();
     format!(
-        "Your reply doesn't reach Council, so hand in the review as one empty commit on your own branch: `git checkout -B {branch} origin/{base}`, `git commit --allow-empty -F <file>`, `git push origin {branch}` (add another empty commit if you already pushed one; never force). Change no files and push nowhere else. The message starts with a subject line and your summary, which everyone who can see the repository can read, so quote no secrets. It ends with exactly these two lines: `{}` and then your `{} PASS|FAIL|BLOCKED <full commit SHA>` line. Push only when the review is finished.",
+        "Your reply doesn't reach Council, so hand in the review as one empty commit on your own branch: `git checkout -B {branch} origin/{base}`, `git commit --allow-empty -F <file>`, `git push origin {branch}` (add another empty commit if you already pushed one; never force). Change no files and push nowhere else. The message starts with a subject line, your summary and the report your task asks for, which everyone who can see the repository can read, so quote no secrets. It ends with exactly these two lines: `{}` and then your `{} PASS|FAIL|BLOCKED <full commit SHA>` line. Push only when the review is finished.",
         done_line(t, turn),
         cloud::VERDICT_PREFIX,
         base = t.base.as_deref().unwrap_or("main"),

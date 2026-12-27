@@ -66,6 +66,9 @@ fn enforce(st:&AppState,t:&Thread,head:&str,review:&Item)->Result<()> {
     if crate::orchestration::dispatch::critical(&st.store,t)? {
         crate::orchestration::dispatch::critical_verdicts(&st.store,t,head)?;
     }
+    if let Some(why) = super::review_rounds::held(&st.store, &t.id, head)? {
+        bail!("{why}");
+    }
     Ok(())
 }
 

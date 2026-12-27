@@ -243,12 +243,17 @@ async fn coordinator_runs_workers_through_mcp() {
     let rl = council_lib::mcp::launch_for(&st, council_lib::mcp::Owner::Reviewer, &project.id, &coord.id).unwrap();
     let mut rv = Helper::start(&rl.env);
     rv.call("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
+    let wt1 = std::path::PathBuf::from(st.store.thread(&w1id).unwrap().worktree_path.unwrap());
     let reviewed = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
     let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": false, "summary": "Missing tests for the login path."}));
+    assert!(err && out.contains("review_checklist"), "a verdict without a report: {out}");
+    let args = review(&mut rv, &wt1, &reviewed, "FAIL", "Missing tests for the login path.");
+    let (err, out) = rv.tool("record_review", args);
     assert!(!err, "{out}");
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("latest review failed") && out.contains("Missing tests"), "{out}");
-    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Looks good; tests pass."}));
+    let args = review(&mut rv, &wt1, &reviewed, "PASS", "Looks good; tests pass.");
+    let (err, out) = rv.tool("record_review", args);
     assert!(!err, "{out}");
     let rev = st.store.items(&w1id, None).unwrap().into_iter().rev().find(|i| i.kind == "review").unwrap();
     assert_eq!((rev.status.as_deref(), rev.label.as_str()), (Some("passed"), "Reviewer"));
@@ -266,7 +271,8 @@ async fn coordinator_runs_workers_through_mcp() {
     let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": true, "summary": "Stale"}));
     assert!(err && out.contains("branch moved"), "{out}");
     let current = projects::current_head(&st, &st.store.thread(&w1id).unwrap()).await.unwrap();
-    let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": current, "passed": true, "summary": "Re-reviewed."}));
+    let args = review(&mut rv, &wt1, &current, "PASS", "Re-reviewed.");
+    let (err, out) = rv.tool("record_review", args);
     assert!(!err, "{out}");
     st.store.set_thread_visual(&w1id, true).unwrap();
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
@@ -487,4 +493,28 @@ async fn real_coordinator() {
     for id in [&w, &c.id] {
         projects::stop(&st, id).await.ok();
     }
+}
+
+/// A reviewer that reads its checklist from Council and answers every item: the arguments of
+/// `record_review` for worker 1.
+fn review(helper: &mut Helper, worktree: &std::path::Path, sha: &str, verdict: &str, summary: &str) -> Value {
+    let (err, brief) = helper.tool("review_checklist", json!({"id": "1", "expected_sha": sha}));
+    assert!(!err, "{brief}");
+    let mut ids: Vec<String> = brief.lines().filter(|l| l.starts_with("file:")).map(String::from).collect();
+    for part in brief.split('[').skip(1) {
+        let id = part.split(']').next().unwrap();
+        let numbered = id.strip_prefix("REQ-").or(id.strip_prefix("DEC-")).or(id.strip_prefix("MSG-")).or(id.strip_prefix('R')).is_some_and(|n| n.parse::<u32>().is_ok());
+        if numbered || ["proof", "rules", "upgrades", "permissions", "downstream", "instances"].contains(&id) {
+            ids.push(id.into());
+        }
+    }
+    let tree = projects::git::git(worktree, &["rev-parse", &format!("{sha}^{{tree}}")]).unwrap();
+    let checks: Vec<Value> = ids.iter().map(|id| json!({"id": id, "status": "checked", "evidence": format!("Compared {id} with the diff and the worker's tests")})).collect();
+    let findings = if verdict == "FAIL" {
+        json!([{"id": "F1", "check": "REQ-1", "severity": "blocking", "kind": "unmet_requirement", "title": summary, "locations": ["src/login.rs"],
+            "reproduction": "Run the tests: none covers the login path", "acceptance": "A test covers the login path"}])
+    } else { json!([]) };
+    json!({"id": "1", "expected_sha": sha, "passed": verdict == "PASS", "summary": summary, "report": {
+        "version": 1, "commit": sha, "verdict": verdict, "checks": checks, "findings": findings,
+        "proof": {"tree": tree.trim(), "runs": [{"command": "cargo test", "result": "passed", "summary": "3 tests"}]}}})
 }

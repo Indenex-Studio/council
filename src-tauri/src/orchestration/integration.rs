@@ -1213,21 +1213,21 @@ async fn t197_critical_publication_requires_current_independent_verdicts() {
     let pass = args(true);
     let mut stale = pass.clone();
     stale["expected_sha"] = json!("old");
-    assert!(tools::call(&st, &one, "record_review", &stale)
+    assert!(crate::projects::review_rounds::fixture::record(&st, &one, &stale)
         .await
         .is_err());
-    assert!(tools::call(&st, &grant(&a), "record_review", &pass)
+    assert!(crate::projects::review_rounds::fixture::record(&st, &grant(&a), &pass)
         .await
         .is_err());
     for g in [&one, &one, &grant(&b)] {
-        tools::call(&st, g, "record_review", &pass).await.unwrap();
+        crate::projects::review_rounds::fixture::record(&st, g, &pass).await.unwrap();
     }
     assert!(projects::open_pr(&st, &st.sink(), &t.id, "blocked", false)
         .await
         .err().unwrap()
         .to_string()
         .contains("two independent"));
-    tools::call(&st, &two, "record_review", &pass)
+    crate::projects::review_rounds::fixture::record(&st, &two, &pass)
         .await
         .unwrap();
     let check = || dispatch::critical_verdicts(&st.store, &t, &head);
@@ -1236,21 +1236,21 @@ async fn t197_critical_publication_requires_current_independent_verdicts() {
     // B already has a pass. Supersede it, invalidate the replacement, then
     // have A pass again at the same head. Neither B verdict may count.
     for (status, invalidated) in [("stale", true), ("passed", true), ("stale", false)] {
-        tools::call(&st, &two, "record_review", &pass).await.unwrap();
+        crate::projects::review_rounds::fixture::record(&st, &two, &pass).await.unwrap();
         let latest = st.store.items(&t.id, None).unwrap().into_iter().rev()
             .find(|i| i.kind == "review").unwrap();
         let mut data = latest.data.unwrap();
         data["invalidated"] = json!(invalidated);
         st.store.update_item(&latest.id, None, Some(&data), Some(status)).unwrap();
-        tools::call(&st, &one, "record_review", &pass).await.unwrap();
+        crate::projects::review_rounds::fixture::record(&st, &one, &pass).await.unwrap();
         assert!(projects::review_gate(&st, &t).await.is_err());
-        tools::call(&st, &two, "record_review", &pass).await.unwrap();
+        crate::projects::review_rounds::fixture::record(&st, &two, &pass).await.unwrap();
         check().unwrap();
     }
-    tools::call(&st, &one, "record_review", &args(false))
+    crate::projects::review_rounds::fixture::record(&st, &one, &args(false))
         .await
         .unwrap();
-    tools::call(&st, &two, "record_review", &pass)
+    crate::projects::review_rounds::fixture::record(&st, &two, &pass)
         .await
         .unwrap();
     assert!(projects::review_gate(&st, &t)
@@ -1258,7 +1258,7 @@ async fn t197_critical_publication_requires_current_independent_verdicts() {
         .err().unwrap()
         .to_string()
         .contains("failed review"));
-    tools::call(&st, &one, "record_review", &pass)
+    crate::projects::review_rounds::fixture::record(&st, &one, &pass)
         .await
         .unwrap();
     check().unwrap();
@@ -1284,11 +1284,11 @@ async fn t197_critical_publication_requires_current_independent_verdicts() {
             None,
         )
         .unwrap();
-    tools::call(&st, &one, "record_review", &pass)
+    crate::projects::review_rounds::fixture::record(&st, &one, &pass)
         .await
         .unwrap();
     assert!(check().is_err());
-    tools::call(&st, &two, "record_review", &pass)
+    crate::projects::review_rounds::fixture::record(&st, &two, &pass)
         .await
         .unwrap();
     check().unwrap();

@@ -73,7 +73,7 @@ async fn answer_reviews(h: &Host, failed: &mut Vec<String>, fail_once: &str, log
         }
         let grant = Grant { owner: Owner::Worker, project_id: target.project_id.clone(), thread_id: reviewer.id.clone() };
         let summary = if pass { "Checked the diff and the regression; looks right." } else { "Empty input panics in parse(); handle it and add a regression test." };
-        crate::mcp::tools::call(&h.st, &grant, "record_review", &json!({"id": target.id, "expected_sha": sha, "passed": pass, "summary": summary}))
+        crate::projects::review_rounds::fixture::record(&h.st, &grant, &json!({"id": target.id, "expected_sha": sha, "passed": pass, "summary": summary}))
             .await
             .unwrap();
         log.push((target.title.clone(), sha, pass));

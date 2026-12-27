@@ -2,7 +2,7 @@
 
 use super::{Grant, Owner};
 use crate::artifacts::NewArtifact;
-use crate::projects::{self, files, worker::emit};
+use crate::projects::{self, cloud::Outcome, files, review_rounds::{self, Given}, worker::emit};
 use crate::state::AppState;
 use crate::store::Thread;
 use anyhow::{bail, Context, Result};
@@ -223,9 +223,23 @@ pub fn list(owner: Owner) -> Vec<Value> {
     if owner != Owner::Coordinator {
         t.push(tool(
             "record_review",
-            "Record another worker's review. Capture the full branch SHA before reviewing, inspect that immutable commit against its base and supply the same SHA as expected_sha. If the branch moved, review again.",
-            json!({"id": id, "expected_sha": {"type":"string","pattern":"^[a-f0-9]{40}$","description":"Full SHA captured before review"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found. For a fail, what must change"}}),
+            "Record another worker's review. Capture the full branch SHA before reviewing, inspect that immutable commit against its base and supply the same SHA as expected_sha. If the branch moved, review again. The verdict counts only with a complete report: your task, or review_checklist, gives the checklist and its form. If the answer says what is missing, complete the report and call this again.",
+            json!({"id": id, "expected_sha": {"type":"string","pattern":"^[a-f0-9]{40}$","description":"Full SHA captured before review"}, "passed": {"type": "boolean"}, "summary": {"type": "string", "description": "What you checked and found, in a few sentences"}, "report": {"type": "object", "description": "The full report: version, commit, verdict (PASS, FAIL or BLOCKED; passed is true only for PASS), checks, proof and findings"}}),
             &["id", "expected_sha", "passed", "summary"],
+        ));
+        t.push(tool(
+            "review_checklist",
+            "The checklist and the form of the report for a full review of another worker's current commit. Call it before you start when your task doesn't hold them.",
+            json!({"id": id, "expected_sha": {"type":"string","pattern":"^[a-f0-9]{40}$","description":"Full SHA captured before review"}}),
+            &["id", "expected_sha"],
+        ));
+    }
+    if owner == Owner::Coordinator {
+        t.push(tool(
+            "review_reports",
+            "Read every saved review report on a worker in full: what was covered with which evidence, findings by R number, and what kept a report from counting.",
+            json!({"id": id}),
+            &["id"],
         ));
     }
     if owner != Owner::Reviewer {
@@ -354,11 +368,11 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
     (backend, label)
 }
 
-/// Record one reviewer's verdict on worker `t` at `expected`, with every check `record_review`
+/// Hand in one reviewer's verdict on worker `t` at `expected`, with every check `record_review`
 /// makes on the reviewer and the worker's current head. Also used for a cloud reviewer's verdict,
-/// which Council reads from the end of its finished turn (projects::autopilot).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mut Thread, passed: bool, summary: &str, expected: &str, backend: &str, by: &str) -> Result<String> {
+/// which Council reads from the end of its finished turn (projects::autopilot). The verdict counts
+/// only with a complete report (projects::review_rounds). BLOCKED adds no review to the worker.
+pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mut Thread, given: &Given<'_>, expected: &str, backend: &str, by: &str) -> Result<String> {
     let sink = st.sink();
     if reviewer.id == t.id {
         bail!("A worker can't review its own branch");
@@ -375,6 +389,8 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         crate::orchestration::dispatch::review_mode(&st.store,reviewer)? == "require") {
         bail!("This review requires an independent provider");
     }
+    let outcome = given.outcome;
+    let failed = outcome == Outcome::Fail;
     let current: Result<()> = async {
         crate::github::reservation::verify(st, t).await?;
         let head = projects::current_head(st, t).await?;
@@ -386,13 +402,37 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
     }
     .await;
     if let Err(e) = current {
+        review_rounds::keep_refused(st, reviewer, t, expected, given, &format!("{e:#}"));
         // Too late to count for the worker's next commit, but its pull request may still be at this one.
-        if !passed {
+        if failed {
             projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
         }
         return Err(e);
     }
-    let it = st.store.add_item(&t.id, "review", by, summary, Some(&json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
+    let accepted = match review_rounds::submit(st, reviewer, t, expected, given).await {
+        Ok(a) => a,
+        Err(e) => {
+            // Incomplete, but it says that something must change: nothing is merged on the strength
+            // of an earlier pass until a complete review settles it.
+            if failed {
+                projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
+            }
+            return Err(e);
+        }
+    };
+    let summary = accepted.as_ref().map_or(given.summary.as_str(), |a| a.text.as_str());
+    if outcome == Outcome::Blocked {
+        projects::autopilot::blocked(st, reviewer, t, expected, accepted.as_ref().map(|a| a.id.as_str()), summary).await?;
+        return Ok(format!("Recorded: blocked at {}. That is neither a pass nor a failure.", &expected[..8]));
+    }
+    let passed = outcome == Outcome::Pass;
+    // The report's checks read GitHub or the worktree, so the branch may have moved meanwhile.
+    projects::verify_review_sha(Some(expected), &projects::current_head(st, t).await?)?;
+    let mut data = json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch});
+    if let Some(a) = &accepted {
+        data["report"] = json!({"id": a.id, "version": 1, "follow_ups": a.follow_ups});
+    }
+    let it = st.store.add_item(&t.id, "review", by, summary, Some(&data), Some(if passed { "passed" } else { "failed" }), None)?;
     emit(&sink, &t.id, "item", json!({"item": it}));
     if !passed {
         projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
@@ -584,8 +624,24 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     (_, Some((id, head))) => format!("{}\n\nYour folder is a checkout of the reviewed branch. Review exactly commit {head}, then call record_review with id \"{id}\" and expected_sha \"{head}\".", s(args, "task")?),
                     _ => s(args, "task")?.to_string(),
                 };
+                // The commit a full review was asked for, when its reviewer is given one here.
+                let reviewed = match (&review_head, &local_review) {
+                    (Some(head), _) => Some(head.clone()),
+                    (_, Some((_, head))) => Some(head.clone()),
+                    _ => match args["review_of"].as_str().filter(|_| profile_is_read_only) {
+                        Some(id) => projects::current_head(st, &worker_of(st, g, id)?).await.ok(),
+                        None => None,
+                    },
+                };
                 let low = placement.strip_prefix("local: ").is_some_and(|why| why.starts_with(projects::placement::LOW_USAGE));
-                let task_text = if low { format!("{task_text}\n\n{}", projects::autopilot::NO_LOCAL_BUILDS) } else { task_text };
+                let task_text = if low { format!("{task_text}\n\n{} So mark `proof` blocked.", projects::autopilot::NO_LOCAL_BUILDS) } else { task_text };
+                let task_text = match (&reviewed, args["review_of"].as_str()) {
+                    (Some(head), Some(id)) => {
+                        let target = worker_of(st, g, id)?;
+                        format!("{task_text}\n\n{}", review_rounds::open(st, &target, head, review_rounds::route(cloud, backend)).await?)
+                    }
+                    _ => task_text,
+                };
                 let before: Vec<String> = st.store.threads(Some(&g.project_id))?.into_iter().map(|t| t.id).collect();
                 if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
                     bail!("Claude cloud starts only from the configured base");
@@ -1030,7 +1086,22 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let summary = s(args, "summary")?;
             let expected = s(args, "expected_sha")?;
             let (backend, by) = author(st, g);
-            record_verdict(st, &reviewer, &mut t, passed, summary, expected, &backend, &by).await
+            let given = Given::arguments(passed, summary, args.get("report"));
+            record_verdict(st, &reviewer, &mut t, &given, expected, &backend, &by).await
+        }
+        "review_checklist" => {
+            let t = worker_of(st, g, s(args, "id")?)?;
+            let reviewer = st.store.thread(&g.thread_id)?;
+            if t.id == g.thread_id || (g.owner == Owner::Worker && reviewer.profile != "read_only") {
+                bail!("Only read-only workers review, and never their own branch");
+            }
+            let head = projects::current_head(st, &t).await?;
+            projects::verify_review_sha(Some(s(args, "expected_sha")?), &head)?;
+            review_rounds::open_for(st, &t, &head, review_rounds::Route::Local, Some(&reviewer.id)).await
+        }
+        "review_reports" => {
+            let t = worker_of(st, g, s(args, "id")?)?;
+            Ok(serde_json::to_string_pretty(&review_rounds::coverage(st, &t)?)?)
         }
         "open_pr" => {
             let mut t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {

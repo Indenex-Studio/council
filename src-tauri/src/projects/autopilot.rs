@@ -59,6 +59,7 @@
 //! or a launch never returned a task ID, Council tells the coordinator and the user once
 //! (`escalate_lost_reviews`). A verdict that arrives later counts.
 use super::cloud::Outcome;
+use super::review_rounds::{self, Given, Incomplete};
 use super::{coordinator, git, Sink};
 use crate::state::AppState;
 use crate::backends::Account;
@@ -93,7 +94,9 @@ const LOST_QUESTIONS: usize = 2;
 const NO_VERDICT_MS: i64 = 10 * 60_000;
 /// Reviews of finished workers, and ones that ended without a verdict, are only replaced this long.
 const ASKED_RECENTLY_MS: i64 = 2 * 24 * 60 * 60_000;
-const ASK_VERDICT: &str = "Council lost the connection to this task before your review ended. If you have finished the review, don't repeat it: reply with your summary and end with the same COUNCIL_VERDICT line as before. If you haven't, finish it first and then reply that way.";
+const ASK_VERDICT: &str = "Council lost the connection to this task before your review ended. If you have finished the review, don't repeat it: reply with the same summary, report and COUNCIL_VERDICT line as before. If you haven't, finish it first and then reply that way.";
+/// The same question to a review that began before reports existed. One may still be waiting.
+const ASK_VERDICT_LEGACY: &str = "Council lost the connection to this task before your review ended. If you have finished the review, don't repeat it: reply with your summary and end with the same COUNCIL_VERDICT line as before. If you haven't, finish it first and then reply that way.";
 /// Times Council resumes a crashed worker by itself at one commit before it escalates. A new commit
 /// is progress, so it starts a new budget, up to `CRASH_RESUMES_TOTAL` for the worker's lifetime.
 pub const CRASH_RESUMES: u32 = 2;
@@ -486,7 +489,7 @@ pub(crate) fn decide(f: &Facts) -> Step {
     }
     if let Some(why) = f.blocked_reviewers.first() {
         return Step::Escalate {
-            reason: format!("it has no finding against it, but the reviewer's cloud environment can't run the required checks. Fix that environment, then start another review of this commit. The worker has nothing to correct. The reviewer said: {why}"),
+            reason: format!("it has no finding against it, but the reviewer's environment can't run the required checks. Fix that environment, then start another review of this commit. The worker has nothing to correct. The reviewer said: {why}"),
         };
     }
     if f.silent_reviewers > 0 && f.reviewers > f.required {
@@ -1507,7 +1510,7 @@ fn other_provider(st: &AppState, project: &crate::store::Project, t: &Thread, co
 /// asked for the verdict and lost the answer as well, [`LOST_QUESTIONS`] times. A refused question is
 /// a sign that the review still runs.
 fn given_up(st: &AppState, r: &Thread, started: i64, now: i64) -> Result<bool> {
-    let lost = |m: &crate::store::Item| m.label == "Council" && m.text == ASK_VERDICT && m.status.as_deref() == Some("cloud_uncertain");
+    let lost = |m: &crate::store::Item| m.label == "Council" && asks_verdict(&m.text) && m.status.as_deref() == Some("cloud_uncertain");
     let asked = st.store.items(&r.id, None)?.iter().filter(|m| lost(m)).count()
         + history(st, &r.id)?.iter().filter(|c| c.action.starts_with("lost-answer:")).count();
     Ok(lost_review(r, started, now) || (outcome_unknown(r) && asked >= LOST_QUESTIONS))
@@ -1526,7 +1529,7 @@ async fn replace_lost(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, r
         return Ok(false);
     }
     let text = if over { format!(
-        "The cloud review of thread {} \"{}\" at {} by thread {} ended without a `COUNCIL_VERDICT` line, so that commit is still unreviewed, whatever the review says. Council starts another review by itself, with Claude if it can take it. No action needed.",
+        "The cloud review of thread {} \"{}\" at {} by thread {} ended without a `COUNCIL_VERDICT` line and complete report, so that commit is still unreviewed, whatever the review says. Council starts another review by itself, with Claude if it can take it. No action needed.",
         t.number, t.title, &head[..8.min(head.len())], r.number,
     ) } else { format!(
         "Council lost the connection to the cloud review of thread {} \"{}\" at {} by thread {}, and Codex didn't return its verdict. Council starts another review by itself, with Claude if it can take it. No action needed. If the first verdict still arrives, it counts too.",
@@ -2060,9 +2063,13 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
     Ok(())
 }
 
+fn asks_verdict(text: &str) -> bool {
+    matches!(text, ASK_VERDICT | ASK_VERDICT_LEGACY)
+}
+
 /// Council's question to a lost review, if it is the oldest open message.
 fn own_question(open: &[crate::store::Item]) -> Option<&crate::store::Item> {
-    open.first().filter(|m| m.label == "Council" && m.text == ASK_VERDICT)
+    open.first().filter(|m| m.label == "Council" && asks_verdict(&m.text))
 }
 
 /// Refused, held or uncertain: nothing sends it unless someone acts on it.
@@ -2152,6 +2159,7 @@ async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<
     if !super::same_run(st, r)? || ids(&st.store.cloud_open(&r.id)?) != ids(&open) || !claim(st, &r.id, "", &step, None)? {
         return Ok(());
     }
+    let question = if review_rounds::is_legacy(&st.store, &r.id) { ASK_VERDICT_LEGACY } else { ASK_VERDICT };
     let sent = async {
         match own.and_then(|m| m.status.as_deref().map(|s| (m, s))) {
             // The stream was lost again on the question, which is safe to ask twice.
@@ -2161,11 +2169,11 @@ async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<
                 if claim(st, &r.id, "", &answer, None)? {
                     complete(st, &r.id, "", &answer);
                 }
-                super::send(st.clone(), sink.clone(), &r.id, ASK_VERDICT, "Council").await
+                super::send(st.clone(), sink.clone(), &r.id, question, "Council").await
             }
             // Refused as busy, or held for want of a slot: the same message again.
             Some((m, s)) => super::recover_cloud(st, sink, &r.id, r.generation, &m.id, s).await,
-            None => super::send(st.clone(), sink.clone(), &r.id, ASK_VERDICT, "Council").await,
+            None => super::send(st.clone(), sink.clone(), &r.id, question, "Council").await,
         }
     }
     .await;
@@ -2253,6 +2261,9 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
         }
         if let Err(e) = cloud_verdict(st, r, target).await {
             eprintln!("council: cloud review by thread {} not recorded: {e:#}", r.number);
+            if e.is::<ReadLater>() {
+                return; // nothing is wrong with the reviewer: the next pass reads it again
+            }
         }
     }
     // Reading the branch and the verdict takes GitHub requests. If someone gave the reviewer another
@@ -2311,7 +2322,13 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
                 release(st, &r.id, "", "resume");
                 return;
             };
-            let message = if r.cloud {
+            let message = if !review_rounds::is_legacy(&st.store, &r.id) {
+                if r.cloud {
+                    "Council restarted while you were reviewing. Continue the review and end as your task describes: summary, council-review block, COUNCIL_VERDICT line."
+                } else {
+                    "Council restarted while you were reviewing. Continue the review and record your verdict with record_review and the complete report your task describes."
+                }
+            } else if r.cloud {
                 "Council restarted while you were reviewing. Continue the review and end with `COUNCIL_VERDICT: PASS <full commit SHA>`, `COUNCIL_VERDICT: FAIL <full commit SHA>` or, when this environment can't run a required check, `COUNCIL_VERDICT: BLOCKED <full commit SHA>`."
             } else {
                 "Council restarted while you were reviewing. Continue the review and record your verdict with record_review."
@@ -2354,7 +2371,16 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
             release(st, &r.id, "", "remind");
             return;
         };
-        let text = if r.cloud {
+        let incomplete = review_rounds::reminder(st, r);
+        let text = if let Some(problems) = &incomplete {
+            problems.as_str()
+        } else if !review_rounds::is_legacy(&st.store, &r.id) {
+            if r.cloud {
+                "You haven't given a verdict yet. Finish the review and end your final message as your task describes: summary, council-review block with the complete report, and `COUNCIL_VERDICT: PASS|FAIL|BLOCKED <full commit SHA>` as the last line."
+            } else {
+                "You haven't recorded a verdict yet. Finish the review and call record_review with the worker id, the exact expected_sha you inspected, passed, a summary and the complete report your task describes."
+            }
+        } else if r.cloud {
             "You haven't given a verdict yet. Finish the review and end your final message with one line, exactly `COUNCIL_VERDICT: PASS <full commit SHA>`, `COUNCIL_VERDICT: FAIL <full commit SHA>` or, when this environment can't run a required check, `COUNCIL_VERDICT: BLOCKED <full commit SHA>`, naming the commit you inspected, with your summary above it."
         } else {
             "You haven't recorded a verdict yet. Call record_review now with the worker id, the exact expected_sha you inspected, passed true or false, and a summary of your checks and findings."
@@ -2443,15 +2469,13 @@ pub(crate) async fn start_reviewer(st: &Arc<AppState>, sink: &Sink, project: &cr
          The repository is at {repo}. Inspect exactly this commit read-only, for example `git -C {repo} diff {base}...{head}` and `git -C {repo} show {head}`. \
          Do not change files. To build or test it, call Council's `verify` tool with commit \"{head}\" (e.g. command \"cargo test --lib\"): \
          it runs in Council's own clean checkout of that commit. Shell commands that change files are refused in a review.\n\n\
-         The worker's task was:\n{task}\n\n\
-         When you are done, call record_review with id \"{id}\", expected_sha \"{head}\", passed true or false, and a summary of what you checked. \
          Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question. \
-         Never fail it only because a check couldn't run: run it through `verify` first, and if it still can't run, judge the work on what you could inspect and name the check you couldn't run in your summary. \
-         For a failure, state exactly what must change.",
-        number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task),
+         Never fail it only because a check couldn't run: run it through `verify` first, and if it still can't run, mark that item blocked.",
+        number = t.number, title = t.title, id = t.id,
     );
     // Local only for lack of usage: that is no reason to build here.
-    let task = if light { format!("{task}\n\n{NO_LOCAL_BUILDS}") } else { task };
+    let task = if light { format!("{task}\n\n{NO_LOCAL_BUILDS} So mark `proof` blocked.") } else { task };
+    let task = format!("{task}\n\n{}", review_rounds::open(st, t, head, review_rounds::Route::Local).await?);
     let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
     let mut facts = json!({"task_kind":"review","review_of":t.id});
     if let Some(risk) = risk {
@@ -2592,12 +2616,11 @@ async fn start_cloud_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head:
         "Independently review worker {number} \"{title}\" (id {id}) at commit {head} on branch {branch}, against base {base}.\n\n\
          Fetch it with `git fetch origin {branch} {base}` and inspect exactly commit {head}, for example `git diff origin/{base}...{head}` and `git show {head}`. \
          Build and run the relevant tests in your environment. Never push to {branch}.\n\n\
-         The worker's task was:\n{task}\n\n\
-         Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question. \
-         For a failure, state exactly what must change. End with `COUNCIL_VERDICT: PASS {head}` or `COUNCIL_VERDICT: FAIL {head}`, \
-         or with `COUNCIL_VERDICT: BLOCKED {head}` when you found nothing wrong but this environment can't run a check the repository requires.",
-        number = t.number, title = t.title, id = t.id, task = super::player_reports::without_report(&t.task),
+         Fail the review if the work is incomplete for the task, or if the worker stopped to ask a question.",
+        number = t.number, title = t.title, id = t.id,
     );
+    let route = review_rounds::route(true, account.kind.as_str());
+    let task = format!("{task}\n\n{}", review_rounds::open(st, t, head, route).await?);
     let risk = crate::orchestration::dispatch::facts(&st.store, &t.id).ok().and_then(|f| f.get("risk").cloned()).filter(|r| !r.is_null());
     let mut facts = json!({"task_kind":"review","review_of":t.id});
     if let Some(risk) = risk {
@@ -2823,10 +2846,12 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
     if verdicts(&items).iter().any(|v| v.by_thread == r.id && v.sha == sha) {
         return Ok(());
     }
-    // Each answer is handled once, whatever its outcome. A reviewer that was blocked may still give
-    // its verdict on the same commit later, so that is a step of its own.
-    let step = if outcome == Outcome::Blocked { "cloud-blocked" } else { "cloud-verdict" };
-    if !claim(st, &r.id, &sha, step, None)? {
+    // Each answer is handled once, whatever its outcome. An answer that didn't count can be followed
+    // by a better one on the same commit, so each message is a step of its own.
+    let step = format!("cloud-verdict:{}", last.id);
+    let earlier = if outcome == Outcome::Blocked { "cloud-blocked" } else { "cloud-verdict" };
+    let handled = review_rounds::is_legacy(&st.store, &r.id) && completed_at(st, &r.id, &sha, earlier).is_some();
+    if handled || !claim(st, &r.id, &sha, &step, None)? {
         return Ok(());
     }
     // A cloud reviewer was started for one exact commit, and can push: its verdict counts only for
@@ -2837,25 +2862,33 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
         history(st, &r.id)?.into_iter().find(|c| c.action == "review-head").map(|c| c.sha)
     };
     if started.as_deref() != Some(sha.as_str()) {
-        complete(st, &r.id, &sha, step);
+        complete(st, &r.id, &sha, &step);
         let why = "its verdict names another commit than the one it was started on";
         refused(st, r, target, why).await;
         anyhow::bail!("{why}");
     }
     let mut t = st.store.thread(target)?;
-    let summary: String = last.text.chars().take(4000).collect();
-    if outcome == Outcome::Blocked {
-        return blocked(st, r, &t, &sha, &last.text).await;
+    let mut given = Given::message(&last.text, outcome, &last.id);
+    if review_rounds::is_legacy(&st.store, &r.id) && given.report.is_none() {
+        given.summary = last.text.chars().take(4000).collect();
     }
     let by = format!("Thread {}: {}", r.number, r.title);
-    match crate::mcp::tools::record_verdict(st, r, &mut t, outcome == Outcome::Pass, &summary, &sha, &r.backend, &by).await {
+    match crate::mcp::tools::record_verdict(st, r, &mut t, &given, &sha, &r.backend, &by).await {
         Ok(_) => {
-            complete(st, &r.id, &sha, "cloud-verdict");
+            complete(st, &r.id, &sha, &step);
             // Autopilot's reviewers are finished by `reviewer_finished`; the coordinator's here.
             if r.created_by != ORIGIN {
                 let _ = super::mark_done_if(st, &st.sink(), r).await;
             }
             Ok(())
+        }
+        Err(e) if e.is::<Incomplete>() => {
+            complete(st, &r.id, &sha, &step);
+            // Autopilot's reviewers and web sessions are reminded by their own passes.
+            if r.created_by != ORIGIN && !super::claude_cloud::applies(r) {
+                complete_or_retire(st, r, target, &format!("{e}")).await?;
+            }
+            Err(e)
         }
         Err(e) => {
             // A network failure may pass later: retried on the next passes, a few times. Anything
@@ -2867,14 +2900,38 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
                 if claim(st, &r.id, &sha, &n, None)? {
                     complete(st, &r.id, &sha, &n);
                 }
-                release(st, &r.id, &sha, "cloud-verdict");
-            } else {
-                complete(st, &r.id, &sha, "cloud-verdict");
-                refused(st, r, target, &format!("{e:#}")).await;
+                release(st, &r.id, &sha, &step);
+                return Err(e.context(ReadLater));
             }
+            complete(st, &r.id, &sha, &step);
+            refused(st, r, target, &format!("{e:#}")).await;
             Err(e)
         }
     }
+}
+
+/// GitHub couldn't be reached for a verdict that is there: the reviewer has nothing to repeat.
+#[derive(Debug)]
+struct ReadLater;
+
+impl std::fmt::Display for ReadLater {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the verdict is read again on the next pass")
+    }
+}
+
+/// A Codex reviewer the coordinator started gave a report that doesn't count. Ask it once to
+/// complete it; after that the coordinator is told, and what it found stays for the next reviewer.
+async fn complete_or_retire(st: &Arc<AppState>, r: &Thread, target: &str, problems: &str) -> Result<()> {
+    let sink = st.sink();
+    if claim(st, &r.id, "", "remind", None)? {
+        send_step(st, &sink, &r.id, problems, || release(st, &r.id, "", "remind")).await?;
+        complete(st, &r.id, "", "remind");
+        return Ok(());
+    }
+    super::mark_done_if(st, &sink, r).await?;
+    refused(st, r, target, "its report stayed incomplete (review_reports shows it)").await;
+    Ok(())
 }
 
 /// Bring a Claude web reviewer's report into its thread. A web session reports no end of turn, so it
@@ -2929,7 +2986,8 @@ async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
         return Ok(());
     }
     if claim(st, &r.id, "", "remind", None)? {
-        let text = "You haven't given a verdict yet. Finish the review and push it as described in your task.";
+        let incomplete = review_rounds::reminder(st, r);
+        let text = incomplete.as_deref().unwrap_or("You haven't given a verdict yet. Finish the review and push it as described in your task.");
         send_step(st, sink, &r.id, text, || release(st, &r.id, "", "remind")).await?;
         complete(st, &r.id, "", "remind");
     } else if completed_at(st, &r.id, "", "remind").is_some() && claim(st, &r.id, "", "silent", None)? {
@@ -2942,7 +3000,8 @@ async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
             tell_unreviewed(st, sink, r, target);
             Box::pin(advance(st, sink, target)).await;
         } else {
-            refused(st, r, target, "it never gave a verdict").await;
+            let why = if review_rounds::reminder(st, r).is_some() { "its report stayed incomplete (review_reports shows it)" } else { "it never gave a verdict" };
+            refused(st, r, target, why).await;
         }
     }
     Ok(())
@@ -2958,19 +3017,20 @@ fn is_blocked(st: &AppState, target: &str, reviewer: &str) -> bool {
 
 /// A reviewer's environment couldn't run the required checks. That is no verdict on the commit: the
 /// worker gets no correction for it, and no further reviewer is started into the same environment.
-/// The worker's next pass tells the coordinator and the user (`decide`).
-async fn blocked(st: &Arc<AppState>, r: &Thread, t: &Thread, sha: &str, text: &str) -> Result<()> {
-    let why: String = text.lines().filter(|l| !l.contains(super::cloud::VERDICT_PREFIX)).collect::<Vec<_>>().join("\n").trim().chars().take(600).collect();
+/// The worker's next pass tells the coordinator and the user (`decide`). `report` is the saved
+/// report; a review from before reports has only its text.
+pub(crate) async fn blocked(st: &Arc<AppState>, r: &Thread, t: &Thread, sha: &str, report: Option<&str>, text: &str) -> Result<()> {
+    let own = || text.lines().filter(|l| !l.contains(super::cloud::VERDICT_PREFIX)).collect::<Vec<_>>().join("\n");
+    let why: String = report.and_then(|id| review_rounds::missing(st, &t.id, id)).unwrap_or_else(own).trim().chars().take(600).collect();
     let action = format!("{BLOCKED}{}", r.id);
     if claim(st, &t.id, sha, &action, Some(&why))? {
         complete(st, &t.id, sha, &action);
     }
-    complete(st, &r.id, sha, "cloud-blocked");
-    // Autopilot's reviewers are finished by `reviewer_finished`; the coordinator's here.
+    // Autopilot's reviewers are finished by `reviewer_finished`, and one on this computer is still
+    // in its turn. The coordinator's cloud reviewers are finished by `cloud_verdict`.
     if r.created_by != ORIGIN {
         let sink = st.sink();
-        let _ = super::mark_done(st, &sink, &r.id).await;
-        coordinator::note(st, &sink, &r.project_id, format!("[Council] The cloud review by thread {} of thread {} \"{}\" could not run the required checks in its environment, so {} is neither passed nor failed. Don't send the worker a correction for this. Tell the user what the environment is missing, and start another review once it is fixed. The reviewer said: {why}", r.number, t.number, t.title, &sha[..8])).await;
+        coordinator::note(st, &sink, &r.project_id, format!("[Council] The review by thread {} of thread {} \"{}\" could not run the required checks in its environment, so {} is neither passed nor failed. Don't send the worker a correction for this. Tell the user what the environment is missing, and start another review once it is fixed. The reviewer said: {why}", r.number, t.number, t.title, &sha[..8])).await;
     }
     Ok(())
 }

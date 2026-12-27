@@ -599,6 +599,14 @@ impl Service {
         Ok(rows)
     }
 
+    /// The finished runs one session started on a tree, oldest first.
+    pub fn runs_of(&self, thread: &str, tree: &str) -> Result<Vec<Record>> {
+        let db = self.db();
+        let mut q = db.prepare(&format!("SELECT {COLUMNS} FROM runs WHERE thread_id=?1 AND tree=?2 AND state NOT IN ('queued','running') ORDER BY queued_ms, rowid"))?;
+        let rows = q.query_map(params![thread, tree], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Totals for a project since `since_ms`: what ran, what was reused or joined, and the time saved.
     pub fn stats(&self, project: &str, since_ms: i64) -> Result<serde_json::Value> {
         let db = self.db();

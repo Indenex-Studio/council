@@ -194,6 +194,8 @@ elif a[0]=='api':
             print((root/'report').read_text())
             sys.exit(0)
     if a[1].endswith('/branches/main'): print(git('-C',str(root/'repo'),'rev-parse','HEAD'))
+    # A commit's git tree, made up from its own id.
+    elif '/git/commits/' in a[1]: print(a[1].split('/')[-1][::-1])
     # The files a branch changed, one per line in "files".
     elif '/compare/' in a[1] and a[-1].startswith('.files[]'):
         print((root/'files').read_text() if (root/'files').exists() else '')

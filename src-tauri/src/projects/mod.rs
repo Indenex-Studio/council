@@ -44,6 +44,7 @@ pub(crate) mod web_watch;
 pub(crate) mod lifecycle;
 mod review;
 pub(crate) mod review_gate;
+pub(crate) mod review_rounds;
 use review::GITHUB_REVIEW;
 #[cfg(test)]
 mod review_tests;
@@ -384,7 +385,7 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
             "  Run only read-only checks against the reviewed snapshot. If required evidence is unavailable, report the gap and leave the review pending. A check that couldn't run is never by itself a reason to fail a review.\n",
             "  To build or test the reviewed commit, call Council's `verify` tool with its full SHA as commit: it runs in Council's own clean checkout and reuses a passing result for exactly that tree.\n",
             "  Recheck both refs immediately before your verdict. If either moved, review again.\n",
-            "  For a completed review, call `record_review` once with the target worker id, the reviewed head's full lowercase 40-character SHA as expected_sha, passed true/false and a short summary. For a failure, state exactly what must change.\n",
+            "  For a completed review, call `record_review` once with the target worker id, the reviewed head's full lowercase 40-character SHA as expected_sha, passed true/false a summary and the report. The end of your task holds the checklist and the form of the report. If it holds none, call `review_checklist` with the worker's id and the pinned head before you start, and follow what it says.\n",
         ));
         return s;
     }
@@ -2089,6 +2090,7 @@ mod tests {
     mod merge_keeper_tests;
     mod publication_tests;
     mod review_routing_tests;
+    mod review_rounds_tests;
     mod cloud_autopilot_tests;
     mod web_watch_tests;
     mod cloud_launch_tests;
@@ -3700,18 +3702,18 @@ done
             let pushed = "b".repeat(40);
             std::fs::write(&head, &pushed).unwrap();
             let mut args = json!({"id":t.id, "summary":"reviewed", "passed":true, "commit":pushed});
-            assert!(call(&st, &reviewer, "record_review", &args).await.unwrap_err().to_string().contains("expected_sha"));
+            assert!(review_rounds::fixture::record(&st, &reviewer, &args).await.unwrap_err().to_string().contains("expected_sha"));
             args["expected_sha"] = json!(inspected);
             for passed in [false, true] {
                 args["passed"] = json!(passed);
-                assert!(call(&st, &reviewer, "record_review", &args).await.unwrap_err().to_string().contains("branch moved"));
+                assert!(review_rounds::fixture::record(&st, &reviewer, &args).await.unwrap_err().to_string().contains("branch moved"));
             }
             assert!(!st.store.items(&t.id, None).unwrap().iter().any(|i| i.kind == "review"));
             st.store.add_item(&t.id, "review", "Reviewer", "legacy", Some(&json!({"passed":true,"commit":pushed,"branch":t.branch})), None, None).unwrap();
             assert!(review_gate(&st, &t).await.is_err());
             args["expected_sha"] = json!(pushed);
             args["commit"] = json!(inspected);
-            call(&st, &reviewer, "record_review", &args).await.unwrap();
+            review_rounds::fixture::record(&st, &reviewer, &args).await.unwrap();
             let review = review_gate(&st, &t).await.unwrap().review;
             let data = review.data.unwrap();
             assert_eq!(data["commit"], pushed);

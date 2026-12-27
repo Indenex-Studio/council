@@ -9,7 +9,12 @@ async fn rpc(st: &Arc<AppState>, token: &str, method: &str, params: Value) -> Va
     mcp::handle_line(st, &request.to_string()).await
 }
 
-async fn call(st: &Arc<AppState>, token: &str, name: &str, args: Value, error: bool) -> String {
+async fn call(st: &Arc<AppState>, token: &str, name: &str, mut args: Value, error: bool) -> String {
+    // A pass hands in a complete report, if the commit is one it can be made for.
+    if let (true, None, Some(g), Some(sha)) = (name == "record_review" && !error, args.get("report"), st.grants.get(token), args["expected_sha"].as_str()) {
+        let round = review_rounds::fixture::round(st, &g.thread_id, args["id"].as_str().unwrap(), sha).await.unwrap();
+        args["report"] = review_rounds::fixture::report(&round.spec, "PASS", "tested");
+    }
     let response = rpc(st, token, "tools/call", json!({"name":name,"arguments":args})).await;
     assert_eq!(response["result"]["isError"], error, "{response}");
     response["result"]["content"][0]["text"].as_str().unwrap().into()
@@ -406,7 +411,7 @@ async fn persisted_owner_visual_signoff_gates_publication() {
     };
     let record = || async {
         let sha = current_head(&st, &t).await.unwrap();
-        mcp::tools::call(&st, &reviewer, "record_review", &passing_review(&t, &sha)).await.unwrap();
+        crate::projects::review_rounds::fixture::record(&st, &reviewer, &passing_review(&t, &sha)).await.unwrap();
     };
     let args = json!({"question":"Approve this final?", "images":["preview"]});
     let answer = |choice: &'static str, move_before_answer: bool| {
