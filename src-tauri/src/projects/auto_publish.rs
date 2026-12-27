@@ -264,11 +264,27 @@ fn report_older(st: &AppState, sink: &Sink, t: &Thread, sha: &str) -> Result<()>
     autopilot::report_once(st, sink, t, sha, "unpublished", &text).map(|_| ())
 }
 
-/// Keep the pull request that Council opened without learning of it.
-fn adopt(st: &AppState, t: &Thread, url: &str) -> Result<()> {
+/// Keep `found` as this worker's pull request if Council opened it without learning of it: GitHub's
+/// answer got lost, or a hold or a message came in between. There was none before Council tried to
+/// open one, and it is still at a commit that Council tried that for.
+fn adopt(st: &AppState, t: &mut Thread, destination: &Destination, found: &github::publication::Found) -> Result<bool> {
+    if found.state != "open" || autopilot::completed_at(st, &t.id, &found.head, TRIED).is_none() {
+        return Ok(false);
+    }
+    let url = destination.draft_url(&found.url)?;
     let n = st.store.conn().execute("UPDATE threads SET pr_url=?2 WHERE id=?1 AND pr_url IS NULL", params![t.id, url])?;
     anyhow::ensure!(n == 1, "Another pull request was recorded meanwhile");
-    Ok(())
+    t.pr_url = Some(url);
+    Ok(true)
+}
+
+/// For `open_pr`: see [`adopt`]. Asks GitHub only if Council ever tried to open one itself.
+pub(crate) async fn find_lost(st: &AppState, t: &mut Thread, destination: &Destination) -> Result<Option<String>> {
+    if t.pr_url.is_some() || !autopilot::history(st, &t.id)?.iter().any(|c| c.action == TRIED) {
+        return Ok(None);
+    }
+    let Some(found) = github::publication::latest_pr(st, destination, t.branch.as_deref().unwrap_or_default()).await? else { return Ok(None) };
+    Ok(if adopt(st, t, destination, &found)? { t.pr_url.clone() } else { None })
 }
 
 /// Open the worker's pull request at the reviewed commit, or bring its open one up to it.
@@ -284,54 +300,54 @@ async fn publish(st: &Arc<AppState>, sink: &Sink, t: &Thread, sha: &str) -> Resu
         return if t.status != "done" && autopilot::drives(st, &t) { Ok(()) } else { Err(e) };
     }
     clear_sweep::checkout_at(&t, sha)?;
-    if let Some(next) = super::web_watch::successor(&st.store, &t)?.filter(|_| t.pr_url.is_none()) {
-        let text = format!(
-            "Thread {} \"{}\" passed review at {}, but thread {} \"{}\" replaces or continues it, so Council doesn't open a pull request for it by itself. Decide that yourself, without asking the user: call open_pr if this work should still go in on its own, or hold_pr if the newer thread covers it.",
-            t.number, t.title, &sha[..8.min(sha.len())], next.number, next.title,
-        );
-        return autopilot::report_once(st, sink, &t, sha, "replaced", &text).map(|_| ());
-    }
     let mut approved = super::review_gate(st, &t).await?;
     approved.unattended = true;
     let destination = Destination::for_worker(st, &t, &approved.repo).await?;
     if let Some(old) = destination.former() {
         bail!("GitHub now redirects {old} to {}, which the user confirms once through open_pr", destination.canonical());
     }
-    let settled = || autopilot::record(st, &t.id, sha, "published");
+    let id = t.id.clone();
+    let settled = || autopilot::record(st, &id, sha, "published");
+    if t.pr_url.is_none() {
+        // One that Council didn't open, or doesn't know of any more.
+        if let Some(found) = github::publication::latest_pr(st, &destination, t.branch.as_deref().unwrap_or_default()).await? {
+            if !adopt(st, &mut t, &destination, &found)? {
+                settled();
+                let text = format!(
+                    "Thread {} \"{}\" passed review at {}, but its branch already has a pull request that Council didn't open: {} ({}). Council opens no second one. Check whether that one covers the work.",
+                    t.number, t.title, &sha[..8.min(sha.len())], found.url, found.state,
+                );
+                return autopilot::report_once(st, sink, &t, sha, "other-pr", &text).map(|_| ());
+            }
+            let text = format!("[Council] Thread {} \"{}\": Council opened {} for the reviewed commit {}.", t.number, t.title, found.url, &found.head[..8.min(found.head.len())]);
+            super::coordinator::note(st, sink, &t.project_id, text).await;
+        }
+    }
     let existing = match t.pr_url.as_deref() {
         Some(saved) => {
             let url = destination.draft_url(saved)?;
             let pr = clearance::look(st, destination.canonical(), &url).await?;
-            // Closed, merged, or held by somebody on GitHub: theirs to decide.
+            // Closed, merged, or held by somebody on GitHub: theirs to decide. At this commit
+            // already: `clear_sweep` marks it ready and clears it.
             if !pr.open || pr.head == sha || pr.held || (pr.draft && clearance::put_back_to_draft(st, destination.canonical(), &url).await?) {
                 settled();
                 return Ok(());
             }
             Some(url)
         }
-        None => {
-            // One that Council didn't open, or doesn't know of any more.
-            if let Some(github::publication::Found { url, state, head }) = github::publication::latest_pr(st, &destination, t.branch.as_deref().unwrap_or_default()).await? {
-                settled();
-                // There was none before Council's last try, whose answer from GitHub got lost.
-                if state == "open" && head == sha && autopilot::completed_at(st, &t.id, sha, TRIED).is_some() {
-                    adopt(st, &t, &destination.draft_url(&url)?)?;
-                    let text = format!("[Council] Thread {} \"{}\": Council opened {url} for the reviewed commit {}.", t.number, t.title, &sha[..8.min(sha.len())]);
-                    super::coordinator::note(st, sink, &t.project_id, text).await;
-                    // `clear_sweep` marks it ready and clears it.
-                    return Ok(());
-                }
-                let text = format!(
-                    "Thread {} \"{}\" passed review at {}, but its branch already has a pull request that Council didn't open: {url} ({state}). Council opens no second one. Check whether that one covers the work.",
-                    t.number, t.title, &sha[..8.min(sha.len())],
-                );
-                autopilot::report_once(st, sink, &t, sha, "other-pr", &text)?;
-                return Ok(());
-            }
-            autopilot::record(st, &t.id, sha, TRIED);
-            None
-        }
+        None => None,
     };
+    if let Some(next) = super::web_watch::successor(&st.store, &t)? {
+        let what = existing.as_deref().map_or("open a pull request for it".to_string(), |url| format!("bring {url} up to it"));
+        let text = format!(
+            "Thread {} \"{}\" passed review at {}, but thread {} \"{}\" replaces or continues it, so Council doesn't {what} by itself. Decide that yourself, without asking the user: call open_pr if this work should still go in on its own, or hold_pr if the newer thread covers it.",
+            t.number, t.title, &sha[..8.min(sha.len())], next.number, next.title,
+        );
+        return autopilot::report_once(st, sink, &t, sha, "replaced", &text).map(|_| ());
+    }
+    if existing.is_none() {
+        autopilot::record(st, &t.id, sha, TRIED);
+    }
     let done = publication::publish_reviewed(st, sink, &t, &approved, &destination, "", false, existing.as_deref()).await?;
     settled();
     let what = if existing.is_some() { "updated" } else { "opened" };

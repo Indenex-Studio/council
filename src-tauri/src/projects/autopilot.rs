@@ -165,6 +165,11 @@ fn complete(st: &AppState, thread: &str, sha: &str, action: &str) {
     );
 }
 
+/// Council took its own label off this commit again.
+pub(super) fn unsettle(st: &AppState, thread: &str, sha: &str) {
+    release(st, thread, sha, "clear");
+}
+
 /// This commit was cleared.
 pub(super) fn settle(st: &AppState, thread: &str, sha: &str) {
     let _ = claim(st, thread, sha, "clear", None);
@@ -1365,7 +1370,7 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
             }
             match reviewer_accounts(st, &project, t, count, &used) {
                 Ok(a) => (a, false),
-                Err(e) => return escalate(st, sink, t, head, &format!("{e:#}")).await,
+                Err(e) => return no_reviewer(st, sink, t, head, &format!("{e:#}"), asked).await,
             }
         }
     };
@@ -1415,11 +1420,20 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
             }
             Err(e) => {
                 release(st, &t.id, head, &action);
-                return escalate(st, sink, t, head, &format!("Council could not start a reviewer: {e:#}")).await;
+                return no_reviewer(st, sink, t, head, &format!("Council could not start a reviewer: {e:#}"), asked).await;
             }
         }
     }
     Ok(())
+}
+
+/// No reviewer could be started. An `asked` one replaces a lost review, which this commit may have
+/// had after an earlier `escalate` step: that one says nothing about this failure.
+async fn no_reviewer(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, reason: &str, asked: bool) -> Result<()> {
+    if asked {
+        release(st, &t.id, head, "escalate");
+    }
+    escalate(st, sink, t, head, reason).await
 }
 
 /// The step on the reviewed worker that says Council stopped waiting for this lost reviewer.
@@ -1519,11 +1533,23 @@ fn report_unreviewed(st: &AppState, sink: &Sink, r: &Thread, target: &str) -> Re
     if !unattended(st, &t) || over(st, &t, &started.sha)? {
         return Ok(());
     }
+    say_unreviewed(st, sink, r, &t, &started.sha)
+}
+
+fn say_unreviewed(st: &AppState, sink: &Sink, r: &Thread, t: &Thread, sha: &str) -> Result<()> {
     let text = format!(
-        "The replacement review of thread {} \"{}\" at {} by thread {} ended without a verdict too, so that commit is still unreviewed. Start another review of it with spawn_worker and review_of. Don't ask the user to approve or label unreviewed work.",
-        t.number, t.title, &started.sha[..8.min(started.sha.len())], r.number,
+        "The review of thread {} \"{}\" at {} by thread {} ended without a verdict, and Council already replaced a review of that commit once, so it is still unreviewed. Start another review of it with spawn_worker and review_of. Don't ask the user to approve or label unreviewed work.",
+        t.number, t.title, &sha[..8.min(sha.len())], r.number,
     );
-    report_once(st, sink, &t, &started.sha, &format!("unreviewed:{}", r.id), &text).map(|_| ())
+    report_once(st, sink, t, sha, &format!("unreviewed:{}", r.id), &text).map(|_| ())
+}
+
+/// Whether this review may still give a verdict.
+fn under_way(r: &Thread, now: i64) -> bool {
+    if codex_cloud(r) {
+        return r.status != "done" && !outcome_unknown(r) && !ended(r, now);
+    }
+    r.status == "queued" || super::status::RUNNING.contains(&r.status.as_str()) || r.cloud && r.status == "cloud_pending"
 }
 
 /// The replacement was lost as well (see [`given_up`]). For other workers `escalate_lost_reviews`
@@ -1559,19 +1585,34 @@ async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Re
         return Ok(());
     }
     // The coordinator may have started another one itself.
-    if asked_reviews(st, &t, &head)?.iter().any(|o| o.id != r.id && o.status != "done" && !outcome_unknown(o) && !ended(o, now)) {
+    if asked_reviews(st, &t, &head)?.iter().any(|o| o.id != r.id && under_way(o, now)) {
         return Ok(());
     }
-    let done = history(st, &t.id)?;
-    // Council said that it can't start one, or that this commit needs a decision. Not over and over.
-    let reviewed = done.iter().any(|c| c.sha == head && (c.action.starts_with("review:") || c.action == "escalate"))
-        || verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.sha == head) || is_blocked(st, &t.id, &r.id);
-    let given_up_on = done.iter().any(|c| c.sha == head && c.action == lost_step(&r.id));
-    if reviewed || over(st, &t, &head)? || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
+    let done: Vec<_> = history(st, &t.id)?.into_iter().filter(|c| c.sha == head).collect();
+    let gave_up = done.iter().find(|c| c.action == lost_step(&r.id)).map(|c| c.created_at);
+    // Council then said that it can't start another one. Not over and over.
+    let refused = gave_up.is_some_and(|at| done.iter().any(|c| c.action == "escalate" && c.created_at >= at));
+    if refused || verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.sha == head) || is_blocked(st, &t.id, &r.id)
+        || over(st, &t, &head)? || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
         || super::current_head(st, &t).await? != head
-        // An earlier pass may have ended between giving up and starting the next review.
-        || !(given_up_on || replace_lost(st, sink, &t, &head, r, pinned.created_at).await?)
     {
+        return Ok(());
+    }
+    // Council's own reviews of this commit: the replacement, or one from before the coordinator's.
+    let own: Vec<_> = done.iter().filter(|c| c.action.starts_with("review:")).collect();
+    if !own.is_empty() || gave_up.is_none() && lost_at(st, &t.id, &head)? {
+        let live = own.iter().any(|c| match c.detail.as_deref().and_then(|id| st.store.thread(id).ok()) {
+            Some(o) => under_way(&o, now),
+            None => c.live(now),
+        });
+        // What became of a replacement is told about on its own (`report_unreviewed`).
+        if gave_up.is_none() && !live && (over_now || lost_review(r, pinned.created_at, now)) {
+            say_unreviewed(st, sink, r, &t, &head)?;
+        }
+        return Ok(());
+    }
+    // An earlier pass may have ended between giving up and starting the next review.
+    if gave_up.is_none() && !replace_lost(st, sink, &t, &head, r, pinned.created_at).await? {
         return Ok(());
     }
     start_reviews(st, sink, &t, &head, 1, 0, true).await

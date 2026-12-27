@@ -571,6 +571,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 if cloud && backend == "claude" && args.get("start_from_branch").is_some() {
                     bail!("Claude cloud starts only from the configured base");
                 }
+                if let Some(why) = &hold { options["hold_pr"] = json!(why); }
                 let started = projects::start_configured(
                     st.clone(),
                     sink.clone(),
@@ -578,13 +579,6 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                     options,
                 )
                 .await;
-                // Also for one that stays behind although its launch failed: it may have gone out.
-                if let (Some(why), Err(_)) = (&hold, &started) {
-                    let title = args["title"].as_str().unwrap_or_default();
-                    for left in st.store.threads(Some(&g.project_id))?.iter().filter(|t| t.title == title && !before.contains(&t.id)) {
-                        projects::auto_publish::set_aside(st, &left.id, why)?;
-                    }
-                }
                 let t = started
                 // A failed launch only concerns this one worker: say so, so the coordinator
                 // keeps starting the rest instead of stopping the whole rollout.
@@ -598,9 +592,6 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                         .unwrap_or(true);
                     spawn_failed(e, left_behind)
                 })?;
-                if let Some(why) = &hold {
-                    projects::auto_publish::set_aside(st, &t.id, why)?;
-                }
                 // A cloud reviewer counts only for the head it was started on (projects::autopilot).
                 if let (true, Some(head)) = (t.cloud, &review_head) {
                     projects::autopilot::pin_review_head(st, &t.id, head);
@@ -1033,6 +1024,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let sha = &approved.commit;
             // Pin the repository before asking, show it, and publish only to that identity.
             let destination = crate::github::publication::Destination::for_worker(st, &t, &approved.repo).await?;
+            projects::auto_publish::find_lost(st, &mut t, &destination).await?;
             let repo = destination.describe();
             let branch = t.branch.as_deref().context("Missing branch")?;
             let base = t.base.as_deref().context("Missing base")?;

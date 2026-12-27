@@ -2192,3 +2192,94 @@ async fn a_message_during_publishing_keeps_the_label_off() {
     assert!(!cleared(root) && creates(root) == 1);
     assert_eq!(st.store.items(&t.id, None).unwrap().iter().rev().find(|i| i.kind == "review").unwrap().status.as_deref(), Some("passed"));
 }
+
+/// A gh that waits after it has opened the pull request, so that a message can come in there.
+fn slow_create(st: &Arc<AppState>, root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let real = st.settings().gh_path.clone();
+    let wrap = root.join("gh-slow");
+    fs::write(&wrap, format!("#!/bin/sh\ncase \"$1 $2\" in 'pr create') \"{real}\" \"$@\"; r=$?; touch {0}/creating; sleep 1; exit $r;; esac\nexec \"{real}\" \"$@\"\n", root.display())).unwrap();
+    fs::set_permissions(&wrap, fs::Permissions::from_mode(0o755)).unwrap();
+    st.settings.write().unwrap().gh_path = wrap.display().to_string();
+}
+
+/// The same message, and the worker's next commit passes: Council still knows its own pull request,
+/// and brings it up to that commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_from_an_interrupted_opening_is_kept() {
+    for by_coordinator in [false, true] {
+        let (d, st, sink, t, first) = unpublished(false).await;
+        let root = d.path();
+        slow_create(&st, root);
+        let write = async {
+            while !root.join("creating").exists() { tokio::time::sleep(Duration::from_millis(10)).await }
+            st.store.add_item(&t.id, "user", "You", "Fix the jump first", None, None, None).unwrap();
+        };
+        tokio::join!(sweep(&st, &sink), write);
+        assert!(st.store.thread(&t.id).unwrap().pr_url.is_none() && creates(root) == 1);
+        let second = reviewed_commit(&d, &st, &t);
+        fs::write(root.join("head"), &first).unwrap();
+        if by_coordinator {
+            let _ = as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await;
+        } else {
+            sweep(&st, &sink).await;
+        }
+        let items = st.store.items(&t.id, None).unwrap();
+        assert_eq!(st.store.thread(&t.id).unwrap().pr_url.as_deref(), Some(URL), "{items:?}");
+        // The stand-in's head doesn't follow the push.
+        let origin = st.paths.runtime.join("test-origin.git");
+        assert_eq!(git::git(&origin, &["rev-parse", "codex/task"]).unwrap().trim(), second);
+        assert!(creates(root) == 1 && !items.iter().any(|i| i.text.contains("that Council didn't open")));
+    }
+}
+
+/// Newer work replaces a worker whose pull request is open: Council neither updates nor clears it by
+/// itself. The coordinator still can.
+#[tokio::test]
+async fn an_open_pull_request_of_replaced_work_is_left_to_the_coordinator() {
+    let (d, st, sink, t, first) = unpublished(false).await;
+    let root = d.path();
+    sweep(&st, &sink).await;
+    st.store.create_thread(&t.project_id, &format!("Work again (replaces T{})", t.number), "task", "codex", "a", None, "edit_in_worktree", "user").unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    let second = reviewed_commit(&d, &st, &t);
+    fs::write(root.join("head"), &first).unwrap();
+    for _ in 0..2 { sweep(&st, &sink).await; }
+    let origin = st.paths.runtime.join("test-origin.git");
+    assert_eq!(git::git(&origin, &["rev-parse", "codex/task"]).unwrap().trim(), first);
+    let told = |text: &str| st.store.items(&t.id, None).unwrap().iter().filter(|i| i.text.contains(text)).count();
+    assert_eq!(told("doesn't bring"), 1, "{:?}", st.store.items(&t.id, None).unwrap());
+    // Somebody pushed it: it still isn't cleared by itself.
+    fs::write(root.join("head"), &second).unwrap();
+    let _ = fs::remove_file(root.join("labels"));
+    git::git(&root.join("worker"), &["push", "-q", origin.to_str().unwrap(), "HEAD:codex/task"]).unwrap();
+    st.claude_polls.lock().unwrap().clear();
+    clear_sweep::run(&st, &sink).await;
+    assert!(publication::clear_reviewed(&st, &sink, &t).await.unwrap().contains("replaces or continues"));
+    assert!(!cleared(root));
+    as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await.unwrap();
+    assert!(cleared(root), "{:?}", st.store.items(&t.id, None).unwrap());
+}
+
+/// GitHub fails while a cleared pull request is confirmed once more. Council takes the label off
+/// itself then, which is nobody's hold: the next try puts it back.
+#[tokio::test]
+async fn a_failed_recheck_is_nobodys_hold() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut taken_off = 0;
+    for n in 1..8 {
+        let (d, st, sink, t, _) = unpublished(false).await;
+        let root = d.path();
+        sweep(&st, &sink).await;
+        let real = st.settings().gh_path.clone();
+        let wrap = root.join("gh-nth");
+        fs::write(&wrap, format!("#!/bin/sh\nif [ \"$1 $2\" = 'pr view' ]; then echo x >> {0}/seen; [ $(wc -l < {0}/seen) = {n} ] && {{ echo 'error connecting to api.github.com' >&2; exit 1; }}; fi\nexec \"{real}\" \"$@\"\n", root.display())).unwrap();
+        fs::set_permissions(&wrap, fs::Permissions::from_mode(0o755)).unwrap();
+        st.settings.write().unwrap().gh_path = wrap.display().to_string();
+        let _ = as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await;
+        taken_off += usize::from(!cleared(root));
+        let again = as_coordinator(&st, &t, "open_pr", json!({"id":t.id})).await;
+        assert!(cleared(root), "{n}: {again:?}");
+    }
+    assert!(taken_off > 0, "no case took the label off");
+}

@@ -271,7 +271,8 @@ pub async fn open_pr(
             destination.canonical()
         );
     }
-    Ok(publish_reviewed(st, sink, &t, &approved, &destination, title, closes, None).await?.url)
+    let found = super::auto_publish::find_lost(st, &mut t, &destination).await?;
+    Ok(publish_reviewed(st, sink, &t, &approved, &destination, title, closes, found.as_deref()).await?.url)
 }
 
 #[derive(Debug)]
@@ -320,7 +321,14 @@ async fn clear(st: &AppState, sink: &Sink, t: &Thread, repo: &str, url: &str, sh
                 super::autopilot::settle(st, &t.id, sha);
                 format!("Added `cleared` to {url} for the reviewed commit {sha}, so GitHub can merge it once its checks pass.")
             }
-            Err(e) => format!("Couldn't clear {url} for merging: {e:#}. Once that is solved, call open_pr again."),
+            Err(e) => {
+                let why = format!("{e:#}");
+                // Council took it off itself, so it may go back on.
+                if !why.contains(github::clearance::TAKEN_OFF) {
+                    super::autopilot::unsettle(st, &t.id, sha);
+                }
+                format!("Couldn't clear {url} for merging: {why}. Once that is solved, call open_pr again.")
+            }
         }
     };
     note(st, sink, &t.id, &text);
@@ -355,6 +363,9 @@ pub(super) async fn clear_reviewed(st: &AppState, sink: &Sink, t: &Thread) -> Re
     // Council marks what it publishes ready, so somebody put this one back to hold it.
     if pr.draft {
         return Ok(format!("{url} was put back to draft, so Council left it alone: call open_pr when it may merge."));
+    }
+    if let Some(next) = super::web_watch::successor(&st.store, &t)?.filter(|_| !pr.labelled) {
+        return Ok(format!("Thread {} \"{}\" replaces or continues this work, so Council didn't clear {url}. Call open_pr if it should still merge on its own.", next.number, next.title));
     }
     github::verify_pr(st, destination.canonical(), t.branch.as_deref().unwrap_or_default(), t.base.as_deref().unwrap_or_default(), &url, &approved.commit).await?;
     let check = || super::auto_publish::not_held(st, &t.id).and_then(|_| approved.check(st, &t, None).map(|_| ()));

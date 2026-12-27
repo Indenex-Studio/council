@@ -7,7 +7,7 @@
 //! they pass, the next look clears the pull request.
 //!
 //! A commit is settled once. If somebody takes the label off again, it stays off.
-use super::{auto_publish, autopilot, coordinator, git, instructions, note, publication, status, AppState, Sink};
+use super::{auto_publish, autopilot, coordinator, git, instructions, note, publication, status, web_watch, AppState, Sink};
 use crate::github::{self, clearance, publication::Destination};
 use crate::store::{now_ms, Item, Thread};
 use anyhow::{ensure, Context, Result};
@@ -156,6 +156,14 @@ async fn look(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Result<bool> {
     // Handoffs don't review an unchanged commit again, so this is told about for their workers too.
     if let Err(e) = asked_for_more(st, &t) {
         return if pr.labelled { Ok(false) } else { lacks("not-cleared:asked", e) };
+    }
+    if let Some(next) = web_watch::successor(&st.store, &t)?.filter(|_| !pr.labelled) {
+        let text = format!(
+            "Pull request {url} of thread {} \"{}\" passed review at {head}, but thread {} \"{}\" replaces or continues it, so Council doesn't clear it for merging by itself. Decide that yourself, without asking the user: call open_pr if it should still merge on its own, or hold_pr if the newer thread covers it.",
+            t.number, t.title, next.number, next.title,
+        );
+        autopilot::report_once(st, sink, &t, head, "replaced", &text)?;
+        return Ok(false);
     }
     let check = || {
         // Turned down meanwhile. If somebody else cleared it meanwhile, the label is right.

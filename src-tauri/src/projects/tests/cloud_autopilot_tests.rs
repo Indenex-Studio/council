@@ -1368,7 +1368,7 @@ async fn a_web_session_at_work_is_not_cleared() {
 /// or ends without its verdict line: Council starts one other, and says when that one is no use either.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_asked_review_of_a_finished_worker_is_replaced_once() {
-    for case in ["lost", "no verdict", "not needed", "long ago", "another one runs"] {
+    for case in ["lost", "no verdict", "stopped before", "stopped before, idle", "replaced before", "not needed", "long ago", "another one runs"] {
         let l = lost_review(false).await;
         let root = l.d.path();
         fs::create_dir(root.join("branches")).unwrap();
@@ -1378,11 +1378,15 @@ async fn an_asked_review_of_a_finished_worker_is_replaced_once() {
         let run = |sql: &str, id: &str| { l.st.store.conn().execute(sql, [id]).unwrap(); };
         run("DELETE FROM autopilot_actions WHERE thread_id=?1", &l.t.id);
         run("UPDATE threads SET created_by='cloud-review' WHERE id=?1", &l.id);
-        run("UPDATE threads SET status='done' WHERE id=?1", &l.t.id);
+        if case != "stopped before, idle" { run("UPDATE threads SET status='done' WHERE id=?1", &l.t.id); }
         crate::orchestration::dispatch::attach(&l.st.store, &l.reviewer(), &json!({"review_of": l.t.id})).ok();
         autopilot::pin_review_head(&l.st, &l.id, &l.head);
         l.quiet(if case == "long ago" { 3 * 24 * 60 } else { 50 });
-        if case != "lost" {
+        let earlier = |action: &str| l.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,?3,'Council could not start a reviewer',1,1)", rusqlite::params![l.t.id, l.head, action]).unwrap();
+        // From before the coordinator sent the commit to review itself.
+        if case.starts_with("stopped before") { earlier("escalate"); }
+        if case == "replaced before" { earlier("lost:gone"); }
+        if case != "lost" && !case.starts_with("stopped before") {
             run("UPDATE threads SET status='stopped', updated_at=1, cloud_monitor=json_set(cloud_monitor,'$.state','completed') WHERE id=?1", &l.id);
         }
         match case {
@@ -1399,14 +1403,16 @@ async fn an_asked_review_of_a_finished_worker_is_replaced_once() {
             autopilot::reconcile(&l.st, &l.sink).await;
         }
         let new: Vec<_> = reviewers(&l.st, &l.t).into_iter().filter(|r| r.id != l.id && r.created_by == "autopilot").collect();
-        assert_eq!(new.len(), usize::from(matches!(case, "lost" | "no verdict")), "{case}: {:?}", l.st.store.items(&l.t.id, None).unwrap());
+        assert_eq!(new.len(), usize::from(matches!(case, "lost" | "no verdict" | "stopped before" | "stopped before, idle")), "{case}: {:?}", l.st.store.items(&l.t.id, None).unwrap());
+        let unreviewed = || l.st.store.items(&l.t.id, None).unwrap().iter().filter(|i| i.text.contains("already replaced a review of that commit once")).count();
+        assert_eq!(unreviewed(), usize::from(case == "replaced before"), "{case}");
         let Some(new) = new.first() else { continue };
         launch_settled(&l.st, new).await;
         // It isn't put away because its worker is done.
         l.st.claude_polls.lock().unwrap().clear();
         autopilot::reconcile(&l.st, &l.sink).await;
         assert_eq!(l.st.store.thread(&new.id).unwrap().status, "cloud_pending", "{case}");
-        if case == "lost" {
+        if case != "no verdict" {
             let sha = "3".repeat(40);
             fs::write(root.join("messages").join(&sha), format!("Review\n\n{}\nCOUNCIL_VERDICT: PASS {}", claude_cloud::done_line(new, 0), l.head)).unwrap();
             fs::write(root.join("branches").join(new.branch.as_deref().unwrap().replace('/', "+")), sha).unwrap();
@@ -1420,9 +1426,35 @@ async fn an_asked_review_of_a_finished_worker_is_replaced_once() {
                 l.st.claude_polls.lock().unwrap().clear();
                 autopilot::reconcile(&l.st, &l.sink).await;
             }
-            let told = l.st.store.items(&l.t.id, None).unwrap().iter().filter(|i| i.text.contains("ended without a verdict too")).count();
-            assert_eq!(told, 1, "{:?}", l.st.store.items(&l.t.id, None).unwrap());
+            assert_eq!(unreviewed(), 1, "{:?}", l.st.store.items(&l.t.id, None).unwrap());
         }
         assert_eq!(reviewers(&l.st, &l.t).into_iter().filter(|r| r.created_by == "autopilot").count(), 1);
     }
+}
+
+/// No other review can be started, on a commit where Council had stopped once before: that is said
+/// again, once, and it isn't tried over and over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_that_cannot_start_is_told_about_once() {
+    let l = lost_review(false).await;
+    let root = l.d.path();
+    fs::create_dir(root.join("branches")).unwrap();
+    fs::create_dir(root.join("messages")).unwrap();
+    fs::write(root.join("branches/codex+work"), &l.head).unwrap();
+    l.st.settings.write().unwrap().claude_path = root.join("fake").display().to_string();
+    fs::write(root.join("refuse-launch"), "").unwrap();
+    let run = |sql: &str, id: &str| { l.st.store.conn().execute(sql, [id]).unwrap(); };
+    run("DELETE FROM autopilot_actions WHERE thread_id=?1", &l.t.id);
+    run("UPDATE threads SET created_by='cloud-review' WHERE id=?1", &l.id);
+    run("UPDATE threads SET status='done' WHERE id=?1", &l.t.id);
+    crate::orchestration::dispatch::attach(&l.st.store, &l.reviewer(), &json!({"review_of": l.t.id})).ok();
+    autopilot::pin_review_head(&l.st, &l.id, &l.head);
+    l.quiet(50);
+    l.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,detail,created_at,completed) VALUES(?1,?2,'escalate','an old reason',1,1)", rusqlite::params![l.t.id, l.head]).unwrap();
+    for _ in 0..4 {
+        l.st.claude_polls.lock().unwrap().clear();
+        autopilot::reconcile(&l.st, &l.sink).await;
+    }
+    let items = l.st.store.items(&l.t.id, None).unwrap();
+    assert_eq!(items.iter().filter(|i| i.text.contains("Council stopped handing off")).count(), 1, "{items:?}");
 }

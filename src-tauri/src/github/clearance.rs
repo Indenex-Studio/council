@@ -8,6 +8,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 
 pub(crate) const LABEL: &str = "cleared";
+/// In the error of [`add`] when somebody else took a label off that was on.
+pub(crate) const TAKEN_OFF: &str = "somebody took the label off meanwhile";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Clearance {
@@ -120,7 +122,7 @@ pub(crate) async fn add(st: &AppState, repo: &str, url: &str, branch: &str, base
         }
         let pr = look(st, repo, url).await?;
         ensure!(pr.head == sha, "the pull request got a new commit meanwhile");
-        ensure!(pr.labelled || !pr.open, "the label didn't stay on");
+        ensure!(pr.labelled || !pr.open, "{}", if had { TAKEN_OFF } else { "the label didn't stay on" });
         check()?;
         Ok(if had { Clearance::Kept } else { Clearance::Added })
     }
