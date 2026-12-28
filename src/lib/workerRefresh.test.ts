@@ -286,15 +286,15 @@ it("never has more than four reads under way, whoever asks, and answers all of t
     await settle(300);
   }
   // Two minutes without any answer.
-  expect(reads).toHaveLength(3);
+  expect(reads).toHaveLength(4);
   const asked = Array.from({ length: 10 }, () => projects.loadWorkers());
   expect(reads).toHaveLength(4);
   status("w0", "failed");
   reads[0].fail();
   await settle(0);
-  // One read, started after the nine had asked, answers them all.
+  // One read, started after all ten had asked, answers them.
   expect(reads).toHaveLength(5);
-  for (const read of reads.slice(1)) read.arrive();
+  reads[4].arrive();
   await Promise.all(asked);
   await settle(300);
   for (const read of reads) read.arrive();
@@ -423,44 +423,106 @@ it("a late reply doesn't bring back the activity of a run that was replaced", as
   expect(projects.workers).toEqual(saved);
 });
 
-it("reads again after Remote reconnects when no earlier read was ever answered", async () => {
+it.each([0, 1])("shows a final waiting_for_you after three reads that were never answered (reconnects: %s)", async reconnects => {
   const reads = slowly();
-  status("w0", "failed");
-  await settle(60_000);
+  status("w0", "idle");
+  await settle(300 + 5000 + 10_000);
   expect(reads).toHaveLength(3);
-  const asked = [projects.loadWorkers(), projects.loadWorkers()];
+  // The last event there is. Nothing else will ask for a read.
+  status("w0", "waiting_for_you");
+  if (reconnects) reconnect();
+  await settle(reconnects ? 0 : 15_000);
   expect(reads).toHaveLength(4);
-  reconnect();
+  reads[3].arrive();
   await settle(0);
-  // One read at once, for the last update and for whoever was still waiting.
-  expect(reads).toHaveLength(5);
-  reads[4].arrive();
-  await asked[1];
+  expect(shown("w0")?.status).toBe("waiting_for_you");
   expect(projects.workers).toEqual(saved);
-  // Later events read as usual, and the lost replies change nothing.
+  // The three keep their places, and later events still read one at a time.
   status("w1", "failed");
   await settle(300);
-  expect(reads).toHaveLength(6);
-  reads[5].arrive();
-  await settle(0);
-  for (const read of reads) read.arrive();
+  expect(reads).toHaveLength(5);
+  reads[4].arrive();
   await settle(0);
   expect(projects.workers).toEqual(saved);
-  await asked[0];
+  for (const read of reads) read.arrive();
 });
 
-it("keeps the limit after a reconnect too, and a reconnect with nothing to read causes no read", async () => {
+it("keeps the limit across any number of reconnects while requests can't be ended", async () => {
   reconnect();
   await settle(60_000);
+  // Nothing to read, so no read.
   expect(list).not.toHaveBeenCalled();
   const reads = slowly();
   status("w0", "failed");
-  await settle(60_000);
-  reconnect();
-  await settle(120_000);
-  expect(reads).toHaveLength(6);
+  let asked!: Promise<void>;
+  for (let i = 0; i < 20; i++) {
+    reconnect();
+    asked = projects.loadWorkers();
+    await settle(20_000);
+    expect(reads.length).toBeLessThanOrEqual(4);
+  }
+  expect(reads).toHaveLength(4);
+  status("w0", "waiting_for_you");
+  // One place comes free: the queued read takes it, and shows the last update.
+  reads[1].fail();
+  await settle(0);
+  expect(reads).toHaveLength(5);
+  reads[4].arrive();
+  await asked;
+  expect(shown("w0")?.status).toBe("waiting_for_you");
+  await settle(300);
   for (const read of reads) read.arrive();
   await settle(0);
+  expect(projects.workers).toEqual(saved);
+});
+
+/** Requests that end when they are given up, as fetch does. */
+function cancellable() {
+  const reads: { arrive: () => void; ended: boolean }[] = [];
+  list.mockImplementation(signal => new Promise((resolve, reject) => {
+    const rows = snapshot();
+    const read = { ended: false, arrive: () => { read.ended = true; resolve(rows); } };
+    signal!.addEventListener("abort", () => { read.ended = true; reject("Cancelled"); });
+    reads.push(read);
+  }));
+  return { reads, open: () => reads.filter(r => !r.ended).length };
+}
+
+it("gives up lost requests on a reconnect, and one read answers everybody who was waiting", async () => {
+  const { reads, open } = cancellable();
+  status("w0", "waiting_for_you");
+  await settle(20_000);
+  const asked = [projects.loadWorkers(), projects.loadWorkers()];
+  expect(open()).toBe(4);
+  reconnect();
+  await settle(0);
+  expect(open()).toBe(1);
+  expect(reads).toHaveLength(5);
+  // Again before the answer: still one.
+  reconnect();
+  await settle(0);
+  expect(open()).toBe(1);
+  reads.at(-1)!.arrive();
+  await Promise.all(asked);
+  expect(projects.workers).toEqual(saved);
+  await settle(60_000);
+  expect(reads).toHaveLength(6);
+});
+
+it("keeps trying within the limit when no read is ever answered, and shows the last update once one is", async () => {
+  const { reads, open } = cancellable();
+  status("w0", "waiting_for_you");
+  for (let i = 0; i < 600; i++) {
+    await settle(1000);
+    expect(open()).toBeLessThanOrEqual(4);
+  }
+  expect(reads.length).toBeGreaterThan(4);
+  // No faster than one every 15 seconds once it is at the limit.
+  expect(reads.length).toBeLessThan(600 / 15 + 5);
+  reads.at(-1)!.arrive();
+  await settle(0);
+  // The older ones can't add anything, so they are given up.
+  expect(open()).toBe(0);
   expect(projects.workers).toEqual(saved);
 });
 

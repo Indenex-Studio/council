@@ -21,11 +21,13 @@ const REFRESH_MS = 300;
 const CONFIRM_MS = 3000;
 /** After a failed read the next one waits 1, 2, 4 and then 8 seconds each time, whatever events come in. */
 const RETRY_MS = 1000, RETRY_MAX_MS = 8000;
-/** A read without an answer for this long is asked again. Twice this long after two, for a slow connection. */
+/** A read without an answer for this long is asked again. Each further one waits this much longer, for a slow
+    connection. */
 const READ_WAIT_MS = 5000;
-/** Reads on the way at once: those the events cause, and with those somebody asked for. A browser has six
-    connections to Remote. One carries the events, and one must stay free for the chat being opened. */
-const EVENT_READS = 3, MAX_READS = 4;
+/** Reads on the way at once, whoever asked and whatever happens to the connection. A read counts until its request
+    has really ended. A browser has six connections to Remote: one carries the events, and one stays free for the
+    chat being opened. */
+const MAX_READS = 4;
 
 function turnFinished(status: Thread["status"]) {
   return status === "idle" || status === "failed" || status === "usage_limit";
@@ -157,8 +159,9 @@ class ProjectStore {
 
   private workerRequest = 0;
   private workersApplied = 0;
-  // Reads under way, by request number, with their start time. Oldest first.
-  private workerReads = new Map<number, number>();
+  // Reads under way, by request number. Oldest first.
+  private workerReads = new Map<number, { started: number; cancel: AbortController }>();
+  private latestRead: Promise<void> = Promise.resolve();
   // Asked for while too many reads were under way. One read answers them all.
   private queuedRead: Promise<void> | null = null;
   private startQueuedRead: (() => void) | null = null;
@@ -177,19 +180,26 @@ class ProjectStore {
 
   /** Read every worker, in a read that begins after this call. */
   loadWorkers(): Promise<void> {
-    if (this.workerReads.size < MAX_READS) return this.readWorkers();
-    return this.queuedRead ??= new Promise<void>((resolve) => { this.startQueuedRead = () => resolve(this.readWorkers()); });
+    return this.workerReads.size < MAX_READS ? this.startRead() : this.queueRead();
   }
 
-  private async readWorkers() {
-    const request = ++this.workerRequest;
+  private startRead() {
+    return (this.latestRead = this.readWorkers());
+  }
+
+  private queueRead() {
+    return this.queuedRead ??= new Promise<void>((resolve) => { this.startQueuedRead = () => resolve(this.startRead()); });
+  }
+
+  private async readWorkers(): Promise<void> {
+    const request = ++this.workerRequest, cancel = new AbortController();
     // Rust saves a change before it sends the event, so this read covers
     // everything received until now. If it fails, it is due again.
     this.readDue = Infinity;
-    this.workerReads.set(request, performance.now());
+    this.workerReads.set(request, { started: performance.now(), cancel });
     this.planRefresh();
     try {
-      const workers = await api.workersList();
+      const workers = await api.workersList(cancel.signal);
       this.readFailures = this.retryAt = 0;
       // Apply in order even when sustained activity outpaces the transport.
       if (request < this.workersApplied) return;
@@ -200,7 +210,14 @@ class ProjectStore {
       this.showWorkers(this.withActivity(workers, [...this.ended], [...this.activity.values()]));
       this.reviewOf = new Map(workers.flatMap((w) => (w.review_of ? [[w.thread.id, w.review_of] as const] : [])));
       this.archived = new Set(workers.filter((w) => w.archived).map((w) => w.thread.id));
+      // Nothing older can add to this.
+      for (const [older, read] of this.workerReads) if (older < request) read.cancel.abort();
     } catch (e) {
+      if (cancel.signal.aborted) {
+        // Whoever asked gets the answer of a read begun since, or of one that takes this place.
+        if (request < this.workersApplied) return;
+        return request < this.workerRequest ? this.latestRead : this.queueRead();
+      }
       // A read begun since covers this one, and is asked again itself if it fails.
       if (request === this.workerRequest) {
         const now = performance.now();
@@ -213,24 +230,22 @@ class ProjectStore {
       throw e;
     } finally {
       this.workerReads.delete(request);
-      this.nextWorkerRead();
+      const start = this.workerReads.size < MAX_READS ? this.startQueuedRead : null;
+      if (start) this.queuedRead = this.startQueuedRead = null;
+      start?.();
+      this.planRefresh();
     }
   }
 
-  private nextWorkerRead() {
-    const start = this.startQueuedRead;
-    this.queuedRead = this.startQueuedRead = null;
-    start?.();
-    this.planRefresh();
-  }
-
-  /** Remote is connected again. Replies from before may be lost for good, so those reads no longer count as
-      under way, and what they were to show is read now. One that does arrive is still used if nothing newer has. */
+  /** Remote is connected again. Replies from before may be lost for good, so give those requests up and read what
+      they were to show. Until a request has really ended it keeps its place, and its reply is still used. */
   private workersReconnected() {
     this.retryAt = this.readFailures = 0;
-    if ([...this.workerReads.keys()].some((request) => request > this.workersApplied)) this.readDue = 0;
-    this.workerReads.clear();
-    this.nextWorkerRead();
+    for (const [request, read] of this.workerReads) {
+      if (request > this.workersApplied) this.readDue = 0;
+      read.cancel.abort();
+    }
+    this.planRefresh();
   }
 
   private showWorkers(workers: WorkerRow[]) {
@@ -725,9 +740,11 @@ class ProjectStore {
   private refreshWorkers() {
     const ended = [...this.ended].filter(([, a]) => !a.shown), fresh = [...this.activity.values()].filter((a) => !a.shown);
     if (ended.length || fresh.length) this.showWorkers(this.withActivity(this.workers, ended, fresh));
+    if (performance.now() < this.nextRead()) this.planRefresh();
     // A failed read is tried again. Until then the last list stays.
-    if (performance.now() >= this.nextRead()) void this.readWorkers().catch(() => {});
-    else this.planRefresh();
+    else if (this.workerReads.size < MAX_READS) void this.startRead().catch(() => {});
+    // The next one starts in the place of the oldest, once that has ended.
+    else this.workerReads.values().next().value?.cancel.abort();
   }
 
   private planRefresh() {
@@ -736,11 +753,12 @@ class ProjectStore {
 
   /** When events may next read the list. Infinity: nothing to read, or not before a read under way ends. */
   private nextRead(): number {
-    if (this.workerReads.size >= EVENT_READS) return Infinity;
+    const reads = [...this.workerReads];
+    if (reads.length >= MAX_READS && reads.some(([, read]) => read.cancel.signal.aborted)) return Infinity;
     // Another read behind a slow one only makes both slower, so wait for it.
     // But a phone that changes networks can leave one without an answer.
-    const open = [...this.workerReads].filter(([request]) => request > this.workersApplied);
-    const answer = open.length ? open[open.length - 1][1] + READ_WAIT_MS * open.length : this.readDue;
+    const open = reads.filter(([request, read]) => request > this.workersApplied && !read.cancel.signal.aborted);
+    const answer = open.length ? open[open.length - 1][1].started + READ_WAIT_MS * open.length : this.readDue;
     return Math.max(answer, this.retryAt);
   }
 

@@ -14,11 +14,13 @@ export const remoteState = $state({ unpaired: false, offline: false });
 
 const DESKTOP_ONLY = "That only works in Council on your computer.";
 
-async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   let r: Response;
   try {
-    r = await fetch(`/api/invoke/${cmd}`, { method: "POST", headers: { "content-type": "application/json", "x-council": "1" }, body: JSON.stringify(args ?? {}) });
+    r = await fetch(`/api/invoke/${cmd}`, { method: "POST", headers: { "content-type": "application/json", "x-council": "1" }, body: JSON.stringify(args ?? {}), signal });
   } catch {
+    // Given up here, which says nothing about the connection.
+    if (signal?.aborted) throw "Cancelled";
     remoteState.offline = true;
     throw "Can't reach Council. Is your computer on, and is Tailscale connected?";
   }
@@ -33,12 +35,13 @@ async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>): Pro
   return j.ok as T;
 }
 
-async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+/** `signal` ends a Remote request. The desktop app can't take back a call to Rust. */
+async function invoke<T>(cmd: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   if (import.meta.env.DEV && !inTauri) {
     const { mockInvoke } = await import("./devmock");
     return mockInvoke<T>(cmd, args);
   }
-  if (isRemote) return remoteInvoke<T>(cmd, args);
+  if (isRemote) return remoteInvoke<T>(cmd, args, signal);
   return tauriInvoke<T>(cmd, args);
 }
 
@@ -1071,7 +1074,7 @@ export const api = {
   threadRemove: (id: string, deleteWorktree: boolean, force: boolean) => invoke<void>("thread_remove", { id, deleteWorktree, force }).then(result => { forgetHistory({ kind: "thread", id }); return result; }),
   threadChanges: (id: string) => invoke<FileChange[]>("thread_changes", { id }),
   threadRunning: (id: string) => invoke<boolean>("thread_running", { id }),
-  workersList: () => invoke<WorkerRow[]>("workers_list"),
+  workersList: (signal?: AbortSignal) => invoke<WorkerRow[]>("workers_list", undefined, signal),
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   updateCheck: () => invoke<UpdateStatus>("update_check"),
   updateInstall: () => invoke<void>("update_install"),

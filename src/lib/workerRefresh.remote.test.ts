@@ -48,3 +48,63 @@ it("stops asking after a 401 and reads again once Remote works and reconnects", 
     vi.unstubAllEnvs();
   }
 });
+
+it.each(["no answer", "a reply that stops halfway"])("ends its lost requests on every reconnect and shows the last update (%s)", async how => {
+  vi.resetModules();
+  vi.stubEnv("DEV", false);
+  vi.useFakeTimers();
+  let source!: EventSource;
+  vi.stubGlobal("EventSource", class {
+    static CLOSED = 2;
+    readyState = 1;
+    constructor() { source = this as unknown as EventSource; }
+    addEventListener() {}
+  });
+  const worker = { thread: { id: "w", project_id: "p", generation: 1, account_id: "a", kind: "worker", status: "working" } };
+  let lost = false, open = 0, peak = 0, reads = 0;
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (!url.endsWith("/workers_list")) return Response.json({ ok: [] });
+    reads++;
+    if (!lost) return Response.json({ ok: [structuredClone(worker)] });
+    peak = Math.max(peak, ++open);
+    const ended = new Promise<never>((_, reject) => init.signal!.addEventListener("abort", () => { open--; reject(init.signal!.reason); }));
+    return how === "no answer" ? ended : { status: 200, json: () => ended } as unknown as Response;
+  });
+  try {
+    const { projects } = await import("./projects.svelte");
+    const { remoteState } = await import("./api.svelte");
+    await projects.init();
+    source.onopen!(new Event("open"));
+    const drop = () => { source.onerror!(new Event("error")); source.onopen!(new Event("open")); };
+    const send = (status: "failed" | "waiting_for_you") => {
+      worker.thread.status = status;
+      const event: ThreadEvent = { thread_id: "w", project_id: "p", generation: 1, account_id: "a", thread_kind: "worker", kind: "status", status };
+      source.onmessage!({ data: JSON.stringify({ name: "thread-event", payload: event }) } as MessageEvent);
+    };
+    lost = true;
+    for (let i = 0; i < 10; i++) {
+      send("failed");
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(open).toBeGreaterThan(1);
+      drop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(open).toBe(1);
+    }
+    expect(peak).toBeLessThanOrEqual(4);
+    // Giving a request up isn't a lost connection.
+    expect(remoteState.offline).toBe(false);
+    send("waiting_for_you");
+    await vi.advanceTimersByTimeAsync(300);
+    lost = false;
+    reads = 0;
+    drop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(open).toBe(0);
+    expect(reads).toBe(1);
+    expect(projects.workers[0].thread.status).toBe("waiting_for_you");
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
