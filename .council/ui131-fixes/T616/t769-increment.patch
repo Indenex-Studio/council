@@ -1,7 +1,16 @@
 diff --git a/src/App.svelte b/src/App.svelte
-index a3980a50b0d049671fbcf468498bcf8ec3798824..e5cec9f84fd09532e5c6e91cb4364b380091844d 100644
+index a3980a50b0d049671fbcf468498bcf8ec3798824..c49e5d2d133af51a7feef2d7385c6e7708f496d0 100644
 --- a/src/App.svelte
 +++ b/src/App.svelte
+@@ -34,7 +34,7 @@
+   import { layout, startRemote } from "./lib/remote.svelte";
+   import { installShortcut } from "./lib/voice.svelte";
+   import LiveCaption from "./lib/LiveCaption.svelte";
+-  import { closeTopLayer, openLayer } from "./lib/layers";
++  import { closeTopLayer, modalOpen, openLayer } from "./lib/layers";
+   import SyncBanner from "./lib/SyncBanner.svelte";
+ 
+   $effect(applyCurrentAppearance);
 @@ -151,7 +151,7 @@
    });
  
@@ -11,7 +20,13 @@ index a3980a50b0d049671fbcf468498bcf8ec3798824..e5cec9f84fd09532e5c6e91cb4364b38
      if (e.key === "Escape" && !e.isComposing && !document.querySelector('dialog[open], [role="dialog"], details.sidebar[open]')) {
        if (focused) changeFocus(false);
        else if (layout.navOpen) {
-@@ -166,7 +166,7 @@
+@@ -161,12 +161,12 @@
+     }
+     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+       e.preventDefault();
+-      app.switcherOpen = !app.switcherOpen;
++      app.switcherOpen = !app.switcherOpen && !modalOpen();
+     }
    }
  </script>
  
@@ -34,10 +49,10 @@ index 5cf1e2ee2193dd51cc49018e578b3675f36e9a56..8b6d38f7b7b1c66e2dfb37c3014d78cb
    let type = $state<string | null>(null);
    $effect(() => {
 diff --git a/src/lib/focusLayers.mounted.test.ts b/src/lib/focusLayers.mounted.test.ts
-index 924ba4ba6390d3a3e039f200eaae1b6268761a55..d689d455af74fb4d88663b902d82401ce58ac33e 100644
+index 924ba4ba6390d3a3e039f200eaae1b6268761a55..facc4c3fff8360ee449650faf7e5535aa9c8c153 100644
 --- a/src/lib/focusLayers.mounted.test.ts
 +++ b/src/lib/focusLayers.mounted.test.ts
-@@ -282,3 +282,155 @@ it("leaves Focus alone when a component handled Escape itself", async () => {
+@@ -282,3 +282,311 @@ it("leaves Focus alone when a component handled Escape itself", async () => {
    await press("Escape");
    expect(focused()).toBe(false);
  });
@@ -193,11 +208,167 @@ index 924ba4ba6390d3a3e039f200eaae1b6268761a55..d689d455af74fb4d88663b902d82401c
 +  expect($(".cindex")).toBeNull();
 +  expect(app.switcherOpen).toBe(true);
 +});
++
++const menuOpen = () => !!$("main .menu-wrap .menu");
++const more = () => $('main [aria-label="More"]')!;
++
++it("closes More before the chat index under it, then Focus", async () => {
++  await enterFocus();
++  await openIndex();
++  await click(more());
++  const open = () => [menuOpen(), !!$(".cindex"), focused()];
++  expect(open()).toEqual([true, true, true]);
++  $("main .menu-wrap .menu button:not(:disabled)")!.focus();
++  await press("Escape");
++  expect(open()).toEqual([false, true, true]);
++  expect(document.activeElement).toBe(more());
++  await press("Escape");
++  expect(open()).toEqual([false, false, true]);
++  await press("Escape");
++  expect(open()).toEqual([false, false, false]);
++});
++
++it("does not leave More open over a chat index opened with Ctrl+F", async () => {
++  await enterFocus();
++  await click(more());
++  $("main .menu-wrap .menu button:not(:disabled)")!.focus();
++  await press("f", { ctrlKey: true });
++  expect(menuOpen()).toBe(false);
++  expect($(".cindex")).toBeTruthy();
++  await press("Escape");
++  expect($(".cindex")).toBeNull();
++  expect(document.activeElement).toBe(byText("main button", "Index"));
++  expect(focused()).toBe(true);
++});
++
++it("closes More before the issue picker it opened", async () => {
++  vi.spyOn(api, "githubIssues").mockResolvedValue([]);
++  app.settings = { ...(await api.settingsGet()), github_enabled: true };
++  projects.list = projects.list.map(p => p.id === "p1" ? { ...p, github_repo: "example/game" } : p);
++  await settle();
++  await enterFocus();
++  await click(more());
++  await click(byText("main .menu-wrap .menu button", "GitHub issue"));
++  expect($("main .picker")).toBeTruthy();
++  await click(more());
++  const open = () => [menuOpen(), !!$("main .picker"), focused()];
++  expect(open()).toEqual([true, true, true]);
++  for (const left of [[false, true, true], [false, false, true]]) {
++    await press("Escape");
++    expect(open()).toEqual(left);
++    expect(document.activeElement).toBe(more());
++  }
++  await press("Escape");
++  expect(focused()).toBe(false);
++});
++
++async function openAccounts() {
++  app.accounts = await api.accountsList();
++  app.settings = await api.settingsGet();
++  app.view = { kind: "settings" };
++  await settle();
++  await click(byText(".settings nav button", "Accounts"));
++  await vi.waitFor(() => expect(byText(".settings button", "Rename")).toBeTruthy());
++}
++const nameField = () => $<HTMLInputElement>('.settings [aria-label="Account name"]');
++async function startRename(text: string) {
++  await click(byText(".settings button", "Rename"));
++  nameField()!.focus();
++  nameField()!.value = text;
++  nameField()!.dispatchEvent(new Event("input", { bubbles: true }));
++  await settle();
++}
++
++it.each(["recording", "still starting"])("cancels dictation in an account name, %s, and keeps the unsaved name", async phase => {
++  const renamed = vi.spyOn(api, "accountRename");
++  if (phase === "still starting") slowMic("permission");
++  await openAccounts();
++  await startRename("Unsaved name");
++  const field = nameField()!;
++  await dictate();
++  if (phase === "recording") await recording();
++  expect(dictation.owner).toBe("shortcut");
++  await press("Escape");
++  expect(dictation.owner).toBeNull();
++  expect(nameField()).toBe(field);
++  expect(field.value).toBe("Unsaved name");
++  expect(document.activeElement).toBe(field);
++  await press("Escape");
++  expect(nameField()).toBeNull();
++  expect(document.activeElement).toBe(byText(".settings button", "Rename"));
++  expect(renamed).not.toHaveBeenCalled();
++});
++
++it("cancels a rename before the dictation that was already running", async () => {
++  await openAccounts();
++  const other = $<HTMLInputElement>('.settings .add input[type="text"]')!;
++  other.focus();
++  await dictate();
++  await recording();
++  await startRename("Unsaved name");
++  await press("Escape");
++  expect(nameField()).toBeNull();
++  expect(dictation.state).toBe("recording");
++  expect(document.activeElement).toBe(byText(".settings button", "Rename"));
++  await press("Escape");
++  expect(dictation.state).toBe("idle");
++  expect(document.activeElement).toBe(other);
++});
++
++it("forgets a rename whose field has gone", async () => {
++  await openAccounts();
++  await startRename("Unsaved name");
++  await enterFocus();
++  expect(focused()).toBe(true);
++  await press("Escape");
++  expect(focused()).toBe(false);
++});
++
++it("does not open the quick switcher behind a full-size image", async () => {
++  app.view = { kind: "thread", id: "t1", projectId: "p1" };
++  const threadGet = api.threadGet;
++  vi.spyOn(api, "threadGet").mockImplementation(async (...args) => {
++    const view = await threadGet(...args);
++    const image = { ...view.items[0], id: "image", kind: "image" as const, text: "Mock-up", data: { visual: "v1", mime: "image/png" } };
++    return { ...view, items: [...view.items, image] };
++  });
++  await vi.waitFor(() => expect($("main .thumb")).toBeTruthy());
++  await enterFocus();
++  const thumb = $("main .thumb")!;
++  await click(thumb);
++  expect((await press("k", { ctrlKey: true })).defaultPrevented).toBe(true);
++  expect(app.switcherOpen).toBe(false);
++  await press("Escape");
++  expect($(".lightbox")).toBeNull();
++  expect(focused()).toBe(true);
++  expect(document.activeElement).toBe(thumb);
++  await press("k", { ctrlKey: true });
++  expect(app.switcherOpen).toBe(true);
++});
++
++it("does not open the quick switcher behind a dialog, which keeps its Escape", async () => {
++  await enterFocus();
++  const dialog = document.body.appendChild(document.createElement("dialog"));
++  try {
++    dialog.setAttribute("open", "");
++    dialog.appendChild(document.createElement("button")).focus();
++    await press("k", { ctrlKey: true });
++    expect(app.switcherOpen).toBe(false);
++    expect((await press("Escape")).defaultPrevented).toBe(false);
++    expect(focused()).toBe(true);
++  } finally {
++    dialog.remove();
++  }
++  await press("k", { ctrlKey: true });
++  expect(app.switcherOpen).toBe(true);
++  await press("k", { ctrlKey: true });
++  expect(app.switcherOpen).toBe(false);
++});
 diff --git a/src/lib/layers.ts b/src/lib/layers.ts
-index fcffa9732483c544e78ac4d39cda3a2bf3a61705..ac671ddc7e63591278b200208807c939721a3f6e 100644
+index fcffa9732483c544e78ac4d39cda3a2bf3a61705..9515dcb3d97a019597fc413e8e01c2e2effb3b79 100644
 --- a/src/lib/layers.ts
 +++ b/src/lib/layers.ts
-@@ -1,6 +1,6 @@
+@@ -1,15 +1,17 @@
  // Things Escape closes one at a time, newest first, before App leaves Focus or closes a rail.
 -// App runs closeTopLayer while the key is still on its way down, so no other handler sees an Escape
 -// that a layer used. A component that handles Escape itself calls preventDefault instead.
@@ -206,8 +377,12 @@ index fcffa9732483c544e78ac4d39cda3a2bf3a61705..ac671ddc7e63591278b200208807c939
  
  import { tick } from "svelte";
  
-@@ -10,6 +10,8 @@ interface Layer {
-   opener?: HTMLElement | null;
+ interface Layer {
+   close: () => void;
+-  /** Gets the keyboard focus back after Escape. */
+-  opener?: HTMLElement | null;
++  /** Gets the keyboard focus back after Escape. A function finds one that is drawn again on closing. */
++  opener?: HTMLElement | null | (() => HTMLElement | null);
    /** The layer waits its turn while this is inert, such as behind a rail that covers it. */
    within?: HTMLElement;
 +  /** It hides the whole window, so nothing may open behind it. */
@@ -215,13 +390,19 @@ index fcffa9732483c544e78ac4d39cda3a2bf3a61705..ac671ddc7e63591278b200208807c939
    /** True leaves this Escape to the control it was pressed in, such as an open select. */
    leave?: (e: KeyboardEvent) => boolean;
  }
-@@ -27,17 +29,23 @@ export function openLayer(layer: Layer): () => void {
+@@ -27,17 +29,30 @@ export function openLayer(layer: Layer): () => void {
    };
  }
  
 -export function closeTopLayer(e: KeyboardEvent) {
 +/** True while something hides this part of the app, so a shortcut must not open anything in it. */
 +export const covered = (el?: HTMLElement) => !!topDialog() || !!el?.closest("[inert]") || stack.some(l => l.covers);
++
++/**
++ * True while a full-size image or a native dialog is in front, so the quick switcher would open unseen
++ * behind it. A dialog that steps aside for the switcher has data-yields-to-switcher.
++ */
++export const modalOpen = () => topDialog()?.matches(":not([data-yields-to-switcher])") || stack.some(l => l.covers);
 +
 +/** Returns true when a layer took this Escape, and App must not act on it. */
 +export function closeTopLayer(e: KeyboardEvent): boolean {
@@ -238,7 +419,9 @@ index fcffa9732483c544e78ac4d39cda3a2bf3a61705..ac671ddc7e63591278b200208807c939
    e.stopImmediatePropagation();
    top.close();
    void tick().then(() => {
-     if (top.opener?.isConnected) top.opener.focus({ preventScroll: true });
+-    if (top.opener?.isConnected) top.opener.focus({ preventScroll: true });
++    const opener = typeof top.opener === "function" ? top.opener() : top.opener;
++    if (opener?.isConnected) opener.focus({ preventScroll: true });
    });
 +  return true;
  }
@@ -310,6 +493,84 @@ index 1752f3a1388bfd02154b917ab9e4c1b75b9d35ac..8e89607ab1113137d6aad468fcc4cda5
  it("finds a worker notice in the chat index, then Escape closes only the index", async () => {
    const before = await api.projectChat("p1");
    const notice: Item = {
+diff --git a/src/lib/ui131/studio/Studio.svelte b/src/lib/ui131/studio/Studio.svelte
+index f160085e6a187f384f9e05772b9bc4df524dcd84..256a41bb315e77b51ceacdadd7fea48a1407a14f 100644
+--- a/src/lib/ui131/studio/Studio.svelte
++++ b/src/lib/ui131/studio/Studio.svelte
+@@ -76,7 +76,7 @@
+   }
+ </script>
+ 
+-<dialog bind:this={dialog} aria-label="Visual Studio" oncancel={escape} onclose={closed}>
++<dialog bind:this={dialog} aria-label="Visual Studio" data-yields-to-switcher oncancel={escape} onclose={closed}>
+   <header inert={drawer}>
+     <button class="ghost back" onclick={leave}><Icon name="menu" size={19}/> Visuals</button>
+     <div class="path"><span>{project.name}</span><span aria-hidden="true">›</span><strong>Visual Studio</strong></div>
+diff --git a/src/lib/ui131/switcher.mounted.test.ts b/src/lib/ui131/switcher.mounted.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6ef5b4264aa3bf5cf779a6c0d42dc812047c62c
+--- /dev/null
++++ b/src/lib/ui131/switcher.mounted.test.ts
+@@ -0,0 +1,59 @@
++// @vitest-environment jsdom
++// Studio is a modal dialog too, but it steps aside for the quick switcher and comes back after it.
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import { flushSync, mount, tick, unmount } from "svelte";
++import App from "../../App.svelte";
++import { api } from "../api.svelte";
++import { projects } from "../projects.svelte";
++import { app } from "../state.svelte";
++
++let shell: ReturnType<typeof mount>;
++const studio = () => document.querySelector<HTMLDialogElement>('dialog[aria-label="Visual Studio"]');
++async function settle() {
++  flushSync();
++  await tick();
++  await tick();
++}
++async function press(key: string, init: KeyboardEventInit = {}) {
++  document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }));
++  await settle();
++}
++
++beforeEach(async () => {
++  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
++  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
++  HTMLElement.prototype.scrollTo = HTMLElement.prototype.scrollIntoView = vi.fn();
++  // jsdom has no modal dialogs.
++  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
++  HTMLDialogElement.prototype.close = function () { this.open = false; };
++  vi.spyOn(app, "load").mockResolvedValue();
++  app.settings = await api.settingsGet();
++  projects.list = await api.projectsList();
++  await projects.loadWorkers();
++  app.view = { kind: "project", id: "p1", section: "visuals" };
++  shell = mount(App, { target: document.body });
++  await settle();
++});
++
++afterEach(async () => {
++  await unmount(shell);
++  vi.restoreAllMocks();
++  vi.unstubAllGlobals();
++  app.switcherOpen = false;
++});
++
++it("opens the quick switcher from Studio, and Escape brings Studio back", async () => {
++  await vi.waitFor(() => expect(document.querySelector("main .tile .thumb")).toBeTruthy());
++  document.querySelector<HTMLElement>("main .tile .thumb")!.click();
++  await vi.waitFor(() => expect(studio()?.open).toBe(true));
++  const inside = studio()!.querySelector<HTMLElement>('[aria-label="Close Visual Studio"]')!;
++  inside.focus();
++  await press("k", { ctrlKey: true });
++  expect(app.switcherOpen).toBe(true);
++  expect(studio()!.open).toBe(false);
++  expect(document.activeElement?.getAttribute("aria-label")).toBe("Search");
++  await press("Escape");
++  expect(app.switcherOpen).toBe(false);
++  expect(studio()!.open).toBe(true);
++  expect(document.activeElement).toBe(inside);
++});
 diff --git a/src/lib/voice.svelte.ts b/src/lib/voice.svelte.ts
 index 2c58296f9a576a6323cf006eb88929b93e93ae82..e293be1d91dc4df76d439dcf510272fd8b33a1c6 100644
 --- a/src/lib/voice.svelte.ts
@@ -353,7 +614,7 @@ index 2c58296f9a576a6323cf006eb88929b93e93ae82..e293be1d91dc4df76d439dcf510272fd
      this.seconds = 0;
      let tick = 0;
 diff --git a/src/views/ProjectTimeline.svelte b/src/views/ProjectTimeline.svelte
-index e8357ad800babc239ccaec0d3a0752e2df98f213..92b66d8cae56af983b34074452fa877ef14c6868 100644
+index e8357ad800babc239ccaec0d3a0752e2df98f213..2b44d4f8cc56a276eca218e9c838d10e52c82eda 100644
 --- a/src/views/ProjectTimeline.svelte
 +++ b/src/views/ProjectTimeline.svelte
 @@ -25,7 +25,7 @@
@@ -375,7 +636,19 @@ index e8357ad800babc239ccaec0d3a0752e2df98f213..92b66d8cae56af983b34074452fa877e
        e.preventDefault();
        openIndex();
      }
-@@ -405,7 +404,7 @@
+@@ -149,7 +148,10 @@
+     if (showSeats) return openLayer({ close: () => (showSeats = false), opener: seatsButton, within: seatsButton, leave: inSelect });
+   });
+   $effect(() => {
+-    if (menuOpen || picking) return openLayer({ close: () => (menuOpen = picking = false), opener: moreButton, within: moreButton });
++    if (menuOpen) return openLayer({ close: () => (menuOpen = false), opener: moreButton, within: moreButton });
++  });
++  $effect(() => {
++    if (picking && timeline.canAct) return openLayer({ close: () => (picking = false), opener: moreButton, within: moreButton });
+   });
+   function day(item?: Item) {
+     return item?.created_at ? new Date(item.created_at).toDateString() : "";
+@@ -405,7 +407,7 @@
    <div class="seats card" hidden={!showSeats}>
      <span class="seat row">
        <b>Coordinator</b>
@@ -384,7 +657,7 @@ index e8357ad800babc239ccaec0d3a0752e2df98f213..92b66d8cae56af983b34074452fa877e
          <option value="">pick an account…</option>
          {#each app.accounts as a (a.id)}<option value={a.id}>{a.name}{#if a.name.toLowerCase() !== a.kind} ({a.kind === "claude" ? "Claude" : "Codex"}){/if}</option>{/each}
        </select>
-@@ -415,7 +414,7 @@
+@@ -415,7 +417,7 @@
      </span>
      <span class="seat row">
        <b>Second seat</b>
@@ -393,3 +666,45 @@ index e8357ad800babc239ccaec0d3a0752e2df98f213..92b66d8cae56af983b34074452fa877e
          <option value="">none</option>
          {#each app.accounts.filter((a) => a.id !== project.coordinator_account_id) as a (a.id)}<option value={a.id}>{a.name}{#if a.name.toLowerCase() !== a.kind} ({a.kind === "claude" ? "Claude" : "Codex"}){/if}</option>{/each}
        </select>
+diff --git a/src/views/Settings.svelte b/src/views/Settings.svelte
+index 98214bf4fe1bcf2a299b9ec7854c85ffaca5b60a..df699c95c9f8dc564fbbda7e8920a4c354dd157a 100644
+--- a/src/views/Settings.svelte
++++ b/src/views/Settings.svelte
+@@ -1,4 +1,5 @@
+ <script lang="ts">
++  import { openLayer } from "../lib/layers";
+   import { autoClear } from "../lib/flash.svelte";
+   import { app } from "../lib/state.svelte";
+   import Appearance from "./Appearance.svelte";
+@@ -147,6 +148,11 @@
+   autoClear(() => acctErr, () => (acctErr = null));
+   let editing = $state<string | null>(null);
+   let editName = $state("");
++  const renameButtons = $state<Record<string, HTMLButtonElement | null>>({});
++  /** Escape cancels a rename in its turn: dictation started in the field ends first. */
++  const renaming = (field: HTMLElement, id: string) => ({
++    destroy: openLayer({ close: () => (editing = null), opener: () => renameButtons[id], within: field }),
++  });
+ 
+   async function addAccount() {
+     acctErr = null;
+@@ -205,8 +211,8 @@
+       <div class="card row">
+         <BackendMark kind={a.kind} size={20} />
+         {#if editing === a.id}
+-          <input type="text" class="grow" bind:value={editName} aria-label="Account name"
+-            onkeydown={(e) => { if (e.key === "Enter") rename(a.id); if (e.key === "Escape") editing = null; }} />
++          <input type="text" class="grow" bind:value={editName} aria-label="Account name" use:renaming={a.id}
++            onkeydown={(e) => { if (e.key === "Enter") rename(a.id); }} />
+           <button class="primary" onclick={() => rename(a.id)}>Save</button>
+           <button onclick={() => (editing = null)}>Cancel</button>
+         {:else}
+@@ -214,7 +220,7 @@
+             <strong>{a.name}</strong>
+             <div class="small muted">{backendLabel(a.kind)} · <span class="mono">{a.folder ?? "default folder"}</span></div>
+           </div>
+-          <button class="ghost" onclick={() => { editing = a.id; editName = a.name; }}>Rename</button>
++          <button bind:this={renameButtons[a.id]} class="ghost" onclick={() => { editing = a.id; editName = a.name; }}>Rename</button>
+           <button class="ghost danger" onclick={() => remove(a.id, a.name)}>Remove</button>
+         {/if}
+       </div>
