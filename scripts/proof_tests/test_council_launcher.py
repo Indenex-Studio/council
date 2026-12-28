@@ -205,6 +205,9 @@ a = sys.argv[1:]
 assert a[0] == "--diagnostics" and os.path.isfile(a[1]) and a[2] == "--reason" and len(a) == 4, a
 p = plan()
 if p["dialog"] == "broken": sys.exit(1)
+if p["dialog"] == "noisy":
+    for fd in (1, 2): os.write(fd, b"x" * 100000)
+    sys.exit(1)
 if p["dialog"] == "wait":
     while not os.path.exists(root + "/answer"): time.sleep(0.05)
 if p["retries"] > 0:
@@ -273,7 +276,7 @@ class Fixture(unittest.TestCase):
         path.with_suffix(".new").write_text(json.dumps({**old, **new}))
         path.with_suffix(".new").replace(path)
 
-    def launch(self, *args, env=None, stderr=None, **limits):
+    def launch(self, *args, env=None, stdout=None, stderr=None, **limits):
         e = {"PATH": str(self.root / "bin"), "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
              "XDG_RUNTIME_DIR": str(self.root / "run"), "WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0",
              "XDG_CURRENT_DESKTOP": "KDE", "SECRET_TOKEN": SECRET, **(env or {})}
@@ -282,8 +285,8 @@ class Fixture(unittest.TestCase):
         child = subprocess.Popen(
             [sys.executable, str(self.root / "driver.py"), str(LAUNCHER), str(self.root / "installed/council-launcher.py"),
              json.dumps({**FAST, **limits}), *(args or ("--box", "claude", "--app", self.app))],
-            env={k: v for k, v in e.items() if v is not None}, stdin=subprocess.DEVNULL, stdout=out, stderr=stderr or out,
-            start_new_session=True)
+            env={k: v for k, v in e.items() if v is not None}, stdin=subprocess.DEVNULL, stdout=stdout or out,
+            stderr=stderr or out, start_new_session=True)
         self.children.append(child)
         return child
 
@@ -564,13 +567,13 @@ class Refusing(Fixture):
         old = dict(vars(launcher.T))
         self.addCleanup(vars(launcher.T).update, old)
         vars(launcher.T).update(ready=0, launch=0, stable=0, open=0, late=0, stall=0.2)
-        attempt = launcher.Attempt("claude", self.app, None, launcher.Log(None))
+        attempt = launcher.Attempt("claude", self.app, launcher.Log(None))
         attempt.run = lambda: time.sleep(3)
         with self.assertRaises(launcher.Failed) as e:
             launcher.supervise(attempt)
         self.assertEqual(e.exception.reason, "launcher_stalled")
         # Retry while it is still stuck: nothing starts beside it, and it isn't called "already opening".
-        again = launcher.Attempt("claude", self.app, None, launcher.Log(None), attempt.kept)
+        again = launcher.Attempt("claude", self.app, launcher.Log(None), attempt.kept)
         again.run = lambda: self.fail("a second try beside a stuck one")
         vars(launcher.T).update(term=0.1)
         with self.assertRaises(launcher.Failed) as e:
@@ -784,8 +787,8 @@ class HandingOver(Fixture):
         self.quit_app(child)
 
     def test_a_note_about_another_process_is_ignored(self):
-        folder = self.root / "state/council/startup"
-        folder.mkdir(parents=True)
+        folder = self.root / "run/council-startup"
+        folder.mkdir()
         # The right pid, but another start: the number was used again.
         note = {"pid": self.box.pid, "mark": "0" * 32, "known": [[self.box.pid, 1]], "seen": False,
                 "boot": launcher.boot_id()}
@@ -870,7 +873,7 @@ class FailingComputer(Fixture):
                     self.assertEqual(len(self.apps()), launches)
                     (self.root / "quit").touch()
                     self.wait_for(lambda: not self.left_over() and not launcher.app_processes(self.app))
-                    (self.root / "state/council/startup/launcher.lock").unlink()
+                    (self.root / "run/council-startup/launcher.lock").unlink()
 
     def test_a_note_that_only_says_that_a_launch_began_is_never_built_on(self):
         self.plan(enter="wrapped bare")
@@ -928,8 +931,8 @@ class FailingComputer(Fixture):
         self.quit_app(first)
 
     def test_a_damaged_note_or_one_from_before_a_restart(self):
-        folder = self.root / "state/council/startup"
-        folder.mkdir(parents=True)
+        folder = self.root / "run/council-startup"
+        folder.mkdir()
         note = folder / "launcher.lock"
         note.write_text("damaged\n")
         self.fails("handoff_uncertain")
@@ -986,6 +989,156 @@ class FailingComputer(Fixture):
         child.terminate()
         self.assertEqual(child.wait(5), 128 + signal.SIGTERM)
         self.assertEqual(self.left_over(), [])
+
+
+class OneLockAndOneDeadline(Fixture):
+    """The findings of the T667 review about second launches and late starts."""
+
+    def pending(self, **limits):
+        """A click whose launch stays under way: something in the box may still open Council."""
+        child = self.launch(launch=1, **limits)
+        self.wait_for(lambda: self.calls("distrobox"))
+        return child
+
+    def test_the_lock_does_not_move_with_the_log_folder(self):
+        # The state folder is away for one click and back for the next, or the other way round.
+        away = self.root / "state/council"
+        for first_away in (True, False):
+            for running in (True, False):  # does the first launcher still run at the second click?
+                with self.subTest(first_away=first_away, running=running):
+                    for name in ("calls", "apps", "go", "quit", "answer"):
+                        (self.root / name).unlink(missing_ok=True)
+                    self.plan(enter="wrapped bare hang", dialog="ok")
+                    self.block(away, first_away)
+                    first = self.launch(launch=20 if running else 1)
+                    self.wait_for(lambda: self.calls("distrobox"))
+                    if not running:
+                        self.assertEqual(first.wait(30), 1)
+                    self.block(away, not first_away)
+                    second = self.launch(launch=1)
+                    self.assertEqual(second.wait(30), 0 if running else 1)
+                    self.assertEqual(len(self.calls("distrobox")), 1)
+                    (self.root / "go").touch()
+                    self.wait_for(self.apps)
+                    third = self.launch(env={"XDG_STATE_HOME": str(self.root / "other")})
+                    self.assertEqual(third.wait(30), 0)
+                    self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
+                    (self.root / "quit").touch()
+                    first.wait(30)
+                    self.wait_for(lambda: not self.left_over() and not launcher.app_processes(self.app))
+
+    @staticmethod
+    def block(folder, on):
+        if on:
+            if folder.is_dir():
+                folder.rename(folder.with_name("kept"))
+            folder.write_text("a file in the way")
+        elif folder.is_file():
+            folder.unlink()
+            if folder.with_name("kept").exists():
+                folder.with_name("kept").rename(folder)
+
+    def test_no_lock_folder_means_no_launch(self):
+        (self.root / "run/council-startup").write_text("a file in the way")
+        self.fails("state_unwritable")
+        self.fails("state_unwritable", env={"XDG_RUNTIME_DIR": str(self.root / "nowhere")})
+        self.assertFalse((self.root / "nowhere").exists())
+        self.assertEqual(self.calls("distrobox"), [])
+
+    def test_an_open_council_is_found_without_the_lock_folder(self):
+        first = self.opens()
+        (self.root / "run/council-startup").rename(self.root / "run/kept")
+        (self.root / "run/council-startup").write_text("a file in the way")
+        self.assertEqual(self.launch().wait(30), 0)
+        self.assertEqual(self.entries()[-1]["result"], "already_open")
+        self.quit_app(first)
+
+    def test_retry_sees_what_another_click_launched_meanwhile(self):
+        self.plan(enter="wrapped bare", dialog="wait", retries=1, on_retry={"dialog": "ok"})
+        first = self.pending()
+        self.wait_for(lambda: self.calls("dialog"))
+        # Its launch comes to nothing, and another click makes one that is still under way.
+        for pid in self.left_over():
+            if str(self.root / "wrapper.py") in launcher.arguments(pid):
+                self.kill(pid)
+        self.plan(dialog="ok", retries=0)
+        self.assertEqual(self.launch(launch=1).wait(30), 1)
+        self.assertEqual(len(self.calls("distrobox")), 2)
+        (self.root / "answer").touch()
+        self.assertEqual(first.wait(30), 1)
+        self.assertEqual(self.entries()[-2]["reason"], "handoff_uncertain")
+        self.assertEqual(len(self.calls("distrobox")), 2)
+        (self.root / "go").touch()
+        self.wait_for(self.apps)
+        time.sleep(0.5)
+        self.assertEqual(len(self.apps()), 1)
+
+    def test_retry_with_an_open_council_leaves_the_note_of_another_launch(self):
+        # The first launcher stays with its own helper, and clears only its own note when that ends.
+        self.plan(app="no_socket", enter="outlives", dialog="wait", retries=1, on_retry={"dialog": "ok"})
+        first = self.launch(open=1, linger=60)
+        self.wait_for(lambda: self.calls("dialog"))
+        self.kill(self.apps()[0])
+        self.plan(app="ok", enter="outlives")
+        second = self.launch()
+        self.wait_for(lambda: len(self.apps()) == 2 and self.reached("opened")())
+        note = self.root / "run/council-startup/launcher.lock"
+        text = note.read_text()
+        (self.root / "answer").touch()
+        self.wait_for(lambda: [e for e in self.reached("result")() if e.get("result") == "already_open"])
+        first.terminate()
+        first.wait(30)
+        self.assertEqual(note.read_text(), text)
+        self.assertEqual(len(self.apps()), 2)
+        second.terminate()
+
+    def attempt(self):
+        a = launcher.Attempt("claude", self.app, launcher.Log(None))
+        a.podman, a.distrobox = str(self.root / "bin/podman"), str(self.root / "bin/distrobox")
+        a.user, a.waiting_for, a.starts = "someone", "container_init_timeout", 0
+        a.ready_by = time.monotonic() - 0.001
+        self.addCleanup(lambda: a.lock is None or os.close(a.lock))
+        return a
+
+    def test_nothing_is_started_after_the_deadline(self):
+        a = self.attempt()
+        for ask in (a.inspect, a.start, a.app_problem, lambda: a.inside("user", "id", "-u"), a.make_ready):
+            try:
+                ask()
+            except launcher.Failed:
+                pass
+        a.lock = os.open(self.root / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+        with self.assertRaises(launcher.Failed) as e:
+            a.hand_over()
+        self.assertEqual(e.exception.reason, "handoff_timeout")
+        self.assertEqual(os.fstat(a.lock).st_size, 0)  # nothing was launched, so nothing is noted
+        time.sleep(0.3)
+        self.assertEqual(self.lines("calls"), [])
+
+    def test_a_start_is_not_repeated_after_the_deadline(self):
+        for ready in (0.3, 0.6, 0.75, 0.9, 1.2, 1.6):
+            with self.subTest(ready):
+                before = len(self.reached("start")())
+                self.plan(states=["exited"], after_failure=["exited"], start=[HICCUP], inspect="slow")
+                child = self.launch(ready=ready)
+                self.assertEqual(child.wait(30), 1)
+                starts = self.reached("start")()[before:]
+                asked = [e for e in starts if "took_ms" in e]
+                for e in asked:
+                    self.assertLessEqual(e["elapsed_ms"] - e["took_ms"], ready * 1000)
+                if asked:
+                    self.assertEqual(self.reached("result")()[-1]["reason"], "storage_mount_failure")
+
+    def test_a_dialog_that_writes_to_a_full_error_output_does_not_block_the_message(self):
+        self.program("bin/kdialog", COMMON.format(python=sys.executable, root=str(self.root), app=self.app)
+                     + "called('kdialog')\n")
+        self.plan(there=False, dialog="noisy")
+        out, into = Telling.full_pipe()
+        self.addCleanup(os.close, out)
+        child = self.launch(stderr=into, stdout=into)
+        os.close(into)
+        self.assertEqual(child.wait(15), 1)
+        self.assertEqual(len(self.calls("kdialog", "--title", "Council", "--error")), 1)
 
 
 class Telling(Fixture):
@@ -1102,7 +1255,7 @@ class Telling(Fixture):
         out, into = self.full_pipe()
         self.addCleanup(os.close, out)
         log.file = into
-        attempt = launcher.Attempt("claude", self.app, None, log)
+        attempt = launcher.Attempt("claude", self.app, log)
         attempt.run = lambda: (log("inspect", exit_code=0), time.sleep(2))
         begin = time.monotonic()
         with self.assertRaises(launcher.Failed):
@@ -1135,7 +1288,7 @@ class Telling(Fixture):
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         logs = list(folder.glob("startup-*.log"))
         self.assertEqual(len(logs), 3)
-        for path in [*logs, folder / "launcher.lock"]:
+        for path in [*logs, self.root / "run/council-startup/launcher.lock"]:
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(sorted(theirs.iterdir()) if theirs.exists() else None, before)
         self.assertFalse((self.root / "state/council").exists())
@@ -1148,7 +1301,7 @@ class Telling(Fixture):
             env = {} if home is None else {"HOME": home}
             with self.subTest(home), mock.patch.dict(os.environ, env, clear=True), \
                     mock.patch.object(launcher.pwd, "getpwuid", return_value=entry):
-                self.assertEqual(launcher.state_folder(), (str(account / ".local/state/council/startup"), True))
+                self.assertEqual(launcher.state_folder(), str(account / ".local/state/council/startup"))
         self.assertFalse((self.root / "nowhere").exists())
 
     def test_a_folder_that_cannot_be_used_falls_back_to_the_runtime_folder(self):

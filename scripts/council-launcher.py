@@ -64,7 +64,7 @@ REASONS = {
     "no_graphical_session": "There is no desktop session to open a window in.",
     "launcher_stalled": "Starting Council got stuck on this computer.",
     "launcher_error": "The launcher ran into an unexpected problem.",
-    "state_unwritable": "Council's launcher can't write to its folder. Check free disk space.",
+    "state_unwritable": "Council's launcher can't write to this login's runtime folder, which it needs.",
     "account_lookup_failed": "Your user account couldn't be looked up on this computer.",
     "podman_missing": "Podman wasn't found on this computer.",
     "podman_unresponsive": "Podman didn't answer in time.",
@@ -137,27 +137,36 @@ def account(seconds):
     return within(seconds, look)
 
 
+def runtime_folder():
+    """This login's runtime folder, which Council's own socket is in too."""
+    path = os.environ.get("XDG_RUNTIME_DIR", "")
+    return path if os.path.isabs(path) else f"/run/user/{os.getuid()}"
+
+
+def lock_folder():
+    """Where the lock and the note about a launch live: always here, or nowhere. A second choice would let two
+    launchers miss each other. Raises OSError."""
+    if os.stat(runtime_folder()).st_uid != os.getuid():
+        raise OSError("not our folder")
+    return own_folder(os.path.join(runtime_folder(), "council-startup"))
+
+
 def state_folder():
-    """Where the log and the lock live, and whether every launcher would pick the same one. Without that, only a
-    log may go there, because a lock would guard nothing."""
-    base, sure = os.environ.get("XDG_STATE_HOME", ""), True
+    """Where the log goes, or None."""
+    base = os.environ.get("XDG_STATE_HOME", "")
     if not os.path.isabs(base):
         # HOME decides, as for every other program. The account's own folder only when HOME can't be one.
         home = os.environ.get("HOME", "")
         if not (os.path.isabs(home) and os.path.isdir(home)):
             entry = account(T.account)
-            home, sure = entry and entry.pw_dir, entry is not None
+            home = entry and entry.pw_dir
         base = home and os.path.join(home, ".local/state")
-    choices = [os.path.join(base, "council", "startup")] if base else []
-    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-    if os.path.isabs(runtime):
-        choices.append(os.path.join(runtime, "council-startup"))
-    for path in choices:
+    for choose in (lambda: own_folder(os.path.join(base, "council", "startup")), lock_folder)[0 if base else 1:]:
         try:
-            return own_folder(path), sure
+            return choose()
         except OSError:
             continue
-    return None, sure
+    return None
 
 
 class Log:
@@ -239,7 +248,14 @@ class Log:
 def within(seconds, work, default=None):
     """Do something that could block for good in a thread of its own, and go on without it if it does."""
     done = []
-    thread = threading.Thread(target=lambda: done.append(work()), daemon=True)
+
+    def run():
+        try:
+            done.append(work())
+        except Exception:  # noqa: BLE001 - as good as no answer. Python would write it to the error output.
+            pass
+
+    thread = threading.Thread(target=run, daemon=True)
     thread.start()
     thread.join(seconds)
     return done[0] if done else default
@@ -434,17 +450,18 @@ def boot_id():
 
 def keep():
     """What outlasts one try: the helper of a Council that runs but isn't confirmed, a `podman start` that
-    couldn't be ended, the last try's end, the pids of other programs started here, the launch that may still be
-    under way, and the lock, if the lock file couldn't tell others about that launch."""
-    return SimpleNamespace(helper=None, start=None, done=None, own=set(), launch=None, lock=None)
+    couldn't be ended, the last try's end, the mark of this launcher's own launch, the pids of other programs
+    started here, the launch that may still be under way, and the lock, if the lock file couldn't tell others
+    about that launch."""
+    return SimpleNamespace(helper=None, start=None, done=None, mark=None, own=set(), launch=None, lock=None)
 
 
 class Attempt:
     """One try, from the click or a Retry. `run` returns ("opened", helper), ("already_open", None) or
     ("already_opening", None), or raises Failed. `kept` lives on from one try to the next (see `keep`)."""
 
-    def __init__(self, box, app, folder, log, kept=None, sure=True, begin=None):
-        self.box, self.app, self.folder, self.log, self.sure = box, app, folder, log, sure
+    def __init__(self, box, app, log, kept=None, begin=None):
+        self.box, self.app, self.log = box, app, log
         self.kept = kept or keep()
         self.ready_by = (begin or time.monotonic()) + T.ready
         self.cancel = threading.Event()
@@ -457,26 +474,30 @@ class Attempt:
         if self.cancel.wait(max(0, seconds)):
             raise Cancelled
 
-    def command(self, stage, argv, timeout, until=None, only=None):
-        """Run a program to its end or its time limit. Output goes to files, because a pipe would keep
+    def in_time(self, until):
+        """Right before anything is started: may it still be?"""
+        self.sleep(0)
+        return time.monotonic() < until
+
+    def command(self, stage, argv, timeout, only=None):
+        """Run a program to its end, its time limit, or the one for getting ready. Past that one it isn't even
+        started. Output goes to files, because a pipe would keep
         this waiting for as long as anything the program left behind has it open. `cut` in the answer means that
         not the program's own limit ended it, but the one for everything: that says nothing about the program."""
-        begin = time.monotonic()
-        short = until is not None and until - begin < timeout
-        if short:
-            timeout = max(0.1, until - begin)
-        ended = True
+        begin, child, ended = time.monotonic(), None, True
+        until = min(begin + timeout, self.ready_by)
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             code = None
             try:
-                child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, cwd="/",
-                                         env={**os.environ, "LC_ALL": "C"}, start_new_session=True)
+                if self.in_time(self.ready_by):
+                    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, cwd="/",
+                                             env={**os.environ, "LC_ALL": "C"}, start_new_session=True)
             except OSError:
                 code = 127
-            else:
+            if child is not None:
                 self.kept.own.add(child.pid)
                 try:
-                    while code is None and time.monotonic() - begin < timeout:
+                    while code is None and time.monotonic() < until:
                         if self.cancel.is_set():
                             raise Cancelled
                         try:
@@ -491,13 +512,13 @@ class Attempt:
                 f.seek(0)
                 texts.append(f.read(MAX_OUTPUT).decode(errors="replace"))
         self.log(stage, exit_code=code, timed_out=code is None, took_ms=int((time.monotonic() - begin) * 1000))
-        return SimpleNamespace(code=code, out=texts[0], err=texts[1], cut=short and code is None,
+        return SimpleNamespace(code=code, out=texts[0], err=texts[1], cut=code is None and until == self.ready_by,
                                child=None if ended or code is not None else child)
 
     def inside(self, stage, *argv):
         """Run a program in the box as this user."""
         return self.command(stage, [self.podman, "exec", "--user", self.user, "--env", "LC_ALL=C", self.box, *argv],
-                            T.query, until=self.ready_by)
+                            T.query)
 
     # -- The lock and what an interrupted launcher left
 
@@ -507,7 +528,7 @@ class Attempt:
             self.lock, self.kept.lock = self.kept.lock, None
             return True
         try:
-            fd = os.open(os.path.join(self.folder, "launcher.lock"),
+            fd = os.open(os.path.join(lock_folder(), "launcher.lock"),
                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         except OSError:
             raise Failed("state_unwritable")
@@ -520,6 +541,8 @@ class Attempt:
             os.close(fd)
             raise Failed("state_unwritable")
         self.lock = fd
+        # While the lock was free, another launcher may have dealt with that launch, or made one of its own.
+        self.kept.launch = None
         return True
 
     def drop_lock(self):
@@ -593,12 +616,10 @@ class Attempt:
 
     def finish(self):
         """After Council and its helper have ended: clear the note, unless another launcher is at work."""
-        mark = self.kept.launch.mark
         try:
             if self.take_lock():
-                self.kept.launch = None
                 launch = self.earlier()
-                if launch is not None and launch.mark == mark:
+                if launch is not None and launch.mark == self.kept.mark:
                     self.settled()
                 os.close(self.lock)
         except Failed:
@@ -729,14 +750,13 @@ class Attempt:
 
     def inspect(self):
         """The box's state, or None when Podman gave no usable answer."""
-        r = self.command("inspect", [self.podman, "container", "inspect", self.box], T.query, until=self.ready_by)
+        r = self.command("inspect", [self.podman, "container", "inspect", self.box], T.query)
         if r.cut:
             raise Failed(self.waiting_for)
         self.last_error = "podman_unresponsive" if r.code is None else "podman_error"
         if r.code != 0:
             if r.code is not None:
-                there = self.command("exists", [self.podman, "container", "exists", self.box], T.query,
-                                     until=self.ready_by)
+                there = self.command("exists", [self.podman, "container", "exists", self.box], T.query)
                 if there.code == 1:
                     raise Failed("container_missing")
             return None
@@ -753,11 +773,13 @@ class Attempt:
 
     def start(self):
         """One `podman start`. True if it worked, None if it is unknown, else the reason it didn't."""
+        if not self.in_time(self.ready_by):
+            raise Failed(self.waiting_for)
         self.starts += 1
         self.log("start", attempt=self.starts)
         # Only the client is ended at the time limit, and politely first. What it has started stays.
         argv = [self.podman, "start", self.box]
-        r = self.command("start", argv, T.start, until=self.ready_by, only=argv[1:])
+        r = self.command("start", argv, T.start, only=argv[1:])
         self.kept.start = r.child
         if r.code == 0:
             return True
@@ -815,7 +837,7 @@ class Attempt:
             return broken(r) or "app_check_failed"
         display = os.environ.get("WAYLAND_DISPLAY")
         if display:
-            display = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", display)
+            display = os.path.join(runtime_folder(), display)
             r = self.inside("display", "test", "-S", display)
             if broken(r):
                 return broken(r)
@@ -858,7 +880,7 @@ class Attempt:
                     raise Failed("container_exited")
                 if refused and (refused != "storage_mount_failure" or self.starts >= MAX_STARTS):
                     raise Failed(refused)
-                self.waiting_for = "container_start_timeout"
+                self.waiting_for = refused or "container_start_timeout"
                 if not unsure:
                     if refused:
                         self.sleep(min(T.poll * 4 ** self.starts, self.ready_by - time.monotonic()))
@@ -908,23 +930,24 @@ class Attempt:
         env = {**os.environ, "DBX_CONTAINER_MANAGER": "podman", MARK: mark,
                # If the box vanished this instant, distrobox must not make a new one: it asks, and gets no answer.
                "DBX_NON_INTERACTIVE": "0"}
-        self.sleep(0)  # Not after all, if this program was told to end or gave up on this try.
         launch = Launch(0, mark)
         if not self.remember(launch):
             # Then nobody else could know of it, should this launcher end.
             raise Failed("state_unwritable")
-        self.kept.launch = launch
+        self.kept.launch, self.kept.mark = launch, mark
         self.adopting = True
         adopt(True)
         try:
+            if not self.in_time(self.ready_by):
+                raise Failed("handoff_timeout")
             # Council's own output goes where the menu entry's always went.
             helper = subprocess.Popen([self.distrobox, "enter", self.box, "--", self.app], env=env,
                                       stdin=subprocess.DEVNULL, start_new_session=True)
-        except OSError:
+        except (OSError, Failed, Cancelled) as e:
             self.adopting = False
             adopt(False)
             self.settled()
-            raise Failed("launch_failed")
+            raise Failed("launch_failed") if isinstance(e, OSError) else e
         launch.pid = helper.pid
         launch.known[helper.pid] = (status(helper.pid) or (0,) * 4)[3]
         self.remember(launch)
@@ -936,7 +959,9 @@ class Attempt:
         except BaseException:
             helper.poll()
             if app_processes(self.app):
-                launch.seen = True
+                if not launch.seen:
+                    launch.seen = True
+                    self.remember(launch)
                 self.kept.helper = helper  # Council is there, so nothing here may end anything any more.
             else:
                 self.give_up(launch)
@@ -1002,14 +1027,15 @@ class Attempt:
             raise Failed("not_on_host")
         if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
             raise Failed("no_graphical_session")
-        self.socket = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}",
-                                   "council", "mcp.sock")
-        if self.folder is None or not self.sure:
-            # No lock without a folder, but a Council that is open can be found without one.
+        self.socket = os.path.join(runtime_folder(), "council", "mcp.sock")
+        try:
+            locked = self.take_lock()
+        except Failed:
+            # Nothing is launched without the lock, but a Council that is open can be found without it.
             if self.already_open():
                 return "already_open", None
-            raise Failed("state_unwritable" if self.sure else "account_lookup_failed")
-        if not self.take_lock():
+            raise
+        if not locked:
             return ("already_open" if self.answers() else "already_opening"), None
         try:
             if self.already_open():
@@ -1068,10 +1094,12 @@ def notify(text):
             end(child)
 
 
-def show(argv, **output):
-    """Show a window and wait for the person. Returns its exit code, or None if it can't be started."""
+def show(argv):
+    """Show a window and wait for the person. Returns its exit code, or None if it can't be started. What it
+    prints goes nowhere: this program's own output can be a journal that takes no more, and would block it."""
     try:
-        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, start_new_session=True, **output)
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return None
     code = None
@@ -1099,7 +1127,6 @@ def report(reason, log):
     if log.path is not None:
         text += f"\n\nDetails: {log.path}"
     say(f"{reason}: {text}")
-    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     for argv in (["kdialog", "--title", "Council", "--error", text],
                  ["zenity", "--error", "--no-markup", "--title=Council", f"--text={text}"],
                  ["xmessage", "-center", text],
@@ -1108,7 +1135,7 @@ def report(reason, log):
         if path is None:
             continue
         begin = time.monotonic()
-        code = show([path, *argv[1:]], **quiet)
+        code = show([path, *argv[1:]])
         # Closing a window can also give a non-zero code. One that failed to appear ends at once.
         if code == 0 or (code is not None and time.monotonic() - begin > 1.5):
             log("fallback", tool=argv[0].replace("-", "_"))
@@ -1207,14 +1234,13 @@ def main(argv=None):
     begin = time.monotonic()
 
     def prepare(log):
-        folder, sure = state_folder()
-        return folder, sure, Log(folder) if log.path is None else log
+        return Log(state_folder()) if log.path is None else log
 
     def prepared(log):
         """In a thread, in case the disk or the account database doesn't answer."""
-        return within(T.account + T.query, lambda: prepare(log), (None, True, log))
+        return within(T.account + T.query, lambda: prepare(log), log)
 
-    folder, sure, log = prepared(Log(None))
+    log = prepared(Log(None))
     try:
         args = parse(argv)
     except ValueError as e:
@@ -1229,15 +1255,14 @@ def main(argv=None):
         tries += 1
         log("begin", attempt=tries)
         code, helper = 0, None
-        attempt = Attempt(args.box, args.app, folder, log, kept, sure, begin)
+        attempt = Attempt(args.box, args.app, log, kept, begin)
         try:
             result, helper = supervise(attempt)
         except Failed as e:
             log("result", result="failed", reason=e.reason, attempt=tries)
             if report(e.reason, log):
                 begin = time.monotonic()
-                if kept.lock is None:
-                    folder, sure, log = prepared(log)
+                log = prepared(log)
                 continue
             code = 1
             if kept.lock is not None:
@@ -1253,8 +1278,7 @@ def main(argv=None):
             # Stay as long as Council does, as `distrobox enter` did: the desktop may end what is left of a
             # menu entry when its first process ends.
             log("ended", exit_code=stay(helper, args.app))
-            if kept.launch is not None:
-                attempt.finish()
+            attempt.finish()
         log.flush()
         return code
 

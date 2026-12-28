@@ -30,7 +30,8 @@ council-startup-dialog.py --diagnostics ABSOLUTE_SANITIZED_LOG_PATH --reason SAF
 
 Exit 10 means the user chose Retry, 0 that they closed it. Anything else, including a missing file, means
 the window couldn't be shown: the launcher then tries `kdialog`, `zenity`, `xmessage` and `notify-send`, and
-always writes the same sentence to its own error output. The start-up lock is free while the window is open, unless
+always writes the same sentence to its own error output. What these windows print is thrown away, because a journal
+that takes no more would block them. The start-up lock is free while the window is open, unless
 a launch is open that couldn't be noted (see below),
 and the window has no time limit, since it waits for a person. So it must exit non-zero by itself when it
 can't draw.
@@ -73,7 +74,9 @@ Anyone who changes `mcp::socket_path` or the `mcp`/`node` arguments in `main.rs`
 ## What a click does
 
 1. Takes a lock. A second click while one is under way ends with a notification. The system drops the lock
-   with the process, so it can't go stale.
+   with the process, so it can't go stale. The lock file, which also holds the note about a launch, is always
+   `$XDG_RUNTIME_DIR/council-startup/launcher.lock` (`/run/user/UID/…` when that isn't set). It doesn't depend on where
+   the log goes and there is no second choice: if it can't be used, nothing is launched (`state_unwritable`).
 2. If Council already runs, in the box or not, leaves it alone and says so.
 3. Asks Podman for the box's state. It starts a stopped box with `podman start`, and waits for one that is
    stopping, restarting or being removed. It never stops, removes, creates or unpauses one.
@@ -93,6 +96,7 @@ Anyone who changes `mcp::socket_path` or the `mcp`/`node` arguments in `main.rs`
 | Looking up the user's account, within the limit above | 5 |
 | `podman start` / any other Podman question | 45 / 10, never past the limit above |
 | Until Council's process is there / answers | 30 / 45 |
+| Starting any program for this, `distrobox enter` included | not after the 120 above |
 | The whole start, checked from another thread | about 5 minutes |
 
 Waiting between looks grows from 0.25 to 3 seconds. `podman start` runs again only after one failure, up to
@@ -106,7 +110,8 @@ After that, only the user's Retry or a new click tries again.
 Every launch puts a random mark in the environment, which `distrobox enter` passes into the box. While it launches,
 the launcher also adopts whatever loses its parent (Linux's "child subreaper"). So it finds everything that carries
 the mark or descends from the launch, whatever it is called and even without its environment. The lock file notes
-these processes by pid and start time, for Retry and for a later launcher.
+these processes by pid and start time, for a later launcher, and for Retry, which reads it anew because another click
+may have launched meanwhile.
 
 - While no Council process exists, everything of it on the host is ended, also what outlives its parent. The same
   happens when the launcher itself is ended during the start, as at logout.
@@ -126,9 +131,7 @@ these processes by pid and start time, for Retry and for a later launcher.
 - Once Council was seen there is nothing left to protect, and the note is cleared if it can't be updated.
 
 **The account.** Its name and home can come from a server, so the lookup runs in a thread with its own limit. Too slow
-and unknown are both `account_lookup_failed`. A Council that is already open is found without it. Without `HOME`, the
-folder for the log and the lock depends on it too. Then the log goes to `$XDG_RUNTIME_DIR/council-startup/`, and
-nothing is launched, because a lock there wouldn't keep out a launcher that did find the account.
+and unknown are both `account_lookup_failed`. A Council that is already open is found without it.
 
 After Council opened, the launcher looks once a second whether it is still there. A helper that outlives it by 10
 seconds is ended. If the launcher was killed meanwhile, the next one does that. What Council itself leaves running, such
@@ -160,8 +163,18 @@ paths. A thread of its own writes it, so a disk that doesn't answer delays neith
   opening Council another way or restarting the computer clears it.
 - On a file system that turned read-only during a launch, the file can't be cut back either. If the launcher is then
   ended too, the next one relies on the last note that was written.
+- The lock file goes with the runtime folder at the end of the last login session, or if someone deletes it. A launch
+  still under way then is unknown to the next one.
 - A launcher frozen in the system itself keeps the lock, so further clicks only say that Council is opening.
 - The failure window has no time limit. If it hangs without showing, only the log tells.
+
+Found in review and still open, as they touch neither a second launch nor the time limits:
+
+- A Council that replaces another within the 2 seconds after its answer is reported as already open without being asked
+  itself.
+- `distrobox enter` goes by the desktop's `USER`, the checks before it by the account database. If the two differ, the
+  checks were made for another name.
+- After Council closed, only the first helper process is watched. Something that this one left on the host can stay.
 
 Tests: `python3 -B -m unittest test_council_launcher` in `scripts/proof_tests`, part of the proof's script tests. They
 have to pass on Python 3.12 too: a signal during `Thread.join` behaves differently there.
