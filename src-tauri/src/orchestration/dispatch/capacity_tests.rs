@@ -833,7 +833,7 @@ fn a_replaced_review_keeps_no_project_slot() {
             "disconnected":true,"disconnect":{"cause":"launcher_exit","at":at,"exit_code":1,"turn":format!("turn-{}", item.id),"item":item.id}}));
     };
     let next = w.next("docs");
-    let question = |status: &str, ago: i64| w.message(&review, status, ago);
+    let question = |status: &str, ago: i64| w.asks(&review, status, ago);
     let asked = question("cloud_uncertain", 2 * MIN);
     exit(MIN, &asked);
     assert_eq!(w.hold(&next).as_deref(), Some("parallel_limit"), "nobody has taken its place");
@@ -899,6 +899,13 @@ impl World {
     fn says(&self, t: &Thread, label: &str, status: &str, ago: i64) -> crate::store::Item {
         let i = self.message(t, status, ago);
         self.st.store.conn().execute("UPDATE thread_items SET label=?2 WHERE id=?1", params![i.id, label]).unwrap();
+        i
+    }
+
+    /// Council's own question to a lost review.
+    fn asks(&self, t: &Thread, status: &str, ago: i64) -> crate::store::Item {
+        let i = self.message(t, status, ago);
+        self.st.store.conn().execute("UPDATE thread_items SET text=?2 WHERE id=?1", params![i.id, autopilot::ASK_VERDICT]).unwrap();
         i
     }
 
@@ -1010,22 +1017,28 @@ fn a_replaced_review_keeps_its_slot_while_its_launcher_is_attached() {
 /// after it. What counts is whose turn was lost and which message came last, not when it was written.
 #[test]
 fn a_replaced_review_that_got_new_work_keeps_its_slot() {
-    // The messages in their order, all older than the replacement, and which one's turn was lost.
+    const ASKED: &str = "Council's own question";
+    // The messages in their order, by who sent them, all older than the replacement, and which one's turn was lost.
     type Messages = &'static [(&'static str, &'static str)];
-    let cases: [(&str, Messages, Option<usize>, bool); 7] = [
+    let cases: [(&str, Messages, Option<usize>, bool); 11] = [
         ("the first turn", &[], None, true),
-        ("Council's question", &[("Council", "cloud_uncertain")], Some(0), true),
-        ("work that ended before the question", &[("Coordinator", "cloud_sent"), ("Council", "cloud_uncertain")], Some(1), true),
-        ("the coordinator's turn", &[("Council", "cloud_acknowledged"), ("Coordinator", "cloud_uncertain")], Some(1), false),
+        ("Council's question", &[(ASKED, "cloud_uncertain")], Some(0), true),
+        ("work that ended before the question", &[("Coordinator", "cloud_sent"), (ASKED, "cloud_uncertain")], Some(1), true),
+        ("the coordinator's turn", &[(ASKED, "cloud_acknowledged"), ("Coordinator", "cloud_uncertain")], Some(1), false),
         ("the coordinator's turn, settled by hand", &[("Coordinator", "cloud_acknowledged")], Some(0), false),
-        ("a question after the coordinator's turn", &[("Coordinator", "cloud_acknowledged"), ("Council", "cloud_uncertain")], Some(1), false),
-        ("the exit is an older turn's", &[("Council", "cloud_acknowledged"), ("Coordinator", "cloud_sent")], Some(0), false),
+        ("a question after the coordinator's turn", &[("Coordinator", "cloud_acknowledged"), (ASKED, "cloud_uncertain")], Some(1), false),
+        ("the exit is an older turn's", &[(ASKED, "cloud_acknowledged"), ("Coordinator", "cloud_sent")], Some(0), false),
+        // The user can be named Council too. That is a name on a message, not where it came from.
+        ("the turn of a user named Council", &[("Council", "cloud_uncertain")], Some(0), false),
+        ("the same, settled by hand", &[("Council", "cloud_acknowledged")], Some(0), false),
+        ("a question after that user's turn", &[("Council", "cloud_acknowledged"), (ASKED, "cloud_uncertain")], Some(1), false),
+        ("that user's work ended before the question", &[("Council", "cloud_sent"), (ASKED, "cloud_uncertain")], Some(1), true),
     ];
     for (what, messages, lost, free) in cases {
         let mut w = saved_world(1);
         let target = w.worker(&w.project, "codex", true, "idle", "src/a");
         let review = w.review_of(&target);
-        let sent: Vec<_> = messages.iter().map(|(label, status)| w.says(&review, label, status, HOUR)).collect();
+        let sent: Vec<_> = messages.iter().map(|(from, status)| if *from == ASKED { w.asks(&review, status, HOUR) } else { w.says(&review, from, status, HOUR) }).collect();
         w.replaced(&target, &review, 10 * MIN);
         w.monitored(&review, w.exited(MIN, "last", lost.map(|n| sent[n].id.as_str())));
         assert_eq!((w.hold(&w.next("docs")).is_none(), w.on_account()), (free, 1), "{what}");

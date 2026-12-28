@@ -123,8 +123,9 @@ pub(crate) fn lost(store: &Store, t: &Thread, now: i64) -> anyhow::Result<bool> 
 }
 
 /// Council put another review in the place of this lost one (`autopilot::replace_lost`), its launcher
-/// is gone, and nobody but Council gave it work since. It writes nothing and nobody waits for it any
-/// more, so it needs no slot in its project. It may still run in Codex, so its account goes on counting it.
+/// is gone, and it got nothing but Council's question for its verdict since. It writes nothing and
+/// nobody waits for it any more, so it needs no slot in its project. It may still run in Codex, so its
+/// account goes on counting it.
 ///
 /// Council replaces a review while its launcher may still run, so the replacement alone proves nothing.
 /// Anything that doesn't fit keeps the slot until the review is `lost`.
@@ -139,18 +140,19 @@ pub(crate) fn replaced_review(store: &Store, t: &Thread) -> anyhow::Result<bool>
     }
     let c = store.conn();
     super::autopilot::init(&c)?;
-    // Somebody else's message is newer work if it was written after the replacement, if its turn is the
-    // one that was lost, if it was sent after that turn's own message (the first turn has none), or if
-    // it may have arrived and no end was seen. A message can wait from before the replacement and be
-    // sent after it. The brief is a message too, without a delivery status.
+    // Only Council's own question gives no work. The label alone doesn't show that it is one: it is the
+    // sender's name, and a user can be named Council. Any other message is newer work if it was written
+    // after the replacement, if its turn is the one that was lost, if it was sent after that turn's own
+    // message (the first turn has none), or if it may have arrived and no end was seen. A message can
+    // wait from before the replacement and be sent after it. The brief is a message too, without a delivery status.
     // The monitor's state is read as it was saved: reading a thread turns "connecting" into "stale".
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM autopilot_actions a WHERE a.action='lost:'||?1 AND a.completed=1
            AND (SELECT json_extract(t.cloud_monitor,'$.state') IN ('unknown','stale') FROM threads t WHERE t.id=?1)
-           AND NOT EXISTS(SELECT 1 FROM thread_items i WHERE i.thread_id=?1 AND i.kind='user' AND i.label<>'Council'
+           AND NOT EXISTS(SELECT 1 FROM thread_items i WHERE i.thread_id=?1 AND i.kind='user' AND NOT (i.label='Council' AND i.text=?3)
              AND (i.created_at>=a.created_at OR i.id=?2 OR (i.status GLOB 'cloud_*' AND (i.status NOT IN ('cloud_sent','cloud_failed')
                OR i.rowid>coalesce((SELECT l.rowid FROM thread_items l WHERE l.id=?2),0))))))",
-        rusqlite::params![t.id, exit.item], |r| r.get(0))?)
+        rusqlite::params![t.id, exit.item, super::autopilot::ASK_VERDICT], |r| r.get(0))?)
 }
 
 /// The exit of this turn's launcher, if that is the last thing that happened here. No other cause says

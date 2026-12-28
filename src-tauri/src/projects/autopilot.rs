@@ -93,7 +93,8 @@ const LOST_QUESTIONS: usize = 2;
 const NO_VERDICT_MS: i64 = 10 * 60_000;
 /// Reviews of finished workers, and ones that ended without a verdict, are only replaced this long.
 const ASKED_RECENTLY_MS: i64 = 2 * 24 * 60 * 60_000;
-const ASK_VERDICT: &str = "Council lost the connection to this task before your review ended. If you have finished the review, don't repeat it: reply with your summary and end with the same COUNCIL_VERDICT line as before. If you haven't, finish it first and then reply that way.";
+/// What Council itself asks a lost review. Its text tells it apart from a message of a user named Council.
+pub(crate) const ASK_VERDICT: &str = "Council lost the connection to this task before your review ended. If you have finished the review, don't repeat it: reply with your summary and end with the same COUNCIL_VERDICT line as before. If you haven't, finish it first and then reply that way.";
 /// Times Council resumes a crashed worker by itself at one commit before it escalates. A new commit
 /// is progress, so it starts a new budget, up to `CRASH_RESUMES_TOTAL` for the worker's lifetime.
 pub const CRASH_RESUMES: u32 = 2;
