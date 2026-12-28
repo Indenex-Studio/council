@@ -1,0 +1,130 @@
+// One project's open Design Studio: the current snapshot, what people wrote, and where the reader is.
+import { api, onEvent } from "../api.svelte";
+import { buildSnapshot } from "./adapt";
+import type { DesignRecord, DesignState, Edge, Entry, EntryDataOf, EntryKind, Snapshot } from "./types";
+
+export type Tab = "home" | "library" | "encyclopedia" | "progression" | "economy" | "visuals" | "decisions" | "delivery" | "quests";
+/** What is open. `subject` is a record, page, media or quest ID; `anchor` a heading in a page. */
+export interface Place { tab: Tab; subject?: string | null; anchor?: string }
+
+export const TABS: readonly (readonly [Tab, string])[] = [
+  ["home", "Overview"], ["library", "Library"], ["encyclopedia", "Encyclopedia"], ["progression", "Progression"], ["economy", "Economy"],
+  ["visuals", "Visuals"], ["quests", "Quests"], ["decisions", "Decisions"], ["delivery", "Delivery"],
+];
+
+const emptyState: DesignState = { enabled: false, current: null, revisions: [], entries: [] };
+const memoryKey = (project: string) => "council.design." + project;
+
+export class Studio {
+  state = $state.raw<DesignState>(emptyState);
+  snapshot = $state.raw<Snapshot | null>(null);
+  loading = $state(true);
+  error = $state<string | null>(null);
+  place = $state.raw<Place>({ tab: "home" });
+  recent = $state.raw<Place[]>([]);
+  /** Per-tab filters, scroll positions and the like. JSON values only. Survives reopening the project. */
+  private memory: Record<string, unknown> = {};
+  private history: Place[] = [];
+  private run = 0;
+  private stop: (() => void) | undefined;
+
+  readonly byId = $derived(new Map((this.snapshot?.records ?? []).map(r => [r.id, r])));
+  readonly out = $derived(group(this.snapshot?.edges ?? [], e => e.from));
+  readonly in = $derived(group(this.snapshot?.edges ?? [], e => e.to));
+
+  constructor(readonly projectId: string) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(memoryKey(projectId)) ?? "{}");
+      this.memory = saved.memory ?? {};
+      this.recent = saved.recent ?? [];
+      if (TABS.some(([t]) => t === saved.place?.tab)) this.place = saved.place;
+    } catch { /* A damaged or blocked store only loses the last position. */ }
+  }
+
+  async open() {
+    // Another window or a paired device changed something.
+    const run = this.run;
+    const off = await onEvent<{ project_id: string }>("design-changed", p => { if (p.project_id === this.projectId) void this.load(); });
+    if (run !== this.run) return off(); // Closed meanwhile.
+    this.stop = off;
+    await this.load();
+  }
+  close() { this.stop?.(); this.run++; }
+
+  async load() {
+    const run = ++this.run;
+    try {
+      const state = await api.designGet(this.projectId);
+      if (run !== this.run) return;
+      if (state.current !== this.snapshot?.revision) {
+        const next = state.current ? await buildSnapshot(this.projectId, state.current, state.revisions.find(r => r.id === state.current)?.label ?? "") : null;
+        if (run !== this.run) return;
+        this.snapshot = next;
+      }
+      this.state = state;
+      this.error = null;
+    } catch (e) {
+      if (run === this.run) this.error = String(e);
+    } finally {
+      if (run === this.run) this.loading = false;
+    }
+  }
+
+  // ---- navigation
+  go(place: Place) {
+    if (place.tab === this.place.tab && place.subject === this.place.subject && place.anchor === this.place.anchor) return;
+    this.history = [...this.history.slice(-49), this.place];
+    this.place = place;
+    if (place.subject) this.recent = [place, ...this.recent.filter(p => p.subject !== place.subject)].slice(0, 12);
+    this.persist();
+  }
+  back() {
+    const last = this.history.at(-1);
+    if (!last) return;
+    this.history = this.history.slice(0, -1);
+    this.place = last;
+    this.persist();
+  }
+  /** Opens whatever an ID belongs to, on the tab made for it. */
+  openId(id: string, anchor?: string) {
+    const s = this.snapshot;
+    const tab: Tab | null = this.byId.has(id) ? "encyclopedia" : s?.pages.some(p => p.id === id) ? "library" :
+      s?.media.some(m => m.id === id) ? "visuals" : s?.quests.some(q => q.id === id) ? "quests" : null;
+    if (tab) this.go({ tab, subject: id, anchor });
+  }
+  title(id: string): string {
+    const s = this.snapshot;
+    return this.byId.get(id)?.title ?? s?.pages.find(p => p.id === id)?.title ?? s?.media.find(m => m.id === id)?.title ??
+      s?.quests.find(q => q.id === id)?.title ?? id;
+  }
+  recall<T>(key: string, fallback: T): T { return key in this.memory ? this.memory[key] as T : fallback; }
+  remember(key: string, value: unknown) { this.memory[key] = $state.snapshot(value); this.persist(); }
+  private persist() {
+    try { localStorage.setItem(memoryKey(this.projectId), JSON.stringify({ place: this.place, recent: this.recent, memory: this.memory })); } catch { /* Private mode. */ }
+  }
+
+  // ---- what people write
+  entries<K extends EntryKind>(kind: K, subject?: string | null): Entry<K>[] {
+    return (this.state.entries as Entry<K>[]).filter(e => e.kind === kind && (subject === undefined || e.subject === subject));
+  }
+  /** Leave `id` out to add. Decisions can only be added; notes, presets and stages can be changed. */
+  async save<K extends EntryKind>(kind: K, subject: string | null, data: EntryDataOf[K], id?: string): Promise<Entry<K>> {
+    const saved = await api.designEntrySave(this.projectId, { id: id ?? null, kind, subject, revision: this.snapshot?.revision ?? "", data: $state.snapshot(data) as EntryDataOf[K] });
+    this.state = { ...this.state, entries: [saved, ...this.state.entries.filter(e => e.id !== saved.id)] };
+    return saved as Entry<K>;
+  }
+  async remove(id: string) {
+    await api.designEntryDelete(this.projectId, id);
+    this.state = { ...this.state, entries: this.state.entries.filter(e => e.id !== id) };
+  }
+  record(id: string | null | undefined): DesignRecord | undefined { return id ? this.byId.get(id) : undefined; }
+}
+
+function group(edges: Edge[], key: (e: Edge) => string) {
+  const map = new Map<string, Edge[]>();
+  for (const e of edges) {
+    const list = map.get(key(e));
+    if (list) list.push(e); else map.set(key(e), [e]);
+  }
+  return map;
+}

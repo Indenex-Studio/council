@@ -3,6 +3,7 @@
 import type { OrchestrationInput, OrchestrationPolicy, Account, Artifact, Chat, IndexTopic, Item, KnowledgeEntry, Message, Parked, Project, Seat, Settings, SetupReport, TestResult, Thread } from "./api.svelte";
 import { mockDashboard } from "./dashboardMock";
 import { mockOverview } from "./optimization/mock";
+import { isDesign, mockDesign } from "./design/mock";
 
 const policies = new Map<string, OrchestrationPolicy>();
 let arts: (Artifact & { contents: string[] })[] = [];
@@ -203,6 +204,7 @@ function saveEdits(args: Values) {
 }
 
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (isDesign(cmd)) return await mockDesign(cmd, args ?? {}, project_id => fire("design-changed", { project_id })) as T;
   await wait(150);
   function timeline(items: Item[]) {
     const limit = typeof args.limit === "number" ? args.limit : items.length;

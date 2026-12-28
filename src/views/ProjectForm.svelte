@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { designEnabled } from "../lib/design/enabled.svelte";
   import { autoClear } from "../lib/flash.svelte";
   // (`edited` is set by the first input event in the form, so a slow load never overwrites typing.)
   import { app } from "../lib/state.svelte";
@@ -172,6 +173,12 @@
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.repo_settings} /> <span>Claude uses the repo's CLAUDE.md, skills and .claude settings <span class="small muted block">For the coordinator and Claude workers. Includes the repo's .claude/settings.json (its hooks and permissions), never your personal ~/.claude settings. Codex always reads AGENTS.md.</span></span></label>
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.coordinator_approves} /> <span>Let the coordinator approve workers' routine commands <span class="small muted block">Builds, tests, git commits, your tools. Anything that pushes, deletes, uses the network or needs sudo still asks you, and you can always answer first.</span></span></label>
     </div>
+    {#if start}
+      <span>Design Studio<span class="small muted block">For projects that make a game.</span></span>
+      <div class="accts">
+        <label class="check top"><input type="checkbox" checked={designEnabled.on[start.id] ?? false} onchange={(e) => { const box = e.currentTarget; designEnabled.set(start!.id, box.checked).catch((x) => { box.checked = !box.checked; err = String(x); }); }} /> <span>Show the Design tab <span class="small muted block">Design pages, recipes, art, economy studies and decisions, from a folder you import. Applies at once. Turning it off hides the tab and keeps everything.</span></span></label>
+      </div>
+    {/if}
     <span>Player reports<span class="small muted block">Problems that players or users report as GitHub issues.</span></span>
     <div class="accts">
       <label class="check top"><input type="checkbox" bind:checked={f.worker_tools.player_reports.enabled} /> <span>Start work on new reports automatically <span class="small muted block">Council checks for new reports every minute, the coordinator sorts them, and each real bug gets one cloud worker, crashes and lost progress first. Reports filed before you turn this on stay as they are. Needs the GitHub repo above, GitHub features and a coordinator.</span></span></label>
