@@ -249,15 +249,16 @@ async fn coordinator_runs_workers_through_mcp() {
     let (err, out) = rv.tool("record_review", json!({"id": "1", "expected_sha": reviewed, "passed": false, "summary": "Missing tests for the login path."}));
     assert!(err && out.contains("review_checklist"), "a verdict without a report: {out}");
     let args = review(&mut rv, &wt1, &reviewed, "FAIL", "Missing tests for the login path.");
+    // A failure's claims about runs are checked like a pass's.
+    let (err, out) = rv.tool("record_review", args.clone());
+    assert!(err && out.contains("no passing run"), "a run Council never saw: {out}");
+    st.settings.write().unwrap().command_allowlist.push("python3 -m unittest".into());
+    prove(&mut rv, &reviewed);
     let (err, out) = rv.tool("record_review", args);
     assert!(!err, "{out}");
     let (err, out) = h.tool("open_pr", json!({"id": "1"}));
     assert!(err && out.contains("latest review failed") && out.contains("Missing tests"), "{out}");
     let args = review(&mut rv, &wt1, &reviewed, "PASS", "Looks good; tests pass.");
-    let (err, out) = rv.tool("record_review", args.clone());
-    assert!(err && out.contains("no passing run"), "a run Council never saw: {out}");
-    st.settings.write().unwrap().command_allowlist.push("python3 -m unittest".into());
-    prove(&mut rv, &reviewed);
     let (err, out) = rv.tool("record_review", args);
     assert!(!err, "{out}");
     let rev = st.store.items(&w1id, None).unwrap().into_iter().rev().find(|i| i.kind == "review").unwrap();

@@ -66,10 +66,15 @@ fn enforce(st:&AppState,t:&Thread,head:&str,review:&Item)->Result<()> {
     if crate::orchestration::dispatch::critical(&st.store,t)? {
         crate::orchestration::dispatch::critical_verdicts(&st.store,t,head)?;
     }
-    if let Some(why) = super::review_rounds::held(&st.store, &t.id, head)? {
-        bail!("{why}");
-    }
     Ok(())
+}
+
+/// No reviewer says that this commit must change, whatever the latest review says.
+fn uncontested(st: &AppState, t: &Thread, head: &str) -> Result<()> {
+    match super::review_rounds::held(&st.store, &t.id, head)? {
+        Some(why) => bail!("{why}"),
+        None => Ok(()),
+    }
 }
 
 async fn capture(st: &AppState, sink: &Sink, t: &Thread) -> Result<Approval> {
@@ -158,6 +163,7 @@ fn evidence_at(st: &AppState, stale: Option<&Sink>, t: &Thread, commit: &str) ->
         "The latest review failed: {}",
         review.text
     );
+    uncontested(st, t, commit)?;
     if d["branch"].as_str() != t.branch.as_deref()
         || d["commit"] != commit
         || verify_review_sha(d["expected_sha"].as_str(), commit).is_err()
@@ -249,6 +255,7 @@ impl Approval {
             })?;
         }
         enforce(st,t,&self.commit,&self.review)?;
+        uncontested(st, t, &self.commit)?;
         st.store
             .publication_checkpoint(t, &self.repo, &self.review, self.signoff.as_ref(), finish)
     }
