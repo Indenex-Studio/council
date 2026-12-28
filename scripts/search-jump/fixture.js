@@ -96,20 +96,30 @@ window.measureJump = async (query, id, role, loaded) => {
   const who = hits[0].querySelector(".who").textContent;
   if (who !== label) throw Error(`The result is from ${who}, not ${label}`);
   const from = scroller.scrollTop;
+  // The highlight fades after 2.2 s, which can be over before a slow computer has drawn enough still frames.
+  // Record it when it is set.
+  const marked = new Set();
+  const marks = new MutationObserver(records => {
+    for (const { target } of records) if (target.classList.contains("flash")) marked.add(target.dataset.item);
+  });
+  marks.observe(scroller, { subtree: true, attributeFilter: ["class"] });
   hits[0].click();
   // A reply jump scrolls smoothly. Watch every frame until it has been still for a while.
   let still = 0, last = NaN;
   for (let i = 0; i < 600 && still < 30; i++) {
     await frame();
     sample();
-    still = scroller.scrollTop === last && find(`[data-item="${id}"]`) ? still + 1 : 0;
+    still = scroller.scrollTop === last && marked.size ? still + 1 : 0;
     last = scroller.scrollTop;
   }
+  marks.disconnect();
+  if (!marked.size) throw Error("The jump did not mark its target");
   if (still < 30) throw Error("Jump did not settle");
+  if ([...marked].join() !== id) throw Error(`The jump marked ${[...marked]}, not ${id}`);
   if (Math.abs(last - from) < 100) throw Error("The conversation did not scroll");
   const target = find(`[data-item="${id}"]`);
+  if (!target) throw Error(`${id} is gone after the jump`);
   if (!isRole(target)) throw Error(`${id} is not a ${role} row`);
-  if (!target.classList.contains("flash")) throw Error("The jump did not mark its target");
   const row = target.getBoundingClientRect();
   // A row counts as reached when its middle shows in every box that clips it.
   const middle = (row.top + row.bottom) / 2;
