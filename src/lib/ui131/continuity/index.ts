@@ -1,0 +1,282 @@
+// Navigation continuity for the redesign (#131): where a reader was in a conversation, what had
+// keyboard focus, and where to go back to. Holds IDs, pixel offsets and carets only. Message text
+// stays with Timeline and historyCache, unsent text with projectDraft, draftFor and groupDraft.
+// How the shell and the chat use this: README.md in this folder.
+import { tick } from "svelte";
+import { follow, type ReadingPosition } from "../../follow";
+import { onForget, type Kind } from "../../historyCache";
+import type { View } from "../../state.svelte";
+
+/** One conversation. An ID that turns up under another project is another conversation. */
+export type Place = { readonly kind: Kind; readonly id: string; readonly projectId: string | null };
+export const projectPlace = (id: string): Place => ({ kind: "project", id, projectId: id });
+export const threadPlace = (id: string, projectId: string): Place => ({ kind: "thread", id, projectId });
+export const chatPlace = (id: string, projectId: string | null): Place => ({ kind: "chat", id, projectId });
+
+/** The conversation a view shows, if any. `askChat` is the chat open in Ask. */
+export function placeOf(view: View, askChat: { id: string; project_id?: string | null } | null = null): Place | null {
+  if (view.kind === "thread") return threadPlace(view.id, view.projectId);
+  if (view.kind === "ask") return askChat && chatPlace(askChat.id, askChat.project_id ?? null);
+  if (view.kind !== "project") return null;
+  if (view.section === "chat") return projectPlace(view.id);
+  return view.section === "group" && view.chat ? chatPlace(view.chat, view.id) : null;
+}
+/** The view that shows a conversation. An Ask chat also needs `chat.open(place.id)`. */
+export function viewOf(place: Place): View {
+  if (place.kind === "project") return { kind: "project", id: place.id, section: "chat" };
+  if (place.projectId === null) return { kind: "ask" };
+  if (place.kind === "thread") return { kind: "thread", id: place.id, projectId: place.projectId };
+  return { kind: "project", id: place.projectId, section: "group", chat: place.id };
+}
+
+/** How many conversations are remembered, and how many rows on each side of a reading position. */
+export const MAX_PLACES = 64;
+export const NEIGHBOURS = 8;
+
+type Reading = ReadingPosition & { after: string[]; before: string[] };
+type Memory = {
+  place: Place;
+  seen: number;
+  reading?: Reading;
+  jump?: string;
+  focus?: { name: string; caret?: [number, number] };
+};
+const memories = new Map<string, Memory>();
+// The newest visit to a conversation owns it. Anything a former visit still has in flight is ignored.
+const owners = new Map<string, Visit>();
+let visits = 0;
+const keyOf = (place: Place) => place.kind + ":" + place.id;
+
+function memoryOf(place: Place): Memory {
+  const key = keyOf(place);
+  let memory = memories.get(key);
+  if (memory?.place.projectId !== place.projectId) memory = undefined;
+  memory ??= { place, seen: 0 };
+  // Reinserting keeps the map in order of use.
+  memories.delete(key);
+  memories.set(key, memory);
+  if (memories.size > MAX_PLACES) memories.delete(memories.keys().next().value!);
+  return memory;
+}
+
+onForget(removal => {
+  const gone = ({ kind, id, projectId }: Place) => !removal || (kind === removal.kind && id === removal.id) ||
+    (removal.kind === "project" && (projectId === removal.id || (kind === "thread" && !!removal.threads?.includes(id))));
+  for (const [key, memory] of memories) if (gone(memory.place)) memories.delete(key);
+  for (const [key, visit] of owners) if (gone(visit.place)) owners.delete(key);
+});
+
+/** Call when a conversation mounts, and `leave()` when it unmounts. Reads and writes nothing else. */
+export function enter(place: Place): Visit {
+  const visit = new Visit(place);
+  memoryOf(place).seen = ++visits;
+  owners.set(keyOf(place), visit);
+  return visit;
+}
+
+/** Open this message the next time the conversation is shown, and in no other conversation. */
+export function jumpTo(place: Place, item: string) {
+  memoryOf(place).jump = item;
+}
+
+/** The conversation last open in a project (null: outside projects), to return to from another view. */
+export function lastIn(projectId: string | null, kinds: readonly Kind[] = ["project", "thread", "chat"]): Place | undefined {
+  let last: Memory | undefined;
+  for (const memory of memories.values()) {
+    const { place, seen } = memory;
+    if (seen > (last?.seen ?? 0) && place.projectId === projectId && kinds.includes(place.kind)) last = memory;
+  }
+  return last?.place;
+}
+
+export type Conversation = {
+  scroller: HTMLElement;
+  /** Selector of the user's own messages, as for `follow`. */
+  mine: string;
+  refresh(atBottom: boolean, hasMine: boolean): void;
+  /** "loading" also covers a cached preview that isn't verified yet. */
+  history(): "loading" | "older" | "complete";
+  /** Load everything older. Asked for at most once, when the remembered row isn't loaded. */
+  loadOlder(): void;
+};
+export type Following = {
+  /** Call after each render of the history, and when loading ends or fails. */
+  settle(): void;
+  stop(): void;
+};
+
+const rowOf = (s: HTMLElement, id: string) => s.querySelector<HTMLElement>(`[data-item="${CSS.escape(id)}"]`);
+
+// Rows next to a reading position, nearest first, in case its own row is deleted.
+function around(s: HTMLElement, id: string): Pick<Reading, "after" | "before"> {
+  const walk = (step: "nextElementSibling" | "previousElementSibling") => {
+    const found: string[] = [];
+    let from: Element | null | undefined = rowOf(s, id);
+    while (from && from !== s && found.length < NEIGHBOURS) {
+      for (let el = from[step]; el && found.length < NEIGHBOURS; el = el[step]) {
+        const row = el.matches("[data-item]") ? el : el.querySelector("[data-item]");
+        if (row instanceof HTMLElement && row.dataset.item) found.push(row.dataset.item);
+      }
+      // Ask lays its replies side by side inside one row.
+      from = from.parentElement;
+    }
+    return found;
+  };
+  return { after: walk("nextElementSibling"), before: walk("previousElementSibling") };
+}
+
+// The remembered row, else the nearest one that is left, else nothing: the latest message.
+function survivor(s: HTMLElement, reading?: Reading): ReadingPosition | undefined {
+  if (!reading) return;
+  if (rowOf(s, reading.id)) return { id: reading.id, offset: reading.offset };
+  const next = reading.after.find(id => rowOf(s, id));
+  // The next row moves up into the gap. It was never scrolled past, so never hide its start.
+  if (next) return { id: next, offset: Math.max(0, reading.offset) };
+  const previous = reading.before.find(id => rowOf(s, id));
+  return previous ? { id: previous, offset: 0 } : undefined;
+}
+
+const NAMED = "[data-keep-focus]";
+const usable = (el: HTMLElement | null | undefined): el is HTMLElement =>
+  !!el?.isConnected && !el.matches(":disabled") && !el.closest("[inert], [hidden]") && el.checkVisibility?.() !== false;
+function focusLost() {
+  const active = document.activeElement;
+  return !active || active === document.body || active === document.documentElement;
+}
+
+export class Visit {
+  private restored = false;
+  constructor(readonly place: Place) {}
+
+  /** False once left, re-entered elsewhere, or deleted. Check it before a late reply navigates or scrolls. */
+  get current() {
+    return owners.get(keyOf(this.place)) === this;
+  }
+  /** Wrap a callback so that it does nothing after this visit. */
+  guard<A extends unknown[]>(run: (...args: A) => void) {
+    return (...args: A) => { if (this.current) run(...args); };
+  }
+  leave() {
+    if (this.current) owners.delete(keyOf(this.place));
+  }
+
+  /** Restore the reading position, or open at the latest and follow it. Wraps `follow`: use one or the other. */
+  follow(c: Conversation): Following {
+    const { scroller } = c;
+    const memory = this.current ? memoryOf(this.place) : undefined;
+    const jump = memory?.jump;
+    if (memory) delete memory.jump;
+    // The row still to be found. Cleared as soon as it is there or the reader does something else.
+    let wanted = jump ?? memory?.reading?.id;
+    let asking = false;
+    let asked = false;
+    let stopped = false;
+
+    const start = (saved: ReadingPosition | undefined, focus: string | null) =>
+      follow(scroller, c.mine, focus, (bottom, any) => { if (!stopped) c.refresh(bottom, any); }, {
+        saved,
+        save: position => {
+          wanted = undefined;
+          if (stopped || !this.current) return;
+          memoryOf(this.place).reading = position && { ...position, ...around(scroller, position.id) };
+        },
+        reveal: () => {
+          if (stopped || c.history() === "complete") return;
+          asked = asking = true;
+          try { c.loadOlder(); } finally { asking = false; }
+        },
+      });
+    let stop = start(jump ? undefined : memory?.reading, jump ?? null);
+
+    // follow gives up its target on these too. Loading older rows for the target also unpins.
+    const events = new AbortController();
+    const options = { signal: events.signal, passive: true };
+    const cancel = () => { if (!asking) wanted = undefined; };
+    scroller.addEventListener("unpin", cancel, options);
+    scroller.addEventListener("touchmove", cancel, options);
+    scroller.addEventListener("wheel", e => { if (e.deltaY < 0) cancel(); }, options);
+
+    return {
+      settle: () => {
+        if (stopped || !this.current || !wanted) return;
+        if (rowOf(scroller, wanted)) {
+          wanted = undefined;
+          return;
+        }
+        const history = c.history();
+        // Older rows that are still there after asking for them failed to load.
+        if (history === "loading" || (history === "older" && !asked)) return;
+        wanted = undefined;
+        stop();
+        stop = start(survivor(scroller, memories.get(keyOf(this.place))?.reading), null);
+      },
+      stop: () => {
+        // A remount before the message was found, such as on a reconnect, still has to open it.
+        if (!stopped && this.current && jump && wanted === jump) memoryOf(this.place).jump ??= jump;
+        stopped = true;
+        events.abort();
+        stop();
+      },
+    };
+  }
+
+  /** Remember which `data-keep-focus="name"` control inside `root` had focus last. Returns a stop function. */
+  trackFocus(root: HTMLElement): () => void {
+    const events = new AbortController();
+    const options = { signal: events.signal, passive: true };
+    const note = (e: Event) => {
+      const el = e.target instanceof Element ? e.target.closest<HTMLElement>(NAMED) : null;
+      if (!el || !this.current) return;
+      const caret: [number, number] | undefined = el instanceof HTMLTextAreaElement ? [el.selectionStart, el.selectionEnd] : undefined;
+      memoryOf(this.place).focus = { name: el.dataset.keepFocus!, caret };
+    };
+    root.addEventListener("focusin", note, options);
+    root.addEventListener("focusout", note, options);
+    // Whatever the user does first wins over a late restore.
+    const settled = () => { this.restored = true; };
+    document.addEventListener("focusin", settled, options);
+    document.addEventListener("pointerdown", settled, options);
+    return () => events.abort();
+  }
+
+  /** Give the remembered control its focus back, once per visit, and only if nothing else has focus. */
+  restoreFocus(root: HTMLElement): boolean {
+    const focus = this.current && !this.restored ? memories.get(keyOf(this.place))?.focus : undefined;
+    if (!focus || !focusLost()) return false;
+    const el = [...root.querySelectorAll<HTMLElement>(NAMED)].find(x => x.dataset.keepFocus === focus.name);
+    if (!usable(el)) return false;
+    this.restored = true;
+    el.focus({ preventScroll: true });
+    if (focus.caret && el instanceof HTMLTextAreaElement) el.setSelectionRange(...focus.caret);
+    return true;
+  }
+}
+
+/** Focus for one rail or overlay: closing it returns focus to what opened it. */
+export class RailFocus {
+  private opener?: HTMLElement;
+  private turn = 0;
+
+  /** Call before showing the rail. */
+  opening(opener: Element | null = document.activeElement) {
+    this.turn++;
+    this.opener = opener instanceof HTMLElement && opener !== document.body ? opener : undefined;
+  }
+
+  /** `hide` closes the rail. Focus moves only if it was inside `region` and closing left it nowhere. */
+  async close(region: HTMLElement | null | undefined, hide: () => void, fallback?: () => HTMLElement | null | undefined): Promise<boolean> {
+    const turn = ++this.turn;
+    const inside = !!region?.contains(document.activeElement);
+    const opener = this.opener;
+    this.opener = undefined;
+    hide();
+    await tick();
+    if (!inside || turn !== this.turn) return false;
+    // A rail hidden by CSS alone can keep the focus inside it.
+    if (!focusLost() && !region?.contains(document.activeElement)) return false;
+    // The button that opened a rail is often replaced while the rail is open.
+    const target = [opener, fallback?.()].find(usable);
+    target?.focus({ preventScroll: true });
+    return !!target;
+  }
+}

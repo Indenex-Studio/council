@@ -65,6 +65,22 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
     if (anchor) offset = top(anchor);
   }
 
+  // Tool runs, notes and unfinished replies have no lasting ID. Save such a place by the
+  // next message when that is in view, else by the one before.
+  function reading(): ReadingPosition | undefined {
+    if (!anchor) return;
+    if (anchor.dataset.item) return { id: anchor.dataset.item, offset };
+    const find = (step: "nextElementSibling" | "previousElementSibling") => {
+      for (let el = anchor![step]; el; el = el[step]) {
+        const row = el.matches("[data-item]") ? el : el.querySelector("[data-item]");
+        if (row instanceof HTMLElement) return row;
+      }
+    };
+    const next = find("nextElementSibling");
+    const row = next && top(next) < s.clientHeight ? next : find("previousElementSibling") ?? next;
+    return row && { id: row.dataset.item!, offset: top(row) };
+  }
+
   function pause() {
     pinnedFinal = undefined;
     typing = opening = following = false;
@@ -89,7 +105,10 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
         (s.scrollTop > expected && Math.abs(previousEnd - s.scrollTop) <= 1);
       expected = s.scrollTop;
       if (following) history?.save();
-      else if (anchor?.dataset.item) history?.save({ id: anchor.dataset.item, offset });
+      else {
+        const at = reading();
+        if (at) history?.save(at);
+      }
     }
     refresh(max() - s.scrollTop < 60, hasMine);
   }
