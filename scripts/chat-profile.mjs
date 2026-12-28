@@ -89,6 +89,12 @@ async function run(browser, b, viewName, chat, phase, measured) {
       "input delay ms": s.inputs.map(i => i.delay), "input to paint ms": s.inputs.map(i => i.paint) });
     return value;
   }
+  /** Stream a reply. Whatever else happens meanwhile, the finished one must show what was streamed. */
+  async function stream(chars) {
+    const r = await page.evaluate(([id, n]) => bench.stream(id, n), [thread, chars]);
+    if (!r.words || !r.same) throw Error(`The finished reply differs from the streamed one (${chars} characters)`);
+    return r;
+  }
   await page.goto(b.url);
   await page.waitForSelector(".sidebar .project", { state: "attached" });
   // From the click to the frame that shows the chat. The stand-in answers each read after 150 ms.
@@ -121,7 +127,7 @@ async function run(browser, b, viewName, chat, phase, measured) {
     }
     save("opening", { "later visit ms": later });
     if (chat === "project") await visit("chat");
-    await page.evaluate(id => bench.stream(id, 1500), thread); // First use of every code path.
+    await stream(1500); // First use of every code path.
     await page.waitForTimeout(300);
   }
   const start = await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(bench.scroller().scrollHeight)))));
@@ -134,10 +140,10 @@ async function run(browser, b, viewName, chat, phase, measured) {
     const from = await page.evaluate(() => { const s = bench.scroller(); s.dispatchEvent(new Event("latest")); return s.scrollTop; });
     await measure(part, async () => {
       let writing = !!chars;
-      const reply = chars && page.evaluate(([id, n]) => bench.stream(id, n), [thread, chars]).finally(() => { writing = false; });
+      const reply = chars && stream(chars).finally(() => { writing = false; });
       for (let k = 0; k < 60 || writing; k++) { await page.mouse.wheel(0, -120); await page.waitForTimeout(10); }
       await page.waitForTimeout(100);
-      if (chars && !(await reply).words) throw Error("The finished reply differs from the streamed one");
+      await reply;
     });
     const to = await page.evaluate(() => bench.scroller().scrollTop);
     if (from - to < 3000) throw Error(`The wheel moved the chat only ${from - to} px`);
@@ -151,7 +157,7 @@ async function run(browser, b, viewName, chat, phase, measured) {
     await input.focus();
     const result = await measure("reply streaming", async () => {
       let streaming = true;
-      const reply = page.evaluate(([id, n]) => bench.stream(id, n), [thread, Number(o.chars)]).finally(() => { streaming = false; });
+      const reply = stream(Number(o.chars)).finally(() => { streaming = false; });
       const text = "typing while the reply arrives ";
       let typed = "";
       for (let k = 0; streaming; k++) { typed += text[k % text.length]; await page.keyboard.type(text[k % text.length]); await page.waitForTimeout(90); }
@@ -160,7 +166,6 @@ async function run(browser, b, viewName, chat, phase, measured) {
       if (got !== typed) throw Error(`The draft lost text: ${got.length} of ${typed.length}`);
       return r;
     });
-    if (!result.words) throw Error("The finished reply differs from the streamed one");
     save("reply streaming", { "reply duration ms": result.ms });
     await input.fill("");
   }
@@ -190,22 +195,31 @@ async function run(browser, b, viewName, chat, phase, measured) {
     });
     save("loading older history", { "click to shown ms": loads });
     await wheel("scrolling back in expanded history");
-    await measure("streaming in expanded history", () => page.evaluate(id => bench.stream(id, 3000), thread));
-    await measure("return to newest", () => page.evaluate(async () => {
-      const s = bench.scroller();
-      s.scrollTop = 0;
-      await new Promise(requestAnimationFrame);
-      s.dispatchEvent(new Event("latest"));
-      await new Promise(done => requestAnimationFrame(() => setTimeout(done)));
-      if (s.scrollHeight - s.clientHeight - s.scrollTop > 1) throw Error("Did not return to the newest message");
+    await measure("streaming in expanded history", () => stream(3000));
+    // From the oldest loaded message, the way the button does it, until the frame that shows the newest.
+    const jumps = await measure("return to newest", () => page.evaluate(async () => {
+      const s = bench.scroller(), list = [];
+      for (let k = 0; k < 10; k++) {
+        s.dispatchEvent(new WheelEvent("wheel", { deltaY: -1 }));
+        s.scrollTop = 0;
+        for (let f = 0; f < 6; f++) await new Promise(requestAnimationFrame);
+        if (s.scrollTop > 1) throw Error("Did not stay at the oldest loaded message");
+        const start = performance.now();
+        s.dispatchEvent(new Event("latest"));
+        await new Promise(done => requestAnimationFrame(() => setTimeout(done)));
+        list.push(performance.now() - start);
+        if (s.scrollHeight - s.clientHeight - s.scrollTop > 1) throw Error("Did not return to the newest message");
+      }
+      return list;
     }));
+    save("return to newest", { "jump to shown ms": jumps });
   }
   if (has("switch")) {
     // Leave and come back while a reply is still being written.
     await measure("switching mid-reply", async () => {
-      const reply = page.evaluate(id => bench.stream(id, 9000), thread);
+      const reply = stream(9000);
       for (let k = 0; k < 3; k++) { await nav(chat === "project" ? "worker" : "chat"); await page.waitForTimeout(150); await nav(chat === "project" ? "chat" : "worker"); await page.waitForTimeout(150); }
-      if (!(await reply).words) throw Error("Switching lost part of the reply");
+      await reply;
     });
   }
   if (o.cpuprofile && measured) {

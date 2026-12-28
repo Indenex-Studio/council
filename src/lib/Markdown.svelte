@@ -4,8 +4,8 @@
   // With a project, the worker threads the text names link to them.
   let { text, streaming = false, projectId = null }: { text: string; streaming?: boolean; projectId?: string | null } = $props();
   const named = $derived(threadsNamed(text, projectId));
-  // A message that was seen being written keeps being drawn block by block when it is finished, so that
-  // what is already on the page stays: a selection, the focused Copy button, a code block scrolled sideways.
+  // A message that was seen being written keeps being drawn block by block if this component is still there when
+  // it is finished, so that a selection, the focused Copy button and a code block's sideways scroll stay.
   let streamed = false;
   const byBlock = $derived((streamed ||= streaming));
   const html = $derived(byBlock ? "" : linkThreads(renderMarkdown(text), named));
