@@ -1,8 +1,39 @@
+diff --git a/src/lib/WorkersPane.svelte b/src/lib/WorkersPane.svelte
+index e65f278a4ec4854b803483ef4be57e0a34ddc477..cc372bd9573ee5fcdf4df4168218c9043f0be9f0 100644
+--- a/src/lib/WorkersPane.svelte
++++ b/src/lib/WorkersPane.svelte
+@@ -1,12 +1,11 @@
+ <script lang="ts">
+-  import { untrack } from "svelte";
+   import { app } from "./state.svelte";
+   import { chat } from "./chat.svelte";
+   import { projects, cloudListDetail, elapsed } from "./projects.svelte";
+   import { byNeed, isFinished } from "./reviewers";
+   import BackendMark from "./BackendMark.svelte";
+   import PendingApprovals from "./PendingApprovals.svelte";
+-  import { api, isRemote, remoteState, streamLost, type WorkerRow } from "./api.svelte";
++  import { api, isRemote, remoteState, type WorkerRow } from "./api.svelte";
+   import { isCodexHistory } from "./codexHistory";
+   import { replyTime } from "./replyTime";
+   import { workItems } from "./workers/work";
+@@ -45,12 +44,6 @@
+     else if (offlineRows !== projects.workers) offlineRows = null;
+   });
+   const connected = $derived(!remoteState.offline && offlineRows !== projects.workers && !projects.workersStale);
+-  // A single failed request also shows Remote as offline while the event stream
+-  // stays open, so no reconnect follows it. A lost stream asks when it reopens.
+-  $effect(() => {
+-    if (isRemote && !connected && !remoteState.offline && !streamLost())
+-      untrack(() => projects.confirmWorkers().catch(() => {}));
+-  });
+ 
+   // This pane spans projects. Resolve reviewer numbers only within their own
+   // project. The clock updates ages on the visible page, never the whole list.
 diff --git a/src/lib/api.svelte.ts b/src/lib/api.svelte.ts
-index 18962f6bd0fd388bd504b073a154457ce50799fa..f50e77f612c34a2eff8e0f1ca633323660bbfdf6 100644
+index 18962f6bd0fd388bd504b073a154457ce50799fa..196569bd8ab10675f2511b2af6691474d433a8fd 100644
 --- a/src/lib/api.svelte.ts
 +++ b/src/lib/api.svelte.ts
-@@ -14,14 +14,21 @@ export const remoteState = $state({ unpaired: false, offline: false });
+@@ -14,15 +14,28 @@ export const remoteState = $state({ unpaired: false, offline: false });
  
  const DESKTOP_ONLY = "That only works in Council on your computer.";
  
@@ -18,14 +49,29 @@ index 18962f6bd0fd388bd504b073a154457ce50799fa..f50e77f612c34a2eff8e0f1ca6333236
      r = await fetch(`/api/invoke/${cmd}`, { method: "POST", headers: { "content-type": "application/json", "x-council": "1" }, body: JSON.stringify(args ?? {}) });
    } catch {
 -    remoteState.offline = true;
-+    if (request > reached) remoteState.offline = true;
++    if (request > reached && !remoteState.offline) {
++      remoteState.offline = true;
++      if (!lostAt) emit("remote-lost", { stream: false });
++    }
      throw "Can't reach Council. Is your computer on, and is Tailscale connected?";
    }
 +  reached = Math.max(reached, request);
++  const back = remoteState.offline;
    remoteState.offline = false;
++  // The stream never closed, so no reconnect follows. A lost one reports its own.
++  if (back && !lostAt) emit("remote-reachable", null);
    if (r.status === 401) {
      remoteState.unpaired = true;
-@@ -61,6 +68,7 @@ function ensureSource() {
+     forgetHistory(null);
+@@ -45,6 +58,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
+ // One event stream for the whole page, shared by every listener.
+ type Listener = (payload: unknown) => void;
+ const listeners = new Map<string, Set<Listener>>();
++const emit = (name: string, payload: unknown) => listeners.get(name)?.forEach(cb => cb(payload));
+ let source: EventSource | null = null;
+ let lostAt = 0;
+ /** The event stream dropped and hasn't reopened. A request may still get through meanwhile. */
+@@ -61,6 +75,7 @@ function ensureSource() {
      }
    };
    source.onopen = () => {
@@ -33,94 +79,293 @@ index 18962f6bd0fd388bd504b073a154457ce50799fa..f50e77f612c34a2eff8e0f1ca6333236
      remoteState.offline = false;
      // Back after a while away (phone asleep): reload rather than show stale state.
      if (lostAt && Date.now() - lostAt > 20_000) location.reload();
-@@ -69,7 +77,10 @@ function ensureSource() {
+@@ -69,7 +84,10 @@ function ensureSource() {
    };
    source.addEventListener("resync", () => location.reload());
    source.onerror = () => {
 -    if (!lostAt) lostAt = Date.now();
 +    if (!lostAt) {
 +      lostAt = Date.now();
-+      listeners.get("remote-lost")?.forEach(cb => cb(null));
++      emit("remote-lost", { stream: true });
 +    }
      remoteState.offline = true;
      // A 401 closes the stream for good: check whether we're still paired, then retry.
      if (source?.readyState === EventSource.CLOSED) {
 diff --git a/src/lib/projects.svelte.ts b/src/lib/projects.svelte.ts
-index 204fe3fa18c464e26bb624767f4f4fcd0d258182..a0c9368a27be9bf3aea5f4f87f00d011235688ac 100644
+index 204fe3fa18c464e26bb624767f4f4fcd0d258182..5a09db87ca937f9e078d8ceacc1ca6b89ff2fb45 100644
 --- a/src/lib/projects.svelte.ts
 +++ b/src/lib/projects.svelte.ts
-@@ -91,10 +91,10 @@ class ProjectStore {
+@@ -91,11 +91,12 @@ class ProjectStore {
      if (this.started) return;
      this.started = true;
      observeThreads((e, prior) => this.onEvent(e, prior));
-+    await onEvent("remote-lost", () => this.workersGap(true));
++    await onEvent<{ stream: boolean }>("remote-lost", ({ stream }) => this.workersGap(stream));
++    await onEvent("remote-reachable", () => this.recoverWorkers());
      await onEvent("remote-reconnected", () => {
        // Events were missed. Nothing else asks for the workers again.
 -      this.gapAfter = this.workerRequest;
 -      this.workersStale = true;
+-      this.confirmWorkers().catch(() => {});
 +      this.workersGap(false);
-       this.confirmWorkers().catch(() => {});
++      this.recoverWorkers();
        // Bind the gap to the visit and the message visible at reconnect.
        // A later delta may already belong to a different reply.
-@@ -149,12 +149,20 @@ class ProjectStore {
+       const view = this.view;
+@@ -147,14 +148,43 @@ class ProjectStore {
+ 
+   private workerRequest = 0;
    private workersApplied = 0;
-   async loadWorkers() {
+-  async loadWorkers() {
++  /** Requests still waiting for an answer. */
++  private workersPending = new Map<number, Promise<void>>();
++
++  loadWorkers(): Promise<void> {
      const request = ++this.workerRequest;
 -    const workers = await api.workersList();
+-    // Apply in order even when sustained activity outpaces the transport.
+-    if (request < this.workersApplied) return;
++    // This answer also covers every event so far, and any retry still to come.
++    if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
++    this.refreshTimer = null;
++    this.cancelRetry();
++    const done = this.readWorkers(request).finally(() => {
++      this.workersPending.delete(request);
++      this.retryWorkers();
++    });
++    this.workersPending.set(request, done);
++    return done;
++  }
++
++  private async readWorkers(request: number) {
++    // Superseded: a newer list is already shown, or the connection broke since
++    // and the list may name workers that have changed. Failures count the same.
++    const old = () => request < this.workersApplied || request <= this.gapAfter;
 +    let workers: WorkerRow[];
 +    try {
 +      workers = await api.workersList();
 +    } catch (e) {
-+      // A newer list is already shown, or the reconnect asks for one.
-+      if (request < this.workersApplied || request <= this.gapAfter) return;
++      if (old()) return;
 +      throw e;
 +    }
-     // Apply in order even when sustained activity outpaces the transport.
--    if (request < this.workersApplied) return;
-+    // An answer from before a gap may name workers that have changed since.
-+    if (request < this.workersApplied || request <= this.gapAfter) return;
++    // While the stream is down, keep the rows already marked Unknown. The list
++    // requested when it reopens replaces them.
++    if (old() || (this.streamDown && this.workersApplied)) return;
      this.workersApplied = request;
      this.workers = workers;
 -    if (request > this.gapAfter) this.workersStale = false;
-+    if (!this.streamDown) this.workersStale = false;
++    if (!this.streamDown) {
++      this.workersStale = false;
++      this.retries = 0;
++    }
      const by: Record<string, Thread[]> = {};
      for (const w of this.workers) (by[w.thread.project_id] ??= []).push(w.thread);
      this.threads = by;
-@@ -164,11 +172,19 @@ class ProjectStore {
+@@ -164,30 +194,51 @@ class ProjectStore {
  
    /** Remote only: the workers on screen are from before a gap in the connection. */
    workersStale = $state(false);
 -  /** The last request sent before that gap. Its answer may be just as old. */
 +  /** The last request sent before that gap. Its answer may be just as old, so it is dropped. */
    private gapAfter = 0;
+-  private confirming: { request: number; done: Promise<void> } | null = null;
+-  private confirmTimer: number | undefined;
+-
+-  /** Request the workers once for everyone waiting on the same gap. A failure is asked again a few times, never on a schedule. */
+-  confirmWorkers(attempt = 0): Promise<void> {
+-    if (this.confirming && this.confirming.request > this.gapAfter) return this.confirming.done;
+-    window.clearTimeout(this.confirmTimer);
+-    const done = this.loadWorkers();
+-    const current = this.confirming = { request: this.workerRequest, done };
+-    const settled = () => {
+-      if (this.confirming !== current) return;
+-      this.confirming = null;
+-      // Any later list, such as one requested for a worker's event, will do.
+-      const missing = () => this.workersApplied < current.request;
+-      if (missing() && attempt < CONFIRM_RETRY.length) this.confirmTimer = window.setTimeout(() => {
+-        if (missing()) this.confirmWorkers(attempt + 1).catch(() => {});
+-      }, CONFIRM_RETRY[attempt]);
+-    };
+-    done.then(settled, settled);
 +  /** Until the stream reopens even a new list can miss what follows it. */
 +  private streamDown = false;
-   private confirming: { request: number; done: Promise<void> } | null = null;
-   private confirmTimer: number | undefined;
- 
++  private retries = 0;
++  private retryTimer: number | null = null;
++
 +  private workersGap(down: boolean) {
 +    this.gapAfter = this.workerRequest;
 +    this.workersStale = true;
 +    this.streamDown = down;
++    this.cancelRetry();
 +  }
 +
-   /** Request the workers once for everyone waiting on the same gap. A failure is asked again a few times, never on a schedule. */
-   confirmWorkers(attempt = 0): Promise<void> {
-     if (this.confirming && this.confirming.request > this.gapAfter) return this.confirming.done;
-@@ -179,7 +195,7 @@ class ProjectStore {
-       if (this.confirming !== current) return;
-       this.confirming = null;
-       // Any later list, such as one requested for a worker's event, will do.
--      const missing = () => this.workersApplied < current.request;
-+      const missing = () => this.workersApplied < current.request && current.request > this.gapAfter;
-       if (missing() && attempt < CONFIRM_RETRY.length) this.confirmTimer = window.setTimeout(() => {
-         if (missing()) this.confirmWorkers(attempt + 1).catch(() => {});
-       }, CONFIRM_RETRY[attempt]);
++  /** The newest request that can still end the current gap. */
++  private confirming() {
++    let done: Promise<void> | undefined;
++    for (const [request, pending] of this.workersPending) if (request > this.gapAfter) done = pending;
+     return done;
+   }
+ 
++  /** The current workers, from a request already on its way if there is one. */
++  confirmWorkers(): Promise<void> {
++    return this.confirming() ?? this.loadWorkers();
++  }
++
++  /** The connection is back: ask once for everyone who shows workers. */
++  private recoverWorkers() {
++    if (!this.workersStale || this.streamDown || this.confirming()) return;
++    this.retries = 0;
++    this.loadWorkers().catch(() => {});
++  }
++
++  // Ask again a few times after a failure, never on a schedule.
++  private retryWorkers() {
++    if (!this.workersStale || this.streamDown || this.confirming() || this.retryTimer !== null) return;
++    if (this.retries < CONFIRM_RETRY.length)
++      this.retryTimer = window.setTimeout(() => this.loadWorkers().catch(() => {}), CONFIRM_RETRY[this.retries++]);
++  }
++
++  private cancelRetry() {
++    if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
++    this.retryTimer = null;
++  }
++
+   async loadDecisions() {
+     try {
+       this.openDecisions = await api.decisionsOpen();
+@@ -638,7 +689,8 @@ class ProjectStore {
+     if (this.refreshTimer !== null) return;
+     this.refreshTimer = window.setTimeout(() => {
+       this.refreshTimer = null;
+-      void this.loadWorkers();
++      // A lost stream asks for the workers when it reopens.
++      if (!this.streamDown) this.loadWorkers().catch(() => {});
+     }, 300);
+   }
+ 
+diff --git a/src/lib/workers/QueueTools.svelte b/src/lib/workers/QueueTools.svelte
+index 3b88d041089a551b4370b45094bffb02cdf246be..693874c9f7abf62b1e84f54e6cf90406f8a2ed3f 100644
+--- a/src/lib/workers/QueueTools.svelte
++++ b/src/lib/workers/QueueTools.svelte
+@@ -2,7 +2,7 @@
+   import { api, type OrchestrationDashboard, type StaleTask } from "../api.svelte";
+   import { ago } from "../dashboardLayout";
+   import WorkerIcon from "./WorkerIcon.svelte";
+-  import type { WorkItem } from "./work";
++  import { launched, type WorkItem } from "./work";
+ 
+   let { data, byId, stale, reload, open }: {
+     data: OrchestrationDashboard; byId: Map<string, WorkItem>; stale: boolean;
+@@ -15,6 +15,11 @@
+   let note = $state("");
+   const page = $derived(choices.slice(offset, offset + 12));
+   const s = $derived(data.summary);
++  // The summary goes by the thread alone, so it also counts launches that were
++  // handed over and never confirmed. Those neither wait nor can be started.
++  const ready = $derived(data.tasks.filter(t => t.stage === "ready" && !launched(t)));
++  const idle = $derived(Math.min(ready.filter(t => !t.cloud).length, s.free_slots) + ready.filter(t => t.cloud).length);
++  const oldest = $derived(Math.max(...ready.map(t => t.ready_since ?? Infinity).map(at => data.generated_at - at)));
+   const approvals = (v: string) => v === "all" ? "Everything" : v === "reads" ? "Reads" : v === "none" ? "Nothing" : v;
+ 
+   async function reviewStale() {
+@@ -92,7 +97,7 @@
+ 
+ <details>
+   <summary>Queue details and automatic handoffs</summary>
+-  <p>{s.idle_ready} ready but not started{#if s.oldest_ready_ms != null} · oldest waiting {ago(s.oldest_ready_ms)}{/if}
++  <p>{idle} ready but not started{#if oldest >= 0} · oldest waiting {ago(oldest)}{/if}
+     · {s.stages.done ?? 0} of {s.total} done · {s.archived} archived</p>
+   <p>Reviews · {s.reviews_passed} passed · {s.reviews_failed} failed · {s.awaiting_correction} correcting · {s.retries} retries</p>
+   {#if data.seats.length}<p>Recorded seats · {data.seats.map(x => x.kind + " " + x.status).join(" · ")}</p>{/if}
+diff --git a/src/lib/workers/Workspace.svelte b/src/lib/workers/Workspace.svelte
+index cece0436931577d8182e570d47c74968a83d2e28..66710ffb67f400b5d368fa546ba1d6f361ee74db 100644
+--- a/src/lib/workers/Workspace.svelte
++++ b/src/lib/workers/Workspace.svelte
+@@ -1,6 +1,6 @@
+ <script lang="ts">
+   import { onMount, untrack } from "svelte";
+-  import { api, inTauri, isRemote, remoteState, type OrchestrationDashboard } from "../api.svelte";
++  import { api, inTauri, isRemote, remoteState, streamLost, type OrchestrationDashboard } from "../api.svelte";
+   import { projects } from "../projects.svelte";
+   import { app } from "../state.svelte";
+   import { chat } from "../chat.svelte";
+@@ -24,6 +24,8 @@
+ 
+   async function load() {
+     if (!visible || document.hidden || loading || remoteState.offline) return;
++    // The project store asks for the workers when a lost stream reopens.
++    if (isRemote && streamLost()) return;
+     const visit = generation;
+     loading = true;
+     try {
+@@ -76,9 +78,14 @@
+       clearInterval(timer);
+     };
+   });
+-  // On Remote any newer worker list answers for a request that failed here.
++  // On Remote any newer worker list will do, whoever asked for it. It also
++  // answers for a request from here that failed or is still waiting.
++  let shown = projects.workers;
+   $effect(() => {
+-    if (isRemote && projects.workers && !projects.workersStale) untrack(() => error = "");
++    if (!isRemote || projects.workersStale || projects.workers === shown) return;
++    shown = projects.workers;
++    awaiting = false;
++    error = "";
+   });
+ 
+   const stale = $derived(!!data && !fresh(data, Math.max(chat.now, Date.now())));
+diff --git a/src/lib/workers/launchHolds.mounted.test.ts b/src/lib/workers/launchHolds.mounted.test.ts
+index 706168988c38ae4f1bf4505b7721aa73ecd6a921..2fd17d98dbeea06a217a72972761d6daff9db023 100644
+--- a/src/lib/workers/launchHolds.mounted.test.ts
++++ b/src/lib/workers/launchHolds.mounted.test.ts
+@@ -193,3 +193,42 @@ it("counts an uncertain launch as a hold once the list names it, and releases it
+   expect(clean(row(other))).toContain("Failed");
+   expect(clean(row(held))).toContain("Launch unconfirmed");
+ });
++
++const details = () => clean([...root.querySelectorAll("details")].find(d => d.textContent!.includes("Queue details")));
++
++it.each(["uncertain", "launch_unknown"])("leaves a %s launch out of the ready count and the oldest wait in Queue details", async phase => {
++  // The dashboard's stage and summary go by the thread, which is still queued.
++  const minutes = 60_000;
++  Object.assign(held, { queue_phase: "queued", stage: "ready", ready_since: Date.now() - 3 * minutes });
++  Object.assign(other, { queue_phase: phase, stage: "ready", ready_since: Date.now() - 50 * minutes });
++  Object.assign(data.summary, { free_slots: 4, idle_ready: 2, oldest_ready_ms: 50 * minutes });
++  await start();
++  expect(details()).toMatch(/ 1 ready but not started\s*· oldest waiting 3m /);
++  held.queue_phase = phase;
++  await poll();
++  expect(details()).toContain(" 0 ready but not started");
++  expect(details()).not.toContain("oldest waiting");
++  // Back in the queue, it waits again.
++  other.queue_phase = "queued";
++  await poll();
++  expect(details()).toMatch(/ 1 ready but not started\s*· oldest waiting 50m /);
++});
++
++it("counts ready local tasks only up to the free slots, and every ready cloud task", async () => {
++  data.tasks = data.tasks.slice(0, 6).map((t, i) => ({ ...t, status: "queued", stage: "ready", queue_phase: "queued", cloud: i > 3, dependencies: [] }));
++  data.summary.free_slots = 3;
++  await start();
++  expect(details()).toContain(" 5 ready but not started");
++});
++
++it.each(["uncertain", "launch_unknown"])("doesn't draw a %s launch on the Map as waiting for a dependency", async phase => {
++  Object.assign(other, { queue_phase: "queued", dependencies: [held.id] });
++  await start();
++  flushSync(() => [...root.querySelectorAll("button")].find(b => b.textContent!.trim() === "Map")!.click());
++  const links = () => root.querySelectorAll("path.waiting, .relation.waiting").length;
++  const before = links();
++  expect(before).toBeGreaterThan(0);
++  other.queue_phase = phase;
++  await poll();
++  expect(links()).toBeLessThan(before);
++});
 diff --git a/src/lib/workers/reconnect.remote.test.ts b/src/lib/workers/reconnect.remote.test.ts
-index 14befd143d9601bc341db054a8fddf95e2457a85..87e0c6e15680b3749e4e9dd4814b5103c4114f1d 100644
+index 14befd143d9601bc341db054a8fddf95e2457a85..a0c12b9fdb90f22b480200daabcb616f646843b9 100644
 --- a/src/lib/workers/reconnect.remote.test.ts
 +++ b/src/lib/workers/reconnect.remote.test.ts
-@@ -299,3 +299,140 @@ it("recovers when another request failed while the event stream stayed open", as
+@@ -299,3 +299,302 @@ it("recovers when another request failed while the event stream stayed open", as
    await wait(10 * minutes);
    expect(requests()).toBe(1);
  });
@@ -261,3 +506,192 @@ index 14befd143d9601bc341db054a8fddf95e2457a85..87e0c6e15680b3749e4e9dd4814b5103
 +  expect(requests()).toBe(1);
 +  known();
 +});
++
++const other = async (works: boolean) => {
++  const online = globalThis.fetch;
++  if (!works) vi.stubGlobal("fetch", async () => { throw new TypeError("Failed to fetch"); });
++  try { await api.projectsList().catch(() => {}); } finally { vi.stubGlobal("fetch", online); }
++  flushSync();
++};
++const both = async () => {
++  show(WorkersPane);
++  show(Workspace, { projectId: "p1" });
++  await wait();
++  known();
++  net.calls.length = 0;
++};
++
++it.each([
++  ["a finished status", list("done", false)], ["a failed status", list("failed", false)], ["no workers", { ok: [] }],
++])("keeps Unknown rows when a list with %s is requested and answered during the drop", async (_, answer) => {
++  show(WorkersPane);
++  drop();
++  net.workers = () => answer;
++  await projects.loadWorkers();
++  await wait();
++  unknown();
++  const after = deferred();
++  net.workers = () => after.promise;
++  await wait(1000);
++  reopen();
++  await wait();
++  unknown();
++  after.resolve(list());
++  await wait();
++  known();
++  expect(requests()).toBe(2);
++});
++
++it.each([
++  ["a finished status", list("done", false)], ["a failed status", list("failed", false)], ["no workers", { ok: [] }],
++])("keeps Unknown rows when a list with %s was requested before another request failed", async (_, answer) => {
++  show(WorkersPane);
++  const before = deferred(), after = deferred();
++  net.workers = () => before.promise;
++  const early = projects.loadWorkers();
++  net.workers = () => after.promise;
++  await other(false);
++  unknown();
++  before.resolve(answer);
++  await early;
++  await wait();
++  expect(remoteState.offline).toBe(false);
++  unknown();
++  expect(requests()).toBe(2);
++  after.resolve(list());
++  await wait();
++  known();
++  await wait(10 * minutes);
++  expect(requests()).toBe(2);
++});
++
++it("asks once when another request gets through before the stream reopens", async () => {
++  await both();
++  drop();
++  await other(true);
++  await wait(1000);
++  expect(remoteState.offline).toBe(false);
++  expect(requests()).toBe(0);
++  unknown();
++  reopen();
++  await wait();
++  known();
++  expect(monitor()).toContain("Process confirmed");
++  await wait(10 * minutes);
++  expect(requests()).toBe(1);
++});
++
++it("asks once when a worker event's refresh is what restores the connection", async () => {
++  await both();
++  await other(false);
++  unknown();
++  event();
++  await wait(300);
++  known();
++  expect(monitor()).toContain("Process confirmed");
++  await wait(10 * minutes);
++  expect(requests()).toBe(1);
++});
++
++it.each([["during", 1000], ["after", 100]])("asks once when the refresh for an earlier event comes due %s the drop", async (_, ms) => {
++  await both();
++  event();
++  await wait(100);
++  await outage(ms);
++  await wait(10 * minutes);
++  known();
++  expect(requests()).toBe(1);
++});
++
++it("asks once when another request works while a retry is due", async () => {
++  await both();
++  net.workers = () => { throw new TypeError("Failed to fetch"); };
++  await outage();
++  await wait();
++  expect(requests()).toBe(1);
++  net.workers = () => list();
++  await other(true);
++  await wait();
++  known();
++  await wait(10 * minutes);
++  expect(requests()).toBe(2);
++});
++
++it("doesn't start a second retry when a request from before the drop ends late", async () => {
++  const early = deferred();
++  net.workers = () => early.promise;
++  const late = projects.loadWorkers();
++  show(WorkersPane);
++  net.calls.length = 0;
++  net.workers = () => ({ error: "Council is busy" });
++  await outage();
++  await wait();
++  early.resolve(list());
++  await late;
++  net.workers = () => list();
++  await wait(minutes);
++  known();
++  expect(requests()).toBe(2);
++});
++
++it("shows a newer list in Monitor and Activity while the reconnect request is still waiting", async () => {
++  await both();
++  const older = deferred();
++  net.workers = () => older.promise;
++  await outage();
++  await wait();
++  unknown();
++  net.workers = () => list("idle", false);
++  event();
++  await wait(300);
++  expect(status(1)).toContain("Turn finished");
++  expect(monitor()).toContain("Turn finished");
++  expect(monitor()).not.toMatch(/No current update|Last recorded as queued|Loading/);
++  older.resolve(list());
++  await wait();
++  expect(status(1)).toContain("Turn finished");
++  expect(monitor()).toContain("Turn finished");
++  expect(requests()).toBe(2);
++});
++
++it("opens the monitor with a newer list while its own first request is still waiting", async () => {
++  const older = deferred();
++  net.workers = () => older.promise;
++  show(Workspace, { projectId: "p1" });
++  await wait();
++  net.workers = () => list();
++  event();
++  await wait(300);
++  expect(monitor()).toContain("Process confirmed");
++  older.resolve({ error: "Council is busy" });
++  await wait();
++  expect(monitor()).toContain("Process confirmed");
++  expect(monitor()).not.toContain("Refresh failed.");
++});
+diff --git a/src/lib/workers/work.ts b/src/lib/workers/work.ts
+index 2d6ca33fb775c852e50fb25886eb3da6d255a884..c0a5d1811c3e1df602cbc045bda330ad18e59b08 100644
+--- a/src/lib/workers/work.ts
++++ b/src/lib/workers/work.ts
+@@ -161,6 +161,9 @@ const phases: Record<string, string> = {
+   worker_missing: "Worker missing", worker_died: "Worker stopped",
+ };
+ 
++/** The task's own queue phase says a launch was handed over. Its thread can still read as queued. */
++export const launched = (t: DashTask) => !!t.queue_phase && Object.hasOwn(phases, t.queue_phase);
++
+ export function workItems(projectId: string, workers: WorkerRow[], dashboard: OrchestrationDashboard | null,
+   now: number, connected: boolean, holds?: Holds): WorkItem[] {
+   const snapshot = dashboard?.project_id === projectId ? dashboard : null;
+diff --git a/src/lib/workers/workerGraph.ts b/src/lib/workers/workerGraph.ts
+index 277d0d1105522f725f9885d96838a5c844379b80..5df7fa396da13eb3f0b73e2e62f446c8a5714aae 100644
+--- a/src/lib/workers/workerGraph.ts
++++ b/src/lib/workers/workerGraph.ts
+@@ -13,7 +13,7 @@ export function taskLinks(rows: WorkItem[], stale: boolean): TaskLink[] {
+   const linked = new Set<string>();
+   const links: TaskLink[] = [];
+   for (const task of visible.values()) {
+-    const blocked = !stale && !task.conflict && task.status === "queued" ? new Set(task.blockers) : null;
++    const blocked = !stale && !task.conflict && !task.hold && !task.undelivered && task.status === "queued" ? new Set(task.blockers) : null;
+     for (const id of new Set(task.dependencies)) {
+       const owner = visible.get(id);
+       const waiting = blocked?.has(id) && owner && !owner.conflict;
