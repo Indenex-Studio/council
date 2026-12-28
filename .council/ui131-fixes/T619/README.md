@@ -1,5 +1,7 @@
 # T619: worker holds and Remote reconnects
 
+> Checkpoint: `fix.patch` was revised after review. The numbers below still describe the earlier patch; the new proof is running.
+
 `fix.patch` fixes T699 findings F1 and F2 on the T619 branch. Behavior only: no styles, layout or pictures change.
 
 | | |
