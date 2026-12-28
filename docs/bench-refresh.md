@@ -44,30 +44,26 @@ The tests in `src/lib/workerRefresh.test.ts` and `workerRefresh.remote.test.ts` 
 
 ## Result: worker list refresh
 
-Base `afa015e`, head `19df1ac`, Chromium in a 4-core cloud container, 5 trials per build, each with the same 420
+Base `afa015e`, head `64b4540`, the last commit that changes the app, Chromium in a 4-core cloud container, 5 trials per build, each with the same 420
 events (417 with `--cpu`, which leaves out the three updates at the end). Every cell is base → head. With 5 or 10
 samples the p95 is simply the worst one.
 
 | Measure | n per build | Slow, HTTP/1.1 | Slow, HTTP/2 | Fast, HTTP/1.1 |
 |---|---|---|---|---|
-| Worker list reads, median | 5 | 36 → 15 | 40 → 15 | 41 → 15 |
-| Worker list MB, median | 5 | 34.9 → 14.6 | 38.8 → 14.6 | 39.8 → 14.6 |
-| Most worker list reads at once | 5 | 11 → 1 | 15 → 1 | 1 → 1 |
-| Last update of the burst shown, median ms | 5 | 2182 → 563 | 3412 → 565 | 196 → 130 |
-| Last update of the burst shown, p95 ms | 5 | 2330 → 565 | 3806 → 570 | 264 → 131 |
-| First visit, median ms | 30 | 329 → 130 | 198 → 124 | 54 → 53 |
-| First visit, p95 ms | 30 | 918 → 151 | 253 → 157 | 99 → 99 |
-| Return visit, median ms | 30 | 49 → 50 | 48 → 51 | 50 → 50 |
-| Return visit, p95 ms | 30 | 62 → 63 | 60 → 58 | 66 → 67 |
-| One update while quiet, median ms | 10 | 765 → 765 | 763 → 766 | 332 → 331 |
-| Main thread during the load, median ms | 5 | 2077 → 1787 | 1975 → 1806 | 1367 → 1326 |
-| Main thread until settled, median ms | 5 | 2437 → 1838 | 2399 → 1855 | 1387 → 1364 |
-| Script during the load, median ms | 5 | 435 → 522 | 483 → 539 | 484 → 505 |
-| Script until settled, median ms | 5 | 461 → 528 | 511 → 547 | 490 → 511 |
-
-These are the numbers of `19df1ac`. Two fixes to `projects.svelte.ts` came after it (`50e2002` and `ad74bc9`), and
-the times were not measured again, so they are no claim about the code since. The number of reads was checked again
-at `ad74bc9` in a single trial on the slow HTTP/1.1 link: 36 → 15, as before.
+| Worker list reads, median | 5 | 36 → 15 | 41 → 15 | 41 → 15 |
+| Worker list MB, median | 5 | 34.9 → 14.6 | 39.8 → 14.6 | 39.8 → 14.6 |
+| Most worker list reads at once | 5 | 10 → 1 | 15 → 1 | 1 → 1 |
+| Last update of the burst shown, median ms | 5 | 2362 → 561 | 3425 → 564 | 200 → 127 |
+| Last update of the burst shown, p95 ms | 5 | 2377 → 566 | 3463 → 573 | 296 → 130 |
+| First visit, median ms | 30 | 246 → 131 | 200 → 130 | 62 → 63 |
+| First visit, p95 ms | 30 | 702 → 165 | 255 → 163 | 100 → 99 |
+| Return visit, median ms | 30 | 50 → 51 | 50 → 48 | 51 → 50 |
+| Return visit, p95 ms | 30 | 63 → 64 | 56 → 63 | 79 → 70 |
+| One update while quiet, median ms | 10 | 766 → 767 | 766 → 772 | 332 → 331 |
+| Main thread during the load, median ms | 5 | 2099 → 1811 | 1910 → 1767 | 1353 → 1317 |
+| Main thread until settled, median ms | 5 | 2504 → 1860 | 2302 → 1815 | 1372 → 1348 |
+| Script during the load, median ms | 5 | 459 → 515 | 463 → 514 | 476 → 491 |
+| Script until settled, median ms | 5 | 483 → 522 | 485 → 522 | 481 → 498 |
 
 On HTTP/1.1 one of the base's 30 first visits was overtaken by the next click. The head had none.
 
@@ -78,16 +74,19 @@ What it doesn't show, and what got worse:
 
 - **On the fast link nothing a user would notice changed**, only the number of reads. The last update always falls
   at the same point of the 300 ms timer there, so its small difference says little.
-- Script time rose 4 to 20 %: activity is still shown when no read is due, which costs a little each time. The
-  main thread as a whole had less to do, by about a quarter until settled on the slow links and 2 % on the fast one.
+- Script time during the load rose 3 to 12 %: activity is still shown when no read is due, which costs a little each
+  time. The main thread as a whole had less to do until settled, by 21 to 26 % on the slow links and 2 % on the fast.
 - Return visits come from the cache and didn't get faster.
 - A change that sends no event at all used to appear with the next activity, within about 0.3 s. It can now
   take up to 3.3 s, the longest that activity goes without a full read.
 - An update that needs a read and arrives while one is under way now waits for that one first.
 - While reads fail, the next is up to 8 s away, also when an event comes in. A Remote reconnect ends that wait.
-- At most four reads are under way, across reconnects too: a request counts until it has really ended. Remote ends
-  the lost ones when it reconnects, and the oldest when all four go without an answer. So a reply that takes about
-  50 s or longer can be given up for a newer read.
+- At most four reads are under way, across reconnects too: a request counts until it has really ended. When all four
+  go without an answer, the oldest is given up after a minute, and after twice as long each further time, so that
+  a slow reply still gets through. The price: if requests are really lost and Remote doesn't reconnect, the tries
+  come further and further apart. After one very slow reply, the next lost request is also noticed later.
+- Every Remote reconnect now reads the list once, because an update may have been missed.
+- The benchmark has no lost requests, reconnects or replies slower than a few seconds. Only the tests cover those.
 - The desktop app can't end a call to Rust. If four calls there never return, the list isn't read again until one does.
 - **It says nothing about the desktop app's speed.** That is WebKitGTK over Tauri, and reads there also cost
   SQLite and Rust time that the synthetic server doesn't have.
