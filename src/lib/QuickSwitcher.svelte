@@ -28,6 +28,11 @@
   }
   function pick(e: Entry | undefined) {
     if (!e) return;
+    // An artifact opens beside the current view, which stays.
+    if (e.artifactId === undefined && app.mayLeave && !app.mayLeave()) {
+      app.switcherOpen = false;
+      return;
+    }
     app.view = e.view;
     if (e.chatId !== undefined) void chat.open(e.chatId);
     if (e.artifactId) artifacts.show(e.artifactId);
@@ -37,7 +42,6 @@
     if (e.key === "ArrowDown") { index = Math.min(shown.length - 1, index + 1); e.preventDefault(); }
     else if (e.key === "ArrowUp") { index = Math.max(0, index - 1); e.preventDefault(); }
     else if (e.key === "Enter") pick(shown[index]);
-    else if (e.key === "Escape") app.switcherOpen = false;
   }
   $effect(() => { input?.focus(); });
   $effect(() => { void query; index = 0; });

@@ -3,6 +3,7 @@
 use crate::backends::{Account, BackendKind};
 use crate::paths;
 use crate::settings::Settings;
+use crate::settings_patch;
 use crate::setup;
 use crate::chats;
 use crate::state::Shared;
@@ -43,35 +44,17 @@ pub async fn optimization_snapshot(window: tauri::WebviewWindow, st: State<'_, S
     tauri::async_runtime::spawn_blocking(move || crate::orchestration::overview::read(&st)).await.map_err(err)?.map_err(err)
 }
 
+/// Save the Settings form. `base` is the copy it was opened with: only what differs from it is changed
+/// (see settings_patch::save_form). Remote, backups, devices and the appearance record have their own commands.
 #[tauri::command]
-pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
-    let mut s = settings;
-    // Council Remote is switched only through remote_set.
-    let cur = st.settings();
-    (s.remote_enabled, s.remote_port, s.remote_public_host) = (cur.remote_enabled, cur.remote_port, cur.remote_public_host);
-    // Backups are set only through backup_configure (desktop only).
-    (s.backup_repo, s.backup_hours, s.backup_media, s.sync, s.device_name) = (cur.backup_repo, cur.backup_hours, cur.backup_media, cur.sync, cur.device_name);
-    // Devices are set only through devices_set (desktop only): they decide where commands run.
-    s.devices = cur.devices;
-    s.validate().map_err(err)?;
-    s.command_allowlist = s.command_allowlist.iter().map(|c| c.trim().to_string()).collect();
-    for p in [&s.claude_path, &s.codex_path] {
-        if !p.trim().is_empty() {
-            paths::validate_executable(p, &st.paths.home).map_err(err)?;
-        }
-    }
-    s.save(&st.paths.settings_file()).map_err(err)?;
-    crate::optimization::notices::configure(&st.store, s.heartbeat_minutes > 0).map_err(err)?;
-    let now_all = s.auto_approve == "all" && cur.auto_approve != "all";
-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
-    // Handoffs apply only to workers started from now on (or since they were last turned on).
-    projects::autopilot::sync_enabled(&st);
-    // Just switched to "Everything": answer the requests already waiting too.
-    if now_all {
-        let st2 = st.inner().clone();
-        tauri::async_runtime::spawn(async move { projects::approve_waiting(&st2).await });
-    }
-    Ok(s)
+pub fn settings_set(st: State<'_, Shared>, settings: settings_patch::Json, base: Option<settings_patch::Json>) -> R<Settings> {
+    settings_patch::save_form(&st, settings, base.as_ref()).map_err(err)
+}
+
+/// Change only appearance settings, and only if they still are as `expected` (see settings_patch::patch).
+#[tauri::command]
+pub fn preferences_patch(st: State<'_, Shared>, expected: settings_patch::Json, changes: settings_patch::Json) -> R<settings_patch::PatchAnswer> {
+    settings_patch::patch(&st, &expected, &changes).map_err(err)
 }
 
 #[tauri::command]
@@ -1358,12 +1341,12 @@ pub async fn remote_status(st: State<'_, Shared>) -> R<RemoteStatus> {
 
 #[tauri::command]
 pub fn remote_set(st: State<'_, Shared>, app: AppHandle, enabled: bool, port: u16, public_host: String) -> R<()> {
-    let mut s = st.settings();
     let host = public_host.trim().trim_start_matches("https://").trim_end_matches('/').to_ascii_lowercase();
-    (s.remote_enabled, s.remote_port, s.remote_public_host) = (enabled, port, host);
-    s.validate().map_err(err)?;
-    s.save(&st.paths.settings_file()).map_err(err)?;
-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    settings_patch::update(&st, |s| {
+        (s.remote_enabled, s.remote_port, s.remote_public_host) = (enabled, port, host);
+        Ok(())
+    })
+    .map_err(err)?;
     crate::remote::apply(&app, st.inner());
     Ok(())
 }
@@ -1447,17 +1430,17 @@ pub fn backup_status(st: State<'_, Shared>) -> R<BackupStatus> {
 
 #[tauri::command]
 pub fn backup_configure(st: State<'_, Shared>, repo: String, hours: u32, media: bool, sync: Option<bool>, device_name: Option<String>) -> R<()> {
-    let mut s = st.settings();
-    (s.backup_repo, s.backup_hours, s.backup_media) = (repo.trim().to_string(), hours, media);
-    if let Some(v) = sync {
-        s.sync = v;
-    }
-    if let Some(n) = device_name {
-        s.device_name = n.trim().chars().take(40).collect();
-    }
-    s.validate().map_err(err)?;
-    s.save(&st.paths.settings_file()).map_err(err)?;
-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    settings_patch::update(&st, |s| {
+        (s.backup_repo, s.backup_hours, s.backup_media) = (repo.trim().to_string(), hours, media);
+        if let Some(v) = sync {
+            s.sync = v;
+        }
+        if let Some(n) = device_name {
+            s.device_name = n.trim().chars().take(40).collect();
+        }
+        Ok(())
+    })
+    .map_err(err)?;
     Ok(())
 }
 
@@ -1657,16 +1640,20 @@ pub async fn sync_resolve(app: AppHandle, st: State<'_, Shared>, keep_mine: bool
 /// Save the device list and where new local workers run. Desktop only.
 #[tauri::command]
 pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceConfig>, default_device: String, visual_device: Option<String>) -> R<()> {
-    let mut s = st.settings();
-    s.devices = devices;
-    s.default_device = default_device;
-    if let Some(v) = visual_device {
-        s.visual_device = v;
+    settings_patch::update(&st, |s| {
+        s.devices = devices;
+        s.default_device = default_device;
+        if let Some(v) = visual_device {
+            s.visual_device = v;
+        }
+        Ok(())
+    })
+    .map_err(err)?;
+    {
+        // Under the lock, so that two saves at once leave the list that was saved last.
+        let now = st.settings.read().unwrap_or_else(|p| p.into_inner());
+        crate::devices::set(&now.devices, &st.paths.runtime);
     }
-    s.validate().map_err(err)?;
-    s.save(&st.paths.settings_file()).map_err(err)?;
-    crate::devices::set(&s.devices, &st.paths.runtime);
-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
     crate::chats::emit_raw(&st, "settings-changed", serde_json::json!({}));
     Ok(())
 }
@@ -1674,11 +1661,11 @@ pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceCon
 /// Where new local workers run ("" = this computer): the quick "Move local work to …" switch.
 #[tauri::command]
 pub fn devices_default(st: State<'_, Shared>, device: String) -> R<()> {
-    let mut s = st.settings();
-    s.default_device = device;
-    s.validate().map_err(err)?;
-    s.save(&st.paths.settings_file()).map_err(err)?;
-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    settings_patch::update(&st, |s| {
+        s.default_device = device;
+        Ok(())
+    })
+    .map_err(err)?;
     crate::chats::emit_raw(&st, "settings-changed", serde_json::json!({}));
     Ok(())
 }
@@ -1739,11 +1726,11 @@ pub fn runners_rule(st: State<'_, Shared>) -> R<serde_json::Value> {
 /// The runner service patterns (Settings → Devices → Runners).
 #[tauri::command]
 pub fn runners_patterns(st: State<'_, Shared>, patterns: Vec<String>) -> R<()> {
-    let mut s = st.settings();
-    s.runner_units = patterns.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-    s.validate().map_err(err)?;
-    s.save(&st.paths.settings_file()).map_err(err)?;
-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+    settings_patch::update(&st, |s| {
+        s.runner_units = patterns.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        Ok(())
+    })
+    .map_err(err)?;
     Ok(())
 }
 

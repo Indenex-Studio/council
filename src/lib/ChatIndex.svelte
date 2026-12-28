@@ -2,12 +2,19 @@
   // The project chat's own index: one line per question (from Council's Index), and a search over every
   // message in the chat. Picking a line jumps to that message.
   import { api, type IndexTopic, type Item } from "./api.svelte";
+  import { openLayer } from "./layers";
+  import { workerUpdate } from "./workerUpdates";
 
-  let { projectId, items, seatIds, onJump, onClose }: { projectId: string; items: Item[]; seatIds: string[]; onJump: (itemId: string) => void; onClose: () => void } = $props();
+  let { projectId, items, seatIds, coordinatorId, onJump, onClose }: {
+    projectId: string; items: Item[]; seatIds: string[]; coordinatorId?: string;
+    onJump: (itemId: string) => void; onClose: () => void;
+  } = $props();
 
   let q = $state("");
   let topics = $state<IndexTopic[]>([]);
   let input: HTMLInputElement | undefined = $state();
+  let root: HTMLElement;
+  const opener = document.activeElement as HTMLElement | null;
 
   $effect(() => {
     const ids = seatIds;
@@ -21,6 +28,7 @@
   $effect(() => {
     input?.focus();
   });
+  $effect(() => openLayer({ close: () => onClose(), opener, within: root }));
 
   const words = $derived(q.toLowerCase().split(/\s+/).filter(Boolean));
   const has = (s: string) => words.every((w) => s.toLowerCase().includes(w));
@@ -42,14 +50,23 @@
   const shownTopics = $derived(topics.filter((t) => !words.length || has(`${t.title} ${t.category} ${t.tags.join(" ")}`)));
   const indexed = $derived(new Set(topics.map(itemFor).filter(Boolean)));
   // Without a search: your messages that aren't indexed yet. With one: every matching message.
-  const messages = $derived(
-    items
-      .filter((i) => (i.kind === "user" || i.kind === "assistant") && i.text.trim())
-      .filter((i) => (words.length ? has(i.text) : i.kind === "user" && !indexed.has(i.id)))
-      .slice()
-      .reverse()
-      .slice(0, 200),
-  );
+  // Worker notices have their own limit, so a burst of them never pushes out what you or a seat wrote.
+  const messages = $derived.by(() => {
+    const found: Item[] = [];
+    let replies = 200;
+    let notices = words.length ? 200 : 0;
+    for (let k = items.length - 1; k >= 0 && (replies || notices); k--) {
+      const i = items[k];
+      const reply = i.kind === "user" || i.kind === "assistant";
+      if (!(reply ? replies : notices) || !i.text.trim()) continue;
+      if (!(words.length ? has(i.text) : i.kind === "user" && !indexed.has(i.id))) continue;
+      if (reply) replies--;
+      else if (workerUpdate(i, coordinatorId)) notices--;
+      else continue;
+      found.push(i);
+    }
+    return found;
+  });
 
   function snippet(text: string): string {
     const t = text.replace(/\s+/g, " ").trim();
@@ -67,9 +84,9 @@
   }
 </script>
 
-<div class="cindex card">
+<div class="cindex card" bind:this={root}>
   <div class="row">
-    <input bind:this={input} type="search" class="grow" placeholder="Search this chat…" bind:value={q} aria-label="Search this chat" onkeydown={(e) => e.key === "Escape" && onClose()} />
+    <input bind:this={input} type="search" class="grow" placeholder="Search this chat…" bind:value={q} aria-label="Search this chat" />
     <button class="ghost" onclick={onClose} aria-label="Close index" title="Close (Esc)">×</button>
   </div>
   <div class="list">
