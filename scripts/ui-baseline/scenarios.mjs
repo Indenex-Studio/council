@@ -306,6 +306,7 @@ async function queue(t, options) {
   await w.advance(2000);
   await right("changes that come while the list is being read all show", [14, 15]);
   await b.status("p4-w17", "done");
+  await w.advance(1000);
   await b.status("p4-w18", "queued");
   await w.advance(1000);
   await right("a single change shows", [18]);
@@ -361,7 +362,13 @@ async function keyboard(t, options) {
   const { page } = w;
   await w.project("p0");
   await w.advance(1000);
-  await page.evaluate(() => document.activeElement?.blur());
+  // From the very top of the page, or Tab would go on from the last thing clicked and leave out what is above it.
+  await page.evaluate(() => {
+    const top = document.createElement("span");
+    top.tabIndex = -1;
+    document.body.prepend(top);
+    top.focus();
+  });
   const stops = [];
   for (let n = 0; n < 200; n++) {
     await page.keyboard.press("Tab");
@@ -492,6 +499,7 @@ async function media(t, options) {
   const said = await w.page.getByText(/couldn't be played|can't be played|unavailable|missing|TypeError|failed/i).first().waitFor({ timeout: 5000 }).then(() => true, () => false);
   t.check("a missing video says so", said);
   t.check("a missing video can be closed from the keyboard", (await w.page.keyboard.press("Escape"), await w.settle(), await w.page.locator("video").count()) === 0);
+  await w.advance(1000);
   await w.quiet("opening media", opening);
 }
 
