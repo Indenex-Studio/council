@@ -1,5 +1,5 @@
 // Projects, threads and workers, with live updates from running workers.
-import { api, type Chat, onEvent, type Decision, type FileInfo, type Item, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
+import { api, type Chat, onEvent, type Decision, type FileInfo, type Item, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow, remoteState } from "./api.svelte";
 import { streamEntries, clearStream, idleSnapshot, observeThreads, pauseStream, processSnapshot, streamText, streamVersion } from "./timeline.svelte";
 import { ReplyRecovery } from "./replyRecovery";
 import { endsReply, OpeningThread } from "./openingThread";
@@ -13,6 +13,9 @@ import { isCodexHistory, isSavedHistory } from "./codexHistory";
 function turnFinished(status: Thread["status"]) {
   return status === "idle" || status === "failed" || status === "usage_limit";
 }
+
+/** Waits before asking again for a worker list that failed after a Remote gap. Then it's the next event's turn. */
+const CONFIRM_RETRY = [1_000, 3_000, 10_000, 30_000];
 
 class ProjectStore {
   // These API snapshots are replaced wholesale. Deep proxies for every row
@@ -88,7 +91,17 @@ class ProjectStore {
     if (this.started) return;
     this.started = true;
     observeThreads((e, prior) => this.onEvent(e, prior));
+    await onEvent<{ stream: boolean }>("remote-lost", ({ stream }) => {
+      this.workersGap(stream);
+      // While the stream stays open, every decision still arrives as an event.
+      if (stream) this.decisionsGap();
+    });
+    await onEvent("remote-reachable", () => this.recoverWorkers());
     await onEvent("remote-reconnected", () => {
+      // Events were missed. Nothing else asks for the workers or the decisions again.
+      this.decisionsGap();
+      this.workersGap(false);
+      this.recoverWorkers();
       // Bind the gap to the visit and the message visible at reconnect.
       // A later delta may already belong to a different reply.
       const view = this.view;
@@ -129,9 +142,18 @@ class ProjectStore {
   }
 
   async load() {
+    const before = this.workerRequest;
     try {
       this.list = await api.projectsList();
       for (const p of this.list) void this.loadParked(p.id);
+      // While the stream is down, the workers are asked for when it reopens.
+      if (this.streamDown && this.workersApplied) return;
+      // A request sent since this refresh began covers it too, unless it failed.
+      if (this.workerRequest > before) {
+        const open = this.newestOpen();
+        if (open) return await open;
+        if (this.workersApplied > before && !this.workersStale) return;
+      }
       await this.loadWorkers();
     } catch (e) {
       this.error = String(e);
@@ -140,13 +162,49 @@ class ProjectStore {
 
   private workerRequest = 0;
   private workersApplied = 0;
-  async loadWorkers() {
+  /** Requests still waiting for an answer. */
+  private workersPending = new Map<number, { done: Promise<void>; release: () => void }>();
+
+  loadWorkers(): Promise<void> {
     const request = ++this.workerRequest;
-    const workers = await api.workersList();
-    // Apply in order even when sustained activity outpaces the transport.
-    if (request < this.workersApplied) return;
+    // This answer also covers every event so far, and any retry still to come.
+    if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
+    this.cancelRetry();
+    // A newer list that is shown first ends the wait for this one.
+    let release!: () => void;
+    const covered = new Promise<void>(resolve => (release = resolve));
+    const done = Promise.race([this.readWorkers(request), covered]).finally(() => {
+      this.workersPending.delete(request);
+      this.retryWorkers();
+      this.recoverDecisions();
+    });
+    this.workersPending.set(request, { done, release });
+    return done;
+  }
+
+  private async readWorkers(request: number) {
+    // Superseded: a newer list is already shown, or the connection broke since
+    // and the list may name workers that have changed. Failures count the same.
+    const old = () => request < this.workersApplied || request <= this.gapAfter;
+    let workers: WorkerRow[];
+    try {
+      workers = await api.workersList();
+    } catch (e) {
+      if (old()) return;
+      throw e;
+    }
+    // While the stream is down, keep the rows already marked Unknown. The list
+    // requested when it reopens replaces them.
+    if (old() || (this.streamDown && this.workersApplied)) return;
     this.workersApplied = request;
     this.workers = workers;
+    if (!this.streamDown) {
+      this.workersStale = false;
+      this.retries = 0;
+      this.cancelRetry();
+    }
+    for (const [older, { release }] of this.workersPending) if (older < request) release();
     const by: Record<string, Thread[]> = {};
     for (const w of this.workers) (by[w.thread.project_id] ??= []).push(w.thread);
     this.threads = by;
@@ -154,10 +212,117 @@ class ProjectStore {
     this.archived = new Set(this.workers.filter((w) => w.archived).map((w) => w.thread.id));
   }
 
+  /** Remote only: the workers on screen are from before a gap in the connection. */
+  workersStale = $state(false);
+  /** The last request sent before that gap. Its answer may be just as old, so it is dropped. */
+  private gapAfter = 0;
+  /** Until the stream reopens even a new list can miss what follows it. */
+  private streamDown = false;
+  private retries = 0;
+  private retryTimer: number | null = null;
+
+  private workersGap(down: boolean) {
+    this.gapAfter = this.workerRequest;
+    this.workersStale = true;
+    this.streamDown = down;
+    this.cancelRetry();
+  }
+
+  /** Remote shows a list that no gap has outdated. */
+  get workersCurrent(): boolean {
+    return !this.workersStale && this.workersApplied > 0;
+  }
+
+  /** The newest request, while it is open and was sent after the last gap. */
+  private newestOpen() {
+    return this.workerRequest > this.gapAfter ? this.workersPending.get(this.workerRequest)?.done : undefined;
+  }
+
+  /** The request that is expected to end the current gap. */
+  private confirming() {
+    return this.workersStale ? this.newestOpen() : undefined;
+  }
+
+  /** The current workers, from the newest request if it is still on its way. */
+  confirmWorkers(): Promise<void> {
+    return this.newestOpen() ?? this.loadWorkers();
+  }
+
+  /** The connection is back: ask once for everyone who shows workers. */
+  private recoverWorkers() {
+    if (!this.workersStale || this.streamDown || this.confirming()) return;
+    this.retries = 0;
+    this.loadWorkers().catch(() => {});
+  }
+
+  // Ask again a few times after a failure, never on a schedule.
+  private retryWorkers() {
+    if (!this.workersStale || this.streamDown || this.confirming() || this.retryTimer !== null) return;
+    if (this.retries < CONFIRM_RETRY.length)
+      this.retryTimer = window.setTimeout(() => this.loadWorkers().catch(() => {}), CONFIRM_RETRY[this.retries++]);
+  }
+
+  private cancelRetry() {
+    if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+  }
+
+  /** Remote only: the open decisions are from before a gap in the connection. One of them may be closed by now. */
+  decisionsStale = $state(false);
+  /** Decisions no longer open. After a gap an open chat still lists them, and it does not read its history again. */
+  decisionsClosed = $state.raw(new Set<string>());
+  private decisionRequest = 0;
+  private decisionsApplied = 0;
+  /** The last request sent before that gap. Its answer may be just as old. */
+  private decisionGap = 0;
+  private decisionTimer: number | null = null;
+  private decisionRetries = 0;
+  private decisionsAsking = false;
+
+  private decisionsGap() {
+    this.decisionGap = this.decisionRequest;
+    this.decisionsStale = true;
+    // A lost stream asks when it reopens.
+    if (this.decisionTimer !== null) window.clearTimeout(this.decisionTimer);
+    this.decisionTimer = null;
+    this.decisionRetries = 0;
+    this.decisionsAsking = false;
+  }
+
   async loadDecisions() {
+    const request = ++this.decisionRequest;
     try {
-      this.openDecisions = await api.decisionsOpen();
+      const decisions = await api.decisionsOpen();
+      if (request < this.decisionsApplied || request <= this.decisionGap) return;
+      this.decisionsApplied = request;
+      const open = new Set(decisions.map(d => d.id));
+      this.decisionsClosed = new Set([...this.decisionsClosed, ...this.openDecisions.map(d => d.id)].filter(id => !open.has(id)));
+      this.openDecisions = decisions;
+      if (!this.streamDown) this.decisionsStale = false;
     } catch {}
+  }
+
+  // Follows the worker list. Asked beside it, an answer here would count as a restored
+  // connection when only that list failed, and ask for the workers again at once.
+  private recoverDecisions() {
+    if (!this.decisionsStale || this.streamDown || remoteState.offline || this.confirming()) return;
+    if (this.decisionsAsking || this.decisionTimer !== null) return;
+    void this.confirmDecisions();
+  }
+
+  // Ask again a few times after a failure, never on a schedule.
+  private async confirmDecisions() {
+    this.decisionTimer = null;
+    const gap = this.decisionGap;
+    this.decisionsAsking = true;
+    await this.loadDecisions();
+    if (gap !== this.decisionGap) return;
+    this.decisionsAsking = false;
+    if (this.decisionsStale && this.decisionRetries < CONFIRM_RETRY.length)
+      this.decisionTimer = window.setTimeout(() => {
+        this.decisionTimer = null;
+        if (this.decisionsStale) void this.confirmDecisions();
+      }, CONFIRM_RETRY[this.decisionRetries++]);
   }
 
   // Only navigation invalidates a read. Activity during a slow read queues
@@ -604,7 +769,8 @@ class ProjectStore {
     if (this.refreshTimer !== null) return;
     this.refreshTimer = window.setTimeout(() => {
       this.refreshTimer = null;
-      void this.loadWorkers();
+      // A lost stream asks for the workers when it reopens.
+      if (!this.streamDown) this.loadWorkers().catch(() => {});
     }, 300);
   }
 

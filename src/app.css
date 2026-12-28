@@ -1,4 +1,4 @@
-/* System fonts only: nothing is fetched. */
+/* Bundled fonts and palette fallbacks before settings load. */
 :root {
   /* Colours come from src/lib/themes.ts (applyThemeChoice); these are the
      defaults ("Paper" / "Deep navy") shown before settings load. */
@@ -26,6 +26,10 @@
   --kind-design: #7c3aed;
   --kind-signoff: #0f766e;
   --kind-note: var(--muted);
+  --nav-bar: var(--sidebar);
+  --nav-tab: var(--surface);
+  --nav-active: var(--text);
+  --nav-active-text: var(--bg);
   --radius: 8px;
   --font: system-ui, -apple-system, "Segoe UI", "Noto Sans", "Cantarell", sans-serif;
   --mono: ui-monospace, "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
@@ -94,6 +98,7 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
+pre, code, kbd, samp, .mono { letter-spacing: normal; word-spacing: normal; font-family: var(--mono); }
 code, .mono { font-family: var(--mono); font-size: 12.5px; }
 code { background: var(--code-bg); padding: 1px 4px; border-radius: 4px; }
 h1 { font-size: 20px; margin: 0 0 4px; font-weight: 600; }
@@ -131,3 +136,14 @@ h2 { font-size: 15px; margin: 24px 0 8px; font-weight: 600; }
   overflow-anchor: none;
 }
 :is(.chat, .thread, .ask, .group) > .scroll > * { flex-shrink: 0; min-width: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}
+@media (prefers-contrast: more) {
+  :root { --border: var(--text) !important; --muted: var(--text) !important; }
+}
+@media (forced-colors: active) {
+  :focus-visible { outline: 3px solid Highlight !important; }
+  [aria-pressed="true"], [aria-current="page"] { border: 2px solid Highlight !important; }
+}

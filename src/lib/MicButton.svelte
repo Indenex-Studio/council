@@ -10,17 +10,12 @@
   const working = $derived(mine && dictation.state === "working");
   let showErr = $state(false);
 
-  async function click() {
+  async function click(e: MouseEvent & { currentTarget: HTMLButtonElement }) {
     showErr = true;
-    await dictation.toggle(id, onText);
-  }
-  function onKey(e: KeyboardEvent) {
-    if (e.key === "Escape" && rec) dictation.cancel();
+    await dictation.toggle(id, onText, e.currentTarget);
   }
   const mmss = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 </script>
-
-<svelte:window onkeydown={onKey} />
 
 <span class="mic-wrap">
   <button
