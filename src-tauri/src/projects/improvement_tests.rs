@@ -47,9 +47,8 @@ impl H {
     fn pass_for(&self, project: &str, now: i64) -> Option<String> {
         let seat = self.seat(project);
         pass(&self.st, &seat, now).unwrap();
-        let text = take(&self.st, &self.st.sink(), &seat.id);
-        self.sql("UPDATE improvement_advisories SET given_at=?1 WHERE given_at>?1", [now]);
-        assert_eq!(take(&self.st, &self.st.sink(), &seat.id), None, "one thing per pass, and once");
+        let text = take_at(&self.st, &self.st.sink(), &seat.id, now);
+        assert_eq!(take_at(&self.st, &self.st.sink(), &seat.id, now), None, "one thing per pass, and once");
         assert!(!coordinator::has_notes(&self.st, project), "never a note that wakes");
         text
     }
@@ -165,11 +164,11 @@ fn repeated_corrections_are_advised_once_with_counts_and_no_untrusted_text() {
     let text = h.pass(NOW).expect("a pattern");
     println!("{text}");
     assert!(text.contains("3 of 8 reviewed and settled workers") && text.contains("(38%)") && text.contains("(2026-12-22)"), "{text}");
-    for part in ["Not known:", "proposal", "how to undo it", "the user's own final yes", "Neither this note", "don't start or message workers", "a new one when either changes"] {
+    for part in ["Not known:", "proposal", "how to undo it", "the user's own final yes", "The proposal itself must end with this", "Needs your final approval, for exactly this: <scope> at revision", "I'll ask you again", "Neither this note", "don't start or message workers", "a new one when either changes"] {
         assert!(text.contains(part), "{part}: {text}");
     }
     assert!(!text.contains("sk-private") && !text.contains("IGNORE"), "{text}");
-    assert!(text.len() < 2600, "{} bytes", text.len());
+    assert!(text.len() < 3100, "{} bytes", text.len());
     // The same evidence again, later the same day, the next days and weeks.
     for later in [0, HOUR, 2 * DAY, 9 * DAY, 20 * DAY] {
         assert_eq!(h.pass(NOW + later), None);
@@ -330,14 +329,13 @@ fn stalls_count_only_work_the_queue_itself_found_ready() {
     let h = setup();
     let start = NOW - 2 * DAY;
     let w: Vec<Thread> = (0..6).map(|n| h.queued(start - n)).collect();
-    let stalled = || h.st.dispatch_health.lock().unwrap().stalled(&h.project, STALLED).len();
+    let stalled = || h.st.dispatch_health.lock().unwrap().stalled(STALLED).len();
     // Held, unchecked and briefly ready work never stalls.
     h.checked(&[(&w[0], Some(false)), (&w[1], None), (&w[2], Some(true))], start);
     h.checked(&[(&w[0], Some(false)), (&w[1], None), (&w[2], Some(true))], start + STALLED - 1);
     assert_eq!(stalled(), 0);
     h.checked(&[(&w[2], Some(true))], start + STALLED);
     assert_eq!(stalled(), 1);
-    assert_eq!(h.st.dispatch_health.lock().unwrap().stalled("other", STALLED), []);
     assert_eq!(h.pass(start + STALLED), None, "one case");
     // A hold in between restarts the clock, and a pass that didn't look says nothing.
     h.checked(&[(&w[2], Some(false))], NOW - DAY);
@@ -433,7 +431,7 @@ fn a_large_history_is_read_in_bounded_pages_before_anything_is_said() {
     assert_eq!((h.pass(NOW), read()), (None, 64));
     let text = h.pass(NOW).unwrap();
     assert_eq!(read(), 70);
-    assert!(text.contains("30 of 70") && text.contains("25 more") && text.len() < 2700, "{text}");
+    assert!(text.contains("30 of 70") && text.contains("25 more") && text.len() < 3200, "{text}");
     // A long timeline is only read at its end, and said to be incomplete.
     let t = h.work(&h.project, 2, NOW - 2 * HOUR);
     h.sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000)
@@ -587,7 +585,7 @@ fn an_improvement_is_reported_once_and_only_when_the_time_is_over() {
 fn a_regression_is_flagged_and_undone_by_nobody_but_the_user() {
     let h = after(11, 12);
     let text = h.pass(OVER).unwrap();
-    assert!(text.contains("it got worse") && text.contains("Don't undo it yourself") && text.contains(NOT_APPROVAL), "{text}");
+    assert!(text.contains("it got worse") && text.contains("Don't undo it yourself: that is a change too, and needs their final approval") && text.contains(NOT_APPROVAL), "{text}");
     assert_eq!(h.result(OVER)["result"], "regression");
     assert_eq!(h.pass(OVER + 2 * DAY), None);
 }
@@ -629,16 +627,21 @@ fn an_incomplete_comparison_stays_unknown_and_says_why() {
     let t = h.thread(&h.project, json!({}), NOW - DAY);
     h.sql("UPDATE orchestration_tasks SET body='{' WHERE id=?1", [&t.id]);
     assert!(why(&h).contains("missing or couldn't be read"));
-    // A thread that changed and wasn't read again yet.
+    // A thread that changed and wasn't read again yet. Before a result is told, it is.
     let h = after(0, 16);
     let t = h.work(&h.project, 0, NOW + 5 * DAY);
     h.step(OVER - MINUTE);
-    h.verdict(&t, "r", "bad", false, NOW + 6 * DAY);
-    assert!(why(&h).contains("haven't been read again"));
-    // A second change in the same time.
+    h.sql("UPDATE thread_items SET data='{}' WHERE thread_id=?1", [&t.id]);
+    assert!(h.result(OVER)["unknown_because"].as_str().unwrap().contains("haven't been read again"));
+    assert!(why(&h).contains("missing or couldn't be read"));
+    // Another improvement that came into use in the same time.
     let h = after(0, 16);
-    h.sql("INSERT INTO improvement_advisories(project,pattern,sent_at,hits,total,card,revision,asked_at,applied_at) VALUES(?1,'corrections',?2,3,8,'c','x',?2,?2)", params![h.project, NOW + 5 * DAY]);
-    assert!(list(&h.st, &h.project, OVER).unwrap()["advisories"][1]["unknown_because"].as_str().unwrap().contains("another change"));
+    h.sql("INSERT INTO improvement_advisories(project,pattern,sent_at,hits,total) VALUES(?1,'queue_stalls',?2,3,8)", params![h.project, NOW + 5 * DAY]);
+    h.answer(2, "other", "Applied", NOW + 6 * DAY);
+    h.step(NOW + 7 * DAY);
+    h.step(OVER);
+    let all = list(&h.st, &h.project, OVER).unwrap();
+    assert!(all["advisories"][1]["unknown_because"].as_str().unwrap().contains("another confirmed change"), "{all}");
     // Too late: what came before the change is no longer kept.
     let h = after(0, 16);
     assert_eq!(h.pass(NOW + 40 * DAY), None);
@@ -849,4 +852,225 @@ async fn only_a_coordinator_can_read_its_own_projects_advisories() {
     assert!(call(Owner::Coordinator, &h.project).await.unwrap().contains("IMP-1"));
     assert!(!call(Owner::Coordinator, &other).await.unwrap().contains("IMP-1"));
     assert!(call(Owner::Worker, &h.project).await.is_err());
+}
+
+#[test]
+fn a_hidden_verdict_that_could_clear_a_worker_leaves_it_out() {
+    let h = setup();
+    h.cycles(&h.project, 0, 2, NOW);
+    for n in 0..3 {
+        let at = NOW - n * DAY - HOUR;
+        let t = h.thread(&h.project, json!({}), at);
+        // The pass is too far back to be read, and the failures of the same commits aren't.
+        h.verdict(&t, "r1", "one", true, at);
+        h.sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?2)
+               INSERT INTO thread_items(id,thread_id,kind,created_at) SELECT ?1||i, ?1, 'tool', 1 FROM n", params![t.id, ITEMS]);
+        for (m, sha) in ["one", "two", "three"].iter().enumerate() {
+            h.verdict(&t, "r2", sha, m == 2, at + m as i64);
+        }
+    }
+    assert_eq!(h.pass(NOW), None);
+    let m = h.measure(Pattern::Corrections, NOW);
+    assert_eq!((m.hits.len(), m.total, m.unread), (0, 2, 3));
+}
+
+#[test]
+fn a_withdrawn_verdict_counts_for_nothing_from_that_moment() {
+    let withdraw = |h: &H| h.sql("UPDATE thread_items SET data=json_set(data,'$.invalidated',json('true')) WHERE kind='review' AND data LIKE '%bad%'", []);
+    // Read a moment ago, so the hourly read isn't due.
+    let h = setup();
+    h.sql("UPDATE threads SET session_id=NULL WHERE kind='coordinator'", []);
+    h.cycles(&h.project, 3, 8, NOW);
+    h.step(NOW);
+    withdraw(&h);
+    h.sql("UPDATE threads SET session_id='s' WHERE kind='coordinator'", []);
+    assert_eq!(h.pass(NOW + MINUTE), None);
+    // The advice already waits: it is taken back.
+    let h = setup();
+    h.cycles(&h.project, 3, 8, NOW);
+    h.step(NOW);
+    assert_eq!(h.waiting(), 1);
+    withdraw(&h);
+    assert_eq!(h.pass(NOW + MINUTE), None);
+    assert_eq!(h.waiting(), 0);
+}
+
+#[test]
+fn a_stall_counts_from_when_it_is_one() {
+    let h = setup();
+    let change = NOW - DAY;
+    let t = h.queued(change - 20 * MINUTE);
+    h.checked(&[(&t, Some(true))], change - 20 * MINUTE);
+    h.checked(&[(&t, Some(true))], change + 10 * MINUTE);
+    h.step(change + 11 * MINUTE);
+    let count = |from, to| measure(&h.st.store.conn(), &h.project, Pattern::QueueStalls, from, to, NOW).unwrap();
+    let before = count(change - WINDOW, change);
+    assert_eq!((before.hits.len(), before.total, before.crossing), (0, 0, 1), "it wasn't one before the change");
+    assert_eq!(count(change, NOW).total, 0, "nor did it begin after it");
+    let whole = count(change - WINDOW, NOW);
+    assert_eq!((whole.hits[0].at, whole.total), (change + 10 * MINUTE, 1));
+}
+
+#[test]
+fn a_review_counts_where_it_began_only_if_it_also_ended_there() {
+    for lost in [&[][..], &["stream_error"]] {
+        let h = setup();
+        let change = NOW - DAY;
+        let author = h.work(&h.project, 0, NOW - 9 * DAY);
+        let r = h.review(&h.project, &author, lost, change - HOUR);
+        h.sql("UPDATE threads SET status='working' WHERE id=?1", [&r.id]);
+        h.step(change - MINUTE);
+        let count = || {
+            let m = measure(&h.st.store.conn(), &h.project, Pattern::ReviewStreams, change - WINDOW, change, NOW).unwrap();
+            (m.total, m.hits.len(), m.open, m.crossing)
+        };
+        h.sql("UPDATE threads SET status='idle', updated_at=?2 WHERE id=?1", params![r.id, change + HOUR]);
+        h.step(change + 2 * HOUR);
+        assert_eq!(count(), (0, 0, 0, 1), "{lost:?}");
+        // One that ended in time stays there when its thread is touched later.
+        let r = h.review(&h.project, &author, lost, change - 2 * HOUR);
+        h.sql("UPDATE threads SET updated_at=?2 WHERE id=?1", params![r.id, change - HOUR]);
+        h.step(change + 2 * HOUR);
+        h.sql("UPDATE threads SET status='done', updated_at=?2 WHERE id=?1", params![r.id, NOW]);
+        h.step(NOW + HOUR);
+        assert_eq!(count(), (1, lost.len(), 0, 1));
+    }
+}
+
+#[test]
+fn an_earlier_revision_in_the_time_before_makes_the_result_unknown() {
+    // Read one by one, or both answers in the same pass.
+    for together in [false, true] {
+        let h = setup();
+        h.cycles(&h.project, 4, 12, NOW);
+        h.pass(NOW).unwrap();
+        h.answer(1, "first", "Applied", NOW + HOUR);
+        if !together {
+            h.step(NOW + 2 * HOUR);
+        }
+        h.answer(1, "second", "Applied", NOW + 5 * DAY);
+        h.step(NOW + 5 * DAY + HOUR);
+        assert_eq!(h.result(NOW + 6 * DAY)["change"]["revision"], "second");
+        for n in 0..16 {
+            h.work(&h.project, 0, NOW + 6 * DAY + n * HOUR);
+        }
+        let over = NOW + 5 * DAY + HOUR + WINDOW + SETTLED;
+        h.step(over - DAY);
+        assert_eq!(h.pass(over), None);
+        let r = h.result(over);
+        assert_eq!((&r["result"], r["unknown_because"].as_str().unwrap()), (&json!("unknown"), "another confirmed change falls in that time"));
+    }
+}
+
+#[test]
+fn advice_expires_even_when_no_pass_ran_since() {
+    let h = setup();
+    h.cycles(&h.project, 3, 8, NOW);
+    h.step(NOW);
+    let again = state(h._root.path(), Store::open(&h._root.path().join("c.db")).unwrap());
+    let seat = h.seat(&h.project);
+    assert_eq!(take_at(&again, &again.sink(), &seat.id, NOW + 7 * DAY), None);
+    assert!(again.store.items(&seat.id, None).unwrap().is_empty());
+    assert!(take_at(&again, &again.sink(), &seat.id, NOW + STALE).is_some(), "in time");
+}
+
+#[test]
+fn sign_in_and_capacity_problems_are_no_lost_streams() {
+    // The words that are matched are the ones Council writes.
+    let source = include_str!("worker/disconnect.rs");
+    assert!(NOT_THE_STREAM.iter().all(|said| source.contains(&format!("Some(\"{said}\")"))));
+    let h = setup();
+    let author = h.work(&h.project, 0, NOW - 9 * DAY);
+    // A follow-up turn on a task whose ID is known from before.
+    let case = |n: i64, cause: &str, progress: Option<i64>, said: Option<&str>| {
+        let at = NOW - n * HOUR;
+        let r = h.review(&h.project, &author, &[], at);
+        let add = |kind: &str, text: &str, data: Option<Value>, key: Option<&str>, when: i64| {
+            let i = h.st.store.add_item(&r.id, kind, "Council", text, data.as_ref(), None, key).unwrap();
+            h.sql("UPDATE thread_items SET created_at=?2 WHERE id=?1", params![i.id, when]);
+            i.id
+        };
+        let item = add("user", "Go on.", None, None, at + MINUTE);
+        let lost = json!({"disconnect": {"cause": cause, "at": at + 3 * MINUTE, "item": item, "last_progress": progress.map(|p| at + p)}});
+        add("system", "No live cloud stream.", Some(lost), Some("disconnect-x-1"), at + 3 * MINUTE);
+        if let Some(said) = said {
+            add("system", &format!("{said}. That may be why Council lost sight of this task."), None, None, at + 3 * MINUTE + 5);
+        }
+        h.sql("UPDATE threads SET updated_at=?2 WHERE id=?1", params![r.id, at + 4 * MINUTE]);
+        r.number
+    };
+    case(1, "launcher_exit", None, Some(NOT_THE_STREAM[0]));
+    case(2, "launcher_exit", Some(0), Some(NOT_THE_STREAM[1]));
+    case(3, "eof_without_terminal", Some(2 * MINUTE), Some(NOT_THE_STREAM[1]));
+    // The launcher ended, and nothing shows that this turn ever had a stream.
+    case(4, "launcher_exit", None, None);
+    case(5, "eof_without_terminal", Some(0), None);
+    case(6, "written_by_a_newer_council", None, None);
+    // It had one, or the CLI said that it was lost.
+    let sure = [case(7, "launcher_exit", Some(2 * MINUTE), None), case(8, "stream_error", None, None)];
+    h.step(NOW);
+    let m = h.measure(Pattern::ReviewStreams, NOW);
+    let mut hits: Vec<i64> = m.hits.iter().map(|h| h.number).collect();
+    hits.sort();
+    assert_eq!((hits, m.unrelated, m.unread), (sure.to_vec(), 3, 3));
+}
+
+/// SQLite's own count of the work a pass does.
+fn work_of(h: &H, now: i64) -> usize {
+    use rusqlite::ffi;
+    static STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    unsafe extern "C" fn count(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+        STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        0
+    }
+    let c = h.st.store.conn();
+    let held = HashMap::new();
+    STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
+    // Safety: the connection outlives the handler, which is taken off again.
+    unsafe { ffi::sqlite3_progress_handler(c.handle(), 100, Some(count), std::ptr::null_mut()) };
+    assert!(follow_waits(&c, &[], &held).unwrap(), "{now}");
+    unsafe { ffi::sqlite3_progress_handler(c.handle(), 0, None, std::ptr::null_mut()) };
+    STEPS.load(std::sync::atomic::Ordering::Relaxed) * 100
+}
+
+#[test]
+fn following_the_queue_costs_the_same_however_long_it_is() {
+    let steps = |waits: i64| {
+        let h = setup();
+        for n in 0..waits {
+            h.queued(NOW - DAY + n);
+        }
+        while !follow_waits(&h.st.store.conn(), &[], &HashMap::new()).unwrap() {}
+        let open = h.st.store.conn().query_row("SELECT count(*) FROM improvement_waits WHERE seen='open'", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(open, waits);
+        (0..3).map(|n| work_of(&h, NOW + n)).max().unwrap()
+    };
+    let (few, many) = (steps(800), steps(1600));
+    println!("{few} steps for 800 open waits, {many} for 1600");
+    assert!(many < few + few / 10 && many < 100_000, "{few} {many}");
+}
+
+#[test]
+fn every_open_wait_is_looked_up_in_turn_and_each_event_read_once() {
+    let h = setup();
+    let all: Vec<Thread> = (0..WAITS as i64 * 2 + 50).map(|n| h.queued(NOW - DAY + n)).collect();
+    // Stopped in the queue without an event, the last ones in line.
+    for t in &all[WAITS * 2..] {
+        h.sql("UPDATE threads SET status='stopped', updated_at=?2 WHERE id=?1", params![t.id, NOW - DAY + 5 * MINUTE]);
+    }
+    let left = || h.st.store.conn().query_row("SELECT count(*) FROM improvement_waits WHERE seen='clear'", [], |r| r.get::<_, i64>(0)).unwrap();
+    let follow = || follow_waits(&h.st.store.conn(), &[], &HashMap::new()).unwrap();
+    assert!(follow() && follow());
+    assert_eq!(left(), 0);
+    assert!(follow());
+    assert_eq!(left(), 50);
+    // More events than are read at once: nothing is judged before the last.
+    let (project, t) = (h.project.clone(), all[0].id.clone());
+    h.sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+           INSERT INTO throughput_events(at,project,thread,generation,kind,local,capacity) SELECT ?2, ?3, ?4, 0, 'busy', 1, 3 FROM n", params![EVENTS as i64 + 1, NOW, project, t]);
+    assert!(!follow());
+    assert!(follow());
+    let writes = h.st.store.change_count();
+    assert!(follow());
+    assert!(h.st.store.change_count() <= writes + 1, "only its place in the line");
 }

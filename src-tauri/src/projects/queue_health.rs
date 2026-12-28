@@ -150,18 +150,18 @@ impl State {
         }
     }
 
-    /// Workers of a project that the latest pass still found ready to start after at least `min` ms:
-    /// thread, queue generation and since when. Holds and unchecked workers are never among them.
-    pub(crate) fn stalled(&self, project: &str, min: i64) -> Vec<(String, i64, i64)> {
-        self.visits.iter().filter_map(|((p, id, generation), v)| match v.verdict {
-            Verdict::Ready { since } if p == project && v.pass == self.pass && v.at - since >= min => Some((id.clone(), *generation, since)),
+    /// Workers that the latest pass still found ready to start after at least `min` ms: thread, queue
+    /// generation and since when. Holds and unchecked workers are never among them.
+    pub(crate) fn stalled(&self, min: i64) -> Vec<(String, i64, i64)> {
+        self.visits.iter().filter_map(|((_, id, generation), v)| match v.verdict {
+            Verdict::Ready { since } if v.pass == self.pass && v.at - since >= min => Some((id.clone(), *generation, since)),
             _ => None,
         }).collect()
     }
 
-    /// When the start checks found a project's workers held, by thread and queue generation.
-    pub(crate) fn held(&self, project: &str) -> HashMap<(String, i64), Held> {
-        self.held.iter().filter(|((p, ..), _)| p == project).map(|((_, id, generation), h)| ((id.clone(), *generation), *h)).collect()
+    /// When the start checks found workers held, by thread and queue generation.
+    pub(crate) fn held(&self) -> HashMap<(String, i64), Held> {
+        self.held.iter().map(|((_, id, generation), h)| ((id.clone(), *generation), *h)).collect()
     }
 
     /// The pass stopped early. Nothing about the queue can be carried over.
