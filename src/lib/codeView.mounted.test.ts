@@ -177,6 +177,29 @@ it("keeps NUL and other control characters in place, and the selection after the
   expect(getSelection()!.toString()).toBe("main");
 });
 
+it.each(["\f\n", "\n\f", "\f", "\n\n", " \t\n", "\r\n\f\r", "\0\f\n", "\u00a0\ufeff"])("keeps %j at the start, and the selection after it", async (start) => {
+  const { view, arrive } = await waiting(`${start}fn main() {}\n${start}`);
+  const shown = view.textContent!;
+  expect(shown).toBe(`${start}fn main() {}\n${start}`.replace(/\r\n?/g, "\n").replaceAll("\0", "\uFFFD"));
+  const text = [...view.childNodes].find((n) => n.nodeType === Node.TEXT_NODE)!;
+  const at = shown.indexOf("main");
+  getSelection()!.setBaseAndExtent(text, at, text, at + 4);
+  await arrive();
+  expect(view.querySelector(".hljs-keyword")?.textContent).toBe("fn");
+  expect(view.textContent).toBe(shown);
+  expect(getSelection()!.toString()).toBe("main");
+});
+
+it("still removes everything but coloured spans from the highlighter's output", async () => {
+  const value = '\f<span class="hljs-keyword" onclick="x()" style="color:red">fn</span><img src=x onerror="x()"><script>x()</script><a href="javascript:x()">k</a>';
+  load = async () => ({ default: { getLanguage: () => ({}), highlight: () => ({ value }) } });
+  const { view, arrive } = await waiting();
+  await arrive();
+  const tags = [...view.querySelectorAll("*")];
+  expect(tags.map((t) => [t.localName, t.getAttributeNames()])).toEqual([["span", ["class"]]]);
+  expect(view.textContent).toBe("\ffnk");
+});
+
 it.each([
   ["another version", { code: "fn other() {}\n", lang: "rust" }],
   ["the same text as another language", { code: CODE, lang: "typescript" }],

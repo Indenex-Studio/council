@@ -2,6 +2,7 @@
 //
 //   npm ci && npx vite build --outDir /tmp/head
 //   node scripts/bench-startup.mjs base=/tmp/base head=/tmp/head [--trials 30] [--cpu 4] [--net 10,40] [--json out.json]
+//   node scripts/bench-startup.mjs head=/tmp/head --check   (no timings: is code shown exactly, and selections kept?)
 //
 // Needs Node 22+ and Playwright with Chromium. How to build the base, and what this can't show: docs/startup-bench.md.
 //
@@ -23,6 +24,7 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const { values: opt, positionals } = parseArgs({ allowPositionals: true, options: {
   trials: { type: "string", default: "30" }, warmup: { type: "string", default: "3" },
   cpu: { type: "string", default: "1" }, net: { type: "string" }, json: { type: "string" },
+  check: { type: "boolean", default: false },
 } });
 const builds = positionals.map(p => {
   const at = p.indexOf("=");
@@ -165,6 +167,65 @@ async function visit(context, url, measured) {
   assert.deepEqual(failures, [], "The page reported errors");
   await page.close();
   return result;
+}
+
+// ---- check: exact text and selections in code previews -------------------------------------------
+async function check(b) {
+  const starts = ["", "\f\n", "\n\f", "\f", "\n", "\n\n", " \t", "\r\n\f\r", "\0\f\n", "\v\n", "\u00a0", "\u2028\n", "\ufeff"];
+  const every = Array.from({ length: 0x10000 }, (_, i) => i >= 0xd800 && i < 0xe000 ? "" : String.fromCharCode(i) + (i % 64 ? "" : "\n")).join("");
+  const files = [
+    ...starts.map(s => [s, "rust"]), ...starts.map(s => [s, "unknown"]),
+    ...Array.from({ length: 32 }, (_, i) => [String.fromCharCode(i) + "\n", "rust"]),
+  ].map(([s, lang]) => [`${s}fn main() {}\n${s}`, lang]);
+  files.push(["\f\n// <script>window.hit = 1</script><img src=x onerror='window.hit = 1'> &lt; &amp;\nfn main() {}\n", "rust"], ["\f\nfn main() {}\n// " + every, "rust"]);
+  const shown = code => code.replace(/\r\n?/g, "\n").replaceAll("\0", "\uFFFD");
+
+  const browser = await playwright.chromium.launch();
+  let kept = 0;
+  for (const [code, lang] of files) {
+    const artifact = await mock.mockInvoke("artifact_create", { req: { title: "code", kind: "code", lang, content: code, message_id: null } });
+    const page = await browser.newPage();
+    // Hold every script the page asks for after startup, so the text is selected while it is still plain.
+    let release;
+    const held = new Promise(done => (release = done));
+    await page.route("**/assets/*.js", async route => {
+      if (!route.request().url().includes("/index-")) await held;
+      await route.continue();
+    });
+    await page.goto(`${b.url}#/popout/artifact/${artifact.id}`);
+    const view = page.locator(".popout code.hljs");
+    await view.waitFor();
+    const label = JSON.stringify(code.slice(0, 12));
+    assert.equal(await view.locator("span").count(), 0, `${label}: coloured before the highlighter came`);
+    assert.equal(await view.evaluate(e => e.textContent), shown(code), `${label}: plain text`);
+    // A real double-click on "main", as a person would select it.
+    const at = await view.evaluate(e => {
+      const text = [...e.childNodes].find(n => n.nodeType === 3), from = text.data.indexOf("main");
+      const range = document.createRange();
+      range.setStart(text, from);
+      range.setEnd(text, from + 4);
+      e.closest(".code").scrollIntoView({ block: "start" });
+      const box = range.getBoundingClientRect();
+      return [box.x + box.width / 2, box.y + box.height / 2];
+    });
+    await page.mouse.dblclick(...at);
+    assert.equal(await page.evaluate(() => getSelection().toString()), "main", `${label}: selected`);
+    release();
+    await view.locator("span").first().waitFor({ state: "attached" });
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => setTimeout(done))));
+    assert.equal(await view.evaluate(e => e.textContent), shown(code), `${label}: coloured text`);
+    assert.equal(await page.evaluate(() => getSelection().toString()), "main", `${label}: selection after colouring`);
+    assert.deepEqual(await view.evaluate(e => [...e.querySelectorAll("*")].filter(t => t.localName !== "span" || t.getAttributeNames().join() !== "class").length), 0, `${label}: only spans`);
+    assert.equal(await page.evaluate(() => window.hit), undefined);
+    await page.close();
+    kept++;
+  }
+  await browser.close();
+  console.log(`${b.name}: ${kept} files shown exactly, before and after colouring, with "main" still selected`);
+}
+if (opt.check) {
+  for (const b of builds) await check(Object.assign(b, await serve(b.dir)));
+  process.exit(0);
 }
 
 // ---- trials --------------------------------------------------------------------------------------

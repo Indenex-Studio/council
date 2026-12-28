@@ -28,6 +28,11 @@ latency, and `--json <file>` keeps every sample.
 - Every visit also checks that the last message, a usable composer and the whole file are there, and that
   the page reported no errors.
 
+`node scripts/bench-startup.mjs head=$B/head --check` times nothing. It holds the highlighter back, double-clicks
+a word in 60 awkward files (form feeds, line ends or control characters at the start, every 16-bit character,
+HTML) and fails unless the text is exact before and after colouring, the word is still selected and nothing but
+colour spans was added.
+
 **What it can't show:** how fast the desktop app is. It measures the Council Remote page in Chromium. The
 desktop window uses WebKitGTK, Tauri IPC and files built into the app, and a phone has another processor
 and browser. The real backend also has more work to do than the stand-in.

@@ -47,7 +47,8 @@
     } catch {
       out = escape(text);
     }
-    return DOMPurify.sanitize(out, { ALLOWED_TAGS: ["span"], ALLOWED_ATTR: ["class"] });
+    // FORCE_BODY: without it, spaces, line ends and form feeds at the very start can be dropped.
+    return DOMPurify.sanitize(out, { ALLOWED_TAGS: ["span"], ALLOWED_ATTR: ["class"], FORCE_BODY: true });
   });
   const lines = $derived(text.split("\n").length);
 </script>
