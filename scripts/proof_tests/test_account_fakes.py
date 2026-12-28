@@ -1,6 +1,7 @@
 """The synthetic sign-in CLI and its status cases (docs/account-provider-compatibility.md).
 
-`classify`, `clashes`, `needs_consent` and `holds` are the document's rules in code, as a reference for the app's own.
+`classify`, `clashes`, `preflight`, `child_env` and `holds` are the document's rules in code, as a reference for the
+app's own.
 """
 import json
 import os
@@ -42,24 +43,46 @@ def clashes(folder, taken):
     return any(within(folder, t) or within(t, folder) for t in taken)
 
 
-def needs_consent(folder, just_made):
-    """Whether signing in there may replace something. Decide before running the CLI there.
+def preflight(kind, folder, fresh, code, out, err):
+    """What to do before a sign-in: "stop", "ask" for an explicit Replace, or "start".
 
-    Only a folder Council has just made for this, under a new name, can't hold a sign-in. A status, `signed_out`
-    included, is no evidence, because a policy can hide what is stored. Neither is an empty or missing folder:
-    a keyring keeps its entry under the folder's path."""
-    return not just_made or any(Path(folder).iterdir())
+    `fresh` means that Council has just made the folder for this, under a new name, and found it empty *before* it ran
+    status there. It is needed, and so is a clean `signed_out`: a new folder can have a sign-in already (a keyring
+    keeps it under the path), and in a used one a policy can hide it."""
+    if kind == "claude" and not same_profile(claude_status(out), folder):
+        return "stop"  # The sign-in would be stored in that other profile.
+    return "start" if fresh and classify(kind, folder, code, out, err) == "signed_out" else "ask"
+
+
+def child_env(kind, folder, inherited):
+    """The environment for sign-in, status and launches alike. `folder` is None for the default account."""
+    env = {k: v for k, v in inherited.items()
+           if k not in {*CASES["credential_variables"][kind], VARS[kind]} and (kind, k) != ("claude", "ANTHROPIC_CONFIG_DIR")}
+    if folder is not None:
+        env[VARS[kind]] = str(folder)
+        if kind == "claude":
+            env["ANTHROPIC_CONFIG_DIR"] = str(Path(folder) / "anthropic")
+    return env
+
+
+def claude_status(out):
+    try:
+        v = json.loads(out[out.index("{"):])
+    except ValueError:
+        return {}
+    return v if isinstance(v, dict) else {}
+
+
+def same_profile(v, folder):
+    """Whether Claude's status is about the profile that was asked for."""
+    said = v.get("configDirectory")
+    return isinstance(said, str) and os.path.isabs(said) and same_folder(said, folder)
 
 
 def classify(kind, folder, code, out, err):
     if kind == "claude":
-        try:
-            v = json.loads(out[out.index("{"):])
-        except ValueError:
-            return "unknown"
-        # It must be about the profile that was asked for.
-        said = v.get("configDirectory")
-        if not isinstance(said, str) or not os.path.isabs(said) or not same_folder(said, folder):
+        v = claude_status(out)
+        if not same_profile(v, folder):
             return "unknown"
         method = v.get("authMethod")
         if v.get("loggedIn") is False and method == "none" and code in (0, 1):
@@ -124,6 +147,9 @@ class AccountFakes(unittest.TestCase):
         result = classify(kind, env.get(VARS[kind], self.home / f".{kind}"), code, out, err)
         email = re.search(r'"email":"([^"]+)"', out)
         return result, email and email[1]
+
+    def preflight(self, kind, fresh, **env):
+        return preflight(kind, env.get(VARS[kind], self.home / f".{kind}"), fresh, *self.run_cli(kind, *STATUS[kind], **env))
 
     def status(self, kind, **env):
         return self.snapshot(kind, **env)[0]
@@ -251,14 +277,13 @@ class AccountFakes(unittest.TestCase):
 
     def test_signed_out_does_not_mean_empty(self):
         used, fresh = self.profile("used"), self.profile("fresh")
-        self.assertFalse(needs_consent(fresh, just_made=True))
-        self.assertTrue(needs_consent(fresh, just_made=False))
+        self.assertEqual(self.preflight("codex", True, CODEX_HOME=fresh), "start")
+        self.assertEqual(self.preflight("codex", False, CODEX_HOME=fresh), "ask")
         self.login("codex", CODEX_HOME=used)
         self.say("policy_hides", "")
         # Status can't see the stored sign-in, so it must not be what decides.
         self.assertEqual(self.status("codex", CODEX_HOME=used), "signed_out")
-        self.assertTrue(needs_consent(used, just_made=False))
-        self.assertTrue(needs_consent(used, just_made=True))
+        self.assertEqual(self.preflight("codex", False, CODEX_HOME=used), "ask")
         # A cancelled sign-in in a fresh profile leaves it alone.
         self.cancel("codex", CODEX_HOME=fresh)
         (self.home / "policy_hides").unlink()
@@ -268,6 +293,96 @@ class AccountFakes(unittest.TestCase):
         self.cancel("codex", CODEX_HOME=used)
         (self.home / "policy_hides").unlink()
         self.assertEqual(self.status("codex", CODEX_HOME=used), "signed_out")
+
+    def test_a_new_folder_can_have_a_sign_in_already(self):
+        (self.home / "keyring").mkdir()
+        for kind, var in VARS.items():
+            with self.subTest(kind=kind):
+                folder = self.profile(f"{kind}-again")
+                self.login(kind, **{var: folder})
+                # The folder goes, its keyring entry stays, and the same name is made anew.
+                folder.rmdir()
+                folder.mkdir()
+                self.assertEqual(list(folder.iterdir()), [])
+                self.assertEqual(self.status(kind, **{var: folder}), "subscription")
+                self.assertEqual(self.preflight(kind, True, **{var: folder}), "ask")
+                self.assertEqual(self.preflight(kind, True, **{var: self.profile(f"{kind}-new")}), "start")
+
+    def test_preflight_for_every_status_case(self):
+        elsewhere = {"other_folder", "no_folder", "relative_folder", "signed_out_elsewhere"}
+        for kind in VARS:
+            folder = self.home / f".{kind}"
+            for name, case in CASES[kind].items():
+                with self.subTest(kind=kind, case=name):
+                    self.say("status", name)
+                    used, fresh = self.preflight(kind, False), self.preflight(kind, True)
+                    _, out, _ = self.run_cli(kind, *STATUS[kind])
+                    if kind == "claude" and not same_profile(claude_status(out), folder):
+                        self.assertEqual((used, fresh), ("stop", "stop"))
+                    else:
+                        self.assertNotIn(name, elsewhere)
+                        self.assertEqual((used, fresh), ("ask", "start" if case["expect"] == "signed_out" else "ask"))
+
+    def test_a_mismatched_claude_profile_stops_before_sign_in(self):
+        mine, victim = self.profile("mine"), self.profile("victim")
+        self.login("claude", CLAUDE_CONFIG_DIR=victim)
+        self.say("redirect", str(victim))
+        for fresh in (True, False):
+            self.assertEqual(self.preflight("claude", fresh, CLAUDE_CONFIG_DIR=mine), "stop")
+        # Signed out over there is no reason to go on either.
+        self.say("redirect", str(self.profile("empty")))
+        self.assertEqual(self.preflight("claude", True, CLAUDE_CONFIG_DIR=mine), "stop")
+        # Why: the check after a sign-in would notice too late. The other profile's account is replaced by then.
+        self.say("redirect", str(victim))
+        self.assertEqual(self.login("claude", "second_account", CLAUDE_CONFIG_DIR=mine), 0)
+        self.assertEqual(self.status("claude", CLAUDE_CONFIG_DIR=mine), "unknown")
+        (self.home / "redirect").unlink()
+        self.assertEqual(self.snapshot("claude", CLAUDE_CONFIG_DIR=victim)[1], "second@example.com")
+        self.assertEqual(self.status("claude", CLAUDE_CONFIG_DIR=mine), "signed_out")
+
+    # ---- Claude's shared Anthropic profiles
+
+    def test_a_shared_anthropic_profile_reaches_every_claude_profile(self):
+        named, inherited = self.profile("named"), self.profile("inherited")
+        default = self.home / ".config/anthropic"
+        default.mkdir(parents=True)
+        for store, extra in ((default, {}), (inherited, {"ANTHROPIC_CONFIG_DIR": inherited})):
+            for mode, before, after in (("oidc_federation", "unknown", "unknown"), ("user_oauth", "unknown", "subscription")):
+                with self.subTest(store=store.name, mode=mode):
+                    (store / "fake-active-profile").write_text(mode)
+                    env = {"CLAUDE_CONFIG_DIR": named, **extra}
+                    # Seen even by a profile that has never been signed in, and federation outranks the sign-in.
+                    self.assertEqual((self.status("claude", **env), self.preflight("claude", True, **env)), (before, "ask"))
+                    self.login("claude", **env)
+                    self.assertEqual(self.status("claude", **env), after)
+                    # A folder of its own shuts the shared store out, inherited or not.
+                    own = child_env("claude", named, env)
+                    self.assertEqual(self.status("claude", **own), "subscription")
+                    (named / "fake-account-state").unlink()
+                    self.assertEqual((self.status("claude", **own), self.preflight("claude", True, **own)), ("signed_out", "start"))
+                    (store / "fake-active-profile").unlink()
+
+    def test_a_saved_api_key_outranks_a_shared_active_profile(self):
+        store = self.profile("store")
+        (store / "fake-active-profile").write_text("oidc_federation")
+        self.login("claude", "api_key")
+        self.assertEqual(self.status("claude", ANTHROPIC_CONFIG_DIR=store), "other_method")
+
+    def test_the_child_environment(self):
+        for kind, names in CASES["credential_variables"].items():
+            dirty = {**dict.fromkeys(names, "fixture"), VARS[kind]: "/example/inherited", "DISPLAY": ":0"}
+            if kind == "claude":
+                dirty["ANTHROPIC_CONFIG_DIR"] = "/example/shared"
+            with self.subTest(kind=kind):
+                self.assertEqual(child_env(kind, None, dirty), {"DISPLAY": ":0"})
+                named = child_env(kind, self.home / "named", dirty)
+                self.assertEqual(named.pop(VARS[kind]), str(self.home / "named"))
+                if kind == "claude":
+                    self.run_cli("claude", *STATUS["claude"], **child_env(kind, self.home / "named", dirty))
+                    last = json.loads((self.home / "calls").read_text().splitlines()[-1])
+                    self.assertEqual((last["anthropic_folder"], last["credential_vars"]), (str(self.home / "named/anthropic"), []))
+                    self.assertEqual(named.pop("ANTHROPIC_CONFIG_DIR"), str(self.home / "named/anthropic"))
+                self.assertEqual(named, {"DISPLAY": ":0"})
 
     # ---- how a sign-in ends
 
@@ -371,6 +486,20 @@ class AccountFakes(unittest.TestCase):
         with self.waiting("codex") as child:
             self.assertIn("http://localhost:1455", child.shown)
 
+    def test_the_second_port_ends_nobody(self):
+        one, two = ({"CODEX_HOME": self.profile(n)} for n in ("one", "two"))
+        self.login("codex", **two)
+        self.say("callback_busy", "1455")
+        with self.waiting("codex", **one) as first:
+            self.assertIn("http://localhost:1457", first.shown)
+            code, _, err = self.run_cli("codex", *LOGIN["codex"], **two)
+            self.assertEqual((code, err.strip()), (1, "Port 127.0.0.1:1457 is already in use"))
+            self.assertIsNone(first.poll())
+        # The one that failed has still lost its earlier sign-in.
+        self.assertEqual(self.status("codex", **two), "signed_out")
+        # The port is free again once the first has gone.
+        self.assertEqual(self.login("codex", **two), 0)
+
     def test_both_callback_ports_busy_costs_the_sign_in(self):
         self.login("codex")
         self.say("callback_busy", "1455 1457")
@@ -379,18 +508,29 @@ class AccountFakes(unittest.TestCase):
         self.assertEqual((self.login("codex", None, "--device-auth"), self.status("codex")), (0, "subscription"))
         self.assertEqual(self.login("claude"), 0)
 
+    def test_the_output_cannot_tell_why_the_browser_step_fails(self):
+        self.say("wait_seconds", "0")
+        seen = set()
+        for does in ("wait", "browser_failed", "unreachable"):
+            self.say("login", does)
+            seen.add(self.run_cli("codex", *LOGIN["codex"]))
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("launch failed", str(seen).lower())
+        # A sign-in that works says the same line about the browser.
+        self.say("login", "success")
+        self.assertIn("If your browser did not open", self.run_cli("codex", *LOGIN["codex"])[1])
+
     def test_no_browser_is_not_an_unreachable_callback(self):
         # Without a browser the page can be opened by hand, and the callback still works.
-        self.say("login", "browser_failed")
-        code, _, err = self.run_cli("codex", *LOGIN["codex"])
-        self.assertIn("Browser launch failed", err)
-        self.assertEqual((code, self.status("codex")), (0, "subscription"))
-        # With an unreachable callback nothing is said, waiting doesn't help, and only a device code does.
-        self.say("wait_seconds", "0")
-        self.say("login", "unreachable")
-        code, _, err = self.run_cli("codex", *LOGIN["codex"])
-        self.assertNotIn("Browser launch failed", err)
-        self.assertEqual((code, self.status("codex")), (1, "signed_out"))
+        with self.waiting("codex", "browser_failed") as child:
+            self.say("login", "browser_failed")
+            self.assertIsNone(child.poll())
+            self.say("opened_by_hand", "")
+            self.assertEqual(child.wait(10), 0)
+        self.assertEqual(self.status("codex"), "subscription")
+        # With an unreachable callback opening it again doesn't help. Only a device code does.
+        self.say("wait_seconds", "0.2")
+        self.assertEqual((self.login("codex", "unreachable"), self.status("codex")), (1, "signed_out"))
         self.assertEqual((self.login("codex", "unreachable", "--device-auth"), self.status("codex")), (0, "subscription"))
 
     def test_a_device_code_gives_up_the_old_sign_in_too(self):

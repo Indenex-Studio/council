@@ -16,9 +16,9 @@ Beside the symlink a test may write:
             stored_then_wait
                             profile becomes `second_account`, then it waits like `wait`: the browser
                             finished just before the user cancelled
-            browser_failed  the CLI can't open a browser and says so; the page is opened by hand and
-                            the callback works, so the profile becomes `subscription`, exit 0
-            unreachable     the page opens but can't reach the callback: waits like `wait`
+            browser_failed  no browser opens, and the CLI doesn't say so. It waits until a test writes
+                            `opened_by_hand`; then the callback works and the profile becomes `subscription`
+            unreachable     the page opens but can't reach the callback: waits like `wait`, whatever is opened
           Any other word exits 64. When nothing is stored, `claude` keeps the earlier sign-in. `codex`
           has already cleared it, as 0.180.0 does before the browser opens.
           `codex login --device-auth` clears it too, but needs no callback port, so `browser_failed`
@@ -29,20 +29,31 @@ Beside the symlink a test may write:
           its presence means a policy excludes the stored `codex` sign-in: status says `Not logged in`,
           and a sign-in still clears what is stored
   callback_busy
-          the callback ports, 1455 and 1457, that a program other than Codex holds, separated by spaces.
-          `codex` takes 1455, else 1457, else exits 1
+          the callback ports, 1455 and 1457, that a program other than Codex holds, separated by spaces
+  redirect
+          a folder that `claude` uses instead of the one it was given, as when its settings set
+          CLAUDE_CONFIG_DIR. Status names it in `configDirectory`, and a sign-in is stored there
+  keyring/
+          if this folder exists, sign-ins are stored in it, one per profile path, instead of in the profile.
+          They outlive the profile folder, as in a system keyring
 
-The folder that holds the symlink stands for one computer. A second `codex` sign-in there ends the one
-that waits on the port it takes, whatever its profile, as 0.180.0 can (assumed for 1457).
+The folder that holds the symlink stands for one computer. As in 0.180.0, `codex` takes port 1455 and ends
+another `codex` sign-in that waits there. If another program holds it, `codex` takes 1457, but only if that
+is free: it ends nobody there and exits 1. (The real one tries each port for about two seconds.)
+
+`claude` also reads a store that all its profiles share: `fake-active-profile` in ANTHROPIC_CONFIG_DIR, else
+in .config/anthropic under HOME. `oidc_federation` in it ranks above a stored subscription and `user_oauth`
+below. How the real status shows either isn't known; here it is an unknown method.
 
 It appends each call to `calls` as JSON: arguments, profile folder, whether the folder variable was
-set, and names (never values) of the credential variables it was given.
+set, the shared Anthropic folder (`claude` only), and names (never values) of the credential variables.
 
 The profile's state is one word in `fake-account-state` in its folder: CLAUDE_CONFIG_DIR or
 CODEX_HOME, else the default folder under HOME, which the first sign-in creates. Tests must set
 HOME to a temporary folder. Any listed credential variable that is set hides a stored subscription,
 so a forgotten one shows. Arguments the real sign-in and status don't need exit 64 and change nothing.
 """
+import hashlib
 import json
 import os
 import sys
@@ -80,6 +91,15 @@ def fail(text, code=1):
     return code
 
 
+def state_file(folder):
+    keyring = HERE / "keyring"
+    return keyring / hashlib.sha256(str(folder).encode()).hexdigest() if keyring.is_dir() else folder / STATE
+
+
+def anthropic_folder():
+    return Path(os.environ.get("ANTHROPIC_CONFIG_DIR") or Path(os.environ["HOME"]) / ".config/anthropic")
+
+
 def show(case, folder):
     c = DATA[KIND][case]
     sys.stdout.write(c["stdout"].replace("{folder}", json.dumps(str(folder))[1:-1]))
@@ -111,57 +131,94 @@ def status(folder):
         return show(FORGOTTEN[KIND], folder)
     if KIND == "codex" and (HERE / "policy_hides").exists():
         return show("signed_out", folder)
-    state = folder / STATE
-    return show(state.read_text().strip() if state.exists() else "signed_out", folder)
+    state = state_file(folder)
+    stored = state.read_text().strip() if state.exists() else "signed_out"
+    active = anthropic_folder() / "fake-active-profile"
+    if KIND == "claude" and active.exists() and stored != "api_key":
+        if active.read_text().strip() == "oidc_federation" or stored == "signed_out":
+            return show("unknown_method", folder)
+    return show(stored, folder)
+
+
+def alive(port):
+    """Whether the `codex` sign-in that took this port still runs."""
+    try:
+        os.kill(int(port.read_text()), 0)
+        return True
+    except (FileNotFoundError, ProcessLookupError, ValueError):
+        return False
 
 
 def take_port():
-    """Take Codex's callback port and return it with a check for having lost it, or (None, None)."""
+    """Take a callback port. Return its number, a check for having lost it and a way to free it, or None."""
     busy = word("callback_busy").split()
-    number = next((p for p in ("1455", "1457") if p not in busy), None)
-    if number is None:
-        return None, None
-    me, port = str(os.getpid()), HERE / f"callback-{number}"
+    me = str(os.getpid())
+    number = "1455" if "1455" not in busy else "1457"
+    port = HERE / f"callback-{number}"
+    if number == "1457" and ("1457" in busy or alive(port)):
+        return None
     # Replace in one step, so a waiting sign-in never reads half a line.
     mine = HERE / f"callback-{number}.{me}"
     mine.write_text(me)
     mine.replace(port)
-    return number, lambda: port.read_text() != me
+
+    def lost():
+        return not port.exists() or port.read_text() != me
+
+    return number, lost, lambda: lost() or port.unlink()
 
 
 def login(folder, device):
-    does = word("login", "success")
-    stores = {"success": "subscription", "second_account": "second_account", "api_key": "api_key",
-              "stored_then_wait": "second_account", "browser_failed": "subscription"}
-    if does not in {*stores, "denied", "not_saved", "claims_success", "wait", "unreachable"}:
-        return fail("fake_account_cli: unknown login word " + does, 64)
-    if device and does in ("browser_failed", "unreachable"):
-        does = "success"
-    lost = lambda: False  # noqa: E731
     if KIND == "codex":
         if os.environ.get("OPENAI_FEDERATION_RULE_ID"):
             return fail("Synthetic refusal: workload identity controls authentication")
-        (folder / STATE).unlink(missing_ok=True)
+        if word("login", "success") in WORDS:
+            state_file(folder).unlink(missing_ok=True)
         if not device:
-            number, lost = take_port()
-            if number is None:
-                return fail("Synthetic failure: Port 1457 is already in use")
+            port = take_port()
+            if port is None:
+                return fail("Port 127.0.0.1:1457 is already in use")
+            number, lost, free = port
             print(f"Starting local login server on http://localhost:{number}", flush=True)
+            try:
+                return finish_login(folder, device, lost)
+            finally:
+                free()
+    return finish_login(folder, device, lambda: False)
+
+
+STORES = {"success": "subscription", "second_account": "second_account", "api_key": "api_key",
+          "stored_then_wait": "second_account", "browser_failed": "subscription"}
+WORDS = {*STORES, "denied", "not_saved", "claims_success", "wait", "unreachable"}
+
+
+def finish_login(folder, device, lost):
+    does = word("login", "success")
+    if does not in WORDS:
+        return fail("fake_account_cli: unknown login word " + does, 64)
+    if device and does in ("browser_failed", "unreachable"):
+        does = "success"
     folder.mkdir(parents=True, exist_ok=True)
+    state = state_file(folder)
     if does == "stored_then_wait":
-        (folder / STATE).write_text(stores[does])
-    print("Open this page to sign in: https://signin.example.invalid/synthetic", flush=True)
+        state.write_text(STORES[does])
+    # Said every time: the CLI doesn't know whether a browser opened.
+    print("If your browser did not open, navigate to this URL to authenticate: "
+          "https://signin.example.invalid/synthetic", flush=True)
     if device:
         print("Synthetic one-time code: EXAMPLE", flush=True)
-    if does == "browser_failed":
-        fail("Browser launch failed; open the URL above manually.")
     waits = ("wait", "stored_then_wait", "unreachable")
-    if does in waits and wait(lost):
-        return fail("Synthetic failure: another sign-in took the callback port")
-    if does in ("denied", "not_saved", *waits):
+    if does in (*waits, "browser_failed"):
+        by_hand = HERE / "opened_by_hand"
+        ended = wait(lambda: lost() or (does == "browser_failed" and by_hand.exists()))
+        if ended and lost():
+            return fail("Synthetic failure: another sign-in took the callback port")
+        if not ended:
+            return fail("Synthetic sign-in failure: nobody finished it in the browser")
+    if does in ("denied", "not_saved"):
         return fail("Synthetic sign-in failure: " + does)
-    if does in stores:
-        (folder / STATE).write_text(stores[does])
+    if does in STORES:
+        state.write_text(STORES[does])
     print("Synthetic sign-in finished")
     return 0
 
@@ -173,14 +230,17 @@ def main():
     var, default, logins, statuses = KINDS[KIND]
     chosen = os.environ.get(var)
     folder = Path(chosen or Path(os.environ["HOME"]) / default)
+    shared = {"anthropic_folder": str(anthropic_folder())} if KIND == "claude" else {}
     with (HERE / "calls").open("a") as log:
-        log.write(json.dumps({"args": args, "folder": str(folder), "explicit": var in os.environ,
+        log.write(json.dumps({"args": args, "folder": str(folder), "explicit": var in os.environ, **shared,
                               "credential_vars": [n for n in DATA["credential_variables"][KIND] if n in os.environ]}) + "\n")
     if args == ["--version"]:
         print("0.0.0-fake")
         return 0
     if args not in logins + statuses:
         return fail("fake_account_cli: unsupported arguments", 64)
+    if KIND == "claude" and word("redirect"):
+        folder = Path(word("redirect"))
     # Only a folder that was asked for by name has to exist already.
     if KIND == "codex" and chosen and not folder.is_dir():
         return show("folder_missing", folder)
