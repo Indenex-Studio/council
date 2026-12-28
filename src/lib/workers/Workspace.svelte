@@ -19,12 +19,14 @@
   let error = $state("");
   let loading = $state(false);
   let visible = $state(false);
-  let awaiting = $state(isRemote);
+  // On Remote the store may already have a current list to show.
+  let awaiting = $state(isRemote && !projects.workersCurrent);
   let generation = 0;
 
   async function load() {
-    if (!visible || document.hidden || loading || remoteState.offline) return;
-    // The project store asks for the workers when a lost stream reopens.
+    if (!visible || document.hidden || loading) return;
+    // The project store asks for the workers when a lost stream reopens. While
+    // it stays open, nothing else reports a restored connection: allow Retry.
     if (isRemote && streamLost()) return;
     const visit = generation;
     loading = true;
@@ -133,7 +135,7 @@
         <WorkerIcon name="warn" />
         <span class="grow">{remoteState.offline ? "Disconnected." : stale ? "Stale dashboard." : "Refresh failed."}
           Current activity is unknown. {error}</span>
-        {#if !remoteState.offline}<button disabled={loading} onclick={load}>Retry</button>{/if}
+        {#if !streamLost()}<button disabled={loading} onclick={load}>Retry</button>{/if}
       </div>
     {:else if !data && (!isRemote || awaiting)}
       <p class="muted" role="status">Loading worker records…</p>

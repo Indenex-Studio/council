@@ -142,9 +142,18 @@ class ProjectStore {
   }
 
   async load() {
+    const before = this.workerRequest;
     try {
       this.list = await api.projectsList();
       for (const p of this.list) void this.loadParked(p.id);
+      // While the stream is down, the workers are asked for when it reopens.
+      if (this.streamDown && this.workersApplied) return;
+      // A request sent since this refresh began covers it too, unless it failed.
+      if (this.workerRequest > before) {
+        const open = this.newestOpen();
+        if (open) return await open;
+        if (this.workersApplied > before && !this.workersStale) return;
+      }
       await this.loadWorkers();
     } catch (e) {
       this.error = String(e);
@@ -154,7 +163,7 @@ class ProjectStore {
   private workerRequest = 0;
   private workersApplied = 0;
   /** Requests still waiting for an answer. */
-  private workersPending = new Map<number, Promise<void>>();
+  private workersPending = new Map<number, { done: Promise<void>; release: () => void }>();
 
   loadWorkers(): Promise<void> {
     const request = ++this.workerRequest;
@@ -162,12 +171,15 @@ class ProjectStore {
     if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
     this.refreshTimer = null;
     this.cancelRetry();
-    const done = this.readWorkers(request).finally(() => {
+    // A newer list that is shown first ends the wait for this one.
+    let release!: () => void;
+    const covered = new Promise<void>(resolve => (release = resolve));
+    const done = Promise.race([this.readWorkers(request), covered]).finally(() => {
       this.workersPending.delete(request);
       this.retryWorkers();
       this.recoverDecisions();
     });
-    this.workersPending.set(request, done);
+    this.workersPending.set(request, { done, release });
     return done;
   }
 
@@ -190,7 +202,9 @@ class ProjectStore {
     if (!this.streamDown) {
       this.workersStale = false;
       this.retries = 0;
+      this.cancelRetry();
     }
+    for (const [older, { release }] of this.workersPending) if (older < request) release();
     const by: Record<string, Thread[]> = {};
     for (const w of this.workers) (by[w.thread.project_id] ??= []).push(w.thread);
     this.threads = by;
@@ -214,16 +228,24 @@ class ProjectStore {
     this.cancelRetry();
   }
 
-  /** The newest request that can still end the current gap. */
-  private confirming() {
-    let done: Promise<void> | undefined;
-    for (const [request, pending] of this.workersPending) if (request > this.gapAfter) done = pending;
-    return done;
+  /** Remote shows a list that no gap has outdated. */
+  get workersCurrent(): boolean {
+    return !this.workersStale && this.workersApplied > 0;
   }
 
-  /** The current workers, from a request already on its way if there is one. */
+  /** The newest request, while it is open and was sent after the last gap. */
+  private newestOpen() {
+    return this.workerRequest > this.gapAfter ? this.workersPending.get(this.workerRequest)?.done : undefined;
+  }
+
+  /** The request that is expected to end the current gap. */
+  private confirming() {
+    return this.workersStale ? this.newestOpen() : undefined;
+  }
+
+  /** The current workers, from the newest request if it is still on its way. */
   confirmWorkers(): Promise<void> {
-    return this.confirming() ?? this.loadWorkers();
+    return this.newestOpen() ?? this.loadWorkers();
   }
 
   /** The connection is back: ask once for everyone who shows workers. */

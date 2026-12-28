@@ -786,3 +786,32 @@ it("lets whoever waits for a hanging request go on once a newer list is shown", 
   expect(waiting).toHaveBeenCalledTimes(1);
   current();
 });
+
+it("offers Retry after requests fail while the stream stays open, but not while it is down", async () => {
+  const retry = () => [...target.querySelectorAll("button")].find(b => b.textContent === "Retry");
+  show(WorkersPane);
+  show(Workspace, { projectId: "p1" });
+  await wait();
+  net.workers = () => Promise.reject(new TypeError("Failed to fetch"));
+  event();
+  await wait(10 * minutes);
+  expect(remoteState.offline).toBe(true);
+  unknown();
+  expect(retry()!.disabled).toBe(false);
+  drop();
+  expect(retry()).toBeUndefined();
+  net.workers = () => ({ error: "Council is busy" });
+  reopen();
+  await wait();
+  net.workers = () => Promise.reject(new TypeError("Failed to fetch"));
+  await wait(10 * minutes);
+
+  net.workers = () => list();
+  const asked = requests();
+  retry()!.click();
+  await wait();
+  current();
+  expect(retry()).toBeUndefined();
+  await wait(10 * minutes);
+  expect(requests()).toBe(asked + 1);
+});

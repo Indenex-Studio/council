@@ -61,7 +61,7 @@ type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Set<Listener>>();
 const emit = (name: string, payload: unknown) => listeners.get(name)?.forEach(cb => cb(payload));
 let source: EventSource | null = null;
-let lostAt = 0;
+let lostAt = $state(0);
 /** The event stream dropped and hasn't reopened. A request may still get through meanwhile. */
 export const streamLost = () => lostAt > 0;
 function ensureSource() {
