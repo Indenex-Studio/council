@@ -747,6 +747,19 @@ async fn a_worker_that_is_about_to_go_on_gets_no_second_message() {
     }
 }
 
+/// A pass that read the worker as cut off, and gets to it only after another pass told it to go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_pass_takes_a_continued_worker_for_no_crash() {
+    let mut r = rig(6, 1);
+    let sink = r.st().sink();
+    let a = cut_off_worker(&mut r, "Parser").await;
+    let read = r.st().store.thread(&a).unwrap();
+    r.st().store.add_item(&a, "user", "Council", net::GO_ON, None, Some("sending"), None).unwrap();
+    autopilot::advance_worker(r.st(), &sink, &read).await.unwrap();
+    let actions = r.actions(&a);
+    assert!(!actions.iter().any(|x| x.starts_with("crash:") || x.starts_with("resume:")), "{actions:?}");
+}
+
 /// The planner refuses the ones too many. That is a wait, not a failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn more_workers_than_places_go_on_one_after_another() {

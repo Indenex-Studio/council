@@ -1672,6 +1672,11 @@ async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Re
 /// step finds it running and does nothing.
 async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, attempt: u32) -> Result<()> {
     let action = format!("resume:{attempt}");
+    // Another pass may have continued it after a lost connection since this one read it. That is no crash.
+    let current = st.store.thread(&t.id)?;
+    if current.status != "failed" || current.generation != t.generation || current.updated_at != t.updated_at || super::net::message_under_way(st, &current) {
+        return Ok(());
+    }
     if claim(st, &t.id, "", &crash_seen(t), None)? {
         complete(st, &t.id, "", &crash_seen(t));
     }
