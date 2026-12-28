@@ -625,6 +625,39 @@ mod tests {
         Ok(n)
     }
 
+    /// Reviews run on this computer. Another computer's workers, however many, take none of its slots.
+    #[test]
+    fn only_work_on_this_computer_takes_a_reviews_slot() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let st = open(root.path());
+        let (s, ids) = fixture(&st, false)?;
+        stage(&st, &s, &ids)?;
+        let id = outstanding(&st.store.conn(), 0)?[0].0;
+        let mut busy = vec![];
+        for n in 0..st.settings().max_workers {
+            let t = st.store.create_thread(&s.project, "Busy", "fake", "codex", &s.owner, None, "read_only", "user")?;
+            st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?", [&t.id])?;
+            if n % 2 == 0 {
+                st.store.check_device_mapping(&t.id, "laptop", "laptop.example", "~/repo", true)?;
+            } else {
+                st.store.conn().execute("UPDATE threads SET worktree_path='@laptop:~/x' WHERE id=?", [&t.id])?;
+            }
+            busy.push(t.id);
+        }
+        let here = |on: bool| -> Result<()> {
+            for t in &busy {
+                st.store.conn().execute("DELETE FROM worker_devices WHERE thread_id=?", [t])?;
+                st.store.conn().execute("UPDATE threads SET worktree_path=? WHERE id=?", params![if on { "/work" } else { "@laptop:~/x" }, t])?;
+            }
+            Ok(())
+        };
+        here(true)?;
+        assert!(claim(&st, id, |_| Ok(Some(gate(&s, &ids[0]))))?.is_none(), "this computer is full");
+        here(false)?;
+        assert!(claim(&st, id, |_| Ok(Some(gate(&s, &ids[0]))))?.is_some(), "only the laptop is");
+        Ok(())
+    }
+
     #[test]
     fn completion_to_local_fake_adapter_and_reconciliation() -> Result<()> {
         let root = tempfile::tempdir()?;

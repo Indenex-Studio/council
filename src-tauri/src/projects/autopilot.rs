@@ -3516,7 +3516,8 @@ async fn take_slot(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Option<Slot> 
     drop(registry);
     drop(queue);
     if first {
-        super::note(st, sink, &t.id, &format!("Every local worker slot on {} is busy (max workers). Council's next step for this worker waits for the next free slot, ahead of new work.", super::computers::name(t)));
+        let on = if place == Place::Here { String::new() } else { format!(" on {}", super::computers::name(t)) };
+        super::note(st, sink, &t.id, &format!("Every local worker slot is busy{on} (max workers). Council's next step for this worker waits for the next free slot, ahead of new work."));
     }
     None
 }
@@ -3611,6 +3612,45 @@ mod slot_tests {
         assert_eq!(reserved_slots(&st, &Places::read(&st), &Place::Here), 1, "only X waits now; Y counts as running");
         st.store.set_thread_status(&y.id, "done", None).unwrap();
         assert!(take_slot(&st, &sink, &x).await.is_some());
+    }
+
+    /// Turns that wait for one computer reserve and wait for its slots only, in either direction.
+    #[tokio::test]
+    async fn a_turn_waits_only_for_its_own_computer() {
+        for (full, free) in [("", "@laptop:~/x"), ("@laptop:~/x", "")] {
+            let root = tempfile::tempdir().unwrap();
+            let h = super::super::autopilot_tests::host(root.path(), &root.path().join("c.db"), &root.path().join("claude"));
+            let st = h.st.clone();
+            st.settings.write().unwrap().max_workers = 1;
+            let account = st.store.add_account(BackendKind::Claude, "a", Some(&root.path().join("acct"))).unwrap();
+            let worker = |status: &str, folder: &str| {
+                let project = st.store.create_project(&crate::store::ProjectInput { name: "P".into(), short: "p".into(), ..Default::default() }).unwrap();
+                let t = st.store.create_thread(&project.id, "W", "task", "claude", &account.id, None, "read_only", "user").unwrap();
+                st.store.conn().execute("UPDATE threads SET status=?2,worktree_path=nullif(?3,'') WHERE id=?1", params![t.id, status, folder]).unwrap();
+                st.store.thread(&t.id).unwrap()
+            };
+            let (busy, waiting, next, elsewhere) = (worker("working", full), worker("idle", full), worker("idle", full), worker("idle", free));
+            let sink = st.sink();
+            assert!(take_slot(&st, &sink, &waiting).await.is_none() && take_slot(&st, &sink, &next).await.is_none());
+            let note = st.store.items(&waiting.id, None).unwrap().pop().unwrap().text;
+            assert_eq!(note.contains("busy on laptop"), !full.is_empty(), "{note}");
+            let places = Places::read(&st);
+            assert_eq!(reserved_slots(&st, &places, &places.of(&waiting)), 2);
+            assert_eq!(reserved_slots(&st, &places, &places.of(&elsewhere)), 0, "nothing is promised there");
+            let slot = take_slot(&st, &sink, &elsewhere).await.expect("its computer is free");
+            drop(slot);
+            // A waiting turn at the head doesn't stop the one behind it on a free computer.
+            let fits = |st: &AppState| {
+                let places = Places::read(st);
+                let b = book(st);
+                b.waiting.iter().enumerate().filter(|(i, _)| turn_fits(st, &places, &b, *i)).map(|(_, id)| id.clone()).collect::<Vec<_>>()
+            };
+            st.slot_waiters.lock().unwrap().waiting.push(elsewhere.id.clone());
+            assert_eq!(fits(&st), [elsewhere.id.clone()]);
+            // A slot freed there goes to the turn that waited longest for it, and to one only.
+            st.store.set_thread_status(&busy.id, "done", None).unwrap();
+            assert_eq!(fits(&st), [waiting.id.clone(), elsewhere.id.clone()]);
+        }
     }
 
     /// A new start holds the queue lock from its capacity check to its registration. A grant

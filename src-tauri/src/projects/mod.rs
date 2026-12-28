@@ -2095,6 +2095,7 @@ mod tests {
     mod cloud_launch_tests;
     mod dispatch_tests;
     mod overflow_tests;
+    mod worker_limits_tests;
     #[path = "player_reports_tests.rs"]
     mod player_reports_tests;
     use super::*;

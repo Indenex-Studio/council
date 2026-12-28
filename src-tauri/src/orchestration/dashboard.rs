@@ -496,6 +496,15 @@ mod tests {
         assert_eq!(s.summary.running, 1);
         assert_eq!(s.summary.local_running_all, 2, "slots are shared across projects");
         assert_eq!((s.summary.free_slots, s.summary.idle_ready), (1, 1));
+        // The other project's worker is on another computer, which has slots of its own.
+        let folder = |id: &str, f: &str| store.conn().execute("UPDATE threads SET worktree_path=? WHERE id=?", params![f, id]).unwrap();
+        folder(&elsewhere, "@laptop:~/x");
+        let read = |max| snapshot(&store.conn(), &p.id, max, "all", &HashMap::new(), 1_000).unwrap().summary;
+        assert_eq!((read(1).local_running_all, read(1).free_slots, read(1).idle_ready), (1, 0, 0));
+        folder(&free, "@studio:~/x");
+        assert_eq!((read(1).free_slots, read(1).idle_ready), (0, 1), "ready work can use the studio's free slot");
+        folder(&free, "/work");
+        folder(&elsewhere, "/work");
         assert_eq!(s.summary.awaiting_correction, 1);
 
         // Correction passes review, the base is marked done, and its dependent is released.
