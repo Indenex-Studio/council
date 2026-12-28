@@ -11,9 +11,9 @@
   import WorkerMap from "./WorkerMap.svelte";
   import WorkerQueue from "./WorkerQueue.svelte";
 
-  let { projectId }: { projectId: string } = $props();
+  let { projectId, initial }: { projectId: string; initial?: "Operations" | "Monitor" | "Map" } = $props();
   const tabs = [["Operations", "ops"], ["Monitor", "monitor"], ["Map", "map"]] as const;
-  let tab = $state<(typeof tabs)[number][0]>(isRemote ? "Monitor" : "Operations");
+  let tab = $state(untrack(() => initial) ?? (isRemote ? "Monitor" : "Operations"));
   let data = $state.raw<OrchestrationDashboard | null>(null);
   let holds = $state.raw<Holds>();
   let error = $state("");
@@ -117,7 +117,7 @@
           {/if}
         </div>
       {:else if isRemote}
-        <span class="row muted"><WorkerIcon name="monitor" /> Monitor</span>
+        <span class="row muted"><WorkerIcon name={tab === "Map" ? "map" : "monitor"} /> {tab}</span>
       {/if}
     </div>
     {#if !isRemote}
@@ -141,7 +141,9 @@
       <p class="muted" role="status">Loading worker records…</p>
     {/if}
     {#if tab === "Map"}
-      <WorkerMap {rows} stale={!connected || !data} {open} />
+      <!-- Dependencies come with the desktop's dashboard. Remote has the review links of its worker list. -->
+      {#if isRemote}<p class="muted">Dependencies are unknown on Council Remote. Only review links are shown.</p>{/if}
+      <WorkerMap {rows} stale={!connected || !isRemote && !data} {open} />
     {:else if isRemote || data || error}
       <WorkerQueue {rows} {byId} monitor={tab === "Monitor"} {open}
         dashboard={data} stale={!connected} reload={load} />

@@ -137,6 +137,7 @@
   <nav aria-label="Workspace" bind:this={strip}>
     {#each tabs as [id, title]}
       <button class:active={active === id} aria-current={active === id ? "page" : undefined}
+        onfocus={(e) => e.currentTarget.scrollIntoView?.({ inline: "nearest", block: "nearest" })}
         onmousedown={(e) => { if (id === "focus" && !focused) e.preventDefault(); }}
         title={id === "focus" && focused ? "Exit Focus (Esc)" : title}
         onclick={() => select(id === "focus" && focused ? "chat" : id)}>{title}{#if id === "parking" && current && projects.parkedCount[current.id]} <small>{projects.parkedCount[current.id]}</small>{/if}</button>
@@ -176,7 +177,7 @@
   summary span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
   .switcher { position: absolute; top: calc(100% + 5px); z-index: 18; width: min(320px, 80vw); padding: 6px; max-height: 65dvh; overflow-y: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 6px 20px #0002; }
   .switcher button { width: 100%; text-align: left; overflow-wrap: anywhere; font-size: 14px; justify-content: flex-start; }
-  nav { justify-content: safe center; gap: 8px; overflow-x: auto; padding: 4px 12px 14px; scrollbar-width: thin; }
+  nav { justify-content: safe center; gap: 8px; overflow-x: auto; padding: 4px 12px 14px; scrollbar-width: thin; scroll-padding-inline: 12px; }
   nav button { flex: none; white-space: nowrap; }
   button.active { background: var(--nav-active, var(--selected-tab)); color: var(--nav-active-text, var(--selected-label)); }
   [role=status] { color: var(--warn); text-align: center; }

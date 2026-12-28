@@ -25,6 +25,7 @@
   import Files from "./views/Files.svelte";
   import BoardView from "./views/BoardView.svelte";
   import OrchestrationView from "./views/OrchestrationView.svelte";
+  import Workspace from "./lib/workers/Workspace.svelte";
   import ProjectGroup from "./views/ProjectGroup.svelte";
   import Visuals from "./views/Visuals.svelte";
   import Knowledge from "./views/Knowledge.svelte";
@@ -231,7 +232,8 @@
           {:else if app.view.section === "parking"}<ParkingLot project={currentProject} />
           {:else if app.view.section === "files"}<Files project={currentProject} />
           {:else if app.view.section === "artifacts"}<Artifacts projectId={currentProject.id} />
-          {:else if app.view.section === "map" || app.view.section === "timeline" || app.view.section === "inbox" || app.view.section === "review"}
+          {:else if app.view.section === "map"}<Workspace projectId={currentProject.id} initial="Map" />
+          {:else if app.view.section === "timeline" || app.view.section === "inbox" || app.view.section === "review"}
             <ProjectLinks project={currentProject} section={app.view.section} />
           {:else}<ProjectChat project={currentProject} />{/if}
         {/key}
