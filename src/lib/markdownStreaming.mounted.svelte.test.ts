@@ -39,7 +39,9 @@ describe("a reply that is still being written", () => {
     const blocks = new MarkdownBlocks();
     for (let n = 0; n <= REPLY.length; n++) {
       const text = REPLY.slice(0, n);
-      expect(blocks.render(text).join(""), JSON.stringify(text.slice(-30))).toBe(renderMarkdown(text, false));
+      const whole = renderMarkdown(text, false);
+      expect(blocks.render(text).join(""), JSON.stringify(text.slice(-30))).toBe(whole);
+      expect(new MarkdownBlocks().render(text).join("")).toBe(whole); // all blocks at once
     }
   });
 
@@ -74,6 +76,54 @@ describe("a reply that is still being written", () => {
     expect(sanitize.mock.calls.every(([dirty]) => String(dirty).startsWith("<p>Paragraph 49"))).toBe(true);
     expect([...live.md().children].slice(0, 49)).toEqual(finished);
     expect([...live.md().children].slice(0, 49).every((el, i) => el === finished[i])).toBe(true);
+  });
+
+  it("reads the workers once for all blocks, and links again only the block whose worker changed", () => {
+    const all = Array.from({ length: 500 }, (_, i) => worker(`w${i + 1}`, i + 1));
+    projects.threads = { p: all.slice(0, 499) };
+    const parse = vi.spyOn(JSON, "parse"), walk = vi.spyOn(document, "createTreeWalker"), sanitize = vi.spyOn(DOMPurify, "sanitize");
+    const counts = () => {
+      const n = [parse.mock.calls.length, walk.mock.calls.length, sanitize.mock.calls.length];
+      for (const spy of [parse, walk, sanitize]) spy.mockClear();
+      return n;
+    };
+    const text = all.map(t => `See T${t.number}.`).join("\n\n");
+    const live = show({ text, streaming: true, projectId: "p" });
+    const links = () => live.md().querySelectorAll("a.thread-link").length;
+    expect(links()).toBe(499);
+    expect(counts()).toEqual([1, 500, 1]);
+    const before = [...live.md().children];
+    const changed = () => [...live.md().children].flatMap((el, i) => el === before[i] ? [] : i);
+
+    live.state.text = text + " More";
+    flushSync();
+    expect(counts()).toEqual([0, 1, 1]);
+    expect(changed()).toEqual([499]);
+    projects.threads = { p: all };
+    flushSync();
+    expect(links()).toBe(500);
+    expect(counts()).toEqual([1, 1, 0]);
+    expect(changed()).toEqual([499]);
+    projects.threads = { p: [{ ...all[0], title: "Renamed" }, ...all.slice(1)] };
+    flushSync();
+    expect(counts()).toEqual([1, 1, 0]);
+    expect(changed()).toEqual([0, 499]);
+    expect(live.md().querySelector<HTMLElement>("a.thread-link")!.title).toContain("Renamed");
+    live.state.text = text + " More, as T1 said";
+    flushSync();
+    expect(counts()).toEqual([0, 1, 1]);
+    expect(links()).toBe(501);
+  });
+
+  it("keeps blocks without links when the first worker appears", () => {
+    const live = show({ text: "Keep this selected\n\nSee T1", streaming: true, projectId: "p" });
+    const first = live.md().firstChild;
+    document.getSelection()!.selectAllChildren(live.md().querySelector("p")!);
+    projects.threads = { p: [worker("a", 1)] };
+    flushSync();
+    expect(live.md().querySelector("a.thread-link")).not.toBeNull();
+    expect(live.md().firstChild).toBe(first);
+    expect(document.getSelection()!.toString()).toBe("Keep this selected");
   });
 
   it("keeps a selection in the finished part", () => {

@@ -2,6 +2,7 @@
 // "tauri" answers like the desktop window's IPC, "remote" like Council Remote's fetch and event stream.
 import type { Item, ThreadEvent } from "../../src/lib/api.svelte";
 import { fire, mockInvoke, mockListen } from "../../src/lib/devmock";
+import { renderMarkdown } from "../../src/lib/markdown";
 
 declare global { interface Window { __profile: { transport: "tauri" | "remote"; items: number; reply: string }; bench: typeof bench } }
 
@@ -21,8 +22,10 @@ export const longReply = (chars: number, seed = 0) => {
   return text;
 };
 
-// The least favourable replies: a single block that grows until the end.
+// The least favourable replies: a single block that grows until the end, or a paragraph for each of 500 workers.
+const WORKERS = 500, FIRST = 1000;
 const written = (chars: number, seed: number) => {
+  if (shape === "workers") return Array.from({ length: Math.ceil(chars / 32) }, (_, i) => `See T${FIRST + i % WORKERS} for step ${String(i).padStart(4, "0")}.`).join("\n\n");
   const lines = Array.from({ length: Math.ceil(chars / 50) }, (_, i) => `step ${i} checks the save slot before the rename`);
   return shape === "code" ? "```\n" + lines.join("\n") + "\n```" : shape === "list" ? "- " + lines.join("\n- ") : longReply(chars, seed);
 };
@@ -51,6 +54,11 @@ async function answer(cmd: string, args: Record<string, unknown> = {}): Promise<
   calls[cmd] = (calls[cmd] ?? 0) + 1;
   const id = cmd === "project_chat" && args.projectId === "p1" ? "c1" : cmd === "thread_get" && args.id === "t2" ? "t2" : null;
   const view = await mockInvoke<Record<string, any>>(cmd, id && args.limit === undefined ? { ...args, limit: 1 } : args);
+  if (cmd === "workers_list" && shape === "workers") {
+    const list = view as unknown as { thread: object }[];
+    return clone([...list, ...Array.from({ length: WORKERS }, (_, i) => ({ ...list[0], running: false,
+      thread: { ...list[0].thread, id: `w${i}`, number: FIRST + i, title: `Made-up worker ${i}`, status: "done", cloud: false } }))]);
+  }
   if (!id) return clone(view);
   const limit = typeof args.limit === "number" ? args.limit : rows[id].length;
   const ids = args.messageIds as string[] | undefined ?? (args.messageId ? [args.messageId as string] : null);
@@ -155,6 +163,21 @@ async function timed(run: () => void) {
   await Promise.resolve();
   samples.sync.push(performance.now() - start);
 }
+// A reply is looked up by its own seat, so another chat's reply is never taken for it.
+const liveReply = (thread_id: string) => document.querySelector<HTMLElement>(`.assistant.live[data-seat="${thread_id}"] .md`);
+const finalReply = (id: string) => document.querySelector<HTMLElement>(`[data-item="${id}"] .md`);
+const markup = (el: HTMLElement) => el.innerHTML.replace(/<!---->/g, "");
+function words(el: HTMLElement) {
+  const copy = el.cloneNode(true) as HTMLElement;
+  for (const button of copy.querySelectorAll("button.codecopy")) button.remove();
+  return copy.textContent;
+}
+function expected(text: string) {
+  const el = document.createElement("div");
+  el.innerHTML = renderMarkdown(text, false);
+  return words(el);
+}
+let hold: { reached: boolean; release: () => void } | undefined;
 const scroller = () => document.querySelector<HTMLElement>(".chat .scroll, .thread .scroll")!;
 
 export const bench = {
@@ -170,26 +193,51 @@ export const bench = {
   scroller,
   begin() { for (const list of Object.values(samples)) list.length = 0; recording = true; last = 0; },
   end() { recording = false; return clone(samples); },
-  /** Stream a whole reply at a steady rate, whatever the page manages to draw. */
-  async stream(thread_id: string, chars: number, size = 40, every = 16) {
+  /** Stream a whole reply at a steady rate, whatever the page manages to draw. With `held`, the last characters
+      wait for finish(), so that what the driver does meanwhile always happens during the reply.
+      Normally the reply must be on the page when it ends. With `offscreen` it must not be. */
+  async stream(thread_id: string, chars: number, { held = 0, offscreen = false, size = 40, every = 16 } = {}) {
     const message_id = `new-${++made}`, turn_id = `turn-${made}`;
     const text = written(chars, made);
     const start = performance.now();
+    let go = Promise.resolve();
+    const gate = held ? { reached: false, release: () => {} } : undefined;
+    if (gate) { go = new Promise(resolve => { gate.release = resolve; }); hold = gate; }
+    let waited = 0;
     for (let at = 0, k = 0; at < text.length; at += size, k++) {
-      const wait = start + k * every - performance.now();
+      if (gate && !gate.reached && at >= text.length - held) {
+        const from = performance.now();
+        gate.reached = true;
+        await go;
+        waited = performance.now() - from;
+      }
+      const wait = start + waited + k * every - performance.now();
       if (wait > 0) await pause(wait);
       else if (k % 8 === 0) await pause(0);
       await timed(() => emit({ kind: "delta", thread_id, text: text.slice(at, at + size), message_id, turn_id }));
     }
-    const live = document.querySelector(".assistant.live .md");
-    const shown = live?.innerHTML.replace(/<!---->/g, "");
-    const words = live?.textContent;
+    const live = liveReply(thread_id);
+    if (!!live === offscreen) throw Error(offscreen ? "The reply was still on the page when it ended" : "The reply was not on the page when it ended");
+    const shown = live && { markup: markup(live), words: words(live) };
     const item = add(thread_id, "assistant", text, { id: message_id, label: "Claude" }, true);
     await timed(() => emit({ kind: "item", thread_id, item }));
-    await settled(() => !!document.querySelector(`[data-item="${message_id}"]`) && !document.querySelector(".live"), "the final reply");
-    const final = document.querySelector(`[data-item="${message_id}"] .md`)!;
-    return { chars: text.length, ms: performance.now() - start, same: shown === final.innerHTML.replace(/<!---->/g, ""), words: words === final.textContent, wrote: shown?.length };
+    if (offscreen) {
+      await pause(100);
+      if (finalReply(message_id)) throw Error("The reply appeared in another chat");
+    } else await bench.finished(thread_id, message_id, text, shown);
+    return { message_id, text, ms: performance.now() - start - waited };
   },
+  /** Wait for the finished reply, which must show the whole text and, if it was seen live, the same HTML. */
+  async finished(thread_id: string, message_id: string, text: string, shown: { markup: string; words: string | null } | null = null) {
+    await settled(() => !!finalReply(message_id) && !liveReply(thread_id), "the final reply");
+    const all = document.querySelectorAll(`[data-item="${message_id}"]`), final = finalReply(message_id)!;
+    if (all.length !== 1) throw Error(`The finished reply is shown ${all.length} times`);
+    if (words(final) !== expected(text)) throw Error("The finished reply is not the text that was sent");
+    if (shown && (shown.words !== words(final) || shown.markup !== markup(final))) throw Error("The finished reply differs from the streamed one");
+  },
+  liveReply,
+  held: () => !!hold?.reached,
+  finish() { hold!.release(); hold = undefined; },
   /** Tool runs: each step starts, reports activity and finishes, as a busy worker does. */
   async tools(thread_id: string, steps: number, every = 16) {
     for (let k = 0; k < steps; k++) {

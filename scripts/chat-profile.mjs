@@ -22,7 +22,7 @@ const VIEWS = {
   phone: { transport: "remote", viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 1 },
 };
 const views = o.view ?? ["desktop", "phone"], chats = o.chat ?? ["project", "worker"];
-const parts = o.only ?? ["scroll", "stream", "tools", "notes", "older", "switch"];
+const parts = o.only ?? ["scroll", "stream", "tools", "notes", "older", "switch", "offscreen"];
 // "cold" measures the first chat a fresh page opens. "warm" first visits both chats and streams a short reply.
 const phases = o.phase ?? ["cold", "warm"];
 const has = part => parts.includes(part);
@@ -89,12 +89,10 @@ async function run(browser, b, viewName, chat, phase, measured) {
       "input delay ms": s.inputs.map(i => i.delay), "input to paint ms": s.inputs.map(i => i.paint) });
     return value;
   }
-  /** Stream a reply. Whatever else happens meanwhile, the finished one must show what was streamed. */
-  async function stream(chars) {
-    const r = await page.evaluate(([id, n]) => bench.stream(id, n), [thread, chars]);
-    if (!r.words || !r.same) throw Error(`The finished reply differs from the streamed one (${chars} characters)`);
-    return r;
-  }
+  /** Stream a reply. The page checks that the finished one shows what was sent and what was streamed. */
+  const stream = (chars, how = {}) => page.evaluate(([id, n, how]) => bench.stream(id, n, how), [thread, chars, how]);
+  const live = () => page.evaluate(id => bench.settled(() => bench.liveReply(id), "the live reply"), thread);
+  const away = chat === "project" ? "worker" : "chat", back = chat === "project" ? "chat" : "worker";
   await page.goto(b.url);
   await page.waitForSelector(".sidebar .project", { state: "attached" });
   // From the click to the frame that shows the chat. The stand-in answers each read after 150 ms.
@@ -215,11 +213,47 @@ async function run(browser, b, viewName, chat, phase, measured) {
     save("return to newest", { "jump to shown ms": jumps });
   }
   if (has("switch")) {
-    // Leave and come back while a reply is still being written.
+    // Leave and come back while a reply is still being written. Its end waits until the intended chat shows it again.
+    const returns = [];
     await measure("switching mid-reply", async () => {
-      const reply = stream(9000);
-      for (let k = 0; k < 3; k++) { await nav(chat === "project" ? "worker" : "chat"); await page.waitForTimeout(150); await nav(chat === "project" ? "chat" : "worker"); await page.waitForTimeout(150); }
+      let ended = false;
+      const reply = stream(o.reply === "workers" ? 16000 : 9000, { held: 400 }).finally(() => { ended = true; });
+      reply.catch(() => {}); // Reported below.
+      await live();
+      for (let k = 0; k < 3; k++) {
+        await nav(away);
+        await page.waitForFunction(id => !bench.liveReply(id), thread);
+        await page.waitForTimeout(150);
+        // From the click to the frame that shows the reply again, which draws all of it at once.
+        returns.push(await page.evaluate(async ([button, id]) => {
+          const start = performance.now();
+          document.querySelector(button).click();
+          await bench.settled(() => bench.liveReply(id), "the live reply");
+          await new Promise(done => requestAnimationFrame(() => setTimeout(done)));
+          return performance.now() - start;
+        }, [chat === "project" ? ".sidebar button.chat" : '.sidebar .thr[title^="T2 "]', thread]));
+        await page.waitForTimeout(150);
+        if (ended) { await reply; throw Error("The reply ended while switching"); }
+      }
+      await page.waitForFunction(() => bench.held());
+      await page.evaluate(() => bench.finish());
       await reply;
+    });
+    save("switching mid-reply", { "return to live reply ms": returns });
+  }
+  if (has("offscreen")) {
+    // The end of the reply and the finished message arrive while another chat is open.
+    await measure("finishing offscreen", async () => {
+      const reply = stream(9000, { held: 400, offscreen: true });
+      reply.catch(() => {});
+      await live();
+      await page.waitForFunction(() => bench.held());
+      await nav(away);
+      await page.waitForFunction(id => !bench.liveReply(id), thread);
+      await page.evaluate(() => bench.finish());
+      const { message_id, text } = await reply;
+      await nav(back);
+      await page.evaluate(([id, message, text]) => bench.finished(id, message, text), [thread, message_id, text]);
     });
   }
   if (o.cpuprofile && measured) {

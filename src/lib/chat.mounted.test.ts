@@ -984,3 +984,41 @@ it("shows when each saved assistant reply arrived in project chat, and nothing o
     expect(times()[0].textContent).toContain(before);
   } finally { await unmount(component); vi.useRealTimers(); }
 });
+
+it("shows a reply that finished offscreen once and whole, and never in the chat that was open", async () => {
+  const project = { id: "A", coordinator_account_id: "c", reviewer_account_id: null } as Project;
+  const seat = { id: "c", kind: "coordinator", project_id: "A", account_id: "c", generation: 2, status: "working", last_activity: null };
+  const snapshot = (items: object[], revision: string) => ({ coordinator: seat, reviewer: null, items, decisions: [], revision, unchanged: false }) as unknown as ProjectChat;
+  const item = { id: "m", thread_id: "c", kind: "assistant", label: "Claude", text: "First half, second half.", status: null, ref: null, data: null, created_at: 5 };
+  const late = deferred<ProjectChat>();
+  vi.spyOn(api, "projectChat").mockImplementation(async id => id === "A" ? snapshot([], "r1") : { ...snapshot([], "b"), coordinator: null } as ProjectChat);
+  const open = (p: Project) => mount(ProjectChatView, { target, props: { project: p } });
+  const send = (data: object) => events.get("thread-event")!({ thread_id: "c", account_id: "c", project_id: "A", generation: 2, ...data });
+  const delta = (text: string) => send({ kind: "delta", text, message_id: "m", turn_id: "turn" });
+  const count = () => target.textContent!.split("First half").length - 1;
+  let component = open(project);
+  try {
+    await vi.waitFor(() => expect(api.projectChat).toHaveBeenCalled());
+    await tick();
+    delta("First half,");
+    await vi.waitFor(() => expect(target.querySelector('.live[data-seat="c"] .md')?.textContent).toContain("First half,"));
+    await unmount(component);
+    component = open({ id: "B", coordinator_account_id: null, reviewer_account_id: null } as Project);
+    await tick();
+    delta(" second half.");
+    send({ kind: "item", item });
+    await tick();
+    expect(count()).toBe(0);
+    await unmount(component);
+    vi.mocked(api.projectChat).mockReturnValue(late.promise);
+    component = open(project);
+    await tick();
+    expect(count()).toBeLessThanOrEqual(1);
+    late.resolve(snapshot([item], "r2"));
+    await vi.waitFor(() => expect(target.querySelector('[data-item="m"] .md')?.textContent).toContain("First half, second half."));
+    expect(count()).toBe(1);
+    expect(target.querySelector(".live")).toBeNull();
+  } finally {
+    await unmount(component);
+  }
+});

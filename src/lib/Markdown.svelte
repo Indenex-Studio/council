@@ -1,14 +1,16 @@
 <script lang="ts">
   import { MarkdownBlocks, renderMarkdown } from "./markdown";
-  import { linkThreads, openWorker, threadsNamed } from "./threadLinks";
+  import { addThreadLinks, linkThreads, openWorker, targets, threadsNamed, type ThreadTarget } from "./threadLinks";
   // With a project, the worker threads the text names link to them.
   let { text, streaming = false, projectId = null }: { text: string; streaming?: boolean; projectId?: string | null } = $props();
   const named = $derived(threadsNamed(text, projectId));
+  // Read once for the whole message: a long one can name hundreds of workers in as many blocks.
+  const known = $derived(targets(named));
   // A message that was seen being written keeps being drawn block by block if this component is still there when
   // it is finished, so that a selection, the focused Copy button and a code block's sideways scroll stay.
   let streamed = false;
   const byBlock = $derived((streamed ||= streaming));
-  const html = $derived(byBlock ? "" : linkThreads(renderMarkdown(text), named));
+  const html = $derived(byBlock ? "" : linkThreads(renderMarkdown(text), known));
   let root: HTMLDivElement | undefined = $state();
 
   // A Copy button on each code block (added after each render).
@@ -23,22 +25,30 @@
   // few words costs more the longer the reply gets, and drops a selection in the finished part.
   function drawBlocks(el: HTMLElement) {
     const blocks = new MarkdownBlocks();
-    const shown: { block: string; named: string; html: string; nodes: ChildNode[] }[] = [];
+    type Known = ReadonlyMap<number, ThreadTarget>;
+    // `numbers` are the threads the block names, once there was any worker to look for.
+    const shown: { block: string; known: Known; numbers?: Set<number>; nodes: ChildNode[] }[] = [];
+    const sameLinks = (numbers: Set<number>, a: Known, b: Known) =>
+      [...numbers].every(n => a.get(n)?.id === b.get(n)?.id && a.get(n)?.title === b.get(n)?.title);
     $effect(() => {
       const next = blocks.render(text);
       for (const old of shown.splice(next.length)) for (const node of old.nodes) node.remove();
       next.forEach((block, i) => {
         const old = shown[i];
-        if (old?.block === block && old.named === named) return;
-        const html = linkThreads(block, named);
-        if (old?.html === html) return void Object.assign(old, { block, named });
+        const same = old?.block === block;
+        if (same && (old.known === known || (old.numbers && sameLinks(old.numbers, old.known, known)))) {
+          old.known = known;
+          return;
+        }
         const part = document.createElement("template");
-        part.innerHTML = html;
+        part.innerHTML = block;
+        const numbers = known.size ? addThreadLinks(part.content, known) : undefined;
+        if (same && numbers && sameLinks(numbers, old.known, known)) return void Object.assign(old, { known, numbers });
         addCopyButtons(part.content);
         const nodes = [...part.content.childNodes];
         el.insertBefore(part.content, old?.nodes[0] ?? null);
         for (const node of old?.nodes ?? []) node.remove();
-        shown[i] = { block, named, html, nodes };
+        shown[i] = { block, known, numbers, nodes };
       });
     });
   }

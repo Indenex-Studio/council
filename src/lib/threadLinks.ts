@@ -50,19 +50,27 @@ export function openWorker(id: string, projectId: string) {
   app.view = { kind: "thread", id, projectId };
 }
 
-/** Add the links to rendered, already sanitized Markdown. Other links and code blocks stay as they
-    are; inline code is linked only when it is nothing but the thread's name. */
-export function linkThreads(html: string, named: string): string {
-  if (!named) return html;
-  const known = targets(named);
+/** Rendered, already sanitized Markdown with the links added. */
+export function linkThreads(html: string, known: ReadonlyMap<number, ThreadTarget>): string {
+  if (!known.size) return html;
   const root = document.createElement("template");
   root.innerHTML = html;
-  const walk = document.createTreeWalker(root.content, NodeFilter.SHOW_TEXT);
+  addThreadLinks(root.content, known);
+  return root.innerHTML;
+}
+
+/** Add the links in place. Other links and code blocks stay as they are; inline code is linked only when
+    it is nothing but the thread's name. Returns every thread number in the text, also of threads that
+    don't exist yet. */
+export function addThreadLinks(root: DocumentFragment, known: ReadonlyMap<number, ThreadTarget>): Set<number> {
+  const numbers = new Set<number>();
+  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const texts: Text[] = [];
   while (walk.nextNode()) texts.push(walk.currentNode as Text);
   for (const node of texts) {
     if (node.parentElement?.closest("a, pre")) continue;
     const parts = threadParts(node.data);
+    for (const p of parts) if (p.number !== undefined) numbers.add(p.number);
     if (!parts.some((p) => p.number !== undefined && known.has(p.number))) continue;
     if (parts.length > 1 && node.parentElement?.closest("code")) continue;
     node.replaceWith(...parts.map((p) => {
@@ -77,5 +85,5 @@ export function linkThreads(html: string, named: string): string {
       return a;
     }));
   }
-  return root.innerHTML;
+  return numbers;
 }

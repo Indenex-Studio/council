@@ -49,10 +49,25 @@ export class MarkdownBlocks {
       raw.push(md.renderer.render(tokens.slice(start, i + 1), md.options, env));
       start = i + 1;
     });
-    this.safe = raw.map((html, i) => html === this.raw[i] ? this.safe[i] : sanitize(html));
+    const changed = raw.flatMap((html, i) => html === this.raw[i] ? [] : i);
+    const safe = sanitizeEach(changed.map(i => raw[i]));
+    const next = raw.map((_, i) => this.safe[i]);
+    changed.forEach((i, k) => { next[i] = safe[k]; });
     this.raw = raw;
-    return this.safe;
+    return (this.safe = next);
   }
+}
+
+// Each call to the sanitizer has a fixed cost, which adds up when a long reply is drawn at once. A block is one
+// element and a line break. Should the sanitized text not split that way, sanitize the blocks one by one.
+function sanitizeEach(blocks: string[]): string[] {
+  if (blocks.length > 1) {
+    const all = document.createElement("template");
+    const safe = all.innerHTML = sanitize(blocks.join(""));
+    const each = [...all.content.children].map(el => el.outerHTML + "\n");
+    if (each.length === blocks.length && each.join("") === safe) return each;
+  }
+  return blocks.map(html => sanitize(html));
 }
 
 /** Fenced code blocks in a reply, for "Open as artifact" (milestone 4) and copy buttons. */
