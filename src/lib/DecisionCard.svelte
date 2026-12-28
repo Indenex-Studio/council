@@ -7,9 +7,11 @@
   let { d, canAnswer = () => true }: { d: Decision; canAnswer?: () => boolean } = $props();
   let other = $state("");
   let busy = $state(false);
+  // After a lost connection it may be answered or withdrawn already.
+  const held = $derived(projects.decisionsStale);
 
   async function answer(a: string) {
-    if (!canAnswer() || !a.trim()) return;
+    if (held || !canAnswer() || !a.trim()) return;
     busy = true;
     await projects.run(() => api.decisionAnswer(d.id, a));
     busy = false;
@@ -30,18 +32,19 @@
   {#if d.answer}
     <div class="small">You answered: <b>{d.answer}</b></div>
   {:else}
+    {#if held}<div class="small muted" role="status">Waiting to confirm that this is still open.</div>{/if}
     {#if d.signoff_for}
       <div class="opts">
-        <button class="primary" disabled={busy || (!d.signoff_sha && !d.concept_only)} onclick={() => answer("Approve")}>{d.concept_only ? "Approve concept" : "Approve"}</button>
+        <button class="primary" disabled={busy || held || (!d.signoff_sha && !d.concept_only)} onclick={() => answer("Approve")}>{d.concept_only ? "Approve concept" : "Approve"}</button>
       </div>
       <div class="row">
         <input type="text" class="grow" placeholder="What should change?" bind:value={other} onkeydown={(e) => e.key === "Enter" && answer(other.trim() || "Request changes")} aria-label="Changes" />
-        <button disabled={busy} onclick={() => answer(other.trim() || "Request changes")}>Request changes</button>
+        <button disabled={busy || held} onclick={() => answer(other.trim() || "Request changes")}>Request changes</button>
       </div>
     {:else if d.options.length}
       <div class="opts">
         {#each d.options as o, i (i)}
-          <button class:primary={d.recommended === i} disabled={busy} onclick={() => answer(o)}>
+          <button class:primary={d.recommended === i} disabled={busy || held} onclick={() => answer(o)}>
             {o}{#if d.recommended === i}<span class="rec"> · recommended</span>{/if}
           </button>
         {/each}
@@ -49,7 +52,7 @@
     {/if}
     {#if !d.signoff_for}<div class="row">
       <input type="text" class="grow" placeholder={d.options.length ? "Or answer in your own words…" : "Your answer…"} bind:value={other} onkeydown={(e) => e.key === "Enter" && answer(other)} aria-label="Answer" />
-      <button disabled={busy || !other.trim()} onclick={() => answer(other)}>Answer</button>
+      <button disabled={busy || held || !other.trim()} onclick={() => answer(other)}>Answer</button>
     </div>{/if}
   {/if}
 </div>

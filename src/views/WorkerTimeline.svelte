@@ -12,6 +12,8 @@
   import CopyButton from "../lib/CopyButton.svelte";
   import { parkMessage } from "../lib/knowledge";
   import JumpNav from "../lib/JumpNav.svelte";
+  import { historyOf, threadPlace } from "../lib/ui131/continuity";
+  import { visitHere } from "../lib/ui131/continuity/visit";
   import MicButton from "../lib/MicButton.svelte";
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
@@ -36,6 +38,7 @@
   const timeline = new Timeline<import("../lib/api.svelte").ThreadView>(untrack(() => id), true, () => scroller,
     JSON.stringify([owner?.project_id, owner?.account_id, owner?.session_id]),
     projectId);
+  const visit = visitHere(threadPlace(timeline.id, projectId ?? ""));
   const draft = draftFor("ThreadView:" + timeline.id, projectId);
   const onDictation = draft.capture(joinText);
   onMount(() => timeline.start());
@@ -444,7 +447,7 @@
         {:else if t.status === "working" && !(t.cloud && t.backend === "codex")}
           <div class="small muted working"><span class="dot work"></span> {t.last_activity ?? "Working…"}</div>
         {/if}
-        <JumpNav {scroller} reveal={() => v?.has_older && timeline.older(true)} key={"thread:" + id} mine=".user" />
+        <JumpNav {scroller} {visit} rows={items} history={() => historyOf(timeline.loading, timeline.verified, v?.has_older)} reveal={() => void timeline.older(true)} />
     </div>
     {:else}
       <div class="scroll">
@@ -467,10 +470,10 @@
     {/if}
 
     {#if !historyOnly}
-    {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
+    {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id && !projects.decisionsClosed.has(d.id)) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
     <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
       <Attachments {draft} />
-      <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
+      <textarea rows="2" data-keep-focus="composer" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
       <div class="row"><span class="grow small muted">Enter to send · Shift+Enter for a new line · messages are labelled with your name</span><AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} /><button class="primary" onclick={send} disabled={!canSend}>Send</button></div>
     </div>
     {/if}

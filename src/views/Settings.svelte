@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { openLayer } from "../lib/layers";
   import { autoClear } from "../lib/flash.svelte";
-  import { app, applyTheme } from "../lib/state.svelte";
-  import { THEMES, GROUPS, resolveTheme, type Theme } from "../lib/themes";
+  import { app } from "../lib/state.svelte";
+  import Appearance, { type AppearanceEdits } from "./Appearance.svelte";
   import { api, backendLabel, inTauri, isRemote, type BackendKind, type McpServer, type Settings } from "../lib/api.svelte";
   import BackendMark from "../lib/BackendMark.svelte";
   import { updates } from "../lib/updates.svelte";
@@ -11,9 +12,11 @@
   import VoiceSettings from "../lib/VoiceSettings.svelte";
   import RoutingPanel from "../lib/RoutingPanel.svelte";
   import DispatchHolds from "../lib/DispatchHolds.svelte";
-  import { FONTS, applyLook } from "../lib/fonts";
   import { notify, askNotifications } from "../lib/remote.svelte";
   import OptimizationSettings from "../lib/optimization/SettingsPanel.svelte";
+
+  // Unsaved typography and zoom, kept while another section is open. Leaving Settings drops them, like the form below.
+  let appearanceEdits = $state<AppearanceEdits>({ project: "", pending: {}, reset: false });
 
   // Local editable copy; saved with the Save button.
   let draft = $state<Settings | null>(null);
@@ -25,32 +28,80 @@
   let saveErr = $state<string | null>(null);
 
   $effect(() => {
-    if (!draft && app.settings) {
-      draft = structuredClone($state.snapshot(app.settings));
-      allowText = draft.command_allowlist.join("\n");
-      sitesText = (draft.allowed_sites ?? []).join("\n");
-      baseline = current();
-    }
+    if (!draft && app.settings) load();
   });
 
+  /** What the form held at one moment: its settings, the two lists as they were typed, and the settings it showed edits of. */
+  type Form = { form: Settings | null; allow: string; sites: string; base: Settings | null };
+  let saving = false;
+  /** The form as it was when Save was clicked during another save. What was typed after that click isn't submitted. */
+  let next: Form | null = null;
+  /** Discard was clicked while a save was under way. */
+  let discarded = false;
+  /** The form as it was last saved or discarded. What differs from it was typed since. */
+  let mark: Form = { form: null, allow: "", sites: "", base: null };
+  const marked = (): Form => ({ form: edited(), allow: allowText, sites: sitesText, base });
+
   async function save() {
-    if (!draft) return;
+    next = marked();
+    if (saving) return;
+    saving = true;
+    while (next && JSON.stringify(next.form) !== baseline) {
+      const form: Form = next;
+      next = null;
+      await saveNow(form);
+    }
+    next = null;
+    saving = false;
+  }
+  async function saveNow(form: Form) {
+    const { form: sent, base: from } = form;
+    if (!sent || !from) return;
+    mark = form;
+    discarded = false;
     saveErr = saveMsg = null;
-    const s: Settings = { ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] };
     try {
-      await app.saveSettings(s);
+      // Only what differs from `from` is changed: the rest may be newer than this form.
+      await app.saveSettings(sent, from);
+      showCurrent(sent);
       saveMsg = "Saved.";
-      baseline = current();
       void app.refreshStatus();
     } catch (e) {
       saveErr = String(e);
+      // So that Discard shows the current settings when they were changed elsewhere.
+      app.settings = await api.settingsGet().catch(() => app.settings);
+      if (discarded) showCurrent(from);
     }
+  }
+  /** Shows the settings as they are now, keeping only what was typed since `mark`. A waiting save keeps what was typed up to its click.
+   *  `expected` is how they would be if nothing else had changed them. */
+  function showCurrent(expected: Settings) {
+    const typed = marked();
+    if (next) {
+      showSince(next, expected);
+      next = marked();
+    }
+    showSince(typed, expected);
+  }
+  function showSince(typed: Form, expected: Settings) {
+    load();
+    if (!typed.form || !draft || !base) return;
+    // Typed without seeing a change made elsewhere meanwhile: the next save has to be refused, not undo that change.
+    const kept = (k: string) => Object.assign(base!, { [k]: expected[k as keyof Settings] });
+    for (const [k, v] of Object.entries(typed.form)) {
+      if (k === "command_allowlist" || k === "allowed_sites" || JSON.stringify(v) === JSON.stringify(mark.form?.[k as keyof Settings])) continue;
+      Object.assign(draft, { [k]: v });
+      kept(k);
+    }
+    if (typed.allow !== mark.allow) { allowText = typed.allow; kept("command_allowlist"); }
+    if (typed.sites !== mark.sites) { sitesText = typed.sites; kept("allowed_sites"); }
   }
 
 
   // ---- sections ----
   const TABS = [
     { id: "general", label: "General", icon: "⚙" },
+    { id: "appearance", label: "Appearance", icon: "Aa" },
     { id: "accounts", label: "Accounts", icon: "◉" },
     { id: "workers", label: "Workers", icon: "⚒" },
     { id: "routing", label: "Model routing", icon: "⇄" },
@@ -75,7 +126,18 @@
     }
   })();
   let tab = $state<Tab>(TABS.some((t) => t.id === stored) ? (stored as Tab) : "general");
+  // A shell shortcut targets the existing editor without changing the saved settings tab.
+  $effect(() => {
+    const target = app.view.kind === "settings" && app.view.appearance;
+    if (!target) return;
+    tab = "appearance";
+    const frame = requestAnimationFrame(() => {
+      document.querySelector<HTMLElement>(target === "type" ? ".settings .appearance .font" : ".settings .appearance [aria-label='Theme mode']")?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  });
   function pick(t: Tab) {
+    if (app.view.kind === "settings" && app.view.appearance) app.view = { kind: "settings" };
     tab = t;
     saveMsg = saveErr = null;
     try {
@@ -84,58 +146,30 @@
       /* private window */
     }
   }
-  const current = () => (draft ? JSON.stringify({ ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] }) : "");
+  // A list that wasn't edited is sent exactly as it was read, also when it would be written differently here.
+  const edited = (): Settings | null => (draft ? {
+    ...$state.snapshot(draft),
+    command_allowlist: allowText === lines(draft.command_allowlist) ? $state.snapshot(draft.command_allowlist) : allowText.split("\n").map((l) => l.trim()).filter(Boolean),
+    allowed_sites: sitesText === lines(draft.allowed_sites) ? $state.snapshot(draft.allowed_sites) : [...new Set(sitesText.split("\n").map(site).filter(Boolean))],
+  } : null);
+  const lines = (list: string[] | undefined) => (list ?? []).join("\n");
+  const current = () => (draft ? JSON.stringify(edited()) : "");
+  /** The settings this form shows edits of. */
+  let base: Settings | null = null;
   let baseline = $state("");
   const dirty = $derived(!!draft && baseline !== "" && current() !== baseline);
-  // Font, text size and zoom show as you change them; Discard (or leaving unsaved) puts them back.
-  $effect(() => {
-    if (draft) applyLook({ font: draft.font, text_size: draft.text_size, ui_zoom: draft.ui_zoom });
-  });
-  $effect(() => () => {
-    if (app.settings) applyLook(app.settings);
-  });
-  function discard() {
+  function load() {
     if (!app.settings) return;
-    draft = structuredClone($state.snapshot(app.settings));
-    allowText = draft.command_allowlist.join("\n");
-    sitesText = (draft.allowed_sites ?? []).join("\n");
+    base = structuredClone($state.snapshot(app.settings));
+    draft = structuredClone(base);
+    allowText = lines(draft.command_allowlist);
+    sitesText = lines(draft.allowed_sites);
     baseline = current();
   }
-
-  // ---- theme (applied and saved on click, apart from the Save bar) ----
-  type ThemePatch = Partial<Pick<Settings, "theme" | "theme_light" | "theme_dark">>;
-  const followSystem = $derived(draft?.theme === "system");
-  const shown = $derived(draft ? resolveTheme(draft) : null);
-  async function setTheme(patch: ThemePatch) {
-    if (!draft || !app.settings) return;
-    Object.assign(draft, patch);
-    applyTheme(draft);
-    try {
-      const b = JSON.parse(baseline);
-      Object.assign(b, patch);
-      baseline = JSON.stringify(b);
-    } catch {
-      /* no baseline yet */
-    }
-    try {
-      await app.saveSettings({ ...$state.snapshot(app.settings), ...patch });
-    } catch (e) {
-      saveErr = String(e);
-    }
-  }
-  const themesIn = (g: string) => THEMES.filter((t) => t.group === g);
-  function pickTheme(t: Theme) {
-    if (!followSystem) void setTheme({ theme: t.id });
-    else void setTheme(t.dark ? { theme_dark: t.id } : { theme_light: t.id });
-  }
-  /** Role of a theme in the current choice, for its card's badge. */
-  function themeRole(t: Theme): string | null {
-    if (!draft) return null;
-    if (!followSystem) return shown?.id === t.id ? "In use" : null;
-    // Resolved, so a removed theme still in settings badges its fallback.
-    if (t.id === resolveTheme({ ...draft, theme: "light" }).id) return "Light";
-    if (t.id === resolveTheme({ ...draft, theme: "dark" }).id) return "Dark";
-    return null;
+  function discard() {
+    load();
+    // A save that is under way goes on. The form shows its result when it's done.
+    [discarded, next, mark] = [true, null, marked()];
   }
 
   // ---- shared tools (MCP servers) ----
@@ -174,6 +208,11 @@
   autoClear(() => acctErr, () => (acctErr = null));
   let editing = $state<string | null>(null);
   let editName = $state("");
+  const renameButtons = $state<Record<string, HTMLButtonElement | null>>({});
+  /** Escape cancels a rename in its turn: dictation started in the field ends first. */
+  const renaming = (field: HTMLElement, id: string) => ({
+    destroy: openLayer({ close: () => (editing = null), opener: () => renameButtons[id], within: field }),
+  });
 
   async function addAccount() {
     acctErr = null;
@@ -218,7 +257,7 @@
       {/each}
     </nav>
     <section class="body">
-      {#if tab !== "optimization"}
+      {#if tab !== "optimization" && tab !== "appearance"}
         <h2 class="title">{TABS.find((t) => t.id === tab)?.label}</h2>
       {/if}
       {#if tab === "accounts"}
@@ -232,8 +271,8 @@
       <div class="card row">
         <BackendMark kind={a.kind} size={20} />
         {#if editing === a.id}
-          <input type="text" class="grow" bind:value={editName} aria-label="Account name"
-            onkeydown={(e) => { if (e.key === "Enter") rename(a.id); if (e.key === "Escape") editing = null; }} />
+          <input type="text" class="grow" bind:value={editName} aria-label="Account name" use:renaming={a.id}
+            onkeydown={(e) => { if (e.key === "Enter") rename(a.id); }} />
           <button class="primary" onclick={() => rename(a.id)}>Save</button>
           <button onclick={() => (editing = null)}>Cancel</button>
         {:else}
@@ -241,7 +280,7 @@
             <strong>{a.name}</strong>
             <div class="small muted">{backendLabel(a.kind)} · <span class="mono">{a.folder ?? "default folder"}</span></div>
           </div>
-          <button class="ghost" onclick={() => { editing = a.id; editName = a.name; }}>Rename</button>
+          <button bind:this={renameButtons[a.id]} class="ghost" onclick={() => { editing = a.id; editName = a.name; }}>Rename</button>
           <button class="ghost danger" onclick={() => remove(a.id, a.name)}>Remove</button>
         {/if}
       </div>
@@ -285,6 +324,8 @@
         <BackupSettings />
       {:else if tab === "devices"}
         <DeviceSettings />
+      {:else if tab === "appearance"}
+        <Appearance bind:edits={appearanceEdits} />
       {:else if draft}
         {#if tab === "general"}
     <div class="grid">
@@ -292,67 +333,11 @@
       <input id="un" type="text" bind:value={draft.user_name} />
       <span>Notifications</span>
       <label class="check"><input type="checkbox" bind:checked={draft.notifications} /> Desktop notification when a worker needs me or finishes</label>
-      <span>Theme</span>
-      <div>
-        <div class="seg" role="radiogroup" aria-label="Theme mode">
-          <button role="radio" aria-checked={followSystem} class:on={followSystem} onclick={() => setTheme({ theme: "system" })}>Follow system</button>
-          <button role="radio" aria-checked={!followSystem} class:on={!followSystem} onclick={() => shown && setTheme({ theme: shown.id })}>One theme</button>
-        </div>
-        <p class="small muted hint">{followSystem ? "Pick one light and one dark theme; Council switches with your desktop." : "Click a theme to use it all the time."} Changes apply and save at once.</p>
-      </div>
+      <span>Appearance</span>
+      <button onclick={() => pick("appearance")}>Theme, typography and zoom</button>
+      <span>Replies</span>
+      <label class="check"><input type="checkbox" bind:checked={draft.chunked_replies} /> Ask models for short, skimmable replies: the answer first, then small sections, bullets and bold key points</label>
     </div>
-    <div class="themes">
-      <div class="row theme-tools">
-        <span class="small muted">{THEMES.length} themes{#if shown} · showing {shown.name}{/if}</span>
-      </div>
-      {#each GROUPS as g (g.id)}
-        {@const list = themesIn(g.id)}
-        {#if list.length}
-        <h4 class="small muted">{g.label} <span class="count">{list.length}</span></h4>
-        <div class="swatches">
-          {#each list as t (t.id)}
-            {@const role = themeRole(t)}
-            {@const k = t.tokens}
-            <button class="swatch" class:on={!!role} aria-pressed={!!role} title={t.name} onclick={() => pickTheme(t)}
-              style="--s-bg:{k.bg};--s-surface:{k.surface};--s-sidebar:{k.sidebar};--s-border:{k.border};--s-text:{k.text};--s-muted:{k.muted};--s-accent:{k.accent};--s-ok:{k.ok};--s-bad:{k.bad}">
-              <span class="mini" aria-hidden="true">
-                <span class="mini-side"><i></i><i></i><i></i></span>
-                <span class="mini-main">
-                  <span class="mini-card"><b>Aa</b><span class="mini-line"></span><span class="mini-line short"></span></span>
-                  <span class="mini-row"><span class="mini-btn"></span><span class="mini-dot ok"></span><span class="mini-dot bad"></span></span>
-                </span>
-              </span>
-              <span class="swatch-name">{t.name}{#if role}<span class="badge">{role}</span>{/if}</span>
-            </button>
-          {/each}
-        </div>
-        {/if}
-      {/each}
-    </div>
-          <h3>Reading</h3>
-          <div class="fonts" role="radiogroup" aria-label="Font">
-            {#each FONTS as f (f.id)}
-              <button type="button" class="fontcard" class:on={draft.font === f.id} role="radio" aria-checked={draft.font === f.id} onclick={() => (draft!.font = f.id)} style="font-family: {f.stack}">
-                <span class="fname">{f.label}</span>
-                <span class="fsample">The quick brown fox jumps over 0Oo 1lI</span>
-                <span class="small muted fnote">{f.note}</span>
-              </button>
-            {/each}
-          </div>
-          <div class="grid sizes">
-            <label for="ts">Message text size</label>
-            <div class="row small"><input id="ts" type="range" min="12" max="22" step="1" bind:value={draft.text_size} /> <span class="val">{draft.text_size} px</span></div>
-            {#if !isRemote}
-              <label for="zm">Zoom (whole window)</label>
-              <div class="row small"><input id="zm" type="range" min="70" max="175" step="5" bind:value={draft.ui_zoom} /> <span class="val">{draft.ui_zoom}%</span><button class="ghost small" onclick={() => (draft!.ui_zoom = 100)} disabled={draft.ui_zoom === 100}>Reset</button></div>
-            {/if}
-            <span>Replies</span>
-            <label class="check"><input type="checkbox" bind:checked={draft.chunked_replies} /> Ask models for short, skimmable replies: the answer first, then small sections, bullets and bold key points</label>
-          </div>
-          <div class="preview card" style="font-size: {draft.text_size}px">
-            <strong>Preview.</strong> Loot rolls once per drop, weighted by zone level. <strong>Legendaries</strong> only drop from bosses, so world drops never feel like a jackpot.
-          </div>
-
           <h3>Programs</h3>
     <div class="grid">
       <label for="cp">Claude Code path</label>
@@ -520,15 +505,6 @@
   .body { min-width: 0; }
   .title { margin-top: 0; }
   h3 { margin: 24px 0 8px; font-size: 14px; }
-  .fonts { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; margin-bottom: 12px; }
-  .fontcard { display: flex; flex-direction: column; gap: 2px; text-align: left; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
-  .fontcard.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-  .fname { font-weight: 600; }
-  .fsample { font-size: 15px; }
-  .fnote { font-family: var(--font); }
-  .sizes input[type="range"] { width: 220px; }
-  .val { min-width: 4em; font-variant-numeric: tabular-nums; }
-  .preview { margin-top: 10px; line-height: 1.62; max-width: 60ch; }
   .savebar { position: sticky; bottom: 0; margin-top: 20px; display: flex; gap: 8px; align-items: center; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 -2px 10px rgb(0 0 0 / 0.08); }
   .savebar.dirty { border-color: var(--accent); }
   .bad-text { color: var(--bad); }
@@ -547,34 +523,6 @@
   .grid > label, .grid > span { padding-top: 6px; }
   .block { display: block; }
   .narrow { max-width: 200px; }
-  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
-  .seg button { border: 0; border-radius: 0; background: transparent; }
-  .seg button + button { border-left: 1px solid var(--border); }
-  .seg button.on { background: var(--selected); color: var(--text); font-weight: 600; }
-  .hint { margin: 6px 0 0; }
-  .themes { margin: 8px 0 4px; }
-  .theme-tools { gap: 12px; margin-bottom: 4px; }
-  .themes h4 .count { font-weight: 400; margin-left: 4px; }
-  .themes h4 { margin: 14px 0 6px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; font-size: 11px; }
-  .swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 10px; }
-  .swatch { display: flex; flex-direction: column; gap: 6px; padding: 6px; text-align: left; border-radius: 10px; }
-  .swatch.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-  .mini { display: flex; height: 64px; border-radius: 6px; overflow: hidden; background: var(--s-bg); border: 1px solid var(--s-border); }
-  .mini-side { width: 22%; background: var(--s-sidebar); border-right: 1px solid var(--s-border); display: flex; flex-direction: column; gap: 4px; padding: 6px 4px; }
-  .mini-side i { display: block; height: 3px; border-radius: 2px; background: var(--s-muted); opacity: 0.6; }
-  .mini-side i:first-child { background: var(--s-accent); opacity: 1; }
-  .mini-main { flex: 1; display: flex; flex-direction: column; gap: 5px; padding: 6px; min-width: 0; }
-  .mini-card { display: flex; flex-direction: column; gap: 3px; background: var(--s-surface); border: 1px solid var(--s-border); border-radius: 4px; padding: 3px 5px; }
-  .mini-card b { color: var(--s-text); font-size: 11px; line-height: 1.1; }
-  .mini-line { height: 3px; border-radius: 2px; background: var(--s-muted); width: 80%; }
-  .mini-line.short { width: 50%; }
-  .mini-row { display: flex; align-items: center; gap: 4px; }
-  .mini-btn { width: 26px; height: 8px; border-radius: 3px; background: var(--s-accent); }
-  .mini-dot { width: 6px; height: 6px; border-radius: 50%; }
-  .mini-dot.ok { background: var(--s-ok); }
-  .mini-dot.bad { background: var(--s-bad); }
-  .swatch-name { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
-  .badge { margin-left: auto; font-size: 10.5px; padding: 0 6px; border-radius: 8px; background: var(--accent); color: var(--accent-text); }
   .check { display: flex; gap: 8px; align-items: center; padding-top: 6px; }
   .tool { padding: 8px 12px; }
   .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

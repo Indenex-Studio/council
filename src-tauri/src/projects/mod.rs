@@ -1565,11 +1565,19 @@ async fn stop_and_wait(st: &AppState, thread_id: &str) {
 /// Approve every request still waiting from a running session, as "Approve by itself: Everything"
 /// would have (a delegating coordinator's own requests and reviews' requests excepted).
 pub async fn approve_waiting(st: &Arc<AppState>) {
-    let delegates = st.settings().coordinator_delegates;
     for (tid, iid) in st.store.open_approvals().unwrap_or_default() {
         let Ok(t) = st.store.thread(&tid) else { continue };
         // A review's open requests are the ones Council left for the user's own answer.
-        if (t.kind == "coordinator" && delegates) || worker::is_review(&t) || !is_running(st, &tid).await {
+        if worker::is_review(&t) || !is_running(st, &tid).await {
+            continue;
+        }
+        // Each answer can take a moment, so go by the settings as they are now. Once Everything is turned off, the
+        // rest wait for the user.
+        let now = st.settings();
+        if now.auto_approve != "all" {
+            return;
+        }
+        if t.kind == "coordinator" && now.coordinator_delegates {
             continue;
         }
         let _ = answer(st, &tid, &iid, true, false).await;

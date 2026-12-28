@@ -6,6 +6,7 @@
   import { groupThreads, titleIn } from "./threadGroups";
   import { isReviewer, reviewTitle } from "./reviewers";
   import type { Thread } from "./api.svelte";
+  import { openLayer } from "./layers";
 
   const openProject = $derived(app.view.kind === "project" ? app.view.id : app.view.kind === "thread" ? app.view.projectId : null);
   const sec = $derived(app.view.kind === "project" ? app.view.section : app.view.kind === "thread" ? "thread" : null);
@@ -29,14 +30,12 @@
   }
 
   const project = $derived(projects.list.find(p => p.id === openProject));
-  const projectId = $derived(project?.id);
   const groups = $derived(groupThreads(projects.listed(openProject ?? "")));
   const globalLinks = [["artifacts", "Artifacts"], ["setup", "Check setup"], ["settings", "Settings"]] as const;
   const shortcuts = [
-    ["board", "▦", "Board"], ["orchestration", "⎇", "Orchestration"], ["parking", "P", "Parking lot"], ["knowledge", "✦", "Knowledge"],
-    ["visuals", "▧", "Visuals"], ["files", "▱", "Files"], ["artifacts", "◫", "Artifacts"], ["settings", "⚙", "Settings"],
+    ["board", "▦", "Board"], ["knowledge", "✦", "Knowledge"],
+    ["files", "▱", "Files"], ["artifacts", "◫", "Artifacts"], ["settings", "⚙", "Project settings"],
   ] as const;
-  let switcher: HTMLDivElement;
   let threads = $state<HTMLDivElement>();
   let menu = $state<HTMLDivElement>();
   let panel = $state<"recent" | "groups" | null>(null);
@@ -54,8 +53,7 @@
     panel = null;
   });
   $effect(() => {
-    // Only on a project change, not each time a refresh replaces the list.
-    if (projectId) switcher.querySelector(".active")?.scrollIntoView?.({ block: "nearest" });
+    if (panel) return openLayer({ close: () => (panel = null), opener: trigger });
   });
   // Opening a thread through the quick switcher can land below the visible rows.
   $effect(() => {
@@ -63,18 +61,9 @@
   });
 </script>
 
-<svelte:window onpointerdown={dismiss} onfocusin={dismiss} onkeydown={(e) => {
-  if (panel && e.key === "Escape") {
-    panel = null;
-    trigger.focus();
-  }
-}} />
+<svelte:window onpointerdown={dismiss} onfocusin={dismiss} />
 
 <nav class="sidebar" aria-label="Main">
-  <div class="brand row">
-    <span class="logo" aria-hidden="true"></span>
-    <strong>Council</strong>
-  </div>
   <div class="bar">
     <button class:active={app.view.kind === "ask" && !chat.view} onclick={() => openChat(null)}>✦ Ask</button>
     <button class:active={app.view.kind === "index"} onclick={() => (app.view = { kind: "index" })}>☰ Index</button>
@@ -93,21 +82,6 @@
     <input type="search" bind:value={indexQ} placeholder="Find a question or topic…" aria-label="Search the index" />
   </form>
 
-  <div class="heading row">
-    <span class="grow">Projects</span>
-    <button onclick={() => (app.view = { kind: "project_new" })} aria-label="New project">+ New</button>
-  </div>
-  <div class="switcher" bind:this={switcher}>
-    {#each projects.list as p (p.id)}
-      <button class="project" class:active={openProject === p.id} aria-current={openProject === p.id ? "true" : undefined}
-        title={p.name} onclick={() => (app.view = { kind: "project", id: p.id, section: "chat" })}>
-        <span class="initial" aria-hidden="true">{Array.from(p.name)[0]}</span>
-        <span class="t grow">{p.name}</span>
-        <span class="count" title="Threads">{projects.listed(p.id).length}</span>
-        <span class="icon" aria-hidden="true">{openProject === p.id ? "✓" : ""}</span>
-      </button>
-    {:else}<span class="small muted">No projects yet.</span>{/each}
-  </div>
   {#if project}
     {@const p = project}
     <button class="chat" class:active={sec === "chat"} onclick={() => (app.view = { kind: "project", id: p.id, section: "chat" })}>
@@ -160,7 +134,6 @@
         {#if section !== "board" || p.board}
           <button class:active={sec === section} onclick={() => (app.view = { kind: "project", id: p.id, section })}>
             <span class="icon" aria-hidden="true">{icon}</span>{name}
-            {#if section === "parking" && projects.parkedCount[p.id]}<span class="count">{projects.parkedCount[p.id]}</span>{/if}
           </button>
         {/if}
       {/each}
@@ -182,7 +155,7 @@
     border-right: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    padding: 8px;
+    padding: 14px 10px;
     min-width: 0;
     min-height: 0;
     overflow: auto;
@@ -191,14 +164,12 @@
   .sidebar :global(.strip) { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); max-height: 66px; overflow: auto; margin-top: 4px; }
   .sidebar :global(.acct) { padding: 3px; gap: 3px; font-size: 12px; }
   .sidebar :global(.pct) { margin: 0; }
-  .brand { padding: 4px 8px 8px; font-size: 15px; }
-  .logo { width: 23px; height: 16px; background: radial-gradient(circle at 15px, var(--codex) 7.5px, transparent 8px), radial-gradient(circle at 8px, var(--claude) 7.5px, transparent 8px); }
   button {
     display: flex;
     align-items: center;
     gap: 6px;
     min-width: 0;
-    min-height: 25px;
+    min-height: 32px;
     border: none;
     background: transparent;
     text-align: left;
@@ -215,17 +186,7 @@
   .heading .t { color: var(--text); }
   .heading .grow { flex: 1 0 auto; }
   .heading button { color: var(--accent); font-size: 12px; flex: none; }
-  .switcher, .threads, .menu { overflow-y: auto; scrollbar-width: thin; overscroll-behavior: contain; }
-  .switcher { max-height: clamp(68px, 16vh, 170px); }
-  /* Keep the switcher accessible when even the fixed controls exceed the window. */
-  @media (max-height: 620px) {
-    .brand { display: none; }
-    .switcher { position: sticky; top: 0; background: var(--sidebar); max-height: 68px; z-index: 1; }
-  }
-  .project { width: 100%; height: 30px; margin-bottom: 4px; border: 1px solid var(--border); background: var(--surface); }
-  .project:nth-child(even) { --accent: var(--codex); }
-  .project.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 20%, var(--sidebar)); }
-  .initial { display: grid; place-items: center; background: color-mix(in srgb, var(--accent) 28%, var(--sidebar)); color: var(--text); width: 20px; border-radius: 5px; font-weight: 700; }
+  .threads, .menu { overflow-y: auto; scrollbar-width: thin; overscroll-behavior: contain; }
   .icon { width: 15px; text-align: center; flex: none; color: var(--muted); }
   .active .icon { color: var(--accent); }
   .chat { margin-top: 5px; font-weight: 600; }
@@ -235,7 +196,7 @@
   .threads button.active { box-shadow: inset 3px 0 var(--accent); }
   .thr.inner { padding-left: 18px; }
   /* The title gets the full width and a second line, so long names stay tellable apart; the state goes below. */
-  .thr { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 0 6px; padding-block: 4px; }
+  .thr { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 0 6px; padding-block: 8px; }
   .thr .dot { align-self: start; margin-top: 7px; }
   .thr .num { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
   .thr .t { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; line-height: 1.3; }

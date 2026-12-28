@@ -1216,19 +1216,20 @@ pub async fn advance(st: &Arc<AppState>, sink: &Sink, thread_id: &str) {
     if crate::orchestration::archive::is_archived(&st.store.conn(), &t.id) {
         return;
     }
+    // Read before the message below. Another pass may save its message at any moment, which hides the
+    // drop: read the other way round, neither would show, and the drop would pass for a crash.
+    let failed_at = if continues_after_drop(st, &t) { super::net::cut_off(st, &t) } else { None };
     // On its way again: its status follows once the message has reached it.
     if !t.cloud && super::net::message_under_way(st, &t) {
         return;
     }
-    if continues_after_drop(st, &t) {
-        if let Some(failed_at) = super::net::cut_off(st, &t) {
-            match Box::pin(reconnect(st, sink, &t, failed_at)).await {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(e) => {
-                    eprintln!("council: couldn't continue thread {} after a lost connection: {e:#}", t.number);
-                    return;
-                }
+    if let Some(failed_at) = failed_at {
+        match Box::pin(reconnect(st, sink, &t, failed_at)).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("council: couldn't continue thread {} after a lost connection: {e:#}", t.number);
+                return;
             }
         }
     }

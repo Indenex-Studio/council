@@ -182,6 +182,16 @@ export function onForget(cb: (removal: Removal) => void) {
   observers.add(cb);
   return () => observers.delete(cb);
 }
+// A group chat can move to another project. Unlike a removal, its history stays.
+const movers = new Set<(chat: string, projectId: string | null) => void>();
+export function onMove(cb: (chat: string, projectId: string | null) => void) {
+  movers.add(cb);
+  return () => movers.delete(cb);
+}
+/** Report the project a chat is confirmed to be in now, moved or not. */
+export function chatIn(chat: string, projectId: string | null) {
+  for (const cb of movers) cb(chat, projectId);
+}
 export function forgetHistory(removal: Removal) {
   historyCache.forget(removal);
   for (const cb of observers) cb(removal);

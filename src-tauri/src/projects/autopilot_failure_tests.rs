@@ -747,6 +747,45 @@ async fn a_worker_that_is_about_to_go_on_gets_no_second_message() {
     }
 }
 
+/// Another pass saves "go on" while this one looks. The pass sees the drop or the message, never neither:
+/// neither would make the drop a crash. The save sweeps across the look, so that some round hits any gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_saved_while_a_pass_looks_never_turns_a_drop_into_a_crash() {
+    let mut r = rig(6, 1);
+    let sink = r.st().sink();
+    let id = cut_off_worker(&mut r, "Parser").await;
+    // Known to be away: the pass takes the drop on and sends nothing itself.
+    net::seen(r.st(), &sink, true).await;
+    net::seen(r.st(), &sink, false).await;
+    // How long a look takes here, so that the sweep covers it on any computer.
+    let look = Instant::now();
+    autopilot::advance(r.st(), &sink, &id).await;
+    let look = look.elapsed();
+    const ROUNDS: u32 = 400;
+    let mut crashes = 0;
+    for n in 0..ROUNDS {
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let (st, thread, go) = (r.st().clone(), id.clone(), start.clone());
+        let save = std::thread::spawn(move || {
+            go.wait();
+            let from = Instant::now();
+            while from.elapsed() < look * n / ROUNDS {
+                std::hint::spin_loop();
+            }
+            st.store.add_item(&thread, "user", "Council", net::GO_ON, None, Some("sending"), None).unwrap().id
+        });
+        tokio::task::block_in_place(|| start.wait());
+        autopilot::advance(r.st(), &sink, &id).await;
+        let message = tokio::task::block_in_place(|| save.join().unwrap());
+        crashes += r.actions(&id).iter().filter(|x| x.starts_with("crash:")).count();
+        // As it was before the round.
+        let c = r.st().store.conn();
+        c.execute("DELETE FROM thread_items WHERE id=?", [&message]).unwrap();
+        c.execute("DELETE FROM autopilot_actions WHERE thread_id=? AND action LIKE 'crash:%'", [&id]).unwrap();
+    }
+    assert_eq!(crashes, 0, "drops taken for a crash in {ROUNDS} rounds");
+}
+
 /// The planner refuses the ones too many. That is a wait, not a failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn more_workers_than_places_go_on_one_after_another() {

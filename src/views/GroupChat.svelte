@@ -7,6 +7,8 @@
   import { isSend } from "../lib/enter";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
+  import { chatPlace, historyOf } from "../lib/ui131/continuity";
+  import { visitHere } from "../lib/ui131/continuity/visit";
   import MicButton from "../lib/MicButton.svelte";
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { saveMessage } from "../lib/knowledge";
@@ -28,6 +30,7 @@
   const association = untrack(() => v.chat.project_id);
   const generation = untrack(() => v.chat.association_generation);
   const ready = $derived(chat.contextReady && v.chat.association_generation === generation && v.chat.id === id && v.chat.project_id === association);
+  const visit = visitHere(chatPlace(id, association));
   const draft = groupDraft(id, association);
   const onDictation = $derived(draft.capture(joinText));
   let summarizer = $state<string>("");
@@ -144,7 +147,7 @@
         <div class="turn" data-item={m.id}><Reply {m} kind={seatKind(m.seat_id)} account={accountName(m.seat_id)} retry={false} {ready} {generation} projectId={v.chat.project_id} chatId={v.chat.id} /></div>
       {/if}
     {/each}
-    <JumpNav {scroller} reveal={() => v.has_older && chat.older(scroller, true)} key={"chat:" + v.chat.id} mine=".user" />
+    <JumpNav {scroller} {visit} rows={v.messages} history={() => historyOf(chat.loading, chat.contextReady, v.has_older)} reveal={() => void chat.older(scroller, true)} />
     </div>
 
   {#if chat.group?.trimmed}
@@ -189,7 +192,7 @@
       <div class="small muted">Rounds and summaries include up to 10 images totaling 20 MiB, newest messages first. Older images may be omitted.</div>
     {/if}
     <Attachments {draft} />
-    <textarea rows="2" placeholder="Join in… (sending starts a round when nothing is running)" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} aria-label="Message"></textarea>
+    <textarea rows="2" data-keep-focus="composer" placeholder="Join in… (sending starts a round when nothing is running)" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} aria-label="Message"></textarea>
     <div class="row">
       <span class="grow small muted">Enter to send · Shift+Enter for a new line · @name for one model</span>
       <AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} />

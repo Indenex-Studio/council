@@ -16,7 +16,10 @@ const mockThreads: Thread[] = [
   { ...baseThread, id: "t5", number: 5, title: "Review: Fix login bug", task: "Review T1", backend: "codex", account_id: "a3", profile: "read_only", status: "failed", cloud: true, worktree_path: null, branch: "codex/hw-t5-review-fix-login-bug", started_at: Date.now() - 9_000_000, last_activity: null, plan: null },
   { ...baseThread, id: "t6", number: 6, title: "CI migration · cloud check runner with real exit codes", task: "Move CI", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "idle", worktree_path: "/w/6", branch: "claude/hw-t6-ci-migration", started_at: Date.now() - 900_000, last_activity: null, plan: null },
   { ...baseThread, id: "t7", number: 7, title: "CI migration · verify proof reports", task: "Move CI", backend: "claude", account_id: "a1", profile: "edit_in_worktree", status: "done", worktree_path: "/w/7", branch: "claude/hw-t7-ci-migration-proof", started_at: Date.now() - 9_900_000, last_activity: null, plan: null },
+  { ...baseThread, id: "t8", number: 8, title: "Review: CI migration", task: "Review T6", backend: "codex", account_id: "a3", profile: "read_only", status: "idle", worktree_path: "/w/8", branch: "codex/hw-t8-review-ci-migration", started_at: Date.now() - 800_000, last_activity: null, plan: null },
 ];
+// Synthetic commits for the Review page: T6 was corrected once and now waits for a look at its status page.
+const REVIEWED = "3f9c1e7ab2d40586c7e1f0a9b8d6c5e4f3a2b1c0", CORRECTED = "b81d0c5e6f7a4932d1e0c9b8a7f6e5d4c3b2a190";
 const card = (n: number, title: string, status: string, labels: string[] = [], assignees: string[] = []) => ({ id: `PVTI_${n}`, kind: "issue" as const, number: n, title, state: "OPEN", url: `https://github.com/Indenex-Studio/Hearthwood/issues/${n}`, repo: "Indenex-Studio/Hearthwood", assignees, labels, status, updated_at: "2026-12-1" + (n % 9) });
 const mockBoard = {
   owner: "Indenex-Studio", number: 1, title: "Team board", url: "https://github.com/orgs/Indenex-Studio/projects/1", project_id: "PVT_1", status_field_id: "F1",
@@ -24,7 +27,8 @@ const mockBoard = {
   cards: [card(5671, "Weapon grip and thumbs along the haft per race", "Todo", ["art"]), card(5605, "Dwarf man playable", "Todo", ["gameplay"], ["Indenex"]), card(5606, "Starter outfits and skin hidden under clothes", "In Progress", ["art", "clothing"]), card(5777, "Draft shared coordination rules", "In Progress", ["process"]), card(5500, "Fix login bug", "Done", ["bug"])],
   fetched_at: 0,
 };
-const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs (T2) go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now() }];
+const mockDecisions = [{ id: "d1", project_id: "p1", thread_id: "c1", asked_by: "Coordinator", question: "Should the save system docs (T2) go in the wiki or in docs/?", options: ["Wiki", "docs/ folder"], recommended: 1, answer: null as string | null, ts: Date.now(), images: [] as string[], signoff_for: null as string | null, signoff_sha: null as string | null, concept_only: false },
+  { id: "d2", project_id: "p1", thread_id: "t6", asked_by: "Thread 6", question: "Is the status page of the check runner ready to publish?", options: ["Approve", "Ask for changes"], recommended: null, answer: null as string | null, ts: Date.now() - 120_000, images: ["8a1c0000-0000-4000-8000-000000000004"], signoff_for: "t6", signoff_sha: CORRECTED, concept_only: false }];
 const item = (id: string, kind: string, label: string, text: string, extra: object = {}) => ({ id, thread_id: "t1", kind, label, text, data: null, status: null, ref: null, created_at: Date.now(), ...extra }) as Item;
 const mockItems: Item[] = [
   item("i0", "system", "Council", "Started Claude on Claude on branch `claude/hw-t1-fix-login-bug`, profile: edit in worktree."),
@@ -33,6 +37,15 @@ const mockItems: Item[] = [
   item("i3", "tool", "read", "Read src/login.rs", { status: "ok", data: { input: { file_path: "src/login.rs" }, output: "fn login() {\n    todo!()\n}" } }),
   item("i4", "tool", "edit", "Edit src/login.rs", { status: "ok", data: { input: { file_path: "src/login.rs" }, output: "ok" } }),
   item("i5", "tool", "command", "cargo test login", { status: "error", data: { input: { command: "cargo test login" }, output: "error[E0425]: cannot find function" } }),
+  ...[
+    item("v0", "user", "You", "Move CI to the cloud check runner.", { created_at: Date.now() - 900_000 }),
+    item("v1", "review", "Review: CI migration", "R1 [broken_feature] A failed step still ends with exit code 0.", { status: "failed", created_at: Date.now() - 600_000,
+      data: { branch: "claude/hw-t6-ci-migration", commit: REVIEWED, expected_sha: REVIEWED, passed: false, by_thread: "t8", invalidated: false } }),
+    item("v2", "user", "Council", "Correct R1, then push again.", { created_at: Date.now() - 590_000 }),
+    item("v3", "assistant", "Claude", `**Council proof: PASS**\n\nCommit \`${CORRECTED}\`, tree \`9c0d1e2f3a4b5c6d7e8f90a1b2c3d4e5f6a7b8c9\`, on top of origin/main.\n\n| Check | Result | Time |\n|---|---|---|\n| Script tests | pass: 48 tests passed, 0 skipped | 12 s |`, { created_at: Date.now() - 300_000 }),
+    item("v4", "review", "Review: CI migration", "R1 is fixed. Exit codes reach the runner.", { status: "passed", created_at: Date.now() - 200_000,
+      data: { branch: "claude/hw-t6-ci-migration", commit: CORRECTED, expected_sha: CORRECTED, passed: true, by_thread: "t8", invalidated: false } }),
+  ].map(i => ({ ...i, thread_id: "t6" })),
   item("i6", "approval", "Bash", "Run the full test suite", { status: "open", data: { tool: "Bash", input: { command: "./run-all-tests.sh --slow" } } }),
 ];
 function artView(a: Artifact & { contents: string[] }): Artifact {
@@ -128,7 +141,7 @@ let settings: Settings = {
   command_allowlist: ["cargo build", "cargo test", "npm test", "git status", "git diff", "git add", "git commit"],
   theme: "system", theme_light: "paper", theme_dark: "navy", github_enabled: false, notifications: true,
   claude_branch_pattern: "claude/{ticket}-{slug}", codex_branch_pattern: "codex/{ticket}-{slug}",
-  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: false, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, autonomous_handoffs: true, cloud_first: true, cloud_overflow: false, cloud_overflow_limit: 2, cloud_task_limit: 12, settings_version: 2, adaptive_routing: true, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, chunked_replies: true, coordinator_delegates: true, web_research: true, auto_approve: "reads", devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", visual_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
+  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: false, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, autonomous_handoffs: true, cloud_first: true, cloud_overflow: false, cloud_overflow_limit: 2, cloud_task_limit: 12, settings_version: 2, adaptive_routing: true, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, ui_preferences: {}, chunked_replies: true, coordinator_delegates: true, web_research: true, auto_approve: "reads", devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", visual_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
 };
 let accounts: Account[] = [
   { id: "a1", kind: "claude", name: "Claude", folder: null },
@@ -162,6 +175,32 @@ const indexMock: IndexTopic[] = [
   { id: "ix4", project_id: "p1", source_kind: "chat", source_id: "c2", item_id: null, title: "Boss-only legendary drops: good or frustrating?", category: "Gameplay", tags: ["loot"], created_at: Date.now() - 200_000_000, updated_at: 0, source_label: "Hearthwood: loot debate", project_name: "Hearthwood", open_as: "group" },
 ];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+type Values = Record<string, unknown>;
+const APPEARANCE = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "ui_preferences"];
+const KEPT = ["remote_enabled", "remote_port", "remote_public_host", "backup_repo", "backup_hours", "backup_media", "sync", "device_name", "devices", "ui_preferences", "settings_version"];
+const WITHOUT_BASE = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "user_name", "notifications", "chunked_replies"];
+const sorted = (v: unknown) => JSON.stringify(v, (_, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x));
+const sameJson = (a: unknown, b: unknown) => sorted(a) === sorted(b);
+function patchPreferences(args: Values) {
+  const [expected, changes, now] = [args.expected as Values, args.changes as Values, settings as unknown as Values];
+  const keys = Object.keys(changes);
+  const other = [...keys, ...Object.keys(expected)].find((k) => !APPEARANCE.includes(k));
+  if (other) throw `"${other}" isn't an appearance setting`;
+  if (!keys.length || !sameJson(keys.sort(), Object.keys(expected).sort())) throw "An appearance change needs the last known value of exactly the settings it changes";
+  const applied = keys.every((k) => sameJson(expected[k], now[k]));
+  if (applied) settings = { ...settings, ...JSON.parse(JSON.stringify(changes)) };
+  return { applied, settings };
+}
+function saveEdits(args: Values) {
+  const [sent, base, now] = [args.settings as Values, args.base as Values | undefined, settings as unknown as Values];
+  const edits = Object.keys(sent).filter((k) => k in now && !KEPT.includes(k) && !sameJson(sent[k], now[k]) && !(base && k in base && sameJson(sent[k], base[k])));
+  const refused = edits.filter((k) => (base ? !sameJson(base[k], now[k]) : !WITHOUT_BASE.includes(k))).map((k) => k.replaceAll("_", " ")).join(", ");
+  if (refused) throw base ? `Nothing was saved, because these settings were changed elsewhere meanwhile: ${refused}. Discard your changes to see the current settings, then change them again` : `Nothing was saved. This page is from an older Council and may show old values of: ${refused}. Reload it, then change them again`;
+  settings = { ...settings, ...JSON.parse(JSON.stringify(Object.fromEntries(edits.map((k) => [k, sent[k]])))) };
+  if (edits.includes("command_allowlist")) settings.command_allowlist = settings.command_allowlist.map((c) => c.trim());
+  return settings;
+}
 
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   await wait(150);
@@ -217,8 +256,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         if (cmd === "orchestration_set") policies.set(key, policy);
         return { policy, models: [], usage: [], agents: [] };
       }
-      case "settings_get": return settings;
-      case "settings_set": settings = args.settings as Settings; return settings;
+      // Copies, as over the real IPC. Both saves follow settings_patch.rs.
+      case "settings_get": return JSON.parse(JSON.stringify(settings));
+      // For tests: settings.toml as another Council or a hand edit left it, with nothing normalized.
+      case "test_settings_file": settings = { ...settings, ...JSON.parse(JSON.stringify(args.changes)) }; return null;
+      case "settings_set": case "preferences_patch": return JSON.parse(JSON.stringify(cmd === "settings_set" ? saveEdits(args) : patchPreferences(args)));
       case "accounts_list": return accounts;
       case "account_add": {
         const a = args.account as { kind: Account["kind"]; name: string; folder: string };
@@ -312,9 +354,10 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         { id: "8a1c0000-0000-4000-8000-000000000001", project_id: "p1", thread_id: "t2", kind: "concept", caption: "Bridge concept: weathered stone, moss in the joints, one broken railing.", file: "a.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "approved", feedback: null, created_at: Date.now() - 3600_000 },
         { id: "8a1c0000-0000-4000-8000-000000000002", project_id: "p1", thread_id: "t2", kind: "progress", caption: "Blockout in Godot from the camera's usual height.", file: "b.png", mime: "image/png", by_label: "Thread 2: Write save-system docs", by_backend: "codex", status: "new", feedback: null, created_at: Date.now() - 600_000 },
         { id: "8a1c0000-0000-4000-8000-000000000003", project_id: "p1", thread_id: null, kind: "final", caption: "Final pass with textures.", file: "c.png", mime: "image/png", by_label: "Coordinator", by_backend: "claude", status: "changes", feedback: "More cracks on the arches", created_at: Date.now() - 60_000 },
+        { id: "8a1c0000-0000-4000-8000-000000000004", project_id: "p1", thread_id: "t6", kind: "final", caption: "Status page of the check runner", file: "d.png", mime: "image/png", by_label: "Thread 6: CI migration", by_backend: "claude", status: "new", feedback: null, created_at: Date.now() - 130_000 },
       ];
       case "visual_delete": return null;
-      case "visual_get": return { id: args.id, mime: "image/png" };
+      case "visual_get": return { id: args.id, project_id: "p1", thread_id: String(args.id).endsWith("4") ? "t6" : null, caption: "Status page of the check runner", mime: "image/png" };
       case "visual_upload": return { id: crypto.randomUUID(), project_id: args.projectId, thread_id: null, kind: args.kind, caption: args.caption, file: "x", mime: "image/png", by_label: "You", by_backend: "user", status: "new", feedback: null, created_at: Date.now() };
       case "project_delete": {
         const groups = chats.filter(c => c.project_id === args.id).map(c => c.id);
@@ -407,7 +450,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       case "thread_pr_state": return null;
       case "repo_check": return "/home/user/Hearthwood · on main";
       case "thread_running": return mockThreads.some(t => t.id === args.id && ["working", "waiting_for_you"].includes(t.status));
-      case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status), review_of: ["t4", "t5"].includes(t.id) ? "t1" : null }));
+      case "threads_list": return args.projectId === "p1" ? [{ ...mockThreads[0], id: "c1", kind: "coordinator", title: "Coordinator", status: "idle", number: 0, cloud: false }, ...mockThreads] : [];
+      case "workers_list": return mockThreads.map((t) => ({ thread: t, project_name: "Hearthwood", account_name: accounts.find((a) => a.id === t.account_id)?.name ?? "", running: ["working", "waiting_for_you"].includes(t.status), review_of: ["t4", "t5"].includes(t.id) ? "t1" : t.id === "t8" ? "t6" : null }));
       case "thread_get": {
         const thread = mockThreads.find(t => t.id === args.id)!;
         const ids = Array.isArray(args.messageIds) ? args.messageIds : args.messageId ? [args.messageId] : null;

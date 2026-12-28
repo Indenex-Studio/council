@@ -11,7 +11,7 @@ export const notify = $state({
 let reg: ServiceWorkerRegistration | null = null;
 
 export function startRemote() {
-  const mq = window.matchMedia("(max-width: 760px)");
+  const mq = window.matchMedia("(max-width: 950px)");
   const apply = () => (layout.narrow = mq.matches);
   apply();
   mq.addEventListener("change", apply);
