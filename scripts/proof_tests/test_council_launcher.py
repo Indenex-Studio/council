@@ -28,6 +28,8 @@ SECRET = "sk-secret-0123456789"
 HICCUP = ('Error: unable to start container "abc": creating temporary passwd file for container abc: open '
           f"/home/{SECRET}/.local/share/containers/storage/overlay/0a1b2c/merged/etc/passwd: no such file or directory")
 
+# Every stand-in is a file that is run with an argument list. No shell, and no program text in an argument.
+
 # Runs the real launcher file with short limits. The launcher itself has no switch for this.
 DRIVER = """
 import importlib.util, json, sys
@@ -39,8 +41,19 @@ m.CONTAINER_MARK = sys.argv[2] + ".inside"
 vars(m.T).update(json.loads(sys.argv[3]))
 sys.exit(m.main(sys.argv[4:]))
 """
-FAST = dict(ready=6, launch=2, stable=0.3, open=2, late=0.4, stall=8, query=0.8, start=1, poll=0.05,
-            poll_max=0.2, settle=0.2, term=0.5, kill=0.5)
+# Generous where a slow computer could decide the result. Tests that wait for a limit set it shorter.
+FAST = dict(ready=20, launch=8, stable=0.3, open=8, late=0.6, stall=10, query=4, start=4, poll=0.05,
+            poll_max=0.2, settle=0.2, term=0.5, kill=0.5, write=0.5)
+
+# The box's main process: resting in Distrobox's loop, or under the name of an init system of its own.
+BOX = """
+import subprocess, sys, time
+if sys.argv[1] == "init":
+    open("/proc/self/comm", "w").write("systemd")
+    time.sleep(600)
+while True:
+    subprocess.run(["sleep", "15"])
+"""
 
 COMMON = """#!{python}
 import json, os, signal, subprocess, sys, time
@@ -68,10 +81,12 @@ if args[:2] == ["container", "inspect"]:
     if p["inspect"] == "hang": hang()
     if p["inspect"] == "error" or not p["there"]:
         print("Error: " + p["secret"], file=sys.stderr); sys.exit(125)
+    if p["inspect"] == "slow": time.sleep(0.4)
     states = p["states"]
     if len(states) > 1: save(states=states[1:])
-    print(json.dumps([{{"State": {{"Status": states[0], "Pid": p["pid"] if states[0] == "running" else 0,
-        "StartedAt": p["started"], "ExitCode": 0, "Health": {{"Status": p["health"]}}}},
+    status, _, health = states[0].partition("/")
+    print(json.dumps([{{"State": {{"Status": status, "Pid": p["pid"] if status == "running" else 0,
+        "StartedAt": p["started"], "ExitCode": 0, "Health": {{"Status": health}}}},
         "Config": {{"Env": ["TOKEN=" + p["secret"]]}}}}]))
     sys.exit(0)
 if args[0] == "start":
@@ -79,19 +94,21 @@ if args[0] == "start":
     if len(todo) > 1: save(start=todo[1:])
     if todo[0] == "ok": save(states=p["after_start"]); sys.exit(0)
     if todo[0] == "hang": hang()
+    if todo[0] == "hang_with_child": os.fork(); hang()  # as Podman does without root: it runs itself once more
     if todo[0] == "hang_but_works": save(states=["running"]); hang()
     if todo[0] == "someone_else": save(states=["running"]); sys.exit(125)
+    save(states=p["after_failure"])
     print(todo[0], file=sys.stderr); sys.exit(125)
 if args[0] == "exec":
     assert args[1:5] == ["--user", p["user"], "--env", "LC_ALL=C"], args
     what = args[6]
     if p["exec"] == "hang": hang()
     if p["exec"] == "broken": sys.exit(125)
-    if what == "id": print(p["uid"]); sys.exit(0)
+    if p["exec"] == "no_user": print("Error: unable to find user", file=sys.stderr); sys.exit(125)
+    if what == "id": print(p["uid"]); sys.exit(p["id_code"])
     if what == "test": sys.exit(p["app_test"] if args[7] == "-x" else p["display_test"])
-    if what == "ldd": print(p["ldd"]); sys.exit(0)
+    if what == "ldd": print(p["ldd"]); sys.exit(p["ldd_code"])
     if what == "systemctl": print(p["systemctl"]); sys.exit(0)
-    if what == "stat": print(p["marker"]); sys.exit(0)
 sys.exit("unexpected " + repr(args))
 """
 
@@ -103,10 +120,23 @@ json.dump(dict(os.environ), open(root + "/env.json", "w"))
 print({secret!r}, file=sys.stderr)
 p = plan()
 if p["enter"] == "hang": time.sleep(60)
+if p["enter"] == "stubborn":  # ends when told to, but what it started doesn't
+    if os.fork() == 0: hang()
+    time.sleep(60)
+if p["enter"] in ("lost", "stuck"):  # the start goes on in the box without its client, or beside one that hangs
+    subprocess.Popen([sys.executable, root + "/inside.py", app], start_new_session=True)
+    if p["enter"] == "lost": sys.exit(125)
+    time.sleep(60)
 if p["enter"] == "refuse": sys.exit(126)
 if p["enter"] == "slow": time.sleep(1)
-sys.exit(subprocess.Popen([app, "-c", open(root + "/app.py").read()], executable=sys.executable,
-                          start_new_session=True).wait())
+sys.exit(subprocess.Popen([app, root + "/app.py"], executable=sys.executable, start_new_session=True).wait())
+"""
+
+# In the box, on its way to becoming Council.
+INSIDE = """
+import os, sys, time
+while not os.path.exists({root!r} + "/go"): time.sleep(0.02)
+os.execv(sys.executable, [sys.argv[1], {root!r} + "/app.py"])
 """
 
 APP = """
@@ -116,6 +146,7 @@ p = json.load(open(root + "/plan.json"))
 with open(root + "/apps", "a") as f: f.write(str(os.getpid()) + "\\n")
 if p["app"] == "crash": time.sleep(0.25); raise SystemExit(1)
 if p["app"] == "no_socket": time.sleep(60)
+while p["app"] == "late_socket" and not os.path.exists(root + "/go"): time.sleep(0.05)
 path = os.environ["XDG_RUNTIME_DIR"] + "/council/mcp.sock"
 os.makedirs(os.path.dirname(path), exist_ok=True)
 if os.path.exists(path): os.unlink(path)
@@ -149,20 +180,25 @@ class Fixture(unittest.TestCase):
             (self.root / d).mkdir()
         Path(self.app).write_text("the real one is a program\n")
         fields = dict(python=sys.executable, root=str(self.root), app=self.app, secret=SECRET)
-        (self.root / "app.py").write_text(APP.format(**fields))
+        for name, text in (("app.py", APP), ("inside.py", INSIDE)):
+            (self.root / name).write_text(text.format(**fields))
+        (self.root / "driver.py").write_text(DRIVER)
+        (self.root / "box.py").write_text(BOX)
+        (self.root / "rest.py").write_text("import sys, time\ntime.sleep(float(sys.argv[1]))\n")
         self.program("bin/podman", PODMAN.format(**fields))
         self.program("bin/distrobox", DISTROBOX.format(**fields))
         self.program("installed/council-startup-dialog.py", DIALOG.format(**fields))
-        # The box's main process, resting in Distrobox's loop.
-        box = subprocess.Popen(["/bin/sh", "-c", "while :; do sleep 15; done"], start_new_session=True)
-        self.box = box
         self.children = []
+        self.box = box = self.start_box("rest")
         self.addCleanup(self.end_everything)
         self.plan(there=True, states=["running"], after_start=["running"], start=["ok"], pid=box.pid,
-                  started="2026-12-27T10:00:00.123456789+01:00", health="", inspect="ok", exec="ok",
+                  started="2020-12-27T10:00:00.123456789+01:00", after_failure=["exited"], inspect="ok", exec="ok",
                   user=launcher.pwd.getpwuid(os.getuid()).pw_name, uid=os.getuid(), app_test=0, display_test=0,
-                  ldd="libc.so.6 => /lib/libc.so.6", systemctl="running", marker=0, enter="ok", app="ok",
+                  ldd="libc.so.6 => /lib/libc.so.6", ldd_code=0, id_code=0, systemctl="running", enter="ok", app="ok",
                   dialog="ok", retries=0, on_retry={}, secret=SECRET)
+
+    def start_box(self, kind):
+        return subprocess.Popen([sys.executable, str(self.root / "box.py"), kind], start_new_session=True)
 
     def program(self, name, text):
         path = self.root / name
@@ -193,21 +229,21 @@ class Fixture(unittest.TestCase):
         path.with_suffix(".new").write_text(json.dumps({**old, **new}))
         path.with_suffix(".new").replace(path)
 
-    def launch(self, *args, env=None, **limits):
+    def launch(self, *args, env=None, stderr=None, **limits):
         e = {"PATH": str(self.root / "bin"), "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
              "XDG_RUNTIME_DIR": str(self.root / "run"), "WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0",
              "XDG_CURRENT_DESKTOP": "KDE", "SECRET_TOKEN": SECRET, **(env or {})}
         out = open(self.root / "stderr", "ab")
         self.addCleanup(out.close)
         child = subprocess.Popen(
-            [sys.executable, "-c", DRIVER, str(LAUNCHER), str(self.root / "installed/council-launcher.py"),
+            [sys.executable, str(self.root / "driver.py"), str(LAUNCHER), str(self.root / "installed/council-launcher.py"),
              json.dumps({**FAST, **limits}), *(args or ("--box", "claude", "--app", self.app))],
-            env={k: v for k, v in e.items() if v is not None}, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+            env={k: v for k, v in e.items() if v is not None}, stdin=subprocess.DEVNULL, stdout=out, stderr=stderr or out,
             start_new_session=True)
         self.children.append(child)
         return child
 
-    def wait_for(self, what, seconds=10):
+    def wait_for(self, what, seconds=30):
         until = time.time() + seconds
         while time.time() < until:
             if found := what():
@@ -229,7 +265,9 @@ class Fixture(unittest.TestCase):
         return sorted((self.root / "state/council/startup").glob("startup-*.log"))
 
     def entries(self):
-        return [json.loads(line) for path in self.logs() for line in path.read_text().splitlines()]
+        # By time: two launches in one second have file names in any order.
+        found = [json.loads(line) for path in self.logs() for line in path.read_text().splitlines()]
+        return sorted(found, key=lambda e: e["time"])
 
     def stages(self):
         return [e["stage"] for e in self.entries()]
@@ -239,7 +277,7 @@ class Fixture(unittest.TestCase):
 
     def quit_app(self, child):
         (self.root / "quit").touch()
-        self.assertEqual(child.wait(10), 0)
+        self.assertEqual(child.wait(30), 0)
 
     def opens(self, **limits):
         child = self.launch(**limits)
@@ -251,13 +289,19 @@ class Fixture(unittest.TestCase):
     def fails(self, reason, *args, code=1, **limits):
         begin = time.time()
         child = self.launch(*args, **limits)
-        self.assertEqual(child.wait(20), code)
+        self.assertEqual(child.wait(60), code)
         took = time.time() - begin
         self.assertEqual(self.entries()[-1]["stage"], "dialog")
         self.assertEqual(self.reached("result")()[-1]["reason"], reason)
         self.assertEqual(self.calls("dialog")[-1][3:], ["--reason", reason])
         self.never_touched_the_box()
+        self.assertEqual(self.left_over(), [])
         return took
+
+    def left_over(self):
+        """Stand-ins for Podman and Distrobox that still run, and anything on its way to Council."""
+        names = [str(self.root / n) for n in ("bin/podman", "bin/distrobox", "inside.py")]
+        return [pid for pid in launcher.processes() if set(names) & set(launcher.arguments(pid))]
 
     def never_touched_the_box(self):
         for call in self.calls("podman"):
@@ -311,37 +355,46 @@ class Opening(Fixture):
         self.assertEqual(len(self.reached("ready_check")()), 2)
 
     def test_box_with_its_own_init_system(self):
-        self.box.kill()
+        self.kill(self.box.pid, group=True)
         self.box.wait()
-        script = self.root / "systemd"
-        script.write_text("#!/bin/sh\nwhile :; do read -r x; done\n")
-        script.chmod(0o755)
-        self.box = subprocess.Popen([str(script)], stdin=subprocess.PIPE, start_new_session=True)
-        self.addCleanup(self.box.stdin.close)
-        self.plan(pid=self.box.pid, started="", app="no_socket")
-        child = self.launch()
-        self.wait_for(self.reached("handed_over"))
+        self.box = self.start_box("init")
+        self.wait_for(lambda: Path(f"/proc/{self.box.pid}/comm").read_text() == "systemd\n")
+        self.plan(pid=self.box.pid)
+        self.quit_app(self.opens())
         self.assertEqual(self.reached("ready_check")()[0]["evidence"], "init_system")
-        self.kill(self.apps()[0])
-        self.assertEqual(child.wait(10), 0)
-        self.assertNotIn("not_yet_open", self.stages())
+        self.plan(systemctl="starting")
+        self.fails("container_init_timeout", ready=2)
 
-    def test_council_without_a_socket_is_left_alone(self):
+    def test_council_that_never_answers_is_not_called_open_and_is_left_alone(self):
         self.plan(app="no_socket")
-        child = self.launch()
-        self.wait_for(self.reached("not_yet_open"))
-        self.assertIsNone(child.poll())
-        self.assertTrue(launcher.app_processes(self.app))
-        self.assertEqual(self.calls("dialog"), [])
+        child = self.launch(open=1.5)
+        self.wait_for(self.reached("dialog"))
+        self.assertEqual(self.reached("result")()[0]["reason"], "app_not_ready")
+        self.assertNotIn("opened", self.stages())
+        time.sleep(0.5)
+        self.assertEqual(launcher.app_processes(self.app), self.apps())
+        self.assertIsNone(child.poll())  # The desktop may end what is left of an entry once this one ends.
+        self.kill(self.apps()[0])
+        self.assertEqual(child.wait(30), 1)
 
-    def test_a_socket_left_by_an_earlier_council_does_not_count(self):
+    def test_retry_with_a_council_that_is_not_ready_yet_waits_for_that_one(self):
+        self.plan(app="late_socket", retries=1)
+        child = self.launch(open=2)
+        self.wait_for(lambda: self.calls("dialog"))
+        (self.root / "go").touch()
+        self.wait_for(lambda: [e for e in self.entries() if e.get("result") == "already_open"])
+        self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
+        self.assertIsNone(child.poll())
+        self.quit_app(child)
+
+    def test_a_socket_of_another_program_does_not_count(self):
         (self.root / "run/council").mkdir()
         with socket.socket(socket.AF_UNIX) as old:
             old.bind(str(self.root / "run/council/mcp.sock"))
             old.listen()
             self.plan(app="no_socket")
-            self.launch()
-            self.wait_for(self.reached("not_yet_open"))
+            self.launch(open=1)
+            self.wait_for(self.reached("dialog"))
         self.assertNotIn("opened", self.stages())
 
 
@@ -364,9 +417,35 @@ class Refusing(Fixture):
                 self.assertEqual(len(self.calls("podman", "start")), 1)
 
     def test_a_start_that_hangs_ends_in_time_without_a_second_one(self):
-        self.plan(states=["exited"], start=["hang"])
-        self.assertLess(self.fails("container_start_timeout", ready=3), 7)
+        for how in ("hang", "hang_with_child"):
+            with self.subTest(how):
+                (self.root / "calls").unlink(missing_ok=True)
+                self.plan(states=["exited"], start=[how])
+                self.assertLess(self.fails("container_start_timeout", ready=3, start=1), 15)
+                self.assertEqual(len(self.calls("podman", "start")), 1)
+
+    def test_changing_states_in_between_do_not_allow_more_starts(self):
+        changes = ["stopping", "restarting", "exited", "stopping", "exited"]
+        for error, reason, starts in ((HICCUP, "storage_mount_failure", 3), ("Error: new", "container_start_failed", 1)):
+            with self.subTest(reason):
+                (self.root / "calls").unlink(missing_ok=True)
+                self.plan(states=["exited"], start=[error], after_failure=changes)
+                self.fails(reason)
+                self.assertEqual(len(self.calls("podman", "start")), starts)
+        # Not even a box that runs for a moment in between.
+        (self.root / "calls").unlink()
+        self.plan(states=["exited"], after_failure=["running/starting", "exited"])
+        self.fails("container_start_failed")
         self.assertEqual(len(self.calls("podman", "start")), 1)
+
+    def test_a_box_that_turns_unhealthy_during_the_checks_is_refused(self):
+        self.plan(states=["running", "running/unhealthy"])
+        self.fails("container_unhealthy", ready=3)
+        self.assertEqual(self.calls("distrobox"), [])
+
+    def test_the_time_limit_does_not_hide_the_reason(self):
+        self.plan(states=["running/unhealthy"], inspect="slow")
+        self.fails("container_unhealthy", ready=1.6)
 
     def test_states(self):
         for change, reason in (
@@ -376,14 +455,16 @@ class Refusing(Fixture):
             (dict(states=["stopping"]), "container_transition_timeout"),
             (dict(states=["exited"], after_start=["exited"]), "container_exited"),
             (dict(states=["surprise"]), "container_state_unknown"),
-            (dict(health="unhealthy"), "container_unhealthy"),
+            (dict(states=["running/unhealthy"]), "container_unhealthy"),
+            (dict(states=["running/odd"]), "container_state_unknown"),
             (dict(inspect="hang"), "podman_unresponsive"),
             (dict(inspect="error"), "podman_error"),
         ):
-            with self.subTest(reason):
+            with self.subTest(change):
                 before = json.loads((self.root / "plan.json").read_text())
                 self.plan(**change)
-                self.assertLess(self.fails(reason, ready=2.5), 9)
+                hangs = {"query": 0.8} if "hang" in change.values() else {}
+                self.assertLess(self.fails(reason, ready=4, **hangs), 20)
                 self.plan(**before)
         self.assertEqual(self.calls("distrobox"), [])
 
@@ -392,15 +473,21 @@ class Refusing(Fixture):
             (dict(app_test=1), "app_missing"),
             (dict(ldd="libwebkit.so => not found"), "app_dependency_missing"),
             (dict(uid=12345), "container_user_missing"),
-            (dict(exec="broken"), "container_user_missing"),
+            (dict(exec="no_user"), "container_user_missing"),
+            (dict(id_code=1), "app_check_failed"),
+            (dict(exec="broken"), "podman_error"),
+            (dict(app_test=126), "app_check_failed"),
+            (dict(ldd="", ldd_code=1), "app_check_failed"),
+            (dict(ldd="", ldd_code=127), "app_check_failed"),
             (dict(exec="hang"), "podman_unresponsive"),
-            # Setup still under way: a process that isn't resting in the loop, in a box that just started.
-            (dict(pid=os.getpid(), started=""), "container_init_timeout"),
+            # Setup not finished, however long ago the box started: its process isn't resting in the loop.
+            (dict(pid=os.getpid()), "container_init_timeout"),
         ):
-            with self.subTest(reason):
+            with self.subTest(change):
                 before = json.loads((self.root / "plan.json").read_text())
                 self.plan(**change)
-                self.assertLess(self.fails(reason, ready=2.5), 9)
+                hangs = {"query": 0.8} if "hang" in change.values() else {}
+                self.assertLess(self.fails(reason, ready=4, **hangs), 20)
                 self.plan(**before)
         self.assertEqual(self.calls("distrobox"), [])
 
@@ -438,18 +525,57 @@ class Refusing(Fixture):
         with self.assertRaises(launcher.Failed) as e:
             launcher.supervise(attempt)
         self.assertEqual(e.exception.reason, "launcher_stalled")
+        # Retry while it is still stuck: nothing starts beside it, and it isn't called "already opening".
+        again = launcher.Attempt("claude", self.app, None, launcher.Log(None), attempt.kept)
+        again.run = lambda: self.fail("a second try beside a stuck one")
+        vars(launcher.T).update(term=0.1)
+        with self.assertRaises(launcher.Failed) as e:
+            launcher.supervise(again)
+        self.assertEqual(e.exception.reason, "launcher_stalled")
 
 
 class HandingOver(Fixture):
-    def helpers(self):
-        return [pid for pid in launcher.processes()
-                if str(self.root / "bin/distrobox") in launcher.arguments(pid)]
-
     def test_enter_that_hangs_is_ended_and_reported(self):
         self.plan(enter="hang")
-        self.assertLess(self.fails("handoff_timeout"), 10)
-        self.assertEqual(self.helpers(), [])
+        self.assertLess(self.fails("handoff_timeout", launch=2), 15)
         self.assertEqual(self.apps(), [])
+
+    def test_what_a_hanging_enter_started_is_ended_too(self):
+        self.plan(enter="stubborn")
+        self.fails("handoff_timeout", launch=2)
+        self.assertEqual(self.apps(), [])
+
+    def test_a_start_that_goes_on_in_the_box_without_its_client_counts(self):
+        self.plan(enter="lost")
+        child = self.launch()
+        self.wait_for(lambda: self.calls("distrobox"))
+        time.sleep(1.5)
+        self.assertEqual(self.calls("dialog"), [])
+        (self.root / "go").touch()
+        self.wait_for(self.reached("opened"))
+        self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
+        child.terminate()
+
+    def test_retry_never_adds_a_launch_to_one_that_may_still_open(self):
+        self.plan(enter="stuck", retries=2)
+        child = self.launch(launch=1.5)
+        self.wait_for(lambda: len(self.calls("dialog")) == 2)
+        self.assertEqual([e["reason"] for e in self.reached("result")()], ["handoff_uncertain"] * 2)
+        self.assertEqual(len(self.calls("distrobox")), 1)
+        # The client on this side is gone. What runs in the box isn't touched.
+        self.assertEqual([launcher.arguments(p)[1:] for p in self.left_over()], [[str(self.root / "inside.py"), self.app]])
+        (self.root / "go").touch()
+        self.assertEqual(child.wait(30), 0)
+        self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
+
+    def test_a_new_click_never_adds_a_launch_to_one_that_may_still_open(self):
+        self.plan(enter="stuck")
+        self.assertEqual(self.launch(launch=1.5).wait(30), 1)
+        second = self.launch()
+        self.wait_for(self.reached("earlier_launch"))
+        (self.root / "go").touch()
+        self.assertEqual(second.wait(30), 0)
+        self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
 
     def test_enter_that_refuses(self):
         self.plan(enter="refuse")
@@ -469,7 +595,7 @@ class HandingOver(Fixture):
 
     def test_council_that_is_open_is_left_alone(self):
         self.opens()
-        self.assertEqual(self.launch().wait(10), 0)
+        self.assertEqual(self.launch().wait(30), 0)
         self.assertEqual(self.entries()[-1]["result"], "already_open")
         self.assertEqual(len(self.calls("distrobox")), 1)
         self.assertEqual(launcher.app_processes(self.app), self.apps())
@@ -479,21 +605,21 @@ class HandingOver(Fixture):
         new = self.root / "app/new"
         new.write_text("new version")
         new.replace(self.app)
-        self.assertEqual(self.launch().wait(10), 0)
+        self.assertEqual(self.launch().wait(30), 0)
         self.assertEqual(len(self.apps()), 1)
 
     def test_helpers_of_council_are_not_council(self):
         # As main.rs tells them apart: the same program with `mcp` or `node` first.
         for word in ("mcp", "node"):
-            (self.root / word).write_text("sleep 30; true\n")
-            child = subprocess.Popen([self.app, word], executable="/bin/sh", cwd=self.root, start_new_session=True)
+            (self.root / word).write_text("import time\ntime.sleep(60)\n")
+            child = subprocess.Popen([self.app, word], executable=sys.executable, cwd=self.root, start_new_session=True)
             self.children.append(child)
             self.wait_for(lambda: launcher.arguments(child.pid) == [self.app, word])
         self.assertEqual(launcher.app_processes(self.app), [])
         self.quit_app(self.opens())
 
     def test_council_that_is_just_closing_does_not_block_a_new_one(self):
-        old = subprocess.Popen([self.app, "-c", "import time; time.sleep(1)"], executable=sys.executable)
+        old = subprocess.Popen([self.app, str(self.root / "rest.py"), "1"], executable=sys.executable)
         self.wait_for(lambda: launcher.app_processes(self.app))
         child = self.launch(settle=1.5)
         old.wait()
@@ -506,7 +632,7 @@ class HandingOver(Fixture):
         self.wait_for(self.reached("launch"))
         first.kill()
         first.wait()
-        self.assertEqual(self.launch().wait(10), 0)
+        self.assertEqual(self.launch().wait(30), 0)
         self.assertEqual(self.entries()[-1]["result"], "already_open")
         self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
 
@@ -517,16 +643,16 @@ class HandingOver(Fixture):
         first.kill()
         first.wait()
         self.plan(retries=1, on_retry={"enter": "ok"})
-        child = self.launch()
+        child = self.launch(launch=2)
         self.wait_for(self.reached("opened"))
         self.assertEqual(self.reached("result")()[0]["reason"], "previous_launch_stuck")
-        self.assertEqual(len(self.helpers()), 1)
+        self.assertEqual(len(self.left_over()), 1)
         self.quit_app(child)
 
     def test_a_note_about_another_process_is_ignored(self):
         folder = self.root / "state/council/startup"
         folder.mkdir(parents=True)
-        note = {"boot": launcher.boot_id(), "pid": self.box.pid, "start": launcher.process_start(self.box.pid) + 1}
+        note = {"pid": self.box.pid, "mark": "0" * 32}
         (folder / "launcher.lock").write_text(json.dumps(note))
         self.quit_app(self.opens())
         self.assertIsNone(self.box.poll())
@@ -536,13 +662,13 @@ class HandingOver(Fixture):
         child = self.launch(launch=20)
         self.wait_for(lambda: self.calls("distrobox"))
         child.terminate()
-        self.assertEqual(child.wait(10), 128 + signal.SIGTERM)
-        self.assertEqual(self.helpers(), [])
+        self.assertEqual(child.wait(30), 128 + signal.SIGTERM)
+        self.assertEqual(self.left_over(), [])
 
     def test_ending_the_launcher_later_does_not_end_council(self):
         child = self.opens()
         child.terminate()
-        child.wait(10)
+        child.wait(30)
         time.sleep(0.3)
         self.assertEqual(launcher.app_processes(self.app), self.apps())
 
@@ -567,23 +693,23 @@ class Telling(Fixture):
         self.launch()
         self.wait_for(self.reached("opened"))
         (self.root / "answer").touch()
-        self.assertEqual(first.wait(10), 0)
+        self.assertEqual(first.wait(30), 0)
         self.assertEqual(len(self.apps()), 1)
 
     def test_without_the_dialog_a_desktop_message_is_used(self):
         self.program("bin/kdialog", COMMON.format(python=sys.executable, root=str(self.root), app=self.app)
                      + "called('kdialog')\n")
         self.plan(there=False, dialog="broken")
-        self.assertEqual(self.launch().wait(10), 1)
+        self.assertEqual(self.launch().wait(30), 1)
         (self.root / "installed/council-startup-dialog.py").unlink()
-        self.assertEqual(self.launch().wait(10), 1)
+        self.assertEqual(self.launch().wait(30), 1)
         shown = self.calls("kdialog", "--title", "Council", "--error")
         self.assertEqual(len(shown), 2)
         self.assertIn("doesn't exist", shown[0][-1])
 
     def test_with_nothing_to_show_a_message_it_still_ends_and_says_so(self):
         self.plan(there=False, dialog="broken")
-        self.assertEqual(self.launch().wait(10), 1)
+        self.assertEqual(self.launch().wait(30), 1)
         self.assertIn("container_missing", (self.root / "stderr").read_text())
 
     def test_the_log_is_private_and_holds_no_output_names_or_paths(self):
@@ -613,14 +739,73 @@ class Telling(Fixture):
             (folder / f"startup-20200101T0000{i:02}-1.log").write_text("{}\n")
         (folder / "mine.txt").write_text("not a log")
         log = launcher.Log(str(folder))
-        self.addCleanup(log.file.close)
+        log.flush()
         self.assertEqual(len(self.logs()), launcher.KEEP_LOGS)
         self.assertTrue((folder / "mine.txt").exists())
         for _ in range(4000):
             log("inspect", exit_code=0, timed_out=False, reason="a" * 40)
         log("result", reason=SECRET)
+        log.flush()
         self.assertLess(os.path.getsize(log.path), launcher.MAX_LOG + 1000)
         self.assertEqual(json.loads(Path(log.path).read_text().splitlines()[-1])["reason"], "other")
+
+    def test_a_log_that_is_being_shown_is_never_rotated_away(self):
+        self.plan(there=False, dialog="wait")
+        child = self.launch()
+        self.wait_for(lambda: self.calls("dialog"))
+        shown = Path(self.calls("dialog")[0][2])
+        folder = shown.parent
+        for i in range(15):
+            (folder / f"startup-29990101T0000{i:02}-1.log").write_text("{}\n")
+        launcher.Log(str(folder))
+        self.assertTrue(shown.exists())
+        (self.root / "answer").touch()
+        child.wait(30)
+        for i in range(15, 30):
+            (folder / f"startup-29990101T0000{i:02}-1.log").write_text("{}\n")
+        launcher.Log(str(folder))
+        self.assertFalse(shown.exists())
+
+    @staticmethod
+    def full_pipe():
+        """The writing end of a pipe that takes nothing more, and the end that keeps it open."""
+        out, into = os.pipe()
+        os.set_blocking(into, False)
+        try:
+            while True:
+                os.write(into, b"x" * 4096)
+        except BlockingIOError:
+            os.set_blocking(into, True)
+        return out, into
+
+    def test_a_log_that_blocks_holds_nothing_up(self):
+        old = dict(vars(launcher.T))
+        self.addCleanup(vars(launcher.T).update, old)
+        vars(launcher.T).update(ready=0, launch=0, stable=0, open=0, late=0, stall=0.3, write=0.2)
+        (self.root / "logs").mkdir()
+        log = launcher.Log(str(self.root / "logs"))
+        out, into = self.full_pipe()
+        self.addCleanup(os.close, out)
+        log.file = into
+        attempt = launcher.Attempt("claude", self.app, None, log)
+        attempt.run = lambda: (log("inspect", exit_code=0), time.sleep(2))
+        begin = time.monotonic()
+        with self.assertRaises(launcher.Failed):
+            launcher.supervise(attempt)
+        log("result", result="failed", reason="launcher_stalled")
+        log.flush()
+        self.assertLess(time.monotonic() - begin, 1.5)
+
+    def test_an_error_output_that_blocks_does_not_keep_the_message_away(self):
+        self.program("bin/kdialog", COMMON.format(python=sys.executable, root=str(self.root), app=self.app)
+                     + "called('kdialog')\n")
+        self.plan(there=False, dialog="broken")
+        out, into = self.full_pipe()
+        self.addCleanup(os.close, out)
+        child = self.launch(stderr=into)
+        os.close(into)
+        self.assertEqual(child.wait(30), 1)
+        self.assertEqual(len(self.calls("kdialog", "--title", "Council", "--error")), 1)
 
     def test_without_a_state_folder_set_the_log_goes_below_home(self):
         # HOME isn't this account's folder here. That one must stay untouched.
@@ -630,7 +815,7 @@ class Telling(Fixture):
         before = sorted(theirs.iterdir()) if theirs.exists() else None
         self.plan(there=False)
         for unset in (None, "", "relative/state"):
-            self.assertEqual(self.launch(env={"XDG_STATE_HOME": unset}).wait(10), 1)
+            self.assertEqual(self.launch(env={"XDG_STATE_HOME": unset}).wait(30), 1)
         folder = self.root / ".local/state/council/startup"
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         logs = list(folder.glob("startup-*.log"))
@@ -665,13 +850,6 @@ class Pieces(unittest.TestCase):
                       HICCUP.replace("no such file or directory", "permission denied"),
                       HICCUP.replace("/merged/etc/passwd", "/merged/etc/hosts")):
             self.assertFalse(launcher.storage_hiccup(other), other)
-
-    def test_start_times(self):
-        at = launcher.started_at
-        self.assertEqual(at("2026-12-27T10:00:00.123456789+01:00"), at("2026-12-27T09:00:00Z"))
-        self.assertEqual(at("2026-12-27 09:00:00 +0000 UTC"), at("2026-12-27T09:00:00Z"))
-        for none in ("", None, "0001-01-01T00:00:00Z", "soon"):
-            self.assertIsNone(at(none))
 
     def test_every_reason_is_safe_and_documented(self):
         used = set(re.findall(r'"([a-z]+(?:_[a-z]+)+)"', LAUNCHER.read_text()))

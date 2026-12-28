@@ -18,8 +18,8 @@ council-launcher.py --box NAME --app ABSOLUTE_PATH
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Council opened (the launcher stays until it closes), or was already open or opening |
-| 1 | It didn't open and the user closed the message |
+| 0 | Council answered (the launcher stays until it closes), was already open, or another launcher is opening it |
+| 1 | It didn't open, or runs without answering, and the user closed the message. If it runs, only after it ends |
 | 2 | Wrong arguments |
 
 **Failure window.** The launcher runs its sibling, with the same Python and no shell:
@@ -41,7 +41,8 @@ can't draw.
 `container_unhealthy` `container_state_unknown` `container_exited` `container_start_failed`
 `container_start_timeout` `storage_mount_failure` `dependency_missing`
 `container_init_timeout` `container_user_missing` `app_missing` `app_dependency_missing` `app_check_failed`
-`display_unavailable` `app_exited_early` `launch_failed` `handoff_timeout` `previous_launch_stuck`.
+`display_unavailable` `app_exited_early` `app_not_ready` `launch_failed` `handoff_timeout`
+`handoff_uncertain` `previous_launch_stuck`.
 The window needs a general text for a reason it doesn't know.
 
 ## The handshake
@@ -50,18 +51,23 @@ Council needs no change. A start counts in two steps:
 
 1. **Handed over.** A process of this user runs the app path (`argv[0]`, or the same file) without `mcp` or
    `node` as its first argument, and is still there 2 seconds later. Those two are Council's helpers.
-2. **Opened.** `$XDG_RUNTIME_DIR/council/mcp.sock` was made after this launch and accepts a connection. Council
-   makes it after opening its database and creating its window.
+2. **Opened.** That Council process itself answers on `$XDG_RUNTIME_DIR/council/mcp.sock`: the socket's other end
+   (`SO_PEERCRED`) has to be its pid. Council makes the socket after opening its database and creating its window. The
+   launcher looks in Council's own view of the files (`/proc/PID/root`), as a box can have its own runtime folder.
 
-The lock on `council.db`, which the packaging notes suggest, isn't used: it comes before the window, and another
-program that has the database open looks the same. With the real app of v0.1.69's code on a virtual display the
-lock was there after 0.36 s and the socket after 0.69 s, and the window was fully drawn when the launcher called
-it open. A Retry needs no look at the lock either, because it first looks for Council's process. For the same
-reason an update that restarts Council counts as opened, although the first copy ends within seconds. A box with
-its own init has its own runtime folder, so there only the first step counts.
+Only the second counts as success, for a Council that was already running too. If it isn't seen in time, the
+launcher shows `app_not_ready` and leaves Council alone. Retry then waits for that same Council.
 
-If only the first is seen in time, the launcher says so in a notification and leaves Council alone. Anyone
-who changes `mcp::socket_path` or the `mcp`/`node` arguments in `main.rs` has to change the launcher too.
+The answer shows that Council got through its start and made its window, not that the window is drawn. With the real
+app of v0.1.69's code on a virtual display the window was drawn by then on an idle machine, but on a busy one it was
+still blank and filled within 3 seconds. Only a signal from Council's own page could show more, and there is none.
+
+The lock on `council.db`, which the packaging notes suggest, isn't used: it comes even earlier (0.36 s against
+0.69 s), and another program that has the database open looks the same.
+
+An update that restarts Council counts as opened, although the first copy ends within seconds.
+
+Anyone who changes `mcp::socket_path` or the `mcp`/`node` arguments in `main.rs` has to change the launcher too.
 
 ## What a click does
 
@@ -72,11 +78,12 @@ who changes `mcp::socket_path` or the `mcp`/`node` arguments in `main.rs` has to
    stopping, restarting or being removed. It never stops, removes, creates or unpauses one.
 4. Waits until the box is really ready. Two things have to hold:
    - Distrobox finished its setup. The sign is its closing loop (`sleep 15` under the box's main process), or
-     for a box with its own init, `systemctl is-system-running`. Failing those, a box up for a minute with
-     `/etc/passwd.done` written since its start, or up for ten minutes. The box's log is never read.
-   - As this user, in the box: the user id matches, the app is executable, `ldd` finds its libraries, and the
-     Wayland socket is there (not required when `DISPLAY` is set).
-5. Looks once more that the box is the same running one, then runs `distrobox enter`, which passes on the
+     for a box with its own init, `systemctl is-system-running`. Nothing else counts, however long the box has
+     been up, and its log is never read.
+   - As this user, in the box: the user id matches, the app is executable, `ldd` works and finds its libraries, and
+     the Wayland socket is there (not required when `DISPLAY` is set). A check that can't be made has failed.
+   A box whose health check says `starting` or `unhealthy` is waited for, and never used.
+5. Looks once more that the box is the same running, healthy one, then runs `distrobox enter`, which passes on the
    desktop's environment as before. Then the handshake above.
 
 | Limit | Seconds |
@@ -84,35 +91,46 @@ who changes `mcp::socket_path` or the `mcp`/`node` arguments in `main.rs` has to
 | From the click until the box is ready | 120 |
 | `podman start` / any other Podman question | 45 / 10, never past the limit above |
 | Until Council's process is there / answers | 30 / 45 |
-| The whole start, checked from another thread | about 4 minutes |
+| The whole start, checked from another thread | about 5 minutes |
 
 Waiting between looks grows from 0.25 to 3 seconds. `podman start` runs again only after one failure, up to
 three times in all: "creating temporary passwd file" with `…/overlay/…/merged/etc/passwd: no such file or
-directory`. Every other failure ends the attempt, exit code 125 included. A `podman start` that ran out of time
-isn't repeated either, because it may still work. After that, only the user's Retry or a new click tries again.
+directory`. Every other failure ends the attempt, exit code 125 included. Neither count starts again when the box's
+state changes in between. A `podman start` that ran out of time isn't repeated either, because it may still work.
+After that, only the user's Retry or a new click tries again.
 
-A launch that ran out of time is ended only while no Council process exists. Its process is noted in the lock
-file by pid, start time and boot, so if the launcher is killed, the next one waits for that launch instead of
-starting a second.
+## A launch that doesn't come to an end
+
+Every launch puts a random mark in the environment, which `distrobox enter` passes into the box, and notes it in
+the lock file. So the launcher, its Retry and a later launcher can all tell what still belongs to it.
+
+- While no Council process exists, everything of it on the host is ended, also what outlives its parent.
+- A process that is already in the box on its way to Council isn't ended, as it may become Council at any moment. The
+  reason is then `handoff_uncertain`, and neither Retry nor a new click launches again while it is there. They wait
+  for it, and use the Council it brings.
 
 ## The log
 
 `$XDG_STATE_HOME/council/startup/`, or `$HOME/.local/state/council/startup/` when that isn't set. The account's
 own home folder is used only when `HOME` isn't an existing absolute folder, and
-`$XDG_RUNTIME_DIR/council-startup/` when the chosen one can't be written. Folder 0700, files 0600. One JSON-lines file per launch, 256 KiB at most, the
-newest ten are kept. A line holds the time, elapsed milliseconds, the step, and fixed words and numbers:
-state, health, attempt, exit code, reason. Text that a program printed never gets in, nor do names or paths.
+`$XDG_RUNTIME_DIR/council-startup/` when the chosen one can't be written. Folder 0700, files 0600.
+
+One JSON-lines file per launch, 256 KiB at most. The newest ten are kept, and any whose launcher still runs, as its
+failure window may be showing it. A line holds the time, elapsed milliseconds, the step, and fixed words and
+numbers: state, health, attempt, exit code, reason. Text that a program printed never gets in, nor do names or
+paths. A thread of its own writes it, so a disk that doesn't answer delays neither the start nor the message.
 
 ## What it can't do
 
 - It is tested against stand-ins only. No real Podman box, KDE session or journal was used, and neither the
   overlay error nor the suppressed journal is proven to be the cause of what was seen on the computer.
-- A Distrobox that also waits for its log line when the box **already runs** (proposed upstream in
-  [#2307](https://github.com/89luca89/distrobox/pull/2307)) could wait forever again. The launcher then ends it
-  after 30 seconds and says so, but Retry won't help. Check the installed version before switching the menu entry.
-- When Council runs but never answers, the user gets a notification and the launcher touches nothing.
-- Something started past all limits (a frozen disk, say) can still come up later. A new click finds it, and
-  Council's own database lock keeps two from running on the same data.
+- The closing loop was read in Distrobox 1.7.0's script. A version that ends its setup in another way would be refused
+  with `container_init_timeout` every time, so check the installed one before switching the menu entry.
+- So would a Distrobox that waits for its log line even when the box **already runs** (`handoff_timeout`). Versions
+  1.8.1.2 and 1.8.2.5 don't, according to T584's findings.
+- For a moment, between Podman's own helpers and the box, a launch carries no mark. In a box made with unshared
+  groups it can't be read at all. The launcher looks on for 3 seconds after ending a launch, and Council's own
+  database lock keeps two from running on the same data.
 - A launcher frozen in the system itself keeps the lock, so further clicks only say that Council is opening.
 - The failure window has no time limit. If it hangs without showing, only the log tells.
 
