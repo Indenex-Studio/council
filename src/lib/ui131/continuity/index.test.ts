@@ -482,6 +482,54 @@ describe("a reply with a known message ID", () => {
   });
 });
 
+describe("scrolling between a swap of rows and its layout", () => {
+  const say = (message_id: string | undefined) => emit("thread-event", { kind: "delta", thread_id: "c", project_id: "A", generation: 1, message_id, text: "x" });
+  const reply = (id: string): Row => ({ id, seat: "c", h: 1500 });
+  const live: Row = { live: "c", h: 1500 };
+  let stop: () => void;
+  beforeEach(() => { stop = observeThreads(() => {}); });
+  afterEach(() => stop());
+
+  const batches: [string, string | undefined, string, Row[]][] = [
+    ["a late first reply and the second", "second", "second", [reply("first"), reply("second")]],
+    ["the second as the third starts in its row", "second", "second", [reply("second"), live]],
+    ["one whose ID wasn't known, as the next starts", undefined, "unnamed", [reply("unnamed")]],
+  ];
+  const rowsWith = (after: Row[]) => [...range(0, 3), ...after, ...range(3, 6)];
+  // 760px into the reply, then the stream and the rows change without a layout.
+  async function swapped(id: string | undefined, after: Row[]) {
+    say(id);
+    const { pane } = open(A, [...range(0, 3), live]);
+    await layout();
+    pane.scrollTo(1000);
+    await layout();
+    expect(pane.el.querySelector(".live")!.getBoundingClientRect().top).toBe(-760);
+    say("third");
+    pane.render(rowsWith(after));
+    return pane;
+  }
+
+  const moves: [string, number, boolean][] = [["idle", 0, false], ["wheel", -48, true], ["scroll up", -48, false], ["scroll down", 48, false]];
+  it.each(moves.flatMap(m => batches.map(b => [...m, ...b] as const)))("%s by %i moves only that far (wheel: %s) with %s", async (_, by, wheel, _batch, id, final, after) => {
+    const pane = await swapped(id, after);
+    if (wheel) pane.el.dispatchEvent(new WheelEvent("wheel", { deltaY: by }));
+    if (by) pane.scrollTo(pane.el.scrollTop + by);
+    for (let i = 0; i < 2; i++) {
+      await layout();
+      expect(pane.top(final)).toBe(-760 - by);
+    }
+  });
+
+  it("saves the right place when the reader leaves before the layout", async () => {
+    const after = [reply("second"), live];
+    const pane = await swapped("second", after);
+    pane.scrollTo(pane.el.scrollTop - 48);
+    const back = open(A, rowsWith(after));
+    await layout();
+    expect(back.pane.top("second")).toBe(-712);
+  });
+});
+
 describe("rows removed under the reader", () => {
   it("keeps the next message where it was as the page moves on", async () => {
     const first = open(A, range(0, 40));

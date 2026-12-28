@@ -67,7 +67,6 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
 
   function remember() {
     find();
-    anchorMessage = anchor && writing(anchor);
     onScreen = [];
     let el: Element | null | undefined = anchor;
     while (el && el.parentElement !== s) el = el.parentElement;
@@ -82,10 +81,13 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
     // A scroll event can arrive after the DOM swap but before layout. Hit-test
     // the old live rows at the new scroll position, before resolving their IDs.
     if (liveSeats.size) {
-      for (const { row, start, bottom } of liveSeats.values()) {
+      for (const { row, start, bottom, message } of liveSeats.values()) {
         if (start <= s.scrollTop + 12.5 && bottom > s.scrollTop + 6) {
           anchor = row;
           offset = start - s.scrollTop;
+          // The reply that was laid out here, also when its ID isn't known. The stream can
+          // already be at the seat's next one.
+          anchorMessage = message;
           return;
         }
       }
@@ -111,6 +113,7 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
       }) ?? anchor;
     }
     if (anchor) offset = top(anchor);
+    anchorMessage = anchor && writing(anchor);
   }
 
   // Tool runs, notes and unfinished replies have no lasting ID. Save such a place by the
@@ -125,7 +128,9 @@ export function follow(s: HTMLElement, mine: string, focus: string | null,
     let live: HTMLElement | undefined;
     for (let el: Element | null = anchor; el; el = el.previousElementSibling) {
       const row = message(el);
-      if (row) return { id: row.dataset.item!, offset: top(row), live: live && { seat: live.dataset.seat!, offset: top(live), message: writing(live) } };
+      // For the row being read, what was laid out counts, as in `find`.
+      if (row) return { id: row.dataset.item!, offset: top(row), live: live && { seat: live.dataset.seat!,
+        ...(live === anchor ? { offset, message: anchorMessage } : { offset: top(live), message: writing(live) }) } };
       if (!live && el instanceof HTMLElement && el.matches(".live[data-seat]")) live = el;
     }
     return next && { id: next.dataset.item!, offset: top(next) };
