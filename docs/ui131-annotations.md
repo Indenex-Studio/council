@@ -23,8 +23,11 @@ const box = toView(note.shape, video.getBoundingClientRect(), target);          
   and have no border or padding. `clamp` finishes a drag that ends outside; `rectBetween` makes its rectangle.
 - **Media.** `mediaState(target, visuals, { commit, size, loadFailed })` says `current`, `stale`, `unavailable` or
   `unknown`. Council records no link between an image and the one that replaces it, so a newer visual in the same
-  thread doesn't make the older one stale. `listDrafts(projectId)` also finds drafts whose media is gone, and
-  `openDraft(summary.target)` opens them.
+  thread doesn't make the older one stale.
+- **Finding drafts.** `listDrafts(projectId)` lists everything that takes up room, also when the media is gone, and
+  `openDraft(summary.target)` opens it. Show drafts with `notes: 0` too: their notes were deleted, but `undo` can
+  still bring them back when `canUndo` is set, and `discard` frees the room. `unreadable` holds the keys of damaged
+  drafts; `discardUnreadable(projectId, key)` deletes one for good, so ask first.
 - **Editing.** `add`, `update`, `remove`, `undo`. While someone types, pass `merge` so one undo takes the typing
   back. `discard` deletes the whole draft for good: ask first.
 
@@ -35,10 +38,12 @@ edit stays in memory and the view says so:
 
 | `problem` | Meaning | Offer |
 |---|---|---|
-| `unavailable` | Storage can't be reached | `retry()` |
+| `unavailable` | Storage can't be reached. Saved notes may be missing from view | `retry()` reads them, or saves what is only in memory |
 | `full` | No room for the notes | Delete other drafts, then `retry()` |
 | `conflict` | Another window changed this draft | `resolve("mine")` or `resolve("stored")` |
 | `unreadable` | The saved draft is damaged or from a newer Council. It isn't touched | `resolve("mine")` replaces it |
+
+`retry()` returns true only when nothing is wrong any more.
 
 Say that notes aren't saved whenever `saved` is false: closing the window then loses them. Stay subscribed while a
 draft is on screen. `stale` in the view means the media no longer has the properties the notes were made on, so

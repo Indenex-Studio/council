@@ -305,7 +305,7 @@ it("leaves damaged, foreign and newer records alone until the user decides", asy
     await restart();
     const draft = a.openDraft(target());
     expect(draft.view, raw).toMatchObject({ notes: [], problem: "unreadable" });
-    expect(a.listDrafts("p1")).toMatchObject({ drafts: [], unreadable: 1 });
+    expect(a.listDrafts("p1")).toMatchObject({ drafts: [], unreadable: [key] });
     draft.add({ time: 3, shape: pin(), text: "new" });
     expect(draft.view).toMatchObject({ saved: false, problem: "unreadable" });
     expect(localStorage.getItem(key)).toBe(raw);
@@ -365,4 +365,138 @@ it("deletes a project's notes with the project, for good, and nothing on unpairi
   for (const d of [gone, empty]) expect(code(() => d.add({ time: 1, shape: pin() }))).toBe("removed");
   expect(code(() => a.openDraft(t))).toBe("removed");
   expect(keys()).toEqual([`council.annotations:p10/v1/${A}`]);
+});
+
+// ---- Review findings on 93da69bf
+
+it("rejects an undo history that would move a note to another frame, overfill the draft or not fit the notes", async () => {
+  const draft = a.openDraft(target());
+  for (let i = 0; i < a.LIMITS.notes; i++) draft.add({ time: i, shape: pin(), text: `n${i}` });
+  const key = keys()[0];
+  const good = JSON.parse(localStorage.getItem(key)!);
+  const first = good.notes[0];
+  const histories = {
+    "another frame": [{ id: first.id, index: 0, note: { ...first, time: 99 } }],
+    "a 201st note": [{ id: "extra", index: 0, note: { ...first, id: "extra" } }],
+    "an unknown note": [{ id: "nobody", index: 0, note: null }],
+    "another place": [{ id: first.id, index: 5, note: { ...first, text: "x" } }],
+    // Only the second undo goes wrong.
+    "an older bad step": [{ id: first.id, index: 0, note: { ...first, time: 99 } }, { id: first.id, index: 0, note: { ...first, text: "x" } }],
+  };
+  for (const [name, undo] of Object.entries(histories)) {
+    const raw = JSON.stringify({ ...good, undo });
+    localStorage.setItem(key, raw);
+    await restart();
+    const opened = a.openDraft(target());
+    expect(opened.view, name).toMatchObject({ problem: "unreadable", canUndo: false });
+    expect(opened.undo(), name).toBe(false);
+    expect(localStorage.getItem(key), name).toBe(raw);
+  }
+});
+
+it("can read back every state real editing leaves, at the note limit too", async () => {
+  let draft = a.openDraft(target());
+  for (let i = 0; i < a.LIMITS.notes; i++) draft.add({ time: i, shape: pin(), text: `n${i}` });
+  const start = draft.view.notes;
+  draft.remove(start[3].id);
+  draft.update(start[4].id, { text: "moved" });
+  draft.update(start[4].id, { shape: pin(0, 1) }, true);
+  draft.remove(start[199].id);
+  draft.add({ time: 7, shape: pin() });
+  draft.undo();
+  draft.add({ time: 8, shape: pin() });
+  for (let undone = 0; undone < 5; undone++) {
+    await restart();
+    draft = a.openDraft(target());
+    expect(draft.view.problem).toBeNull();
+    if (undone < 4) expect(draft.undo()).toBe(true);
+  }
+  expect(draft.view.notes).toEqual(start);
+});
+
+it("sees that reopened media changed even when storage can't be read or the record is damaged", () => {
+  const other = () => a.bindVisual("p1", visual(), { width: 800, height: 600 }, A);
+  const draft = a.openDraft(target());
+  draft.add({ time: 1, shape: pin(), text: "old" });
+  const key = keys()[0];
+  const raw = localStorage.getItem(key)!;
+  const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("denied"); });
+  expect(a.openDraft(other()).view).toMatchObject({ stale: true, saved: true, problem: "unavailable", target: SIZE });
+  expect(code(() => draft.add({ time: 1, shape: pin() }))).toBe("stale");
+  expect(a.openDraft(target()).view.stale).toBe(false);
+  // A draft nothing was read into or written to has no old media to differ from.
+  a.openDraft(target({ id: "v2" }));
+  expect(a.openDraft(a.bindVisual("p1", visual({ id: "v2" }), { width: 8, height: 6 }, A)).view).toMatchObject({ stale: false, target: { width: 8 } });
+  get.mockRestore();
+  localStorage.setItem(key, "{");
+  expect(a.openDraft(other()).view).toMatchObject({ stale: true, problem: "unreadable" });
+  localStorage.setItem(key, raw);
+  expect(draft.retry()).toBe(true);
+  expect(draft.view).toMatchObject({ stale: true, problem: null });
+});
+
+it("retry reads the saved notes after a failed first read, and says whether that worked", async () => {
+  a.openDraft(target()).add({ time: 1, shape: pin(), text: "stored" });
+  await restart();
+  const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("denied"); });
+  const draft = a.openDraft(target());
+  const seen: number[] = [];
+  draft.subscribe(v => seen.push(v.notes.length));
+  expect(draft.retry()).toBe(false);
+  expect(draft.view.problem).toBe("unavailable");
+  get.mockRestore();
+  expect(draft.retry()).toBe(true);
+  expect(draft.view).toMatchObject({ saved: true, problem: null, notes: [{ text: "stored" }] });
+  expect(seen).toEqual([0, 0, 1]);
+
+  localStorage.setItem(keys()[0], "{");
+  await restart();
+  expect(a.openDraft(target()).retry()).toBe(false);
+});
+
+it("lists deletions that aren't saved and drafts that only hold undo steps", async () => {
+  let draft = a.openDraft(target());
+  const id = draft.add({ time: 1, shape: pin(), text: "x".repeat(4000) });
+  const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("denied"); });
+  draft.remove(id);
+  expect(a.listDrafts("p1")).toMatchObject({ available: false, drafts: [{ notes: 0, canUndo: true, saved: false }] });
+  get.mockRestore();
+  // Storage still has the note; the list shows the newer deletion, not nothing and not the old note.
+  expect(a.listDrafts("p1").drafts).toMatchObject([{ notes: 0, saved: false }]);
+  expect(draft.retry()).toBe(true);
+
+  await restart();
+  const [found] = a.listDrafts("p1").drafts;
+  expect(found).toMatchObject({ notes: 0, canUndo: true, saved: true });
+  expect(found.updated_at).toBeGreaterThan(0);
+  draft = a.openDraft(found.target);
+  draft.undo();
+  expect(draft.view.notes).toHaveLength(1);
+  draft.remove(id);
+  draft.discard();
+  expect(keys()).toEqual([]);
+  expect(a.listDrafts("p1").drafts).toEqual([]);
+});
+
+it("stores nothing for a draft with neither notes nor undo steps", () => {
+  const draft = a.openDraft(target());
+  draft.add({ time: 1, shape: pin() });
+  draft.undo();
+  expect(keys()).toEqual([]);
+  expect(draft.view).toMatchObject({ saved: true, problem: null });
+  draft.add({ time: 1, shape: pin() });
+  expect(draft.view.saved).toBe(true);
+  expect(keys()).toHaveLength(1);
+});
+
+it("deletes a damaged draft on request, only in its own project and only while it is damaged", () => {
+  const key = `council.annotations:p1/gone/${A}`;
+  localStorage.setItem(key, "{");
+  a.openDraft(target()).add({ time: 1, shape: pin() });
+  const good = keys().find(k => k !== key)!;
+  expect(a.listDrafts("p1").unreadable).toEqual([key]);
+  expect(code(() => a.discardUnreadable("p2", key))).toBe("project");
+  expect(code(() => a.discardUnreadable("p1", good))).toBe("conflict");
+  a.discardUnreadable("p1", key);
+  expect(keys()).toEqual([good]);
 });

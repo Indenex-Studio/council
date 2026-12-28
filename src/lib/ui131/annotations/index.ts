@@ -184,6 +184,17 @@ const PREFIX = "council.annotations:";
 const projectPrefix = (id: string) => `${PREFIX}${id}/`;
 const keyOf = (t: MediaTarget) => `${projectPrefix(t.project_id)}${t.visual_id}/${t.commit ?? ""}`;
 
+/** The notes before `step`, or null when the step can't have led to these notes. */
+function before(notes: readonly Readonly<Note>[], step: UndoStep): Readonly<Note>[] | null {
+  const { id, index, note } = step;
+  const at = notes.findIndex(n => n.id === id);
+  if (at < 0) return note && index <= notes.length && notes.length < LIMITS.notes ? [...notes.slice(0, index), note, ...notes.slice(index)] : null;
+  if (at !== index) return null;
+  if (!note) return notes.filter(n => n.id !== id);
+  // An edit never moves a note to another frame.
+  return note.time === notes[at].time && note.created_at === notes[at].created_at ? notes.map(n => n.id === id ? note : n) : null;
+}
+
 /** Null when the entry isn't a whole, valid draft for exactly this key. */
 function parse(raw: string, key: string): Stored | null {
   try {
@@ -198,6 +209,9 @@ function parse(raw: string, key: string): Stored | null {
       if (!isId(id) || !Number.isInteger(index) || index < 0 || (note && note.id !== id)) refuse("invalid", "Damaged undo step");
       return { id, index, note: note && validNote(note, target.mime) };
     });
+    // Walk the whole history back: every undo must lead to a draft that is valid too.
+    let past: Readonly<Note>[] | null = notes;
+    for (const step of [...undo].reverse()) if (!(past = before(past, step))) return null;
     return { target, notes, undo };
   } catch {
     return null;
@@ -246,6 +260,8 @@ class AnnotationDraft {
     this.load();
   }
 
+  get summary(): DraftSummary { return summarize(this.target, this.notes, this.undoSteps, !this.dirty); }
+
   get view(): DraftView {
     return {
       target: this.target, notes: this.notes, canUndo: this.undoSteps.length > 0,
@@ -254,7 +270,7 @@ class AnnotationDraft {
   }
 
   /** Nothing would be lost by forgetting this object. */
-  get idle() { return !this.dirty && !this.listeners.size && !this.notes.length; }
+  get idle() { return !this.dirty && !this.listeners.size && !this.notes.length && !this.undoSteps.length; }
 
   subscribe(run: (view: DraftView) => void) {
     // A wrapper, so subscribing the same function twice gives two subscriptions.
@@ -275,27 +291,30 @@ class AnnotationDraft {
       raw = localStorage.getItem(this.key);
     } catch {
       this.problem = "unavailable";
+      this.compare();
       return;
     }
     const stored = raw === null ? { target: this.asked, notes: [], undo: [] } : parse(raw, this.key);
     this.problem = stored ? null : "unreadable";
-    if (!stored) return;
+    if (!stored) return this.compare();
     this.base = raw;
     this.dirty = false;
     this.target = stored.target;
     this.notes = stored.notes;
     this.undoSteps = stored.undo;
-    this.stale = this.differs(stored.target);
+    this.compare();
   }
 
-  private differs(t: MediaTarget) {
-    return (Object.keys(this.asked) as (keyof MediaTarget)[]).some(k => this.asked[k] !== t[k]);
+  private compare() {
+    // Nothing loaded and nothing written yet: there are no notes that belong to earlier properties.
+    if (!this.dirty && this.base === null) this.target = this.asked;
+    this.stale = (Object.keys(this.asked) as (keyof MediaTarget)[]).some(k => this.asked[k] !== this.target[k]);
   }
 
   /** Called when the draft is opened again: pick up another window's changes unless ours aren't saved yet. */
   reopen(asked: Readonly<MediaTarget>) {
     this.asked = asked;
-    if (this.dirty) this.stale = this.differs(this.target);
+    if (this.dirty) this.compare();
     else this.load();
     this.notify();
   }
@@ -306,9 +325,11 @@ class AnnotationDraft {
       const now = localStorage.getItem(this.key);
       if (now !== this.base) this.problem = now === null || parse(now, this.key) ? "conflict" : "unreadable";
       else {
-        const raw = write(this.key, { target: this.target, notes: this.notes, undo: this.undoSteps });
-        this.problem = raw === null ? "full" : null;
-        if (raw !== null) {
+        const empty = !this.notes.length && !this.undoSteps.length;
+        if (empty) localStorage.removeItem(this.key);
+        const raw = empty ? null : write(this.key, { target: this.target, notes: this.notes, undo: this.undoSteps });
+        this.problem = empty || raw !== null ? null : "full";
+        if (!this.problem) {
           this.base = raw;
           this.dirty = false;
         }
@@ -355,10 +376,10 @@ class AnnotationDraft {
   update(id: string, patch: { shape?: Shape; text?: string }, merge = false) {
     this.alive();
     const index = this.indexOf(id);
-    const before = this.notes[index];
-    const next = validNote({ ...before, shape: patch.shape ?? before.shape, text: patch.text ?? before.text, updated_at: Date.now() }, this.target.mime);
-    if (next.text === before.text && JSON.stringify(next.shape) === JSON.stringify(before.shape)) return;
-    this.change(this.notes.map(n => n === before ? next : n), merge && this.undoSteps.at(-1)?.id === id ? undefined : { id, index, note: before });
+    const old = this.notes[index];
+    const next = validNote({ ...old, shape: patch.shape ?? old.shape, text: patch.text ?? old.text, updated_at: Date.now() }, this.target.mime);
+    if (next.text === old.text && JSON.stringify(next.shape) === JSON.stringify(old.shape)) return;
+    this.change(this.notes.map(n => n === old ? next : n), merge && this.undoSteps.at(-1)?.id === id ? undefined : { id, index, note: old });
   }
 
   /** Delete one note. Undo brings it back. */
@@ -372,18 +393,22 @@ class AnnotationDraft {
     this.alive();
     const step = this.undoSteps.at(-1);
     if (!step) return false;
-    const notes = this.notes.filter(n => n.id !== step.id);
-    if (step.note) notes.splice(step.index, 0, step.note);
+    const notes = before(this.notes, step);
+    if (!notes) return false;
     this.undoSteps = this.undoSteps.slice(0, -1);
     this.change(notes);
     return true;
   }
 
-  /** Try again to save edits that exist only in memory. */
-  retry() {
+  /** Try again to save what is only in memory, or to read what couldn't be read. True when nothing is wrong any more. */
+  retry(): boolean {
     this.alive();
     if (this.dirty) this.save();
-    return !this.dirty;
+    else if (this.problem) {
+      this.load();
+      this.notify();
+    }
+    return !this.dirty && !this.problem;
   }
 
   /** The user's answer to a conflict or an unreadable draft: replace what is stored, or take it and drop mine. */
@@ -452,33 +477,59 @@ export function openDraft(target: MediaTarget): AnnotationDraft {
   return draft;
 }
 
-export interface DraftSummary { target: Readonly<MediaTarget>; notes: number; updated_at: number; saved: boolean }
+export interface DraftSummary {
+  target: Readonly<MediaTarget>;
+  /** Can be 0: the notes were deleted, but the deletion isn't saved yet or can still be undone. */
+  notes: number;
+  canUndo: boolean;
+  /** The last change to any note in it, deleted ones included. 0 when there is none. */
+  updated_at: number;
+  saved: boolean;
+}
 
-/** One project's drafts with notes, newest first, including those whose media is gone. */
-export function listDrafts(projectId: Project["id"]): { drafts: DraftSummary[]; unreadable: number; available: boolean } {
+function summarize(target: Readonly<MediaTarget>, notes: readonly Readonly<Note>[], undo: readonly UndoStep[], saved: boolean): DraftSummary {
+  const times = [...notes, ...undo.flatMap(s => s.note ?? [])].map(n => n.updated_at);
+  return { target, notes: notes.length, canUndo: undo.length > 0, updated_at: Math.max(0, ...times), saved };
+}
+
+/**
+ * Everything one project has stored or not saved yet, newest first, including drafts whose media is gone.
+ * `unreadable` holds the storage keys of damaged drafts, for discardUnreadable.
+ */
+export function listDrafts(projectId: Project["id"]): { drafts: DraftSummary[]; unreadable: string[]; available: boolean } {
   const found = new Map<string, DraftSummary>();
-  const put = (key: string, target: Readonly<MediaTarget>, notes: readonly Readonly<Note>[], saved: boolean) => {
-    if (notes.length) found.set(key, { target, notes: notes.length, updated_at: Math.max(...notes.map(n => n.updated_at)), saved });
-    else found.delete(key);
-  };
-  let unreadable = 0;
+  const unreadable: string[] = [];
   let available = true;
   try {
     for (const key of draftKeys(projectPrefix(projectId))) {
       const raw = localStorage.getItem(key);
       const stored = raw === null ? null : parse(raw, key);
-      if (stored) put(key, stored.target, stored.notes, true);
-      else if (raw !== null) unreadable++;
+      if (stored) found.set(key, summarize(stored.target, stored.notes, stored.undo, true));
+      else if (raw !== null) unreadable.push(key);
     }
   } catch {
     available = false;
   }
   // Edits that aren't saved are newer than what storage says.
   for (const [key, draft] of drafts) {
-    const { target, notes, saved } = draft.view;
-    if (target.project_id === projectId && !saved) put(key, target, notes, false);
+    const summary = draft.summary;
+    if (summary.target.project_id === projectId && !summary.saved) found.set(key, summary);
   }
   return { drafts: [...found.values()].sort((a, b) => b.updated_at - a.updated_at), unreadable, available };
+}
+
+/** Delete one damaged draft for good, also when its media is gone. Ask first. */
+export function discardUnreadable(projectId: Project["id"], key: string) {
+  if (!key.startsWith(projectPrefix(projectId))) refuse("project", "These notes belong to another project.");
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === null) return;
+    if (parse(raw, key)) refuse("conflict", "These notes can be read again. Open them instead.");
+    localStorage.removeItem(key);
+  } catch (e) {
+    if (e instanceof AnnotationError) throw e;
+    refuse("unavailable", "The saved notes can't be reached right now.");
+  }
 }
 
 // Only deleting the project deletes its notes. A null removal means this browser was unpaired: what the
