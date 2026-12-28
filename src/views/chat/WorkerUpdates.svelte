@@ -10,6 +10,14 @@
   } = $props();
   let list = $state<HTMLOListElement>();
 
+  // Handle Escape before the shell's window shortcut to leave Focus.
+  function closeOnEscape(e: KeyboardEvent) {
+    if (e.key !== "Escape" || !open || e.defaultPrevented || e.isComposing) return;
+    e.preventDefault();
+    open = false;
+    (e.currentTarget as HTMLDetailsElement).querySelector("summary")?.focus();
+  }
+
   // Chat follow can move the summary as this list opens. Reflow can also
   // move a focused link out of the list when the shell changes width.
   function keepFocusVisible(node: HTMLOListElement) {
@@ -41,7 +49,7 @@
   });
 </script>
 
-<details class="worker-updates" data-item={"updates:" + updates[0].item.id} bind:open>
+<details class="worker-updates" data-item={"updates:" + updates[0].item.id} bind:open onkeydowncapture={closeOnEscape}>
   <summary><ChatIcon name="down" size={16} /><span>Worker updates ({updates.length})</span></summary>
   {#if open}
     <!-- Make the scrollable history reachable even when no thread link resolves. -->

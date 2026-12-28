@@ -384,7 +384,9 @@ it("keeps a large batch with its coordinator and preserves keyboard access on na
     expect(groups()[0]).toBe(batch);
     expect(button("Approve")?.disabled).toBe(false);
   }
-  link.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  link.dispatchEvent(escape);
+  expect(escape.defaultPrevented).toBe(true);
   await settle();
   expect(document.activeElement).toBe(summary);
   expect(batch.open).toBe(false);

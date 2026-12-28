@@ -90,7 +90,18 @@
     }
     const el = scroller?.querySelector<HTMLElement>(`[data-item="${CSS.escape(id)}"]`);
     if (!el) return;
-    el.scrollIntoView({ block: "center", behavior: batch ? "instant" : "smooth" });
+    if (batch && el.parentElement) {
+      // A notice can be taller than the disclosure on a phone. Expose the
+      // timestamp and link, then bring the list into the chat viewport.
+      const list = el.parentElement;
+      if (scroller && scroller.clientHeight < list.clientHeight) {
+        closeIndex();
+        await tick();
+        if (!timeline.active || !el.isConnected) return;
+      }
+      el.scrollIntoView({ block: el.offsetHeight > list.clientHeight ? "start" : "center", behavior: "instant" });
+      list.scrollIntoView({ block: "center", behavior: "instant" });
+    } else el.scrollIntoView({ block: "center", behavior: "smooth" });
     el.classList.add("flash");
     setTimeout(() => el.classList.remove("flash"), 2200);
   }
@@ -119,11 +130,7 @@
       e.preventDefault();
       openIndex();
     } else if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
-      const details = e.target instanceof Element && e.target.closest<HTMLDetailsElement>("details.worker-updates[open]");
-      if (details) {
-        details.open = false;
-        details.querySelector("summary")?.focus();
-      } else if (menuOpen || picking) {
+      if (menuOpen || picking) {
         menuOpen = picking = false;
         moreButton.focus();
       } else if (showIndex) closeIndex();
@@ -775,6 +782,7 @@
     .composer { padding-block: 2px; }
   }
   @container project-chat (max-height: 480px) {
+    .scroll { scroll-padding-block: 6px; }
     .scroll :global(.slot) { position: relative; bottom: auto; }
   }
 </style>
