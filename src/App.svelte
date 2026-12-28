@@ -3,7 +3,6 @@
   import { app, applyCurrentAppearance } from "./lib/state.svelte";
   import type { View } from "./lib/state.svelte";
   import WorkspaceHeader from "./lib/WorkspaceHeader.svelte";
-  import ProjectLinks from "./lib/ProjectLinks.svelte";
   import Sidebar from "./lib/Sidebar.svelte";
   import RightPane from "./lib/RightPane.svelte";
   import QuickSwitcher from "./lib/QuickSwitcher.svelte";
@@ -29,6 +28,8 @@
   import ProjectGroup from "./views/ProjectGroup.svelte";
   import Visuals from "./views/Visuals.svelte";
   import Knowledge from "./views/Knowledge.svelte";
+  import ReviewDashboard from "./views/ReviewDashboard.svelte";
+  import WorkspaceTimeline from "./views/WorkspaceTimeline.svelte";
   import ParkingLot from "./views/ParkingLot.svelte";
   import IndexView from "./views/IndexView.svelte";
   import { isRemote, remoteState } from "./lib/api.svelte";
@@ -233,8 +234,9 @@
           {:else if app.view.section === "files"}<Files project={currentProject} />
           {:else if app.view.section === "artifacts"}<Artifacts projectId={currentProject.id} />
           {:else if app.view.section === "map"}<Workspace projectId={currentProject.id} initial="Map" />
-          {:else if app.view.section === "timeline" || app.view.section === "inbox" || app.view.section === "review"}
-            <ProjectLinks project={currentProject} section={app.view.section} />
+          {:else if app.view.section === "review"}<ReviewDashboard project={currentProject} />
+          {:else if app.view.section === "timeline"}<WorkspaceTimeline project={currentProject} />
+          {:else if app.view.section === "inbox"}<WorkspaceTimeline project={currentProject} tab="inbox" />
           {:else}<ProjectChat project={currentProject} />{/if}
         {/key}
       {/if}

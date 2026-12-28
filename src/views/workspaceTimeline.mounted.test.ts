@@ -6,7 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { Decision, Project, WorkerRow } from "../lib/api.svelte";
 import { projects } from "../lib/projects.svelte";
 import { app } from "../lib/state.svelte";
-import ProjectLinks from "../lib/ProjectLinks.svelte";
+import WorkspaceTimeline from "./WorkspaceTimeline.svelte";
 
 const listeners = vi.hoisted(() => {
   Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
@@ -50,7 +50,7 @@ let mounted: ReturnType<typeof mount>;
 let answers: Record<string, (args: { projectId: string; id: string }) => unknown>;
 const start = async (section: "timeline" | "inbox" = "timeline") => {
   props.set({ project: { id: "p", name: "Print" } as Project, section });
-  mounted = mount(ProjectLinks, { target, props: { get project() { return current.current.project; }, get section() { return current.current.section; } } });
+  mounted = mount(WorkspaceTimeline, { target, props: { get project() { return current.current.project; }, get tab() { return current.current.section === "inbox" ? "inbox" as const : "activity" as const; } } });
   await settle();
 };
 

@@ -10,20 +10,12 @@ At 950 CSS pixels and below, the two side panes collapse.
 
 - Command and Focus use the same mounted Ask, project, group or thread view. Escape leaves
   Focus after every open layer has closed. A layer registers with openLayer in src/lib/layers.ts;
-  a component that handles Escape itself calls preventDefault, which App respects. The shell remembers the last conversation for
-  the current project and checks thread and group membership before returning to it.
-  T624 can replace that lookup with lastIn and viewOf once its visit tracking is wired.
-  Keep existing chat draft stores and scroll management in charge.
-- T618 owns the chat body. The width and wrap rules in App.svelte for the legacy unnamed
-  chat scroller do not target the new Conversation region.
-- Studio opens visuals. Operations opens orchestration. Parking lot opens parking.
-  Map shows worker and reviewer relationships from the project store. Inbox lists open
-  decisions and waiting threads. These links open the existing sources for any action.
-- T620 and T621 can supply src/views/ReviewDashboard.svelte and
-  src/views/WorkspaceTimeline.svelte, each accepting a project prop of type Project.
-  ProjectLinks discovers these at build time. Until then Review opens the project's
-  reviewer threads and Timeline orders threads by their latest update. Neither list
-  assesses revisions, authorizes changes or runs jobs.
+  a component that handles Escape itself calls preventDefault, which App respects. Returning to
+  Command opens the project's last conversation (src/lib/ui131/continuity) at the place it was left.
+- Studio opens visuals, Operations the worker workspace, and Map the same workspace on its map.
+  Review opens src/views/ReviewDashboard.svelte. Timeline and Inbox are the two tabs of
+  src/views/WorkspaceTimeline.svelte, over the shared data in src/lib/ui131/data.
+  None of them answers a decision, authorizes a change or starts a job; they link to where that is done.
 - Appearance, palette and Aa open the Appearance tab in Settings. Preserve T617's
   applyCurrentAppearance effect.
   WorkspaceHeader consumes --nav-bar, --nav-tab, --nav-active and --nav-active-text.
