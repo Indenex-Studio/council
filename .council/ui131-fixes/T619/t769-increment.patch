@@ -1,0 +1,263 @@
+diff --git a/src/lib/api.svelte.ts b/src/lib/api.svelte.ts
+index 18962f6bd0fd388bd504b073a154457ce50799fa..f50e77f612c34a2eff8e0f1ca633323660bbfdf6 100644
+--- a/src/lib/api.svelte.ts
++++ b/src/lib/api.svelte.ts
+@@ -14,14 +14,21 @@ export const remoteState = $state({ unpaired: false, offline: false });
+ 
+ const DESKTOP_ONLY = "That only works in Council on your computer.";
+ 
++// Requests can fail long after a later one got through. Only news from the
++// latest one may say that Council is out of reach.
++let sent = 0;
++let reached = 0;
++
+ async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
++  const request = ++sent;
+   let r: Response;
+   try {
+     r = await fetch(`/api/invoke/${cmd}`, { method: "POST", headers: { "content-type": "application/json", "x-council": "1" }, body: JSON.stringify(args ?? {}) });
+   } catch {
+-    remoteState.offline = true;
++    if (request > reached) remoteState.offline = true;
+     throw "Can't reach Council. Is your computer on, and is Tailscale connected?";
+   }
++  reached = Math.max(reached, request);
+   remoteState.offline = false;
+   if (r.status === 401) {
+     remoteState.unpaired = true;
+@@ -61,6 +68,7 @@ function ensureSource() {
+     }
+   };
+   source.onopen = () => {
++    reached = sent;
+     remoteState.offline = false;
+     // Back after a while away (phone asleep): reload rather than show stale state.
+     if (lostAt && Date.now() - lostAt > 20_000) location.reload();
+@@ -69,7 +77,10 @@ function ensureSource() {
+   };
+   source.addEventListener("resync", () => location.reload());
+   source.onerror = () => {
+-    if (!lostAt) lostAt = Date.now();
++    if (!lostAt) {
++      lostAt = Date.now();
++      listeners.get("remote-lost")?.forEach(cb => cb(null));
++    }
+     remoteState.offline = true;
+     // A 401 closes the stream for good: check whether we're still paired, then retry.
+     if (source?.readyState === EventSource.CLOSED) {
+diff --git a/src/lib/projects.svelte.ts b/src/lib/projects.svelte.ts
+index 204fe3fa18c464e26bb624767f4f4fcd0d258182..a0c9368a27be9bf3aea5f4f87f00d011235688ac 100644
+--- a/src/lib/projects.svelte.ts
++++ b/src/lib/projects.svelte.ts
+@@ -91,10 +91,10 @@ class ProjectStore {
+     if (this.started) return;
+     this.started = true;
+     observeThreads((e, prior) => this.onEvent(e, prior));
++    await onEvent("remote-lost", () => this.workersGap(true));
+     await onEvent("remote-reconnected", () => {
+       // Events were missed. Nothing else asks for the workers again.
+-      this.gapAfter = this.workerRequest;
+-      this.workersStale = true;
++      this.workersGap(false);
+       this.confirmWorkers().catch(() => {});
+       // Bind the gap to the visit and the message visible at reconnect.
+       // A later delta may already belong to a different reply.
+@@ -149,12 +149,20 @@ class ProjectStore {
+   private workersApplied = 0;
+   async loadWorkers() {
+     const request = ++this.workerRequest;
+-    const workers = await api.workersList();
++    let workers: WorkerRow[];
++    try {
++      workers = await api.workersList();
++    } catch (e) {
++      // A newer list is already shown, or the reconnect asks for one.
++      if (request < this.workersApplied || request <= this.gapAfter) return;
++      throw e;
++    }
+     // Apply in order even when sustained activity outpaces the transport.
+-    if (request < this.workersApplied) return;
++    // An answer from before a gap may name workers that have changed since.
++    if (request < this.workersApplied || request <= this.gapAfter) return;
+     this.workersApplied = request;
+     this.workers = workers;
+-    if (request > this.gapAfter) this.workersStale = false;
++    if (!this.streamDown) this.workersStale = false;
+     const by: Record<string, Thread[]> = {};
+     for (const w of this.workers) (by[w.thread.project_id] ??= []).push(w.thread);
+     this.threads = by;
+@@ -164,11 +172,19 @@ class ProjectStore {
+ 
+   /** Remote only: the workers on screen are from before a gap in the connection. */
+   workersStale = $state(false);
+-  /** The last request sent before that gap. Its answer may be just as old. */
++  /** The last request sent before that gap. Its answer may be just as old, so it is dropped. */
+   private gapAfter = 0;
++  /** Until the stream reopens even a new list can miss what follows it. */
++  private streamDown = false;
+   private confirming: { request: number; done: Promise<void> } | null = null;
+   private confirmTimer: number | undefined;
+ 
++  private workersGap(down: boolean) {
++    this.gapAfter = this.workerRequest;
++    this.workersStale = true;
++    this.streamDown = down;
++  }
++
+   /** Request the workers once for everyone waiting on the same gap. A failure is asked again a few times, never on a schedule. */
+   confirmWorkers(attempt = 0): Promise<void> {
+     if (this.confirming && this.confirming.request > this.gapAfter) return this.confirming.done;
+@@ -179,7 +195,7 @@ class ProjectStore {
+       if (this.confirming !== current) return;
+       this.confirming = null;
+       // Any later list, such as one requested for a worker's event, will do.
+-      const missing = () => this.workersApplied < current.request;
++      const missing = () => this.workersApplied < current.request && current.request > this.gapAfter;
+       if (missing() && attempt < CONFIRM_RETRY.length) this.confirmTimer = window.setTimeout(() => {
+         if (missing()) this.confirmWorkers(attempt + 1).catch(() => {});
+       }, CONFIRM_RETRY[attempt]);
+diff --git a/src/lib/workers/reconnect.remote.test.ts b/src/lib/workers/reconnect.remote.test.ts
+index 14befd143d9601bc341db054a8fddf95e2457a85..87e0c6e15680b3749e4e9dd4814b5103c4114f1d 100644
+--- a/src/lib/workers/reconnect.remote.test.ts
++++ b/src/lib/workers/reconnect.remote.test.ts
+@@ -299,3 +299,140 @@ it("recovers when another request failed while the event stream stayed open", as
+   await wait(10 * minutes);
+   expect(requests()).toBe(1);
+ });
++
++const event = () => net.sources[0].onmessage!(new MessageEvent("message", { data: JSON.stringify({ name: "thread-event",
++  payload: { kind: "activity", thread_id: "w1", project_id: "p1", account_id: "a", generation: 1, text: "Reading" } }) }));
++const monitor = () => target.querySelector(".workspace")!.textContent!;
++
++it.each([
++  ["a finished status", list("done", false), "reconnect"],
++  ["a failed status", list("failed", false), "reconnect"],
++  ["no workers", { ok: [] }, "reconnect"],
++  ["a finished status", list("done", false), "drop"],
++  ["a failed status", list("failed", false), "drop"],
++  ["no workers", { ok: [] }, "drop"],
++])("drops an answer with %s requested before the drop (%#)", async (_, stale, when) => {
++  show(WorkersPane);
++  const before = deferred(), after = deferred();
++  net.workers = () => before.promise;
++  const early = projects.loadWorkers();
++  const answer = async () => { before.resolve(stale); await early; await wait(); };
++  net.workers = () => after.promise;
++  drop();
++  if (when === "drop") { await answer(); unknown(); }
++  await wait(2000);
++  reopen();
++  if (when === "reconnect") await answer();
++  unknown();
++  expect(requests()).toBe(2);
++  after.resolve(list());
++  await wait();
++  known();
++  await wait(10 * minutes);
++  expect(requests()).toBe(2);
++});
++
++it("keeps the newer list when the answer requested before the drop arrives last", async () => {
++  show(WorkersPane);
++  const before = deferred();
++  net.workers = () => before.promise;
++  const early = projects.loadWorkers();
++  net.workers = () => list();
++  await outage();
++  await wait();
++  known();
++  before.resolve({ ok: [] });
++  await early;
++  await wait();
++  known();
++  expect(requests()).toBe(2);
++});
++
++it.each([
++  ["Council's error", (d: ReturnType<typeof deferred>) => d.resolve({ error: "Council is busy" })],
++  ["a network failure", (d: ReturnType<typeof deferred>) => d.reject(new TypeError("Failed to fetch"))],
++])("ignores %s for a reconnect request that a newer list already answered", async (_, fail) => {
++  show(WorkersPane);
++  show(Workspace, { projectId: "p1" });
++  await wait();
++  net.calls.length = 0;
++  const older = deferred();
++  net.workers = () => older.promise;
++  await outage();
++  await wait();
++  expect(requests()).toBe(1);
++  net.workers = () => list();
++  event();
++  await wait(300);
++  expect(requests()).toBe(2);
++  fail(older);
++  await wait();
++  expect(remoteState.offline).toBe(false);
++  expect(monitor()).not.toMatch(/Refresh failed|Disconnected/);
++  expect(monitor()).toContain("Process confirmed");
++  known();
++  await wait(10 * minutes);
++  expect(requests()).toBe(2);
++  known();
++});
++
++it.each([
++  ["Council's error", (d: ReturnType<typeof deferred>) => d.resolve({ error: "Council is busy" })],
++  ["a network failure", (d: ReturnType<typeof deferred>) => d.reject(new TypeError("Failed to fetch"))],
++])("ignores %s for a request sent before the drop, once reconnected", async (_, fail) => {
++  const older = deferred();
++  net.workers = () => older.promise;
++  show(WorkersPane);
++  show(Workspace, { projectId: "p1" });
++  await wait();
++  const after = deferred();
++  net.workers = () => after.promise;
++  await outage();
++  fail(older);
++  await wait();
++  expect(remoteState.offline).toBe(false);
++  expect(monitor()).not.toMatch(/Refresh failed|Disconnected/);
++  unknown();
++  after.resolve(list());
++  await wait();
++  known();
++  expect(monitor()).toContain("Process confirmed");
++  await wait(10 * minutes);
++  expect(requests()).toBe(2);
++});
++
++it("clears an older failure when the newer list arrives after it", async () => {
++  show(Workspace, { projectId: "p1" });
++  await wait();
++  net.calls.length = 0;
++  const older = deferred(), newer = deferred();
++  net.workers = () => older.promise;
++  await outage();
++  net.workers = () => newer.promise;
++  event();
++  await wait(300);
++  older.resolve({ error: "Council is busy" });
++  await wait();
++  expect(monitor()).toContain("Refresh failed.");
++  newer.resolve(list());
++  await wait();
++  expect(monitor()).not.toContain("Refresh failed.");
++  expect(monitor()).toContain("Process confirmed");
++  await wait(10 * minutes);
++  expect(requests()).toBe(2);
++});
++
++it("stays Unknown while the stream is down, even if a request gets through", async () => {
++  show(WorkersPane);
++  drop();
++  await projects.loadWorkers();
++  await wait();
++  expect(remoteState.offline).toBe(false);
++  unknown();
++  net.calls.length = 0;
++  await wait(1000);
++  reopen();
++  await wait();
++  expect(requests()).toBe(1);
++  known();
++});
