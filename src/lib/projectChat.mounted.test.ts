@@ -1,0 +1,162 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { mount, tick, unmount } from "svelte";
+import { invoke } from "@tauri-apps/api/core";
+import ProjectChat from "../views/ProjectChat.svelte";
+import { api, type Item, type Project, type ProjectChat as Snapshot, type Thread } from "./api.svelte";
+import { forgetHistory, historyCache, PAGE } from "./historyCache";
+import { projectDraft } from "./projectDrafts.svelte";
+import { app } from "./state.svelte";
+
+// Catch every IPC outside the explicitly requested reads and answers below.
+vi.hoisted(() => Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true }));
+vi.mock("@tauri-apps/api/core", async original => ({
+  ...await original<typeof import("@tauri-apps/api/core")>(), invoke: vi.fn(),
+}));
+vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+
+const project = {
+  id: "garden", name: "Spring print edition", coordinator_account_id: "lead", reviewer_account_id: null,
+  both_reply: false,
+} as Project;
+const question: Item = {
+  id: "question", thread_id: "coord", kind: "user", label: "You", text: "Is the index ready?",
+  data: null, ref: null, status: null, created_at: 1,
+};
+const request: Item = {
+  ...question, id: "request", kind: "approval", text: "Check print margins", status: "open", created_at: 2,
+};
+function snapshot(): Snapshot {
+  return {
+    coordinator: { id: "coord", kind: "coordinator", account_id: "lead", project_id: project.id,
+      backend: "claude", generation: 1, status: "waiting_for_you" } as Thread,
+    reviewer: null, coordinator_running: true, reviewer_running: false, decisions: [],
+    items: [question, request], has_older: false, revision: "v1", unchanged: false,
+  };
+}
+
+const target = document.createElement("main");
+let chat: ReturnType<typeof mount>;
+const field = () => target.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+const button = (label: string) => [...target.querySelectorAll("button")].find(b => b.textContent.trim() === label);
+const toggle = (label: string) => target.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+const settle = () => vi.advanceTimersByTimeAsync(0);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  app.accounts = [{ id: "lead", name: "Lead", kind: "claude", folder: null }];
+  app.view = { kind: "project", id: project.id, section: "chat" };
+  document.body.append(target);
+});
+afterEach(async () => {
+  await unmount(chat);
+  target.remove();
+  forgetHistory(null);
+  app.view = { kind: "ask" };
+  app.accounts = [];
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it("keeps the same conversation, selection and attachments as the shell changes width and context opens", async () => {
+  const read = vi.spyOn(api, "projectChat").mockResolvedValue(snapshot());
+  const index = vi.spyOn(api, "indexList").mockResolvedValue({ items: [], categories: [], tags: [], unindexed: 0 });
+  target.style.width = "760px";
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  const input = field();
+  input.focus();
+  input.value = "Check page eight";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.setSelectionRange(6, 10);
+  projectDraft(project.id).pending.push({ id: "proof", url: "data:image/png;base64," });
+  await tick();
+  const scroll = target.querySelector<HTMLElement>(".scroll")!;
+  const image = target.querySelector('img[alt="To send"]');
+  expect(image).toBeTruthy();
+  scroll.scrollTop = 72;
+  // The shell owns Focus. Exercise its contract of resizing the same mounted chat.
+  for (const width of ["1280px", "390px", "760px"]) {
+    target.style.width = width;
+    window.dispatchEvent(new Event("resize"));
+    await tick();
+    expect(document.activeElement).toBe(input);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([6, 10]);
+    expect(target.querySelector(".scroll")).toBe(scroll);
+    expect(scroll.scrollTop).toBe(72);
+  }
+  toggle("Seats").click();
+  await tick();
+  expect(toggle("Seats").getAttribute("aria-expanded")).toBe("true");
+  expect(target.querySelector('[aria-label="Coordinator account"]')).toBeTruthy();
+  toggle("Seats").click();
+  await tick();
+  const key = new KeyboardEvent("keydown", { key: "f", ctrlKey: true, cancelable: true });
+  window.dispatchEvent(key);
+  await settle();
+  expect(key.defaultPrevented).toBe(true);
+  expect(toggle("Index").getAttribute("aria-expanded")).toBe("true");
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("Search this chat");
+  expect(index).toHaveBeenCalledOnce();
+  toggle("Index").click();
+  await tick();
+  expect(field()).toBe(input);
+  expect(field().value).toBe("Check page eight");
+  expect(target.querySelector('img[alt="To send"]')).toBe(image);
+  expect(button("Approve")).toBeTruthy();
+  expect(read).toHaveBeenCalledExactlyOnceWith(project.id, PAGE);
+});
+
+it.each(["Approve", "Deny"])("withholds cached actions until verified and sends only an explicit %s", async action => {
+  historyCache.put(project.id, snapshot(), JSON.stringify([project.coordinator_account_id, null]));
+  let finish!: (view: Snapshot) => void;
+  const read = vi.spyOn(api, "projectChat").mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  const answer = vi.spyOn(api, "threadAnswer").mockResolvedValue(undefined);
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  expect(read).toHaveBeenCalledExactlyOnceWith(project.id, PAGE, "v1");
+  expect(target.textContent).toContain(question.text);
+  expect(button("Approve")).toBeUndefined();
+  expect(button("Deny")).toBeUndefined();
+  finish({ ...snapshot(), unchanged: true, items: [] });
+  await settle();
+  expect(answer).not.toHaveBeenCalled();
+  button(action)!.click();
+  await settle();
+  expect(answer).toHaveBeenCalledExactlyOnceWith(request.thread_id, request.id, action === "Approve");
+});
+
+it.each(["previous account", "resumed seat", "expired request"])("never offers approval for a %s", async stale => {
+  const view = snapshot();
+  if (stale === "previous account") view.coordinator!.account_id = "old";
+  if (stale === "resumed seat") view.coordinator!.status = "working";
+  if (stale === "expired request") view.items[1] = { ...request, status: "expired" };
+  vi.spyOn(api, "projectChat").mockResolvedValue(view);
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  expect(target.textContent).toContain(question.text);
+  expect(button("Approve")).toBeUndefined();
+  expect(button("Deny")).toBeUndefined();
+});
+
+it("keeps the visible question anchored when older history is prepended", async () => {
+  const earlier = { ...question, id: "earlier", text: "First question", created_at: 0 };
+  const read = vi.spyOn(api, "projectChat").mockResolvedValueOnce({ ...snapshot(), has_older: true })
+    .mockResolvedValueOnce({ ...snapshot(), items: [earlier, question, request] });
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  const scroll = target.querySelector<HTMLElement>(".scroll")!;
+  const row = scroll.querySelector<HTMLElement>('[data-item="question"]')!;
+  // jsdom has no layout. The prepended content moves the first visible row by 120px.
+  vi.spyOn(row, "getBoundingClientRect").mockImplementation(() =>
+    new DOMRect(0, (scroll.querySelector('[data-item="earlier"]') ? 120 : 0) - scroll.scrollTop, 300, 40));
+  button("Load older messages")!.click();
+  await settle();
+  expect(read).toHaveBeenLastCalledWith(project.id, 2 * PAGE);
+  expect(scroll.textContent).toContain(earlier.text);
+  expect(scroll.scrollTop).toBe(120);
+  expect(row.getBoundingClientRect().top).toBe(0);
+});
