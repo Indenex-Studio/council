@@ -5,6 +5,7 @@
   import { onMount, untrack } from "svelte";
   import { app } from "../lib/state.svelte";
   import { chat } from "../lib/chat.svelte";
+  import { chatPlace, jumpTo, projectPlace, threadPlace, viewOf } from "../lib/ui131/continuity";
   import { projects } from "../lib/projects.svelte";
   import { api, onEvent, type IndexData, type IndexTopic } from "../lib/api.svelte";
 
@@ -72,14 +73,15 @@
   }
 
   function open(t: IndexTopic) {
-    app.focusItem = t.item_id;
-    if (t.open_as === "thread") app.view = { kind: "thread", id: t.source_id, projectId: t.project_id! };
-    else if (t.open_as === "project_chat") app.view = { kind: "project", id: t.project_id!, section: "chat" };
-    else if (t.open_as === "group") app.view = { kind: "project", id: t.project_id!, section: "group", chat: t.source_id };
-    else if (t.open_as === "ask") {
+    const place = t.open_as === "thread" ? threadPlace(t.source_id, t.project_id!)
+      : t.open_as === "project_chat" ? projectPlace(t.project_id!)
+      : t.open_as === "group" || t.open_as === "ask" ? chatPlace(t.source_id, t.project_id) : null;
+    if (!place) return;
+    if (t.item_id) jumpTo(place, t.item_id);
+    if (t.open_as === "ask") {
       app.view = { kind: "ask" };
       void chat.open(t.source_id);
-    }
+    } else app.view = viewOf(place);
   }
 
   function startEdit(t: IndexTopic) {

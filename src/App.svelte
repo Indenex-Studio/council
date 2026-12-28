@@ -35,6 +35,7 @@
   import { installShortcut } from "./lib/voice.svelte";
   import LiveCaption from "./lib/LiveCaption.svelte";
   import { closeTopLayer, modalOpen, openLayer } from "./lib/layers";
+  import { lastIn, RailFocus, viewOf } from "./lib/ui131/continuity";
   import SyncBanner from "./lib/SyncBanner.svelte";
 
   $effect(applyCurrentAppearance);
@@ -52,7 +53,6 @@
   const focused = $derived(focusView === app.view);
   let previous: HTMLElement | null = null;
   let lastProject = $state<string>();
-  let lastChat: View = { kind: "ask" };
   const projectId = $derived(app.view.kind === "project" ? app.view.id :
     app.view.kind === "thread" ? app.view.projectId : lastProject);
 
@@ -66,22 +66,16 @@
     }
     if (v.kind === "project" || v.kind === "thread") {
       lastProject = v.kind === "project" ? v.id : v.projectId;
-      if (v.kind === "thread" || v.section === "chat" || v.section === "group") lastChat = v;
-    } else if (v.kind === "ask") {
-      lastChat = v;
-      lastProject = undefined;
-    }
+    } else if (v.kind === "ask") lastProject = undefined;
   });
 
   function conversation(): View {
     const id = projectId;
-    const saved = lastChat;
     if (!id || !byId.has(id)) return { kind: "ask" };
-    if (saved.kind === "thread" && saved.projectId === id &&
-        projects.threads[id]?.some(t => t.id === saved.id)) return lastChat;
-    if (saved.kind === "project" && saved.id === id && saved.chat &&
-        projects.groupChats[id]?.some(c => c.id === saved.chat)) return lastChat;
-    return { kind: "project", id, section: "chat" };
+    // A thread or group that was deleted or moved meanwhile is passed over.
+    const last = lastIn(id, undefined, at => at.kind === "project" ||
+      !!(at.kind === "thread" ? projects.threads : projects.groupChats)[id]?.some(x => x.id === at.id));
+    return last ? viewOf(last) : { kind: "project", id, section: "chat" };
   }
 
   function changeFocus(on: boolean) {
@@ -126,14 +120,32 @@
       closed();
       void tick().then(() => {
         if (opener?.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
-        else header?.focusTab();
+        // The chat that was opened may have taken the keyboard back to its message box.
+        else if (document.activeElement === document.body) header?.focusTab();
       });
     };
   });
 
+  // Closing a rail, by whatever means, returns focus to what opened it, or else to its button in the header.
+  // These run before the change is drawn, so the focus is still where it was.
+  const left = new RailFocus(), right = new RailFocus();
+  let leftShown = false, rightShown = untrack(() => app.rightOpen);
+  $effect.pre(() => {
+    const open = layout.navOpen;
+    if (open === leftShown) return;
+    leftShown = open;
+    if (open) return left.opening();
+    const active = document.activeElement;
+    // Safari doesn't focus a button that is clicked, so focus can already be nowhere.
+    void left.close(active === document.body ? document.body : active?.closest<HTMLElement>("nav.sidebar, .scrim"),
+      () => {}, () => header?.railButton("left"));
+  });
   $effect.pre(() => {
     const open = app.rightOpen;
-    if (!open && document.activeElement?.closest(".pane")) header?.restoreRail("right");
+    if (open === rightShown) return;
+    rightShown = open;
+    if (open) right.opening();
+    else void right.close(document.activeElement?.closest<HTMLElement>(".pane"), () => {}, () => header?.railButton("right"));
   });
 
   onMount(() => {
@@ -154,10 +166,8 @@
     if (popoutId || (isRemote && remoteState.unpaired) || e.defaultPrevented || closeTopLayer(e)) return;
     if (e.key === "Escape" && !e.isComposing && !document.querySelector('dialog[open], [role="dialog"], details.sidebar[open]')) {
       if (focused) changeFocus(false);
-      else if (layout.navOpen) {
-        layout.navOpen = false;
-        header?.restoreRail("left");
-      } else if (layout.narrow && app.rightOpen) app.rightOpen = false;
+      else if (layout.navOpen) layout.navOpen = false;
+      else if (layout.narrow && app.rightOpen) app.rightOpen = false;
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
@@ -181,7 +191,7 @@
 <div class="shell" class:focused class:narrow={layout.narrow} class:nav-open={layout.navOpen} inert={app.switcherOpen}>
   <WorkspaceHeader bind:this={header} {projectId} {focused} {changeFocus} {conversation} />
   {#if layout.narrow && layout.navOpen}
-    <button class="scrim" aria-label="Close threads" onclick={() => { layout.navOpen = false; header?.restoreRail("left"); }}></button>
+    <button class="scrim" aria-label="Close threads" onclick={() => (layout.navOpen = false)}></button>
   {/if}
   <Sidebar />
   <main class="centre" inert={layout.narrow && (layout.navOpen || (app.rightOpen && !focused))}>

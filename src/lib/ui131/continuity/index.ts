@@ -182,6 +182,11 @@ export class Visit {
   guard<A extends unknown[]>(run: (...args: A) => void) {
     return (...args: A) => { if (this.current) run(...args); };
   }
+  /** The message this visit opens at, for a row that has to be unfolded first. Read it before `follow`. */
+  get opensAt(): string | undefined {
+    const memory = this.current ? memories.get(keyOf(this.place)) : undefined;
+    return memory?.jump ?? memory?.reading?.id;
+  }
   leave() {
     this.handOver();
     if (this.current) owners.delete(keyOf(this.place));

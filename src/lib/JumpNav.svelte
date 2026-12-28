@@ -1,43 +1,54 @@
-<script module lang="ts">
-  import type { ReadingPosition } from "./follow";
-  import { onForget } from "./historyCache";
-  // Only remember reading positions, never pin a returning reader to yesterday's bottom.
-  const positions = new Map<string, ReadingPosition>();
-  onForget(removal => {
-    if (removal) positions.delete(removal.kind + ":" + removal.id);
-    else positions.clear();
-  });
-</script>
 <script lang="ts">
-  import { follow } from "./follow";
   import { untrack } from "svelte";
-  import { app } from "./state.svelte";
-  // Goes inside a chat's scroll area (as its last child). Opens the chat at the bottom, and floats
-  // ▲ / ▼ buttons that jump between your own messages, plus ⤓ back to the latest.
+  import { layout } from "./remote.svelte";
+  import type { Following, History, Visit } from "./ui131/continuity";
+  // Goes inside a chat's scroll area (as its last child). Opens the chat where it was left, or at the
+  // bottom, and floats ▲ / ▼ buttons that jump between your own messages, plus ⤓ back to the latest.
 
-  let { scroller, mine = ".user", key = "", reveal }: { scroller: HTMLElement | undefined; mine?: string; key?: string; reveal?: () => void } = $props();
-  const conversation = $derived(key);
+  let { scroller, visit, rows, history, reveal, mine = ".user" }: {
+    scroller: HTMLElement | undefined;
+    visit: Visit;
+    /** The rendered history, to notice when it changes. */
+    rows: unknown;
+    history: () => History;
+    /** Load everything older. */
+    reveal: () => void;
+    mine?: string;
+  } = $props();
   let atBottom = $state(true);
   let hasMine = $state(false);
   const bottom = () => scroller?.dispatchEvent(new Event("latest"));
+  let following: Following | undefined;
 
+  // A phone would open its keyboard.
+  const restoreFocus = () => {
+    if (scroller?.parentElement && !layout.narrow) visit.restoreFocus(scroller.parentElement);
+  };
   $effect(() => {
-    const id = conversation;
     if (!scroller) return;
-    const focus = untrack(() => app.focusItem);
-    if (focus) app.focusItem = null;
-    return follow(scroller, mine, focus, (bottom, any) => {
-      atBottom = bottom;
-      hasMine = any;
-    }, {
-      saved: positions.get(id),
-      reveal: () => reveal?.(),
-      save(position) {
-        positions.delete(id);
-        if (!position) return;
-        positions.set(id, position);
-        if (positions.size > 64) positions.delete(positions.keys().next().value!);
+    const here = visit;
+    const handle = untrack(() => here.follow({
+      scroller: scroller!, mine, history, loadOlder: () => reveal(),
+      refresh: (bottom, any) => {
+        atBottom = bottom;
+        hasMine = any;
       },
+    }));
+    following = handle;
+    // The composer is beside the scroll area.
+    const untracked = here.trackFocus(scroller.parentElement ?? scroller);
+    return () => {
+      untracked();
+      handle.stop();
+      following = undefined;
+    };
+  });
+  $effect(() => {
+    void rows;
+    void history();
+    untrack(() => {
+      following?.settle();
+      restoreFocus();
     });
   });
 

@@ -6,7 +6,10 @@
   import { draftFor } from "../lib/timeline.svelte";
   import { isSend } from "../lib/enter";
   import CopyButton from "../lib/CopyButton.svelte";
+  import { untrack } from "svelte";
   import JumpNav from "../lib/JumpNav.svelte";
+  import { chatPlace, historyOf, type Visit } from "../lib/ui131/continuity";
+  import { arrive } from "../lib/ui131/continuity/visit";
   import MicButton from "../lib/MicButton.svelte";
   import { dictationTarget, joinText } from "../lib/voice.svelte";
   import { app } from "../lib/state.svelte";
@@ -29,6 +32,20 @@
   let scroller: HTMLElement | undefined = $state();
 
   const v = $derived(chat.view);
+  // Ask isn't keyed by chat, so enter again when its chat changes. A group chat enters by itself.
+  const askId = $derived(v && v.chat.kind !== "group" ? v.chat.id : null);
+  const askProject = $derived(v?.chat.project_id ?? null);
+  let visit = $state.raw<Visit>();
+  $effect.pre(() => {
+    if (!askId) return;
+    const place = chatPlace(askId, askProject);
+    const here = untrack(() => arrive(place));
+    visit = here;
+    return () => {
+      here.leave();
+      visit = undefined;
+    };
+  });
   const exchanges = $derived.by(() => {
     if (!v) return [];
     const byEx = new Map<number, { user: Message | null; replies: Message[] }>();
@@ -120,7 +137,7 @@
           </div>
         {/each}
       {/if}
-      {#if v}<JumpNav {scroller} reveal={() => v?.has_older && chat.older(scroller, true)} key={"chat:" + v.chat.id} mine=".prompt" />{/if}
+      {#if v && visit}<JumpNav {scroller} {visit} rows={v.messages} history={() => historyOf(chat.loading, chat.contextReady, v?.has_older)} reveal={() => void chat.older(scroller, true)} mine=".prompt" />{/if}
     </div>
 
     {#if chat.error}<div class="error-box small">{chat.error}</div>{/if}
@@ -140,7 +157,7 @@
         {/each}
       </div>
       <Attachments {draft} />
-    <textarea rows="3" placeholder={v ? "Follow up…" : "Ask anything…"} use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} aria-label="Prompt"></textarea>
+    <textarea rows="3" data-keep-focus="composer" placeholder={v ? "Follow up…" : "Ask anything…"} use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} aria-label="Prompt"></textarea>
       <div class="row">
         <span class="grow small muted">Enter to send · Shift+Enter for a new line · {chosen.length} seat{chosen.length === 1 ? "" : "s"}</span>
         <AttachButton {draft} disabled={!canAttach} /><MicButton onText={onDictation} />

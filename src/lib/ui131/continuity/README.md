@@ -1,8 +1,8 @@
 # Navigation continuity (#131)
 
-Nonvisual helpers for the redesign's shell (T616) and chat (T618). They keep the reader's place, the
-keyboard focus and the way back when rails, views and projects change. Nothing in the app calls
-`index.ts` yet. It adds no markup, styles, requests, timers or stored data.
+Nonvisual helpers for the redesign's shell and chats. They keep the reader's place, the keyboard focus
+and the way back when rails, views and projects change. `index.ts` adds no markup, styles, requests,
+timers or stored data.
 
 It remembers IDs, pixel offsets and carets for the last 64 conversations, in this window only. It never
 holds message or draft text.
@@ -22,7 +22,7 @@ holds message or draft text.
 
 - `JumpNav` waited forever at a remembered message that had been deleted, and stopped following. Now the
   nearest remaining message takes its place, or the chat opens at the latest.
-- `app.focusItem` goes to whichever chat mounts next. `jumpTo` ties it to one conversation.
+- `app.focusItem` went to whichever chat mounted next. `jumpTo` ties it to one conversation.
 - Deleting a project left the positions of its threads and groups behind.
 - Closing a rail or switching views dropped keyboard focus.
 - Fixed in `follow.ts`, so it works in today's app too: scrolling to a tool run, a note or an unfinished
@@ -36,7 +36,7 @@ holds message or draft text.
 
 ```ts
 enter(place): Visit                       // on mount
-visit.current, visit.guard(fn), visit.leave()
+visit.current, visit.guard(fn), visit.leave(), visit.opensAt
 visit.follow(conversation): { settle(), stop() }   // instead of follow()
 historyOf(loading, verified, hasOlder): History   // for conversation.history
 visit.trackFocus(root): stop
@@ -54,55 +54,26 @@ gets `refresh` calls. On a handover the caret and a message still to be found pa
 `history()` must say "loading" until the cached preview is verified, also after a try that failed. Until then a remembered place is kept,
 even when its row is missing or already on screen, and nothing older is loaded.
 
-## Hookup for the shell (T616)
+## Where it is connected
 
-1. **Rails.** Keep the centre column mounted when a rail opens, closes or collapses, and hide or remove only
-   the rail. The scroller then keeps its place by itself. Make one `RailFocus` per rail: `opening()` before
-   showing it, and `close(railElement, () => (app.rightOpen = false), () => showButton)` to hide it.
-2. **Command and Focus** are the same conversation. Prefer changing the layout around one mounted chat. If it
-   does remount, the chat hookup below restores it.
-3. **Workers and Review.** To go back, use `viewOf(lastIn(projectId, ["project", "chat"]) ?? projectPlace(projectId))`.
-   Check that the project is still in `projects.list`. A move that Remote missed while offline is only known
-   once lists reload, so pass `exists` as well and skip groups that aren't in `projects.groupChats`. A chat in Ask also needs `chat.open(place.id)`.
-4. **Index results** (`IndexView.svelte`, `open`): call `jumpTo(place, t.item_id)` instead of setting
-   `app.focusItem`, together with step 1 below.
+| Where | What |
+| --- | --- |
+| `ProjectTimeline`, `WorkerTimeline`, `GroupChat` | `visitHere(place)` from `visit.ts` once per mount. The parents key them by conversation |
+| `Ask.svelte` | Not keyed, so it enters again whenever its chat changes. A group chat shown in Ask enters by itself |
+| `JumpNav.svelte` | Gets `visit`, the rendered `rows` and `history`. It calls `visit.follow` and `settle`, tracks focus in the element around the scroller, and gives focus back except on narrow screens |
+| `App.svelte` | Command and Focus return to `lastIn(project)` if that thread or group still exists. One `RailFocus` per rail; every way of closing a rail goes through it. The centre column stays mounted |
+| `IndexView.svelte` | `jumpTo(place, item)`, so a jump waits for its own conversation |
 
-## Hookup for the chat (T618)
+- A message box that should get its focus back has `data-keep-focus="composer"`.
+- `history` must come from `historyOf(loading, verified, hasOlder)`, with `contextReady` as `verified` for the chats in
+  `chat.svelte.ts`. A failed verification isn't an answer: the place, or the message to jump to, waits for the retry.
+- `app.focusItem` still works for a page that sets it right before it changes `app.view`: the next chat to open takes it.
+  Prefer `jumpTo`, which can't end up in another chat.
+- In `ProjectTimeline`, `visit.opensAt` unfolds the worker updates that hold the message to open.
+- Keep `data-item`, `data-seat`, `.live` and the `before-final`, `sent`, `latest` and `unpin` events. Saved
+  rows must stay direct children of the scroller, except for Ask's `.panels`.
 
-1. In `JumpNav.svelte`, take a `visit` and a `history` function as props. Replace the `positions` map, the
-   `focusItem` lines and the `follow(...)` call with:
-
-   ```ts
-   let following: Following | undefined;
-   $effect(() => {
-     if (!scroller) return;
-     const handle = visit.follow({
-       scroller, mine, history, loadOlder: () => reveal?.(),
-       refresh: (bottom, any) => { atBottom = bottom; hasMine = any; },
-     });
-     following = handle;
-     return () => { handle.stop(); following = undefined; };
-   });
-   $effect(() => { void rows; void history(); following?.settle(); });
-   ```
-
-   `rows` is the rendered history (`timeline.view?.items` or `chat.view?.messages`).
-2. `history` for a `Timeline`, and for the chats in `chat.svelte.ts`:
-
-   ```ts
-   historyOf(timeline.loading, timeline.verified, timeline.view?.has_older)
-   historyOf(chat.loading, chat.contextReady, chat.view?.has_older)
-   ```
-
-   Don't treat a failed verification as an answer. The place, or the message to jump to, waits for the retry.
-
-3. In the component that owns the chat, call `enter(place)` once per conversation and `visit.leave()` in its
-   cleanup, after `stop()`. `Ask.svelte` isn't keyed, so enter again when its chat ID changes.
-4. Put `data-keep-focus="composer"` on the message box. Call `visit.trackFocus(root)` on mount, and
-   `visit.restoreFocus(root)` after mount and again after `settle()`. It acts once and never takes focus from
-   another control. Skip `restoreFocus` when `layout.narrow` is set, or a phone opens its keyboard.
-5. Keep `data-item`, `data-seat`, `.live` and the `before-final`, `sent`, `latest` and `unpin` events. Saved
-   rows must stay direct children of the scroller, except for Ask's `.panels`.
+Tests of the connected app: `app.mounted.test.ts`.
 
 Guard anything asynchronous that scrolls, focuses or navigates with `visit.guard(...)`. Actions keep going
 through `timeline.mutate`, which checks permission itself.
