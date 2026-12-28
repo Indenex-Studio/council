@@ -8,17 +8,25 @@ computer was read or changed, and no real container, journal or desktop was used
 
 | Question | Answer | Confidence |
 |---|---|---|
-| Why did `podman start` fail with 125? | Not established. Podman couldn't open or create `passwd` in the container's `merged` folder. A plausible reason is an old "already mounted" record that Podman trusts for a container that is `Stopped` but not cleaned up. The same error also comes from an overlay that **is** mounted but lacks a part. | Medium for the old record. That Podman trusts such a record is proven, not that there was one. |
+| Why did `podman start` fail with 125? | Not established. Podman couldn't open or create `passwd` in the container's `merged` folder. A plausible reason is an old "already mounted" record that Podman trusts for a container that is `Stopped` but not cleaned up. The same error also comes from an overlay that **is** mounted but lacks a part. | Low to medium for the old record: a hypothesis. That Podman trusts such a record is shown in its code, not that there was one. |
 | Is the container damaged? | Lasting damage is unlikely, because the next start worked. A passing fault in its storage isn't excluded. | Medium |
 | Why did the later start hang? | Distrobox waits, without a limit, for one log line. If that line never reaches it, it waits for as long as the container runs. | High (reproduced) |
-| Why didn't the line arrive? | journald's rate limit fits: all of a user's services **share** one allowance per group of levels, so a program busy at the same levels can use it up. | Medium. The mechanism is proven, not that it dropped this line. |
-| Is Council's own logging to blame? | No sign of it. It repeats some lines, but orders of magnitude below the limit. | High for the lines Council writes itself |
+| Why didn't the line arrive? | journald's rate limit fits: all of a user's services **share** one allowance per group of levels, so programs logging at the same levels can use it up together. | Medium. The mechanism is shown, not that it dropped this line, nor who used the allowance up. |
+| Is Council's own logging to blame? | Unlikely to fill the allowance alone. Its own repeated lines come to far less than the *default* limit, but they count towards the same allowance. | Medium. Counted in the source, not measured; the user's limit isn't known |
 | Should Council become a native Bazzite app? | Not now. Both faults would remain for the workers' container. | High |
 
 **When it hangs, open Council again from the menu.** The container is running by then, and Distrobox skips the
 wait for a running container. Nothing needs to be stopped, reset, removed or recreated.
 
 **Recommended next, for approval:** a small launcher on the host that puts a limit on both steps ([below](#what-to-fix)).
+
+What this rests on:
+
+| Kind | What |
+|---|---|
+| **Reported** | The error 125 with its path, the later start that worked, the missing line, keepalive reached, a busy program in the user service journal, both containers stopped about 13 minutes earlier, two line numbers |
+| **Shown** in source or fixtures | What Podman, journald and Distrobox do *in a given state* |
+| **Hypotheses** | That Podman held an old mount record. That the rate limit dropped the line. That the busy program used up the allowance |
 
 ## What was compared
 
@@ -89,13 +97,13 @@ if c.state.Mounted {
 }
 ```
 
-It checks the real mount only in the state `Exited`. `Stopped` means that the process ended but its cleanup didn't
-finish, and there the record is trusted, and `/etc` isn't created. One sequence that fits everything reported:
+It checks the real mount only in the state `Exited`. `Stopped` means that the process ended but the
+container wasn't yet removed from the runtime. There the record is trusted, and `/etc` isn't created. One sequence that fits everything reported:
 
 1. The container's process ends. Podman notes `Stopped`, still "mounted", and the cleanup doesn't finish.
 2. The mount disappears, or this Podman runs in another mount namespace and can't see it. Rootless mounts live in a namespace of their own.
 3. `podman start` trusts the record, finds an empty `merged`, and fails with this error.
-4. The failed start cleans up after itself (`:842`) and clears the record (`:2128`).
+4. The failed start cleans up after itself (`:842`) and clears the record (`:2128`), so the evidence is gone.
 5. The next start mounts normally and works.
 
 | Step | Basis |
@@ -123,31 +131,54 @@ or of Podman's namespace. It doesn't show which. A reboot in between doesn't fit
 
 The lock: a start holds it from beginning to end (`startNoPodLock`), and `podman container cleanup`
 (`Cleanup`) and `podman unmount` (`Unmount`) take the same one, so they run before or after it, never
-during it. `podman unmount` also refuses to remove a container's last mount. A cleanup that ran *before* the start would
-have left the container `Exited`, and Podman would have mounted it again.
+during it. `podman unmount` also refuses to remove a container's last mount. A cleanup that ran to its storage step *before* the start would
+have cleared the record, and Podman would have mounted the container again, whichever state it was left in.
 
 Nothing here justifies a reset, prune, `podman system migrate`, or recreating the container. Each could destroy
 the evidence, and some the user's work.
 
-### What would settle it
+### What can still be found out
 
-Run by the user, and only if it happens again **before** starting anything. These change no container:
+Podman's record is its internal flag `Mounted`. The commands below don't show it. `podman inspect` (`MergedDir`) and `podman mount` read a
+different count, kept by the storage library (`libpod/driver/driver.go`, `libpod/container.go:839`). So whether Podman held an old
+record can only be inferred.
+
+**The state `Stopped` doesn't imply the flag.** The cleanup first removes the container from the runtime, which sets `Exited`. If that
+fails, the state stays `Stopped`, but the cleanup goes on to the storage step and clears the flag all the same (`cleanup`, `:2189`;
+`cleanupRuntime`, `:1142`; `cleanupStorage`, `:2036`; the same in 6.2.1). So a `Stopped` container without a mount is one of two things:
+
+| Flag | How it gets there | Next start |
+|---|---|---|
+| Still set (old record) | The storage step never ran, for example because the cleanup was killed or never started | Skips the mount, as in this error |
+| Cleared | The runtime step failed, the storage step ran | Mounts afresh. The old record isn't the cause |
+
+**Before a start**, if a container is found stopped again. Run by the user. These start, stop and mount nothing, though Podman may update its own
+record of a process that has ended:
 
 ```
-podman ps -a --format "{{.Names}} {{.State}}"
 podman inspect --type container --format "{{.State.Status}}" claude
 podman unshare grep /merged /proc/self/mountinfo
 ```
 
-| Result | Meaning |
+| Seen before the start | Meaning if the start then fails with this error |
 |---|---|
-| `stopped`, and no `merged` line for this container's storage | The old record, with nothing mounted |
-| `stopped`, and a `merged` line for it | Mounted. The old record alone doesn't explain the error; look inside the overlay |
-| `exited` | Speaks against the old record |
+| `stopped`, and no `merged` line for this container's storage | **Compatible** with the old record. Doesn't establish it: the flag may have been cleared (above) |
+| `stopped`, and a `merged` line for it | The overlay was mounted and visible. Look for missing parts in it instead |
+| `exited` | Speaks against the old record: Podman checks the real mount in this state |
 
-For the past failure, only the events are left: `podman events --since … --until … --filter container=claude` showing `died` without a
-later `cleanup` fits the state `Stopped`. It says nothing about the mount. Missing events prove little, because Podman's events go through
-the same journal that may have dropped lines.
+If the start then works, the same findings say nothing about the past failure.
+
+**After a failed start** the same commands describe what that start left behind, not what it met. Its own cleanup unmounts the storage, clears
+the flag and usually changes the state to `exited`. `exited` or a missing mount *afterwards* is therefore expected under every explanation and
+supports none. A later successful start changes the state once more.
+
+**For the past failure** the state before it can't be recovered. Only events are left (`podman events --since … --until … --filter container=claude`),
+and they are weak:
+
+- `died` without a later `cleanup` fits a cleanup that never ran. It shows neither the flag nor the mount.
+- `cleanup` is logged even when a step of it failed (`fullCleanup`, `:2133`), so it doesn't show that everything was cleaned up.
+- The cleanup of a failed start logs no such event. Missing events prove little anyway, because they go through the same journal that may
+  have dropped lines.
 
 ## 2. The endless "Starting container…"
 
@@ -219,7 +250,8 @@ between a user's own services:
 - journald counts per *system* unit (`journald-manager.c:1297`, `journald-context.c:318`), and every user
   service and Podman's `libpod-conmon-….scope` is inside `user@1000.service`. systemd's own test expects that
   name for `…/user@1000.service/server.service` (`test-cgroup-util.c:62`).
-- The default is 10,000 lines in 30 s, times 4 with 4 GB free and up to about 6 with more. Past that, everything in
+- The *default* is 10,000 lines in 30 s. Both numbers can be changed (`RateLimitBurst=`, `RateLimitIntervalSec=` in `journald.conf`; 0 turns the limit off),
+  and the user's aren't known. journald multiplies the burst by the free disk space, by 4 with 4 GB free and about 6 with 1 TB. Past that, everything in
   the same pool (next point) is dropped until the 30 s are over.
 - Each unit has **five pools**, not one per level (`journald-rate-limit.c:14`, the same in both versions):
 
@@ -243,23 +275,35 @@ dropped, and one at ERR, WARNING or DEBUG is kept.
 So an unrelated program that is busy at NOTICE or INFO **can** remove the line. At which level the one seen here logs isn't
 known. Two things could have filled the allowance:
 
-- **The busy program** seen in the user service journal.
+- **Other programs in the session**, among them the busy one seen in the user service journal.
 - **`distrobox-init` itself.** It always runs with `--verbose` (`distrobox-create:999`), which logs every shell step. Its last line is
   the one that gets dropped.
 
-The two add up, so one doesn't rule out the other.
+They all add up, Council's own lines included, so one doesn't rule out another.
 
 ### The upstream fix
 
-In Distrobox's own reports this same hang comes from the second one, `distrobox-init`'s trace ([#1589](https://github.com/89luca89/distrobox/issues/1589)): about 18,900
-lines with `--nvidia` and 2,800 without. Those are the reporters' numbers. The fix in 1.8.2.6 stops the trace during the NVIDIA step.
-The installed copy very likely has it, and `distrobox-init` is mounted into existing containers from the host, so they use it from their next start. That means:
+Distrobox's authors merged a fix for this same hang ([#2219](https://github.com/89luca89/distrobox/pull/2219), and
+[#2226](https://github.com/89luca89/distrobox/pull/2226) for 1.8.2.6). It stops `distrobox-init`'s trace during the NVIDIA step. The numbers in #2219:
 
-- `distrobox-init`'s own NVIDIA trace is an **unlikely** cause here, unless the installed copy was updated after the failure.
-- What it still logs is by itself below the smallest limit of 10,000. So, if the limit dropped the line, most of the lines
-  came from somewhere else. That makes the busy program **more** likely, still without proof.
+| Case | Lines | `container_setup_done` arrived |
+|---|---|---|
+| Without `--nvidia` | 2,789 | Yes |
+| With `--nvidia`, before the fix | 18,900 | No, it hung |
+| With `--nvidia`, after the fix | 2,812 | Yes |
+
+They come from **one configuration**: a CachyOS host with NVIDIA 615.71.09, an `ubuntu:24.04` container and Podman with journald. The Podman, systemd
+and Distrobox versions, the journald limits and the number of runs aren't stated. The count depends on the image, the packages and the number of
+driver files, so it can't be carried over to this container on Bazzite.
+
+The installed copy very likely has the fix ([above](#what-was-compared)). `distrobox-init` is mounted into existing containers from the host, so they use the
+installed one from their next start. What follows from that:
+
+- The NVIDIA trace is a **less likely** part of the cause, unless the copy was updated after the failure.
+- What the script still logs here isn't known, and neither is the limit. It could be a small or a large part of the allowance.
+- It doesn't show who used the rest. That the busy program did is a **hypothesis**. The fix makes it neither proven nor the only one left.
 - The fix makes the loss rarer. It doesn't limit the wait: `distrobox-enter` is identical in 1.8.2.5 and 1.8.2.6, and with 1.8.2.6 the
-  lost line still hangs in the fixture above. **Updating to 1.8.2.6 therefore doesn't settle this hang.**
+  lost line still hangs in the fixture above. **Having 1.8.2.6 therefore doesn't rule out this hang.**
 
 Version 2.0.0 (December 2026) is a rewrite in Go. Whether it limits the wait wasn't checked in its code. The author of #2219 says
 it doesn't.
@@ -335,10 +379,11 @@ What that can show is limited (`journald-manager.c:1291–1311`):
 | Evidence | Strength |
 |---|---|
 | A suppression notice around that time | Suppression happened. It may have been another pool or other lines |
-| Also: line not stored, and this start's other lines (its trace included) break off within the 30 s before the notice, while the container reached keepalive | Strong circumstantial evidence that the line was dropped |
-| Also: the busy program logged at NOTICE or INFO | Stronger still, and shows who used up the pool |
+| Also: line not stored, and this start's other lines (its trace included) break off within the 30 s before the notice, while the container reached keepalive | Strong circumstantial evidence that the line was dropped. Not by whom the allowance was used up |
+| Also: the busy program logged at NOTICE or INFO | It drew on the same pool, so it *may* have contributed. It doesn't show that it used the pool up |
+| Also: stored NOTICE and INFO lines of `user@1000.service` in the same 30 s, counted per program | Shows who used how much of what was **kept**. The best available hint, but the dropped lines, possibly the larger part, are missing from it |
 | No notice | Doesn't rule it out |
-| **Proof** | Not possible afterwards: journald keeps no record of what it dropped |
+| **Proof** | Not possible afterwards: journald keeps no record of what it dropped, or whose it was |
 
 Only yes or no, times and counts are needed, no other log text.
 
@@ -369,9 +414,16 @@ The heartbeat runs every 30 s (`heartbeat.rs:43`). From the source, not measured
 | Dispatch health (`queue_health.rs:278`) | On change | **Yes** |
 | Clearing, publishing, merge robot, web sessions | At their own slower pace | Yes |
 
-At two lines per waiting thread and pass, it takes 5,000 waiting threads to reach even the smallest limit of 10,000
-lines in 30 s. Council didn't cause this, and quieter logging won't fix it. Output of WebKit and of
-other programs Council's window loads isn't covered by this count.
+A rough estimate for the first row: at two lines per waiting thread and pass, one pass in 30 s, it takes 5,000 waiting threads to reach the *default*
+burst of 10,000 lines. So these lines are **unlikely** to fill a default allowance alone. That is as far as it goes:
+
+- It was counted in the source, not measured. Extra passes at each slot release come on top.
+- With a lower limit set, or an allowance nearly used up by others, a few lines can be enough to tip it. Council's lines share the pool, if they
+  reach the journal at INFO.
+- Output of WebKit and of other programs Council's window loads isn't covered.
+
+So Council's share isn't known to be zero, and nothing points to it as the main one. Quieter logging would lower it, but can't guarantee that the
+line arrives.
 
 ### Recommended limit
 
@@ -436,10 +488,21 @@ In this order. None of it is done.
    - Hold a lock, so a second click doesn't start a second attempt.
    - `scripts/install.sh` keeps the old menu entry beside it. Going back is restoring that one file.
    - Test with stand-ins for `podman`, like the fixture here, and once by the user on Bazzite.
-2. **Quieten the busy program** at its source, if it turns out to log at NOTICE or INFO. Then everything in the session loses lines at those levels, not only
-   Council's container. Which program it is, and how, is the user's decision.
-3. **Nothing to gain from updating Distrobox** to 1.8.2.6: the reported lines say that its fix is already there, and it doesn't limit the wait.
-   If `distrobox version` shows an older one without the patch, Bazzite's normal updates bring it.
+2. **Quieten the busy program** at its source, if a count of its stored lines shows that it logs a great deal at NOTICE or INFO. That is worth doing
+   for the journal itself, because other services in the session can lose lines too. It isn't a proven fix for this hang. Which program it is, and how, is the user's decision.
+3. **Check the installed Distrobox before updating it.** The reported lines suggest that the fix of 1.8.2.6 is already there, and it doesn't limit the wait.
+   Don't go by `distrobox version`: the scripts of 1.8.2.6 still say `1.8.2.5` (`distrobox:25`, `distrobox-init:77`), so it can't tell the
+   two apart. Ask the package, or look for the fix itself. Both only read:
+
+   ```
+   rpm -q distrobox
+   podman inspect --type container --format "{{range .Mounts}}{{.Source}} {{.Destination}}{{println}}{{end}}" claude
+   grep -nE "^[[:space:]]*set [+-]x$" /usr/bin/distrobox-init
+   ```
+
+   `rpm` only knows a copy that came as a package. The second command shows which file the container uses as `/usr/bin/entrypoint`; give that one to `grep` if
+   it is another. With the fix, `grep` finds three lines (in 1.8.2.6: 2010 `set +x`, 2190 `set -x`, 2709 `set +x`), without it only the last
+   (in 1.8.2.5: 2697). If the fix is missing, Bazzite's normal updates should bring it.
 4. **Report upstream**, if the user wants to: to Podman, that `Stopped` trusts the mount record; to Distrobox, that the wait has no
    limit. No earlier report of the first was found in one search.
 5. **Council's repeated lines**, as in section 3.
@@ -448,7 +511,8 @@ In this order. None of it is done.
 
 - Whether the line was dropped, or stored and skipped, is open. That the container reached keepalive and other lines were suppressed doesn't prove the first.
 - Whether the overlay was unmounted, and whether Podman's record was old, is open. The error alone shows neither.
-- That the installed Distrobox is 1.8.2.6 is concluded from two line numbers, not seen.
+- That the installed Distrobox has the fix of 1.8.2.6 is concluded from two line numbers, not seen.
+- Who used up journald's allowance, if anyone did, is open. The user's limits and the number of lines per program weren't seen.
 - The user's versions, settings, logs and storage weren't seen. "Proven" means in the versions above.
 - No real container was started, so the full fail-then-work sequence wasn't reproduced end to end.
 - What ended both containers and what the busy program is stay open.
