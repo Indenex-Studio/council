@@ -1,5 +1,7 @@
 # UI131: atomic appearance saves (T780)
 
+**Being updated for T790-1 and T790-2.** The patches here are new; the hashes, trees and proof below are still those of the earlier version.
+
 `fix.patch` adds the missing `preferences_patch` command to T769's combined tree and connects the Appearance editor to it. Theme,
 accent, font, spacing, text size and zoom can now be saved without sending any other setting. Only this folder was added to the
 branch. No source branch was changed, and nothing was merged or released.

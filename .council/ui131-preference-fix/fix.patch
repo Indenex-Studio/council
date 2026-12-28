@@ -1,9 +1,9 @@
 diff --git a/docs/ui131-settings-patch.md b/docs/ui131-settings-patch.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..0f0d6a9ec9af45d4cd3d6f16d83d8822bd9a487b
+index 0000000000000000000000000000000000000000..c2d5be2b460df6c2b0d3d7ed6e869fa1b5dff95f
 --- /dev/null
 +++ b/docs/ui131-settings-patch.md
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,55 @@
 +# Saving settings without undoing newer ones
 +
 +How Council changes its settings while it runs. The code is `src-tauri/src/settings_patch.rs`. It implements the
@@ -38,8 +38,16 @@ index 0000000000000000000000000000000000000000..0f0d6a9ec9af45d4cd3d6f16d83d8822
 +- What wasn't edited stays as it is now, even where the form still shows an old value.
 +- When an edited setting was changed elsewhere meanwhile, nothing is saved and the error names it. Discard then shows the
 +  current settings.
++- `command_allowlist` and `allowed_sites` are cleaned up (trimmed, `https://www.` removed) only when that list was edited. An
++  untouched one stays exactly as it is, so an old spelling isn't mistaken for an edit.
 +- Remote, backup, sync and device settings, `ui_preferences` and `settings_version` are never taken from the form.
 +- Waiting requests are approved only when this save itself switches "Approve by itself" to Everything.
++
++The form (`Settings.svelte`) sends one save at a time. When a save ends, or when its error has made the form read the settings
++again after Discard, it shows the current settings and keeps only what was typed since that Save or Discard. `mark` holds the form as
++it was then. Without it, the old values that Discard puts back would look like new edits, and the next save would bring them back.
++
++What the form sends in its tests is kept in `src-tauri/src/settings_form_payloads.json`, and the Rust tests replay it.
 +
 +**Without `base`** (a page from before this change, such as one still open on a phone) Council can't tell an old value from a
 +choice. Such a page can still change the name, notifications, short replies, theme, font, text size and zoom. If any
@@ -52,7 +60,7 @@ index 0000000000000000000000000000000000000000..0f0d6a9ec9af45d4cd3d6f16d83d8822
 +another change than the card showed ("3 → 8" when it is 1 by now), nothing is saved and the coordinator has to ask again.
 +Everything else that changed while the card waited is kept.
 diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
-index 4bd872ee90489667564279081c09fd0b9ef2e539..e02b35cb74db3e1033b37814a8aac030241f8a18 100644
+index 4bd872ee90489667564279081c09fd0b9ef2e539..e64f94a676e7ea66d7f4873264d1b4bec71fbab1 100644
 --- a/src-tauri/src/commands.rs
 +++ b/src-tauri/src/commands.rs
 @@ -3,6 +3,7 @@
@@ -63,12 +71,12 @@ index 4bd872ee90489667564279081c09fd0b9ef2e539..e02b35cb74db3e1033b37814a8aac030
  use crate::setup;
  use crate::chats;
  use crate::state::Shared;
-@@ -43,37 +44,33 @@ pub async fn optimization_snapshot(window: tauri::WebviewWindow, st: State<'_, S
+@@ -43,35 +44,17 @@ pub async fn optimization_snapshot(window: tauri::WebviewWindow, st: State<'_, S
      tauri::async_runtime::spawn_blocking(move || crate::orchestration::overview::read(&st)).await.map_err(err)?.map_err(err)
  }
  
 +/// Save the Settings form. `base` is the copy it was opened with: only what differs from it is changed
-+/// (see settings_patch::save_edits). Remote, backups, devices and the appearance record have their own commands.
++/// (see settings_patch::save_form). Remote, backups, devices and the appearance record have their own commands.
  #[tauri::command]
 -pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
 -    let mut s = settings;
@@ -90,37 +98,26 @@ index 4bd872ee90489667564279081c09fd0b9ef2e539..e02b35cb74db3e1033b37814a8aac030
 -    crate::optimization::notices::configure(&st.store, s.heartbeat_minutes > 0).map_err(err)?;
 -    let now_all = s.auto_approve == "all" && cur.auto_approve != "all";
 -    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
-+pub fn settings_set(st: State<'_, Shared>, settings: settings_patch::Json, base: Option<settings_patch::Json>) -> R<Settings> {
-+    let (cur, s) = settings_patch::save_edits(&st, settings, base.as_ref()).map_err(err)?;
-+    let notices = crate::optimization::notices::configure(&st.store, st.settings().heartbeat_minutes > 0);
-     // Handoffs apply only to workers started from now on (or since they were last turned on).
-     projects::autopilot::sync_enabled(&st);
+-    // Handoffs apply only to workers started from now on (or since they were last turned on).
+-    projects::autopilot::sync_enabled(&st);
 -    // Just switched to "Everything": answer the requests already waiting too.
 -    if now_all {
-+    // Just switched to "Everything": answer the requests already waiting too, unless it was turned off again.
-+    if s.auto_approve == "all" && cur.auto_approve != "all" {
-         let st2 = st.inner().clone();
+-        let st2 = st.inner().clone();
 -        tauri::async_runtime::spawn(async move { projects::approve_waiting(&st2).await });
-+        tauri::async_runtime::spawn(async move {
-+            if st2.settings().auto_approve == "all" {
-+                projects::approve_waiting(&st2).await
-+            }
-+        });
-     }
-+    notices.map_err(|e| format!("Your settings were saved, but worker notices couldn't be set up: {e:#}"))?;
-     Ok(s)
- }
- 
+-    }
+-    Ok(s)
++pub fn settings_set(st: State<'_, Shared>, settings: settings_patch::Json, base: Option<settings_patch::Json>) -> R<Settings> {
++    settings_patch::save_form(&st, settings, base.as_ref()).map_err(err)
++}
++
 +/// Change only appearance settings, and only if they still are as `expected` (see settings_patch::patch).
 +#[tauri::command]
 +pub fn preferences_patch(st: State<'_, Shared>, expected: settings_patch::Json, changes: settings_patch::Json) -> R<settings_patch::PatchAnswer> {
 +    settings_patch::patch(&st, &expected, &changes).map_err(err)
-+}
-+
+ }
+ 
  #[tauri::command]
- pub fn accounts_list(st: State<'_, Shared>) -> R<Vec<Account>> {
-     st.store.accounts().map_err(err)
-@@ -1358,12 +1355,12 @@ pub async fn remote_status(st: State<'_, Shared>) -> R<RemoteStatus> {
+@@ -1358,12 +1341,12 @@ pub async fn remote_status(st: State<'_, Shared>) -> R<RemoteStatus> {
  
  #[tauri::command]
  pub fn remote_set(st: State<'_, Shared>, app: AppHandle, enabled: bool, port: u16, public_host: String) -> R<()> {
@@ -138,7 +135,7 @@ index 4bd872ee90489667564279081c09fd0b9ef2e539..e02b35cb74db3e1033b37814a8aac030
      crate::remote::apply(&app, st.inner());
      Ok(())
  }
-@@ -1447,17 +1444,17 @@ pub fn backup_status(st: State<'_, Shared>) -> R<BackupStatus> {
+@@ -1447,17 +1430,17 @@ pub fn backup_status(st: State<'_, Shared>) -> R<BackupStatus> {
  
  #[tauri::command]
  pub fn backup_configure(st: State<'_, Shared>, repo: String, hours: u32, media: bool, sync: Option<bool>, device_name: Option<String>) -> R<()> {
@@ -167,7 +164,7 @@ index 4bd872ee90489667564279081c09fd0b9ef2e539..e02b35cb74db3e1033b37814a8aac030
      Ok(())
  }
  
-@@ -1657,16 +1654,20 @@ pub async fn sync_resolve(app: AppHandle, st: State<'_, Shared>, keep_mine: bool
+@@ -1657,16 +1640,20 @@ pub async fn sync_resolve(app: AppHandle, st: State<'_, Shared>, keep_mine: bool
  /// Save the device list and where new local workers run. Desktop only.
  #[tauri::command]
  pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceConfig>, default_device: String, visual_device: Option<String>) -> R<()> {
@@ -197,7 +194,7 @@ index 4bd872ee90489667564279081c09fd0b9ef2e539..e02b35cb74db3e1033b37814a8aac030
      crate::chats::emit_raw(&st, "settings-changed", serde_json::json!({}));
      Ok(())
  }
-@@ -1674,11 +1675,11 @@ pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceCon
+@@ -1674,11 +1661,11 @@ pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceCon
  /// Where new local workers run ("" = this computer): the quick "Move local work to …" switch.
  #[tauri::command]
  pub fn devices_default(st: State<'_, Shared>, device: String) -> R<()> {
@@ -214,7 +211,7 @@ index 4bd872ee90489667564279081c09fd0b9ef2e539..e02b35cb74db3e1033b37814a8aac030
      crate::chats::emit_raw(&st, "settings-changed", serde_json::json!({}));
      Ok(())
  }
-@@ -1739,11 +1740,11 @@ pub fn runners_rule(st: State<'_, Shared>) -> R<serde_json::Value> {
+@@ -1739,11 +1726,11 @@ pub fn runners_rule(st: State<'_, Shared>) -> R<serde_json::Value> {
  /// The runner service patterns (Settings → Devices → Runners).
  #[tauri::command]
  pub fn runners_patterns(st: State<'_, Shared>, patterns: Vec<String>) -> R<()> {
@@ -303,22 +300,52 @@ index a1c72c6674f3423fd8e4bf68cfc6e1c5ca53086c..6b6d6b6828358bdcdd2773d7df05204b
          "accounts_list" => res(commands::accounts_list(app.state())),
          "account_rename" => res(commands::account_rename(app.state(), arg(&a, "id")?, arg(&a, "name")?)),
          "setup_status" => res(commands::setup_status(app.state()).await),
+diff --git a/src-tauri/src/settings_form_payloads.json b/src-tauri/src/settings_form_payloads.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..aadec4a58ce4e12edecd939d41ecf3d70320b732
+--- /dev/null
++++ b/src-tauri/src/settings_form_payloads.json
+@@ -0,0 +1,22 @@
++{
++"A": [
++{"settings":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":["cargo test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":5,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"off","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"base":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":["cargo test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":5,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"all","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"saved":true,"then":{"auto_approve":"off","max_workers":3,"user_name":"You","allowed_sites":["example.com"],"command_allowlist":["cargo test"]}},
++{"settings":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":["cargo test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"Ada","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":5,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"off","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"base":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":["cargo test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":5,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"off","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"saved":true,"then":{"auto_approve":"off","max_workers":3,"user_name":"Ada","allowed_sites":["example.com"],"command_allowlist":["cargo test"]}}
++],
++"B": [
++{"elsewhere":{"auto_approve":"off","max_workers":1}},
++{"settings":{"claude_path":"","codex_path":"","max_workers":8,"command_allowlist":["cargo test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":5,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"all","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"base":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":["cargo test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":5,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"all","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"saved":false,"then":{"auto_approve":"off","max_workers":1,"user_name":"You","allowed_sites":["example.com"],"command_allowlist":["cargo test"]}},
++{"settings":{"claude_path":"","codex_path":"","max_workers":1,"command_allowlist":["cargo test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":7,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"off","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"base":{"claude_path":"","codex_path":"","max_workers":1,"command_allowlist":["cargo test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":5,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"off","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"saved":true,"then":{"auto_approve":"off","max_workers":1,"user_name":"You","allowed_sites":["example.com"],"command_allowlist":["cargo test"]}}
++],
++"C": [
++{"settings":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":[" make test ","cargo  test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"Ada","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["www.example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":7,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"all","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"base":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":[" make test ","cargo  test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["www.example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":7,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"all","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"saved":true,"then":{"auto_approve":"all","max_workers":3,"user_name":"Ada","allowed_sites":["www.example.com"],"command_allowlist":[" make test ","cargo  test"]}}
++],
++"D": [
++{"elsewhere":{"allowed_sites":["www.example.com","docs.example.org"],"command_allowlist":[" make test ","cargo  test"," npm test "]}},
++{"settings":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":[" make test ","cargo  test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"Ada","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["www.example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":7,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"all","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"base":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":[" make test ","cargo  test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["www.example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":7,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"all","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"saved":true,"then":{"auto_approve":"all","max_workers":3,"user_name":"Ada","allowed_sites":["www.example.com","docs.example.org"],"command_allowlist":[" make test ","cargo  test"," npm test "]}}
++],
++"edited lists": [
++{"settings":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":[" make test ","cargo  test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":7,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"all","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"base":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":[" make test ","cargo  test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["www.example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":7,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"all","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"saved":true,"then":{"auto_approve":"all","max_workers":3,"user_name":"You","allowed_sites":["example.com"],"command_allowlist":[" make test ","cargo  test"]}},
++{"settings":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":["make test","npm test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":7,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"all","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"base":{"claude_path":"","codex_path":"","max_workers":3,"command_allowlist":[" make test ","cargo  test"],"theme":"ink","theme_light":"paper","theme_dark":"navy","github_enabled":false,"notifications":true,"claude_branch_pattern":"claude/{ticket}-{slug}","codex_branch_pattern":"codex/{ticket}-{slug}","claude_model":"","codex_model":"","user_name":"You","mcp_servers":[],"gh_path":"","github_confirm_writes":false,"auto_update":true,"allowed_sites":["example.com"],"remote_enabled":false,"remote_port":47613,"remote_public_host":"","coordinator_rules":"","worker_rules":"","reviewer_rules":"","visual_rules":"","heartbeat_minutes":7,"stall_minutes":20,"resume_after_restart":false,"autonomous_handoffs":true,"cloud_first":true,"cloud_overflow":false,"cloud_overflow_limit":2,"cloud_task_limit":12,"settings_version":2,"adaptive_routing":true,"parking_auto":true,"index_auto":true,"font":"inter","text_size":15,"ui_zoom":100,"ui_preferences":{},"chunked_replies":true,"coordinator_delegates":true,"web_research":true,"auto_approve":"all","devices":[{"name":"laptop","host":"laptop","council":"","repos":{"p1":"~/Hearthwood"}}],"default_device":"","visual_device":"","runner_units":["actions.runner.*","hearthwood-d*"]},"saved":true,"then":{"auto_approve":"all","max_workers":3,"user_name":"You","allowed_sites":["example.com"],"command_allowlist":["make test","npm test"]}}
++]
++}
 diff --git a/src-tauri/src/settings_patch.rs b/src-tauri/src/settings_patch.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ef851241502c0420de2d950b34fddf1d6aeeff0b
+index 0000000000000000000000000000000000000000..2f0d34c5ce8999d6a8ab3bfd53a0da7803cf97d9
 --- /dev/null
 +++ b/src-tauri/src/settings_patch.rs
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,175 @@
 +//! Every change to the saved settings while Council runs. Each one holds the settings' write lock from
 +//! reading them until the file and then memory are replaced, so none can undo what another just changed.
 +//! What a window sends may be based on an old copy: see `patch` and `save_edits`.
 +//! docs/ui131-settings-patch.md describes both.
 +
++use crate::projects;
 +use crate::settings::Settings;
 +use crate::state::AppState;
 +use anyhow::{bail, Context, Result};
 +use serde::Serialize;
 +use serde_json::Value;
++use std::sync::Arc;
 +
 +pub type Json = serde_json::Map<String, Value>;
 +
@@ -418,8 +445,12 @@ index 0000000000000000000000000000000000000000..ef851241502c0420de2d950b34fddf1d
 +            }
 +            bail!("Nothing was saved. This page is from an older Council and may show old values of: {names}. Reload it, then change them again");
 +        }
++        let commands = edits.contains_key("command_allowlist");
 +        *s = from_json(now, edits)?;
-+        s.command_allowlist = s.command_allowlist.iter().map(|c| c.trim().to_string()).collect();
++        // A list that wasn't edited stays exactly as it is.
++        if commands {
++            s.command_allowlist = s.command_allowlist.iter().map(|c| c.trim().to_string()).collect();
++        }
 +        for p in [&s.claude_path, &s.codex_path] {
 +            if !p.trim().is_empty() {
 +                crate::paths::validate_executable(p, &st.paths.home)?;
@@ -427,6 +458,25 @@ index 0000000000000000000000000000000000000000..ef851241502c0420de2d950b34fddf1d
 +        }
 +        Ok(())
 +    })
++}
++
++/// `save_edits`, and then what a changed setting has to start or stop.
++pub fn save_form(st: &Arc<AppState>, sent: Json, base: Option<&Json>) -> Result<Settings> {
++    let (before, after) = save_edits(st, sent, base)?;
++    let notices = crate::optimization::notices::configure(&st.store, st.settings().heartbeat_minutes > 0);
++    // Handoffs apply only to workers started from now on (or since they were last turned on).
++    projects::autopilot::sync_enabled(st);
++    // Just switched to "Everything": answer the requests already waiting too, unless it was turned off again.
++    if after.auto_approve == "all" && before.auto_approve != "all" {
++        let st = st.clone();
++        tauri::async_runtime::spawn(async move {
++            if st.settings().auto_approve == "all" {
++                projects::approve_waiting(&st).await
++            }
++        });
++    }
++    notices.context("Your settings were saved, but worker notices couldn't be set up")?;
++    Ok(after)
 +}
 +
 +fn to_json(s: &Settings) -> Result<Json> {
@@ -461,12 +511,13 @@ index 0000000000000000000000000000000000000000..ef851241502c0420de2d950b34fddf1d
 +mod tests;
 diff --git a/src-tauri/src/settings_patch_tests.rs b/src-tauri/src/settings_patch_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d401ea8b9d95348e0281cba1859820bc9e454923
+index 0000000000000000000000000000000000000000..dc3154d4c2135acda5ddfbec3871c41c084826ac
 --- /dev/null
 +++ b/src-tauri/src/settings_patch_tests.rs
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,444 @@
 +use super::*;
 +use crate::mcp::{tools, Grant, Owner};
++use crate::projects::worker::{Cmd, Registration};
 +use crate::store::{ProjectInput, Store};
 +use serde_json::json;
 +use std::sync::{mpsc, Arc};
@@ -505,10 +556,21 @@ index 0000000000000000000000000000000000000000..d401ea8b9d95348e0281cba1859820bc
 +    fn break_saving(&self) {
 +        std::fs::create_dir(self.st.paths.settings_file().with_extension("toml.tmp")).unwrap();
 +    }
++    fn project(&self) -> String {
++        self.st.store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), instructions: String::new(), repo_path: None, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), coordinator_rules: String::new(), reviewer_account_id: None, both_reply: false, board: None }).unwrap().id
++    }
 +    fn coordinator(&self) -> Grant {
-+        let p = self.st.store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), instructions: String::new(), repo_path: None, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), coordinator_rules: String::new(), reviewer_account_id: None, both_reply: false, board: None }).unwrap();
-+        let c = self.st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
-+        Grant { owner: Owner::Coordinator, project_id: p.id, thread_id: c.id }
++        let p = self.project();
++        let c = self.st.store.create_thread_kind(&p, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
++        Grant { owner: Owner::Coordinator, project_id: p, thread_id: c.id }
++    }
++    /// A running worker whose request waits for the user, and what Council tells that worker.
++    async fn waiting(&self) -> tokio::sync::mpsc::UnboundedReceiver<Cmd> {
++        let t = self.st.store.create_thread(&self.project(), "task", "-", "claude", "a", None, "read_only", "user").unwrap();
++        self.st.store.add_item(&t.id, "approval", "Bash", "rm -r x", None, Some("open"), None).unwrap();
++        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
++        self.st.workers.lock().await.insert(t.id, Registration::fixture(t.generation, tx));
++        rx
 +    }
 +    /// `change_settings` with `args`; `meanwhile` happens while its card waits, then the user answers.
 +    async fn draft(&self, args: Value, answer: &str, meanwhile: impl FnOnce(&Home)) -> Result<String> {
@@ -830,6 +892,73 @@ index 0000000000000000000000000000000000000000..d401ea8b9d95348e0281cba1859820bc
 +    assert!(h.draft(json!({"max_workers": 8}), "Allow", Home::break_saving).await.is_err());
 +    assert_eq!(h.json(), before);
 +}
++
++/// What the Settings page really sent in Settings.save.mounted.test.ts, on the real settings. It also shows that the
++/// preview those tests run on answers as this does.
++#[tokio::test]
++async fn what_the_settings_page_sends_is_saved_as_its_tests_expect() {
++    let all: Json = serde_json::from_str(include_str!("settings_form_payloads.json")).unwrap();
++    assert_eq!(all.keys().collect::<Vec<_>>(), ["A", "B", "C", "D", "edited lists"]);
++    for (name, steps) in &all {
++        let steps = steps.as_array().unwrap();
++        let h = Home::new();
++        let opened = steps.iter().find_map(|s| s.get("base")).unwrap();
++        h.set(|s| *s = from_json(to_json(s).unwrap(), obj(opened.clone())).unwrap());
++        let mut told = h.waiting().await;
++        for step in steps {
++            if let Some(changes) = step.get("elsewhere") {
++                h.set(|s| *s = from_json(to_json(s).unwrap(), obj(changes.clone())).unwrap());
++                continue;
++            }
++            let before = h.json();
++            let saved = save_form(&h.st, obj(step["settings"].clone()), Some(&obj(step["base"].clone())));
++            assert_eq!(json!(saved.is_ok()), step["saved"], "{name}: {:?}", saved.err());
++            let now = h.json();
++            for (key, value) in step["then"].as_object().unwrap() {
++                assert_eq!(&now[key], value, "{name}: {key}");
++            }
++            assert!(step["saved"] == true || now == before, "{name}");
++        }
++        // No save switched to Everything, so the waiting request still waits for the user.
++        assert!(tokio::time::timeout(Duration::from_millis(200), told.recv()).await.is_err(), "{name} answered a request");
++        assert_eq!(h.st.store.open_approvals().unwrap().len(), 1, "{name}");
++    }
++}
++
++#[tokio::test]
++async fn only_a_deliberate_switch_to_everything_answers_waiting_requests() {
++    let h = Home::new();
++    h.set(|s| s.auto_approve = "off".into());
++    let mut told = h.waiting().await;
++    let base = h.json();
++    // A form that still shows Everything from before.
++    let old = with(&base, json!({"auto_approve": "all"}));
++    save_form(&h.st, with(&old, json!({"user_name": "Ada"})), Some(&old)).unwrap();
++    assert!(tokio::time::timeout(Duration::from_millis(200), told.recv()).await.is_err());
++    save_form(&h.st, old, Some(&base)).unwrap();
++    let answer = tokio::time::timeout(Duration::from_secs(5), told.recv()).await.unwrap();
++    assert!(matches!(answer, Some(Cmd::Answer { allow: true, remember: false, .. })));
++}
++
++#[test]
++fn lists_that_werent_edited_stay_exactly_as_they_are() {
++    let h = Home::new();
++    let sites = ["www.example.com"].map(String::from).to_vec();
++    let commands = [" make test ", "cargo  test"].map(String::from).to_vec();
++    h.set(|s| (s.allowed_sites, s.command_allowlist) = (sites.clone(), commands.clone()));
++    let base = h.json();
++    for base in [Some(&base), None] {
++        save_edits(&h.st, with(&h.json(), json!({"user_name": if base.is_some() { "Ada" } else { "Eve" }})), base).unwrap();
++        assert_eq!((h.now().allowed_sites, h.now().command_allowlist), (sites.clone(), commands.clone()));
++    }
++    // Another window adds an entry to each.
++    h.set(|s| { s.allowed_sites.push("example.org".into()); s.command_allowlist.push(" npm test ".into()) });
++    save_edits(&h.st, with(&base, json!({"reviewer_rules": "Read."})), Some(&base)).unwrap();
++    assert_eq!((h.now().allowed_sites.len(), h.now().command_allowlist), (2, vec![" make test ".into(), "cargo  test".into(), " npm test ".to_string()]));
++    let now = h.json();
++    save_edits(&h.st, with(&now, json!({"command_allowlist": [" make test "]})), Some(&now)).unwrap();
++    assert_eq!(h.now().command_allowlist, ["make test"]);
++}
 diff --git a/src/App.appearance.mounted.test.ts b/src/App.appearance.mounted.test.ts
 index 48f2e3c3b2f2232f19af6e4dab0a16276aa34b22..27b99c846e0716860234ec09b6b5b5501d8496f6 100644
 --- a/src/App.appearance.mounted.test.ts
@@ -935,10 +1064,10 @@ index 18962f6bd0fd388bd504b073a154457ce50799fa..00246e1920dfd1f373a0b23ef1be6f0f
    accountAdd: (kind: BackendKind, name: string, folder: string) =>
      invoke<Account>("account_add", { account: { kind, name, folder } }),
 diff --git a/src/lib/devmock.ts b/src/lib/devmock.ts
-index c37711e3ff83042c5c93ab9aa7a2bd73576c0f78..abefc67c25696d4f9b4d0ef71075dc3f0a19f997 100644
+index c37711e3ff83042c5c93ab9aa7a2bd73576c0f78..b98fa751ce4c624e08491b71d96b4feef972bc97 100644
 --- a/src/lib/devmock.ts
 +++ b/src/lib/devmock.ts
-@@ -163,6 +163,31 @@ const indexMock: IndexTopic[] = [
+@@ -163,6 +163,32 @@ const indexMock: IndexTopic[] = [
  ];
  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
  
@@ -964,13 +1093,14 @@ index c37711e3ff83042c5c93ab9aa7a2bd73576c0f78..abefc67c25696d4f9b4d0ef71075dc3f
 +  const refused = edits.filter((k) => (base ? !sameJson(base[k], now[k]) : !WITHOUT_BASE.includes(k))).map((k) => k.replaceAll("_", " ")).join(", ");
 +  if (refused) throw base ? `Nothing was saved, because these settings were changed elsewhere meanwhile: ${refused}. Discard your changes to see the current settings, then change them again` : `Nothing was saved. This page is from an older Council and may show old values of: ${refused}. Reload it, then change them again`;
 +  settings = { ...settings, ...JSON.parse(JSON.stringify(Object.fromEntries(edits.map((k) => [k, sent[k]])))) };
++  if (edits.includes("command_allowlist")) settings.command_allowlist = settings.command_allowlist.map((c) => c.trim());
 +  return settings;
 +}
 +
  export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
    await wait(150);
    function timeline(items: Item[]) {
-@@ -217,9 +242,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
+@@ -217,9 +243,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
          if (cmd === "orchestration_set") policies.set(key, policy);
          return { policy, models: [], usage: [], agents: [] };
        }
@@ -978,6 +1108,8 @@ index c37711e3ff83042c5c93ab9aa7a2bd73576c0f78..abefc67c25696d4f9b4d0ef71075dc3f
 +      // Copies, as over the real IPC. Both saves follow settings_patch.rs.
        case "settings_get": return JSON.parse(JSON.stringify(settings));
 -      case "settings_set": settings = { ui_preferences: {}, ...JSON.parse(JSON.stringify(args.settings)) }; return JSON.parse(JSON.stringify(settings));
++      // For tests: settings.toml as another Council or a hand edit left it, with nothing normalized.
++      case "test_settings_file": settings = { ...settings, ...JSON.parse(JSON.stringify(args.changes)) }; return null;
 +      case "settings_set": case "preferences_patch": return JSON.parse(JSON.stringify(cmd === "settings_set" ? saveEdits(args) : patchPreferences(args)));
        case "accounts_list": return accounts;
        case "account_add": {
@@ -1186,16 +1318,17 @@ index 23646170ba4b211e53ee3b5c8566c9c25d1e6cef..364c3e39e4257f0f96136324e8f3c464
  });
 diff --git a/src/views/Settings.save.mounted.test.ts b/src/views/Settings.save.mounted.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..45894f020b633fb54354cf0477ba559777f803cd
+index 0000000000000000000000000000000000000000..1c9b2aafa009e84fca24e11155fe0ef4a5294c47
 --- /dev/null
 +++ b/src/views/Settings.save.mounted.test.ts
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,243 @@
 +// @vitest-environment jsdom
 +import { afterEach, beforeEach, expect, it, vi } from "vitest";
 +import { mount, tick, unmount } from "svelte";
 +import Settings from "./Settings.svelte";
 +import { app } from "../lib/state.svelte";
 +import { api, type Settings as Saved } from "../lib/api.svelte";
++import { mockInvoke } from "../lib/devmock";
 +
 +let view: ReturnType<typeof mount>;
 +let opened: Saved;
@@ -1213,14 +1346,59 @@ index 0000000000000000000000000000000000000000..45894f020b633fb54354cf0477ba5597
 +  await tick();
 +}
 +async function elsewhere(changes: Partial<Saved>) {
-+  const now = await api.settingsGet();
-+  await api.settingsSet({ ...now, ...changes }, now);
++  await mockInvoke("test_settings_file", { changes });
++  steps.push({ elsewhere: changes });
 +}
++
++// What the form really sends is kept in a file that settings_patch_tests.rs replays on the real backend.
++// Write it again with VITE_UPDATE_PAYLOADS=1.
++const PAYLOADS = "src-tauri/src/settings_form_payloads.json";
++type Step = { elsewhere: Partial<Saved> } | { settings: Saved; base: Saved; saved: boolean; then: Partial<Saved> };
++let steps: Step[] = [];
++const copy = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
++function record() {
++  steps = [];
++  const save = app.saveSettings.bind(app);
++  vi.spyOn(app, "saveSettings").mockImplementation(async (settings, base) => {
++    const sent = copy({ settings, base });
++    const error = await save(settings, base).then(() => null, (e) => e);
++    const { auto_approve, max_workers, user_name, allowed_sites, command_allowlist } = error ? await store() : copy(app.settings!);
++    steps.push({ ...sent, saved: !error, then: { auto_approve, max_workers, user_name, allowed_sites, command_allowlist } });
++    if (error) throw error;
++  });
++}
++async function sameAsReplayed(name: string) {
++  const fs = await vi.importActual<{ readFileSync(p: string, e: string): string; writeFileSync(p: string, s: string): void }>("node:fs");
++  const all = JSON.parse(fs.readFileSync(PAYLOADS, "utf8"));
++  if (import.meta.env.VITE_UPDATE_PAYLOADS) {
++    all[name] = steps;
++    const text = Object.entries(all).map(([k, v]) => `${JSON.stringify(k)}: [\n${(v as Step[]).map(x => JSON.stringify(x)).join(",\n")}\n]`);
++    fs.writeFileSync(PAYLOADS, `{\n${text.join(",\n")}\n}\n`);
++  } else expect(steps).toEqual(all[name]);
++}
++/** Reads what is stored even while a test holds back the form's own reads. */
++const store = () => mockInvoke<Saved>("settings_get");
++/** Opens the form on other settings than beforeEach did. */
++async function reopen(changes: Partial<Saved>) {
++  await unmount(view);
++  await elsewhere(changes);
++  app.settings = opened = await store();
++  record();
++  view = mount(Settings, { target: document.body });
++  await tick();
++}
++async function save(done = "Saved.") {
++  button("Save")!.click();
++  await tick();
++  await vi.waitFor(() => expect(text()).toContain(done));
++  await tick();
++}
++const value = (css: string) => $<HTMLInputElement>(css).value;
 +
 +beforeEach(async () => {
 +  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
 +  localStorage.setItem("council.settingsTab", "general");
-+  await elsewhere({ auto_approve: "all", max_workers: 3, user_name: "You", allowed_sites: ["example.com"] });
++  await elsewhere({ auto_approve: "all", max_workers: 3, user_name: "You", allowed_sites: ["example.com"], command_allowlist: ["cargo test"] });
 +  opened = await api.settingsGet();
 +  app.settings = opened;
 +  app.view = { kind: "settings" };
@@ -1278,11 +1456,120 @@ index 0000000000000000000000000000000000000000..45894f020b633fb54354cf0477ba5597
 +  button("Save")!.click();
 +  await vi.waitFor(async () => expect(await api.settingsGet()).toMatchObject({ max_workers: 5, allowed_sites: ["example.com", "example.org"] }));
 +});
++
++it("A: Discard during a save shows its result, and an unrelated save later keeps approvals off", async () => {
++  await reopen({ auto_approve: "all" });
++  await tab("Workers");
++  await type("#aa", "off");
++  button("Save")!.click();
++  await tick();
++  button("Discard")!.click();
++  await tick();
++  expect(value("#aa")).toBe("all");
++  await vi.waitFor(() => expect(text()).toContain("Saved."));
++  expect(value("#aa")).toBe("off");
++  expect(button("Save")).toBeUndefined();
++  await tab("General");
++  await type("#un", "Ada");
++  await save();
++  await tab("Workers");
++  expect(value("#aa")).toBe("off");
++  expect(await store()).toEqual({ ...opened, auto_approve: "off", user_name: "Ada" });
++  await sameAsReplayed("A");
++});
++
++it("B: Discard while the settings are read again after a conflict shows the current ones", async () => {
++  await reopen({ auto_approve: "all", max_workers: 3 });
++  await tab("Workers");
++  await type("#mw", "8");
++  await elsewhere({ auto_approve: "off", max_workers: 1 });
++  let answer = () => {};
++  const read = vi.spyOn(api, "settingsGet").mockImplementation(async () => {
++    const now = await store();
++    await new Promise<void>(done => { answer = done; });
++    return now;
++  });
++  await save("changed elsewhere meanwhile: max workers");
++  await vi.waitFor(() => expect(read).toHaveBeenCalled());
++  await new Promise(done => setTimeout(done, 200));
++  button("Discard")!.click();
++  await tick();
++  expect(value("#mw")).toBe("3");
++  // Typed after Discard, so it stays.
++  await type("#hb", "7");
++  answer();
++  await vi.waitFor(() => expect(value("#mw")).toBe("1"));
++  expect([value("#aa"), value("#hb")]).toEqual(["off", "7"]);
++  read.mockRestore();
++  await save();
++  expect(await store()).toEqual({ ...opened, auto_approve: "off", max_workers: 1, heartbeat_minutes: 7 });
++  await sameAsReplayed("B");
++});
++
++const ODD = { allowed_sites: ["www.example.com"], command_allowlist: [" make test ", "cargo  test"] };
++it("C: lists that weren't edited stay exactly as they are", async () => {
++  await reopen(ODD);
++  await type("#un", "Ada");
++  await save();
++  expect(await store()).toEqual({ ...opened, ...ODD, user_name: "Ada" });
++  await sameAsReplayed("C");
++});
++
++it("D: a name save succeeds and keeps list entries that another window added", async () => {
++  await reopen(ODD);
++  await type("#un", "Ada");
++  const added = { allowed_sites: [...ODD.allowed_sites, "docs.example.org"], command_allowlist: [...ODD.command_allowlist, " npm test "] };
++  await elsewhere(added);
++  await save();
++  expect(await store()).toEqual({ ...opened, ...added, user_name: "Ada" });
++  await tab("Workers");
++  expect(value("#ws")).toBe("www.example.com\ndocs.example.org");
++  await sameAsReplayed("D");
++});
++
++it("normalizes only the list that was edited", async () => {
++  await reopen(ODD);
++  await tab("Workers");
++  await type("#ws", "https://www.Example.com/docs\nexample.com");
++  await save();
++  expect(await store()).toMatchObject({ allowed_sites: ["example.com"], command_allowlist: ODD.command_allowlist });
++  await type("#al", " make test \n\nnpm test ");
++  await save();
++  expect(await store()).toMatchObject({ allowed_sites: ["example.com"], command_allowlist: ["make test", "npm test"] });
++  await sameAsReplayed("edited lists");
++});
++
++it("sends a second Save after the first, with what was typed in between", async () => {
++  await reopen({});
++  await type("#un", "Ada");
++  button("Save")!.click();
++  await type("#un", "Eve");
++  button("Save")!.click();
++  await vi.waitFor(async () => expect((await store()).user_name).toBe("Eve"));
++  await vi.waitFor(() => expect(text()).toContain("Saved."));
++  expect(value("#un")).toBe("Eve");
++  expect(steps.map(s => "settings" in s && s.settings.user_name)).toEqual(["Ada", "Eve"]);
++});
++
++it("keeps what is typed after a Discard during a save", async () => {
++  await reopen({ auto_approve: "all" });
++  await tab("Workers");
++  await type("#aa", "off");
++  button("Save")!.click();
++  await tick();
++  button("Discard")!.click();
++  await type("#mw", "5");
++  await type("#ws", "example.com\nexample.org");
++  await vi.waitFor(() => expect(value("#aa")).toBe("off"));
++  expect([value("#mw"), value("#ws")]).toEqual(["5", "example.com\nexample.org"]);
++  await save();
++  expect(await store()).toMatchObject({ auto_approve: "off", max_workers: 5, allowed_sites: ["example.com", "example.org"] });
++});
 diff --git a/src/views/Settings.svelte b/src/views/Settings.svelte
-index 98214bf4fe1bcf2a299b9ec7854c85ffaca5b60a..64a353105dbb8b7710462c112d7992797578e28d 100644
+index 98214bf4fe1bcf2a299b9ec7854c85ffaca5b60a..3be7be7f24994fb41ef558f70de96fed3c8e6294 100644
 --- a/src/views/Settings.svelte
 +++ b/src/views/Settings.svelte
-@@ -24,30 +24,33 @@
+@@ -24,32 +24,58 @@
    let saveErr = $state<string | null>(null);
  
    $effect(() => {
@@ -1292,14 +1579,34 @@ index 98214bf4fe1bcf2a299b9ec7854c85ffaca5b60a..64a353105dbb8b7710462c112d799279
 -      sitesText = (draft.allowed_sites ?? []).join("\n");
 -      baseline = current();
 -    }
-+    if (!draft && app.settings) discard();
++    if (!draft && app.settings) load();
    });
  
++  let saving = false;
++  /** Save was clicked while another save was under way. */
++  let again = false;
++  /** Discard was clicked while a save was under way. */
++  let discarded = false;
++  /** The form as it was last saved or discarded. What differs from it was typed since. */
++  let mark = { form: null as Settings | null, allow: "", sites: "" };
++  const marked = () => ({ form: edited(), allow: allowText, sites: sitesText });
++
    async function save() {
 -    if (!draft) return;
++    again = saving;
++    if (saving) return;
++    saving = true;
++    do {
++      again = false;
++      await saveNow();
++    } while (again && current() !== baseline);
++    saving = false;
++  }
++  async function saveNow() {
 +    const sent = edited();
 +    if (!sent || !base) return;
-+    const [allow, sites] = [allowText, sitesText];
++    mark = marked();
++    discarded = false;
      saveErr = saveMsg = null;
 -    const s: Settings = { ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] };
      try {
@@ -1307,19 +1614,11 @@ index 98214bf4fe1bcf2a299b9ec7854c85ffaca5b60a..64a353105dbb8b7710462c112d799279
 -      if (app.settings) {
 -        const { theme, theme_light, theme_dark, font, text_size, ui_zoom, ui_preferences } = $state.snapshot(app.settings);
 -        Object.assign(s, { theme, theme_light, theme_dark, font, text_size, ui_zoom, ui_preferences });
+-      }
+-      await app.saveSettings(s);
 +      // Only what differs from `base` is changed: the rest may be newer than this form.
 +      await app.saveSettings(sent, base);
-+      const typed = edited();
-+      const [allowNow, sitesNow] = [allowText, sitesText];
-+      discard();
-+      // Keep what was typed while it was saving.
-+      if (typed && draft) {
-+        const later = Object.entries(typed).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(sent[k as keyof Settings]));
-+        Object.assign(draft, Object.fromEntries(later));
-+        if (allowNow !== allow) allowText = allowNow;
-+        if (sitesNow !== sites) sitesText = sitesNow;
-       }
--      await app.saveSettings(s);
++      showCurrent();
        saveMsg = "Saved.";
 -      baseline = current();
        void app.refreshStatus();
@@ -1327,25 +1626,57 @@ index 98214bf4fe1bcf2a299b9ec7854c85ffaca5b60a..64a353105dbb8b7710462c112d799279
        saveErr = String(e);
 +      // So that Discard shows the current settings when they were changed elsewhere.
 +      app.settings = await api.settingsGet().catch(() => app.settings);
++      if (discarded) showCurrent();
      }
    }
++  /** Shows the settings as they are now, keeping only what was typed since `mark`. */
++  function showCurrent() {
++    const [typed, before] = [marked(), mark];
++    load();
++    if (!typed.form || !draft) return;
++    for (const [k, v] of Object.entries(typed.form)) {
++      if (k !== "command_allowlist" && k !== "allowed_sites" && JSON.stringify(v) !== JSON.stringify(before.form?.[k as keyof Settings])) Object.assign(draft, { [k]: v });
++    }
++    if (typed.allow !== before.allow) allowText = typed.allow;
++    if (typed.sites !== before.sites) sitesText = typed.sites;
++  }
  
-@@ -100,12 +103,16 @@
+ 
+   // ---- sections ----
+@@ -100,16 +126,31 @@
        /* private window */
      }
    }
 -  const current = () => (draft ? JSON.stringify({ ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] }) : "");
-+  const edited = (): Settings | null => (draft ? { ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] } : null);
++  // A list that wasn't edited is sent exactly as it was read, also when it would be written differently here.
++  const edited = (): Settings | null => (draft ? {
++    ...$state.snapshot(draft),
++    command_allowlist: allowText === lines(draft.command_allowlist) ? $state.snapshot(draft.command_allowlist) : allowText.split("\n").map((l) => l.trim()).filter(Boolean),
++    allowed_sites: sitesText === lines(draft.allowed_sites) ? $state.snapshot(draft.allowed_sites) : [...new Set(sitesText.split("\n").map(site).filter(Boolean))],
++  } : null);
++  const lines = (list: string[] | undefined) => (list ?? []).join("\n");
 +  const current = () => (draft ? JSON.stringify(edited()) : "");
 +  /** The settings this form shows edits of. */
 +  let base: Settings | null = null;
    let baseline = $state("");
    const dirty = $derived(!!draft && baseline !== "" && current() !== baseline);
-   function discard() {
+-  function discard() {
++  function load() {
      if (!app.settings) return;
 -    draft = structuredClone($state.snapshot(app.settings));
+-    allowText = draft.command_allowlist.join("\n");
+-    sitesText = (draft.allowed_sites ?? []).join("\n");
 +    base = structuredClone($state.snapshot(app.settings));
 +    draft = structuredClone(base);
-     allowText = draft.command_allowlist.join("\n");
-     sitesText = (draft.allowed_sites ?? []).join("\n");
++    allowText = lines(draft.command_allowlist);
++    sitesText = lines(draft.allowed_sites);
      baseline = current();
+   }
++  function discard() {
++    load();
++    // A save that is under way goes on. The form shows its result when it's done.
++    [discarded, again, mark] = [true, false, marked()];
++  }
+ 
+   // ---- shared tools (MCP servers) ----
+   let candidates = $state<McpServer[] | null>(null);
