@@ -1,12 +1,13 @@
 """The synthetic sign-in CLI and its status cases (docs/account-provider-compatibility.md).
 
-`classify`, `clashes`, `shares_anthropic`, `preflight`, `child_env` and `holds` are the document's rules in code, as a reference for the
-app's own.
+`classify`, `clashes`, `shares_anthropic`, `shares_sign_in`, `local_overrides`, `preflight`, `child_env`, `holds` and
+`manual_state` are the document's rules in code, as a reference for the app's own.
 """
 import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -58,12 +59,63 @@ def shares_anthropic(profile, shared):
     return any(f.is_symlink() for f in inside) or clashes(own, shared)
 
 
-def preflight(kind, folder, fresh, code, out, err):
+def shares_sign_in(profile, others, names):
+    """Whether a sign-in file of this profile can also be another's. `names` are the files, such as `auth.json`.
+
+    Metadata only (lstat and stat): the files are never opened. What can't be looked at counts as shared."""
+    for name in names:
+        mine = Path(profile) / name
+        try:
+            info = os.lstat(mine)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        # A link, or a second name for the same file anywhere on the disk.
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return True
+        for other in others:
+            try:
+                # The same file at another path, through a mount or a link on the other side.
+                if os.path.samefile(mine, Path(other) / name):
+                    return True
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return True
+    return False
+
+
+SETTINGS_THAT_DECIDE = {"apiKeyHelper", "forceLoginMethod", "forceLoginGatewayUrl"}
+
+
+def local_overrides(kind, profile, names_allowed=False):
+    """Whether the profile's own files may set what `child_env` removed. In doubt, yes.
+
+    By default only whether the file is there. With `names_allowed` (see the document: the user decides), also the
+    names in Claude's settings.json. A value is never returned, and `.env` is never opened."""
+    own = Path(profile) / {"claude": "settings.json", "codex": ".env"}[kind]
+    if not os.path.lexists(own):
+        return False
+    if kind == "codex" or not names_allowed:
+        return True
+    try:
+        v = json.loads(own.read_text())
+        env = set(v.get("env", {}))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return True
+    return bool(SETTINGS_THAT_DECIDE & set(v)
+                or env & {*CASES["credential_variables"]["claude"], "CLAUDE_CONFIG_DIR", "ANTHROPIC_CONFIG_DIR"})
+
+
+def preflight(kind, folder, fresh, code, out, err, doubt=False):
     """What to do before a sign-in: "stop", "ask" for an explicit Replace, or "start".
 
     `fresh` means that Council has just made the folder for this, under a new name, and found it empty *before* it ran
     status there. It is needed, and so is a clean `signed_out`: a new folder can have a sign-in already (a keyring
     keeps it under the path), and in a used one a policy can hide it."""
+    if doubt:
+        return "stop"  # One of the checks above. No yes from the user lifts it.
     if kind == "claude" and not same_profile(claude_status(out), folder):
         return "stop"  # The sign-in would be stored in that other profile.
     return "start" if fresh and classify(kind, folder, code, out, err) == "signed_out" else "ask"
@@ -138,6 +190,26 @@ def holds(before, after):
     return "account_not_known"
 
 
+def manual_state(before, after, user_says_done):
+    """Where a sign-in in a terminal window stands. Snapshots are (result, email, loginExpiresAt).
+
+    Opening the page, the window closing, its exit code and an earlier sign-in say nothing about it."""
+    if not user_says_done:
+        return "pending"
+    if after[0] == "other_method":
+        return "other_method"
+    if after[0] != "subscription":
+        return "pending"
+    changed = before[0] in ("signed_out", "other_method") or (before[0] == "subscription" and any(
+        b and a and b != a for b, a in zip(before[1:], after[1:])))
+    if not changed:
+        return "pending"  # It may be the earlier sign-in that still shows.
+    return "saved" if after[1] else "confirm_account"
+
+
+STATE_FILE = ["fake-account-state"]
+
+
 class AccountFakes(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory()
@@ -167,8 +239,13 @@ class AccountFakes(unittest.TestCase):
         email = re.search(r'"email":"([^"]+)"', out)
         return result, email and email[1]
 
-    def preflight(self, kind, fresh, **env):
-        return preflight(kind, env.get(VARS[kind], self.home / f".{kind}"), fresh, *self.run_cli(kind, *STATUS[kind], **env))
+    def preflight(self, kind, fresh, doubt=False, **env):
+        return preflight(kind, env.get(VARS[kind], self.home / f".{kind}"), fresh,
+                         *self.run_cli(kind, *STATUS[kind], **env), doubt)
+
+    def full_snapshot(self, kind, **env):
+        ends = re.search(r'"loginExpiresAt":"([^"]+)"', self.run_cli(kind, *STATUS[kind], **env)[1])
+        return (*self.snapshot(kind, **env), ends and ends[1])
 
     def status(self, kind, **env):
         return self.snapshot(kind, **env)[0]
@@ -386,6 +463,112 @@ class AccountFakes(unittest.TestCase):
                 alias.symlink_to(moved)
                 self.assertEqual(self.status(kind, **{var: alias}), "signed_out")
                 self.assertEqual(self.status(kind, **{var: real}), "subscription")
+
+    def test_separate_folders_can_share_one_sign_in_file(self):
+        name = STATE_FILE[0]
+        for kind, var in VARS.items():
+            for how in ("symlink", "hard link", "link on the other side"):
+                with self.subTest(kind=kind, how=how):
+                    one, two = (self.profile(f"{kind}-{how}-{n}") for n in ("one", "two"))
+                    self.login(kind, "success", **{var: two if how != "link on the other side" else one})
+                    if how == "symlink":
+                        (one / name).symlink_to(two / name)
+                    elif how == "hard link":
+                        os.link(two / name, one / name)
+                    else:
+                        (two / name).symlink_to(one / name)
+                    # Neither the folders nor status show it.
+                    self.assertFalse(clashes(one, [two]))
+                    self.assertEqual(self.status(kind, **{var: one}), "subscription")
+                    with mock.patch("builtins.open", side_effect=AssertionError("opened")), \
+                            mock.patch("io.open", side_effect=AssertionError("opened")):
+                        doubt = shares_sign_in(one, [two], STATE_FILE)
+                    self.assertTrue(doubt)
+                    self.assertEqual(self.preflight(kind, False, doubt, **{var: one}), "stop")
+                    if kind == "claude":
+                        # Why: a sign-in to one changes the account of the other.
+                        self.login(kind, "second_account", **{var: one})
+                        self.assertEqual(self.snapshot(kind, **{var: two})[1], "second@example.com")
+
+    def test_what_counts_as_a_shared_sign_in_file(self):
+        one, two = self.profile("one"), self.profile("two")
+        mine, other = one / STATE_FILE[0], two / STATE_FILE[0]
+        self.assertFalse(shares_sign_in(one, [two], STATE_FILE))
+        mine.write_text("subscription")
+        other.write_text("subscription")
+        # The same content in two files is no sharing.
+        self.assertFalse(shares_sign_in(one, [two], STATE_FILE))
+        # A second name outside every known profile is enough: something else can change it.
+        os.link(mine, self.home / "elsewhere")
+        self.assertTrue(shares_sign_in(one, [], STATE_FILE))
+        (self.home / "elsewhere").unlink()
+        # A mount of the one file, which has neither a link nor a second name.
+        samefile = os.path.samefile
+        with mock.patch("os.path.samefile", lambda a, b: samefile(*(mine if Path(p) == other else p for p in (a, b)))):
+            self.assertTrue(shares_sign_in(one, [two], STATE_FILE))
+        # Not allowed to look, a link to nothing, or no file at all where one belongs.
+        with mock.patch("os.lstat", side_effect=PermissionError):
+            self.assertTrue(shares_sign_in(one, [two], STATE_FILE))
+        mine.unlink()
+        mine.symlink_to(self.home / "gone")
+        self.assertTrue(shares_sign_in(one, [two], STATE_FILE))
+        mine.unlink()
+        mine.mkdir()
+        self.assertTrue(shares_sign_in(one, [two], STATE_FILE))
+
+    # ---- what a profile's own files set again
+
+    def test_a_codex_profiles_own_env_file_undoes_the_clean_environment(self):
+        named = self.profile("named")
+        env = child_env("codex", named, {})
+        self.assertFalse(local_overrides("codex", named))
+        self.login("codex", **env)
+        for line, status in (("OPENAI_FEDERATION_RULE_ID=fixture", "other_method"), ("OPENAI_API_KEY=fixture", "unknown")):
+            with self.subTest(line=line):
+                (named / ".env").write_text(line + "\n")
+                self.assertEqual(self.status("codex", **env), status)
+                # Council passed nothing, so its own list looks clean.
+                self.assertEqual(self.last_call()["credential_vars"], [])
+                self.assertEqual(self.preflight("codex", False, local_overrides("codex", named), **env), "stop")
+        # One that only sets something harmless is refused too. It isn't opened to find out.
+        (named / ".env").write_text("UNRELATED=x\n")
+        self.assertEqual(self.status("codex", **env), "subscription")
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("opened")):
+            self.assertTrue(local_overrides("codex", named, names_allowed=True))
+        (named / ".env").unlink()
+        (named / ".env").symlink_to(self.home / "gone")
+        self.assertTrue(local_overrides("codex", named))
+
+    def test_a_claude_profiles_settings_undo_the_clean_environment(self):
+        named, other = self.profile("named"), self.profile("other")
+        env, own = child_env("claude", named, {}), named / "settings.json"
+        self.login("claude", **env)
+        for settings, status in (({"env": {"ANTHROPIC_API_KEY": "fixture"}}, "other_method"),
+                                 ({"env": {"CLAUDE_CODE_SIMPLE": "1"}}, "signed_out"),
+                                 ({"env": {"CLAUDE_CONFIG_DIR": str(other)}}, "unknown"),
+                                 ({"env": {"CLAUDE_SECURESTORAGE_CONFIG_DIR": str(other)}}, "signed_out"),
+                                 ({"apiKeyHelper": "/example/helper"}, "other_method")):
+            with self.subTest(settings=settings):
+                own.write_text(json.dumps(settings))
+                self.assertEqual((self.status("claude", **env), self.last_call()["credential_vars"]), (status, []))
+                self.assertTrue(local_overrides("claude", named))
+                self.assertTrue(local_overrides("claude", named, names_allowed=True))
+                self.assertEqual(self.preflight("claude", False, local_overrides("claude", named), **env), "stop")
+        # ANTHROPIC_CONFIG_DIR leads back to a shared store, and the subscription still shows. Only the check sees it.
+        own.write_text(json.dumps({"env": {"ANTHROPIC_CONFIG_DIR": str(other)}}))
+        self.assertEqual(self.status("claude", **env), "subscription")
+        self.assertTrue(local_overrides("claude", named, names_allowed=True))
+
+    def test_settings_that_leave_the_sign_in_alone(self):
+        named = self.profile("named")
+        own = named / "settings.json"
+        own.write_text(json.dumps({"model": "example", "env": {"UNRELATED": "x"}}))
+        # Without leave to read the names, the file alone is a doubt.
+        self.assertEqual([local_overrides("claude", named, names_allowed=n) for n in (False, True)], [True, False])
+        for unreadable in ("", "{", "[]", '{"env": 1}', '"text"'):
+            with self.subTest(unreadable=unreadable):
+                own.write_text(unreadable)
+                self.assertTrue(local_overrides("claude", named, names_allowed=True))
 
     # ---- what a new Codex profile still inherits
 
@@ -621,6 +804,54 @@ class AccountFakes(unittest.TestCase):
                 (first, ("other_method", None), "other_method"), (first, ("unknown", None), "unknown")):
             with self.subTest(before=before, after=after):
                 self.assertEqual(holds(before, after), expect)
+
+    # ---- the terminal window, where the user finishes it
+
+    def manual(self, before, done, **env):
+        return manual_state(before, self.full_snapshot("claude", **env), done)
+
+    def test_a_manual_sign_in_waits_for_the_code_and_the_user(self):
+        for start in ("signed out", "signed in"):
+            with self.subTest(start=start):
+                env = child_env("claude", self.profile(start), {})
+                if start == "signed in":
+                    self.login("claude", "success", **env)
+                before = self.full_snapshot("claude", **env)
+                with self.waiting("claude", "needs_code", **env) as child:
+                    # The page is open. An earlier sign-in reads as signed in all along.
+                    self.assertEqual(self.status("claude", **env), "subscription" if start == "signed in" else "signed_out")
+                    self.assertEqual(self.manual(before, False, **env), "pending")
+                    # Said too early, it is still pending: nothing new is stored.
+                    self.assertEqual(self.manual(before, True, **env), "pending")
+                    self.assertIsNone(child.poll())
+                    self.say("code_entered", "")
+                    self.assertEqual(child.wait(10), 0)
+                # Stored, but the user hasn't said so yet.
+                self.assertEqual(self.manual(before, False, **env), "pending")
+                self.assertEqual(self.manual(before, True, **env), "saved")
+                (self.home / "code_entered").unlink()
+
+    def test_a_manual_sign_in_that_is_given_up_never_succeeds(self):
+        self.login("claude")
+        before = self.full_snapshot("claude")
+        # The same as closing the window at the code.
+        self.cancel("claude", "needs_code")
+        self.assertEqual(self.status("claude"), "subscription")
+        self.assertEqual([self.manual(before, done) for done in (False, True)], ["pending", "pending"])
+
+    def test_manual_states(self):
+        first, later = ("subscription", "first@example.com", "2031"), ("subscription", "first@example.com", "2032")
+        second, out = ("subscription", "second@example.com", "2032"), ("signed_out", None, None)
+        for before, after, expect in (
+                (out, first, "saved"), (first, second, "saved"), (first, later, "saved"), (first, first, "pending"),
+                (out, out, "pending"), (first, out, "pending"), (first, ("unknown", None, None), "pending"),
+                # Older versions give no end date, so the same account can't be told from no new sign-in.
+                (first, ("subscription", "first@example.com", None), "pending"),
+                (("unknown", None, None), first, "pending"), (out, ("subscription", None, None), "confirm_account"),
+                (out, ("other_method", None, None), "other_method")):
+            with self.subTest(before=before, after=after):
+                self.assertEqual(manual_state(before, after, True), expect)
+                self.assertEqual(manual_state(before, after, False), "pending")
 
     # ---- Codex callback ports, shared by the whole computer
 

@@ -18,6 +18,8 @@ Beside the symlink a test may write:
                             finished just before the user cancelled
             browser_failed  no browser opens, and the CLI doesn't say so. It waits until a test writes
                             `opened_by_hand`; then the callback works and the profile becomes `subscription`
+            needs_code      the browser shows a code. It waits until a test writes `code_entered` (its content
+                            is never read), then the profile becomes `subscription`
             unreachable     the page opens but can't reach the callback: waits like `wait`, whatever is opened
           Any other word exits 64. When nothing is stored, `claude` keeps the earlier sign-in. `codex`
           has already cleared it, as 0.180.0 does before the browser opens.
@@ -49,6 +51,11 @@ is free: it ends nobody there and exits 1. (The real one tries each port for abo
 `claude` also reads a store that all its profiles share: `fake-active-profile` in ANTHROPIC_CONFIG_DIR, else
 in .config/anthropic under HOME. `oidc_federation` in it ranks above a stored subscription and `user_oauth`
 below. How the real status shows either isn't known; here it is an unknown method.
+
+A profile's own files can set variables too, over the ones it was given: `env` in settings.json (`claude`)
+and .env (`codex`). `apiKeyHelper` in settings.json decides the status. Each stored `claude` sign-in has a
+later `loginExpiresAt` than the one before (its format is assumed). A sign-in file is written in place, so
+one that two profiles share changes for both.
 
 With CLAUDE_CODE_SIMPLE `claude` can't see a stored subscription, and a sign-in gives a Console account: it goes
 to the shared store as `user_oauth`, and the profile's subscription is removed. With CLAUDE_SECURESTORAGE_CONFIG_DIR
@@ -118,6 +125,18 @@ def state_file(folder):
     return folder / STATE
 
 
+def settings(folder):
+    f = folder / "settings.json"
+    return json.loads(f.read_text()) if KIND == "claude" and f.exists() else {}
+
+
+def load_own_variables(folder):
+    """What the profile's own files set. They win over what the CLI was given."""
+    os.environ.update(settings(folder).get("env", {}))
+    if KIND == "codex" and (folder / ".env").exists():
+        os.environ.update(line.split("=", 1) for line in (folder / ".env").read_text().splitlines() if "=" in line)
+
+
 def simple():
     return KIND == "claude" and bool(os.environ.get("CLAUDE_CODE_SIMPLE"))
 
@@ -126,9 +145,12 @@ def anthropic_folder():
     return Path(os.environ.get("ANTHROPIC_CONFIG_DIR") or Path(os.environ["HOME"]) / ".config/anthropic")
 
 
-def show(case, folder):
+def show(case, folder, ends=None):
     c = DATA[KIND][case]
-    sys.stdout.write(c["stdout"].replace("{folder}", json.dumps(str(folder))[1:-1]))
+    out = c["stdout"].replace("{folder}", json.dumps(str(folder))[1:-1])
+    if ends and KIND == "claude":
+        out = json.dumps({**json.loads(out), "loginExpiresAt": ends}, separators=(",", ":")) + "\n"
+    sys.stdout.write(out)
     sys.stderr.write(c["stderr"])
     return c["exit"]
 
@@ -155,18 +177,20 @@ def status(folder):
             return show(case, folder)
     if simple():
         return show("signed_out", folder)
+    if KIND == "claude" and "apiKeyHelper" in settings(folder):
+        return show("api_key_helper", folder)
     modelled = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
     if any(os.environ.get(n) for n in DATA["credential_variables"][KIND] if n != modelled):
         return show(FORGOTTEN[KIND], folder)
     if KIND == "codex" and (HERE / "policy_hides").exists():
         return show("signed_out", folder)
     state = state_file(folder)
-    stored = state.read_text().strip() if state.exists() else "signed_out"
+    stored, *ends = state.read_text().split() if state.exists() else ["signed_out"]
     active = anthropic_folder() / "fake-active-profile"
     if KIND == "claude" and active.exists() and stored != "api_key":
         if active.read_text().strip() == "oidc_federation" or stored == "signed_out":
             return show("unknown_method", folder)
-    return show(stored, folder)
+    return show(stored, folder, *ends)
 
 
 def alive(port):
@@ -217,7 +241,7 @@ def login(folder, device):
 
 
 STORES = {"success": "subscription", "second_account": "second_account", "api_key": "api_key",
-          "stored_then_wait": "second_account", "browser_failed": "subscription"}
+          "stored_then_wait": "second_account", "browser_failed": "subscription", "needs_code": "subscription"}
 WORDS = {*STORES, "denied", "not_saved", "claims_success", "wait", "unreachable"}
 
 
@@ -235,7 +259,9 @@ def finish_login(folder, device, lost):
             anthropic_folder().mkdir(parents=True, exist_ok=True)
             (anthropic_folder() / "fake-active-profile").write_text("user_oauth")
         else:
-            state_file(folder).write_text(STORES[does])
+            count = int(word("sign-ins", "0")) + 1
+            (HERE / "sign-ins").write_text(str(count))
+            state_file(folder).write_text(f"{STORES[does]} {2030 + count}-01-01T00:00:00Z")
 
     if does == "stored_then_wait":
         store()
@@ -245,9 +271,9 @@ def finish_login(folder, device, lost):
     if device:
         print("Synthetic one-time code: EXAMPLE", flush=True)
     waits = ("wait", "stored_then_wait", "unreachable")
-    if does in (*waits, "browser_failed"):
-        by_hand = HERE / "opened_by_hand"
-        ended = wait(lambda: lost() or (does == "browser_failed" and by_hand.exists()))
+    by_user = {"browser_failed": "opened_by_hand", "needs_code": "code_entered"}
+    if does in (*waits, *by_user):
+        ended = wait(lambda: lost() or (does in by_user and (HERE / by_user[does]).exists()))
         if ended and lost():
             return fail("Synthetic failure: another sign-in took the callback port")
         if not ended:
@@ -277,6 +303,8 @@ def main():
         return 0
     if args not in logins + statuses:
         return fail("fake_account_cli: unsupported arguments", 64)
+    load_own_variables(folder)
+    folder = Path(os.environ.get(var) or folder)
     if KIND == "claude" and word("redirect"):
         folder = Path(word("redirect"))
     # Only a folder that was asked for by name has to exist already.
