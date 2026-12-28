@@ -1,0 +1,730 @@
+diff --git a/src/lib/WorkersPane.svelte b/src/lib/WorkersPane.svelte
+index 7abc703a5ec3b6f00b99b14d5f2e388869f49010..e65f278a4ec4854b803483ef4be57e0a34ddc477 100644
+--- a/src/lib/WorkersPane.svelte
++++ b/src/lib/WorkersPane.svelte
+@@ -1,11 +1,12 @@
+ <script lang="ts">
++  import { untrack } from "svelte";
+   import { app } from "./state.svelte";
+   import { chat } from "./chat.svelte";
+   import { projects, cloudListDetail, elapsed } from "./projects.svelte";
+   import { byNeed, isFinished } from "./reviewers";
+   import BackendMark from "./BackendMark.svelte";
+   import PendingApprovals from "./PendingApprovals.svelte";
+-  import { api, isRemote, remoteState, type WorkerRow } from "./api.svelte";
++  import { api, isRemote, remoteState, streamLost, type WorkerRow } from "./api.svelte";
+   import { isCodexHistory } from "./codexHistory";
+   import { replyTime } from "./replyTime";
+   import { workItems } from "./workers/work";
+@@ -36,13 +37,20 @@
+   let details = $state(false);
+ 
+   // Reopening the Remote connection doesn't confirm the state of a worker.
+-  // Wait for the existing project store to replace the snapshot we saw offline.
++  // Wait for the project store to replace the snapshot we saw offline with one
++  // it requested after the gap.
+   let offlineRows = $state.raw<WorkerRow[] | null>(null);
+   $effect.pre(() => {
+     if (remoteState.offline) offlineRows = projects.workers;
+     else if (offlineRows !== projects.workers) offlineRows = null;
+   });
+-  const connected = $derived(!remoteState.offline && offlineRows !== projects.workers);
++  const connected = $derived(!remoteState.offline && offlineRows !== projects.workers && !projects.workersStale);
++  // A single failed request also shows Remote as offline while the event stream
++  // stays open, so no reconnect follows it. A lost stream asks when it reopens.
++  $effect(() => {
++    if (isRemote && !connected && !remoteState.offline && !streamLost())
++      untrack(() => projects.confirmWorkers().catch(() => {}));
++  });
+ 
+   // This pane spans projects. Resolve reviewer numbers only within their own
+   // project. The clock updates ages on the visible page, never the whole list.
+diff --git a/src/lib/api.svelte.ts b/src/lib/api.svelte.ts
+index 8bc50306696605e2f342b9568c0ed616f84e089c..ab7f15758a01bf7a293786ba9d5787605fb5a26e 100644
+--- a/src/lib/api.svelte.ts
++++ b/src/lib/api.svelte.ts
+@@ -47,6 +47,8 @@ type Listener = (payload: unknown) => void;
+ const listeners = new Map<string, Set<Listener>>();
+ let source: EventSource | null = null;
+ let lostAt = 0;
++/** The event stream dropped and hasn't reopened. A request may still get through meanwhile. */
++export const streamLost = () => lostAt > 0;
+ function ensureSource() {
+   if (source) return;
+   source = new EventSource("/api/events");
+diff --git a/src/lib/projects.svelte.ts b/src/lib/projects.svelte.ts
+index ee275e389dc6067b25e79871826f374009a03ebc..204fe3fa18c464e26bb624767f4f4fcd0d258182 100644
+--- a/src/lib/projects.svelte.ts
++++ b/src/lib/projects.svelte.ts
+@@ -14,6 +14,9 @@ function turnFinished(status: Thread["status"]) {
+   return status === "idle" || status === "failed" || status === "usage_limit";
+ }
+ 
++/** Waits before asking again for a worker list that failed after a Remote gap. Then it's the next event's turn. */
++const CONFIRM_RETRY = [1_000, 3_000, 10_000, 30_000];
++
+ class ProjectStore {
+   // These API snapshots are replaced wholesale. Deep proxies for every row
+   // and history item add dependencies on each navigation.
+@@ -89,6 +92,10 @@ class ProjectStore {
+     this.started = true;
+     observeThreads((e, prior) => this.onEvent(e, prior));
+     await onEvent("remote-reconnected", () => {
++      // Events were missed. Nothing else asks for the workers again.
++      this.gapAfter = this.workerRequest;
++      this.workersStale = true;
++      this.confirmWorkers().catch(() => {});
+       // Bind the gap to the visit and the message visible at reconnect.
+       // A later delta may already belong to a different reply.
+       const view = this.view;
+@@ -147,6 +154,7 @@ class ProjectStore {
+     if (request < this.workersApplied) return;
+     this.workersApplied = request;
+     this.workers = workers;
++    if (request > this.gapAfter) this.workersStale = false;
+     const by: Record<string, Thread[]> = {};
+     for (const w of this.workers) (by[w.thread.project_id] ??= []).push(w.thread);
+     this.threads = by;
+@@ -154,6 +162,32 @@ class ProjectStore {
+     this.archived = new Set(this.workers.filter((w) => w.archived).map((w) => w.thread.id));
+   }
+ 
++  /** Remote only: the workers on screen are from before a gap in the connection. */
++  workersStale = $state(false);
++  /** The last request sent before that gap. Its answer may be just as old. */
++  private gapAfter = 0;
++  private confirming: { request: number; done: Promise<void> } | null = null;
++  private confirmTimer: number | undefined;
++
++  /** Request the workers once for everyone waiting on the same gap. A failure is asked again a few times, never on a schedule. */
++  confirmWorkers(attempt = 0): Promise<void> {
++    if (this.confirming && this.confirming.request > this.gapAfter) return this.confirming.done;
++    window.clearTimeout(this.confirmTimer);
++    const done = this.loadWorkers();
++    const current = this.confirming = { request: this.workerRequest, done };
++    const settled = () => {
++      if (this.confirming !== current) return;
++      this.confirming = null;
++      // Any later list, such as one requested for a worker's event, will do.
++      const missing = () => this.workersApplied < current.request;
++      if (missing() && attempt < CONFIRM_RETRY.length) this.confirmTimer = window.setTimeout(() => {
++        if (missing()) this.confirmWorkers(attempt + 1).catch(() => {});
++      }, CONFIRM_RETRY[attempt]);
++    };
++    done.then(settled, settled);
++    return done;
++  }
++
+   async loadDecisions() {
+     try {
+       this.openDecisions = await api.decisionsOpen();
+diff --git a/src/lib/workers/WorkerQueue.svelte b/src/lib/workers/WorkerQueue.svelte
+index 4ca53e5b8194bcb1dead0355653a54db86fab64c..facf6e62d99dc7d8a34f100778aa0bb923f52d94 100644
+--- a/src/lib/workers/WorkerQueue.svelte
++++ b/src/lib/workers/WorkerQueue.svelte
+@@ -200,7 +200,7 @@
+           {#if w.dependencies === null}<p>Dependencies unknown</p>{/if}
+           {#if w.task}
+             {@const task = w.task}
+-            {#if task.stage !== "running" && task.stage !== "reviewing"}
++            {#if task.stage !== "running" && task.stage !== "reviewing" && !w.undelivered}
+               <p>{STAGE_LABEL[task.stage]}{task.ready_since ? " · " + ago(Date.now() - task.ready_since) : ""}</p>
+             {/if}
+             {#if task.untracked}<p>Untracked · {task.untracked}</p>{/if}
+diff --git a/src/lib/workers/Workspace.svelte b/src/lib/workers/Workspace.svelte
+index c1f66423c82c43634a1d3f3d97c522d77cea2aaa..cece0436931577d8182e570d47c74968a83d2e28 100644
+--- a/src/lib/workers/Workspace.svelte
++++ b/src/lib/workers/Workspace.svelte
+@@ -28,13 +28,13 @@
+     loading = true;
+     try {
+       if (isRemote) {
+-        await projects.loadWorkers();
++        await projects.confirmWorkers();
+       } else {
+         const next = await api.orchestrationDashboard(projectId);
+         if (visit !== generation) return;
+         if (next.project_id !== projectId) throw Error("The dashboard belongs to a different project.");
+         // Every launch passes through uncertain. Only a matching reservation
+-        // confirms a hold. A partial page never clears a reservation.
++        // confirms a hold. No page, not even a complete one, clears a task's own.
+         let reservations: Holds | undefined;
+         if (inTauri && next.tasks.some(t => t.queue_phase === "uncertain")) {
+           try {
+@@ -76,9 +76,13 @@
+       clearInterval(timer);
+     };
+   });
++  // On Remote any newer worker list answers for a request that failed here.
++  $effect(() => {
++    if (isRemote && projects.workers && !projects.workersStale) untrack(() => error = "");
++  });
+ 
+   const stale = $derived(!!data && !fresh(data, Math.max(chat.now, Date.now())));
+-  const connected = $derived(visible && !remoteState.offline && !error && !stale && !awaiting);
++  const connected = $derived(visible && !remoteState.offline && !error && !stale && !awaiting && !projects.workersStale);
+   const rows = $derived(workItems(projectId, projects.workers, data, observationTime(), connected, holds));
+   const byId = $derived(new Map(rows.map(w => [w.id, w])));
+   const summary = $derived(connected ? data?.summary : null);
+diff --git a/src/lib/workers/launchHolds.mounted.test.ts b/src/lib/workers/launchHolds.mounted.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..706168988c38ae4f1bf4505b7721aa73ecd6a921
+--- /dev/null
++++ b/src/lib/workers/launchHolds.mounted.test.ts
+@@ -0,0 +1,195 @@
++// @vitest-environment jsdom
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import { flushSync, mount, unmount } from "svelte";
++import { api, inTauri, type DashTask, type DispatchHold, type OrchestrationDashboard, type Thread } from "../api.svelte";
++import { app } from "../state.svelte";
++import { projects } from "../projects.svelte";
++import { mockDashboard } from "../dashboardMock";
++import Workspace from "./Workspace.svelte";
++import WorkersPane from "../WorkersPane.svelte";
++
++// The hold list is read on the desktop only.
++vi.hoisted(() => { Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true }); });
++
++const root = document.createElement("main");
++let view: ReturnType<typeof mount> | null = null;
++let data: OrchestrationDashboard;
++let held: DashTask, other: DashTask;
++type Page = Awaited<ReturnType<typeof api.orchestrationHolds>>;
++
++const clean = (e: Element | null | undefined) => (e?.textContent ?? "").replace(/\s+/g, " ").trim();
++const row = (t: DashTask) => [...root.querySelectorAll("article")].find(a => a.querySelector(".num")?.textContent === "T" + t.number);
++/** The number on a summary tile. */
++const count = (label: string) => {
++  const tile = [...root.querySelectorAll(".summary button")].find(b => b.querySelector("span:last-child")?.textContent === label)!;
++  return Number(tile.querySelector("strong")!.textContent);
++};
++const hold = (id: string, over: Partial<DispatchHold["hold"]> = {}) => ({
++  hold: { project: "p1", id, row: 1, revision: "a".repeat(64), attempt: 1, phase: "uncertain", worker_generation: 0, ...over },
++  project_name: "Test", title: "Held", worker_status: "failed", next_action: "Start", provider: "codex", account_id: "a", files: ["."],
++}) as DispatchHold;
++const page = (holds: DispatchHold[], next: number | null = null): Page => ({ total: holds.length, holds, next });
++
++async function poll() {
++  data = { ...data, generated_at: Date.now(), tasks: data.tasks.map(t => ({ ...t })) };
++  held = data.tasks.find(t => t.id === held.id)!;
++  other = data.tasks.find(t => t.id === other.id)!;
++  await vi.advanceTimersByTimeAsync(5000);
++  flushSync();
++}
++async function start() {
++  view = mount(Workspace, { target: root, props: { projectId: "p1" } });
++  flushSync();
++  await vi.advanceTimersByTimeAsync(0);
++  flushSync();
++}
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  document.body.append(root);
++  data = mockDashboard(Date.now());
++  // Only the two tasks under test can be held.
++  for (const t of data.tasks) t.queue_phase = null;
++  held = data.tasks[5];
++  other = data.tasks[2];
++  Object.assign(held, { status: "queued", dependencies: [], queue_phase: "launch_unknown" });
++  Object.assign(other, { status: "queued", dependencies: [], queue_phase: "queued" });
++  vi.spyOn(api, "orchestrationDashboard").mockImplementation(async () => data);
++  vi.spyOn(api, "orchestrationHolds").mockResolvedValue(page([]));
++  app.view = { kind: "project", section: "orchestration", id: "p1" };
++  projects.workers = [];
++});
++afterEach(async () => {
++  if (view) await unmount(view);
++  view = null;
++  root.remove();
++  root.replaceChildren();
++  projects.workers = [];
++  app.view = { kind: "ask" };
++  vi.useRealTimers();
++  vi.restoreAllMocks();
++});
++
++it.each<[string, () => Promise<Page>]>([
++  ["is missing", async () => { throw "Unavailable"; }],
++  ["is partial", async () => page([], 7)],
++  ["is complete and empty", async () => page([])],
++  ["is complete and names another task", async () => page([hold("w3")])],
++  ["is complete and names the same ID in another project", async () => page([hold("w6", { project: "p2" })])],
++])("keeps an unconfirmed launch on hold while another task launches and the hold list %s", async (_, list) => {
++  expect(inTauri).toBe(true);
++  const holds = vi.mocked(api.orchestrationHolds).mockImplementation(list);
++  await start();
++  const before = count("On hold");
++  expect(before).toBe(1);
++  expect(clean(row(held))).toContain("On hold");
++  expect(clean(row(held))).toContain("Launch unconfirmed");
++  expect(holds).not.toHaveBeenCalled();
++
++  other.queue_phase = "uncertain";
++  for (let i = 0; i < 3; i++) {
++    await poll();
++    expect(clean(row(held))).toContain("On hold");
++    expect(clean(row(held))).toContain("Launch unconfirmed");
++    expect(clean(row(held))).not.toContain("Waiting for dispatch");
++  }
++  expect(holds).toHaveBeenCalledTimes(3);
++  expect(count("On hold")).toBe(clean(row(other)).includes("On hold") ? 2 : 1);
++
++  Object.assign(other, { status: "working", queue_phase: "running" });
++  await poll();
++  expect(count("On hold")).toBe(1);
++  expect(clean(row(held))).toContain("Launch unconfirmed");
++});
++
++it("ends the hold only when the task's own queue phase changes", async () => {
++  other.queue_phase = "uncertain";
++  await start();
++  expect(count("On hold")).toBe(1);
++  held.title = "Renamed";
++  await poll();
++  expect(count("On hold")).toBe(1);
++  held.queue_phase = "queued";
++  await poll();
++  expect(count("On hold")).toBe(0);
++  expect(clean(row(held))).toContain("Queued");
++  expect(clean(row(held))).toContain("Waiting for dispatch");
++});
++
++it("keeps a stopped task with an unconfirmed launch in the Active list", async () => {
++  Object.assign(held, { status: "stopped", stage: "stopped" });
++  await start();
++  expect(clean(row(held))).toContain("On hold");
++  other.queue_phase = "uncertain";
++  await poll();
++  expect(clean(row(held))).toContain("On hold");
++  expect(count("On hold")).toBe(1);
++});
++
++it("keeps the hold in the list and in Activity when a newer worker record arrives before the dashboard", async () => {
++  await start();
++  const pane = mount(WorkersPane, { target: root });
++  try {
++    flushSync(() => {
++      projects.workers = [{ project_name: "Test", account_name: "Test", running: false, thread: {
++        id: held.id, number: held.number, title: held.title, status: "stopped", backend: held.backend,
++        cloud: held.cloud, updated_at: (held.updated_at ?? 0) + 1, kind: "worker", project_id: "p1",
++      } as Thread }];
++    });
++    expect(count("On hold")).toBe(1);
++    expect(clean(root.querySelector(".wrow .status"))).toContain("On hold");
++    other.queue_phase = "uncertain";
++    await poll();
++    expect(count("On hold")).toBe(1);
++    expect(clean(root.querySelector(".wrow .status"))).toContain("On hold");
++  } finally {
++    await unmount(pane);
++  }
++});
++
++it.each<[string, () => Promise<Page>]>([
++  ["missing", async () => { throw "Unavailable"; }],
++  ["partial", async () => page([], 7)],
++  ["complete without it", async () => page([])],
++])("never says a task with an uncertain launch waits for dispatch when the hold list is %s", async (_, list) => {
++  vi.mocked(api.orchestrationHolds).mockImplementation(list);
++  held.queue_phase = "queued";
++  await start();
++  expect(clean(row(other))).toContain("Waiting for dispatch");
++  const unknown = count("Unknown");
++
++  other.queue_phase = "uncertain";
++  await poll();
++  expect(clean(row(other))).toContain("Unknown");
++  expect(clean(row(other))).toContain("Delivery unconfirmed");
++  expect(clean(row(other))).not.toMatch(/Queued|Waiting/);
++  expect(count("On hold")).toBe(0);
++  expect(count("Unknown")).toBe(unknown + 1);
++
++  flushSync(() => row(other)!.querySelector<HTMLButtonElement>(".entry")!.click());
++  expect(clean(row(other))).toContain("Hold status unknown");
++  expect(clean(row(other))).not.toMatch(/Ready to start|Waiting/);
++  // Other tasks are still told apart from it.
++  expect(clean(row(held))).toContain("Waiting for dispatch");
++});
++
++it("doesn't put an uncertain launch back behind its dependencies", async () => {
++  Object.assign(other, { queue_phase: "uncertain", dependencies: [held.id] });
++  await start();
++  expect(clean(row(other))).toContain("Delivery unconfirmed");
++  expect(clean(row(other))).not.toMatch(/Blocked|Waiting for/);
++});
++
++it("counts an uncertain launch as a hold once the list names it, and releases it when it no longer does", async () => {
++  other.queue_phase = "uncertain";
++  Object.assign(other, { status: "failed", stage: "failed" });
++  const holds = vi.mocked(api.orchestrationHolds).mockResolvedValue(page([hold(other.id)]));
++  await start();
++  expect(count("On hold")).toBe(2);
++  expect(clean(row(other))).toContain("Delivery unconfirmed");
++  holds.mockResolvedValue(page([]));
++  await poll();
++  expect(count("On hold")).toBe(1);
++  expect(clean(row(other))).toContain("Failed");
++  expect(clean(row(held))).toContain("Launch unconfirmed");
++});
+diff --git a/src/lib/workers/reconnect.remote.test.ts b/src/lib/workers/reconnect.remote.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..14befd143d9601bc341db054a8fddf95e2457a85
+--- /dev/null
++++ b/src/lib/workers/reconnect.remote.test.ts
+@@ -0,0 +1,301 @@
++// @vitest-environment jsdom
++import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
++import { flushSync, mount, unmount } from "svelte";
++import type { Thread, WorkerRow } from "../api.svelte";
++
++// Council Remote as served: no Tauri, the browser's fetch and one event stream.
++// Nothing here writes to the project store. Every row arrives as an answer.
++const net = vi.hoisted(() => {
++  vi.stubEnv("DEV", false);
++  const net = {
++    sources: [] as EventSource[],
++    calls: [] as string[],
++    workers: (): unknown => [],
++  };
++  vi.stubGlobal("EventSource", class extends EventTarget {
++    static CLOSED = 2;
++    readyState = 1;
++    constructor() {
++      super();
++      net.sources.push(this as unknown as EventSource);
++    }
++  });
++  const empty: Record<string, unknown> = { projects_list: [], decisions_open: [], chats_list: [] };
++  vi.stubGlobal("fetch", async (url: string) => {
++    const cmd = url.split("/").pop()!;
++    net.calls.push(cmd);
++    const answer = cmd === "workers_list" ? await net.workers() : { ok: empty[cmd] ?? null };
++    return { status: 200, json: async () => answer };
++  });
++  return net;
++});
++
++import { api, isRemote, remoteState } from "../api.svelte";
++import { app } from "../state.svelte";
++import { projects } from "../projects.svelte";
++import WorkersPane from "../WorkersPane.svelte";
++import Workspace from "./Workspace.svelte";
++
++const target = document.createElement("main");
++let views: ReturnType<typeof mount>[] = [];
++const worker = (number: number, status: string, running: boolean): WorkerRow => ({
++  project_name: "Test", account_name: "Seat", running,
++  thread: { id: "w" + number, number, title: "Task " + number, project_id: "p1", kind: "worker",
++    backend: "claude", status, cloud: false, updated_at: 1000 } as Thread,
++});
++const list = (status = "working", running = true) => ({ ok: [worker(1, status, running), worker(2, "queued", false)] });
++const requests = () => net.calls.filter(c => c === "workers_list").length;
++const status = (n: number) => [...target.querySelectorAll(".wrow")]
++  .find(r => r.querySelector(".num")!.textContent === "T" + n)!.querySelector(".status")!.textContent!.replace(/\s+/g, " ").trim();
++const wait = async (ms = 0) => { await vi.advanceTimersByTimeAsync(ms); flushSync(); };
++const minutes = 60_000;
++
++const drop = () => { net.sources[0].onerror!(new Event("error")); flushSync(); };
++const reopen = () => { net.sources[0].onopen!(new Event("open")); flushSync(); };
++async function outage(ms = 2000) {
++  drop();
++  await wait(ms);
++  reopen();
++}
++function deferred() {
++  let resolve!: (answer: unknown) => void, reject!: (e: unknown) => void;
++  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
++  return { promise, resolve, reject };
++}
++function show(component: typeof WorkersPane | typeof Workspace, props = {}) {
++  const view = mount(component as typeof Workspace, { target, props: props as { projectId: string } });
++  views.push(view);
++  flushSync();
++}
++const unknown = () => {
++  expect(status(1)).toBe("Unknown · No current update");
++  expect(status(2)).toBe("Unknown · Last recorded as queued");
++};
++const known = () => {
++  expect(status(1)).toBe("Running · Process confirmed");
++  expect(status(2)).toContain("Queued");
++};
++
++beforeAll(async () => {
++  vi.useFakeTimers();
++  net.workers = () => list();
++  await projects.init();
++  net.sources[0].onopen!(new Event("open"));
++  expect(isRemote).toBe(true);
++});
++beforeEach(async () => {
++  document.body.append(target);
++  net.workers = () => list();
++  await projects.loadWorkers();
++  app.view = { kind: "project", id: "p1", section: "chat" };
++  net.calls.length = 0;
++});
++afterEach(async () => {
++  for (const view of views) await unmount(view);
++  views = [];
++  // Settle whatever a test left failed or lost.
++  net.workers = () => list();
++  await outage(10);
++  await wait(minutes);
++  target.remove();
++  target.replaceChildren();
++  app.view = { kind: "ask" };
++  expect(net.sources).toHaveLength(1);
++});
++
++it("asks for the workers once after a short drop, stays Unknown until the answer and then shows it", async () => {
++  show(WorkersPane);
++  known();
++  expect(requests()).toBe(0);
++  drop();
++  unknown();
++  await wait(2000);
++  expect(requests()).toBe(0);
++
++  const answer = deferred();
++  net.workers = () => answer.promise;
++  reopen();
++  expect(remoteState.offline).toBe(false);
++  await wait(5000);
++  expect(requests()).toBe(1);
++  unknown();
++
++  answer.resolve(list("idle", false));
++  await wait();
++  expect(status(1)).toContain("Turn finished");
++  expect(status(2)).toContain("Queued");
++  // Quiet workers send no events. Nothing polls in their place.
++  await wait(10 * minutes);
++  expect(requests()).toBe(1);
++  expect(status(1)).toContain("Turn finished");
++});
++
++it("asks again after the network fails the request, and stops once it is answered", async () => {
++  show(WorkersPane);
++  let failures = 2;
++  net.workers = () => { if (failures-- > 0) throw new TypeError("Failed to fetch"); return list(); };
++  await outage();
++  await wait();
++  expect(requests()).toBe(1);
++  expect(remoteState.offline).toBe(true);
++  unknown();
++  await wait(1000);
++  expect(requests()).toBe(2);
++  unknown();
++  await wait(3000);
++  expect(requests()).toBe(3);
++  expect(remoteState.offline).toBe(false);
++  known();
++  await wait(10 * minutes);
++  expect(requests()).toBe(3);
++});
++
++it("asks again after Council answers the request with an error", async () => {
++  show(WorkersPane);
++  net.workers = () => ({ error: "Council is busy" });
++  await outage();
++  await wait();
++  expect(remoteState.offline).toBe(false);
++  expect(requests()).toBe(1);
++  unknown();
++  net.workers = () => list();
++  await wait(1000);
++  expect(requests()).toBe(2);
++  known();
++  await wait(10 * minutes);
++  expect(requests()).toBe(2);
++});
++
++it("gives up on a request that keeps failing instead of polling, and recovers on the next reconnect", async () => {
++  show(WorkersPane);
++  net.workers = () => ({ error: "Council is busy" });
++  await outage();
++  await wait(minutes);
++  const tried = requests();
++  expect(tried).toBe(5);
++  await wait(30 * minutes);
++  expect(requests()).toBe(tried);
++  unknown();
++  net.workers = () => list();
++  await outage();
++  await wait();
++  expect(requests()).toBe(tried + 1);
++  known();
++});
++
++it("lets a worker event's own request end the wait, without a second one", async () => {
++  show(WorkersPane);
++  net.workers = () => ({ error: "Council is busy" });
++  await outage();
++  await wait();
++  net.workers = () => list();
++  net.sources[0].onmessage!(new MessageEvent("message", { data: JSON.stringify({ name: "thread-event",
++    payload: { kind: "activity", thread_id: "w1", project_id: "p1", account_id: "a", generation: 1, text: "Reading" } }) }));
++  await wait(300);
++  expect(requests()).toBe(2);
++  known();
++  await wait(10 * minutes);
++  expect(requests()).toBe(2);
++});
++
++it("doesn't take an answer requested before the drop as confirmation", async () => {
++  show(WorkersPane);
++  const before = deferred(), after = deferred();
++  net.workers = () => before.promise;
++  const early = projects.loadWorkers();
++  net.workers = () => after.promise;
++  await outage();
++  before.resolve(list());
++  await early;
++  await wait();
++  expect(requests()).toBe(2);
++  unknown();
++  after.resolve(list());
++  await wait();
++  known();
++  expect(requests()).toBe(2);
++});
++
++it("asks again when the connection drops a second time before the first answer", async () => {
++  show(WorkersPane);
++  const first = deferred(), second = deferred();
++  net.workers = () => first.promise;
++  await outage();
++  net.workers = () => second.promise;
++  await outage();
++  expect(requests()).toBe(2);
++  first.resolve(list());
++  await wait();
++  unknown();
++  second.resolve(list("idle", false));
++  await wait();
++  expect(status(1)).toContain("Turn finished");
++  expect(requests()).toBe(2);
++});
++
++it("shares one request between the pane and the open monitor", async () => {
++  show(WorkersPane);
++  show(Workspace, { projectId: "p1" });
++  await wait();
++  known();
++  net.calls.length = 0;
++  const answer = deferred();
++  net.workers = () => answer.promise;
++  await outage();
++  await wait();
++  expect(requests()).toBe(1);
++  unknown();
++  answer.resolve(list());
++  await wait();
++  known();
++  expect(target.querySelector(".workspace")!.textContent).toContain("Process confirmed");
++  await wait(10 * minutes);
++  expect(requests()).toBe(1);
++});
++
++it("clears the monitor's failed refresh once the request succeeds", async () => {
++  show(Workspace, { projectId: "p1" });
++  await wait();
++  net.calls.length = 0;
++  net.workers = () => ({ error: "Council is busy" });
++  await outage();
++  await wait();
++  const monitor = target.querySelector(".workspace")!;
++  expect(monitor.textContent).toContain("Refresh failed.");
++  expect(monitor.textContent).not.toContain("Process confirmed");
++  net.workers = () => list();
++  await wait(1000);
++  expect(requests()).toBe(2);
++  expect(monitor.textContent).not.toContain("Refresh failed.");
++  expect(monitor.textContent).toContain("Process confirmed");
++});
++
++it("shows a pane opened during the wait as Unknown too", async () => {
++  const answer = deferred();
++  net.workers = () => answer.promise;
++  await outage();
++  show(WorkersPane);
++  unknown();
++  answer.resolve(list());
++  await wait();
++  known();
++  expect(requests()).toBe(1);
++});
++
++it("recovers when another request failed while the event stream stayed open", async () => {
++  show(WorkersPane);
++  const online = globalThis.fetch;
++  vi.stubGlobal("fetch", async () => { throw new TypeError("Failed to fetch"); });
++  await expect(api.projectsList()).rejects.toContain("Can't reach Council");
++  vi.stubGlobal("fetch", online);
++  flushSync();
++  unknown();
++  await wait(minutes);
++  expect(requests()).toBe(0);
++  await api.projectsList();
++  await wait();
++  expect(requests()).toBe(1);
++  known();
++  await wait(10 * minutes);
++  expect(requests()).toBe(1);
++});
+diff --git a/src/lib/workers/work.ts b/src/lib/workers/work.ts
+index a31288326a2b860e2586b0e844ee88b80eb5f8c6..2d6ca33fb775c852e50fb25886eb3da6d255a884 100644
+--- a/src/lib/workers/work.ts
++++ b/src/lib/workers/work.ts
+@@ -55,6 +55,8 @@ export interface WorkItem {
+   eventAt: number | null; activity: string | null; updated: number | null;
+   dependencies: string[] | null; reviewOf: string | null; blockers: string[];
+   task?: DashTask; hold: string | null;
++  /** Its launch was handed over and never confirmed. It no longer waits for dispatch, and isn't held either. */
++  undelivered: boolean;
+ }
+ 
+ export const fresh = (d: OrchestrationDashboard, now: number) =>
+@@ -86,6 +88,7 @@ function state(w: WorkItem, row: WorkerRow | undefined, proof: Evidence | undefi
+   if (t && t.status === w.status && isSavedHistory(t)) return status("Saved history", "done", "var(--muted)");
+   if (w.status === "queued") {
+     if (!connected) return category("unknown", "Last recorded as queued");
++    if (w.undelivered) return category("unknown", phases.uncertain);
+     if (w.cycle) return category("blocked", "Dependency cycle");
+     if (w.blockers.length) return category("blocked", "Waiting for dependencies");
+     return status("Queued", "time", "var(--muted)", w.dependencies ? "Waiting for dispatch" : "Dependencies unknown");
+@@ -197,8 +200,12 @@ export function workItems(projectId: string, workers: WorkerRow[], dashboard: Or
+     const backend = source.backend === "codex" ? "Codex" : "Claude";
+     const last = Math.max(time(t?.cloud_monitor?.last_event) ?? 0, time(t?.cloud_monitor?.last_activity) ?? 0);
+     const queue = stage ? task?.queue_phase : null;
+-    const phase = proof ? proof.hold.phase : held.get(id) ??
+-      (queue === "uncertain" || (queue === "launch_unknown" && holds?.complete) ? null : queue);
++    // Only the task's own queue phase ends an unconfirmed launch. The hold list
++    // names ended cloud workers alone, so a task missing from it proves nothing.
++    // An uncertain launch may still be on its way: it needs that list to be a hold.
++    const own = live ? task?.queue_phase : null;
++    const phase = own === "launch_unknown" ? own
++      : proof ? proof.hold.phase : held.get(id) ?? (queue === "uncertain" ? null : queue);
+     const hold = live && phase && Object.hasOwn(phases, phase) ? phases[phase] : null;
+     const unresolved = hold || conflict || proof?.blocking?.reason === "result_unverified"
+       || (status === "done" && task?.queue_phase && task.queue_phase !== "done");
+@@ -210,7 +217,7 @@ export function workItems(projectId: string, workers: WorkerRow[], dashboard: Or
+       updated: time(Math.max(t?.updated_at ?? 0, task?.updated_at ?? 0)),
+       dependencies: proof ? proof.dependencies?.map(d => d.id) ?? null : task ? [...new Set(task.dependencies)] : null,
+       reviewOf, blockers: [], cycle: false,
+-      task: stage && !unresolved ? task : undefined, hold,
++      task: stage && !unresolved ? task : undefined, hold, undelivered: own === "uncertain" && !hold,
+       finished: !unresolved && (["done", "stopped"].includes(status) || stage && task?.stage === "finished" || !!t && t.status === status && isSavedHistory(t)),
+     });
+   }
+@@ -226,7 +233,7 @@ export function workItems(projectId: string, workers: WorkerRow[], dashboard: Or
+   for (const w of items.values()) {
+     w.cycle = cyclic.has(w.id);
+     Object.assign(w, state(w, rows.get(w.id), evidence.get(w.id), now, connected));
+-    if (connected && w.status === "queued" && w.blockers.length && !w.cycle && !w.hold && !w.conflict) {
++    if (connected && w.status === "queued" && w.blockers.length && !w.cycle && !w.hold && !w.undelivered && !w.conflict) {
+       const dep = items.get(w.blockers[0]);
+       w.detail = dep && !dep.conflict ? "Waiting for T" + dep.number : "Dependency unknown";
+       if (w.blockers.length > 1) w.detail += " +" + (w.blockers.length - 1);
