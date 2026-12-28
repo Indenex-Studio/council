@@ -86,8 +86,10 @@ It runs what failed, what belongs with it, and everything the fix can reach. It 
 - **Every run since is written down.** Each run is listed in `src-tauri/target/` and in the record, and names the run
   before it. From a pass on, both must tell of the same runs in the same order, and of each run which checks it ran and
   how they ended, just as its own saved report does. The commit, its tree and the runs that passes were taken from have
-  to be the same in all of these, too. Whatever is missing, out of place, different or unreadable may
-  have been a failure, so nothing from before it counts. That includes a run that was cut off.
+  to be the same in all of these, too. Each run tells of every check once, as run or as reused. What it
+  reused must be the newest result that check had by then, with no change in between that the check can read. Whatever is
+  missing, told twice, out of place, different or unreadable may have been a failure, so nothing from before it counts.
+  That includes a run that was cut off.
 - **No file the check can read has changed since the commit it passed on.** Every path that differs between
   that commit and this one counts, with both ends of a move and what was deleted. That commit must still be
   in the checkout, and this one must be built on it. The comparison always starts from the commit the check really
@@ -111,21 +113,23 @@ It runs what failed, what belongs with it, and everything the fix can reach. It 
   so while there are any, in the checkout, above it or in cargo's home, nothing is left out. Four variables that differ from shell to shell don't count (`HARMLESS` in the
   script). Values are only kept as part of one hash. A session that was started again has other variables, so its first
   retry runs everything.
-- **What the tools and settings lead to is the same, too.** The retry follows each script on the path, each program or
-  settings file that a variable names, and npm's settings under any name, to the files and folders they speak of, and so on
-  from there. A program or library outside the system's folders, also one behind a link, counts with all of the folder it
-  was installed in (the one above `bin` or `lib`, or the one with its `package.json`) and with the libraries it is linked
-  with. Nothing is left out when that can't be done:
-  - `NODE_OPTIONS`, npm's `node-options` or a script hands Node anything but a few options known to load no file. So
-    `--require`, `--import` and `--loader` always run everything.
-  - A script uses a name that only comes about when it runs, in the home folder, the one for passing files or another that
-    is always in use. The same goes for a script lying right in such a folder that uses what lies beside it.
-  - A script or settings file is longer than 4 MB, or can't be read.
+- **What the tools and settings lead to is the same, too.** The retry follows each program on the path or named by a
+  variable, and npm's settings under any name, to the files and folders they speak of, and so on from there. A program or
+  library outside the system's folders, also one behind a link, counts with all of the folder it was installed in (the one
+  above `bin` or `lib`, or the one with its `package.json`) and with the libraries it is linked with. Nothing is run to
+  find any of this out, so whatever isn't written down word for word makes every check run:
+  - **A script** may hold only plain words, quoted or not, and variables whose value is known. A variable of its own, a
+    pattern (`*`), `$(...)`, `${x%/*}`, `$0`, `eval`, a pipe, a file it reads in, or a script in another language than the
+    shell's: each can name a program that nobody compared. Scripts that came with the container's image, with a system
+    package or from Claude itself are let off. They are told by the time of their last change, which can't be set.
+  - **A settings file that a variable names** may hold only values. One with a variable, a call, or a word such as
+    `include`, `source` or `import` can load the file beside it. `BASH_ENV` is read like a script.
+  - **Options for Node** may only be the few that are known to load no file, in `NODE_OPTIONS`, under any spelling of npm's
+    `node-options` and in a script. So `--require`, `--import` and `--loader` always run everything.
+  - **A file or folder that can't be compared,** because it is always in use, too long or can't be read.
 
-  What a script puts together in any other way, such as a path from the output of another program, can't be seen. Nor
-  can the paths inside a compiled program. Scripts of system packages are followed only to the files they name. Claude
-  cloud's own browser and helpers (`HELPERS` in the script) are compared but not followed, because no check starts them.
-  In the CLIs' own folders only programs are opened.
+  What the retry can't see is a path inside a compiled program, or one that a file of the checkout itself puts together, such
+  as `vite.config.ts`. In the CLIs' own folders only programs are opened.
 - **All of that still holds at the end.** When anything a reused check relies on changed while the others ran, the
   retry fails and says so.
 - **Its report, log and pictures from that run are all still there, unchanged.** They are copied to

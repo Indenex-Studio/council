@@ -38,6 +38,9 @@ def stand_in(name):
             while (told / name).read_text() in ("wait", ""):  # empty for a moment while it is written
                 time.sleep(0.02)
             say = (told / name).read_text()
+        if say.startswith("run "):  # a check that starts one of the tools
+            if subprocess.run(say[4:].split(), capture_output=True).returncode:
+                raise Failed("a tool failed")
         if say == "litter":
             (ROOT / "left-behind").write_text("x")
         if name == "build":  # like the real one, it makes the front end of this commit, also when it fails later
@@ -105,7 +108,7 @@ NPM = """#!/bin/sh
 [ "$1" = ci ] && cd .. && [ -d registry ] && { /bin/rm -rf repo/node_modules; /bin/cp -r registry repo/node_modules; }
 echo npm 1
 """
-TOOL = '#!/bin/sh\n[ "$TOOL_FAILS" = "${0##*/}" ] && exit 1\necho "$0 ${TOOL_SAYS:-1.0}"\n'
+TOOL = '#!/bin/sh\n[ "$TOOL_FAILS" = NAME ] && exit 1\necho "NAME $TOOL_SAYS"\n'
 
 
 class Repo(unittest.TestCase):
@@ -127,13 +130,13 @@ class Repo(unittest.TestCase):
         self.bin = self.home / "tools/bin"
         self.bin.mkdir(parents=True)
         for tool in ("npm", "rustc", "cargo", "node", "cc", "pkg-config", "dpkg-query"):
-            (self.bin / tool).write_text(TOOL)
+            (self.bin / tool).write_text(TOOL.replace("NAME", tool))
             (self.bin / tool).chmod(0o755)
         (self.bin / "npm").write_text(NPM)
         # Nothing else of this machine's path: every program on it, and its Node packages, would be looked at in every run.
         (self.bin / "git").symlink_to(shutil.which("git"))
         outside = {k: v for k, v in os.environ.items() if k in ("LANG", "LC_ALL", "TMPDIR")}
-        self.env = {**outside, "HOME": folder.name, "PATH": str(self.bin), "COUNCIL_PROOF_CLOUD": "1",
+        self.env = {**outside, "HOME": folder.name, "PATH": str(self.bin), "TOOL_SAYS": "1.0", "TOOL_FAILS": "", "COUNCIL_PROOF_CLOUD": "1",
                     "CLAUDE_CODE_REMOTE_SESSION_ID": "the author's session", "CLAUDE_CODE_CONTAINER_ID": "the author's container"}
         self.git("init", "-q")
         self.base = self.commit("main")
@@ -660,6 +663,64 @@ class NoReuse(Repo):
         runs.write_text(runs.read_text().replace('"fresh": ["types"]', '"fresh": []'))
         self.assertEqual(self.retry()[0], ALL)
 
+    def test_a_report_that_tells_of_a_check_twice_or_not_at_all_proves_nothing(self):
+        self.passed()
+        self.tell(types="fail")
+        self.change("src/main.ts", "// changed")
+        self.prove("--retry", code=1)
+        runs = self.store() / "runs.jsonl"
+        self.assertEqual(sorted(self.planned(-1)), sorted({*ALL} - {"types"}))
+        lines = runs.read_text().splitlines()
+        *before, start, end = [line for line in lines if line]
+        start, end = json.loads(start), json.loads(end)
+        first, words = json.loads(before[1])["run"], self.kept("proof.md")
+        saved, read = self.kept("proof.json").read_text(), words.read_text()
+        result = json.loads(saved)
+        types, one = next(s for s in result["steps"] if s["name"] == "types"), next(s for s in result["steps"] if s["name"] == "frontend")
+        old = {**{k: v for k, v in one.items() if k != "pass"}, "name": "types", "run": first, "commit": self.first, "tree": self.git("rev-parse", f"{self.first}^{{tree}}"),
+               "detail": "types works", "seconds": json.loads(before[1])["passed"]["types"]["seconds"]}
+        without = [s for s in result["steps"] if s["name"] != "types"]
+        offline = result["reused"][0]
+        self.assertEqual(offline["name"], "offline")
+        fresh = [n for n in start["fresh"] if n != "types"]
+        kept = {k: v for k, v in end["passed"].items() if k != "types"}
+
+        def told(steps, reused, fresh, passed, **more):
+            # As if the run had said this in all of its places: only what it says is wrong, not how it was written.
+            said = {**result, "steps": steps, "reused": reused, "pass": all(s["pass"] for s in steps), **more}
+            text = json.dumps(said)
+            self.kept("proof.json").write_text(text)
+            try:
+                words.write_text(proof.report(said))
+            except KeyError:
+                pass
+            files = {n: hashlib.sha256(self.kept(n).read_bytes()).hexdigest() for n in ("proof.json", "proof.md")}
+            runs.write_text("\n".join([*before, json.dumps({**start, "fresh": fresh}), json.dumps({**end, "passed": passed, "report": files})]) + "\n")
+            listed = self.root / "src-tauri/target/proof-runs.jsonl"
+            failed = ", ".join(s["name"] for s in steps if not s["pass"])
+            outcome = f"FAIL ({failed})" if failed else "PASS"
+            others = [line for line in listing.splitlines() if line and "then cut off" not in line]
+            listed.write_text("\n".join([*others[:-1], json.dumps({**json.loads(others[-1]), "outcome": outcome})]) + "\n")
+        listing = (self.root / "src-tauri/target/proof-runs.jsonl").read_text()
+        told(result["steps"], result["reused"], start["fresh"], end["passed"])
+        self.assertEqual(sorted(self.planned(-1)), sorted({*ALL} - {"types"}))  # as it was
+        for n, args in enumerate((
+                (result["steps"], [offline, old], fresh, kept),  # it failed, and the older pass is said to be reused
+                (without, [offline, old], fresh, kept),  # the failure is gone, and the pass from before it is back
+                (without, [offline, old], fresh, kept, {"why": {k: v for k, v in result["why"].items() if k != "types"}}),  # also in its reasons
+                (without, [offline], fresh, kept), (without, [offline], start["fresh"], kept),  # it isn't told of at all
+                ([*result["steps"], one], [offline], start["fresh"], end["passed"]), (result["steps"], [offline, offline], start["fresh"], end["passed"]),
+                (result["steps"], [], start["fresh"], end["passed"]), (result["steps"], [offline], [*start["fresh"], "offline"], end["passed"]),
+                ([*result["steps"], {**types, "name": "a check that isn't one"}], [offline], start["fresh"], end["passed"]),
+                ([*without, {**types, "pass": None}], [offline], start["fresh"], end["passed"]), ([*without, {**types, "pass": "true"}], [offline], start["fresh"], end["passed"]),
+                ([{**types, "name": "packages"}], [offline], start["fresh"], {}), ([], result["reused"], start["fresh"], {}),
+                (result["steps"], [{**offline, "run": "1-1"}], start["fresh"], end["passed"]), (result["steps"], [{**offline, "seconds": 999}], start["fresh"], end["passed"]))):
+            told(*args[:4], **(args[4] if args[4:] else {}))
+            with self.subTest(n):
+                self.assertEqual(self.planned(-1), {})
+        told(without, [offline, old], fresh, kept)
+        self.assertEqual(self.prove("--retry", code=1)[0], ALL)  # as a fresh proof does
+
     def test_a_failure_that_cant_be_written_down_voids_what_came_before(self):
         for lost in (["lose start"], ["lose end"], ["lose start", "lose end"]):
             self.passed()
@@ -801,7 +862,10 @@ class NoReuse(Repo):
         (self.home / "registry/mermaid/index.js").write_text("two")
         ran, said = self.retry()
         self.assertEqual(ran, ALL)
-        self.assertIn("the installed npm packages aren't the ones it last passed with", said)
+        with mock.patch.multiple(proof, ROOT=self.root, STORE=self.store(), EARLIER=self.root / "src-tauri/target/proof-runs.jsonl"):
+            entry = json.loads((self.store() / "runs.jsonl").read_text().splitlines()[-1])
+            last = proof.last_runs("now", entry["identity"], entry["surroundings"], entry["other"], entry["left"], ("others", "marks"))
+        self.assertEqual({*last.values()}, {"the installed npm packages aren't the ones it last passed with"})
         self.assertEqual(self.retry()[0], [])
         (self.home / "registry/linked").symlink_to(self.home / "elsewhere")
         for _ in range(2):
@@ -874,33 +938,91 @@ class NoReuse(Repo):
     def test_what_a_wrapper_on_the_path_starts_counts(self):
         real, other, deep = self.place("real/bin/cc"), self.place("other/linker"), self.place("deep/last")
         middle = self.place("middle/step", f"exec {deep}\n")  # no script by its first line, but it is run like one
-        default, by_home, beside = self.place("default/tool"), self.place("by-home/tool"), self.place("wrapped/lib/part.sh")
-        by_variable = self.place("tree/a/b/tool")
-        self.place("wrapped/bin/ld", "#!/bin/sh\n. \"$(dirname \"$0\")/../lib/part.sh\"\n")
-        self.place("tools/bin/ar", f"#!/bin/sh\n{self.home}/wrapped/bin/ld\n")
+        by_home, spaces, quoted, there = (self.place(f"{name}/tool") for name in ("by-home", "with a space", "it's", "gone/to"))
+        self.place("tools/bin/ar", f"#!/bin/sh\n{self.home}/wrap\\\nped/bin/ld \\\n  -x\n")
+        beside = self.place("wrapped/bin/ld", "#!/bin/sh\n")
         self.place("tools/bin/cc", f"""#!/bin/sh
+# It's a comment with a $(command) in it.
 [ "$1" = --version ] && {{ echo 1.0; exit; }}
-sh {middle}
-folder={self.home}/tree
-"$folder/a/$NAME/tool"
-"$HOME/by-home/tool"
-"${{LINKER:-{default}}}"
+sh {middle} || exit 1
+"$HOME/by-home/tool" "$1"
+{str(self.home)}/with\\ a\\ space/tool
+"{self.home}"/"it's"/to''ol; (cd {self.home}/gone && ./to/tool "$@" > /dev/null 2>&1)
+PATH={self.home}/first/bin:$PATH
 LD={other} exec {real} "$@"
 """)
-        self.reaches([real, other, middle, deep, default, by_home, beside, by_variable, self.home / "real/lib/new.so"])
+        self.assertEqual(self.retry_after_pass(), [])
+        self.reaches([real, other, middle, deep, by_home, spaces, quoted, there, beside, self.home / "real/lib/new.so", self.home / "first/bin/ld"])
 
-    def test_a_wrapper_that_cant_be_followed_runs_everything(self):
-        cc = self.bin / "cc"
-        for line in ('exec "$HOME/$NAME" "$@"', 'folder=$HOME; exec "$folder/$NAME"', 'exec ~/"$NAME"', f'exec {self.home}/*/cc'):
-            cc.write_text(f'#!/bin/sh\n[ "$1" = --version ] && {{ echo 1.0; exit; }}\n{line}\n')
-            self.prove()
-            for _ in range(2):
-                self.assertEqual(self.retry()[0], ALL, line)
-        # What it loads from its own folder, when that is one that can't be compared whole.
-        cc.unlink()
-        cc.symlink_to(self.place("cc", '#!/bin/sh\n[ "$1" = --version ] && { echo 1.0; exit; }\n. "$(dirname "$(readlink -f "$0")")/part.sh"\n'))
-        for _ in range(2):
-            self.assertEqual(self.retry()[0], ALL)
+    def retry_after_pass(self, **env):
+        self.prove(**env)
+        return self.retry(**env)[0]
+
+    def test_a_wrapper_that_puts_a_name_together_runs_everything(self):
+        """Each of these starts the same program, which then fails. A fresh proof sees that, and so must a retry."""
+        real = self.place("some where/real/tool", "#!/bin/sh\nexit 0\n")
+        (self.home / "short").symlink_to(self.home / "some where")
+        home = self.home
+        self.place("list", str(real) + "\n")
+        self.place("beside/part.sh", f'"{real}"\n')
+        for tool in ("dirname", "cat", "xargs", "sh", "env"):
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        tried = []
+        for line in (
+                f'd={home}/short; exec "$d/real/tool"', f'd="{home}/some where" e=real; "$d/$e/tool"', f"{home}/short/*/tool", f"{home}/shor?/real/tool", f"{home}/shor[t]/real/tool",
+                f'"$(echo {home}/short)/real/tool"', f"`echo {home}/short/real/tool`", f'x={home}/short/none/x; "${{x%/none/x}}/real/tool"', f'"${{NOT_SET:-{home}/short/real/tool}}"',
+                f'"$(dirname "{home}/short/x")/real/tool"', '"$(dirname "$0")/../../short/real/tool"', '"${0%/*}/../../short/real/tool"', f"{home}/short/{{real,x}}/tool",
+                f'eval "{home}/sho""rt/re"al/tool', f"set -- {home}/short real; \"$1/$2/tool\"", f'read -r x < {home}/list; "$x"', f'while read -r x; do "$x"; done < {home}/list',
+                f"echo {home}/short/real/tool | sh", f"cat {home}/list | xargs", f"sh -c '{home}/sho''rt/real/tool'", f"sh <<X\n{home}/short/real/tool\nX", f"HOME={home}/short; \"$HOME/real/tool\"",
+                f'cd {home}; for x in short; do "./$x/real/tool"; done', f"IFS=:; x={home}:short; . {home}/beside/part.sh", "~/shor*/real/tool", f"env -C {home} short/real/tool",
+                f"PATH=$HOME/short/real:$PATH; for x in tool-not-here; do tool=$x; done; {home}/shor*/real/tool", f"/usr/bin/perl -e 'exec \"{home}/sho\" . \"rt/real/tool\"'",
+                f"f() {{ \"{home}/$1/real/tool\"; }}; f short", f"trap '{home}/sho''rt/real/tool || exit 1' EXIT; exit 0", f"alias x={home}/short/real/tool", f"$'{home}/short/real/tool'",
+                f"true # it's\n{home}/short/real/tool || exit 1\ntrue # it's"):
+            real.write_text("#!/bin/sh\nexit 0\n")
+            self.place("tools/bin/wrapper", "#!/bin/bash\n" + line + "\n")
+            self.tell(rust="run wrapper")
+            with self.subTest(line):
+                if self.prove_any() != 0:
+                    continue  # this machine's shell has no such thing
+                real.write_text("#!/bin/sh\nexit 7\n")
+                if not self.fails("wrapper"):
+                    continue
+                tried.append(line)
+                ran, _ = self.prove("--retry", code=1)
+                self.assertEqual(ran, ALL)
+        self.assertGreater(len(tried), 27, tried)
+
+    def fails(self, tool):
+        return subprocess.run([str(self.bin / tool)], cwd=self.root, env=self.env, capture_output=True).returncode != 0
+
+    def prove_any(self):
+        return subprocess.run([sys.executable, "-B", "scripts/proof.py", "--base", self.base], cwd=self.root, env=self.env, capture_output=True).returncode
+
+    def test_a_script_that_is_no_shell_script_runs_everything(self):
+        for first, body in (("/usr/bin/env python3", "import os; os.execv('/ext' + 'ra/tool', ['x'])"), ("/usr/bin/perl", "exec '/x'"), ("/usr/bin/env node", "require('/x')"), ("/usr/bin/env -S sh -e", "true")):
+            self.place("tools/bin/wrapper", f"#!{first}\n{body}\n")
+            self.assertEqual(self.retry_after_pass(), ALL, first)
+        self.place("tools/bin/wrapper", "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\nimport re\nimport sys\nfrom black import main\nif __name__ == '__main__':\n    sys.exit(main())\n")
+        self.assertEqual(self.retry_after_pass(), [])
+        self.env["PATH"] += ":"  # the folder that a check is in, whichever that is
+        self.assertEqual(self.retry_after_pass(), ALL)
+
+    def test_settings_that_load_files_beside_them_run_everything(self):
+        part = self.place("cmake/part.cmake", "")
+        for name, text, setting in (
+                ("cmake/tools.cmake", "include(${CMAKE_CURRENT_LIST_DIR}/part.cmake)\n", "CMAKE_TOOLCHAIN_FILE"), ("cmake/tools.cmake", 'include("part.cmake")\n', "CMAKE_TOOLCHAIN_FILE"),
+                ("cmake/tools.cmake", "set(X ${CMAKE_CURRENT_LIST_FILE})\n", "CMAKE_PROJECT_TOP_LEVEL_INCLUDES"),
+                ("shell/start", '. "$(dirname "${BASH_SOURCE[0]}")/../cmake/part.cmake"\n', "BASH_ENV"), ("shell/start", '. "${BASH_SOURCE%/*}/../cmake/part.cmake"\n', "BASH_ENV"),
+                ("shell/start", f"x={self.home}/cmake; . $x/part.cmake\n", "BASH_ENV"), ("shell/start", ". part.cmake\n", "ENV"),
+                ("a/config", "[include]\npath = ../cmake/part.cmake\n", "GIT_CONFIG_GLOBAL"), ("a/start.js", 'require("../cmake/part.cmake")\n', "SOME_START")):
+            env = {setting: str(self.place(name, text))}
+            with self.subTest(text):
+                self.assertEqual(self.retry_after_pass(**env), ALL)
+                part.write_text(part.read_text() + "#\n")
+                self.assertEqual(self.retry(**env)[0], ALL)
+        # One that says exactly what it loads is followed there, and one that holds only values stays as it was.
+        env = {"BASH_ENV": str(self.place("shell/start", f". {part}\nexport X=1\n")), "SOME_VALUES": str(self.place("values/list", "one=1\ntwo=2\n"))}
+        self.reaches([part, self.home / "values/list"], **env)
 
     def test_what_lies_beside_a_tool_that_a_link_leads_to_counts(self):
         self.place("one/bin/tool")
@@ -955,12 +1077,13 @@ LD={other} exec {real} "$@"
 
     def test_files_that_node_loads_first_leave_nothing_out(self):
         last = self.place("c/last.js")
+        self.passed()
         self.place("b/next.js", f'require("{self.home}/c/last")\n')
         first = self.place("a/first.js", 'require("../b/next"); require("package")\n')
         self.place("a/node_modules/package/index.js")
         for options in (f"--require {first}", f"-r {first}", f"-r={first}", f"--import={first}", f"--import 'data:text/javascript,import \"{first}\"'", f"--loader {first}", "--require package",
                         f"--max-old-space-size=100 --experimental-loader={first}", f"--env-file={first}", f"--openssl-config={first}", "--not-known-here"):
-            for name in ("NODE_OPTIONS", "npm_config_node_options", "NPM_CONFIG_NODE_OPTIONS"):
+            for name in ("NODE_OPTIONS", "npm_config_node_options", "NPM_CONFIG_NODE_OPTIONS", "npm_config_node-options", "NPM_CONFIG_NODE-OPTIONS", "Npm_Config_node-Options"):
                 env = {name: options}
                 self.assertIsNone(self.around(**env), options)
         env = {"NODE_OPTIONS": f"--require {first}"}
@@ -970,6 +1093,13 @@ LD={other} exec {real} "$@"
             ran, said = self.retry(**env)
             self.assertEqual(ran, ALL)
             self.assertIn("something they use can't be looked at, so nothing is reused", said)
+        # Under the name with a dash, npm hands it on in the same way, and the file loads another one, which fails.
+        env = {"npm_config_node-options": f"--require {first}"}
+        self.prove(**env)
+        last.write_text("process.exit(1)")
+        self.tell(types="fail")
+        self.assertEqual(self.prove("--retry", code=1, **env)[0], ALL)
+        self.tell(types="pass")
         # A program on the path that hands them on is no way around that.
         self.place("tools/bin/tool", f'#!/bin/sh\nNODE_OPTIONS="--require {first}" exec node "$@"\n')
         for _ in range(2):
@@ -1053,7 +1183,7 @@ LD={other} exec {real} "$@"
             f.write_text("one")
         env = {"SOME_FILE": str(named), "SOME_FLAGS": f"-I{self.home}/folder -x"}
         self.prove(**env)
-        for path, text in ((self.bin / "cc", TOOL.replace("exit 1", "exit 2")), (library, "two"), (named, "two"), (folder, "two")):
+        for path, text in ((self.bin / "cc", TOOL.replace("NAME", "cc").replace("exit 1", "exit 2")), (library, "two"), (named, "two"), (folder, "two")):
             self.assertEqual(self.retry(**env)[0], [], path)
             replace(path, text)
             ran, said = self.retry(**env)
@@ -1224,8 +1354,8 @@ LD={other} exec {real} "$@"
         self.assertEqual(self.retry()[0], ["types"])
         write(runs, [pass_start, pass_end, *lines(runs)[4:]])
         write(listed, [cut, passed, *lines(listed)[5:]])
-        # What it ran itself still counts. What it took from before the gap doesn't.
-        self.assertEqual(self.retry()[0], sorted({*ALL} - {"types"}))
+        # It took passes from before the gap, so what it says can't be checked.
+        self.assertEqual(self.retry()[0], ALL)
 
     def planned(self, end=0):
         """What a retry would reuse now. Nothing runs and nothing is written down. Files the checks made don't count."""

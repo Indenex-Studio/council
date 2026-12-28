@@ -14,10 +14,12 @@ computers. See docs/proof.md.
 """
 import argparse
 import fcntl
+import functools
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -272,10 +274,18 @@ PACKAGED = ("/usr/", "/etc/")
 PASSING = ("/proc/", "/sys/", "/dev/", "/run/", "/var/run/", "/var/lock/", "/var/log/", "/var/cache/", "/var/spool/", "/var/tmp/")
 # In the home folder: the CLIs keep their sign-ins there, so only programs are opened.
 PRIVATE = (".claude", ".codex")
-# Claude cloud's own browser and helpers, on its PATH. No check starts them, so they are compared but not followed.
-HELPERS = ("/opt/pw-browsers/", "/opt/cu-desktop/", "/usr/bin/google-chrome", "/usr/local/bin/check-tools")
 # What cargo writes to in its home while it runs, apart from the packages it unpacks there.
 CARGO_WRITES = (".global-cache", ".package-cache", ".package-cache-mutate", "registry/index", "registry/cache", "git/db")
+SHELLS = ("sh", "bash", "dash", "ksh", "zsh")
+# Commands that run what no word of a script names: text put together, or a program in another language.
+HIDES = r"eval|alias|trap|xargs|env|busybox|[gmn]?awk|perl[\d.]*|python[\d.]*|ruby[\d.]*|php[\d.]*|lua[\d.]*|tclsh[\d.]*|node|deno|bun"
+# Files that another program than a shell reads as code.
+CODE = r"\.(py[a-z]*|pth|[cm]?[jt]sx?|rb|p[lm]|php|lua|cmake|mk|tcl|awk|groovy)$"
+# What a settings file can't hold when it is only values: a way to load another file, a call, or a value put together.
+LOADS = r"[$`\\(]|\b(include|source|require|import|load|extends|exec|eval|preset|plugins?)\b|^\s*\.\s"
+# Variables that a shell sets itself, or a program on the way to a script.
+RESET = r"(?i)(npm_|cargo|rust|node|init_cwd|vitest|tauri|bash|pwd$|oldpwd$|ifs$|random$|[ep]?p?uid$|hostname$|shell|lineno$|seconds$|opt|(mach|os|host)type$|ps\d$|path$|_$|shlvl$)"
+ENTRY = r"(import [\w., ]+\s+)*from [\w.]+ import \w+\s+if __name__ == ['\"]__main__['\"]:\s+(sys\.argv\[0\] = [^\n]*\s+|if sys\.argv\[0\]\.endswith[^\n]*\s+(sys\.argv\[0\] = [^\n]*\s+)?|elif [^\n]*\s+)*sys\.exit\(\w+\(\)\)"
 # The options for Node that load no file.
 LOADS_NOTHING = (r"--(max-old-space-size|max-semi-space-size|stack-trace-limit)=\d+|--use-(openssl|bundled|system)-ca"
                  r"|--(no-)?(warnings|deprecation)|--enable-source-maps")
@@ -484,9 +494,82 @@ class Unknown(ValueError):
     """Something that the checks can use can't be compared, so nothing may be reused."""
 
 
-def by_system(path):
-    """Whether a file came with a system package: outside /usr/local, those only start what the system holds, too."""
-    return path.startswith(PACKAGED) and not path.startswith("/usr/local/")
+@functools.lru_cache(None)
+def came_with(path):
+    """Whether a script is the container's own: part of its image, of a system package, or put there by Claude. Those
+    only start what came with them. Files of an image have times in whole seconds, from before the machine started, and
+    nobody can set the time that counts here. Any other script has to be understood word by word."""
+    changed = os.stat(path).st_ctime_ns
+    if changed % 10**9 == 0 and changed / 10**9 < time.time() - float(Path("/proc/uptime").read_text().split()[0]):
+        return True
+    if path.startswith(str((Path.home() / ".claude/rm-guard").resolve()) + "/"):  # hands on to the next `rm` on the PATH
+        return True
+    return path.startswith(PACKAGED) and not path.startswith("/usr/local/") and answers(["dpkg-query", "-S", path]) is not None
+
+
+def words(path, text, environ):
+    """What a shell script names: the words of its commands, and the folders it goes to, as the shell itself would read
+    them. Nothing is run to find out. Unknown when a word only comes about when the script runs, or can be anything."""
+    def no(why):
+        raise Unknown(f"{path} {why}")
+    text = re.sub(r"(?m)^\s*#.*$", "", text)
+    if "\\\n" in text and "'" in text or re.search(r"""`|[@!+?*]\(|\w\([^)]|["'\\]#""", text):
+        no("can't be read for certain")
+    lexer = shlex.shlex(text.replace("\\\n", ""), posix=True, punctuation_chars="();<>|&\n")
+    lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t", True, ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        no("can't be read for certain")
+    local = set(re.findall(r"([A-Za-z_]\w*)\+?=", text)) | {w for w in tokens if re.fullmatch(r"[A-Za-z_]\w*", w)}
+    found, places, comment, before = [], [str(ROOT), str(ROOT / "src-tauri")], False, "\n"
+    for token in tokens:
+        operator = not token.strip("();<>|&\n")
+        if operator and "\n" in token:
+            comment = False
+        if not operator and "\n" in token:  # also behind a #, where a quote is only a letter
+            no("holds a text of more than one line")
+        if comment or token.startswith("#"):
+            comment = True
+            continue
+        if operator:
+            if "<" in token or ">(" in token or re.search(r"(?<!\|)\|(?!\|)", token):
+                no("hands on what isn't in its words")
+            before = token
+            continue
+        name, value = re.fullmatch(r"(?:([A-Za-z_]\w*)\+?=)?(.*)", token, re.S).groups()
+        if name in ("IFS", "CDPATH", "GLOBIGNORE"):
+            no(f"sets {name}")
+        if name == "PATH":
+            parts = [part for part in value.split(":") if part not in ("$PATH", "${PATH}")]
+            if any(not part.startswith("/") for part in parts):
+                no("puts something unknown on the PATH")
+            value = ":".join(parts)
+        if value not in ("$@", "$*", "$#", "$?", "$$", "$!") and not re.fullmatch(r"\$[1-9]", value):
+            for used in re.findall(r"\$(?:\{(\w+)\}|(\w+))", value):
+                used = used[0] or used[1]
+                held = environ.get(used)
+                if held is None or used in local or re.match(RESET, used) or re.search(r"[\s*?\[\]{}~$\\]", held):
+                    no(f"uses {used}, which can be anything")
+                value = value.replace("${" + used + "}", held).replace(f"${used}", held)
+            if value.startswith("~/") or value == "~":
+                found.append(value)
+                value = os.path.expanduser(value)
+            if value not in ("[", "]", "[[", "]]", "{", "}") and re.search(r"[$*?\[\]{}~]", value):
+                no("puts a name together when it runs")
+        command = os.path.basename(value)
+        if re.fullmatch(HIDES, command) and not (name or before in ("=", "!=", "==")):
+            no(f"starts {command}")
+        if os.path.basename(before) in SHELLS and value.startswith("-") or before == "set" and not re.fullmatch(r"[-+][a-zA-Z]+", value) or before in (".", "source") and "/" not in value:
+            no("runs what isn't in its words")
+        if before in ("cd", "pushd"):
+            places += [os.path.normpath(os.path.join(place, value)) for place in places]
+            if len(places) > 64:
+                no("goes to too many folders")
+        else:
+            found.append(value)
+        before = token
+    return found, places
 
 
 def node_loads(options):
@@ -517,13 +600,12 @@ class Trail:
 
     def __init__(self, environ, busy):
         self.environ, self.busy = environ, busy
-        self.files, self.folders, self.said, self.seen, self.todo = set(), set(), [], set(), []
-        self.passing = {os.path.realpath(tempfile.gettempdir()), "/tmp", "/var/tmp"}
+        self.files, self.folders, self.said, self.seen, self.todo, self.npm = set(), set(), [], set(), [], set()
 
     def add(self, path, kind):
-        """`kind` is "setting" for what settings name or are, "program" for what can be run, and "named" for what a script
-        speaks of, which can be anything."""
-        self.todo.append((str(path), kind))
+        """`kind` is "own" for the checkout's settings files, "npm" for npm's, "setting" for what those and variables name,
+        "program" for what can be run, "named" for what a script names, "loose" when that script is the container's, and "beside" for what a link in a folder leads to, but nobody runs."""
+        self.todo.append((str(path), "npm" if str(path).endswith("npmrc") or str(path) in self.npm else kind))
 
     def follow(self):
         while self.todo:
@@ -539,44 +621,48 @@ class Trail:
 
     def folder(self, path, kind):
         real = os.path.realpath(path)
-        if kind != "setting" and (real in self.busy or f"{real}/".startswith(PASSING) or self.private(real)):
-            return  # `refuse` has the last word on what a script does there
-        self.folders.add(path)
-        if real.startswith(PACKAGED):
+        if kind == "loose" or Path(real).is_relative_to(ROOT):
             return
-        self.add(os.path.join(path, "etc/npmrc"), "setting")  # where npm looks when this is its prefix
+        if kind == "named" and (real in self.busy or f"{real}/".startswith(PASSING) or self.private(real)):
+            raise Unknown(f"a script uses {path}, which can't be compared")
+        self.folders.add(path)
+        if real.startswith(PACKAGED) and not real.startswith("/usr/local/"):
+            return
+        self.add(os.path.join(path, "etc/npmrc"), "npm")  # where npm looks when this is its prefix
         for entry in os.scandir(path):  # it can be put on the PATH
             if entry.is_file() and os.access(entry.path, os.X_OK):
                 self.add(entry.path, "program")
 
     def file(self, path, kind):
         real = os.path.realpath(path)
-        if not Path(real).is_relative_to(ROOT) and (kind == "setting" or not real.startswith((*PACKAGED, "/proc/", "/sys/", "/dev/"))):  # the system's are all looked at anyway
-            self.files.add(path)
         if real.startswith(("/proc/", "/sys/", "/dev/")):
             return
-        if by_system(real) and kind != "setting" and not self.script(real):
-            return
-        if self.private(real) and not os.access(real, os.X_OK):
-            return
-        if Path(real).is_relative_to(ROOT) and (kind != "setting" or Path(real).is_relative_to(ROOT / "node_modules")):
+        inside = Path(real).is_relative_to(ROOT)
+        if inside and (kind not in ("own", "npm") or Path(real).is_relative_to(ROOT / "node_modules")):
             return  # compared with the commit, as left behind or as the installed packages
+        if self.private(real) and not os.access(real, os.X_OK):
+            if kind in ("named", "program"):
+                raise Unknown(f"a script uses {path}, which is never opened")
+            if kind != "loose":
+                self.said.append((path, marks(real)))
+            return
+        if not inside and (kind in ("npm", "setting") or not real.startswith(PACKAGED)):  # the system's are all looked at anyway
+            self.files.add(path)
         with open(real, "rb") as file:
             start = file.read(4096)
-        if kind == "setting" and start.startswith((b"#!", b"\x7fELF")):
+        script, program = start.startswith(b"#!"), start.startswith(b"\x7fELF")
+        if program or script and kind != "beside":
             kind = "program"
-        home = installed_with(real)
-        apart = home not in self.busy and not f"{home}/".startswith(PASSING)
-        if kind != "setting" and not real.startswith(PACKAGED) and not Path(real).is_relative_to(ROOT):
-            if apart and not self.private(real):
+        ours = came_with(real)
+        if kind in ("program", "named", "beside") and not real.startswith(PACKAGED):
+            home = installed_with(real)
+            if home not in self.busy and not f"{home}/".startswith(PASSING) and not self.private(real):
                 self.folders.add(home)
             for up in Path(real).parents:  # where Node looks for packages from there
                 if (up / "node_modules").is_dir():
                     self.folders.add(str(up / "node_modules"))
-        if real.startswith(HELPERS) or kind == "named" and packages_of(real):  # those are thousands that load each other
-            return
-        if start.startswith(b"\x7fELF"):
-            if not by_system(real):
+        if program:
+            if not real.startswith(PACKAGED) or not ours:
                 found, said = libraries(real, self.environ)
                 self.said.append((path, said))
                 for library in found:
@@ -585,68 +671,70 @@ class Trail:
                         if installed_with(os.path.realpath(library)) not in self.busy:
                             self.folders.add(installed_with(os.path.realpath(library)))
             return
-        if b"\0" in start:
+        if b"\0" in start or kind in ("loose", "beside"):
             return
         if os.path.getsize(real) > 1 << 22:
+            if ours:
+                return
             raise Unknown(f"{path} is too long to be read")
-        self.text(path, real, kind, apart)
+        text = Path(real).read_text(errors="surrogateescape")
+        if ("text", real, kind) in self.seen or kind == "program" and not script and ours:
+            return
+        self.seen.add(("text", real, kind))
+        if kind in ("program", "named"):
+            self.script(path, text, ours, script)
+        else:
+            self.settings(path, text, kind, ours)
 
     def private(self, path):
         return any(Path(path).is_relative_to((Path.home() / folder).resolve()) for folder in PRIVATE)
 
-    def script(self, path):
-        with open(path, "rb") as file:
-            return file.read(2) == b"#!"
-
-    def text(self, path, real, kind, apart):
-        """Follow what a script or a settings file names, with the environment's variables filled in."""
-        beside = sorted({os.path.dirname(real), *([] if packages_of(real) else [os.path.dirname(path)])})
-        if (real, kind == "setting", *beside) in self.seen:
+    def script(self, path, text, ours, first_line):
+        """Follow what a script names."""
+        if ours:
+            # Only the files in it that aren't the container's own can lead anywhere else.
+            for line in text.splitlines() if len(text) < 1 << 18 else []:
+                for named in named_paths(line, os.path.dirname(path)) if "/" in line else ():
+                    if os.path.isfile(named) and not named.startswith(PASSING):
+                        self.add(named, "loose")
             return
-        self.seen.add((real, kind == "setting", *beside))
-        # Claude puts programs of its own first on its PATH, which hand on to the next one of that name.
-        strict = kind == "setting" or not by_system(real) and not self.private(real)
-        known = {name: value for name, value in self.environ.items() if name not in HARMLESS}
-        for line in Path(real).read_text(errors="surrogateescape").splitlines():
-            line = re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: known.get(m[1] or m[2], m[0]), line)
-            if strict:
-                self.refuse(path, line, apart, kind)
-            if "/" not in line:
-                continue
-            for named in named_paths(line, *(beside if kind != "setting" else [])):
-                # A name of nothing but slashes is a comment, or a part of a pattern, not the whole disk.
-                # And what a system package speaks of is the system's, but for files it may start.
-                if named.strip("/") and (strict or os.path.isfile(named) and not named.startswith(PASSING)):
-                    self.add(named, kind if kind == "setting" else "named")
-            for up in re.findall(r"(?:\.\./)+[\w.+@/-]*", line) if strict else []:
-                for folder in beside:
-                    self.add(os.path.normpath(os.path.join(folder, up)), "named")
-            # Node adds the ending of a name itself.
-            for name in re.findall(r"""["'](\.{0,2}/[^"'$]*[^"'$/])["']""", line) if strict else []:
-                for folder in beside:
-                    full = os.path.join(folder, name)
-                    for ending in (".js", ".cjs", ".mjs", ".json", ".node") if not os.path.exists(full) else ():
-                        self.add(full + ending, "named")
-
-    def refuse(self, path, line, apart, kind):
-        """Unknown for a line that can lead to what isn't compared."""
-        options = re.search(r"""(?i)node[-_]options["']?\s*[:=]\s*(.*)""", line)
-        if options and node_loads(" ".join(re.findall(r"(?<!\S)-[^\s\"']*", re.sub(r"[\"']", " ", options[1])))):
-            raise Unknown(f"{path} makes Node load something first")
-        if kind == "setting":
+        interpreter = text.split("\n", 1)[0][2:].split() if first_line else ["/bin/sh"]
+        if interpreter and os.path.basename(interpreter[0]) == "env":
+            interpreter = interpreter[1:]
+        if len(interpreter) != 1 and not (len(interpreter) == 2 and re.fullmatch(r"-[a-z]", interpreter[1])):
+            raise Unknown(f"{path} is run in a way that can't be followed")
+        self.add(interpreter[0], "named")
+        if os.path.basename(interpreter[0]) not in SHELLS or re.search(CODE, path):
+            body = re.sub(r"(?m)^\s*(#|//).*$", "", text).strip()
+            # The ones that Python's installers write for a package do nothing but start it.
+            if body and not (re.fullmatch(r"python[\d.]*", os.path.basename(interpreter[0])) and re.fullmatch(ENTRY, body)):
+                raise Unknown(f"{path} isn't a shell script, so what it starts isn't known")
             return
-        if not apart and re.search(r"""\$0|\$\{0|BASH_SOURCE|__dirname|__filename|__file__|__FILE__|import\.meta|(?<![\w.])\.\.?/""", line):
-            raise Unknown(f"{path} can use what lies beside it, in a folder that can't be compared")
-        # A folder that can't be compared, with a name behind it that only comes about when the script runs.
-        for folder in re.findall(r"""(?:^|[\s"'=:;|&(`!]|:-)(~?/(?:[\w.+@-]+/)*[\w.+@-]*)["']?/?["']?[$`*?\[]""", line):
-            folder = os.path.expanduser(folder)
-            folder = os.path.realpath(folder if os.path.isdir(folder) else os.path.dirname(folder))
-            if folder in self.busy - {"/", str(ROOT)}:
-                raise Unknown(f"{path} uses something in {folder}")
-        for named in re.findall(r"""(?:^|[\s"'=:;|&(`!]|:-)(~?/[\w.+@/-]*)(?=$|[\s"':;|&)`}])""", line) + re.findall(r"(?:\b\w+=|\bcd\s+)(~)(?=$|[\s;&|)])", line):
-            named = os.path.expanduser(named)
-            if not named.startswith(PASSING) and os.path.realpath(named) in self.busy - self.passing - {"/", str(ROOT)}:
-                raise Unknown(f"{path} uses {named}")
+        found, places = words(path, text, self.environ)
+        gone = places[2:]
+        self.folders |= {place for place in gone if os.path.isdir(place) and os.path.realpath(place) not in self.busy and not Path(place).is_relative_to(ROOT) and not f"{place}/".startswith(PASSING)}
+        for word in found:
+            if re.search(r"(?i)node[-_]options=", word) and node_loads(word.split("=", 1)[1]):
+                raise Unknown(f"{path} makes Node load something first")
+            for named in {os.path.join(place, word) for place in places if "/" in word or gone} | (named_paths(word, *places) if "/" in word else set()):
+                if named.strip("/."):
+                    self.add(named, "named")
+
+    def settings(self, path, text, kind, ours):
+        """Follow what a settings file names. Only npm fills in variables in a way that is known here."""
+        for line in text.splitlines():
+            if kind == "npm":
+                line = re.sub(r"\$\{(\w+)\}", lambda m: self.environ.get(m[1], m[0]), line)
+                options = re.search(r"""(?i)node[-_]options["']?\s*[:=]\s*(.*)""", line)
+                if options and node_loads(options[1].strip("\"' ")) or not ours and re.search(r"[$\\]", line):
+                    raise Unknown(f"{path} sets something that can't be followed")
+            elif kind == "setting" and not ours and re.search(LOADS, line):
+                raise Unknown(f"{path} can load other files")
+            if "/" in line:
+                for named in named_paths(line) | named_paths(line, os.path.dirname(path)):
+                    # A name of nothing but slashes is a comment, or a part of a pattern, not the whole disk.
+                    if named.strip("/."):
+                        self.add(named, "setting")
 
 
 def surroundings(environ):
@@ -677,23 +765,35 @@ def surroundings(environ):
             files += [*(f for f in sorted(folder.iterdir()) if re.search(ABOVE, f.name) and f.is_file())]
         # The checkout's own settings are compared with the commit, but not the files outside it that they name.
         own = [f for folder in (ROOT, ROOT / "src-tauri") if folder.is_dir() for f in sorted(folder.iterdir()) if re.search(ABOVE, f.name) and f.is_file()]
+        if any(not os.path.isabs(f) for f in environ.get("PATH", "").split(os.pathsep)):
+            return None  # it stands for whatever folder a check is in
         found = [(f, os.listdir(f) and [(e.name, marks(e.path)) for e in sorted(os.scandir(f), key=lambda e: e.name)])
                  for f in environ.get("PATH", "").split(os.pathsep) if os.path.isdir(f)]
         # A folder that holds the checkout, the home folder or everyone's passing files can't be looked at whole.
         busy = {str(up) for f in (ROOT, Path.home(), Path(tempfile.gettempdir())) for up in (f.resolve(), *f.resolve().parents)}
-        if any(node_loads(v) for k, v in settings if k.lower() in ("node_options", "npm_config_node_options")):
+        if any(node_loads(v) for k, v in settings if k.lower().replace("-", "_").strip("_") in ("node_options", "npm_config_node_options")):
             return None
         named = [v for k, v in settings if k not in ("PATH", *WRITTEN, *TEMPORARY)] + [value for _, value in git_settings]
         trail = Trail(environ, busy)
         npm = Path(shutil.which("node")).resolve().parents[1]
-        for file in [*files[1:], *own, *sorted({path for v in named for path in named_paths(v)}), npm / "etc/npmrc", npm / "lib/node_modules/npm/npmrc"]:
+        for file in own:
+            trail.add(file, "own")
+        # Every shell reads these before a script.
+        for name in ("BASH_ENV", "ENV"):
+            if environ.get(name):
+                trail.add(environ[name], "named")
+                named = [v for v in named if v != environ[name]]
+                if not os.path.isabs(environ[name]) or re.search(r"[$`*?\[~]", environ[name]):
+                    return None
+        trail.npm |= {v for k, v in settings if re.sub("[-_]", "", k.lower()) in ("npmconfiguserconfig", "npmconfigglobalconfig")}
+        for file in [*files[1:], *sorted({path for v in named for path in named_paths(v) | named_paths(v.replace("\\ ", " "))}), npm / "etc/npmrc", npm / "lib/node_modules/npm/npmrc"]:
             trail.add(file, "setting")
         for folder, marked in found:
             if not os.path.realpath(folder).startswith(PACKAGED):
                 trail.add(folder, "program")
                 trail.folders |= {up for up in [installed_with(os.path.realpath(folder) + "/x")] if up not in busy}
             for name, _ in marked:
-                if os.path.isfile(program := os.path.join(folder, name)):
+                if os.path.isfile(program := os.path.join(folder, name)) and os.access(program, os.X_OK):
                     trail.add(program, "program")
         # Links are followed, too. Each folder is looked at once, so a circle of links ends.
         walked = []
@@ -720,7 +820,7 @@ def surroundings(environ):
             found.append((real, below))
             for link in links:
                 if os.path.isfile(link):
-                    trail.add(link, "program")
+                    trail.add(link, "program" if os.access(link, os.X_OK) else "beside")
                 else:
                     folders.append(os.path.realpath(link))
         found += sorted(trail.said)
@@ -866,10 +966,12 @@ def listed_runs():
     return runs
 
 
-def reported(entry, start, passes):
+def reported(entry, start, passes, latest):
     """How a run ended by its own saved report, in the words of the checkout's list, and its commit. ValueError unless
     everything that is said of it in one place is the same in the others: its commit, which checks it ran, which of
-    them passed, and where the others were taken from. `passes`: the reports of the runs before it; this one is added."""
+    them passed, and where the others were taken from. Each check is told of once, as run or as reused, and one that a
+    run left out must be the newest result that check had by then: a pass. `passes`: the reports of the runs before it, and
+    `latest`: the run of each check's newest pass, or None. This one is added to both."""
     text, words = ((STORE / "runs" / str(entry["run"]) / name).read_bytes() for name in ("proof.json", "proof.md"))
     result = json.loads(text)
     ran, reused = {s["name"]: s for s in result["steps"]}, result.get("reused", [])
@@ -879,14 +981,34 @@ def reported(entry, start, passes):
             or result["run"] != entry["run"] or not result["commit"] == entry["commit"] == start["commit"]
             or not result["tree"] == entry["tree"] == git("rev-parse", "--verify", f"{result['commit']}^{{tree}}")
             or result["pass"] == bool(failed) or len(ran) != len(result["steps"])
-            or set(start["fresh"]) != set(STEPS) - {s["name"] for s in reused} or not set(passed) <= set(start["fresh"])
+            or not told_once(result, start["fresh"])
             or {n: (p["detail"], p["seconds"]) for n, p in entry["passed"].items()} != (passed if entry["sealed"] is True else {})):
         raise ValueError("the record and the report differ")
     for s in reused:
-        if s["run"] in passes and passes[s["run"]] != (s["commit"], s["tree"], passes[s["run"]][2] | {s["name"]: (s["detail"], s["seconds"])}):
-            raise ValueError("it took a pass that isn't the one of that run")
+        commit, tree, held = passes.get(s["run"], (None, None, {}))
+        if latest.get(s["name"]) != s["run"] or (commit, tree, held.get(s["name"])) != (s["commit"], s["tree"], (s["detail"], s["seconds"])):
+            raise ValueError("it took a pass that isn't the newest one, or not as that run had it")
+        diff = subprocess.run(["git", "--no-replace-objects", "diff-tree", "-r", "--no-renames", "-z", "--name-only", "--end-of-options", s["commit"], result["commit"]],
+                              cwd=ROOT, capture_output=True, text=True, errors="surrogateescape", check=True).stdout
+        if any(s["name"] in reaches(path) for path in diff.split("\0")[:-1]):
+            raise ValueError("it took a pass from before a change that the check can read")
+    latest.update({name: entry["run"] if name in entry["passed"] else None for name in start["fresh"]})
     passes[entry["run"]] = result["commit"], result["tree"], passed
     return f"FAIL ({', '.join(failed)})" if failed else "PASS", result["commit"]
+
+
+def told_once(result, fresh):
+    """Whether a report tells of every check exactly once: of those it ran as steps, and of the others as reused. Only
+    when the packages couldn't be installed did none of them run, and nothing is reused then."""
+    steps, reused = {s["name"]: s["pass"] for s in result["steps"]}, [s["name"] for s in result.get("reused", [])]
+    if steps == {"packages": False}:
+        return not reused and sorted(fresh) == sorted(STEPS)
+    # Two more can be there, and only to say that something is wrong.
+    ran = [name for name, passed in steps.items() if passed is not False or name not in ("unchanged", "relied on")]
+    if result.get("retry") and sorted(result["why"]) != sorted(fresh):
+        return False  # it gives a reason for each check that it ran
+    return (sorted(ran + reused) == sorted(STEPS) and sorted(ran) == sorted(fresh)
+            and all(passed is True or passed is False for passed in steps.values()))
 
 
 def last_runs(run_id, mine, around, other, left, installed):
@@ -895,7 +1017,7 @@ def last_runs(run_id, mine, around, other, left, installed):
     was started again and never finished. Every run is written down in two places, the checkout's list and the
     record. From a pass on, both must tell of the same runs in the same order, and of each run what its own report
     says: what is missing, out of place or different may have been a failure."""
-    last, begun, open_run, ended, reports, earlier_passes = {}, [], None, None, {}, {}
+    last, begun, open_run, ended, reports, earlier_passes, latest = {}, [], None, None, {}, {}, {}
     damaged = "the record of earlier runs here is damaged or not whole"
     try:
         lines = (STORE / "runs.jsonl").read_text().splitlines()
@@ -908,9 +1030,9 @@ def last_runs(run_id, mine, around, other, left, installed):
             run = str(entry["run"])
             if entry["event"] == "start":
                 if run in begun or entry["after"] != (begun[-1] if begun else None):
-                    last = dict.fromkeys(STEPS, damaged)  # a run is missing in between
+                    last, latest = dict.fromkeys(STEPS, damaged), {}  # a run is missing in between
                 if open_run:  # the one before never ended, so nothing says what it ran
-                    last = dict.fromkeys(STEPS, "an earlier run here was cut off")
+                    last, latest = dict.fromkeys(STEPS, "an earlier run here was cut off"), {}
                 begun.append(run)
                 open_run = entry
                 last.update(dict.fromkeys(map(str, entry["fresh"]), "its last run here was cut off"))
@@ -919,7 +1041,7 @@ def last_runs(run_id, mine, around, other, left, installed):
             if start["run"] != run:
                 raise ValueError("another run ended")
             passes, files = entry["passed"], entry["report"]
-            reports[run] = reported(entry, start, earlier_passes)
+            reports[run] = reported(entry, start, earlier_passes, latest)
             for name in start["fresh"]:
                 passed = passes.get(name)
                 if entry["sealed"] is not True:
@@ -944,7 +1066,7 @@ def last_runs(run_id, mine, around, other, left, installed):
             ended = entry["left"]
         except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError):
             # What can't be read may have been a failure. Nothing before it counts.
-            last, open_run = dict.fromkeys(STEPS, damaged), None
+            last, latest, open_run = dict.fromkeys(STEPS, damaged), {}, None
     runs = [r for r in listed_runs() if not r or r[0] != run_id]
     order, outcomes = [r and r[0] for r in runs], {r[0]: tuple(r[1:]) for r in runs if r}
     for name, passed in last.items():
