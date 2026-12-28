@@ -56,6 +56,16 @@ it("reads without saving, previews Open, discards and restores the saved size", 
   expect(patch).not.toHaveBeenCalled();
 });
 
+it("keeps the footer out of the way while there is nothing to save", async () => {
+  const footer = document.querySelector("footer")!;
+  expect(footer.classList.contains("shown")).toBe(false);
+  await change('[aria-label="Text size"]', "21");
+  expect(footer.classList.contains("shown")).toBe(true);
+  button("Discard").click();
+  await tick();
+  expect(footer.classList.contains("shown")).toBe(false);
+});
+
 it("keeps drafts through immediate theme saves and retries a failed typography save", async () => {
   await change('[aria-label="Weight"]', "600");
   button("Driftwood").click();

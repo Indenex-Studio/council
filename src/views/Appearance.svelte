@@ -202,7 +202,7 @@
         </div>
       </div>
     </fieldset>
-    <footer class="line">
+    <footer class="line" class:shown={!!error || busy || !!status || dirty}>
       {#if error}<span class="error-box" role="alert">{error}</span>{:else}<span role="status">{busy ? "Saving…" : status || (dirty ? "Unsaved changes" : "")}</span>{/if}
       {#if dirty}
         <div class="line">
@@ -256,10 +256,10 @@
   /* In a low window the footer would cover the row being changed. */
   @media (min-height: 700px) {
     /* As far down as the padding of .page, so that nothing shows below it. */
-    footer { position: sticky; bottom: -60px; }
+    footer.shown { position: sticky; bottom: -60px; }
     fieldset :is(button, select, input) { scroll-margin-bottom: 80px; }
   }
-  footer { background: var(--bg); padding: 12px 0; border-top: 1px solid var(--border); }
+  footer.shown { background: var(--bg); padding: 12px 0; border-top: 1px solid var(--border); }
   footer span { flex: 1 1 180px; }
   footer .line { margin-left: auto; }
   @container (max-width: 680px) {
