@@ -57,21 +57,28 @@ fn theme_id_ok(id: &str) -> bool {
 /// than the TOML and JSON parsers allow, so a saved record can always be read again.
 const UI_PREFERENCES_MAX_BYTES: usize = 64 * 1024;
 const UI_PREFERENCES_MAX_DEPTH: usize = 8;
+/// JavaScript's Number.MAX_SAFE_INTEGER. It rounds larger whole numbers, and sends some back in a form
+/// that can't be read here, so that no setting could be saved.
+const UI_PREFERENCES_MAX_NUMBER: i64 = 9_007_199_254_740_991;
 
 /// Checks only that the record is small and comes back from the file and the front end as it was. What
 /// is in it is the front end's business: an unknown version, key or value is passed on, not refused.
+/// Two things may differ: JavaScript has one kind of number, so 1.0 comes back as 1 and -0.0 as 0, and
+/// serde_json may change the last digit of a fraction with more than 15.
 fn check_ui_preferences(record: &toml::Table) -> Result<()> {
     fn plain(v: &toml::Value, depth: usize) -> bool {
         match v {
-            // JSON has no infinity or NaN: the front end would get null and couldn't send it back.
-            toml::Value::Float(f) => f.is_finite(),
+            toml::Value::Integer(i) => (-UI_PREFERENCES_MAX_NUMBER..=UI_PREFERENCES_MAX_NUMBER).contains(i),
+            // Floats beyond that are whole numbers too. Infinity and NaN also fail this: JSON has
+            // neither, so the front end would get null and couldn't send it back.
+            toml::Value::Float(f) => f.abs() <= UI_PREFERENCES_MAX_NUMBER as f64,
             toml::Value::Array(a) => depth < UI_PREFERENCES_MAX_DEPTH && a.iter().all(|v| plain(v, depth + 1)),
             toml::Value::Table(t) => depth < UI_PREFERENCES_MAX_DEPTH && t.values().all(|v| plain(v, depth + 1)),
             _ => true,
         }
     }
     if !record.values().all(|v| plain(v, 1)) {
-        bail!("Appearance preferences are nested too deeply or hold a number that isn't finite");
+        bail!("Appearance preferences are nested too deeply or hold a number that is too large");
     }
     let text = toml::to_string(record)?;
     if text.len() > UI_PREFERENCES_MAX_BYTES {
@@ -787,9 +794,28 @@ mod tests {
         line_height = 200
     "#;
 
-    /// What the front end gets and sends back: settings as JSON, as `settings_get` and `settings_set` do.
+    /// JSON after JavaScript's JSON.parse and JSON.stringify: every number becomes an f64 and is written
+    /// with the fewest digits that name it, whole ones below 1e21 without a fraction or exponent.
+    fn javascript(v: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match v {
+            Value::Number(n) => {
+                let f = n.as_f64().unwrap() + 0.0; // -0 is written as 0
+                serde_json::from_str(&if f.abs() < 1e21 { format!("{f}") } else { format!("{f:e}") }).unwrap()
+            }
+            Value::Array(a) => a.into_iter().map(javascript).collect(),
+            Value::Object(o) => o.into_iter().map(|(k, v)| (k, javascript(v))).collect(),
+            v => v,
+        }
+    }
+
+    /// What the front end gets and sends back, as `settings_get` and `settings_set` do.
+    fn try_through_the_front_end(s: &Settings) -> serde_json::Result<Settings> {
+        serde_json::from_value(javascript(serde_json::from_str(&serde_json::to_string(s)?)?))
+    }
+
     fn through_the_front_end(s: &Settings) -> Settings {
-        serde_json::from_str(&serde_json::to_string(s).unwrap()).unwrap()
+        try_through_the_front_end(s).unwrap()
     }
 
     #[test]
@@ -925,5 +951,60 @@ mod tests {
         for bad in [serde_json::json!(null), serde_json::json!("open"), serde_json::json!([]), serde_json::json!({ "x": null }), serde_json::json!({ "x": u64::MAX }), serde_json::json!({ "x": "y".repeat(UI_PREFERENCES_MAX_BYTES) }), serde_json::to_value(nested(UI_PREFERENCES_MAX_DEPTH + 1)).unwrap()] {
             assert!(json(bad.clone()).is_err(), "{:.60}", bad.to_string());
         }
+    }
+
+    /// The record holding `v` at the top level, in a table and in arrays.
+    fn holding(v: &toml::Value) -> [toml::Table; 3] {
+        let one = |v: toml::Value| toml::Table::from_iter([("x".to_string(), v), ("version".to_string(), 99.into())]);
+        [one(v.clone()), one(toml::Value::Table(one(v.clone()))), one(toml::Value::Array(vec![toml::Value::Array(vec![v.clone()])]))]
+    }
+
+    /// The front end sends every setting back with each save, so a number JavaScript would round must
+    /// not get that far: it is kept exactly or refused, never changed.
+    #[test]
+    fn ui_preferences_keep_or_refuse_large_numbers() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("settings.toml");
+        let before: Settings = toml::from_str(CHOSEN).unwrap();
+        let max = UI_PREFERENCES_MAX_NUMBER;
+        for v in [max, -max, 0] {
+            for record in holding(&v.into()) {
+                let mut s = Settings { ui_preferences: record.clone(), ..before.clone() };
+                s.validate().unwrap();
+                s.save(&f).unwrap();
+                s = through_the_front_end(&Settings::load(&f).unwrap());
+                s.max_workers = 2;
+                s.validate().unwrap();
+                s.save(&f).unwrap();
+                assert_eq!(Settings::load(&f).unwrap(), Settings { ui_preferences: record, max_workers: 2, ..before.clone() }, "{v}");
+            }
+        }
+
+        let whole = [max + 1, -max - 1, max + 2, -max - 2, 1_152_921_504_606_846_977, i64::MAX, i64::MIN].map(toml::Value::from);
+        let floats = [max as f64 + 1.0, -(max as f64) - 1.0, 1e19, -1e19, 1e300].map(toml::Value::from);
+        for (i, v) in whole.iter().chain(&floats).enumerate() {
+            for (j, record) in holding(v).into_iter().enumerate() {
+                let bad = Settings { ui_preferences: record.clone(), ..before.clone() };
+                assert!(bad.validate().is_err(), "{v}");
+                let f = t.path().join(format!("{i}-{j}/settings.toml"));
+                fs::create_dir_all(f.parent().unwrap()).unwrap();
+                let text = toml::to_string(&bad).unwrap();
+                fs::write(&f, &text).unwrap();
+                assert!(Settings::load(&f).is_err(), "{v}");
+                let (s, dropped) = Settings::load_lenient(&f).unwrap();
+                assert_eq!((&s, dropped), (&before, vec!["ui_preferences".to_string()]), "{v}");
+                let mut s = through_the_front_end(&s);
+                s.max_workers = 2;
+                s.validate().unwrap();
+                s.save(&f).unwrap();
+                assert_eq!(Settings::load(&f).unwrap(), Settings { max_workers: 2, ..before.clone() }, "{v}");
+                assert_eq!(fs::read_to_string(f.with_extension("toml.unreadable")).unwrap(), text, "{v}");
+            }
+        }
+
+        // The stand-in for JavaScript does what a real one does with these.
+        let js = |v: i64| javascript(v.into()).to_string();
+        assert_eq!([js(max + 2), js(1_152_921_504_606_846_977), js(i64::MAX)], ["9007199254740992", "1152921504606847000", "9223372036854776000"]);
+        assert_eq!([javascript(1.0.into()), javascript((-0.0).into()), javascript(0.5.into())], [serde_json::json!(1), 0.into(), 0.5.into()]);
     }
 }
