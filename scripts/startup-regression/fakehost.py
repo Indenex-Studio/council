@@ -26,6 +26,10 @@ TOOLS = ["podman", "distrobox", "distrobox-enter", "distrobox-create", "distrobo
          "pkill", "killall", "kill", "sudo", "pkexec", "rm", "pgrep", "reboot", "update-desktop-database"]
 MESSAGES = ("kdialog", "zenity", "notify-send", "xmessage")
 FAILURE = re.compile(r"didn.?t (open|start)|couldn.?t|failed|timed out", re.I)
+# Sentences that fit any failure. They don't tell what is wrong, so they don't count as telling it.
+GENERIC = re.compile(r"(Council|Startup|The launch(er)?) (couldn.?t|didn.?t|could not|did not|failed|timed out)( to)?( (start|open|finish))?|Something went wrong|"
+                     r"The launcher couldn.?t confirm that Council opened|Open Council .*|Details: .*|(Wait|Give it|Check) .*|(If .*)?(choose|press) Retry.*", re.I)
+EMPTY = {"", "-", "?", "n/a", "none", "unknown", "null"}
 _build = threading.Lock()
 # Processes that lose their parent come back to this one. So all of a fixture's are below it, and nothing of any
 # other process, whose environment can hold real sign-ins, ever has to be read to find them.
@@ -87,6 +91,12 @@ def alive(pid):
         return False
 
 
+def specific(text):
+    """What a message says beyond the sentences that fit any failure."""
+    text = re.sub(r"Details: \S+", "", text)
+    return " ".join(x for x in (x.strip() for x in re.split(r"[.!?](?:\s+|$)|\n+", text)) if x and not GENERIC.fullmatch(x))
+
+
 def parent(pid):
     try:
         return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
@@ -112,7 +122,7 @@ class Host:
         self.procs, self.problems, self.gaps, self.notes = [], [], [], []
         self.expected = set()  # processes that must outlive the launcher
         self.killed = set()  # processes the scenario itself ended
-        self.quiet = False
+        self.quiet = True  # until the scenario expects a failure to be shown
         for d in ("bin", "container-bin", "run", "tmp", "install", "release", "home/fixture"):
             (self.fix / d).mkdir(parents=True)
         os.chmod(self.fix / "run", 0o700)
@@ -255,8 +265,8 @@ class Host:
         return [{**d, "answered": answers[i]["t"] if i < len(answers) else None} for i, d in enumerate(self.read("dialog.jsonl"))]
 
     def windows(self):
-        """What the commit's own window program had on the screen."""
-        return [c["text"] for c in self.calls() if c["kind"] == "window"]
+        """What the commit's own window program had on the screen: heading, body and rows of each page."""
+        return [c for c in self.calls() if c["kind"] == "window"]
 
     def said(self):
         """The text of each desktop message that a person would really have seen."""
@@ -429,6 +439,7 @@ class Host:
         """The user was told what is wrong, through the dialog. Each try has a time limit of its own, which begins with
         the launch or the user's Retry. The time that the user takes for an answer counts for neither."""
         p = p or self.procs[-1]
+        self.quiet = False
         for i in range(dialogs):
             began = self.dialogs()[i - 1]["answered"] if i else p.began
             self.wait(lambda: len(self.dialogs()) > i or p.poll() is not None, began + seconds - time.time())
@@ -449,15 +460,22 @@ class Host:
         return code
 
     def names(self, cause, dialog):
-        """The window is about this scenario's cause, by its category and, with the commit's own window, by its words."""
+        """The window is about this scenario's cause: by its category, by its log and, with a real window program, by what
+        its message and its diagnostics say beyond the heading and the sentences that fit any failure."""
+        self.quiet = False
         reason = dict(zip(dialog["args"][::2], dialog["args"][1::2])).get("--reason")
         self.check(reason in cause.reasons, "the window names this cause", f"{reason}, not one of {sorted(cause.reasons)}")
         self.notes.append(f"reason {reason}")
+        missing = [w for w in cause.log if not re.search(w, dialog["text"] or "", re.I)]
+        self.check(not missing, "log names the cause", f"{missing} not in {(dialog['text'] or '')[-400:]}")
         if self.real_dialog:
             at = [x["t"] for x in self.dialogs()].index(dialog["t"])
             shown = self.windows()[2 * at:2 * at + 2]  # its message, then its diagnostics
-            self.check(shown and re.search(cause.words, shown[0], re.I), "the words on the screen name this cause", shown[:1])
-            self.check(len(shown) > 1 and "Startup Diagnostics" in shown[1] and "Startup Diagnostics unavailable" not in shown[1], "the window shows its diagnostics", shown[1:2])
+            body = specific(shown[0]["body"]) if shown else ""
+            self.check(re.search(cause.words, body, re.I), "the words on the screen name this cause", shown[:1] and (shown[0]["heading"], shown[0]["body"]))
+            rows = [r for r in (shown[1]["rows"] if len(shown) > 1 else []) if not {x.strip().lower() for x in r} & EMPTY]
+            self.check(len(rows) >= 2, "the window shows its diagnostics", shown[1:2] and (shown[1]["heading"], shown[1]["body"], shown[1]["rows"]))
+            self.check(len(rows) < 2 or all(any(re.search(w, value, re.I) for _, value in rows) for w in cause.rows), "its diagnostics are about this cause", rows)
 
     def close(self):
         """End what is left of this fixture, and nothing else."""

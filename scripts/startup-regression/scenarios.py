@@ -10,7 +10,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
-from fakehost import FAILURE, MESSAGES, SECRETS, key, signature
+from fakehost import FAILURE, MESSAGES, SECRETS, alive, key, signature, specific
 
 ALL = {}
 
@@ -19,36 +19,40 @@ def scenario(f):
     return f
 
 
-def cause(words, *reasons):
-    return SimpleNamespace(words=words, reasons=set(reasons))
+def cause(reasons, words, rows, *log):
+    return SimpleNamespace(reasons=set(reasons.split()), words=words, rows=rows if isinstance(rows, tuple) else (rows,), log=log)
 
 
-# What the user has to be told: the category for the failure window, and words that name the cause on the screen.
-APP_MISSING = cause("missing|found", "app_missing")
-LIBRARY = cause("library|libraries", "app_dependency_missing")
-CHECK_FAILED = cause("check", "app_check_failed")
-CRASHED = cause("start|closed", "launch_failed", "app_exited_early")
-NOT_READY = cause("running", "app_not_ready")
-PODMAN = cause("podman", "podman_missing")
-DISTROBOX = cause("distrobox", "distrobox_missing")
-BOX_MISSING = cause("find|exist", "container_missing")
-BOX_EXITED = cause("stopped", "container_exited")
-BOX_UNHEALTHY = cause("health", "container_unhealthy")
-BOX_PAUSED = cause("paused", "container_paused")
-STORAGE = cause("temporary file|start", "storage_mount_failure", "container_start_failed")
-SETUP = cause("ready|setting up", "container_init_timeout")
-NO_ANSWER = cause("answer", "podman_unresponsive")
-START_HANGS = cause("in time", "container_start_timeout")
-ARGUMENTS = cause("argument", "invalid_arguments")
+# What the user has to be told: the category for the failure window, what its message has to say, what its diagnostics
+# have to say, and what has to be in the log. Each pattern fits this cause and no text that fits any failure.
+TIMED_OUT = r'timed_out\W+true|no answer'
+APP_MISSING = cause("app_missing", r"app missing|Council is missing|program can.t be found", r"program unavailable|app missing", r"app_missing", r"exit.code\W+1\b")
+LIBRARY = cause("app_dependency_missing", r"librar|dependency", r"missing library|dependency missing", r"app_dependency_missing", r"libwebkit|app_libraries")
+CHECK_FAILED = cause("app_check_failed", r"check failed|couldn.t (check|be checked)", r"check failed", r"app_check_failed", r"exit.code\W+126\b")
+CRASHED = cause("launch_failed app_exited_early", r"closed|launch failed|exited early", r"launch failed|early exit|exited early",
+                r"launch_failed|app_exited_early", r"exit.code\W+127\b")
+NOT_READY = cause("app_not_ready", r"hasn.t answered|didn.t get ready|not ready", r"not ready", r"not.ready")
+PODMAN = cause("podman_missing", r"podman (missing|wasn.t found)|find Podman", r"podman (unavailable|missing)", r"podman_missing")
+DISTROBOX = cause("distrobox_missing", r"distrobox (missing|wasn.t found)|find Distrobox", r"distrobox (unavailable|missing)", r"distrobox_missing")
+BOX_MISSING = cause("container_missing", r"container missing|doesn.t exist|find Council.s container", r"container missing", r"container_missing", r"exit.code\W+125\b")
+BOX_EXITED = cause("container_exited", r"container (stopped|exited)|stopped again", r"container exited", r"container_exited", r'"exited"|running containers')
+BOX_UNHEALTHY = cause("container_unhealthy", r"health", r"unhealthy", r"container_unhealthy", r'health\W+unhealthy|running/unhealthy')
+BOX_PAUSED = cause("container_paused", r"paused", r"container paused", r"container_paused", r'state\W+paused|paused/')
+STORAGE = cause("storage_mount_failure container_start_failed", r"storage mount failure|temporary file|files weren.t available|start Council.s container|box .*couldn.t be started$|container start failed",
+                (r"exit code 125\b", r"temporary|start"), r"storage_mount_failure|passwd", r"exit.code\W+125\b")
+SETUP = cause("container_init_timeout", r"container was ready|setting up|init timeout", r"readiness not confirmed|init timeout", r"container_init_timeout",
+              r'state\W+running|setup didn.t finish')
+NO_ANSWER = cause("podman_unresponsive", r"didn.t answer|unresponsive", r"podman timeout|unresponsive", r"podman_unresponsive", TIMED_OUT)
+START_HANGS = cause("container_start_timeout", r"container started in time|box .*didn.t start in time|start timeout", r"start timeout", r"container_start_timeout", TIMED_OUT)
+ARGUMENTS = cause("invalid_arguments", r"argument", r"invalid arguments", r"invalid_arguments")
 
 
-def opens(h, b, extra=0, dialogs=False):
+def opens(h, b, extra=0):
     """Council opens in time, without the user having to do anything."""
     p = h.launch()
     took = h.opened(b.open + extra)
     h.check(took is not None, "Council opens", f"not within {b.open + extra} s")
     h.notes.append(f"opened after {took} s")
-    h.quiet = not dialogs
     return p
 
 
@@ -129,6 +133,7 @@ def passwd_125_once(new, b):
 
 def after_retry(h, b, extra=0):
     """The user pressed Retry: from then on Council has the ordinary time to open, and really starts anew."""
+    h.quiet = False
     h.wait(lambda: h.dialogs() and h.dialogs()[0]["answered"], b.fail)
     at = h.dialogs()[0]["answered"] if h.dialogs() else None
     if not h.check(at, "tells the user", "no window, or no answer"):
@@ -161,8 +166,6 @@ def passwd_125_lasting(new, b):
     h = new(fail_starts=10**6)
     h.launch()
     h.failed_visibly(b.fail, STORAGE)
-    text = (h.dialogs() or [{"text": ""}])[0]["text"] or ""
-    h.check("125" in text and any(w in text for w in ("passwd", "storage", "overlay")), "log names the cause", text[-500:])
     starts = len(h.calls("podman", "start"))
     h.check(1 <= starts <= 10, "few start attempts", starts)
     h.notes.append(f"{starts} start attempts")
@@ -172,26 +175,24 @@ def passwd_125_lasting(new, b):
 
 # Things that are missing or broken
 
-def broken(new, b, why, words=(), prepare=None, **state):
+def broken(new, b, why, prepare=None, **state):
     h = new(**state)
     if prepare:
         prepare(h)
     h.launch()
     h.failed_visibly(b.fail, why)
-    text = ((h.dialogs() or [{"text": ""}])[0]["text"] or "").lower()
-    h.check(not words or any(w in text for w in words), "log names the cause", f"none of {words} in {text[-500:]}")
     h.check(not h.events("start"), "Council stays closed")
     return h.finish()
 
 
 @scenario
 def app_missing(new, b):
-    return broken(new, b, APP_MISSING, ("not found", "missing", "no such file"), path_app=False, status="running")
+    return broken(new, b, APP_MISSING, path_app=False, status="running")
 
 
 @scenario
 def podman_missing(new, b):
-    return broken(new, b, PODMAN, ("podman",), lambda h: h.remove_tools("podman"))
+    return broken(new, b, PODMAN, lambda h: h.remove_tools("podman"))
 
 
 @scenario
@@ -211,12 +212,12 @@ def distrobox_missing(new, b):
 @scenario
 def container_missing(new, b):
     """distrobox would offer to create a new, empty one."""
-    return broken(new, b, BOX_MISSING, ("not found", "missing", "no such container", "no container"), exists=False)
+    return broken(new, b, BOX_MISSING, exists=False)
 
 
 @scenario
 def app_library_missing(new, b):
-    return broken(new, b, LIBRARY, ("libwebkit", "127", "exit"), status="running",
+    return broken(new, b, LIBRARY, status="running",
                   missing_library="libwebkit2gtk-4.1.so.0")
 
 
@@ -280,7 +281,6 @@ def logs_hang(new, b):
 
 def together(h, b, count, extra=0):
     """One Council, and nobody is told that something failed, because nothing did."""
-    h.quiet = True
     for _ in range(count):
         h.launch()
     h.check(h.opened(b.open + extra) is not None, "Council opens")
@@ -327,6 +327,24 @@ def parallel_failure_and_retry(new, b):
     return after_retry(h, b, 4)
 
 
+@scenario
+def parallel_failure_and_close(new, b):
+    """The same three clicks, and the user closes the window. That was the answer to all three: nobody asks again, also
+    not one that only waited until the window was gone."""
+    h = new(fail_starts=10**6, answers=[{"code": 0, "after": 2}] + [{"code": 0}] * 5)
+    for _ in range(3):
+        h.launch()
+    for p in h.procs:
+        h.check(h.ended(p, 3 * b.fail) is not None, "ends in time")
+    if h.check(h.dialogs(), "tells the user", "no window"):
+        h.names(STORAGE, h.dialogs()[0])
+        late = [round(d["t"] - h.dialogs()[0]["answered"], 1) for d in h.dialogs()[1:]]
+        h.check(not late, "one failure window", f"{len(late)} more, this many seconds after the first was closed: {late}")
+    h.no_failure_messages()
+    h.check(not h.events("start"), "Council stays closed")
+    return h.finish()
+
+
 # What the user answers
 
 @scenario
@@ -359,13 +377,14 @@ def retry_after_a_timeout_has_its_own_time(new, b):
 
 
 def fallback(h, b, tools=True):
+    h.quiet = False
     p = h.launch()
     code = h.ended(p, b.fail)
     h.check(code is not None, "ends in time")
     told = h.messages()
     if tools:
         h.check(told, "tells the user without the dialog", p.out.read_text()[-300:])
-        h.check(any(FAILURE.search(t) and re.search(APP_MISSING.words, t, re.I) for t in h.said()), "the message names this cause", h.said())
+        h.check(any(FAILURE.search(t) and re.search(APP_MISSING.words, specific(t), re.I) for t in h.said()), "the message names this cause", h.said())
         h.notes.append(f"fallback {told[0]}" if told else "no fallback")
     h.check(code, "says it failed", f"exit code {code}")
     h.check(p.out.read_text().strip(), "says it on stderr too")
@@ -406,7 +425,8 @@ def no_desktop_tools_at_all(new, b):
 
 def end(h, pid):
     h.killed.add(pid)
-    h.check(h.kill(pid), "scenario ends only its own process", pid)
+    # One that ended by itself since it was listed, because its parent did, is as good.
+    h.check(h.kill(pid) or not alive(pid), "scenario ends only its own process", pid)
 
 
 @scenario
@@ -513,6 +533,7 @@ def many_workers_and_helpers(new, b):
 def council_runs_but_never_gets_ready(new, b):
     """A running Council is the user's data at work: warn on the screen, not only in a log, and leave it alone."""
     h = new(status="running")
+    h.quiet = False
     (h.fix / "no-socket").touch()
     p = h.launch()
     h.check(h.opened(b.open) is not None, "Council opens")
@@ -521,7 +542,7 @@ def council_runs_but_never_gets_ready(new, b):
     h.check(len(h.live()) == 1, "Council keeps running", h.read("app.jsonl"))
     shown = h.messages() + ["the dialog"] * len(h.dialogs())
     h.check(shown, "warns the user visibly", "nothing on the screen")
-    h.check(all(re.search(NOT_READY.words, t, re.I) for t in h.said()), "the message names this cause", h.said())
+    h.check(all(re.search(NOT_READY.words, specific(t), re.I) for t in h.said()), "the message names this cause", h.said())
     for d in h.dialogs():
         h.names(NOT_READY, d)
     h.notes.append(f"warns with {shown[0]}" if shown else "says nothing")
@@ -577,6 +598,7 @@ def log_leaves_secrets_of_council_out(new, b):
 @scenario
 def logs_rotate(new, b):
     h = new(status="running", app_fault="council: " + "x" * 200_000)
+    h.quiet = False
     sizes, first, last = [], None, None
 
     def kept():
@@ -607,6 +629,7 @@ def logs_rotate(new, b):
 @scenario
 def refuses_other_arguments(new, b):
     h = new(status="running")
+    h.quiet = False
     good = ["--box", "claude", "--app", str(h.app)]
     for args in (["--box", "claude", "--app", "council"], ["--app", str(h.app)], ["--box", "claude"], [*good, "--", "touch", "x"],
                  [*good, "extra"], ["--box", "--root", "--app", str(h.app)], ["--box", "a;touch x", "--app", str(h.app)]):
@@ -740,7 +763,6 @@ def opens_from_menu(h, b, before, argv, version="0.1.69", earlier=0):
         return h
     h.install_app(version)
     h.before = h.snapshot()
-    h.quiet = True
     h.launch(argv=argv)
     h.wait(lambda: len(h.events("start")) > earlier, b.open + 2)
     h.check(len(h.events("start")) > earlier, "Council opens")
@@ -831,5 +853,6 @@ def own_menu_entry_is_kept(new, b):
     install(h)
     h.check(not {k for k, v in before.items() if h.snapshot().get(k) != v}, "user data unchanged by installing")
     h.before = h.snapshot()
+    h.quiet = False
     h.launch(["--box", "claude"])  # so that the general checks have a launcher to look at
     return h.finish()

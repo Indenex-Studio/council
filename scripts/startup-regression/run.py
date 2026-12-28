@@ -24,6 +24,7 @@ import scenarios  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+WINDOW = HERE / "controls/window.py"
 CONTROLS = {"old": HERE / "controls/old_flow.py", "reference": HERE / "controls/reference.py"}
 
 
@@ -47,6 +48,9 @@ def one(name, function, target, bounds, package=None, real_distrobox=None, counc
         if h and result["failed"]:
             result["calls"] = [" ".join([c["program"], *c["args"]])[:200] for c in h.calls()[-12:]]
             result["output"] = "\n".join(p.out.read_text(errors="replace")[-600:] for p in h.procs if hasattr(p, "out"))[-1500:]
+        if h:
+            result["windows"] = [{k: w[k] for k in ("heading", "body", "rows")} for w in h.windows()]
+            result["logs"] = [d["text"] for d in h.dialogs()][:1]
         for m in made:
             m.close()
     result["verdict"] = "UNKNOWN" if error or result["gaps"] else "FAIL" if result["failed"] else "PASS"
@@ -103,13 +107,13 @@ def packaging_line(results):
     return f"Packaging: {len(ran)} of {len(scenarios.PACKAGING)} scenarios ran, {sum(r['verdict'] == 'PASS' for r in ran)} passed."
 
 
-def report(about, control, a, results, counts):
+def report(about, control, a, results, counts, dialog=None):
     kind = "Stand-in control. This says something about the suite, nothing about the launcher." if control else "Real launcher on a synthetic host."
     rows = [f"| {r['scenario']} | {r['verdict']} | {r['seconds']} | "
             + "; ".join([*r["notes"], *(f"**{n}**" for n in dict.fromkeys(n for n, _ in r["failed"])), *r["gaps"], *([r["error"]] if r["error"] else [])]).replace("|", "/").replace("\n", " ")
             + " |" for r in results]
     return "\n".join([f"# {about}", "", kind, "", f"Limits: open {a.open:g} s, fail {a.fail:g} s. Real distrobox script: {'yes' if a.real_distrobox else 'no'}. "
-                      f"Real failure window program: {'yes' if a.dialog else 'no'}. "
+                      f"Real failure window program: {'no, so what it says is not judged' if not dialog else 'a control' if control else 'yes'}. "
                       + packaging_line(results) + " "
                       + ", ".join(f"{n} {v}" for v, n in counts.items()) + ".", "", "| Scenario | Result | Seconds | Notes and failed checks |", "|---|---|---|---|", *rows, ""])
 
@@ -126,7 +130,8 @@ def main():
     p.add_argument("--only", nargs="+", metavar="SCENARIO", choices=[*scenarios.ALL, *scenarios.PACKAGING])
     p.add_argument("--council", type=Path, help="with --rev or --tree: Council as built from it, to test installing and the menu entry")
     p.add_argument("--real-distrobox", type=Path, help="folder with a distribution's own distrobox scripts")
-    p.add_argument("--dialog", type=Path, help="the real failure window program: its words and buttons go to a stand-in for kdialog")
+    p.add_argument("--dialog", type=Path, help="the real failure window program: its words and buttons go to a stand-in for kdialog. "
+                   "Without it, the one that is in the commit or folder, if there is one")
     p.add_argument("--json", type=Path)
     p.add_argument("--report", type=Path, help="write the results as a Markdown table")
     p.add_argument("--jobs", type=int, default=10)
@@ -143,6 +148,8 @@ def main():
             target = package / "scripts/council-launcher.py"
         if a.tree:
             package, target = a.tree.resolve(), a.tree.resolve() / "scripts/council-launcher.py"
+        window = package and package / "scripts/council-startup-dialog.py"
+        dialog = a.dialog or (window if window and window.is_file() else WINDOW if a.control == "reference" else None)
         if a.council and not (package and a.council.is_file()):
             p.error("--council is a file and needs --rev or --tree")
         if not a.council and set(a.only or ()) & set(scenarios.PACKAGING):
@@ -151,7 +158,7 @@ def main():
             sys.exit(print(f"No scripts/council-launcher.py in {about}: nothing to test.", file=sys.stderr) or 2)
         print(f"Testing {about}", flush=True)
         results = run(target, SimpleNamespace(open=a.open, fail=a.fail), a.only, package, a.council and a.council.resolve(),
-                      a.real_distrobox, a.dialog, a.jobs, say)
+                      a.real_distrobox, dialog, a.jobs, say)
     counts = {v: sum(r["verdict"] == v for r in results) for v in ("PASS", "FAIL", "UNKNOWN")}
     print(", ".join(f"{n} {v}" for v, n in counts.items()))
     packaged = packaging_line(results)
@@ -159,7 +166,7 @@ def main():
     if a.json:
         a.json.write_text(json.dumps({"about": about, "open": a.open, "fail": a.fail, "counts": counts, "packaging": packaged, "results": results}, indent=1) + "\n")
     if a.report:
-        a.report.write_text(report(about, a.control, a, results, counts))
+        a.report.write_text(report(about, a.control, a, results, counts, dialog))
     return 1 if counts["FAIL"] else 2 if counts["UNKNOWN"] or not results else 0
 
 

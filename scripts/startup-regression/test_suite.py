@@ -1,6 +1,7 @@
 """Does the suite itself work? It passes a launcher that meets the contract, fails the old flow, and each
 important check fails when that launcher is broken on purpose. Run with `python3 -B -m unittest -v`."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -70,7 +71,7 @@ BROKEN = {
     "fails once for every click": (QUEUES, "parallel_failure_and_retry", "one failure window"),
     "tells a second click that it failed": (("Council is already opening.", "Council couldn't start."), "six_launches_warm", "no needless failure message"),
     "names another cause": (('raise Failed("container_paused", out)', 'raise Failed("container_missing", out)'), "container_paused", "the window names this cause"),
-    "gives no cause without the window": (("Council didn't open ({reason}). Details: {path}", "Council didn't open."), "dialog_missing", "the message names this cause"),
+    "gives no cause without the window": (("{reason.replace('_', ' ').capitalize()}. Details", "Details"), "dialog_missing", "the message names this cause"),
     "only asks again on Retry": (('        if not tell(reason, log(f"{reason}: {detail}")):\n            return 1',
                                   '        while tell(reason, log(f"{reason}: {detail}")):\n            pass\n        return 1'), "retry_twice_then_dismiss", "Retry tries again"),
     "has one time limit for all tries": (("end = time.monotonic() + SETUP", 'end = globals().setdefault("END", time.monotonic() + SETUP)'),
@@ -87,12 +88,58 @@ BROKEN = {
 }
 
 
+# Gaps that a review found: a launcher or window with one of these faults used to pass. Each entry has the changes to the
+# reference launcher, those to its window (None: the stand-in for it), the scenarios, and the check that has to notice.
+SAYS = "<p>{cause}.</p>"
+ROWS = 'ROWS = [("Cause", cause), ("Last entry", last)]'
+LOGS = ('f.write(f"{time.strftime(\'%FT%T\')} {clean(text)}\\n")', 'f.write("Council did not open.\\n")')
+FAILS = [n for n, f in scenarios.ALL.items() if "broken" in f.__code__.co_names]  # every broken() case
+SPURIOUS = ("            if running(app) and ready():\n", '            if running(app) and ready():\n                tell("app_not_ready", log("not ready"))\n')
+WITHOUT_DISTROBOX = ('["distrobox", "enter", box, "--", app]', '["podman", "exec", *(f"--env={n}={os.environ[n]}" for n in ("DISPLAY", "XDG_RUNTIME_DIR")), box, app]')
+SERIAL = [('        p.error("a box name and an absolute path")\n', '        p.error("a box name and an absolute path")\n    turn = open(RUNTIME / "turn", "w")\n    fcntl.flock(turn, fcntl.LOCK_EX)\n'),
+          ("            child = launch(a.box, a.app)\n", "            child = launch(a.box, a.app)\n            fcntl.flock(turn, fcntl.LOCK_UN)\n")]
+WORDS, PAGE, ABOUT, LOG = ("the words on the screen name this cause", "the window shows its diagnostics", "its diagnostics are about this cause", "log names the cause")
+GAPS = {
+    "R1 only the heading and general sentences, exit code 125": ([], [(SAYS, "<p>Council couldn't start.</p>")], ["passwd_125_lasting"], WORDS),
+    "R1 only the heading and general sentences, crash": ([], [(SAYS, "<p>The launcher couldn't confirm that Council opened.</p>")], ["log_leaves_secrets_of_council_out"], WORDS),
+    "R1 no message below the heading": ([], [(SAYS, "")], FAILS, WORDS),
+    "R1 diagnostics without rows": ([], [(ROWS, "ROWS = []")], FAILS, PAGE),
+    "R1 diagnostics with empty rows": ([], [(ROWS, 'ROWS = [("Cause", ""), ("Last entry", "-")]')], ["passwd_125_lasting", "app_missing"], PAGE),
+    "R1 diagnostics that fit any failure": ([], [(ROWS, 'ROWS = [("Attempt", "1"), ("Result", "Council did not open")]')], FAILS, ABOUT),
+    "R1 a log that fits any failure": ([LOGS], [('if given["--reason"] in line', "if line")], [*FAILS, "passwd_125_lasting", "log_leaves_secrets_of_council_out"], LOG),
+    "R2 one window after the other": (SERIAL, None, ["parallel_failure_and_close"], "one failure window"),
+    "R2 a window for every click": ([QUEUES], None, ["parallel_failure_and_close"], "one failure window"),
+    "R3 a window although Council opened": ([SPURIOUS], None, ["started_by_its_shebang", "after_a_launcher_killed_during_setup"], "no needless dialog"),
+    "R3 a window although it did without distrobox": ([SPURIOUS, WITHOUT_DISTROBOX], None, ["distrobox_missing"], "no needless dialog"),
+}
+
+
+def changed(text, changes):
+    for old, new in changes:
+        if text.count(old) != 1:
+            raise ValueError(f"the text to break occurs {text.count(old)} times: {old}")
+        text = text.replace(old, new)
+    return text
+
+
+def gap_files(folder):
+    """The launcher and window for each entry of GAPS: {name: (launcher, window or None)}."""
+    made = {}
+    for i, (name, (launcher, window, _, _)) in enumerate(GAPS.items()):
+        paths = Path(folder) / f"launcher{i}.py", window and Path(folder) / f"window{i}.py"
+        paths[0].write_text(changed(REFERENCE, launcher))
+        if window:
+            paths[1].write_text(changed(run.WINDOW.read_text(), window))
+        made[name] = paths
+    return made
+
+
 @unittest.skipUnless(fakehost.cloud(), "only in a cloud container")
 class Suite(unittest.TestCase):
     maxDiff = None
 
     def test_the_contract_can_be_met(self):
-        bad = [(r["scenario"], r["verdict"], r["failed"], r["gaps"], r["error"]) for r in run.run(run.CONTROLS["reference"], BOUNDS, jobs=8) if r["verdict"] != "PASS"]
+        bad = [(r["scenario"], r["verdict"], r["failed"], r["gaps"], r["error"]) for r in run.run(run.CONTROLS["reference"], BOUNDS, dialog=run.WINDOW, jobs=8) if r["verdict"] != "PASS"]
         self.assertEqual(bad, [])
 
     def test_the_old_flow_fails(self):
@@ -124,6 +171,23 @@ class Suite(unittest.TestCase):
                     self.assertIsNotNone(r, check)
                     self.assertIn(check, [f[0] for f in r["failed"]], r)
         self.assertFalse(Path("/var/tmp/council-startup-escape").exists())
+
+    def test_the_gaps_of_the_review_stay_closed(self):
+        self.assertEqual(len(FAILS), 13)
+        with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(12) as pool:
+            files = gap_files(folder)
+            jobs = [(name, check, pool.submit(run.one, s, scenarios.ALL[s], files[name][0], BOUNDS, dialog=files[name][1]))
+                    for name, (_, _, chosen, check) in GAPS.items() for s in chosen]
+            fallback = Path(folder) / "fallback.py"  # the same without the fault: doing without distrobox is fine
+            fallback.write_text(changed(REFERENCE, [WITHOUT_DISTROBOX]))
+            good = pool.submit(run.one, "distrobox_missing", scenarios.ALL["distrobox_missing"], fallback, BOUNDS)
+            for name, check, job in jobs:
+                r = job.result()
+                with self.subTest(name, scenario=r["scenario"]):
+                    noticed = {f[0] for f in r["failed"]}
+                    self.assertIn(check, noticed, r)
+                    self.assertLessEqual(noticed, {check, ABOUT}, r)  # that one too when the log has nothing to show
+            self.assertEqual((good.result()["verdict"], "opens without distrobox" in good.result()["notes"]), ("PASS", True), good.result())
 
     def test_a_question_the_fixture_cannot_answer_is_never_a_pass(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -286,6 +350,20 @@ print(len(ways), "ways")
             (h.home / "link").symlink_to(Path(folder) / "auth.json")
             self.assertEqual(h.snapshot()["link"], f"{folder}/auth.json")
 
+    def test_a_cause_is_told_from_the_others(self):
+        """What fits any failure names no cause, and what names one doesn't pass for another."""
+        for text in ("Council couldn't start", "Council didn’t open.", "Startup timed out. Wait a few seconds, then choose Retry.", "Something went wrong.",
+                     "Startup failed. The launcher couldn’t confirm that Council opened. If Council hasn’t opened, choose Retry.",
+                     "Council didn't open.\n\nOpen Council again to retry.\n\nDetails: /home/x/app-missing.log"):
+            self.assertEqual(fakehost.specific(text), "", text)
+        causes = {n: c for n, c in vars(scenarios).items() if isinstance(c, SimpleNamespace)}
+        self.assertEqual(len(causes), 16)
+        for name, one in causes.items():
+            for other, that in causes.items():
+                for reason in that.reasons:
+                    said = fakehost.specific(reason.replace("_", " ").capitalize() + ".")
+                    self.assertEqual(bool(re.search(one.words, said, re.I)), name == other, (name, said))
+
     def test_the_windows_own_words_are_judged(self):
         """A window program of the commit's own has to name the cause and show its diagnostics on the screen."""
         window = """import subprocess, sys
@@ -297,8 +375,9 @@ if code == 1:
     code = ask("\u25be", "SECOND")
 sys.exit({0: 10, 2: 0}.get(code, 1))
 """
-        cases = {"right": ("The container is paused.", "Startup Diagnostics", None),
-                 "says nothing about it": ("Something went wrong.", "Startup Diagnostics", "the words on the screen name this cause"),
+        page = "<h2>Startup Diagnostics</h2>" + "<tr><td>Result</td><td>Container paused</td></tr>" * 2
+        cases = {"right": ("The container is paused.", page, None),
+                 "says nothing about it": ("Something went wrong.", page, "the words on the screen name this cause"),
                  "has no diagnostics": ("The container is paused.", "Startup Diagnostics unavailable", "the window shows its diagnostics")}
         with tempfile.TemporaryDirectory() as folder:
             for name, (first, second, check) in cases.items():
@@ -307,9 +386,24 @@ sys.exit({0: 10, 2: 0}.get(code, 1))
                 with self.subTest(name):
                     r = run.one("container_paused", scenarios.ALL["container_paused"], run.CONTROLS["reference"], BOUNDS, dialog=program)
                     self.assertEqual([f[0] for f in r["failed"]], [check] if check else [], r)
-            program.write_text(window.replace("FIRST", "Council is missing.").replace("SECOND", "Startup Diagnostics"))
+            program.write_text(window.replace("FIRST", "Council is missing.").replace("SECOND", page.replace("Container paused", "App missing")))
             r = run.one("retry", scenarios.ALL["retry_after_the_app_is_back"], run.CONTROLS["reference"], BOUNDS, dialog=program)
             self.assertEqual(r["verdict"], "PASS", r)
+
+    def test_a_process_that_ended_by_itself_is_no_finding(self):
+        h = fakehost.Host(run.CONTROLS["reference"])
+        other = subprocess.Popen(["sleep", "60"])
+        try:
+            gone = subprocess.Popen(["true"])
+            gone.wait()
+            scenarios.end(h, gone.pid)
+            self.assertEqual(h.problems, [])
+            scenarios.end(h, other.pid)  # this one lives, and isn't the fixture's
+            self.assertEqual(([p[0] for p in h.problems], other.poll()), (["scenario ends only its own process"], None))
+        finally:
+            other.kill()
+            other.wait()
+            h.close()
 
     def test_packaging_scenarios(self):
         """The smallest installer passes all of them, and each check notices what it is for."""

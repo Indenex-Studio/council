@@ -26,7 +26,7 @@ the launcher. `--report` writes a table, which says whether a real launcher or a
 | Distrobox | A copy of what `distrobox enter` 1.7.0 asks Podman. `--real-distrobox FOLDER` uses a distribution's own scripts instead, on the same fake Podman |
 | The box | A real process that ends its setup in a real `sleep 15` loop, because launchers look at `/proc` |
 | Council | `fakes/app.c`, a real program at the installed path, with its lock, socket, `mcp` helpers and self-update |
-| The failure window | A stand-in that keeps what it was given and answers as the scenario says. With `--dialog FILE` the real program, on a stand-in for KDialog that opens its diagnostics and then presses Retry or Close |
+| The failure window | A stand-in that keeps what it was given and answers as the scenario says. With `--dialog FILE`, or when the commit has one, the real program, on a stand-in for KDialog that opens its diagnostics and then presses Retry or Close |
 
 `guard/sitecustomize.py` is loaded into the launcher. It refuses, and reports, every program outside the
 fixture, even by absolute path or through a link, and shells, network connections, signals to processes that aren't the
@@ -68,9 +68,12 @@ Each try has its own limit, which begins with the launch or the user's Retry: Co
 own setup time, and the user told within 150, 30 more than the launcher's documented 120. The time that the user takes to
 answer counts for neither. One passing exit code 125 has to be got over without asking.
 
-A failure has to name its cause: the category that the window gets, and the words on the screen in a desktop message or in
-the real window. When nothing failed, nobody may be told so, also not a second click on the menu entry. A failure
-that several clicks share gets one window.
+A failure has to name its own cause, in four places: the category that the window gets, the log, the message of a real window
+program (or the desktop message), and at least two filled rows of its diagnostics. The heading and sentences that fit any failure
+don't count. What each cause has to say is the table at the top of `scenarios.py`.
+
+When nothing failed, nobody may be told so. That is checked in every scenario that doesn't expect a failure. A failure that
+several clicks share gets one window, also after the user closed it.
 
 A desktop message counts only when a person would have seen it: a call that shows a text about Council, with a display,
 from a tool that could draw. A menu entry counts only when KDE lists it.
@@ -78,7 +81,7 @@ from a tool that could draw. A menu entry counts only when KDE lists it.
 ## The controls
 
 `controls/old_flow.py` is the 0.1.69 menu entry and has to fail. `controls/reference.py` is the smallest launcher that
-passes, so no scenario asks the impossible. `test_suite.py` breaks it in 45 ways, and the check that is
+passes, so no scenario asks the impossible. `controls/window.py` is the same for the failure window. `test_suite.py` breaks it in 45 ways, and the check that is
 meant for each has to notice. It also tests the harness: refused commands, whose processes are ended, scratch folders,
 sign-ins, and what may be run after installing. `controls/install.sh` is the smallest installer that passes, broken in seven ways.
 

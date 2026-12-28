@@ -150,7 +150,7 @@ def tell(reason, path):
         code = 1
     if code in (0, 10):
         return code == 10
-    text = f"Council didn't open ({reason}). Details: {path}"
+    text = f"Council didn't open. {reason.replace('_', ' ').capitalize()}. Details: {path}"
     show(text)
     return False
 

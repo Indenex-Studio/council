@@ -501,7 +501,12 @@ def answer():
 
 def window(text):
     """The failure window's own kdialog: the user opens its diagnostics once, then answers."""
-    call("window", text=re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]*>", " ", text))).strip())
+    def plain(markup):
+        return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]*>", " ", markup))).strip()
+    heading = r"<h\d[^>]*>.*?</h\d>"
+    rows = [[plain(cell) for cell in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)] for row in re.findall(r"<tr[^>]*>(.*?)</tr>", text, re.S)]
+    call("window", heading=plain(" ".join(re.findall(heading, text, re.S))), body=plain(re.sub(heading, " ", text, flags=re.S)),
+         rows=[row for row in rows if len(row) == 2])
     print("winId: 7", flush=True)
     if "\u25b8" in " ".join(ARGS):
         return 1
