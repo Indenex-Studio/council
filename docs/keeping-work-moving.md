@@ -73,11 +73,18 @@ work. A web session whose check-ins Council reads counts as silent only once the
 review, its dependents and an unconfirmed launch's entry for the owner don't change.
 
 **Graphical work.** Each graphical cloud worker commits its images under `.council/visuals/<worker ID>/` and
-reserves only that folder there (`projects/visual_output.rs`), whether its `files` name `.council/visuals`
-or nothing in it. So one that went silent holds back no other graphical work. This is worked out each time
-a reservation is read, also for workers queued by an older version. What was saved doesn't change.
-`.council/visuals` in the `files` of work that isn't graphical, or `.council` in anyone's, still reserves
-all of it. Images that were committed straight into `.council/visuals/` stay where they are.
+reserves only that folder there (`projects/visual_output.rs`). So one that went silent holds back no other
+graphical work. This is worked out each time a reservation is read, also for workers queued by an older
+version. What was saved doesn't change. What its `files` mean:
+
+| `files` of a graphical cloud worker | Reserves |
+| --- | --- |
+| `.council/visuals` and source files, or source files only | Those source files and its own image folder |
+| only `.council/visuals` | Its own image folder: it makes images and edits nothing else |
+| none | The whole project, as for any writer: nobody said what it edits |
+| `.council/visuals/**` or `.council` | Every worker's images, on purpose |
+
+For work that isn't graphical, or runs on a computer, `.council/visuals` also reserves all of it. Images that were committed straight into `.council/visuals/` stay where they are.
 
 **Replacements.** A title that says "(replaces T12)" lets go of a silent Claude web session only. A Codex worker
 that lost contact keeps the source files it declared until `stop_worker`, `mark_worker_done` or the end of the day.

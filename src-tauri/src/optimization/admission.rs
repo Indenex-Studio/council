@@ -299,8 +299,11 @@ impl queue::Host for Host {
         };
         for row in &mut tasks {
             let Some(id) = row["id"].as_str().map(str::to_owned) else { continue };
+            // A row whose place isn't known keeps what it declared.
             let cloud = if id == self.worker.id { self.worker.cloud } else { self.unregistered.get(&id) == Some(&true) };
-            visual_output::scope_entry(row, &id, cloud);
+            if cloud {
+                visual_output::scope_entry(row, &id);
+            }
         }
         let Some(row) = tasks.iter().find(|v| v["id"] == self.worker.id) else {
             return Value::Null;

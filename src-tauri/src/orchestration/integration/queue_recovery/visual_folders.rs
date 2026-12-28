@@ -4,7 +4,7 @@ use super::reservation_release::{phase, refused};
 use super::*;
 use crate::optimization::holds;
 use crate::orchestration::dispatch;
-use crate::projects::{queue::waiting_for, visual_output};
+use crate::projects::{queue::waiting_for, visual_output::{self, EVERY}};
 
 const MIN: i64 = 60_000;
 const SHARED: &str = ".council/visuals";
@@ -105,7 +105,7 @@ async fn a_lost_graphical_worker_holds_no_other_graphical_work() {
         f.lose(&t561, lost_for);
         let mut waiting = vec![f.queued("Login", true, &[SHARED, "src/login"])];
         for n in 0..7 {
-            waiting.push(f.queued("UI part", true, &[[".council/visuals/", "./.council/visuals/**"][n % 2], &format!("src/ui/{n}")]));
+            waiting.push(f.queued("UI part", true, &[[".council/visuals/", "./.council/visuals"][n % 2], &format!("src/ui/{n}")]));
         }
         waiting.push(f.queued("Explicit folder", true, &[".council/visuals/t634", "src/map"]));
         let same_source = f.queued("Hero pose", true, &[SHARED, "src/hero/pose.rs"]);
@@ -145,11 +145,11 @@ async fn a_lost_graphical_worker_holds_no_other_graphical_work() {
     }
 }
 
-/// Work that isn't graphical and names the shared folder, or graphical work that names a parent of
-/// it, means all of it.
+/// Work that isn't graphical and names the shared folder, or graphical work that names all of it or
+/// a parent, means all of it.
 #[tokio::test]
 async fn a_lock_on_every_workers_images_is_kept() {
-    for (visual, lock) in [(false, SHARED), (true, ".council"), (false, ".council")] {
+    for (visual, lock) in [(false, SHARED), (false, EVERY), (true, EVERY), (true, "./.council/visuals/**"), (true, ".council"), (false, ".council")] {
         let f = fixture_project();
         let sweep = f.queued("Move old images", visual, &[lock]);
         let art = f.queued("Art", true, &[SHARED]);
@@ -161,6 +161,9 @@ async fn a_lock_on_every_workers_images_is_kept() {
             assert_eq!(f.conflict(t).unwrap()["owner"], json!(sweep.id), "{lock}");
         }
         assert_eq!(f.conflict(&code), None);
+        // Also against a file in it, and against another such lock.
+        assert_eq!(f.conflict(&f.queued("Old image", false, &[".council/visuals/login.png"])).unwrap()["owner"], json!(sweep.id));
+        assert_eq!(f.conflict(&f.queued("Another sweep", true, &[EVERY])).unwrap()["owner"], json!(sweep.id));
 
         // And the other way around.
         let f = fixture_project();
@@ -169,6 +172,64 @@ async fn a_lock_on_every_workers_images_is_kept() {
         let held = f.conflict(&f.queued("Move old images", visual, &[lock])).unwrap();
         assert_eq!(held["path"], json!(visual_output::folder(&art.id)), "{lock}");
     }
+}
+
+/// A graphical worker on a computer is never sent to the shared folder, so naming it is a choice.
+#[tokio::test]
+async fn a_local_graphical_workers_lock_is_kept() {
+    let f = fixture_project();
+    let local = super::reservation_release::writer_of(&f.st, &f.project, json!({"files": [SHARED]}));
+    f.st.store.set_thread_visual(&local.id, true).unwrap();
+    f.run("UPDATE threads SET status='working',generation=1 WHERE id=?1", &local.id);
+    assert_eq!(visual_output::of(&f.st.store.thread(&local.id).unwrap()), None);
+    let held = f.conflict(&f.queued("Art", true, &[SHARED])).unwrap();
+    assert_eq!((&held["owner"], &held["path"]), (&json!(local.id), &json!(SHARED)));
+}
+
+/// Started the coordinator's way: work that only makes images says so with the plain shared folder.
+/// Any number of those launch at once, beside a writer. Work that names no files still waits for all.
+#[tokio::test]
+async fn image_only_work_reserves_no_source() {
+    let f = fixture_project();
+    let limit = |n: u64| crate::orchestration::ipc::set_state(&f.st, json!({"scope":"project","project_id":f.project,"policy":{"max_parallel":n}})).unwrap();
+    let grant = Grant { owner: Owner::Coordinator, project_id: f.project.clone(), thread_id: seat(&f.st, &f.project).id };
+    limit(0);
+    let spawn = |files: Option<Value>| {
+        let (st, grant) = (f.st.clone(), grant.clone());
+        let mut args = json!({"title":"Concept art","task":"Draw it","provider":"codex","visual":true,"cloud":true});
+        if let Some(files) = files { args["files"] = files; }
+        async move {
+            let reply: Value = serde_json::from_str(&crate::mcp::tools::call(&st, &grant, "spawn_worker", &args).await.unwrap()).unwrap();
+            assert_eq!(reply["status"], "queued", "{reply}");
+            (reply["id"].as_str().unwrap().to_owned(), reply["files_note"].is_string())
+        }
+    };
+    let mut images = vec![];
+    for _ in 0..3 {
+        let (id, whole) = spawn(Some(json!([SHARED]))).await;
+        assert!(!whole, "it doesn't reserve the project");
+        images.push(id);
+    }
+    let (unnamed, whole) = spawn(None).await;
+    assert!(whole, "the coordinator hears that it does");
+    let code = f.queued("Code", false, &["src"]);
+    limit(16);
+    f.lose(&code, 5);
+    let claims: usize = std::thread::scope(|s| {
+        let all: Vec<_> = images.iter().map(|id| {
+            let (st, t) = (f.st.clone(), f.saved(id));
+            s.spawn(move || usize::from(!refused(&st, &t)))
+        }).collect();
+        all.into_iter().map(|h| h.join().unwrap()).sum()
+    });
+    assert_eq!(claims, 3);
+    assert!(refused_without_a_claim(&f.st, &f.saved(&unnamed)), "nobody said what it edits");
+    // And nothing starts beside it once it runs.
+    let f = fixture_project();
+    let unnamed = f.queued("Unnamed", true, &["src/x"]);
+    f.run("UPDATE orchestration_tasks SET body='{}' WHERE id=?1", &unnamed.id);
+    f.lose(&unnamed, 5);
+    assert_eq!(f.conflict(&f.queued("Art", true, &[SHARED])).unwrap()["path"], ".");
 }
 
 /// A launch that nobody confirmed, listed or removed, holds its own images and source.

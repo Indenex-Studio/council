@@ -417,9 +417,6 @@ fn brief(project: &Project, thread: &Thread, profile: PermissionProfile, rules: 
         if scratch {
             s.push_str("  3. Share the finished look as kind \"final\". In this scratch workspace only concept images can receive sign-off.\n");
         } else {
-            if let Some(own) = visual_output::of(thread) {
-                s.push_str(&format!("  If you commit any of these images, put them under `{own}/`, not elsewhere in `{}/`.\n", visual_output::SHARED));
-            }
             s.push_str("  3. Finish: share the final look as kind \"final\", get the code review, then call `request_visual_signoff` on the finished work. Your PR can only open after both.\n");
         }
     }
