@@ -4,8 +4,8 @@
 // (weight, spacing, accent, project overrides) lives in one versioned record, `ui_preferences`.
 //
 // Saving never sends whole settings: a copy read a moment ago would undo what was changed since, such as
-// turning approvals off. It needs a backend command that changes only preferences, which doesn't exist
-// yet. Until then every save is refused and nothing is written.
+// turning approvals off. The backend's `preferences_patch` changes only preferences. A backend without it
+// refuses every save, and nothing is written.
 // The contract is in docs/ui131-preferences.md.
 import type { Settings } from "../../api.svelte";
 import { FONTS } from "../../fonts";

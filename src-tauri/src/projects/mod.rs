@@ -1571,6 +1571,10 @@ pub async fn approve_waiting(st: &Arc<AppState>) {
         if (t.kind == "coordinator" && delegates) || worker::is_review(&t) || !is_running(st, &tid).await {
             continue;
         }
+        // Each answer can take a moment. Once Everything is turned off, the rest wait for the user.
+        if st.settings().auto_approve != "all" {
+            return;
+        }
         let _ = answer(st, &tid, &iid, true, false).await;
     }
 }

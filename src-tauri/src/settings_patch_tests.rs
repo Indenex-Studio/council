@@ -423,6 +423,18 @@ async fn only_a_deliberate_switch_to_everything_answers_waiting_requests() {
     assert!(matches!(answer, Some(Cmd::Answer { allow: true, remember: false, .. })));
 }
 
+#[tokio::test]
+async fn waiting_requests_are_left_alone_once_everything_is_off_again() {
+    let h = Home::new();
+    let mut told = h.waiting().await;
+    h.set(|s| s.auto_approve = "off".into());
+    projects::approve_waiting(&h.st).await;
+    assert!(told.try_recv().is_err());
+    h.set(|s| s.auto_approve = "all".into());
+    projects::approve_waiting(&h.st).await;
+    assert!(matches!(told.try_recv(), Ok(Cmd::Answer { allow: true, .. })));
+}
+
 #[test]
 fn lists_that_werent_edited_stay_exactly_as_they_are() {
     let h = Home::new();

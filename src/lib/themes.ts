@@ -180,7 +180,7 @@ export function resolveTheme(c: ThemeChoice, osDark = systemDark()): Theme {
 // One choice follows both halves of a system theme. Never accept arbitrary CSS from settings.
 export const ACCENTS = {
   default: ["Theme default", "", ""],
-  clay: ["Clay", "#914320", "#e2b1f5"],
+  clay: ["Clay", "#914320", "#e8a27c"],
   pine: ["Pine", "#276451", "#9ddccb"],
   ocean: ["Ocean", "#315a8b", "#a9cbff"],
   rose: ["Rose", "#932e45", "#f4abae"],

@@ -241,3 +241,121 @@ it("keeps what is typed after a Discard during a save", async () => {
   await save();
   expect(await store()).toMatchObject({ auto_approve: "off", max_workers: 5, allowed_sites: ["example.com", "example.org"] });
 });
+
+/** After `reopen`: holds back saves until `release` is called for each. */
+function slow() {
+  const send = vi.mocked(app.saveSettings).getMockImplementation()!;
+  const waiting: (() => void)[] = [];
+  vi.mocked(app.saveSettings).mockImplementation(async (settings, base) => {
+    await new Promise<void>(done => waiting.push(done));
+    await send(settings, base).finally(() => ended++);
+  });
+  let ended = 0;
+  return async () => {
+    await vi.waitFor(() => expect(waiting.length).toBeGreaterThan(0));
+    const before = ended;
+    waiting.shift()!();
+    await vi.waitFor(() => expect(ended).toBe(before + 1));
+    // A failed save also reads the settings again.
+    await new Promise(done => setTimeout(done, 300));
+    await tick();
+  };
+}
+const click = async (name: string) => { button(name)!.click(); await tick(); };
+const sent = () => steps.flatMap(s => "settings" in s ? [[s.settings.auto_approve, s.settings.max_workers]] : []);
+
+it("never sends Everything chosen after the second Save", async () => {
+  await reopen({ auto_approve: "off" });
+  const release = slow();
+  await type("#un", "Ada");
+  await click("Save");
+  await tab("Workers");
+  await type("#mw", "5");
+  await click("Save");
+  await type("#aa", "all");
+  await release();
+  // Still only a draft while the second save waits, and after it.
+  expect(value("#aa")).toBe("all");
+  await release();
+  expect(sent()).toEqual([["off", 3], ["off", 5]]);
+  expect(await store()).toMatchObject({ user_name: "Ada", auto_approve: "off", max_workers: 5 });
+  expect(value("#aa")).toBe("all");
+  expect(button("Discard")).toBeTruthy();
+  await click("Discard");
+  expect(value("#aa")).toBe("off");
+});
+
+it("turns approvals off when the second Save said so, whatever is chosen after it", async () => {
+  await reopen({ auto_approve: "all" });
+  const release = slow();
+  await type("#un", "Ada");
+  await click("Save");
+  await tab("Workers");
+  await type("#aa", "off");
+  await click("Save");
+  await type("#aa", "all");
+  await release();
+  await release();
+  expect(sent()).toEqual([["all", 3], ["off", 3]]);
+  expect((await store()).auto_approve).toBe("off");
+  expect(value("#aa")).toBe("all");
+  expect(button("Save")).toBeTruthy();
+});
+
+it("sends the form of the last click while a save waits, and changes made elsewhere stay", async () => {
+  await reopen({ auto_approve: "off" });
+  const release = slow();
+  await tab("Workers");
+  await type("#mw", "4");
+  await click("Save");
+  await type("#mw", "5");
+  await click("Save");
+  await type("#mw", "6");
+  await type("#ws", "https://www.example.org/a");
+  await click("Save");
+  await type("#mw", "7");
+  await type("#ws", "example.net");
+  await elsewhere({ user_name: "Eve" });
+  await release();
+  await release();
+  expect(sent().map(s => s[1])).toEqual([4, 6]);
+  expect(await store()).toMatchObject({ user_name: "Eve", max_workers: 6, allowed_sites: ["example.org"] });
+  expect([value("#mw"), value("#ws")]).toEqual(["7", "example.net"]);
+  expect(button("Save")).toBeTruthy();
+});
+
+it("sends no second save after Discard, or when the second click had nothing new", async () => {
+  await reopen({});
+  const release = slow();
+  await tab("Workers");
+  await type("#mw", "4");
+  await click("Save");
+  await type("#mw", "5");
+  await click("Save");
+  await click("Discard");
+  await release();
+  expect(value("#mw")).toBe("4");
+  await type("#mw", "6");
+  await click("Save");
+  await click("Save");
+  await release();
+  expect(sent().map(s => s[1])).toEqual([4, 6]);
+  expect(button("Save")).toBeUndefined();
+});
+
+it("keeps the second Save's own content when the first one fails", async () => {
+  await reopen({ auto_approve: "off" });
+  const release = slow();
+  await tab("Workers");
+  await type("#mw", "4");
+  await click("Save");
+  await type("#mw", "5");
+  await click("Save");
+  await type("#aa", "all");
+  const patch = vi.spyOn(api, "settingsSet").mockRejectedValueOnce(new Error("Offline"));
+  await release();
+  await release();
+  patch.mockRestore();
+  expect(await store()).toMatchObject({ max_workers: 5, auto_approve: "off" });
+  expect(value("#aa")).toBe("all");
+});

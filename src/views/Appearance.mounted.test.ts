@@ -132,3 +132,35 @@ it("saves on newer settings without touching approvals or limits, and never thro
   const now = await api.settingsGet();
   await api.settingsSet({ ...now, auto_approve: opened.auto_approve, max_workers: opened.max_workers }, now);
 });
+
+it.each(["saved", "failed"])("keeps keyboard focus on a color control when its change is %s", async (outcome) => {
+  // Browsers move focus to the page when the focused control is disabled. jsdom doesn't, so the test does it.
+  patch.mockImplementation(async (...args) => {
+    (document.activeElement as HTMLElement).blur();
+    if (outcome === "failed") throw new Error("Offline");
+    return api.preferencesPatch(...args);
+  });
+  for (const [i, name] of ["Driftwood", "Rose"].entries()) {
+    const control = button(name);
+    control.focus();
+    control.click();
+    await vi.waitFor(() => {
+      expect(patch).toHaveBeenCalledTimes(i + 1);
+      expect(document.querySelector("fieldset")!.disabled).toBe(false);
+    });
+    await vi.waitFor(() => expect(document.activeElement).toBe(control));
+  }
+});
+
+it("leaves focus alone when it went elsewhere during a save", async () => {
+  const other = document.body.appendChild(document.createElement("button"));
+  patch.mockImplementation(async (...args) => { other.focus(); return api.preferencesPatch(...args); });
+  const control = button("Driftwood");
+  control.focus();
+  control.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Colors saved"));
+  await tick();
+  await tick();
+  expect(document.activeElement).toBe(other);
+  other.remove();
+});
