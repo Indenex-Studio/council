@@ -41,8 +41,9 @@ Knowledge aren't read either. They repeat the same rows with titles and text tha
 **An advisory never wakes anyone.** It waits in Council's database and goes with the result of the next Council tool that the
 coordinator calls in a turn of its own, once, and is then a note in its chat. It isn't one of the coordinator's waiting notes
 (`coordinator_notes`), because those start a stopped coordinator, give an idle one a turn, and are reported when they can't be delivered.
-Advice expires after 3 days, also while Council is closed, and is then worked out again from what is true. Advice that stops being true
-earlier, for example because a verdict was withdrawn, is taken back.
+Advice expires after 3 days, also while Council is closed, and is then worked out again from what is true.
+When the coordinator fetches it, Council reads what changed and counts again, so the note has the counts and references of that moment.
+What no longer holds, for example because a verdict was withdrawn, is taken back instead. The same goes for a result.
 
 ## What counts
 
@@ -51,11 +52,15 @@ Over the last 14 days, per project:
 | Pattern | Cases | Out of | Not a case |
 |---|---|---|---|
 | Lost review streams | Codex cloud reviews that lost their stream | Codex cloud reviews that ended or lost it | A loss within 5 minutes of a restart, a result Council couldn't save, a stop, a sign-in problem or a usage limit, also one that Codex named when a follow-up turn was sent |
-| Repeated corrections | Workers sent back for correction at two or more commits | Workers whose last review passed, that are done, or that had no verdict for 3 days | The same commit reviewed again, a commit that another review passed, a withdrawn or blocked review, a failed review nobody acted on |
-| Stalls in the queue | Workers that waited 30 minutes after passing every start check | Workers that stalled, or that are known not to have | Holds, prerequisites, full slots, account limits |
+| Repeated corrections | Workers sent back for correction at two or more commits | Workers whose last review passed, that are done, or that had no verdict for 3 days | The same commit reviewed again, a commit that another review passed and nobody sent back, a withdrawn or blocked review, a failed review nobody acted on |
+| Stalls in the queue | Workers that waited 30 minutes after passing every start check | Workers that stalled, or that are known not to have | Holds, prerequisites, full slots, account limits, a time in which nobody checked for over 30 minutes |
 
 - **A correction** is a failed commit whose findings Council sent back (the completed `correct` step), or that another commit for review
-  followed. The second covers corrections by the coordinator or the user, which leave no step.
+  followed. The first is confirmed, and stays a correction when another reviewer passed the same commit. The second is only inferred. It
+  covers corrections by the coordinator or the user, which leave no step. The advisory says how many cases are which.
+- **A stall** is noted by the queue pass itself, every 30 seconds, so it also counts when the worker started before the next full pass.
+  It belongs to the wait it happened in, also when a worker was queued more than once.
+- **A restart** may follow a loss. A review isn't judged until 5 minutes after its last loss, and is then read again.
 - **A lost stream** needs a stream. When the launcher of a follow-up turn just ended, and nothing shows progress since that turn was sent,
   the review is unknown: neither lost nor fine.
 - **Unknown is never "fine", and never a case.** A worker is known not to have stalled only if it left the queue within 30 minutes, or if the checks kept
@@ -71,7 +76,9 @@ again adds none.
 - **Work:** a pass reads at most 32 threads whose timeline changed, each at most once an hour, and the newest 5,000 entries of
   each. Before anything is said, it reads the ones that changed within that hour too, again at most 32. If more are left, it waits.
 - **Queue:** each queue event is read once, at most 1,000 per pass, and at most 200 open waits are looked up, the others in later passes.
-  So the cost doesn't grow with the length of the queue.
+- **Everything else:** only the newest 500 threads of a project, the newest 500 reviews, workers or waits of a time, and the newest 100
+  confirmation cards are looked at. So a whole pass costs the same however much there is. An advisory says when there was more, and a
+  comparison is then unknown.
 - **Writes:** unchanged projects cause none, apart from one a day for the whole of Council, and one per pass while more than 200 waits are open.
 - **Verdicts of lost reviews** are searched for in the newest 5,000 entries of at most 32 reviewed workers. When that isn't enough, the
   advisory says for how many reviews it can't tell, instead of calling them "without a verdict".
@@ -85,8 +92,9 @@ again adds none.
 
 When an approved change is in use, the coordinator asks with `ask_user`:
 `Improvement IMP-7 applied at revision <commit or version>?`, with the options `Applied` and `Not applied`. Only the user's `Applied` on
-exactly that card starts a comparison. Another revision starts a new one, the same revision again doesn't, and `Not applied` ends it. The
-answer approves nothing.
+exactly that card starts a comparison. Another revision starts a new one, the same revision again doesn't, and `Not applied` ends it if
+the card names the revision that is being compared. Both answers count only word for word, on a card that offered both. Any other answer
+changes nothing. The answer approves nothing.
 
 Council then takes the same count for the 14 days before the card and the 14 days after the answer, once those are over and 3 more
 days have passed for them to settle. Work that went on past the end of its 14 days is left out on both sides:
@@ -95,7 +103,7 @@ read-only tool for coordinators, shows both sides, and why a result is unknown:
 
 | Result | When |
 |---|---|
-| `unknown` | The time isn't over. Or on either side there are fewer than 10 workers, a record that can't be read, an unchecked wait, work that isn't over, or a time that Council didn't follow or keep. Or another confirmed change, or another revision of this one, came or went in that time |
+| `unknown` | The time isn't over. Or on either side there are fewer than 10 workers, a record that can't be read, an unchecked wait, work that isn't over, or a time that Council didn't follow, didn't keep or that holds more than it looks through. Or another confirmed change, or another revision of this one, came or went in that time |
 | `improved`, `regression` | The shares differ by more than chance usually explains (about 90%) |
 | `no_clear_change` | Anything else |
 
@@ -110,8 +118,8 @@ From the tests, with a made-up history:
 > Known: 3 of 9 Codex cloud reviews lost their live stream at least once (33%), 2026-12-09 to 2026-12-23 (UTC): T4 (2026-12-23), T5
 > (2026-12-22), T6 (2026-12-21). First loss as Council saw it: launcher exit 2, stream error 1. Impact: 2 of them have no recorded verdict.
 > Not known: why the streams were lost. The labels are what Council saw of its local stream, not what happened at the provider. Claude web
-> reviews have no stream, so they aren't in these counts. Not counted as lost: 2 next to a restart of Council or with a result it couldn't
-> save. Left out: 1 whose records couldn't be read in full.
+> reviews have no stream, so they aren't in these counts. Not counted as lost: 2 next to a restart of Council, with a result it couldn't
+> save, or where Codex named a sign-in problem or a limit. Left out: 1 whose records couldn't be read in full.
 > Next: read these with read_worker and compare the length, account and time of day of these reviews with those that kept their stream. […]
 
 ## What is missing

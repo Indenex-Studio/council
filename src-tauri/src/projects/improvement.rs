@@ -11,7 +11,7 @@
 //!
 //! What it has to say waits here until the coordinator next calls one of Council's tools in a turn
 //! of its own ([`take`]). It is never put with the coordinator's waiting notes: those start it.
-use super::{autopilot, queue_health::Held, status::RUNNING, throughput, AppState, Thread};
+use super::{autopilot, queue_health::{Held, STALLED}, status::RUNNING, throughput, AppState, Thread};
 use crate::store::CloudDisconnectCause as Cause;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -35,6 +35,9 @@ const SCANS: usize = 32;
 /// Queue events read in one pass, for all projects together, and open waits looked up in one.
 const EVENTS: usize = 1000;
 const WAITS: usize = 200;
+/// Only this many of a project's newest threads are looked at, and of the reviews, workers or waits of
+/// a time only this many of the newest. So a pass costs the same however much there is.
+const NEWEST: i64 = 500;
 /// A pattern: this many different workers, out of at least this many, and this share of them.
 const MIN_HITS: usize = 3;
 const MIN_TOTAL: usize = 5;
@@ -43,8 +46,6 @@ const MIN_SHARE: f64 = 0.2;
 const MIN_SPAN: i64 = 12 * HOUR;
 /// Older trouble may be over. This also keeps a project that nobody works on from being woken.
 const FRESH: i64 = 3 * DAY;
-/// Ready and still waiting for this long is a stall. Queue passes run every 30 seconds.
-const STALLED: i64 = 30 * MINUTE;
 /// A stream lost this close to a restart of Council says nothing about reviews.
 const RESTART: i64 = 5 * MINUTE;
 /// Work without a new verdict for this long has settled, whatever its last one was.
@@ -66,6 +67,7 @@ const NAMED: usize = 5;
 /// The card on which the user confirms that a change was applied: this question and this answer.
 const QUESTION: &str = "Improvement IMP-";
 const APPLIED: &str = "Applied";
+const NOT_APPLIED: &str = "Not applied";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pattern {
@@ -101,7 +103,7 @@ impl Pattern {
     fn counted(self) -> &'static str {
         match self {
             Self::ReviewStreams => "Codex cloud reviews lost their live stream at least once",
-            Self::Corrections => "reviewed and settled workers were sent back for correction at two or more different commits",
+            Self::Corrections => "reviewed and settled workers needed corrections at two or more different commits",
             Self::QueueStalls => "queued workers whose wait is known waited 30 minutes or more after passing every start check",
         }
     }
@@ -128,7 +130,7 @@ impl Pattern {
 struct Hit {
     number: i64,
     at: i64,
-    /// Council's label for a lost stream.
+    /// Council's label for a lost stream, or how the corrections are known.
     cause: Option<String>,
     /// The review itself, and the worker it reviewed.
     review: Option<String>,
@@ -151,6 +153,8 @@ struct Measure {
     open: usize,
     /// Begun in this time and gone on after it. In no count, on either side of a comparison.
     crossing: usize,
+    /// There was more in this time than [`NEWEST`]. The oldest are missing.
+    cut: bool,
 }
 
 fn share(hits: usize, total: usize) -> f64 {
@@ -203,7 +207,7 @@ impl Outcome {
 /// Compare the same count over two spans of the same length. A difference that chance alone often
 /// makes (below about 90% for two shares) is no clear change.
 fn compare(before: &Measure, after: &Measure) -> Outcome {
-    let whole = |m: &Measure| m.total >= COMPARED && m.unread == 0 && m.open == 0;
+    let whole = |m: &Measure| m.total >= COMPARED && m.unread == 0 && m.open == 0 && !m.cut;
     if !whole(before) || !whole(after) || before.to - before.from != after.to - after.from {
         return Outcome::Unknown;
     }
@@ -261,14 +265,19 @@ fn init(c: &Connection, now: i64) -> Result<()> {
             project TEXT NOT NULL, rev INTEGER NOT NULL, status TEXT NOT NULL, checked_at INTEGER NOT NULL,
             pattern TEXT NOT NULL, at INTEGER NOT NULL, last_at INTEGER NOT NULL, settled INTEGER NOT NULL,
             hit_at INTEGER, cause TEXT, subject TEXT,
-            unrelated INTEGER NOT NULL, unread INTEGER NOT NULL);
+            unrelated INTEGER NOT NULL, unread INTEGER NOT NULL, again INTEGER);
          CREATE INDEX IF NOT EXISTS improvement_facts_project ON improvement_facts(project, pattern, at);
+         CREATE INDEX IF NOT EXISTS improvement_facts_unread ON improvement_facts(project, at) WHERE unread=1;
+         CREATE INDEX IF NOT EXISTS improvement_facts_old ON improvement_facts(project, checked_at);
+         CREATE INDEX IF NOT EXISTS improvement_threads ON threads(project_id);
          CREATE TABLE IF NOT EXISTS improvement_waits(
             thread TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, at INTEGER NOT NULL,
             project TEXT NOT NULL, generation INTEGER NOT NULL, seen TEXT NOT NULL, last_at INTEGER NOT NULL,
             PRIMARY KEY(thread, at));
          CREATE INDEX IF NOT EXISTS improvement_waits_project ON improvement_waits(project, at);
          CREATE INDEX IF NOT EXISTS improvement_waits_open ON improvement_waits(at, thread) WHERE seen='open';
+         CREATE INDEX IF NOT EXISTS improvement_waits_here ON improvement_waits(project, at) WHERE seen='open';
+         CREATE INDEX IF NOT EXISTS improvement_waits_over ON improvement_waits(project, at) WHERE seen<>'open';
          CREATE INDEX IF NOT EXISTS improvement_reviewers ON autopilot_actions(detail) WHERE detail IS NOT NULL;
          CREATE TABLE IF NOT EXISTS improvement_since(one INTEGER PRIMARY KEY CHECK(one=1), at INTEGER NOT NULL, last INTEGER NOT NULL,
             event INTEGER NOT NULL, wait_at INTEGER NOT NULL DEFAULT 0, wait_thread TEXT NOT NULL DEFAULT '');
@@ -276,6 +285,7 @@ fn init(c: &Connection, now: i64) -> Result<()> {
             card TEXT PRIMARY KEY, advisory INTEGER NOT NULL, project TEXT NOT NULL, asked INTEGER NOT NULL, read_at INTEGER NOT NULL,
             changed INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS improvement_cards_project ON improvement_cards(project, read_at);
+         CREATE INDEX IF NOT EXISTS improvement_answers ON decisions(project_id, ts) WHERE answer IS NOT NULL AND substr(question,1,16)='Improvement IMP-';
          CREATE TABLE IF NOT EXISTS improvement_advisories(
             id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
             pattern TEXT NOT NULL, sent_at INTEGER NOT NULL, hits INTEGER NOT NULL, total INTEGER NOT NULL,
@@ -307,6 +317,8 @@ struct Fact {
     subject: Option<String>,
     unrelated: bool,
     unread: bool,
+    /// When to read it again, even if nothing changes.
+    again: Option<i64>,
 }
 
 struct Row {
@@ -421,6 +433,11 @@ fn stream(c: &Connection, t: &Row, target: &str, now: i64, f: &mut Fact) -> Resu
             continue;
         };
         let at = lost["at"].as_i64().filter(|at| (started..=created).contains(at)).unwrap_or(created);
+        // A restart may still follow closely enough to explain it.
+        if at > now - RESTART {
+            f.again = f.again.max(Some(at + RESTART));
+            continue;
+        }
         // Council's own database, Council closing, or the account: not the stream.
         if cause == Cause::OutcomeNotRecorded || other || near_restart(c, at)? {
             f.unrelated = true;
@@ -437,7 +454,7 @@ fn stream(c: &Connection, t: &Row, target: &str, now: i64, f: &mut Fact) -> Resu
     f.subject = Some(target.to_owned());
     f.pattern = Pattern::ReviewStreams.key();
     // One that still runs may lose its stream yet.
-    f.settled = !(RUNNING.contains(&t.status.as_str()) || t.status == "queued");
+    f.settled = !(RUNNING.contains(&t.status.as_str()) || t.status == "queued") && f.again.is_none();
     // Observed until its last entry or change of status. Once over, a later touch doesn't move that.
     let entry: i64 = c.query_row(
         "SELECT coalesce(max(created_at),0) FROM (SELECT created_at FROM thread_items WHERE thread_id=?1 ORDER BY rowid DESC LIMIT ?2)",
@@ -451,10 +468,11 @@ fn stream(c: &Connection, t: &Row, target: &str, now: i64, f: &mut Fact) -> Resu
     Ok(())
 }
 
-/// At how many different commits a worker was sent back for correction. That is a commit that failed
-/// review, whose findings Council sent back (its completed `correct` step) or that was followed by
-/// another commit for review. The same commit counts once, however often it was reviewed or pushed,
-/// and not at all when a review also passed it. A failed review that nobody acted on is no correction.
+/// At how many different commits a worker needed a correction. That is a commit that failed review,
+/// and either its findings were sent back, which the completed `correct` step confirms, or another
+/// commit for review followed. The second is only inferred, so a review that passed the same commit
+/// rules it out. A correction that was really asked for stays one, whatever another reviewer said.
+/// The same commit counts once, however often it was reviewed or pushed.
 fn corrections(c: &Connection, t: &Row, f: &mut Fact) -> Result<()> {
     let mut seen: Vec<(String, i64, bool)> = vec![];
     for (data, at) in entries(c, &t.id, "n.kind='review'")? {
@@ -479,20 +497,40 @@ fn corrections(c: &Connection, t: &Row, f: &mut Fact) -> Result<()> {
         .prepare("SELECT sha, created_at FROM autopilot_actions WHERE thread_id=?1 AND action='correct' AND completed=1")?
         .query_map([&t.id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut corrected: Vec<(&str, i64)> = vec![];
+    // The commit, when, and whether that is confirmed.
+    let mut corrected: Vec<(&str, i64, bool)> = vec![];
     for (n, (sha, _, ok)) in seen.iter().enumerate() {
-        if *ok || corrected.iter().any(|(s, _)| s == sha) || seen.iter().any(|(s, _, ok)| s == sha && *ok) {
+        if *ok || corrected.iter().any(|(s, ..)| s == sha) {
             continue;
         }
-        let next = seen[n..].iter().find(|(s, ..)| s != sha).map(|(_, at, _)| *at);
-        if let Some(at) = sent.get(sha).copied().or(next) {
-            corrected.push((sha, at));
+        if let Some(at) = sent.get(sha) {
+            corrected.push((sha, *at, true));
+        } else if !seen.iter().any(|(s, _, ok)| s == sha && *ok) {
+            if let Some((_, at, _)) = seen[n..].iter().find(|(s, ..)| s != sha) {
+                corrected.push((sha, *at, false));
+            }
         }
     }
-    corrected.sort_by_key(|(_, at)| *at);
-    f.hit_at = corrected.get(1).map(|(_, at)| *at);
-    f.last_at = f.last_at.max(f.hit_at.unwrap_or(0));
+    corrected.sort_by_key(|(_, at, _)| *at);
+    if let Some((_, at, _)) = corrected.get(1) {
+        f.hit_at = Some(*at);
+        let confirmed = corrected.iter().filter(|(.., sure)| *sure).count() > 1;
+        f.cause = Some(if confirmed { CONFIRMED } else { "inferred" }.into());
+        f.last_at = f.last_at.max(*at);
+    }
     Ok(())
+}
+
+/// Two corrections or more that Council itself sent.
+const CONFIRMED: &str = "confirmed";
+
+/// The newest thread of a project that is too old to be looked at, and when it began.
+fn floor(c: &Connection, project: &str) -> Result<(i64, i64)> {
+    Ok(c.query_row(
+        "SELECT rowid, coalesce(started_at, updated_at, 0) FROM threads WHERE project_id=?1 ORDER BY rowid DESC LIMIT 1 OFFSET ?2",
+        params![project, NEWEST],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?.unwrap_or_default())
 }
 
 /// Read a page of threads that changed and were last read before `again`. True when none is left over.
@@ -502,11 +540,11 @@ fn refresh(c: &Connection, project: &str, now: i64, again: i64) -> Result<bool> 
             "SELECT t.id, t.status, t.history_rev, t.cloud=1 AND t.backend='codex' AND coalesce(t.session_id,'')<>'', t.started_at, o.body,
                     coalesce(t.updated_at, t.started_at, 0), CASE WHEN f.settled=1 THEN f.last_at END
              FROM threads t LEFT JOIN improvement_facts f ON f.thread=t.id LEFT JOIN orchestration_tasks o ON o.id=t.id
-             WHERE t.project_id=?1 AND t.kind='worker' AND coalesce(t.updated_at, t.started_at, 0)>=?2
-               AND (f.thread IS NULL OR ((f.rev<>t.history_rev OR f.status<>t.status) AND f.checked_at<=?3))
+             WHERE t.project_id=?1 AND t.rowid>?5 AND t.kind='worker' AND coalesce(t.updated_at, t.started_at, 0)>=?2
+               AND (f.thread IS NULL OR ((f.rev<>t.history_rev OR f.status<>t.status) AND f.checked_at<=?3) OR f.again<?6)
              ORDER BY coalesce(f.checked_at,0), t.number DESC LIMIT ?4",
         )?
-        .query_map(params![project, now - RETAIN, again, THREADS], |r| {
+        .query_map(params![project, now - RETAIN, again, THREADS, floor(c, project)?.0, now], |r| {
             Ok(Row {
                 id: r.get(0)?, status: r.get(1)?, rev: r.get(2)?, codex_cloud: r.get(3)?, started: r.get(4)?, facts: r.get(5)?,
                 updated: r.get(6)?, ended: r.get(7)?,
@@ -516,8 +554,8 @@ fn refresh(c: &Connection, project: &str, now: i64, again: i64) -> Result<bool> 
     for t in &rows {
         let f = read(c, t, now)?;
         c.execute(
-            "INSERT OR REPLACE INTO improvement_facts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            params![t.id, project, t.rev, t.status, now, f.pattern, f.at, f.last_at, f.settled, f.hit_at, f.cause, f.subject, f.unrelated, f.unread],
+            "INSERT OR REPLACE INTO improvement_facts VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            params![t.id, project, t.rev, t.status, now, f.pattern, f.at, f.last_at, f.settled, f.hit_at, f.cause, f.subject, f.unrelated, f.unread, f.again],
         )?;
     }
     Ok(rows.len() < THREADS)
@@ -529,7 +567,7 @@ fn refresh(c: &Connection, project: &str, now: i64, again: i64) -> Result<bool> 
 ///
 /// Reads each queue event once, for all projects, from where the last pass stopped, and looks up a
 /// bounded page of open waits. True when no event is left over.
-fn follow_waits(c: &Connection, stalled: &[(String, i64, i64)], held: &HashMap<(String, i64), Held>) -> Result<bool> {
+fn follow_waits(c: &Connection, stalls: &HashMap<String, Vec<(i64, i64)>>, held: &HashMap<(String, i64), Held>) -> Result<bool> {
     let events: Vec<(i64, i64, String, String, i64, String)> = c
         .prepare(
             "SELECT seq, at, project, thread, generation, kind FROM throughput_events
@@ -537,46 +575,41 @@ fn follow_waits(c: &Connection, stalled: &[(String, i64, i64)], held: &HashMap<(
         )?
         .query_map([EVENTS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    // Before the events that end a wait, so none that stalled is taken for one nobody checked.
-    let stall = || -> Result<()> {
-        for (thread, _, since) in stalled {
-            // It is a stall from the moment it has been ready for that long, not from the beginning.
-            c.execute(
-                "UPDATE improvement_waits SET seen='stalled', last_at=?3 WHERE thread=?1 AND seen='open'
-                   AND at=(SELECT max(at) FROM improvement_waits WHERE thread=?1 AND at<=?2)",
-                params![thread, since, since + STALLED],
-            )?;
-        }
-        Ok(())
-    };
-    let leave = |thread: &str, gone: i64| -> Result<()> {
+    // Judge a worker's open waits, up to when it left the queue, or still in it.
+    let judge = |thread: &str, gone: Option<i64>| -> Result<()> {
         let open: Vec<(i64, i64)> = c
             .prepare_cached("SELECT at, generation FROM improvement_waits WHERE thread=?1 AND seen='open' AND at<=?2")?
-            .query_map(params![thread, gone], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(params![thread, gone.unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (at, generation) in open {
+            // Only the part of a ready time that falls into this wait. It is a stall from the moment
+            // that has lasted long enough, not from its beginning.
+            let stalled = stalls.get(thread).into_iter().flatten()
+                .filter(|(since, seen)| gone.map_or(*seen, |gone| gone.min(*seen)) - at.max(*since) >= STALLED)
+                .map(|(since, _)| at.max(*since) + STALLED)
+                .min();
             // The longest it can have been ready without a check that says otherwise.
-            let longest = match held.get(&(thread.to_owned(), generation)) {
+            let longest = |gone: i64| match held.get(&(thread.to_owned(), generation)) {
                 Some(h) => (h.first - at).max(h.widest).max(gone.saturating_sub(h.last)),
                 None => gone.saturating_sub(at),
             };
-            c.execute(
-                "UPDATE improvement_waits SET seen=?3, last_at=?4 WHERE thread=?1 AND at=?2",
-                params![thread, at, if longest < STALLED { "clear" } else { "unknown" }, gone],
-            )?;
+            let (seen, last) = match (stalled, gone) {
+                (Some(when), _) => ("stalled", when),
+                (None, Some(gone)) => (if longest(gone) < STALLED { "clear" } else { "unknown" }, gone),
+                (None, None) => continue,
+            };
+            c.execute("UPDATE improvement_waits SET seen=?3, last_at=?4 WHERE thread=?1 AND at=?2", params![thread, at, seen, last])?;
         }
         Ok(())
     };
-    stall()?;
     for (_, at, project, thread, generation, kind) in &events {
-        leave(thread, *at)?;
+        judge(thread, Some(*at))?;
         if kind == "queued" {
             c.execute(
                 "INSERT OR IGNORE INTO improvement_waits SELECT id, ?2, ?3, ?4, 'open', ?2 FROM threads
                   WHERE id=?1 AND ?2>=(SELECT at FROM improvement_since)",
                 params![thread, at, project, generation],
             )?;
-            stall()?;
         }
     }
     if let Some((seq, ..)) = events.last() {
@@ -584,6 +617,10 @@ fn follow_waits(c: &Connection, stalled: &[(String, i64, i64)], held: &HashMap<(
     }
     if events.len() == EVENTS {
         return Ok(false);
+    }
+    // Every end up to now is known, so what is still open is still waiting.
+    for thread in stalls.keys() {
+        judge(thread, None)?;
     }
     // One that was stopped in the queue leaves no event, but its status changed by then.
     let page = |after: bool| -> Result<Vec<(i64, String)>> {
@@ -601,7 +638,7 @@ fn follow_waits(c: &Connection, stalled: &[(String, i64, i64)], held: &HashMap<(
             .query_row("SELECT coalesce(updated_at, ?2) FROM threads WHERE id=?1 AND status<>'queued'", params![thread, i64::MAX], |r| r.get(0))
             .optional()?;
         if let Some(gone) = gone {
-            leave(thread, gone)?;
+            judge(thread, Some(gone))?;
         }
     }
     // The next page follows this one. A single page needs no place to go on from.
@@ -610,59 +647,101 @@ fn follow_waits(c: &Connection, stalled: &[(String, i64, i64)], held: &HashMap<(
     Ok(true)
 }
 
-/// The count for the time from `from` until just before `to`.
+/// The count for the time from `from` until just before `to`. Of a time with more than [`NEWEST`] it
+/// is the count for its end, and says so.
 fn measure(c: &Connection, project: &str, pattern: Pattern, from: i64, to: i64, now: i64) -> Result<Measure> {
     let mut m = Measure { from, to, ..Default::default() };
+    // Nothing in `rows` beyond what is counted. They come newest first.
+    fn newest<T>(rows: &mut Vec<T>, m: &mut Measure, at: impl Fn(&T) -> i64) {
+        if rows.len() as i64 > NEWEST {
+            rows.truncate(NEWEST as usize);
+            (m.cut, m.from) = (true, rows.last().map_or(m.from, at));
+        }
+    }
     if pattern == Pattern::QueueStalls {
         m.from = from.max(c.query_row("SELECT at FROM improvement_since", [], |r| r.get(0))?);
-        // A worker counts once, by the clearest thing known of its waits.
-        let rows: Vec<(i64, Option<i64>, bool, bool, bool)> = c
+        let mut rows: Vec<(i64, i64, String, i64)> = c
             .prepare(
-                "SELECT t.number, min(CASE WHEN w.seen='stalled' AND w.last_at<?3 THEN w.last_at END),
-                        max(w.last_at>=?3), max(w.seen='open'), max(w.seen='unknown')
-                 FROM improvement_waits w JOIN threads t ON t.id=w.thread
-                 WHERE w.project=?1 AND w.at>=?2 AND w.at<?3 GROUP BY t.id",
+                "SELECT t.number, w.at, w.seen, w.last_at FROM improvement_waits w INDEXED BY improvement_waits_over JOIN threads t ON t.id=w.thread
+                 WHERE w.project=?1 AND w.at>=?2 AND w.at<?3 AND w.seen<>'open' ORDER BY w.at DESC LIMIT ?4",
             )?
-            .query_map(params![project, m.from, to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .query_map(params![project, m.from, to, NEWEST + 1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        for (number, hit, crossing, open, unknown) in rows {
+        newest(&mut rows, &mut m, |r| r.1);
+        // A worker counts once, by the clearest thing known of its waits.
+        let mut workers: BTreeMap<i64, (bool, Option<i64>, bool)> = BTreeMap::new();
+        for (number, _, seen, last) in rows {
+            let (crossing, hit, unknown) = workers.entry(number).or_default();
+            *crossing |= last >= to;
+            *unknown |= seen == "unknown";
+            if seen == "stalled" {
+                *hit = Some(hit.map_or(last, |at| at.min(last)));
+            }
+        }
+        for (number, (crossing, hit, unknown)) in workers {
             match hit {
                 _ if crossing => m.crossing += 1,
                 Some(at) => m.hits.push(Hit { number, at, cause: None, review: None, subject: None }),
-                None if open => m.open += 1,
                 None if unknown => m.unread += 1,
                 None => m.total += 1,
             }
         }
         m.total += m.hits.len();
+        m.open = c.query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM improvement_waits INDEXED BY improvement_waits_here WHERE project=?1 AND at>=?2 AND at<?3 AND seen='open' LIMIT ?4)",
+            params![project, m.from, to, NEWEST],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
     } else {
-        let within = "f.project=?1 AND f.pattern=?2 AND f.at>=?3 AND f.at<?4";
-        // Work without a new verdict for a while has settled. A review that still runs hasn't, but
-        // what it lost up to now is lost.
-        let settled = format!(
-            "(f.settled=1 OR (f.pattern='{}' AND f.last_at<?5) OR ({} AND f.pattern='{}' AND f.hit_at IS NOT NULL))",
-            Pattern::Corrections.key(), to >= now, Pattern::ReviewStreams.key()
-        );
-        let sums = format!(
-            "SELECT coalesce(sum(f.last_at<?4 AND {settled} AND f.unread=0),0),
-                    coalesce(sum(f.last_at<?4 AND f.unrelated=1 AND f.unread=0),0), coalesce(sum(f.last_at<?4 AND NOT {settled}),0), coalesce(sum(f.last_at>=?4),0)
-             FROM improvement_facts f WHERE {within}"
-        );
-        let args = params![project, pattern.key(), from, to, now - SETTLED];
-        let n = |r: &rusqlite::Row, i| r.get::<_, i64>(i).map(|n| n as usize);
-        (m.total, m.unrelated, m.open, m.crossing) = c.query_row(&sums, args, |r| Ok((n(r, 0)?, n(r, 1)?, n(r, 2)?, n(r, 3)?)))?;
-        m.hits = c
-            .prepare(&format!(
-                "SELECT t.number, f.hit_at, f.cause, f.subject, t.id FROM improvement_facts f JOIN threads t ON t.id=f.thread
-                 WHERE {within} AND f.last_at<?4 AND {settled} AND f.hit_at IS NOT NULL"
-            ))?
-            .query_map(args, |r| Ok(Hit { number: r.get(0)?, at: r.get(1)?, cause: r.get(2)?, subject: r.get(3)?, review: r.get(4)? }))?
+        let (floor, began) = floor(c, project)?;
+        m.cut = floor > 0 && began >= from;
+        type Case = (i64, i64, i64, bool, bool, bool, i64, Hit);
+        let mut rows: Vec<Case> = c
+            .prepare(
+                "SELECT f.at, f.last_at, t.rowid, f.settled, f.unrelated, f.unread, coalesce(f.hit_at,0), t.number, f.cause, t.id, f.subject
+                 FROM improvement_facts f INDEXED BY improvement_facts_project JOIN threads t ON t.id=f.thread
+                 WHERE f.project=?1 AND f.pattern=?2 AND f.at>=?3 AND f.at<?4 ORDER BY f.at DESC LIMIT ?5",
+            )?
+            .query_map(params![project, pattern.key(), from, to, NEWEST + 1], |r| {
+                let hit = Hit { number: r.get(7)?, at: r.get(6)?, cause: r.get(8)?, review: r.get(9)?, subject: r.get(10)? };
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, hit))
+            })?
             .collect::<rusqlite::Result<_>>()?;
-        m.unread = c.query_row(
-            "SELECT count(*) FROM improvement_facts WHERE project=?1 AND unread=1 AND pattern IN ('',?2) AND at>=?3 AND at<?4",
-            params![project, pattern.key(), from, to],
-            |r| n(r, 0),
+        newest(&mut rows, &mut m, |r| r.0);
+        for (_, last, row, settled, unrelated, unread, lost, hit) in rows {
+            if row <= floor {
+                // No longer read again, so what is known of it may be out of date.
+                m.cut = true;
+                continue;
+            }
+            // Work without a new verdict for a while has settled. A review that still runs hasn't, but
+            // what it lost up to now is lost.
+            let settled = settled || match pattern {
+                Pattern::Corrections => last < now - SETTLED,
+                _ => to >= now && lost > 0,
+            };
+            m.unrelated += usize::from(unrelated && !unread && last < to);
+            if last >= to {
+                m.crossing += 1;
+            } else if unread {
+                // Counted below, with those that belong to no pattern.
+            } else if !settled {
+                m.open += 1;
+            } else {
+                m.total += 1;
+                if lost > 0 {
+                    m.hits.push(hit);
+                }
+            }
+        }
+        let (unread, looked): (i64, i64) = c.query_row(
+            "SELECT coalesce(sum(pattern IN ('',?2)),0), count(*) FROM (SELECT pattern FROM improvement_facts INDEXED BY improvement_facts_unread
+              WHERE project=?1 AND unread=1 AND at>=?3 AND at<?4 ORDER BY at DESC LIMIT ?5)",
+            params![project, pattern.key(), m.from, to, NEWEST],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        m.unread = unread as usize;
+        m.cut |= looked == NEWEST;
     }
     m.hits.sort_by_key(|h| (h.at, h.number));
     Ok(m)
@@ -712,26 +791,31 @@ fn confirmations(c: &Connection, project: &str, now: i64) -> Result<()> {
     }
     let mut cards: Vec<(String, String, String, String, i64)> = c
         .prepare(
-            "SELECT d.id, d.question, d.options, d.answer, d.ts FROM decisions d JOIN threads t ON t.id=d.thread_id
-             WHERE d.project_id=?1 AND t.project_id=?1 AND t.kind='coordinator' AND d.answer IS NOT NULL
-               AND d.signoff_for IS NULL AND substr(d.question,1,length(?2))=?2
+            "SELECT d.id, d.question, d.options, d.answer, d.ts FROM
+               (SELECT rowid AS n, * FROM decisions INDEXED BY improvement_answers
+                 WHERE project_id=?1 AND answer IS NOT NULL AND substr(question,1,16)='Improvement IMP-'
+                 ORDER BY ts DESC, rowid DESC LIMIT 100) d
+               CROSS JOIN threads t ON t.id=d.thread_id
+             WHERE t.project_id=?1 AND t.kind='coordinator' AND d.signoff_for IS NULL
                AND NOT EXISTS(SELECT 1 FROM improvement_cards k WHERE k.card=d.id)
-             ORDER BY d.ts DESC, d.rowid DESC LIMIT 100",
+             ORDER BY d.ts DESC, d.n DESC",
         )?
-        .query_map(params![project, QUESTION], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .query_map([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<rusqlite::Result<_>>()?;
     cards.reverse();
     for (card, question, options, answer, asked) in &cards {
         let Some((id, revision)) = confirmed(question) else { continue };
         let Some(a) = advisories(c, project)?.into_iter().find(|a| a.id == id && a.sent_at <= *asked) else { continue };
-        let offered = serde_json::from_str::<Vec<String>>(options).is_ok_and(|o| o.iter().any(|o| o == APPLIED));
+        // Only one of the two answers, word for word, on a card that offered both. Anything else is
+        // no answer to this, and leaves everything as it is.
+        let offered = serde_json::from_str::<Vec<String>>(options).is_ok_and(|o| [APPLIED, NOT_APPLIED].iter().all(|a| o.iter().any(|o| o == a)));
         let applied = offered && answer == APPLIED;
-        let newest: bool = c.query_row("SELECT coalesce(max(asked),0)<=?2 FROM improvement_cards WHERE advisory=?1", [id, *asked], |r| r.get(0))?;
-        // The same change confirmed again is still the same change, and a no without one changes nothing.
-        let changed = match &a.change {
-            Some(known) => !applied || known.revision != *revision,
-            None => applied,
-        };
+        let removed = offered && answer == NOT_APPLIED;
+        let newest: bool = c.query_row("SELECT coalesce(max(asked),0)<=?2 FROM improvement_cards WHERE advisory=?1 AND changed=1", [id, *asked], |r| r.get(0))?;
+        // The same change confirmed again is still the same change. A no is about the revision that
+        // its card names, and no other.
+        let same = a.change.as_ref().is_some_and(|known| known.revision == *revision);
+        let changed = applied && !same || removed && same;
         c.execute("INSERT INTO improvement_cards VALUES(?1,?2,?3,?4,?5,?6)", params![card, id, project, asked, now, changed])?;
         if !(changed && newest) {
             continue;
@@ -763,9 +847,9 @@ fn outcome(c: &Connection, project: &str, a: &Advisory, now: i64) -> Result<Opti
     // Something about these threads that this hasn't read yet.
     let changed: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM threads t LEFT JOIN improvement_facts f ON f.thread=t.id
-          WHERE t.project_id=?1 AND t.kind='worker' AND coalesce(t.updated_at, t.started_at, 0)>=?2
+          WHERE t.project_id=?1 AND t.rowid>?4 AND t.kind='worker' AND coalesce(t.updated_at, t.started_at, 0)>=?2
             AND (f.thread IS NULL OR ((f.rev<>t.history_rev OR f.status<>t.status) AND f.at<?3)))",
-        params![project, from, to],
+        params![project, from, to, floor(c, project)?.0],
         |r| r.get(0),
     )?;
     // Another revision, or another improvement, that came or went in that time.
@@ -782,6 +866,8 @@ fn outcome(c: &Connection, project: &str, a: &Advisory, now: i64) -> Result<Opti
         "Council didn't follow the queue for all of that time"
     } else if mixed {
         "another confirmed change falls in that time"
+    } else if before.cut || after.cut {
+        "more happened in that time than Council looks through"
     } else if changed {
         "some threads changed and haven't been read again"
     } else if before.unread + after.unread > 0 {
@@ -879,6 +965,16 @@ fn advice(id: i64, pattern: Pattern, m: &Measure, (none, untold): (usize, usize)
             text.push_str(&format!(" For {untold} more Council didn't search far enough back to tell."));
         }
     }
+    if pattern == Pattern::Corrections {
+        let sure = m.hits.iter().filter(|h| h.cause.as_deref() == Some(CONFIRMED)).count();
+        text.push_str(&format!(
+            " Confirmed: {sure}, to whom Council sent the findings of at least two commits. Only inferred: {}, where another commit followed a failed review.",
+            m.hits.len() - sure
+        ));
+    }
+    if m.cut {
+        text.push_str(&format!(" These are only the newest: Council looks through {NEWEST} at most."));
+    }
     text.push_str(&format!("\nNot known: {}", pattern.unknown()));
     if m.unrelated > 0 {
         text.push_str(&format!(" Not counted as lost: {} next to a restart of Council, with a result it couldn't save, or where Codex named a sign-in problem or a limit.", m.unrelated));
@@ -893,7 +989,7 @@ fn advice(id: i64, pattern: Pattern, m: &Measure, (none, untold): (usize, usize)
     text.push_str(&format!(
         "\nNext: read these with read_worker and {}. If the evidence holds, write the user one short proposal in project chat: dated references, \
 these counts, the impact, the likely cause and what else it could be, the smallest fix, its risk, how to verify it and how to undo it. {IN_THE_PROPOSAL} If the evidence doesn't hold, leave it.\n{NOT_APPROVAL}\n\
-Once the user has approved a change and it is in use, ask them with ask_user exactly \"{QUESTION}{id} applied at revision <commit or version>?\" with the options \"{APPLIED}\" and \"Not applied\". \
+Once the user has approved a change and it is in use, ask them with ask_user exactly \"{QUESTION}{id} applied at revision <commit or version>?\" with the options \"{APPLIED}\" and \"{NOT_APPLIED}\". \
 Council then compares the two weeks before with the two weeks after (improvement_advisories shows it).",
         pattern.look()
     ));
@@ -937,16 +1033,16 @@ fn said(past: &[Advisory], pattern: Pattern, m: &Measure, now: i64) -> bool {
 /// out of it, and it only waits: nobody is started, woken or notified.
 pub(super) fn pass(st: &AppState, seat: &Thread, now: i64) -> Result<()> {
     let project = seat.project_id.as_str();
-    let (stalled, held) = {
+    let (stalls, held) = {
         let queue = st.dispatch_health.lock().unwrap_or_else(|p| p.into_inner());
-        (queue.stalled(STALLED), queue.held())
+        (queue.stalls(), queue.held())
     };
     let mut db = st.store.conn();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     init(&tx, now)?;
-    let complete = follow_waits(&tx, &stalled, &held)? & refresh(&tx, project, now, now - REREAD)?;
-    tx.execute("DELETE FROM improvement_facts WHERE project=?1 AND checked_at<?2", params![project, now - RETAIN])?;
-    tx.execute("DELETE FROM improvement_waits WHERE project=?1 AND at<?2", params![project, now - RETAIN])?;
+    let complete = follow_waits(&tx, &stalls, &held)? & refresh(&tx, project, now, now - REREAD)?;
+    tx.execute("DELETE FROM improvement_facts WHERE rowid IN (SELECT rowid FROM improvement_facts WHERE project=?1 AND checked_at<?2 LIMIT ?3)", params![project, now - RETAIN, NEWEST])?;
+    tx.execute("DELETE FROM improvement_waits WHERE rowid IN (SELECT rowid FROM improvement_waits WHERE project=?1 AND at<?2 LIMIT ?3)", params![project, now - RETAIN, NEWEST])?;
     confirmations(&tx, project, now)?;
     // Half-read records can only mislead, and a coordinator that nobody has used has nothing to improve.
     if complete && !seat.session_id.as_deref().unwrap_or_default().is_empty() {
@@ -965,26 +1061,83 @@ pub(crate) fn take(st: &AppState, sink: &super::Sink, coordinator: &str) -> Opti
 fn take_at(st: &AppState, sink: &super::Sink, coordinator: &str, now: i64) -> Option<String> {
     let t = st.store.thread(coordinator).ok().filter(|t| t.kind == "coordinator")?;
     let text = {
-        let c = st.store.conn();
-        if !c.table_exists(None, "improvement_advisories").ok()? {
+        let mut c = st.store.conn();
+        let waits = c.table_exists(None, "improvement_advisories").ok()?
+            && c.query_row("SELECT EXISTS(SELECT 1 FROM improvement_advisories WHERE project=?1 AND pending IS NOT NULL)", [&t.project_id], |r| r.get(0)).ok()?;
+        if !waits {
             return None;
         }
-        let (id, text): (i64, String) = c
-            // Advice also expires while Council is closed. The next pass clears it away.
-            .query_row(
-                "SELECT id, pending FROM improvement_advisories WHERE project=?1 AND pending IS NOT NULL AND (result IS NOT NULL OR sent_at>=?2) ORDER BY id LIMIT 1",
-                params![t.project_id, now - STALE],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .ok()??;
-        c.execute("UPDATE improvement_advisories SET pending=NULL, given_at=?2 WHERE id=?1", params![id, now]).ok()?;
-        text
+        let handed = (|| -> Result<Option<String>> {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let text = hand_over(&tx, &t.project_id, now)?;
+            tx.commit()?;
+            Ok(text)
+        })();
+        handed.unwrap_or_else(|e| {
+            eprintln!("council: couldn't check an improvement advisory before giving it out: {e:#}");
+            None
+        })?
     };
     if let Ok(it) = st.store.add_item(&t.id, "note", "Council", &text, None, None, None) {
         super::worker::emit_item(sink, &it);
     }
     Some(text)
+}
+
+/// What waits, worked out again from the records as they are at this moment. What no longer holds is
+/// taken back instead. While more changed than is read at once, it goes on waiting.
+fn hand_over(c: &Connection, project: &str, now: i64) -> Result<Option<String>> {
+    let (id, stored): (i64, String) = match c
+        .query_row("SELECT id, pending FROM improvement_advisories WHERE project=?1 AND pending IS NOT NULL ORDER BY id LIMIT 1", [project], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+    {
+        Some(waiting) => waiting,
+        None => return Ok(None),
+    };
+    let Some(a) = advisories(c, project)?.into_iter().find(|a| a.id == id) else { return Ok(None) };
+    if !refresh(c, project, now, now)? {
+        return Ok(None);
+    }
+    let n = |n: usize| n as i64;
+    let text = match (&a.told, &a.change) {
+        (Some(told), Some(change)) => {
+            let Some(r) = outcome(c, project, &a, now)? else { return Ok(None) };
+            if change.asked - WINDOW < now - RETAIN {
+                // Its records are no longer kept, so nothing in them can change either.
+                stored
+            } else if r.result == Outcome::Unknown {
+                c.execute("UPDATE improvement_advisories SET result=NULL, told_at=NULL, pending=NULL WHERE id=?1", [id])?;
+                return Ok(None);
+            } else {
+                tell(c, &a, &r, told.at)?;
+                report(&a, &change.revision, &r)
+            }
+        }
+        // Advice also expires while Council is closed. The next pass clears it away.
+        _ if a.sent_at < now - STALE => return Ok(None),
+        _ => {
+            let m = measure(c, project, a.pattern, now - WINDOW, now, now)?;
+            if !m.recurs(a.pattern, now) {
+                c.execute("DELETE FROM improvement_advisories WHERE id=?1", [id])?;
+                return Ok(None);
+            }
+            c.execute("UPDATE improvement_advisories SET hits=?2, total=?3 WHERE id=?1", params![id, n(m.hits.len()), n(m.total)])?;
+            advice(id, a.pattern, &m, without_verdict(c, project, &m.hits)?)
+        }
+    };
+    c.execute("UPDATE improvement_advisories SET pending=NULL, given_at=?2 WHERE id=?1", params![id, now])?;
+    Ok(Some(text))
+}
+
+/// Keep a result, to wait for the coordinator.
+fn tell(c: &Connection, a: &Advisory, r: &Comparison, at: i64) -> Result<()> {
+    let Some(change) = &a.change else { return Ok(()) };
+    let n = |n: usize| n as i64;
+    c.execute(
+        "UPDATE improvement_advisories SET result=?2, told_at=?3, before_hits=?4, before_total=?5, after_hits=?6, after_total=?7, pending=?8 WHERE id=?1",
+        params![a.id, r.result.key(), at, n(r.before.hits.len()), n(r.before.total), n(r.after.hits.len()), n(r.after.total), report(a, &change.revision, r)],
+    )?;
+    Ok(())
 }
 
 /// The patterns that call for advice, going by what has been read.
@@ -1032,19 +1185,14 @@ fn decide(c: &Connection, project: &str, now: i64) -> Result<()> {
     }
     let mut results = vec![];
     for a in past.iter().filter(|a| a.told.is_none()) {
-        let (Some(change), Some(r)) = (&a.change, outcome(c, project, a, now)?) else { continue };
+        let Some(r) = outcome(c, project, a, now)? else { continue };
         if r.result != Outcome::Unknown {
-            results.push((a, change, r));
+            results.push((a, r));
         }
     }
-    results.sort_by_key(|(a, _, r)| (r.result != Outcome::Regression, a.id));
-    if let Some((a, change, r)) = results.first() {
-        let n = |n: usize| n as i64;
-        c.execute(
-            "UPDATE improvement_advisories SET result=?2, told_at=?3, before_hits=?4, before_total=?5, after_hits=?6, after_total=?7, pending=?8 WHERE id=?1",
-            params![a.id, r.result.key(), now, n(r.before.hits.len()), n(r.before.total), n(r.after.hits.len()), n(r.after.total), report(a, &change.revision, r)],
-        )?;
-        return Ok(());
+    results.sort_by_key(|(a, r)| (r.result != Outcome::Regression, a.id));
+    if let Some((a, r)) = results.first() {
+        return tell(c, a, r, now);
     }
     let found = patterns(c, project, &past, now)?;
     let Some((pattern, m)) = found.into_iter().max_by(|a, b| a.1.share().total_cmp(&b.1.share())) else { return Ok(()) };

@@ -48,7 +48,19 @@ pub(crate) struct Held {
     pub widest: i64,
 }
 
-/// Workers remembered as held, and for how long after the last time.
+/// A time in which every check found a worker ready to start.
+struct Ready {
+    since: i64,
+    seen: i64,
+    /// Nothing else was found since.
+    open: bool,
+}
+
+/// Ready for this long is a stall. A longer time without a check says nothing about it either way,
+/// for example because the computer slept.
+pub(crate) const STALLED: i64 = 30 * 60 * 1000;
+
+/// Workers remembered as held or ready, and for how long after the last time.
 const HELD: usize = 2000;
 const HELD_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -106,6 +118,7 @@ pub(crate) struct State {
     visits: HashMap<Key, Visit>,
     /// Outlasts the visits, so a worker's wait can be judged once it has left the queue.
     held: HashMap<Key, Held>,
+    ready: HashMap<Key, Vec<Ready>>,
     pass: u64,
     cycle_start: u64,
     /// The queue was read from head to tail since the history began.
@@ -124,6 +137,9 @@ impl State {
         if self.held.len() > HELD {
             self.held.clear();
         }
+        if self.ready.len() > HELD {
+            self.ready.clear();
+        }
         if pass.from_head {
             self.cycle_start = self.pass;
         }
@@ -139,6 +155,7 @@ impl State {
                 h.widest = h.widest.max(now - h.last);
                 h.last = now;
             }
+            self.note_ready(&key, ready == Some(true), now);
             self.visits.insert(key, Visit { verdict, pass: self.pass, at: now });
         }
         if pass.to_tail && self.cycle_start > 0 {
@@ -147,16 +164,39 @@ impl State {
             let start = self.cycle_start;
             self.visits.retain(|_, v| v.pass >= start);
             self.held.retain(|_, h| now - h.last < HELD_MS);
+            self.ready.retain(|_, times| {
+                times.retain(|t| now - t.seen < HELD_MS);
+                !times.is_empty()
+            });
         }
     }
 
-    /// Workers that the latest pass still found ready to start after at least `min` ms: thread, queue
-    /// generation and since when. Holds and unchecked workers are never among them.
-    pub(crate) fn stalled(&self, min: i64) -> Vec<(String, i64, i64)> {
-        self.visits.iter().filter_map(|((_, id, generation), v)| match v.verdict {
-            Verdict::Ready { since } if v.pass == self.pass && v.at - since >= min => Some((id.clone(), *generation, since)),
-            _ => None,
-        }).collect()
+    /// Only times long enough for a stall are kept once something else was found.
+    fn note_ready(&mut self, key: &Key, ready: bool, now: i64) {
+        if let Some(t) = self.ready.get_mut(key).and_then(|times| times.last_mut()).filter(|t| ready && t.open && now - t.seen <= STALLED) {
+            t.seen = now;
+            return;
+        }
+        if let Some(times) = self.ready.get_mut(key) {
+            times.retain(|t| t.seen - t.since >= STALLED);
+            times.iter_mut().for_each(|t| t.open = false);
+        }
+        if ready {
+            self.ready.entry(key.clone()).or_default().push(Ready { since: now, seen: now, open: true });
+        }
+    }
+
+    /// When workers were found ready to start for at least [`STALLED`], also since they left the
+    /// queue: from the first check of that time to the last, by thread. A worker that came back to
+    /// the queue in between may have one time for both waits.
+    pub(crate) fn stalls(&self) -> HashMap<String, Vec<(i64, i64)>> {
+        let mut out: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+        for ((_, id, _), times) in &self.ready {
+            for t in times.iter().filter(|t| t.seen - t.since >= STALLED) {
+                out.entry(id.clone()).or_default().push((t.since, t.seen));
+            }
+        }
+        out
     }
 
     /// When the start checks found workers held, by thread and queue generation.
@@ -167,6 +207,7 @@ impl State {
     /// The pass stopped early. Nothing about the queue can be carried over.
     fn lose_history(&mut self) {
         self.visits.clear();
+        self.ready.values_mut().flatten().for_each(|t| t.open = false);
         self.cycle_start = 0;
         self.covered = false;
         for p in self.projects.values_mut() {
