@@ -448,10 +448,6 @@ it.each([0, 1])("shows a final waiting_for_you after three reads that were never
 });
 
 it("keeps the limit across any number of reconnects while requests can't be ended", async () => {
-  reconnect();
-  await settle(60_000);
-  // Nothing to read, so no read.
-  expect(list).not.toHaveBeenCalled();
   const reads = slowly();
   status("w0", "failed");
   let asked!: Promise<void>;
@@ -496,12 +492,14 @@ it("gives up lost requests on a reconnect, and one read answers everybody who wa
   expect(open()).toBe(4);
   reconnect();
   await settle(0);
-  expect(open()).toBe(1);
+  // The new one, and the oldest, which may only be slow.
+  expect(open()).toBe(2);
+  expect(reads[0].ended).toBe(false);
   expect(reads).toHaveLength(5);
-  // Again before the answer: still one.
+  // Again before the answer: still two.
   reconnect();
   await settle(0);
-  expect(open()).toBe(1);
+  expect(open()).toBe(2);
   reads.at(-1)!.arrive();
   await Promise.all(asked);
   expect(projects.workers).toEqual(saved);
@@ -524,6 +522,10 @@ it("keeps trying within the limit when no read is ever answered, and shows the l
   // The older ones can't add anything, so they are given up.
   expect(open()).toBe(0);
   expect(projects.workers).toEqual(saved);
+  // Nothing more is read, however long it waits.
+  const asked = reads.length;
+  await settle(7_200_000);
+  expect(reads).toHaveLength(asked);
 });
 
 it("stops reading once this device isn't paired any more", async () => {
@@ -612,4 +614,135 @@ it("takes a new run's activity as the end of the old one, even when the start wa
   reads[1].arrive();
   await settle(0);
   expect(projects.workers).toEqual(saved);
+});
+
+/** Every reply takes `ms`, and carries the state from when it was asked for. Giving a request up ends it. */
+function taking(ms: number) {
+  const seen = { asked: 0, open: 0, peak: 0, givenUp: 0 };
+  list.mockImplementation(signal => new Promise((resolve, reject) => {
+    const rows = snapshot();
+    seen.asked++;
+    seen.peak = Math.max(seen.peak, ++seen.open);
+    const reply = setTimeout(() => { seen.open--; resolve(rows); }, ms);
+    signal!.addEventListener("abort", () => {
+      clearTimeout(reply);
+      seen.open--;
+      seen.givenUp++;
+      reject("Cancelled");
+    }, { once: true });
+  }));
+  return seen;
+}
+
+it.each([6_000, 30_000, 90_000, 300_000])("shows a last update when every reply takes %i ms, and then stops reading", async ms => {
+  const seen = taking(ms);
+  status("w0", "failed");
+  await settle(300 + ms * 2);
+  expect(shown("w0")?.status).toBe("failed");
+  // It comes while older reads are still on their way.
+  status("w1", "waiting_for_you");
+  await settle(40_000);
+  status("w2", "failed");
+  await settle(ms * 6);
+  expect(projects.workers).toEqual(saved);
+  expect(seen.peak).toBeLessThanOrEqual(4);
+  expect(seen.open).toBe(0);
+  // Quiet again: no reads without a reason.
+  const asked = seen.asked;
+  await settle(3_600_000);
+  expect(seen.asked).toBe(asked);
+});
+
+it("keeps up with a steady stream of events when every reply takes 90 seconds", async () => {
+  const seen = taking(90_000);
+  let changed = 0, late = 0;
+  const waiting = new Map<string, number>();
+  for (let second = 0; second < 1800; second++) {
+    if (second % 60 === 0) {
+      const id = `w${changed++ % 30}`;
+      status(id, changed % 2 ? "failed" : "waiting_for_you");
+      waiting.set(id, second);
+    }
+    activity(`w${(second * 7) % 30}`, `step ${second}`);
+    await settle(1000);
+    for (const [id, since] of waiting) {
+      if (shown(id)?.status === row(id).status) waiting.delete(id);
+      else late = Math.max(late, second - since);
+    }
+  }
+  expect(late).toBeLessThan(300);
+  expect(seen.peak).toBeLessThanOrEqual(4);
+  await settle(600_000);
+  expect(projects.workers).toEqual(saved);
+});
+
+it.each([15_000, 20_000, 45_000])("shows a last update when replies take 90 seconds and Remote reconnects every %i ms", async every => {
+  const seen = taking(90_000);
+  status("w0", "failed");
+  let waited = 0;
+  for (; shown("w0")?.status !== "failed" && waited < 1_800_000; waited += every) {
+    reconnect();
+    await settle(every);
+  }
+  expect(waited).toBeLessThan(600_000);
+  // The last one comes while an older read is still kept.
+  await settle(30_000);
+  status("w13", "waiting_for_you");
+  for (waited = 0; shown("w13")?.status !== "waiting_for_you" && waited < 1_800_000; waited += every) {
+    reconnect();
+    await settle(every);
+  }
+  expect(waited).toBeLessThan(600_000);
+  expect(seen.peak).toBeLessThanOrEqual(4);
+  await settle(600_000);
+  expect(projects.workers).toEqual(saved);
+});
+
+it("shows what changed entirely during a short disconnect, in its own project only", async () => {
+  // Nothing is being read and nothing is due: no event says that anything changed.
+  await settle(60_000);
+  expect(list).not.toHaveBeenCalled();
+  const inProject = (id: string) => structuredClone(projects.workers.filter(w => w.thread.project_id === id));
+  const untouched = Array.from({ length: 12 }, (_, i) => `p${i}`).filter(id => id !== "p5" && id !== "p6");
+  const before = untouched.map(inProject);
+  Object.assign(row("w5"), { status: "waiting_for_you", updated_at: ++clock });
+  Object.assign(row("w6"), { status: "failed", updated_at: ++clock });
+  reconnect();
+  await settle(0);
+  expect(list).toHaveBeenCalledTimes(1);
+  expect(shown("w5")).toMatchObject({ project_id: "p5", status: "waiting_for_you" });
+  expect(shown("w6")).toMatchObject({ project_id: "p6", status: "failed" });
+  expect(untouched.map(inProject)).toEqual(before);
+  expect(projects.workers).toEqual(saved);
+});
+
+it("a reply from before a disconnect can't put any project back", async () => {
+  const reads = slowly();
+  activity("w5", "before the disconnect");
+  status("w6", "waiting_for_you");
+  await settle(300);
+  expect(reads).toHaveLength(1);
+  // Missed: one project's worker ended, another project's worker moved on.
+  Object.assign(row("w5"), { status: "idle", last_activity: null, updated_at: ++clock });
+  Object.assign(row("w6"), { status: "working", last_activity: "after the answer", updated_at: ++clock });
+  reconnect();
+  await settle(0);
+  expect(reads).toHaveLength(2);
+  reads[1].arrive();
+  await settle(0);
+  expect(projects.workers).toEqual(saved);
+  reads[0].arrive();
+  await settle(0);
+  expect(projects.workers).toEqual(saved);
+});
+
+it("tries again by itself when the read after a disconnect fails", async () => {
+  Object.assign(row("w5"), { status: "failed", updated_at: ++clock });
+  list.mockRejectedValueOnce(new Error("offline"));
+  reconnect();
+  await settle(0);
+  expect(shown("w5")?.status).toBe("working");
+  await settle(1000);
+  expect(projects.workers).toEqual(saved);
+  expect(list).toHaveBeenCalledTimes(2);
 });

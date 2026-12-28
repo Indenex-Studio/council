@@ -88,7 +88,8 @@ it.each(["no answer", "a reply that stops halfway"])("ends its lost requests on 
       expect(open).toBeGreaterThan(1);
       drop();
       await vi.advanceTimersByTimeAsync(0);
-      expect(open).toBe(1);
+      // The new one, and the oldest until its time is up.
+      expect(open).toBeLessThanOrEqual(2);
     }
     expect(peak).toBeLessThanOrEqual(4);
     // Giving a request up isn't a lost connection.
@@ -102,6 +103,46 @@ it.each(["no answer", "a reply that stops halfway"])("ends its lost requests on 
     expect(open).toBe(0);
     expect(reads).toBe(1);
     expect(projects.workers[0].thread.status).toBe("waiting_for_you");
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+it("shows what changed while Remote was away for a moment, when nothing was being read", async () => {
+  vi.resetModules();
+  vi.stubEnv("DEV", false);
+  vi.useFakeTimers();
+  let source!: EventSource;
+  vi.stubGlobal("EventSource", class {
+    static CLOSED = 2;
+    readyState = 1;
+    constructor() { source = this as unknown as EventSource; }
+    addEventListener() {}
+  });
+  const workers = ["one", "two"].map(p => ({ thread: { id: `w-${p}`, project_id: p, generation: 1, account_id: "a", kind: "worker", status: "working" } }));
+  let reads = 0;
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (!url.endsWith("/workers_list")) return Response.json({ ok: [] });
+    reads++;
+    return Response.json({ ok: structuredClone(workers) });
+  });
+  try {
+    const { projects } = await import("./projects.svelte");
+    await projects.init();
+    source.onopen!(new Event("open"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    reads = 0;
+    source.onerror!(new Event("error"));
+    workers[0].thread.status = "waiting_for_you";
+    await vi.advanceTimersByTimeAsync(3000);
+    source.onopen!(new Event("open"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toBe(1);
+    expect(projects.workers.map(w => [w.thread.project_id, w.thread.status])).toEqual([["one", "waiting_for_you"], ["two", "working"]]);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(reads).toBe(1);
   } finally {
     vi.useRealTimers();
     vi.unstubAllGlobals();
