@@ -1,0 +1,681 @@
+diff --git a/src/lib/DecisionCard.svelte b/src/lib/DecisionCard.svelte
+index ee7b4f097a2195c3542d1f6daa599e1ec8c97d98..50459e0086aa3d617b9c86d5c60b08980ee42ec6 100644
+--- a/src/lib/DecisionCard.svelte
++++ b/src/lib/DecisionCard.svelte
+@@ -7,9 +7,11 @@
+   let { d, canAnswer = () => true }: { d: Decision; canAnswer?: () => boolean } = $props();
+   let other = $state("");
+   let busy = $state(false);
++  // After a lost connection it may be answered or withdrawn already.
++  const held = $derived(projects.decisionsStale);
+ 
+   async function answer(a: string) {
+-    if (!canAnswer() || !a.trim()) return;
++    if (held || !canAnswer() || !a.trim()) return;
+     busy = true;
+     await projects.run(() => api.decisionAnswer(d.id, a));
+     busy = false;
+@@ -30,18 +32,19 @@
+   {#if d.answer}
+     <div class="small">You answered: <b>{d.answer}</b></div>
+   {:else}
++    {#if held}<div class="small muted" role="status">Waiting to confirm that this is still open.</div>{/if}
+     {#if d.signoff_for}
+       <div class="opts">
+-        <button class="primary" disabled={busy || (!d.signoff_sha && !d.concept_only)} onclick={() => answer("Approve")}>{d.concept_only ? "Approve concept" : "Approve"}</button>
++        <button class="primary" disabled={busy || held || (!d.signoff_sha && !d.concept_only)} onclick={() => answer("Approve")}>{d.concept_only ? "Approve concept" : "Approve"}</button>
+       </div>
+       <div class="row">
+         <input type="text" class="grow" placeholder="What should change?" bind:value={other} onkeydown={(e) => e.key === "Enter" && answer(other.trim() || "Request changes")} aria-label="Changes" />
+-        <button disabled={busy} onclick={() => answer(other.trim() || "Request changes")}>Request changes</button>
++        <button disabled={busy || held} onclick={() => answer(other.trim() || "Request changes")}>Request changes</button>
+       </div>
+     {:else if d.options.length}
+       <div class="opts">
+         {#each d.options as o, i (i)}
+-          <button class:primary={d.recommended === i} disabled={busy} onclick={() => answer(o)}>
++          <button class:primary={d.recommended === i} disabled={busy || held} onclick={() => answer(o)}>
+             {o}{#if d.recommended === i}<span class="rec"> · recommended</span>{/if}
+           </button>
+         {/each}
+@@ -49,7 +52,7 @@
+     {/if}
+     {#if !d.signoff_for}<div class="row">
+       <input type="text" class="grow" placeholder={d.options.length ? "Or answer in your own words…" : "Your answer…"} bind:value={other} onkeydown={(e) => e.key === "Enter" && answer(other)} aria-label="Answer" />
+-      <button disabled={busy || !other.trim()} onclick={() => answer(other)}>Answer</button>
++      <button disabled={busy || held || !other.trim()} onclick={() => answer(other)}>Answer</button>
+     </div>{/if}
+   {/if}
+ </div>
+diff --git a/src/lib/QuickSwitcher.svelte b/src/lib/QuickSwitcher.svelte
+index b34d17c0c17e3150f12abb1c6ac9b9fe379a0cac..341241d3ea0d582eab9598dd9b6ba73c445f7b74 100644
+--- a/src/lib/QuickSwitcher.svelte
++++ b/src/lib/QuickSwitcher.svelte
+@@ -28,6 +28,11 @@
+   }
+   function pick(e: Entry | undefined) {
+     if (!e) return;
++    // An artifact opens beside the current view, which stays.
++    if (e.artifactId === undefined && app.mayLeave && !app.mayLeave()) {
++      app.switcherOpen = false;
++      return;
++    }
+     app.view = e.view;
+     if (e.chatId !== undefined) void chat.open(e.chatId);
+     if (e.artifactId) artifacts.show(e.artifactId);
+diff --git a/src/lib/projects.svelte.ts b/src/lib/projects.svelte.ts
+index 5a09db87ca937f9e078d8ceacc1ca6b89ff2fb45..525ec58b80f76ee177610eb09468b9b3ffe22aac 100644
+--- a/src/lib/projects.svelte.ts
++++ b/src/lib/projects.svelte.ts
+@@ -1,5 +1,5 @@
+ // Projects, threads and workers, with live updates from running workers.
+-import { api, type Chat, onEvent, type Decision, type FileInfo, type Item, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow } from "./api.svelte";
++import { api, type Chat, onEvent, type Decision, type FileInfo, type Item, type Project, type ProjectChat, type Thread, type ThreadEvent, type ThreadView, type WorkerRow, remoteState } from "./api.svelte";
+ import { streamEntries, clearStream, idleSnapshot, observeThreads, pauseStream, processSnapshot, streamText, streamVersion } from "./timeline.svelte";
+ import { ReplyRecovery } from "./replyRecovery";
+ import { endsReply, OpeningThread } from "./openingThread";
+@@ -91,10 +91,15 @@ class ProjectStore {
+     if (this.started) return;
+     this.started = true;
+     observeThreads((e, prior) => this.onEvent(e, prior));
+-    await onEvent<{ stream: boolean }>("remote-lost", ({ stream }) => this.workersGap(stream));
++    await onEvent<{ stream: boolean }>("remote-lost", ({ stream }) => {
++      this.workersGap(stream);
++      // While the stream stays open, every decision still arrives as an event.
++      if (stream) this.decisionsGap();
++    });
+     await onEvent("remote-reachable", () => this.recoverWorkers());
+     await onEvent("remote-reconnected", () => {
+-      // Events were missed. Nothing else asks for the workers again.
++      // Events were missed. Nothing else asks for the workers or the decisions again.
++      this.decisionsGap();
+       this.workersGap(false);
+       this.recoverWorkers();
+       // Bind the gap to the visit and the message visible at reconnect.
+@@ -160,6 +165,7 @@ class ProjectStore {
+     const done = this.readWorkers(request).finally(() => {
+       this.workersPending.delete(request);
+       this.retryWorkers();
++      this.recoverDecisions();
+     });
+     this.workersPending.set(request, done);
+     return done;
+@@ -239,12 +245,64 @@ class ProjectStore {
+     this.retryTimer = null;
+   }
+ 
++  /** Remote only: the open decisions are from before a gap in the connection. One of them may be closed by now. */
++  decisionsStale = $state(false);
++  /** Decisions no longer open. After a gap an open chat still lists them, and it does not read its history again. */
++  decisionsClosed = $state.raw(new Set<string>());
++  private decisionRequest = 0;
++  private decisionsApplied = 0;
++  /** The last request sent before that gap. Its answer may be just as old. */
++  private decisionGap = 0;
++  private decisionTimer: number | null = null;
++  private decisionRetries = 0;
++  private decisionsAsking = false;
++
++  private decisionsGap() {
++    this.decisionGap = this.decisionRequest;
++    this.decisionsStale = true;
++    // A lost stream asks when it reopens.
++    if (this.decisionTimer !== null) window.clearTimeout(this.decisionTimer);
++    this.decisionTimer = null;
++    this.decisionRetries = 0;
++    this.decisionsAsking = false;
++  }
++
+   async loadDecisions() {
++    const request = ++this.decisionRequest;
+     try {
+-      this.openDecisions = await api.decisionsOpen();
++      const decisions = await api.decisionsOpen();
++      if (request < this.decisionsApplied || request <= this.decisionGap) return;
++      this.decisionsApplied = request;
++      const open = new Set(decisions.map(d => d.id));
++      this.decisionsClosed = new Set([...this.decisionsClosed, ...this.openDecisions.map(d => d.id)].filter(id => !open.has(id)));
++      this.openDecisions = decisions;
++      if (!this.streamDown) this.decisionsStale = false;
+     } catch {}
+   }
+ 
++  // Follows the worker list. Asked beside it, an answer here would count as a restored
++  // connection when only that list failed, and ask for the workers again at once.
++  private recoverDecisions() {
++    if (!this.decisionsStale || this.streamDown || remoteState.offline || this.confirming()) return;
++    if (this.decisionsAsking || this.decisionTimer !== null) return;
++    void this.confirmDecisions();
++  }
++
++  // Ask again a few times after a failure, never on a schedule.
++  private async confirmDecisions() {
++    this.decisionTimer = null;
++    const gap = this.decisionGap;
++    this.decisionsAsking = true;
++    await this.loadDecisions();
++    if (gap !== this.decisionGap) return;
++    this.decisionsAsking = false;
++    if (this.decisionsStale && this.decisionRetries < CONFIRM_RETRY.length)
++      this.decisionTimer = window.setTimeout(() => {
++        this.decisionTimer = null;
++        if (this.decisionsStale) void this.confirmDecisions();
++      }, CONFIRM_RETRY[this.decisionRetries++]);
++  }
++
+   // Only navigation invalidates a read. Activity during a slow read queues
+   // one follow-up without preventing the current snapshot from publishing.
+   private chatVisit = 0;
+diff --git a/src/lib/state.svelte.ts b/src/lib/state.svelte.ts
+index 01ff1e97756e576911ef286acff390b0d00be3e2..744063697f1955b896d65a66eeae7114a64cc407 100644
+--- a/src/lib/state.svelte.ts
++++ b/src/lib/state.svelte.ts
+@@ -23,6 +23,8 @@ class AppState {
+   rightTab = $state<RightTab>("workers");
+   rightOpen = $state(true);
+   switcherOpen = $state(false);
++  /** Set by a view with unfinished work: false keeps it open. Asked before the quick switcher leaves the view. */
++  mayLeave: (() => boolean) | null = null;
+   /** A message to scroll to once its conversation is open (from the Index). */
+   focusItem = $state<string | null>(null);
+ 
+diff --git a/src/lib/ui131/decisions.remote.test.ts b/src/lib/ui131/decisions.remote.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..463986ed44ed0541f39a2facb736b3e034eff742
+--- /dev/null
++++ b/src/lib/ui131/decisions.remote.test.ts
+@@ -0,0 +1,218 @@
++// @vitest-environment jsdom
++import { beforeAll, beforeEach, expect, it, vi } from "vitest";
++import type { Decision } from "../api.svelte";
++
++// Workers and decisions recover from the same reconnect, each on its own answer.
++// Council Remote as served: the browser's fetch and one event stream, no Tauri.
++const net = vi.hoisted(() => {
++  vi.stubEnv("DEV", false);
++  const net = { source: undefined as unknown as EventSource, asked: 0, workers: [] as unknown[], rows: (): unknown => ({ ok: [] }), decisions: (): unknown => ({ ok: [] }) };
++  vi.stubGlobal("EventSource", class extends EventTarget {
++    static CLOSED = 2;
++    readyState = 1;
++    constructor() {
++      super();
++      net.source = this as unknown as EventSource;
++    }
++  });
++  vi.stubGlobal("fetch", async (url: string) => {
++    const cmd = url.split("/").pop()!;
++    if (cmd === "decisions_open") net.asked++;
++    if (cmd === "workers_list") net.workers.push(cmd);
++    if (cmd === "visuals_list") throw new TypeError("Failed to fetch");
++    const answer = cmd === "workers_list" ? await net.rows() : cmd === "decisions_open" ? await net.decisions() : { ok: ["projects_list", "chats_list"].includes(cmd) ? [] : null };
++    return { status: 200, json: async () => answer };
++  });
++  return net;
++});
++
++import { api } from "../api.svelte";
++import { projects } from "../projects.svelte";
++
++const signoff = { id: "d1", project_id: "p1", answer: null, signoff_for: "w1", signoff_sha: "a".repeat(40), images: ["v1"] } as unknown as Decision;
++const open = () => projects.openDecisions.map(d => d.id);
++const wait = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
++async function outage() {
++  net.source.onerror!(new Event("error"));
++  await wait(2000);
++  net.source.onopen!(new Event("open"));
++}
++
++beforeAll(async () => {
++  vi.useFakeTimers();
++  await projects.init();
++  net.source.onopen!(new Event("open"));
++});
++beforeEach(async () => {
++  net.decisions = () => ({ ok: [signoff] });
++  net.rows = () => ({ ok: [] });
++  // Settle whatever a test left lost.
++  await outage();
++  await wait(60_000);
++  expect([open(), projects.decisionsStale]).toEqual([["d1"], false]);
++  net.asked = net.workers.length = 0;
++});
++
++it("drops a sign-off that was closed while the connection was lost", async () => {
++  net.decisions = () => ({ ok: [] });
++  await outage();
++  expect(projects.decisionsStale).toBe(true);
++  await wait();
++  expect([open(), projects.decisionsStale, net.asked]).toEqual([[], false, 1]);
++  // Open chats still list it, so they are told.
++  expect([...projects.decisionsClosed]).toEqual(["d1"]);
++});
++
++it("is unconfirmed from the moment the connection drops, even if a request gets through", async () => {
++  net.source.onerror!(new Event("error"));
++  expect(projects.decisionsStale).toBe(true);
++  net.decisions = () => ({ ok: [] });
++  await projects.loadDecisions();
++  expect([open(), projects.decisionsStale]).toEqual([[], true]);
++  expect([...projects.decisionsClosed]).toEqual(["d1"]);
++  net.source.onopen!(new Event("open"));
++  await wait();
++  expect(projects.decisionsStale).toBe(false);
++  expect([...projects.decisionsClosed]).toEqual(["d1"]);
++});
++
++it("stays unconfirmed while the request fails, asks again, and then stops", async () => {
++  net.decisions = () => { throw new Error("gone"); };
++  await outage();
++  await wait();
++  expect([open(), projects.decisionsStale, net.asked]).toEqual([["d1"], true, 1]);
++  net.decisions = () => ({ ok: [] });
++  await wait(1000);
++  expect([open(), projects.decisionsStale, net.asked]).toEqual([[], false, 2]);
++  net.decisions = () => { throw new Error("gone"); };
++  await outage();
++  await wait(600_000);
++  expect([projects.decisionsStale, net.asked]).toEqual([true, 7]);
++});
++
++it("never lets an answer from before the gap confirm or replace a newer one", async () => {
++  let old!: (answer: unknown) => void;
++  net.decisions = () => new Promise(resolve => (old = resolve));
++  void projects.loadDecisions();
++  await wait();
++  let fresh!: (answer: unknown) => void;
++  net.decisions = () => new Promise(resolve => (fresh = resolve));
++  await outage();
++  await wait();
++  old({ ok: [signoff] });
++  await wait();
++  expect(projects.decisionsStale).toBe(true);
++  fresh({ ok: [] });
++  await wait();
++  expect([open(), projects.decisionsStale]).toEqual([[], false]);
++
++  net.decisions = () => new Promise(resolve => (old = resolve));
++  void projects.loadDecisions();
++  await wait();
++  net.decisions = () => ({ ok: [] });
++  await projects.loadDecisions();
++  old({ ok: [signoff] });
++  await wait();
++  expect(open()).toEqual([]);
++});
++
++const held = () => ({ workers: projects.workersStale, decisions: projects.decisionsStale });
++const requests = () => [net.workers.length, net.asked];
++function pending() {
++  let resolve!: (answer: unknown) => void;
++  const answer = new Promise(done => (resolve = done));
++  return { resolve, answer: () => answer };
++}
++
++it("asks once for the workers and once for the decisions after a reconnect, and holds each until its own answer", async () => {
++  const rows = pending(), decisions = pending();
++  net.rows = rows.answer;
++  net.decisions = decisions.answer;
++  net.source.onerror!(new Event("error"));
++  expect(held()).toEqual({ workers: true, decisions: true });
++  await wait(2000);
++  expect(requests()).toEqual([0, 0]);
++  net.source.onopen!(new Event("open"));
++  await wait();
++  expect(requests()).toEqual([1, 0]);
++  expect(held()).toEqual({ workers: true, decisions: true });
++  rows.resolve({ ok: [] });
++  await wait();
++  expect(requests()).toEqual([1, 1]);
++  expect(held()).toEqual({ workers: false, decisions: true });
++  decisions.resolve({ ok: [] });
++  await wait();
++  expect(held()).toEqual({ workers: false, decisions: false });
++  expect(open()).toEqual([]);
++  await wait(600_000);
++  expect(requests()).toEqual([1, 1]);
++});
++
++it("keeps a failure of one from repeating or releasing the other", async () => {
++  net.rows = () => ({ error: "Council is busy" });
++  await outage();
++  await wait();
++  expect(held()).toEqual({ workers: true, decisions: false });
++  await wait(600_000);
++  expect(requests()).toEqual([5, 1]);
++  net.rows = () => ({ ok: [] });
++  net.decisions = () => ({ error: "Council is busy" });
++  net.asked = net.workers.length = 0;
++  await outage();
++  await wait();
++  expect(held()).toEqual({ workers: false, decisions: true });
++  await wait(600_000);
++  expect(requests()).toEqual([1, 5]);
++});
++
++it("asks for nothing while the stream is down, even with a retry due", async () => {
++  net.decisions = () => ({ error: "Council is busy" });
++  await outage();
++  await wait();
++  expect(requests()).toEqual([1, 1]);
++  net.source.onerror!(new Event("error"));
++  await wait(15_000);
++  expect(requests()).toEqual([1, 1]);
++  net.decisions = () => ({ ok: [] });
++  net.source.onopen!(new Event("open"));
++  await wait(600_000);
++  expect(requests()).toEqual([2, 2]);
++  expect(held()).toEqual({ workers: false, decisions: false });
++});
++
++it("doesn't hold decisions for one failed request while the stream stays open", async () => {
++  await expect(api.visualsList("p1")).rejects.toBeTruthy();
++  expect(held()).toEqual({ workers: true, decisions: false });
++  await api.projectsList();
++  await wait(600_000);
++  expect(held()).toEqual({ workers: false, decisions: false });
++  expect(requests()).toEqual([1, 0]);
++  expect(open()).toEqual(["d1"]);
++});
++
++it("waits with the decisions while the network fails the worker list, then asks once for each", async () => {
++  net.rows = () => { throw new TypeError("Failed to fetch"); };
++  await outage();
++  await wait(1000);
++  expect(requests()).toEqual([2, 0]);
++  expect(held()).toEqual({ workers: true, decisions: true });
++  net.rows = () => ({ ok: [] });
++  net.decisions = () => ({ ok: [] });
++  await api.projectsList();
++  await wait(600_000);
++  expect(requests()).toEqual([3, 1]);
++  expect(held()).toEqual({ workers: false, decisions: false });
++  expect(open()).toEqual([]);
++});
++
++it("retries decisions the network fails, and asks for the workers once more when they get through", async () => {
++  net.decisions = () => { throw new TypeError("Failed to fetch"); };
++  await outage();
++  await wait();
++  expect(requests()).toEqual([1, 1]);
++  expect(held()).toEqual({ workers: true, decisions: true });
++  net.decisions = () => ({ ok: [] });
++  await wait(600_000);
++  expect(requests()).toEqual([2, 2]);
++  expect(held()).toEqual({ workers: false, decisions: false });
++});
+diff --git a/src/lib/ui131/integration.mounted.test.ts b/src/lib/ui131/integration.mounted.test.ts
+index 8e89607ab1113137d6aad468fcc4cda5bb077b8c..2f2a03cf1a93cb5ac80139773465a2ddabcbcee6 100644
+--- a/src/lib/ui131/integration.mounted.test.ts
++++ b/src/lib/ui131/integration.mounted.test.ts
+@@ -3,7 +3,8 @@
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
+ import { flushSync, mount, tick, unmount } from "svelte";
+ import App from "../../App.svelte";
+-import { api, type Item } from "../api.svelte";
++import { api, type Decision, type Item } from "../api.svelte";
++import { chat } from "../chat.svelte";
+ import { projects } from "../projects.svelte";
+ import { layout } from "../remote.svelte";
+ import { app } from "../state.svelte";
+@@ -36,7 +37,10 @@ async function click(b: HTMLElement) {
+ beforeEach(async () => {
+   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+-  HTMLElement.prototype.scrollTo = vi.fn();
++  HTMLElement.prototype.scrollTo = HTMLElement.prototype.scrollIntoView = vi.fn();
++  // jsdom has no modal dialogs.
++  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
++  HTMLDialogElement.prototype.close = function () { this.open = false; };
+   vi.spyOn(app, "load").mockResolvedValue();
+   app.settings = await api.settingsGet();
+   projects.list = await api.projectsList();
+@@ -52,9 +56,26 @@ afterEach(async () => {
+   await unmount(shell);
+   vi.restoreAllMocks();
+   vi.unstubAllGlobals();
++  projects.openDecisions = [];
++  projects.decisionsStale = false;
++  projects.decisionsClosed = new Set();
+   app.switcherOpen = layout.narrow = layout.navOpen = false;
+ });
+ 
++async function chatWithNotice() {
++  const before = await api.projectChat("p1");
++  const notice: Item = {
++    id: "push", thread_id: before.coordinator!.id, kind: "note", label: "Council", data: null, ref: null, status: null, created_at: 5,
++    text: `[Council] Claude web thread 7 pushed claude/tidy-harbour at ${"a".repeat(40)}. Council starts an independent review once the session marks its last commit finished, or when the branch stays unchanged for a while.`,
++  };
++  vi.spyOn(api, "projectChat").mockResolvedValue({ ...before, items: [...before.items, notice], unchanged: false, revision: "notice" });
++  app.view = { kind: "ask" };
++  await settle();
++  app.view = { kind: "project", id: "p1", section: "chat" };
++  await settle();
++  await vi.waitFor(() => expect($(".worker-updates")).toBeTruthy());
++}
++
+ it.each(["Seats", "More"])("closes the chat's %s panel before Escape leaves Focus", async name => {
+   await click(tab("Focus"));
+   if (named(name).getAttribute("aria-expanded") === "false") await click(named(name));
+@@ -132,17 +153,7 @@ it.each(["worker notices", "a seat's account list"])("gives Escape to the right
+ });
+ 
+ it("finds a worker notice in the chat index, then Escape closes only the index", async () => {
+-  const before = await api.projectChat("p1");
+-  const notice: Item = {
+-    id: "push", thread_id: before.coordinator!.id, kind: "note", label: "Council", data: null, ref: null, status: null, created_at: 5,
+-    text: `[Council] Claude web thread 7 pushed claude/tidy-harbour at ${"a".repeat(40)}. Council starts an independent review once the session marks its last commit finished, or when the branch stays unchanged for a while.`,
+-  };
+-  vi.spyOn(api, "projectChat").mockResolvedValue({ ...before, items: [...before.items, notice], unchanged: false, revision: "notice" });
+-  app.view = { kind: "ask" };
+-  await settle();
+-  app.view = { kind: "project", id: "p1", section: "chat" };
+-  await settle();
+-  await vi.waitFor(() => expect($(".worker-updates")).toBeTruthy());
++  await chatWithNotice();
+   await click(tab("Focus"));
+   await click(named("Index"));
+   const search = named("Search this chat") as unknown as HTMLInputElement;
+@@ -171,3 +182,138 @@ it("opens the review dashboard, Studio's real notes and the appearance editor fr
+   await vi.waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe("Theme mode"));
+   expect(tab("Appearance").getAttribute("aria-current")).toBe("page");
+ });
++
++it("closes focused worker updates before the Seats panel, then Seats, then Focus", async () => {
++  await chatWithNotice();
++  await click(tab("Focus"));
++  if (named("Seats").getAttribute("aria-expanded") === "false") await click(named("Seats"));
++  const updates = $<HTMLDetailsElement>(".worker-updates")!;
++  updates.open = true;
++  updates.dispatchEvent(new Event("toggle"));
++  await settle();
++  updates.querySelector("ol")!.focus();
++  const state = () => [updates.open, named("Seats").getAttribute("aria-expanded") === "true", focused()];
++  expect(state()).toEqual([true, true, true]);
++  await press("Escape");
++  expect(state()).toEqual([false, true, true]);
++  expect(document.activeElement).toBe(updates.querySelector("summary"));
++  await press("Escape");
++  expect(state()).toEqual([false, false, true]);
++  await press("Escape");
++  expect(state()).toEqual([false, false, false]);
++});
++
++const pickInSwitcher = async (name: string) => {
++  await press("k", { ctrlKey: true });
++  expect(app.switcherOpen).toBe(true);
++  await click([...document.querySelectorAll<HTMLButtonElement>('[role="listbox"] button')].find(b => b.textContent!.includes(name))!);
++};
++async function openStudio() {
++  await click(tab("Studio"));
++  await vi.waitFor(() => expect($("main .tile .thumb")).toBeTruthy());
++  await click($("main .tile .thumb")!);
++  await loadPicture();
++}
++async function loadPicture() {
++  await vi.waitFor(() => expect($("dialog .stage img")).toBeTruthy());
++  const img = $("dialog .stage img")!;
++  Object.defineProperties(img, { naturalWidth: { value: 800, configurable: true }, naturalHeight: { value: 450, configurable: true } });
++  img.dispatchEvent(new Event("load"));
++  await settle();
++}
++const note = () => $<HTMLTextAreaElement>('dialog [aria-label="Private note"]');
++async function writeNote(text: string) {
++  await click($("dialog .addNote")!);
++  note()!.focus();
++  note()!.value = text;
++  note()!.dispatchEvent(new Event("input", { bubbles: true }));
++  await settle();
++}
++
++it("asks before the quick switcher leaves an unfinished Studio note", async () => {
++  const confirm = vi.fn(() => false);
++  vi.stubGlobal("confirm", confirm);
++  const chatOpen = vi.spyOn(chat, "open");
++  await openStudio();
++  await writeNote("The railing is too low");
++  const studio = app.view;
++  for (const destination of ["Settings", "Ask"]) {
++    await pickInSwitcher(destination);
++    expect(app.view).toBe(studio);
++    expect(app.switcherOpen).toBe(false);
++    expect($<HTMLDialogElement>("dialog")!.open).toBe(true);
++    expect(note()!.value).toBe("The railing is too low");
++  }
++  expect(confirm).toHaveBeenCalledTimes(2);
++  expect(chatOpen).not.toHaveBeenCalled();
++  confirm.mockReturnValue(true);
++  await pickInSwitcher("Settings");
++  expect(app.view.kind).toBe("settings");
++  expect(app.mayLeave).toBeNull();
++  // Without an unfinished note there is nothing to ask.
++  await openStudio();
++  await pickInSwitcher("Settings");
++  expect(app.view.kind).toBe("settings");
++  expect(confirm).toHaveBeenCalledTimes(3);
++});
++
++it("holds decision cards in the chat after a lost connection, and drops the ones it closed", async () => {
++  const before = await api.projectChat("p1");
++  const decision = (id: string, more = {}) => ({ id, project_id: "p1", thread_id: null, asked_by: "Reviewer", question: id + "?",
++    options: [], recommended: null, answer: null, images: [], concept_only: false, signoff_for: null, signoff_sha: null, ...more }) as unknown as Decision;
++  const both = [decision("d1", { signoff_for: "t2", signoff_sha: "c".repeat(40) }), decision("d2", { options: ["Yes"] })];
++  vi.spyOn(api, "projectChat").mockResolvedValue({ ...before, decisions: both });
++  app.view = { kind: "ask" };
++  await settle();
++  app.view = { kind: "project", id: "p1", section: "chat" };
++  const cards = () => [...document.querySelectorAll(".decision")];
++  await vi.waitFor(() => expect(cards()).toHaveLength(2));
++  const answers = () => cards().flatMap(c => [...c.querySelectorAll<HTMLButtonElement>(".opts button")]).map(b => b.disabled);
++  expect(answers()).toEqual([false, false]);
++  const answered = vi.spyOn(api, "decisionAnswer").mockResolvedValue(undefined as never);
++  const changes = cards()[0].querySelector<HTMLInputElement>("input")!;
++  changes.value = "Lower the arch";
++  changes.dispatchEvent(new Event("input", { bubbles: true }));
++  projects.decisionsStale = true;
++  await settle();
++  expect(answers()).toEqual([true, true]);
++  changes.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
++  await settle();
++  expect(answered).not.toHaveBeenCalled();
++  // The correction being written survives the check.
++  expect(changes.value).toBe("Lower the arch");
++  projects.decisionsStale = false;
++  projects.decisionsClosed = new Set(["d2"]);
++  await settle();
++  expect(cards()).toHaveLength(1);
++  expect(cards()[0].querySelector("input")).toBe(changes);
++  expect(answers()).toEqual([false]);
++});
++
++it("holds notes on a sign-off after a lost connection until it is confirmed", async () => {
++  const [visual] = await api.visualsList("p1");
++  const signoff = { id: "d1", project_id: "p1", answer: null, concept_only: false, signoff_for: "t2", images: [visual.id],
++    signoff_sha: "c".repeat(40), question: "Final?" } as unknown as Decision;
++  projects.openDecisions = [signoff];
++  await openStudio();
++  const revision = [...document.querySelectorAll<HTMLSelectElement>("dialog .notes select")].at(-1)!;
++  revision.value = signoff.signoff_sha!;
++  revision.dispatchEvent(new Event("change", { bubbles: true }));
++  await settle();
++  await loadPicture();
++  await writeNote("Check the arch");
++  const keep = () => [...document.querySelectorAll<HTMLButtonElement>("dialog .notes button")].find(b => b.textContent === "Keep draft")!;
++  expect(keep().disabled).toBe(false);
++  projects.decisionsStale = true;
++  await settle();
++  expect(keep().disabled).toBe(true);
++  expect($("dialog .notes")!.textContent).toContain("Waiting to confirm");
++  projects.decisionsStale = false;
++  await settle();
++  expect(keep().disabled).toBe(false);
++  expect(note()!.value).toBe("Check the arch");
++  projects.openDecisions = [];
++  await settle();
++  expect($("dialog")!.textContent).toContain("Stale revision");
++  expect(keep()?.disabled ?? true).toBe(true);
++});
+diff --git a/src/lib/ui131/studio/Studio.svelte b/src/lib/ui131/studio/Studio.svelte
+index f160085e6a187f384f9e05772b9bc4df524dcd84..65b476b3e9f6d1674fde9e05e8ce1eff81d9456a 100644
+--- a/src/lib/ui131/studio/Studio.svelte
++++ b/src/lib/ui131/studio/Studio.svelte
+@@ -57,6 +57,11 @@
+   }
+ 
+   function mayLeave() { return !workbench?.hasEditor() || confirm("Discard the unfinished note?"); }
++  // The quick switcher replaces the whole view, so it asks the same question first.
++  $effect(() => {
++    app.mayLeave = mayLeave;
++    return () => { if (app.mayLeave === mayLeave) app.mayLeave = null; };
++  });
+   function leave() { if (mayLeave()) close(); }
+   let returnTo: Element | null = null;
+   function escape(event: Event) {
+diff --git a/src/lib/ui131/studio/Workbench.svelte b/src/lib/ui131/studio/Workbench.svelte
+index b0d80adc46606a70ae24d4afe70c3ab20c435f61..8c305d3a321d7f95901ba17c62397c17dc4a8392 100644
+--- a/src/lib/ui131/studio/Workbench.svelte
++++ b/src/lib/ui131/studio/Workbench.svelte
+@@ -219,7 +219,9 @@
+   const current = $derived(view?.notes.find(n => n.id === selected));
+   const outdated = $derived(view && (view.stale || annotations?.mediaState(view.target, list,
+     { commit: ref.commit, size, loadFailed: !!error }) !== "current"));
+-  const editable = $derived(!!draft && !!view && usable && timed && !outdated && view.problem !== "unreadable");
++  // After a lost connection, notes on a sign-off wait until it is known to be open still.
++  const unconfirmed = $derived(!!ref.commit && projects.decisionsStale);
++  const editable = $derived(!!draft && !!view && usable && timed && !outdated && !unconfirmed && view.problem !== "unreadable");
+   const displayed = $derived(editing ?? current);
+   const marker = $derived(displayed && size && !playing && !seeking && editable
+     ? annotations?.toView(displayed.shape, { x: 0, y: 0, width, height }, size) : null);
+@@ -472,6 +474,7 @@
+     <p role="alert">{draftError}</p>
+   {:else if draft && view}
+     {#if outdated}<p role="status">These notes belong to the original revision. Pins are hidden.</p>{/if}
++    {#if unconfirmed && !outdated}<p role="status">Waiting to confirm that this sign-off is still open.</p>{/if}
+     {#if ref.mime === "image/gif" || ref.mime === "image/webp"}<p class="small">Notes apply to the whole image, including any animation.</p>{/if}
+     <Notes {view} {draft} {editable} {selected} bind:editing bind:textField {jump} {save} cancel={() => editing = null} />
+   {:else if failure}
+diff --git a/src/views/ProjectTimeline.svelte b/src/views/ProjectTimeline.svelte
+index 92b66d8cae56af983b34074452fa877ef14c6868..3713307f7b9968df863ea558ba6c7acf1c872393 100644
+--- a/src/views/ProjectTimeline.svelte
++++ b/src/views/ProjectTimeline.svelte
+@@ -234,7 +234,7 @@
+     }).catch(e => { if (active) timeline.error = String(e); });
+     return () => { active = false; searchItems = null; };
+   });
+-  const openDecisions = $derived(timeline.canAct ? (c?.decisions ?? []).filter(d => !d.answer && d.project_id === project.id && (!d.thread_id || currentSeat(d.thread_id) || !seatIds.includes(d.thread_id))) : []);
++  const openDecisions = $derived(timeline.canAct ? (c?.decisions ?? []).filter(d => !d.answer && !projects.decisionsClosed.has(d.id) && d.project_id === project.id && (!d.thread_id || currentSeat(d.thread_id) || !seatIds.includes(d.thread_id))) : []);
+   let answering = $state<Record<string, boolean>>({});
+   async function answerPermission(item: Item, allow: boolean) {
+     if (answering[item.id] || !timeline.canApprove(item) || !currentSeat(item.thread_id)) return;
+diff --git a/src/views/WorkerTimeline.svelte b/src/views/WorkerTimeline.svelte
+index 565728b2d608c9fc90d62f5825c780eb6e9f936f..433dd65f9880908ca29777781d0910913c574e8b 100644
+--- a/src/views/WorkerTimeline.svelte
++++ b/src/views/WorkerTimeline.svelte
+@@ -467,7 +467,7 @@
+     {/if}
+ 
+     {#if !historyOnly}
+-    {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
++    {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id && !projects.decisionsClosed.has(d.id)) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
+     <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
+       <Attachments {draft} />
+       <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
