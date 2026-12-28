@@ -1,0 +1,299 @@
+diff --git a/src/views/ReviewDashboard.svelte b/src/views/ReviewDashboard.svelte
+index 56849d195646a400e97b4f8876a9b2902c199375..9fb85bd807eafab38d4c584bd55dd23f92466a05 100644
+--- a/src/views/ReviewDashboard.svelte
++++ b/src/views/ReviewDashboard.svelte
+@@ -94,10 +94,11 @@
+   // the actual branch head, latest request and media when the user answers.
+   async function openDecision(d: Decision) {
+     if (!worker || checking || outdated || evidence?.decision !== d || project.id !== d.project_id) return;
+-    const here = visit;
++    const here = visit, checked = evidence;
+     checking = true;
+     const valid = await stillOpen(d, worker, limit, evidence.revision).catch(() => false);
+-    if (here !== visit || evidence?.decision !== d || project.id !== d.project_id) return;
++    // A reply says nothing about evidence that was read again since, or about another worker's.
++    if (here !== visit || evidence !== checked || project.id !== d.project_id) return;
+     checking = false;
+     if (valid && !outdated) chat();
+     else stale = true;
+diff --git a/src/views/reviewDashboard.mounted.test.ts b/src/views/reviewDashboard.mounted.test.ts
+index b2c336fca416aecea2d889285c8b12b86fe4c21d..7b663c02551e6efd240879acaed7cfc0f4f78859 100644
+--- a/src/views/reviewDashboard.mounted.test.ts
++++ b/src/views/reviewDashboard.mounted.test.ts
+@@ -40,7 +40,7 @@ const body = () => target.textContent!;
+ const button = (prefix: string) => [...target.querySelectorAll("button")].find(b => b.textContent.trim().startsWith(prefix))!;
+ const settle = async () => { await new Promise(done => setTimeout(done, 0)); flushSync(); };
+ let mounted: ReturnType<typeof mount>;
+-let items: unknown[], decisions: unknown[], threads: (projectId: string) => unknown[], task: object;
++let items: unknown[], decisions: unknown[], threads: (projectId: string) => unknown[], task: object, others: object[];
+ let page: (id: string) => Promise<unknown>;
+ let open: () => Promise<unknown>;
+ const start = async (reviewFor?: (id: string) => SharedReview | null) => {
+@@ -55,6 +55,7 @@ beforeEach(() => {
+   items = [review(old, true, 1), review(head, false)];
+   threads = id => [worker(id + "1"), worker(id + "2"), worker("x3")];
+   task = {};
++  others = [];
+   page = async id => ({ thread: worker(id), items });
+   open = async () => decisions;
+   ipc.mockReset().mockImplementation(async (cmd, args) => {
+@@ -63,7 +64,7 @@ beforeEach(() => {
+       case "threads_list": return threads(projectId);
+       case "decisions_open": return open();
+       case "orchestration_holds": return { holds: [{ hold: { id: "p1", project: "p", phase: "uncertain", attempt: 3 }, next_action: "Check dispatch" }], next: null };
+-      case "orchestration_dashboard": return { project_id: projectId, tasks: [{ id: projectId + "1", blocked_by: [projectId + "2"], untracked: "Manual hold", ...task }] };
++      case "orchestration_dashboard": return { project_id: projectId, tasks: [{ id: projectId + "1", blocked_by: [projectId + "2"], untracked: "Manual hold", ...task }, ...others] };
+       case "thread_get": return { revision: "snapshot", unchanged: !!(args as { known?: string }).known, ...await page(id) as object };
+       case "visual_get": return { id, project_id: "x", mime: "image/png", caption: "Private" };
+       default: throw Error(cmd);
+@@ -350,6 +351,134 @@ it("does not revive a thread's earlier pass after it switched accounts", async (
+   expect(check("Independent review")).toBe("Unconfirmed");
+ });
+ 
++// A failure stands until its reviewer, still eligible, gives a valid verdict on the same commit.
++type Verdict = ReturnType<typeof by>;
++const change = (row: Verdict, data: object, status = row.status) => ({ ...row, status, data: { ...row.data, ...data } });
++it.each<[string, () => unknown]>([
++  ["was invalidated", () => change(by("p2", "a", true, 2, "Replacement"), { invalidated: true }, "stale")],
++  ["is about another branch", () => change(by("p2", "a", true, 2, "Replacement"), { branch: "other" })],
++  ["expected another commit", () => change(by("p2", "a", true, 2, "Replacement"), { expected_sha: old })],
++  ["is about another commit", () => change(by("p2", "a", true, 2, "Replacement"), { commit: old, expected_sha: old })],
++  ["contradicts itself", () => change(by("p2", "a", true, 2, "Replacement"), {}, "failed")],
++  ["has no verdict", () => change(by("p2", "a", true, 2, "Replacement"), { passed: null })],
++  ["is by a thread that is gone", () => by("gone", "a", true, 2, "Replacement")],
++  ["is by the worker itself", () => by("p1", "a", true, 2, "Replacement")],
++  ["is by the coordinator", () => by("p4", "a", true, 2, "Replacement")],
++  ["is by a worker that can edit", () => by("p5", "a", true, 2, "Replacement")],
++  ["is by a reviewer of another worker", () => by("p6", "a", true, 2, "Replacement")],
++])("keeps a standing failure and its findings when its replacement %s", async (_, replacement) => {
++  threads = id => [...third(id), { ...worker(id + "4"), kind: "coordinator" }, { ...worker(id + "5"), profile: "edit_in_worktree" }, worker(id + "6")];
++  others = [{ id: "p6", blocked_by: [], review_of: "p3" }, { id: "p2", blocked_by: [], review_of: "p1" }];
++  items = [by("p2", "a", false, 1, "R1 Overlap"), replacement(), by("p3", "b", true, 3, "Looks right")];
++  await start();
++  expect(check("Independent review")).toBe("Failed");
++  expect(section("Blocking findings")).toContain("R1 Overlap");
++  expect(section("Review notes")).not.toContain("Replacement");
++  expect([...target.querySelectorAll("details")].map(d => d.textContent).join()).toContain("Replacement");
++  items = [...items.slice(0, 2), by("p2", "a", true, 3, "R1 is fixed")];
++  button("Refresh").click();
++  await settle();
++  expect(check("Independent review")).toBe("Recorded pass");
++  expect(section("Blocking findings")).toBe("");
++});
++
++it("replaces findings by the same reviewer's newer failure", async () => {
++  items = [by("p2", "a", false, 1, "R1 Overlap"), by("p2", "a", false, 2, "R2 Contrast")];
++  await start();
++  expect(section("Blocking findings")).toContain("R2 Contrast");
++  expect(section("Blocking findings")).not.toContain("R1 Overlap");
++});
++
++// Council never closes a request that a newer one replaced, so older ones stay open.
++const newer = { ...request, id: "d2", question: "Review the new index?", ts: 5 };
++it.each([
++  ["the same commit", request, [request, newer]],
++  ["the same commit, listed last", request, [newer, request]],
++  ["another commit", { ...request, signoff_sha: old }, [{ ...request, signoff_sha: old }, newer]],
++  ["a concept", { ...request, signoff_sha: null, concept_only: true }, [{ ...request, signoff_sha: null, concept_only: true }, newer]],
++])("opens the newest request while an older one for %s is still open", async (_, older, rows) => {
++  decisions = rows;
++  await start();
++  expect(section("Visual decision")).toContain("Review the new index?");
++  expect(section("Visual decision")).not.toContain("Review the index?");
++  expect(section("Other and outdated evidence")).toContain(older.concept_only ? "Concept only" : "Separate visual request");
++  expect(ipc.mock.calls.filter(c => c[0] === "visual_get")).toHaveLength(1);
++  expect(button("View decision").disabled).toBe(false);
++  // The older one closing meanwhile changes nothing.
++  decisions = [newer];
++  button("View decision").click();
++  await settle();
++  expect(app.view).toEqual({ kind: "project", id: "p", section: "chat" });
++});
++
++it.each([
++  ["two requests are equally new", [request, { ...newer, ts: request.ts }]],
++  ["a request's time is impossible", [newer, { ...request, ts: Date.now() + 1e9 }]],
++  ["a request has no time", [newer, { ...request, ts: 0 }]],
++  ["the newest is a concept", [request, { ...newer, signoff_sha: null, concept_only: true }]],
++  ["the newest has no visuals", [request, { ...newer, images: [] }]],
++  ["the newest has no commit", [request, { ...newer, signoff_sha: null }]],
++])("offers no decision when %s", async (_, rows) => {
++  decisions = rows;
++  await start();
++  expect(button("View decision")).toBeUndefined();
++  expect(check("Visual sign-off")).toBe("Pending");
++  expect(section("Visual decision")).toContain("Check the latest request and visuals in project chat.");
++});
++
++it("offers no older request once a later answer was recorded", async () => {
++  const answer = (at: number) => ({ id: "s", kind: "signoff", thread_id: "p1", label: "You", created_at: at, status: "changes", text: "You requested changes.",
++    data: { branch: "print", commit: head, approved: false, decision: "d9", images: ["image"] } });
++  items.push(answer(4));
++  await start();
++  expect(button("View decision")).toBeUndefined();
++  decisions = [request, newer];
++  button("Refresh").click();
++  await settle();
++  expect(button("View decision").disabled).toBe(false);
++});
++
++it.each([
++  ["a newer request came in", [request, newer, { ...newer, id: "d3", ts: 6 }]],
++  ["a newer concept request came in", [request, newer, { ...newer, id: "d3", ts: 6, signoff_sha: null, concept_only: true }]],
++  ["another request is as new", [request, newer, { ...newer, id: "d3" }]],
++  ["it was answered and only the older one is open", [request]],
++  ["its time changed", [request, { ...newer, ts: 6 }]],
++  ["its commit changed", [request, { ...newer, signoff_sha: old }]],
++  ["its visuals changed", [request, { ...newer, images: ["other"] }]],
++])("does not open the newest request when %s", async (_, rows) => {
++  decisions = [request, newer];
++  await start();
++  decisions = rows;
++  button("View decision").click();
++  await settle();
++  expect(app.view.kind).toBe("ask");
++  expect(button("View decision").disabled).toBe(true);
++  expect(target.querySelector('[role="alert"]')?.textContent).toContain("Refresh");
++});
++
++it.each([
++  ["a refresh", () => button("Refresh").click()],
++  ["another worker was selected", () => {
++    const select = target.querySelector("select")!;
++    select.value = "p2";
++    select.dispatchEvent(new Event("change", { bubbles: true }));
++  }],
++  ["the project changed", () => project.set({ id: "q", name: "New" } as Project)],
++])("ignores a reply that arrives after %s", async (_, act) => {
++  decisions = [request, newer];
++  await start();
++  let release!: (value: unknown) => void;
++  open = () => new Promise(done => release = done);
++  button("View decision").click();
++  open = async () => decisions;
++  act();
++  await settle();
++  release(decisions);
++  await settle();
++  expect(app.view.kind).toBe("ask");
++});
++
+ // The first page has 100 messages. "Load earlier evidence" brings in the rows before them.
+ const paged = (earlier: unknown[], recent: unknown[]) => {
+   page = async id => {
+diff --git a/src/views/reviewEvidence.ts b/src/views/reviewEvidence.ts
+index 9e61d6c2dfd9ac04baaa14fa7435806bce778455..b8c6b64559575f01e9e2532c8d999dad8c1e8586 100644
+--- a/src/views/reviewEvidence.ts
++++ b/src/views/reviewEvidence.ts
+@@ -32,8 +32,8 @@ export async function readQueue(projectId: string) {
+     return task?.latest_review || t.visual ? 2 : 3;
+   }
+   workers.sort((a, b) => priority(a) - priority(b) || b.number - a.number);
+-  // Who can give an independent verdict (`eligible_reviewer`): a worker or the project's second seat.
+-  const reviewers = new Set(threads.filter(t => t.project_id === projectId && t.kind !== "coordinator").map(t => t.id));
++  // Who can give an independent verdict (`eligible_reviewer`): a read-only worker or the project's second seat.
++  const reviewers = new Set(threads.filter(t => t.project_id === projectId && t.kind !== "coordinator" && (t.profile ?? "read_only") === "read_only").map(t => t.id));
+   return { workers, reviewers, tasks, requests, projectId,
+     holds: holds?.holds.filter(h => h.hold.project === projectId), moreHolds: holds?.next != null };
+ }
+@@ -44,6 +44,16 @@ function sha(value: unknown) {
+   return typeof value === "string" && /^(?!0{40}$)[a-f0-9]{40}$/.test(value) ? value : null;
+ }
+ 
++const timeValid = (at: number) => Number.isSafeInteger(at) && at > 0 && at <= Date.now() + 5000;
++
++// Council accepts an answer to a worker's latest request only (`resolve_signoff`), whatever that one is about.
++// Null when the times don't single one out.
++function newestRequest(requests: Decision[]) {
++  const newest = Math.max(...requests.map(d => d.ts));
++  const top = requests.filter(d => d.ts === newest);
++  return top.length === 1 && requests.every(d => timeValid(d.ts)) ? top[0] : null;
++}
++
+ // Match scripts/proof.py's pasted Markdown only as a worker claim. Never
+ // infer a verdict from prose, test counts, or the opaque timeline revision.
+ function authorReport(item: Item) {
+@@ -71,6 +81,8 @@ export async function readEvidence(queue: Queue, worker: Thread, limit: number)
+   }
+   const items = view.items.filter(i => i.thread_id === worker.id);
+   const requests = queue.requests.filter(d => d.signoff_for === worker.id);
++  // As `eligible_reviewer`: read-only, and not assigned to another worker.
++  const eligible = (id: string) => queue.reviewers.has(id) && (queue.tasks.get(id)?.review_of ?? worker.id) === worker.id;
+   const records = items.flatMap((item, index) => {
+     const proof = authorReport(item);
+     if (!proof && item.kind !== "review" && item.kind !== "signoff") return [];
+@@ -84,13 +96,14 @@ export async function readEvidence(queue: Queue, worker: Thread, limit: number)
+     const account = data?.by_account;
+     const identity = reviewer && (typeof account === "string" && account ? "account:" + account : "thread:" + reviewer);
+     // A pass needs a reviewer that is still known. Without one it is shown, but never counts.
+-    const unidentified = item.kind === "review" && (!reviewer || (data?.passed === true && !queue.reviewers.has(reviewer)));
+-    return [{ item, index, proof, commit, reviewer, identity, unidentified, invalid: !!invalid, at: item.created_at }];
++    const unidentified = item.kind === "review" && (!reviewer || (data?.passed === true && !eligible(reviewer)));
++    const verdict = invalid || item.kind !== "review" ? null : item.status === "failed" && data?.passed === false ? "failed"
++      : item.status === "passed" && data?.passed === true ? "passed" : null;
++    return [{ item, index, proof, commit, reviewer, identity, unidentified, verdict, invalid: !!invalid, at: item.created_at }];
+   });
+   // A recorded revision is a scope for reading, never a claim about live HEAD.
+   const reviews = records.filter(r => r.item.kind === "review");
+   const last = reviews.at(-1);
+-  const timeValid = (at: number) => Number.isSafeInteger(at) && at > 0 && at <= Date.now() + 5000;
+   const recent = [...records.filter(r => !r.proof),
+     ...requests.filter(d => !d.concept_only).map(d => ({ commit: sha(d.signoff_sha), at: d.ts }))]
+     .filter(r => r.commit && timeValid(r.at)).reverse().sort((a, b) => b.at - a.at);
+@@ -112,20 +125,20 @@ export async function readEvidence(queue: Queue, worker: Thread, limit: number)
+   const askedAfter = (r: { index: number }) => items.slice(r.index + 1).some(i => i.kind === "user" && i.status !== "failed");
+   const askedSince = own.length > 0 && askedAfter(own[0]);
+ 
+-  // As `critical_verdicts`: each account's latest verdict counts, from whichever thread, so nobody erases
+-  // somebody else's failure. The identity is used up before the verdict is checked, so an invalidated one
+-  // never brings back that reviewer's previous pass. A thread that switched accounts gives one pass at most.
++  // As `critical_verdicts`: each account's latest verdict counts, from whichever thread. For a pass the identity
++  // is used up before the verdict is checked, so an invalidated one never brings back that reviewer's previous
++  // pass. A thread that switched accounts gives one pass at most.
+   const newestBy = (key: "identity" | "reviewer") => (r: typeof own[number]) => !r[key] || own.find(o => o[key] === r[key]) === r;
+-  const latest = own.filter(newestBy("identity"));
+-  const failures = latest.filter(r => r.reviewer && !r.invalid && r.item.status === "failed" && r.item.data?.passed === false);
+-  const passes = latest.filter(newestBy("reviewer")).filter(r => !r.unidentified && !r.invalid && r.item.status === "passed" && r.item.data?.passed === true);
+-  // A failure that can't be attributed, was invalidated or isn't loaded doesn't count as one, but no pass outweighs it.
++  const passes = own.filter(newestBy("identity")).filter(newestBy("reviewer")).filter(r => !r.unidentified && r.verdict === "passed");
+   const failedVerdict = (i: Item) => i.data?.passed !== true || i.status === "failed";
++  // A failure stands until the same reviewer, still eligible, gives a later valid verdict on this commit.
++  // One that names no commit may be about this one.
++  const standing = [...own, ...reviews.filter(r => !r.commit && r.item.data?.invalidated !== true)].filter(r => failedVerdict(r.item) &&
++    !own.some(o => o.verdict && eligible(o.reviewer ?? "") && o.identity === r.identity && o.index > r.index));
++  const failures = standing.filter(r => r.commit && r.reviewer && r.verdict === "failed");
++  // A failure that can't be attributed, was invalidated or isn't loaded doesn't count as one, but no pass outweighs it.
+   const loadedFailures = reviews.filter(r => r.item.data?.invalidated !== true && failedVerdict(r.item)).length;
+-  // Nor does it outweigh a failure without a commit, unless that reviewer has given a verdict here since.
+-  const unresolved = latest.some(r => !failures.includes(r) && failedVerdict(r.item)) ||
+-    reviews.some(r => !r.commit && r.item.data?.invalidated !== true && failedVerdict(r.item) &&
+-      !own.some(o => o.identity && o.identity === r.identity && o.index > r.index)) ||
++  const unresolved = standing.length > failures.length ||
+     (view.has_older && (!task || task.reviews_failed > loadedFailures));
+   const passed = !failures.length && !unresolved && last?.commit === commit && passes.some(r => !askedAfter(r));
+   const proof = matching.find(r => r.proof)?.proof;
+@@ -133,8 +146,11 @@ export async function readEvidence(queue: Queue, worker: Thread, limit: number)
+   const shown = new Set([...failures, ...passes]);
+   const history = records.filter(r => !shown.has(r) && r.item !== signoff && (!proof || r.proof !== proof));
+   const pending = requests.filter(d => commit && !d.concept_only && d.signoff_sha === commit && timeValid(d.ts));
+-  const other = requests.filter(d => !pending.includes(d));
+-  const decision = pending.length === 1 && requests.length === 1 && pending[0].images.length > 0 ? pending[0] : null;
++  const newestOpen = newestRequest(requests);
++  // Only the latest request can be answered, so a recorded answer ends every request made before it.
++  const answered = items.some(i => i.kind === "signoff" && !(newestOpen && i.created_at < newestOpen.ts));
++  const decision = newestOpen && pending.includes(newestOpen) && newestOpen.images.length > 0 && !answered ? newestOpen : null;
++  const other = requests.filter(d => decision ? d !== decision : !pending.includes(d));
+   const image = decision?.images[0] ? await api.visualGet(decision.images[0]).catch(() => null) : null;
+   const preview = image && image.project_id === queue.projectId && image.thread_id === worker.id && image.id === decision?.images[0] &&
+     image.mime.startsWith("image/") ? image : null;
+@@ -149,8 +165,8 @@ export async function stillOpen(d: Decision, worker: Thread, limit: number, revi
+       view.thread.id !== worker.id || view.thread.generation !== worker.generation || view.thread.branch !== worker.branch) return false;
+   const open = requests.filter(row => row.project_id === d.project_id &&
+     row.signoff_for === d.signoff_for && row.answer === null);
+-  const [fresh] = open;
+-  return open.length === 1 && fresh.id === d.id && fresh.thread_id === d.thread_id &&
++  const fresh = newestRequest(open);
++  return !!fresh && fresh.id === d.id && fresh.ts === d.ts && fresh.thread_id === d.thread_id &&
+     !fresh.concept_only && fresh.signoff_sha === d.signoff_sha && fresh.question === d.question &&
+     JSON.stringify(fresh.images) === JSON.stringify(d.images);
+ }
