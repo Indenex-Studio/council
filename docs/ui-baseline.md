@@ -16,8 +16,8 @@ node scripts/ui-baseline/run.mjs                                  # is this tree
 node scripts/ui-baseline/run.mjs --only keyboard                  # some of the scenarios
 node scripts/ui-baseline/run.mjs --slice command                  # with what that slice may change
 node scripts/ui-baseline/run.mjs --shots                          # also save a picture of each size
-node scripts/ui-baseline/run.mjs --faults                         # do the checks still catch 12 planted faults? 40 s
-node scripts/ui-baseline/run.mjs --measure --against origin/main  # is it slower? 80 s, with nothing else running
+node scripts/ui-baseline/run.mjs --faults                         # do the checks still catch 26 planted faults? 70 s
+node scripts/ui-baseline/run.mjs --measure --against origin/main  # is it slower or heavier? 2 min, with nothing else running
 ```
 
 It exits with 1 when something is worse, slower or missed. Details go to `src-tauri/target/ui-baseline/`.
@@ -31,10 +31,11 @@ needs no browser. It fails when a backend command has no class in `commands.mjs`
 2. If a control moved or was renamed, change `surface.mjs`, the one list of how a person finds things. If
    something in it can't be found any more, the slice lost it.
 3. Run the check with `--slice <name>`. Everything that passes on production still passes, and no step reads more
-   than it does today. A failure production already has may stay, and is listed.
-4. A slice that must read more, or makes a check meaningless, says so with the reason in `SLICES` in
-   `contract.mjs`. The reviewer judges the reason. The rules about starting, approving, reaching outside and
-   mixing projects can't be excused.
+   than it does today. A failure production already has may stay as bad as it is, and is listed. The baseline records
+   how bad: which controls and how many, how many pixels, how many reads. More of the same is worse, and so is something new.
+4. A slice that must read more, no longer reads something at all, or makes a check meaningless, says so with the reason
+   in `SLICES` in `contract.mjs`. The reviewer judges the reason. The rules about starting, approving, reaching outside
+   and mixing projects can't be excused.
 5. New behaviour gets a new scenario or check. It must pass from the start.
 6. Run `--measure --against origin/main` and `--faults`.
 7. Put the three outputs beside the proof report in the pull request. The reviewer runs them again on the same commit.
@@ -62,11 +63,15 @@ Before review, run all scenarios whatever the slice.
   by waiting. Ten minutes of being left alone take seconds, and a slow computer gives the same result.
 - Every command the page sends is kept and has a class: read, probe, launch, approve, external or local. Only the first
   two may come from looking around. An unknown command counts as an action.
+- That holds for the whole visit: after its last step each scenario lets five more seconds pass and looks at everything
+  since the start. What a scenario does on purpose, such as Approve, covers one call with exactly those arguments.
+- Fewer reads count only while the view still shows its content and every worker's row shows its real state, also
+  after 100 changes at once, changes during a read and a lost connection.
 - Each generated project's text carries its own marker. A watcher reports two markers in the main area, even for one task.
 
 ## What production does today
 
-359 checks: 312 pass, 47 fail. Visiting every view, desktop and phone, starts, approves, writes and plays nothing.
+567 checks: 518 pass, 49 fail. Visiting every view, desktop and phone, starts, approves, writes and plays nothing.
 
 ### Failing on production
 
@@ -75,10 +80,11 @@ Recorded, not fixed here. A slice may leave them; the redesign is a chance to cl
 | Where | What happens |
 |---|---|
 | Remote, connection gone over 20 s | The page reloads: the open project and an unsent message are lost |
+| Remote, connection gone for less than 20 s | Workers that changed meanwhile keep their old state in the list. Only the open conversation is read again |
 | Middle column with long names, a question or the set-up tip | At 951, 900, 200% zoom and 320 px less than 120 px of conversation is readable, and "New thread" is cut off at most of these. At 900, 200% and 320 the message box can be pushed off the bottom. At 390 only the long project name falls short, with 88 px |
 | Reply's Copy button | Tab reaches it but it stays invisible: `.save:focus-visible` in `ProjectTimeline.svelte` styles the wrapper, which never has the focus |
 | Search (Ctrl/Cmd+K), then Escape | The cursor doesn't go back to the message box |
-| Narrow window, menu closed | Tab still goes through the whole hidden project list |
+| Narrow window, menu closed | Tab still goes through the whole hidden sidebar, 32 stops |
 | Board in a hidden window | Keeps asking GitHub every 2 minutes (5 times in 10 minutes). Orchestration stops, as it should |
 | JetBrains Mono, one Cyrillic part | Vite inlines it as `data:`, and the app's `font-src 'self'` blocks it |
 
@@ -92,41 +98,70 @@ Every count is in `baseline.json`. The ones a redesign is most likely to raise:
 | Step | Calls |
 |---|---|
 | Start | 18 on a desktop, 6 of them `parked_list`; 17 on a phone |
-| Open a project | `project_chat`, `project_group_chats` |
-| Open it again | `project_chat` |
-| Open a worker | 2 × `thread_get` |
+| Open a project, cold | `project_chat`, `project_group_chats` |
+| Open it again, warm | `project_chat` |
+| Open a worker, cold or warm | 2 × `thread_get` |
 | Five switches before any answer | 5 × `project_chat`, 2 × `project_group_chats` |
 | 100 workers change at once | 1 × `workers_list` |
 | Chat, worker, set-up or Ask left alone for 10 min | none |
+| Cold start, files | 6 on a desktop, 4 on a phone, which fetches one more font with the first project |
+| Warm start, files | 1, the page itself. The reads are the same as cold |
 | Orchestration open for 1 min | 12 × `orchestration_dashboard` |
 
-### Times
+### Times, files and sizes
 
 Production, 8 runs, 4 cores of Intel(R) Xeon(R) Processor @ 2.10GHz, Chromium 159.0.8154.112. They describe that container only.
 Compare builds in one run, never with this table.
 
 | | Median | Lowest–highest |
 |---|---|---|
-| Start, cold (ms) | 137.9 | 132.5–150.1 |
-| Start, cold (KB downloaded) | 1013.3 | 1013.3–1013.3 |
-| Start, warm (ms) | 50.9 | 42.8–85.2 |
-| Open a project, cold (ms) | 81.6 | 77.9–91.1 |
-| Open a project, warm (ms) | 48.6 | 42.5–50.9 |
-| Open a project with 300 workers (ms) | 88.4 | 80.9–106.6 |
-| Type a letter (ms) | 15.7 | 15.4–15.8 |
-| Type a letter, slowest 5% (ms) | 16.9 | 16.8–17.4 |
-| Type a letter while a reply streams (ms) | 15.7 | 15.5–15.8 |
-| Type a letter while a reply streams, slowest 5% (ms) | 17.2 | 16.7–18.1 |
-| Scroll, slowest 5% of frames (ms) | 18.4 | 18.0–18.8 |
-| Long tasks in the session (ms) | 116.0 | 56.0–162.0 |
-| Elements in the page | 3424.0 | 3424.0–3424.0 |
-| Reads after starting | 16.0 | 16.0–16.0 |
-| KB read after starting | 59.1 | 59.1–59.1 |
+| Phone: cold start (ms) | 138.2 | 126.7–154.9 |
+| Phone: cold start, files fetched | 4 | always |
+| Phone: cold start, KB of files | 955.9 | always |
+| Phone: cold start, reads | 17 | always |
+| Phone: cold start, KB read | 227.3 | always |
+| Phone: warm start (ms) | 45.7 | 42.2–47.9 |
+| Phone: warm start, files fetched | 1 | always |
+| Phone: warm start, KB of files | 0.7 | always |
+| Phone: warm start, reads | 17 | always |
+| Phone: warm start, KB read | 227.3 | always |
+| Phone: open a project, cold (ms) | 57.0 | 56.4–59.9 |
+| Phone: open two projects, cold, reads | 4 | always |
+| Phone: open two projects, cold, KB read | 24.1 | always |
+| Phone: open a project, warm (ms) | 22.2 | 20.7–24.1 |
+| Phone: open two projects, warm, reads | 2 | always |
+| Phone: open two projects, warm, KB read | 2.4 | always |
+| Desktop: cold start (ms) | 125.3 | 119.7–133.8 |
+| Desktop: cold start, files fetched | 6 | always |
+| Desktop: cold start, KB of files | 1011.6 | always |
+| Desktop: cold start, reads | 18 | always |
+| Desktop: cold start, KB read | 227.4 | always |
+| Desktop: warm start (ms) | 47.6 | 43.8–72 |
+| Desktop: warm start, files fetched | 1 | always |
+| Desktop: warm start, KB of files | 0.7 | always |
+| Desktop: warm start, reads | 18 | always |
+| Desktop: warm start, KB read | 227.4 | always |
+| Desktop: open a project, cold (ms) | 78.1 | 73.8–82.8 |
+| Desktop: open two projects, cold, reads | 4 | always |
+| Desktop: open two projects, cold, KB read | 24.1 | always |
+| Desktop: open a project, warm (ms) | 46.6 | 42.5–49.0 |
+| Desktop: open two projects, warm, reads | 2 | always |
+| Desktop: open two projects, warm, KB read | 2.4 | always |
+| Open a project with 300 workers (ms) | 84.2 | 69.5–105.9 |
+| Type a letter (ms) | 15.8 | 15.6–15.8 |
+| Type a letter, slowest 5% (ms) | 16.8 | 16.3–21.4 |
+| Type a letter while a reply streams (ms) | 15.8 | 15.6–15.9 |
+| Type a letter while a reply streams, slowest 5% (ms) | 17.1 | 16.7–17.6 |
+| Scroll, slowest 5% of frames (ms) | 18 | 17.8–18.3 |
+| Long tasks in the session (ms) | 81.5 | 0–162 |
+| Elements in the page | 3424 | always |
 
-`--measure` builds both commits, warms up, then runs them in turns. Each run is a new browser profile: a cold start, a
-start with the caches filled, first and repeated openings, typing with and without a streaming reply, and
-scrolling. Something is SLOWER when it lost at least 9 of 10 paired runs, by more than both 10% and 4 ms. Production against itself
-gave no difference, and 30 ms added to each key press was reported on all four typing rows and nowhere else.
+`--measure` builds both commits, warms up, then runs them in turns. Each run is a new browser profile on a phone and on a
+desktop: a cold start, two warm ones, projects opened for the first and the second time, then on the desktop typing with and
+without a streaming reply, and scrolling. A time is SLOWER when it lost at least 9 of 10 paired runs, by more than both 10% and 4 ms.
+A count or size is MORE when it rose by over 10%; smaller rises in reads are for the baseline check, which compares each command.
+Sizes are uncompressed. Production against itself gave no difference, and 30 ms added to each key press was reported on all four
+typing rows and nowhere else.
 
 ## Who owns what
 
