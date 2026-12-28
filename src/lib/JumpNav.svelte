@@ -1,7 +1,8 @@
 <script module lang="ts">
+  import type { ReadingPosition } from "./follow";
   import { onForget } from "./historyCache";
   // Only remember reading positions, never pin a returning reader to yesterday's bottom.
-  const positions = new Map<string, { id: string; offset: number }>();
+  const positions = new Map<string, ReadingPosition>();
   onForget(removal => {
     if (removal) positions.delete(removal.kind + ":" + removal.id);
     else positions.clear();

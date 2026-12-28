@@ -1,6 +1,9 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { app } from "./lib/state.svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { app, applyCurrentAppearance } from "./lib/state.svelte";
+  import type { View } from "./lib/state.svelte";
+  import WorkspaceHeader from "./lib/WorkspaceHeader.svelte";
+  import ProjectLinks from "./lib/ProjectLinks.svelte";
   import Sidebar from "./lib/Sidebar.svelte";
   import RightPane from "./lib/RightPane.svelte";
   import QuickSwitcher from "./lib/QuickSwitcher.svelte";
@@ -31,7 +34,10 @@
   import { layout, startRemote } from "./lib/remote.svelte";
   import { installShortcut } from "./lib/voice.svelte";
   import LiveCaption from "./lib/LiveCaption.svelte";
+  import { closeTopLayer, modalOpen, openLayer } from "./lib/layers";
   import SyncBanner from "./lib/SyncBanner.svelte";
+
+  $effect(applyCurrentAppearance);
 
   const byId = $derived(new Map(projects.list.map(p => [p.id, p])));
   const currentProject = $derived(app.view.kind === "project" ? byId.get(app.view.id) : undefined);
@@ -40,16 +46,100 @@
   const popoutId = location.hash.match(/^#\/popout\/artifact\/([0-9a-f-]{36})$/)?.[1] ?? null;
   let selftest = $state<string | null>(null);
 
-  // On a phone: the menu closes when you pick something, and the side pane starts closed.
+  // Focus is a layout of a specific mounted conversation, never a route.
+  let header = $state<WorkspaceHeader>();
+  let focusView = $state.raw<View | null>(null);
+  const focused = $derived(focusView === app.view);
+  let previous: HTMLElement | null = null;
+  let lastProject = $state<string>();
+  let lastChat: View = { kind: "ask" };
+  const projectId = $derived(app.view.kind === "project" ? app.view.id :
+    app.view.kind === "thread" ? app.view.projectId : lastProject);
+
   $effect(() => {
-    void app.view;
+    const v = app.view;
     layout.navOpen = false;
+    if (untrack(() => layout.narrow && app.rightTab === "workers")) app.rightOpen = false;
+    if (v !== untrack(() => focusView)) {
+      previous = null;
+      focusView = null;
+    }
+    if (v.kind === "project" || v.kind === "thread") {
+      lastProject = v.kind === "project" ? v.id : v.projectId;
+      if (v.kind === "thread" || v.section === "chat" || v.section === "group") lastChat = v;
+    } else if (v.kind === "ask") {
+      lastChat = v;
+      lastProject = undefined;
+    }
+  });
+
+  function conversation(): View {
+    const id = projectId;
+    const saved = lastChat;
+    if (!id || !byId.has(id)) return { kind: "ask" };
+    if (saved.kind === "thread" && saved.projectId === id &&
+        projects.threads[id]?.some(t => t.id === saved.id)) return lastChat;
+    if (saved.kind === "project" && saved.id === id && saved.chat &&
+        projects.groupChats[id]?.some(c => c.id === saved.chat)) return lastChat;
+    return { kind: "project", id, section: "chat" };
+  }
+
+  function changeFocus(on: boolean) {
+    if (on === focused) return;
+    if (on) {
+      previous = document.activeElement as HTMLElement;
+      focusView = app.view;
+      layout.navOpen = false;
+    } else {
+      focusView = null;
+      const target = previous;
+      void tick().then(() => {
+        if (target?.isConnected && target !== document.body) target.focus({ preventScroll: true });
+        else header?.focusTab();
+      });
+    }
+  }
+
+  // An explicit preview request must remain visible even if Focus hid the pane.
+  $effect(() => {
+    void artifacts.showRequests;
+    focusView = null;
+  });
+
+  let desktopRight = true;
+  $effect(() => {
+    if (layout.narrow) {
+      desktopRight = untrack(() => app.rightOpen);
+      app.rightOpen = false;
+      return () => {
+        layout.navOpen = false;
+        app.rightOpen = desktopRight;
+      };
+    }
+  });
+
+  $effect.pre(() => {
+    if (!app.switcherOpen) return;
+    const opener = document.activeElement as HTMLElement;
+    const closed = openLayer({ close: () => (app.switcherOpen = false) });
+    return () => {
+      closed();
+      void tick().then(() => {
+        if (opener?.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
+        else header?.focusTab();
+      });
+    };
+  });
+
+  $effect.pre(() => {
+    const open = app.rightOpen;
+    if (!open && document.activeElement?.closest(".pane")) header?.restoreRail("right");
   });
 
   onMount(() => {
     startRemote();
     installShortcut();
-    if (layout.narrow) app.rightOpen = false;
+
     if (popoutId) {
       void app.load();
       return;
@@ -61,9 +151,17 @@
   });
 
   function onKey(e: KeyboardEvent) {
+    if (popoutId || (isRemote && remoteState.unpaired) || e.defaultPrevented || closeTopLayer(e)) return;
+    if (e.key === "Escape" && !e.isComposing && !document.querySelector('dialog[open], [role="dialog"], details.sidebar[open]')) {
+      if (focused) changeFocus(false);
+      else if (layout.navOpen) {
+        layout.navOpen = false;
+        header?.restoreRail("left");
+      } else if (layout.narrow && app.rightOpen) app.rightOpen = false;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      app.switcherOpen = !app.switcherOpen;
+      app.switcherOpen = !app.switcherOpen && !modalOpen();
     }
   }
 </script>
@@ -80,59 +178,57 @@
   </div>
 {:else}
 {#if selftest}<SandboxSelfTest control={selftest === "sandbox-control"} />{/if}
-<div class="shell" class:no-right={!app.rightOpen} class:narrow={layout.narrow} class:nav-open={layout.navOpen}>
-  {#if layout.narrow}
-    <header class="topbar">
-      <button class="ghost menu" onclick={() => (layout.navOpen = !layout.navOpen)} aria-label="Menu" aria-expanded={layout.navOpen}>☰</button>
-      <strong class="grow">Council</strong>
-      {#if remoteState.offline}<span class="small offline">Offline</span>{/if}
-      <button class="ghost" onclick={() => (app.rightOpen = !app.rightOpen)} aria-label="Side pane">◧</button>
-    </header>
-    {#if layout.navOpen}<button class="scrim" aria-label="Close menu" onclick={() => (layout.navOpen = false)}></button>{/if}
+<div class="shell" class:focused class:narrow={layout.narrow} class:nav-open={layout.navOpen} inert={app.switcherOpen}>
+  <WorkspaceHeader bind:this={header} {projectId} {focused} {changeFocus} {conversation} />
+  {#if layout.narrow && layout.navOpen}
+    <button class="scrim" aria-label="Close threads" onclick={() => { layout.navOpen = false; header?.restoreRail("left"); }}></button>
   {/if}
   <Sidebar />
-  <main class="centre">
-    <UpdateBanner />
-    <SyncBanner />
-    {#if app.error}
-      <div class="error-box small banner">{app.error} <button class="ghost" onclick={() => (app.error = null)}>Dismiss</button></div>
-    {/if}
-    {#if !app.rightOpen && !layout.narrow}
-      <button class="ghost show-right" onclick={() => (app.rightOpen = true)} title="Show side pane">◧</button>
-    {/if}
-    {#if app.view.kind === "ask"}
-      <Ask />
-    {:else if app.view.kind === "settings"}
-      <Settings />
-    {:else if app.view.kind === "setup"}
-      <CheckSetup />
-    {:else if app.view.kind === "artifacts"}
-      <Artifacts />
-    {:else if app.view.kind === "index"}
-      {#key app.view.q}<IndexView q={app.view.q ?? ""} />{/key}
-    {:else if app.view.kind === "project_new"}
-      <ProjectForm />
-    {:else if app.view.kind === "thread"}
-      {#key app.view.id}
-        <ThreadView id={app.view.id} />
-      {/key}
-    {:else if app.view.kind === "project" && currentProject}
-      {#key currentProject.id + app.view.section}
-        {#if app.view.section === "settings"}<ProjectForm project={currentProject} />
-        {:else if app.view.section === "new_thread"}<NewThread project={currentProject} issue={app.view.issue ?? null} />
-        {:else if app.view.section === "board"}<BoardView project={currentProject} />
-        {:else if app.view.section === "orchestration"}<OrchestrationView project={currentProject} />
-        {:else if app.view.section === "group" && app.view.chat}<ProjectGroup chatId={app.view.chat} />
-        {:else if app.view.section === "visuals"}<Visuals project={currentProject} />
-        {:else if app.view.section === "knowledge"}<Knowledge project={currentProject} />
-        {:else if app.view.section === "parking"}<ParkingLot project={currentProject} />
-        {:else if app.view.section === "files"}<Files project={currentProject} />
-        {:else if app.view.section === "artifacts"}<Artifacts projectId={currentProject.id} />
-        {:else}<ProjectChat project={currentProject} />{/if}
-      {/key}
-    {/if}
+  <main class="centre" inert={layout.narrow && (layout.navOpen || (app.rightOpen && !focused))}>
+    <div class="banners">
+      <UpdateBanner />
+      <SyncBanner />
+      {#if app.error}
+        <div class="error-box small banner">{app.error} <button class="ghost" onclick={() => (app.error = null)}>Dismiss</button></div>
+      {/if}
+    </div>
+    <div class="content">
+      {#if app.view.kind === "ask"}
+        <Ask />
+      {:else if app.view.kind === "settings"}
+        <Settings />
+      {:else if app.view.kind === "setup"}
+        <CheckSetup />
+      {:else if app.view.kind === "artifacts"}
+        <Artifacts />
+      {:else if app.view.kind === "index"}
+        {#key app.view.q}<IndexView q={app.view.q ?? ""} />{/key}
+      {:else if app.view.kind === "project_new"}
+        <ProjectForm />
+      {:else if app.view.kind === "thread"}
+        {#key app.view.id}
+          <ThreadView id={app.view.id} />
+        {/key}
+      {:else if app.view.kind === "project" && currentProject}
+        {#key currentProject.id + app.view.section}
+          {#if app.view.section === "settings"}<ProjectForm project={currentProject} />
+          {:else if app.view.section === "new_thread"}<NewThread project={currentProject} issue={app.view.issue ?? null} />
+          {:else if app.view.section === "board"}<BoardView project={currentProject} />
+          {:else if app.view.section === "orchestration"}<OrchestrationView project={currentProject} />
+          {:else if app.view.section === "group" && app.view.chat}<ProjectGroup chatId={app.view.chat} />
+          {:else if app.view.section === "visuals"}<Visuals project={currentProject} />
+          {:else if app.view.section === "knowledge"}<Knowledge project={currentProject} />
+          {:else if app.view.section === "parking"}<ParkingLot project={currentProject} />
+          {:else if app.view.section === "files"}<Files project={currentProject} />
+          {:else if app.view.section === "artifacts"}<Artifacts projectId={currentProject.id} />
+          {:else if app.view.section === "map" || app.view.section === "timeline" || app.view.section === "inbox" || app.view.section === "review"}
+            <ProjectLinks project={currentProject} section={app.view.section} />
+          {:else}<ProjectChat project={currentProject} />{/if}
+        {/key}
+      {/if}
+    </div>
   </main>
-  {#if app.rightOpen}
+  {#if app.rightOpen && !focused}
     <RightPane />
   {/if}
 </div>
@@ -147,24 +243,31 @@
   .popout { height: 100%; padding: 12px 16px; }
   /* 100% of the window (not 100vh: after a maximize WebKitGTK on Wayland can report a stale vh,
      which pushed the bottom of the window under the taskbar). */
-  /* One row exactly the window's height: an auto row grows to the tallest column (a long workers list),
-     pushing the composer below the window. */
-  .shell { display: grid; grid-template-columns: 240px minmax(0, 1fr) auto; grid-template-rows: minmax(0, 1fr); height: 100%; width: 100%; overflow: hidden; }
+  /* The rails may be longer than the window. Keep the composer in the content row. */
+  .shell { display: grid; grid-template-columns: 240px minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr); height: 100%; width: 100%; overflow: hidden; }
   .shell > :global(*) { min-height: 0; }
-  .centre { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+  .shell.focused { grid-template-columns: minmax(0, 1fr); }
+  .shell.focused > :global(.sidebar) { display: none; }
+  .centre { display: flex; flex-direction: column; position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+  .content { flex: 1; min-height: 0; overflow: hidden; container-type: inline-size; }
+  /* Main’s legacy chat needs room for its controls. T618 sizes its own named region. */
+  .content :global(.chat:has(> .scroll:not([role]))) { max-width: 818px; margin-inline: auto; }
+  @container (max-width: 620px) {
+    .content :global(.chat:has(> .scroll:not([role]))) { padding: 8px 12px; overflow-y: auto; }
+    .content :global(.chat:has(> .scroll:not([role])) > header.row:has(.head)) { flex-wrap: wrap; padding-right: 0; }
+    .content :global(.chat:has(> .scroll:not([role])) > header.row .head) { flex-basis: 100%; overflow-wrap: anywhere; }
+    .content :global(.chat > .scroll:not([role])) { min-height: 100px; }
+  }
+  .banners { max-height: 35%; overflow: auto; }
   .banner { margin: 8px 12px 0; }
-  .show-right { position: absolute; right: 8px; top: 8px; z-index: 3; }
   .unpaired { max-width: 30rem; margin: 15vh auto; padding: 0 16px; line-height: 1.5; }
 
   /* Phone: one column; the sidebar slides in from the left, the side pane covers the screen. */
   .shell.narrow { display: flex; flex-direction: column; height: 100dvh; }
   .shell.narrow .centre { flex: 1; min-height: 0; }
-  .topbar { display: flex; align-items: center; gap: 8px; padding: 6px 8px; padding-top: max(6px, env(safe-area-inset-top)); border-bottom: 1px solid var(--border); background: var(--sidebar); flex: none; }
-  .menu { font-size: 20px; padding: 2px 10px; }
-  .offline { color: var(--warn, #d9a33a); }
   .scrim { position: fixed; inset: 0; background: rgb(0 0 0 / 0.45); border: 0; border-radius: 0; z-index: 20; padding: 0; }
-  .shell.narrow :global(.sidebar) { position: fixed; top: 0; bottom: 0; left: 0; width: min(300px, 85vw); z-index: 21; transform: translateX(-100%); transition: transform 0.18s ease; padding-top: max(12px, env(safe-area-inset-top)); }
-  .shell.narrow.nav-open :global(.sidebar) { transform: none; }
-  .shell.narrow :global(.pane) { position: fixed; inset: 0; width: 100vw !important; z-index: 15; padding-top: env(safe-area-inset-top); }
+  .shell.narrow > :global(.sidebar) { position: fixed; top: 0; bottom: 0; left: 0; width: min(300px, 85vw); z-index: 21; visibility: hidden; transform: translateX(-100%); transition: transform 0.18s ease; padding-top: max(12px, env(safe-area-inset-top)); }
+  .shell.narrow.nav-open > :global(.sidebar) { visibility: visible; transform: none; }
+  .shell.narrow :global(.pane) { position: fixed; inset: 0; max-width: none; width: 100vw !important; z-index: 15; padding-top: env(safe-area-inset-top); }
   .shell.narrow :global(.pane .handle) { display: none; }
 </style>

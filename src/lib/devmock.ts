@@ -128,7 +128,7 @@ let settings: Settings = {
   command_allowlist: ["cargo build", "cargo test", "npm test", "git status", "git diff", "git add", "git commit"],
   theme: "system", theme_light: "paper", theme_dark: "navy", github_enabled: false, notifications: true,
   claude_branch_pattern: "claude/{ticket}-{slug}", codex_branch_pattern: "codex/{ticket}-{slug}",
-  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: false, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, autonomous_handoffs: true, cloud_first: true, cloud_overflow: false, cloud_overflow_limit: 2, cloud_task_limit: 12, settings_version: 2, adaptive_routing: true, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, chunked_replies: true, coordinator_delegates: true, web_research: true, auto_approve: "reads", devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", visual_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
+  claude_model: "", codex_model: "", user_name: "You", mcp_servers: [], gh_path: "", github_confirm_writes: false, auto_update: true, allowed_sites: ["docs.godotengine.org"], remote_enabled: false, remote_port: 47613, remote_public_host: "", coordinator_rules: "", worker_rules: "", reviewer_rules: "", visual_rules: "", heartbeat_minutes: 5, stall_minutes: 20, resume_after_restart: false, autonomous_handoffs: true, cloud_first: true, cloud_overflow: false, cloud_overflow_limit: 2, cloud_task_limit: 12, settings_version: 2, adaptive_routing: true, parking_auto: true, index_auto: true, font: "inter", text_size: 15, ui_zoom: 100, ui_preferences: {}, chunked_replies: true, coordinator_delegates: true, web_research: true, auto_approve: "reads", devices: [{ name: "laptop", host: "laptop", council: "", repos: { p1: "~/Hearthwood" } }], default_device: "", visual_device: "", runner_units: ["actions.runner.*", "hearthwood-d*"],
 };
 let accounts: Account[] = [
   { id: "a1", kind: "claude", name: "Claude", folder: null },
@@ -162,6 +162,32 @@ const indexMock: IndexTopic[] = [
   { id: "ix4", project_id: "p1", source_kind: "chat", source_id: "c2", item_id: null, title: "Boss-only legendary drops: good or frustrating?", category: "Gameplay", tags: ["loot"], created_at: Date.now() - 200_000_000, updated_at: 0, source_label: "Hearthwood: loot debate", project_name: "Hearthwood", open_as: "group" },
 ];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+type Values = Record<string, unknown>;
+const APPEARANCE = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "ui_preferences"];
+const KEPT = ["remote_enabled", "remote_port", "remote_public_host", "backup_repo", "backup_hours", "backup_media", "sync", "device_name", "devices", "ui_preferences", "settings_version"];
+const WITHOUT_BASE = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "user_name", "notifications", "chunked_replies"];
+const sorted = (v: unknown) => JSON.stringify(v, (_, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x));
+const sameJson = (a: unknown, b: unknown) => sorted(a) === sorted(b);
+function patchPreferences(args: Values) {
+  const [expected, changes, now] = [args.expected as Values, args.changes as Values, settings as unknown as Values];
+  const keys = Object.keys(changes);
+  const other = [...keys, ...Object.keys(expected)].find((k) => !APPEARANCE.includes(k));
+  if (other) throw `"${other}" isn't an appearance setting`;
+  if (!keys.length || !sameJson(keys.sort(), Object.keys(expected).sort())) throw "An appearance change needs the last known value of exactly the settings it changes";
+  const applied = keys.every((k) => sameJson(expected[k], now[k]));
+  if (applied) settings = { ...settings, ...JSON.parse(JSON.stringify(changes)) };
+  return { applied, settings };
+}
+function saveEdits(args: Values) {
+  const [sent, base, now] = [args.settings as Values, args.base as Values | undefined, settings as unknown as Values];
+  const edits = Object.keys(sent).filter((k) => k in now && !KEPT.includes(k) && !sameJson(sent[k], now[k]) && !(base && k in base && sameJson(sent[k], base[k])));
+  const refused = edits.filter((k) => (base ? !sameJson(base[k], now[k]) : !WITHOUT_BASE.includes(k))).map((k) => k.replaceAll("_", " ")).join(", ");
+  if (refused) throw base ? `Nothing was saved, because these settings were changed elsewhere meanwhile: ${refused}. Discard your changes to see the current settings, then change them again` : `Nothing was saved. This page is from an older Council and may show old values of: ${refused}. Reload it, then change them again`;
+  settings = { ...settings, ...JSON.parse(JSON.stringify(Object.fromEntries(edits.map((k) => [k, sent[k]])))) };
+  if (edits.includes("command_allowlist")) settings.command_allowlist = settings.command_allowlist.map((c) => c.trim());
+  return settings;
+}
 
 export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   await wait(150);
@@ -217,8 +243,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         if (cmd === "orchestration_set") policies.set(key, policy);
         return { policy, models: [], usage: [], agents: [] };
       }
-      case "settings_get": return settings;
-      case "settings_set": settings = args.settings as Settings; return settings;
+      // Copies, as over the real IPC. Both saves follow settings_patch.rs.
+      case "settings_get": return JSON.parse(JSON.stringify(settings));
+      // For tests: settings.toml as another Council or a hand edit left it, with nothing normalized.
+      case "test_settings_file": settings = { ...settings, ...JSON.parse(JSON.stringify(args.changes)) }; return null;
+      case "settings_set": case "preferences_patch": return JSON.parse(JSON.stringify(cmd === "settings_set" ? saveEdits(args) : patchPreferences(args)));
       case "accounts_list": return accounts;
       case "account_add": {
         const a = args.account as { kind: Account["kind"]; name: string; folder: string };

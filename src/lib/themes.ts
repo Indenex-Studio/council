@@ -1,13 +1,14 @@
 // Colour themes. Each theme sets every colour token on :root (see app.css for
 // the token list and the fallback values used before settings load).
-// Council ships two themes: Paper (light) and Deep navy (dark). Settings may
-// still name a theme that was removed; resolveTheme() shows the approved
-// theme of the same brightness instead.
-
+// Paper and Deep navy remain the fallback pair for older installations.
 export type ThemeGroup = "dark" | "light";
 
 /** Every colour token, as CSS custom property names without the leading "--". */
 export interface Tokens {
+  "nav-bar": string;
+  "nav-tab": string;
+  "nav-active": string;
+  "nav-active-text": string;
   bg: string;
   surface: string;
   sidebar: string;
@@ -85,6 +86,8 @@ function make(id: string, name: string, dark: boolean, group: ThemeGroup, core: 
   const base = dark ? DARK_DEFAULTS : LIGHT_DEFAULTS;
   const tokens: Tokens = {
     ...base,
+    "nav-bar": core.sidebar, "nav-tab": core.surface,
+    "nav-active": core.text, "nav-active-text": core.bg,
     hover: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(0, 0, 0, 0.05)",
     selected: alpha(core.accent, dark ? 0.18 : 0.12),
     "kind-note": core.muted,
@@ -95,6 +98,19 @@ function make(id: string, name: string, dark: boolean, group: ThemeGroup, core: 
 
 /** The approved themes. */
 export const THEMES: Theme[] = [
+  make("linen-cream", "Linen Cream", false, "light", {
+    bg: "#fffcf5", surface: "#fff8ee", sidebar: "#ecdfcb", border: "#dbcab8",
+    text: "#382a28", muted: "#68554c", accent: "#64355d", "accent-text": "#fffcf5", "code-bg": "#f4ebdc",
+    "nav-bar": "#e5ceb0", "nav-tab": "#fff5e5", "nav-active": "#50362b", "nav-active-text": "#fffcf5",
+    ok: "#176434", warn: "#815000", bad: "#a72a28", claude: "#923c1c", codex: "#066049",
+    "syn-keyword": "#803271", "syn-title": "#31538b", "syn-number": "#814b00", "kind-design": "#6736b1",
+  }),
+  make("driftwood", "Driftwood", true, "dark", {
+    bg: "#241f20", surface: "#2d2727", sidebar: "#332c2a", border: "#574842",
+    text: "#fff0db", muted: "#d0bdb0", accent: "#ffc29d", "accent-text": "#241f20", "code-bg": "#332c2a",
+    "nav-bar": "#332c2a", "nav-tab": "#493e39", "nav-active": "#ffc29d", "nav-active-text": "#241f20",
+    bad: "#ff908a", claude: "#f39c79", codex: "#64d4b0",
+  }),
   make("navy", "Deep navy", true, "dark", {
     bg: "#0e1525", surface: "#151e33", sidebar: "#0a101d", border: "#28344f",
     text: "#e4e9f2", muted: "#97a3ba", accent: "#5b9cf5", "accent-text": "#0b1220", "code-bg": "#1b2640",
@@ -161,6 +177,22 @@ export function resolveTheme(c: ThemeChoice, osDark = systemDark()): Theme {
   return approved(c.theme) ?? (osDark ? dark : light);
 }
 
+// One choice follows both halves of a system theme. Never accept arbitrary CSS from settings.
+export const ACCENTS = {
+  default: ["Theme default", "", ""],
+  clay: ["Clay", "#914320", "#e2b1f5"],
+  pine: ["Pine", "#276451", "#9ddccb"],
+  ocean: ["Ocean", "#315a8b", "#a9cbff"],
+  rose: ["Rose", "#932e45", "#f4abae"],
+  ochre: ["Ochre", "#705611", "#e6cd90"],
+} as const;
+export type Accent = keyof typeof ACCENTS;
+export function accented(t: Theme, id: Accent = "default"): Theme {
+  if (id === "default" || !Object.hasOwn(ACCENTS, id)) return t;
+  const accent = ACCENTS[id][t.dark ? 2 : 1];
+  return { ...t, tokens: { ...t.tokens, accent, selected: alpha(accent, t.dark ? 0.18 : 0.12) } };
+}
+
 const CACHE_KEY = "council.themeTokens";
 
 function setTokens(t: Theme) {
@@ -172,23 +204,23 @@ function setTokens(t: Theme) {
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", t.tokens.sidebar);
 }
 
-let current: ThemeChoice | null = null;
+let current: (ThemeChoice & { accent: Accent }) | null = null;
 let listening = false;
 
 /** Applies a theme choice and keeps following the OS while it is "system". */
-export function applyThemeChoice(c: ThemeChoice) {
-  current = { ...c };
-  const t = resolveTheme(c);
+export function applyThemeChoice(c: ThemeChoice, accent: Accent = "default", remember = true) {
+  current = { ...c, accent };
+  const t = accented(resolveTheme(c), accent);
   setTokens(t);
   try {
-    localStorage.setItem(CACHE_KEY, t.id);
+    if (remember) localStorage.setItem(CACHE_KEY, t.id);
   } catch {
     /* private window */
   }
   if (!listening && typeof matchMedia === "function") {
     listening = true;
     matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
-      if (current) setTokens(resolveTheme(current));
+      if (current) setTokens(accented(resolveTheme(current), current.accent));
     });
   }
 }

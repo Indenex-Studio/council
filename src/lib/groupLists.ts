@@ -5,7 +5,23 @@ type Read = { excluded: Set<string>; done: Promise<Chat[]>; again: boolean };
 const reads = new Map<string, Read>();
 // Ignore duplicate and out-of-order notifications while both cached lists
 // may be empty. Eviction falls back to the generation on the cached row.
-const generations = new Map<string, number>();
+const generations = new Map<string, { event: number; read: number }>();
+function association(chat: string) {
+  const known = generations.get(chat) ?? { event: -1, read: -1 };
+  // Reinserting keeps the map in order of use.
+  generations.delete(chat);
+  generations.set(chat, known);
+  if (generations.size > 128) generations.delete(generations.keys().next().value!);
+  return known;
+}
+/** Note the association a chat was read with. False when a newer one is known already. */
+export function associationRead(chat: string, generation?: number) {
+  if (generation === undefined) return true;
+  const known = association(chat);
+  if (generation < Math.max(known.event, known.read)) return false;
+  known.read = generation;
+  return true;
+}
 const queued = new Map<string, ReturnType<typeof setTimeout>>();
 
 onForget(removal => {
@@ -66,10 +82,10 @@ export type Relink = {
 export function refreshLinkedGroups(e: Relink, lists: Record<string, Chat[]>, reload: (id: string) => void) {
   const generation = e.association_generation;
   if (generation !== undefined) {
-    if ((generations.get(e.chat_id) ?? -1) >= generation) return false;
-    generations.delete(e.chat_id);
-    generations.set(e.chat_id, generation);
-    if (generations.size > 128) generations.delete(generations.keys().next().value!);
+    // A read can overtake its own event, which still has to update the lists. An older event can't.
+    const known = association(e.chat_id);
+    if (known.event >= generation || known.read > generation) return false;
+    known.event = generation;
   }
   const affected = new Set([e.previous_project_id, e.project_id]);
   for (const [id, groups] of Object.entries(lists)) {

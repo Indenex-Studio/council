@@ -467,7 +467,7 @@
     {/if}
 
     {#if !historyOnly}
-    {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
+    {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id && !projects.decisionsClosed.has(d.id)) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
     <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
       <Attachments {draft} />
       <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>

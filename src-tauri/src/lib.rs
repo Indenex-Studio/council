@@ -26,6 +26,7 @@ pub mod projects;
 pub mod remote;
 pub mod paths;
 pub mod settings;
+pub mod settings_patch;
 mod selftest;
 pub mod setup;
 pub mod state;
@@ -54,7 +55,10 @@ pub fn run() {
     if let Err(e) = store::guard::wait_until_free(&paths.db(), store::guard::WAIT) {
         return dbguard::cannot_open(&e);
     }
-    let settings = backup::startup_settings(&paths);
+    let mut settings = backup::startup_settings(&paths);
+    if let Err(e) = settings.initialize_appearance(&paths.settings_file(), &paths.db()) {
+        eprintln!("council: could not initialize appearance: {e}");
+    }
     devices::set(&settings.devices, &paths.runtime);
     let store = match store::Store::open_locked(&paths.db(), store::guard::WAIT) {
         Ok(s) => s,
@@ -146,6 +150,7 @@ pub fn run() {
             commands::orchestration_subscription, commands::orchestration_get, commands::orchestration_set, commands::orchestration_preview, commands::orchestration_migration_preview,
             commands::orchestration_holds, commands::orchestration_hold_acknowledge, commands::orchestration_throughput, commands::orchestration_dashboard, commands::orchestration_stale, commands::orchestration_archive, commands::orchestration_restore,
             commands::settings_set,
+            commands::preferences_patch,
             commands::accounts_list,
             commands::account_add,
             commands::account_rename,

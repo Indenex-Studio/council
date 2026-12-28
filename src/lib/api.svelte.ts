@@ -1,4 +1,5 @@
 // Typed wrappers over the Rust commands. The front end talks to nothing else.
+import type { PatchAnswer, PreferencePatch } from "./ui131/preferences";
 import { forgetHistory } from "./historyCache";
 import { readGroupList } from "./groupLists";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
@@ -14,15 +15,28 @@ export const remoteState = $state({ unpaired: false, offline: false });
 
 const DESKTOP_ONLY = "That only works in Council on your computer.";
 
+// Requests can fail long after a later one got through. Only news from the
+// latest one may say that Council is out of reach.
+let sent = 0;
+let reached = 0;
+
 async function remoteInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const request = ++sent;
   let r: Response;
   try {
     r = await fetch(`/api/invoke/${cmd}`, { method: "POST", headers: { "content-type": "application/json", "x-council": "1" }, body: JSON.stringify(args ?? {}) });
   } catch {
-    remoteState.offline = true;
+    if (request > reached && !remoteState.offline) {
+      remoteState.offline = true;
+      if (!lostAt) emit("remote-lost", { stream: false });
+    }
     throw "Can't reach Council. Is your computer on, and is Tailscale connected?";
   }
+  reached = Math.max(reached, request);
+  const back = remoteState.offline;
   remoteState.offline = false;
+  // The stream never closed, so no reconnect follows. A lost one reports its own.
+  if (back && !lostAt) emit("remote-reachable", null);
   if (r.status === 401) {
     remoteState.unpaired = true;
     forgetHistory(null);
@@ -45,8 +59,11 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 // One event stream for the whole page, shared by every listener.
 type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Set<Listener>>();
+const emit = (name: string, payload: unknown) => listeners.get(name)?.forEach(cb => cb(payload));
 let source: EventSource | null = null;
 let lostAt = 0;
+/** The event stream dropped and hasn't reopened. A request may still get through meanwhile. */
+export const streamLost = () => lostAt > 0;
 function ensureSource() {
   if (source) return;
   source = new EventSource("/api/events");
@@ -59,6 +76,7 @@ function ensureSource() {
     }
   };
   source.onopen = () => {
+    reached = sent;
     remoteState.offline = false;
     // Back after a while away (phone asleep): reload rather than show stale state.
     if (lostAt && Date.now() - lostAt > 20_000) location.reload();
@@ -67,7 +85,10 @@ function ensureSource() {
   };
   source.addEventListener("resync", () => location.reload());
   source.onerror = () => {
-    if (!lostAt) lostAt = Date.now();
+    if (!lostAt) {
+      lostAt = Date.now();
+      emit("remote-lost", { stream: true });
+    }
     remoteState.offline = true;
     // A 401 closes the stream for good: check whether we're still paired, then retry.
     if (source?.readyState === EventSource.CLOSED) {
@@ -181,6 +202,8 @@ export interface Settings {
   font: string;
   text_size: number;
   ui_zoom: number;
+  /** Text spacing and each project's appearance, in a versioned format; {} = nothing recorded yet. Missing = this backend would drop it. Keep what you don't know. */
+  ui_preferences?: Record<string, unknown>;
   chunked_replies: boolean;
   coordinator_delegates: boolean;
   web_research: boolean;
@@ -927,7 +950,10 @@ export const api = {
   orchestrationPreview: (input: OrchestrationInput) => invoke<OrchestrationPreview>("orchestration_preview", { input }),
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<Settings>("settings_get"),
-  settingsSet: (settings: Settings) => invoke<Settings>("settings_set", { settings }),
+  /** Changes only what differs from `base`, the copy the form was opened with. Fails, and saves nothing, when one of those was changed elsewhere meanwhile. */
+  settingsSet: (settings: Settings, base: Settings) => invoke<Settings>("settings_set", { settings, base }),
+  /** Changes only appearance settings, and only while they still are as `expected`. */
+  preferencesPatch: ({ expected, changes }: PreferencePatch) => invoke<PatchAnswer>("preferences_patch", { expected, changes }),
   accountsList: () => invoke<Account[]>("accounts_list"),
   accountAdd: (kind: BackendKind, name: string, folder: string) =>
     invoke<Account>("account_add", { account: { kind, name, folder } }),

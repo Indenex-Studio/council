@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 const outer = expect;
-import { THEMES, resolveTheme, DEFAULT_DARK, DEFAULT_LIGHT, type Tokens } from "./themes";
+import { ACCENTS, accented, type Accent, THEMES, resolveTheme, DEFAULT_DARK, DEFAULT_LIGHT, type Tokens } from "./themes";
 
 function lum(hex: string): number {
   const n = parseInt(hex.slice(1), 16);
@@ -20,13 +20,24 @@ const STATUS: (keyof Tokens)[] = ["ok", "warn", "bad", "accent", "claude", "code
 const SYNTAX: (keyof Tokens)[] = ["syn-keyword", "syn-string", "syn-number", "syn-title", "syn-type", "muted", "text"];
 
 describe("themes", () => {
-  it("ships only the two approved themes", () => {
-    expect(THEMES.map((t) => [t.id, t.dark])).toEqual([["navy", true], ["paper", false]]);
+  it("keeps legacy fallbacks alongside the new themes", () => {
+    expect(THEMES.map((t) => [t.id, t.dark])).toEqual([["linen-cream", false], ["driftwood", true], ["navy", true], ["paper", false]]);
     expect([DEFAULT_DARK, DEFAULT_LIGHT]).toEqual(["navy", "paper"]);
   });
 
   for (const t of THEMES) {
     const body = 4.5;
+    it(t.id + " navigation and selectable accents meet AA", () => {
+      const k = t.tokens;
+      expect(ratio(k["nav-active-text"], k["nav-active"])).toBeGreaterThanOrEqual(body);
+      for (const back of [k["nav-bar"], k["nav-tab"]]) expect(ratio(k.text, back)).toBeGreaterThanOrEqual(body);
+      for (const id of Object.keys(ACCENTS) as Accent[]) {
+        const a = accented(t, id).tokens;
+        for (const b of [...BACKS, "accent-text" as const]) {
+          expect(ratio(a.accent, a[b]), id + " on " + b).toBeGreaterThanOrEqual(body);
+        }
+      }
+    });
     it(`${t.id}: readable text`, () => {
       const k = t.tokens;
       const bad: string[] = [];

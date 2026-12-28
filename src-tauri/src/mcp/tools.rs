@@ -905,15 +905,23 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
         "ask_user" => ask_user(st, g, args).await,
         "council_setup" => Ok(super::setup::overview(st, &st.store.project(&g.project_id)?).to_string()),
         "change_settings" => {
-            let (new, diff) = super::setup::settings_change(&st.settings(), args)?;
+            let (_, diff) = super::setup::settings_change(&st.settings(), args)?;
             if diff.is_empty() {
                 bail!("Nothing would change");
             }
             if !ask_allow(st, g, &format!("Change Council's Settings?\n- {}", diff.join("\n- "))).await? {
                 bail!("The user declined these changes");
             }
-            new.save(&st.paths.settings_file())?;
-            *st.settings.write().unwrap_or_else(|p| p.into_inner()) = new;
+            // The answer can take hours. Apply what was allowed to the settings as they are now, and only
+            // if that still is the change the user read.
+            crate::settings_patch::update(st, |s| {
+                let (new, now) = super::setup::settings_change(s, args)?;
+                if now != diff {
+                    bail!("Nothing was saved: these settings changed while the user was deciding. Call change_settings again so they can confirm the change as it is now");
+                }
+                *s = new;
+                Ok(())
+            })?;
             sink("settings-changed", json!({}));
             Ok(format!("Saved: {}", diff.join("; ")))
         }
