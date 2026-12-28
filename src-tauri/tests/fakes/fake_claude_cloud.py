@@ -202,6 +202,12 @@ elif a[0]=='api':
         print(name+' AGENTS.md' if (root/name).exists() else '')
     elif '/git/blobs/' in a[1]: print((root/a[1].split('/')[-1]).read_text())
     elif '/compare/' in a[1] and a[-1].startswith('"base "'):
+        # GitHub is out of reach for as many reads as the file says.
+        if (root/'unreachable').exists():
+            left = int((root/'unreachable').read_text())
+            if left > 0:
+                (root/'unreachable').write_text(str(left-1))
+                sys.exit('HTTP 503: Service Unavailable')
         print('base '+'b'*40+'\n'+((root/'files').read_text() if (root/'files').exists() else ''))
         # A push that lands while a report is checked.
         if (root/'head-during-check').exists():

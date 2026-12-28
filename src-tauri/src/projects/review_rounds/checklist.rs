@@ -41,6 +41,9 @@ pub const STANDING: [(&str, &str); 6] = [
     ("instances", "For every problem found, the whole repository was searched for other instances, and each one is in `locations`."),
 ];
 
+/// The item for the user's rules for graphical work.
+pub const VISUAL: &str = "visual";
+
 /// The checklist of one review round, as saved with it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Spec {
@@ -62,6 +65,9 @@ pub struct Spec {
     /// Council couldn't read the rules.
     #[serde(default)]
     pub commands: Option<Vec<Required>>,
+    /// The user's rules for graphical work, when the reviewed work is graphical.
+    #[serde(default)]
+    pub visual: String,
     /// The worker's acceptance criteria as shown, each numbered.
     #[serde(default)]
     pub acceptance: String,
@@ -89,6 +95,20 @@ impl Spec {
     pub fn ids(&self, files: &[String]) -> Vec<String> {
         let runs = self.commands.iter().flatten().map(|r| format!("run:{}", r.command));
         self.checks.iter().map(|c| c.id.clone()).chain(file_ids(files)).chain(runs).collect()
+    }
+
+    /// Where the user says that this build or test isn't needed. Only the user can: a commit that takes
+    /// it out of the rules can't. The newest word counts, and an unclear one changes nothing.
+    pub fn waived(&self, need: &Required) -> Option<String> {
+        let mut by = need.waived.clone();
+        for n in self.notes.iter().filter(|n| n.from == super::decisions::USER && n.superseded_by.is_none()) {
+            if super::proof::waives(&n.said, &need.command) {
+                by = Some(n.id.clone());
+            } else if super::proof::commands(&n.said, "").iter().any(|c| super::proof::runs(&c.command, &need.command)) {
+                by = None;
+            }
+        }
+        by
     }
 
     /// What replaced this decision, if it was replaced.

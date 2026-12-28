@@ -611,7 +611,7 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
 fn unanswered(st: &AppState, t: &Thread, head: &str) -> Result<String> {
     let mut parts: Vec<String> = vec![];
     if !head.is_empty() && autopilot::completed_at(st, &t.id, head, "correct").is_none() {
-        parts.extend(st.store.items(&t.id, None)?.iter().filter(|i| i.kind == "review" && autopilot::failed_at(i, head)).map(|i| format!("An independent review of commit {} failed:\n{}", &head[..8], i.text)));
+        parts.extend(st.store.items(&t.id, None)?.iter().filter(|i| i.kind == "review" && autopilot::failed_at(i, head)).map(|i| format!("An independent review of commit {} failed:\n{}", &head[..8], super::review_rounds::cloud_safe(&i.text))));
     }
     parts.extend(web_turns::unanswered(&st.store, t)?.into_iter().filter(|m| m != NUDGE && m != autopilot::ASK_FINISH));
     if parts.is_empty() {

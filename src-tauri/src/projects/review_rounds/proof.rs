@@ -2,6 +2,7 @@
 //! repository's own rule files name. Pure: no store, no network.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The files a repository keeps its rules for workers and reviewers in.
 pub const RULE_FILES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", "COORDINATION.md"];
@@ -13,9 +14,12 @@ pub struct Required {
     pub source: String,
     /// The project's own proof: nothing can stand in for it.
     pub whole: bool,
-    /// The commit's own rules no longer ask for it.
+    /// The commit's own rules no longer ask for it. It still has to run: a commit can't excuse itself.
     #[serde(default)]
     pub dropped: bool,
+    /// Where the user's own instructions say that it isn't needed.
+    #[serde(default)]
+    pub waived: Option<String>,
 }
 
 /// What a command shows about a commit.
@@ -31,12 +35,73 @@ pub enum Shows {
     Whole,
 }
 
-/// One command of a line: the folder it runs in, from the top of the checkout ("" is the top), and its
-/// words without variables and options that change nothing about what is run.
+/// One command of a line: the folder it runs in, from the top of the checkout ("" is the top), the
+/// variables set for it, and its words. What changes nothing about what is run is left out.
 #[derive(Debug, Clone, PartialEq)]
 struct Step {
     folder: String,
+    env: BTreeMap<String, String>,
     words: Vec<String>,
+}
+
+/// Variables that can't change which tests run. Any other one can (`PYTEST_ADDOPTS`, `CI`).
+const HARMLESS: [&str; 15] = ["CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "CARGO_TARGET_DIR", "CARGO_TERM_COLOR", "COUNCIL_PROOF_CLOUD", "DISPLAY", "FORCE_COLOR", "LANG", "LC_ALL",
+    "NO_COLOR", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED", "RUST_BACKTRACE", "RUST_LOG", "TMPDIR"];
+
+/// The words of a command, with quoted ones whole. None when it can't be told.
+fn words(part: &str) -> Option<Vec<String>> {
+    let (mut out, mut word, mut quote) = (vec![], None::<String>, None);
+    for c in part.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.get_or_insert_default().push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None, '\\') => return None,
+            (None, c) if c.is_whitespace() => out.extend(word.take()),
+            (None, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    out.extend(word);
+    quote.is_none().then_some(out)
+}
+
+fn assignment(word: &str) -> Option<(&str, &str)> {
+    word.split_once('=').filter(|(n, _)| !n.is_empty() && !n.starts_with(|c: char| c.is_ascii_digit()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+/// Take out the options that change nothing about what is run.
+fn plain(words: &mut Vec<String>) {
+    if words[0] == "python" {
+        words[0] = "python3".into();
+    }
+    if words[0] == "python3" && words.get(1).is_some_and(|w| w == "-B") {
+        words.remove(1);
+    }
+    if words[0] == "cargo" {
+        let end = words.iter().position(|w| w == "--").unwrap_or(words.len());
+        let mut at = 0;
+        words.retain(|w| {
+            at += 1;
+            at > end || !matches!(w.as_str(), "--locked" | "--offline" | "--frozen")
+        });
+    }
+    let mut drop = |name: &str, value: Option<&str>| {
+        if let Some(i) = words.iter().position(|w| w == name).filter(|i| words.get(i + 1).is_some_and(|v| value.is_none_or(|x| x == v))) {
+            words.drain(i..i + 2);
+        }
+    };
+    drop("--trace", Some("off"));
+    // The proof names the commit it is on top of; it runs the same checks.
+    if words.iter().take(2).any(|w| w.contains('/') && stem(w) == "proof") {
+        let mut drop = |name: &str| if let Some(i) = words.iter().position(|w| w == name).filter(|i| i + 1 < words.len()) { words.drain(i..i + 2); };
+        drop("--base");
+    }
+    if words.last().is_some_and(|w| w == "--") {
+        words.pop();
+    }
 }
 
 /// `to` as seen from `from`. None when it leaves the checkout or can't be placed in it.
@@ -62,35 +127,37 @@ fn steps(line: &str, at: &str) -> Option<(Vec<Step>, String)> {
         return None;
     }
     let mut at = at.to_string();
-    let mut out = vec![];
+    let (mut out, mut set) = (vec![], BTreeMap::new());
     for part in line.split("&&") {
-        let mut words: Vec<String> = part.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_string()).collect();
-        while words.first().is_some_and(|w| w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))) {
+        let mut words = words(part)?;
+        let exports = words.first().is_some_and(|w| w == "export");
+        if exports {
             words.remove(0);
         }
+        let mut env: BTreeMap<String, String> = set.clone();
+        while let Some((n, v)) = words.first().and_then(|w| assignment(w)) {
+            env.insert(n.into(), v.into());
+            words.remove(0);
+        }
+        env.retain(|n, _| !HARMLESS.contains(&n.as_str()));
         match words.first().map(String::as_str) {
-            None => continue,
-            Some("cd") => {
-                // A name with spaces is in quotation marks.
-                let to = part[part.find("cd")? + 2..].trim();
-                let quoted = to.len() > 1 && to.starts_with(['"', '\'']) && to.ends_with(['"', '\'']);
-                if words.len() != 2 && !quoted {
-                    return None;
-                }
-                at = folder(&at, to.trim_matches(['"', '\'']))?;
+            // Set for all that follows.
+            None => {
+                set = env;
                 continue;
             }
-            Some("pushd" | "popd") => return None,
+            Some(_) if exports => return None,
+            Some("cd") => {
+                at = folder(&at, match words.as_slice() { [_, to] => to, _ => return None })?;
+                continue;
+            }
+            // A Python environment. Anything else that is read in can set variables.
+            Some("source" | ".") if words.len() == 2 && words[1].ends_with("bin/activate") => continue,
+            Some("source" | "." | "pushd" | "popd" | "set" | "unset" | "alias" | "eval" | "declare" | "typeset" | "env") => return None,
             _ => {}
         }
-        if let Some(i) = words.iter().position(|w| w == "--base" || w == "--trace") {
-            words.drain(i..(i + 2).min(words.len()));
-        }
-        words.retain(|w| !matches!(w.as_str(), "--locked" | "--offline" | "--frozen" | "-B"));
-        if words.first().is_some_and(|w| w == "python") {
-            words[0] = "python3".into();
-        }
-        out.push(Step { folder: at.clone(), words });
+        plain(&mut words);
+        out.push(Step { folder: at.clone(), env, words });
     }
     Some((out, at))
 }
@@ -169,26 +236,36 @@ pub fn runs(ran: &str, wanted: &str) -> bool {
     !wanted.is_empty() && wanted.iter().all(|w| ran.contains(w))
 }
 
-/// Whether each part of `ran` was seen to pass in its folder, by the newest run Council made of it.
-/// `seen` is the command, its folder and whether it passed, oldest first.
-pub fn backed(ran: &str, seen: &[(String, String, bool)]) -> bool {
-    let Some(ran) = parts(ran).filter(|p| !p.is_empty()) else { return false };
-    let seen: Vec<(Vec<Step>, bool)> = seen.iter().filter_map(|(command, dir, ok)| {
-        let at = if dir.is_empty() { String::new() } else { folder("", dir)? };
-        Some((steps(command, &at)?.0, *ok))
-    }).collect();
-    ran.iter().all(|part| seen.iter().rev().find(|(steps, _)| steps.contains(part)).is_some_and(|(_, ok)| *ok))
+/// How a run ended that Council made itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum End {
+    Passed,
+    Failed,
+    /// It says nothing about the commit: it couldn't start, was cut off, or the files changed meanwhile.
+    Neither,
 }
 
-/// Whether a summary says that at least one test passed. "0 passed, 12 skipped" doesn't, and neither
-/// does "12 tests, 12 skipped".
-pub fn tests_passed(summary: &str) -> bool {
-    #[derive(PartialEq, Clone, Copy)]
-    enum Word { Number(i64), Pass, Skip, Tests, Of, All, Sign, Stop, Other }
-    use Word::*;
+/// Whether Council saw `ran` end like that, by the newest run it made of each part in its folder: all
+/// parts passed, or one failed. `seen` is the command, its folder and its end, oldest first.
+pub fn backed(ran: &str, end: End, seen: &[(String, String, End)]) -> bool {
+    let Some(ran) = parts(ran).filter(|p| !p.is_empty()) else { return false };
+    let seen: Vec<(Vec<Step>, End)> = seen.iter().filter_map(|(command, dir, end)| {
+        let at = if dir.is_empty() { String::new() } else { folder("", dir)? };
+        Some((steps(command, &at)?.0, *end))
+    }).collect();
+    let mut ends = ran.iter().map(|part| seen.iter().rev().find(|(steps, _)| steps.contains(part)).map(|(_, end)| *end));
+    if end == End::Failed { ends.any(|e| e == Some(End::Failed)) } else { ends.all(|e| e == Some(end)) }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Word { Number(i64), Pass, Skip, Fail, Error, Tests, Of, All, Sign, Stop, Other }
+use Word::*;
+
+/// The words of a summary that matter. `suites` also takes the counts of test files.
+fn lex(summary: &str, suites: bool) -> Vec<Word> {
     let mut words: Vec<Word> = vec![];
     // "Test Suites: 2 passed" counts files, not tests.
-    let of_tests = |part: &&str| !part.split(|c: char| c.is_ascii_digit()).next().is_some_and(|label| label.contains("suites") || label.contains("files"));
+    let of_tests = |part: &&str| suites || !part.split(|c: char| c.is_ascii_digit()).next().is_some_and(|label| label.contains("suites") || label.contains("files"));
     let chars: Vec<char> = summary.to_lowercase().split(['\n', ';']).filter(of_tests).collect::<Vec<_>>().join("\n").chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -204,15 +281,16 @@ pub fn tests_passed(summary: &str) -> bool {
             words.push(match w.as_str() {
                 "no" | "none" | "zero" | "not" | "nothing" | "without" => Number(0),
                 "pass" | "passed" | "passes" | "passing" | "succeeded" | "successful" | "green" => Pass,
-                "skip" | "skipped" | "skips" | "ignored" | "disabled" | "pending" | "todo" | "todos" | "deselected" | "filtered" | "excluded" | "cancelled" | "canceled"
-                    | "fail" | "failed" | "fails" | "failing" | "failure" | "failures" | "error" | "errors" | "errored" => Skip,
+                "skip" | "skipped" | "skips" | "ignored" | "disabled" | "pending" | "todo" | "todos" | "deselected" | "filtered" | "excluded" | "cancelled" | "canceled" => Skip,
+                "fail" | "failed" | "fails" | "failing" | "failure" | "failures" | "broken" | "crashed" | "aborted" | "panicked" | "red" => Fail,
+                "error" | "errors" | "errored" => Error,
                 "test" | "tests" | "spec" | "specs" | "case" | "cases" | "example" | "examples" => Tests,
                 "of" | "out" => Of,
                 "all" | "every" | "each" => All,
                 "and" | "but" | "in" => Stop,
                 _ => w.parse().map_or(Other, Number),
             });
-            if matches!(w.as_str(), "suite" | "suites" | "file" | "files") {
+            if !suites && matches!(w.as_str(), "suite" | "suites" | "file" | "files") {
                 if let [.., before @ Number(_), _] = words.as_mut_slice() {
                     *before = Other;
                 }
@@ -229,35 +307,84 @@ pub fn tests_passed(summary: &str) -> bool {
         }
         i += 1;
     }
-    // The number that belongs to the word at `at`: the nearest one before it in the same part, or
-    // the one right after it.
-    let number = |at: usize| -> Option<i64> {
-        let mut k = at;
-        while k > 0 {
-            k -= 1;
-            match words[k] {
-                Number(n) => {
-                    // "3 of 12 passed" is 3.
-                    return Some(match words[..k] { [.., Number(a), Of] | [.., Number(a), Tests, Of] => a, _ => n });
-                }
-                Tests | Other | Of => {}
-                _ => break,
-            }
+    words
+}
+
+/// The number that belongs to the word at `at`: the one after its colon, the nearest one before it in
+/// the same part, or the one right after it.
+fn number(words: &[Word], at: usize) -> Option<i64> {
+    let result = |w: &Word| matches!(w, Pass | Skip | Fail | Error);
+    // "failed: 0", unless that number belongs to the next word, as in "tests: 12 passed".
+    if let [Sign, Number(n), rest @ ..] = &words[at + 1..] {
+        if !rest.first().is_some_and(result) || rest.get(1) == Some(&Sign) {
+            return Some(*n);
         }
-        match words[at + 1..] { [Number(n), ..] | [Sign, Number(n), ..] => Some(n), _ => None }
-    };
-    let of = |kind: Word| (0..words.len()).filter(|i| words[*i] == kind).filter_map(&number).collect::<Vec<i64>>();
-    let passed = of(Pass);
+    }
+    // "pass 12 fail 0": the names come first.
+    let part = words[..at].iter().rposition(|w| *w == Stop).map_or(0, |i| i + 1);
+    if let ([first, Number(_), ..], Some(Number(n))) = (&words[part..], words.get(at + 1)) {
+        if result(first) {
+            return Some(*n);
+        }
+    }
+    let mut k = at;
+    while k > 0 {
+        k -= 1;
+        match words[k] {
+            Number(n) => {
+                // "3 of 12 passed" is 3.
+                return Some(match words[..k] { [.., Number(a), Of] | [.., Number(a), Tests, Of] => a, _ => n });
+            }
+            Tests | Other | Of => {}
+            _ => break,
+        }
+    }
+    match words[at + 1..] { [Number(n), ..] | [Sign, Number(n), ..] => Some(n), _ => None }
+}
+
+/// Whether a summary says that something failed: a number of failures or errors that isn't 0, or a
+/// failure without a number.
+pub fn tells_of_failure(summary: &str) -> bool {
+    let words = lex(summary, true);
+    (0..words.len()).any(|i| match words[i] {
+        Fail => number(&words, i) != Some(0),
+        Error => number(&words, i).is_some_and(|n| n != 0),
+        _ => false,
+    })
+}
+
+/// Whether a summary says that at least one test passed. "0 passed, 12 skipped" doesn't, and neither
+/// does "12 tests, 12 skipped".
+pub fn tests_passed(summary: &str) -> bool {
+    let words = lex(summary, false);
+    let of = |kind: &[Word]| (0..words.len()).filter(|i| kind.contains(&words[*i])).filter_map(|i| number(&words, i)).collect::<Vec<i64>>();
+    let passed = of(&[Pass]);
     if !passed.is_empty() {
         return passed.iter().any(|n| *n > 0);
     }
     // No number of passed tests: all of them, less those that didn't run or didn't pass.
-    if words.windows(2).any(|w| w == [All, Skip]) || words.windows(3).any(|w| w[0] == All && w[2] == Skip) {
+    let not = [Skip, Fail, Error];
+    if words.windows(2).any(|w| w[0] == All && not.contains(&w[1])) || words.windows(3).any(|w| w[0] == All && not.contains(&w[2])) {
         return false;
     }
-    let all = of(Tests).into_iter().chain(words.windows(3).filter_map(|w| match w { [Tests, Other, Number(n)] => Some(*n), _ => None }))
+    let all = of(&[Tests]).into_iter().chain(words.windows(3).filter_map(|w| match w { [Tests, Other, Number(n)] => Some(*n), _ => None }))
         .chain(words.windows(4).filter_map(|w| match w { [Tests, Other, Sign, Number(n)] => Some(*n), _ => None })).max().unwrap_or(0);
-    all > of(Skip).into_iter().sum::<i64>()
+    all > of(&not).into_iter().sum::<i64>()
+}
+
+/// Whether the user says here, plainly and without a condition, that this command isn't needed.
+pub fn waives(text: &str, command: &str) -> bool {
+    const SAYS: [&str; 11] = ["no longer", "not needed", "isn't needed", "not required", "isn't required", "don't need", "do not need", "doesn't need", "does not need", "needn't", "not necessary"];
+    const ONLY: [&str; 20] = ["if", "when", "unless", "until", "except", "only", "while", "on", "for", "in", "during", "before", "after", "always", "again", "as", "where", "but", "think", "whether"];
+    let mut plain = String::new();
+    for (i, part) in text.split('`').enumerate() {
+        plain.push_str(if i % 2 == 0 { part } else if runs(part, command) && runs(command, part) { " \u{1} " } else { " x " });
+    }
+    // A line break inside a sentence is none of its own.
+    plain.replace('’', "'").replace("\n\n", ". ").replace("\n-", ". ").replace("\n*", ". ").replace(['\n', '\t'], " ").replace(['!', ';'], ". ").replace('?', " unless. ").split(". ").any(|s| {
+        let s = s.to_lowercase();
+        s.contains('\u{1}') && SAYS.iter().any(|w| s.contains(w)) && !s.split(|c: char| !c.is_alphanumeric()).any(|w| ONLY.contains(&w))
+    })
 }
 
 /// The builds and tests a text asks for: what it writes as code and doesn't advise against.
@@ -274,11 +401,12 @@ pub fn commands(text: &str, source: &str) -> Vec<Required> {
         let line = if at.is_empty() { line.to_string() } else { format!("cd {} && {line}", if at.contains(' ') { format!("\"{at}\"") } else { at.into() }) };
         let what = shows(&line);
         if what != Shows::Nothing && !out.iter().any(|r| r.command == line) {
-            out.push(Required { command: line, source: source.into(), whole: what == Shows::Whole, dropped: false });
+            out.push(Required { command: line, source: source.into(), whole: what == Shows::Whole, dropped: false, waived: None });
         }
     };
     let mut before = String::new();
-    for line in text.lines() {
+    // A command can go on after a backslash at the end of a line.
+    for line in text.replace("\\\n", " ").lines() {
         if line.trim_start().starts_with("```") {
             fenced = if fenced.is_some() { None } else { Some(String::new()) };
             continue;
@@ -347,16 +475,16 @@ mod tests {
         let (ui, api) = ("cd ui && npm test", "cd api && npm test");
         assert!(runs(ui, ui) && !runs(ui, api) && !runs(ui, "npm test") && !runs("npm test", ui));
         let both = "cd ui && npm test && cd ../api && npm test";
-        assert!(runs(both, ui) && runs(both, api) && runs(both, "cd ./api/ && CI=1 npm test") && !runs(both, "npm test"));
+        assert!(runs(both, ui) && runs(both, api) && runs(both, "cd ./api/ && npm test") && !runs(both, "npm test"));
         assert!(!runs("cd ui && npm test && cd api && npm test", api), "that is ui/api");
         // A folder nobody can place.
         for odd in ["cd /srv/ui && npm test", "cd ~/ui && npm test", "cd ../ui && npm test", "cd - && npm test", "cd && npm test", "cd $UI && npm test", "pushd ui && npm test", "cd ui extra && npm test", "(cd ui && npm test)"] {
-            assert!(!runs(odd, ui) && !runs(odd, "npm test") && !backed(odd, &[("npm test".into(), "ui".into(), true)]), "{odd}");
+            assert!(!runs(odd, ui) && !runs(odd, "npm test") && !backed(odd, End::Passed, &[("npm test".into(), "ui".into(), End::Passed)]), "{odd}");
         }
         assert!(runs("cd 'my app' && npm test", "cd \"my app\" && npm test"));
-        let seen = |rows: &[(&str, &str)]| rows.iter().map(|(c, d)| (c.to_string(), d.to_string(), true)).collect::<Vec<_>>();
-        assert!(backed(ui, &seen(&[("npm test", "ui")])) && !backed(api, &seen(&[("npm test", "ui"), ("npm test", "")])) && !backed(both, &seen(&[("npm test", "ui")])));
-        assert!(backed(both, &seen(&[("npm test", "ui"), ("npm test", "api")])));
+        let seen = |rows: &[(&str, &str)]| rows.iter().map(|(c, d)| (c.to_string(), d.to_string(), End::Passed)).collect::<Vec<_>>();
+        assert!(backed(ui, End::Passed, &seen(&[("npm test", "ui")])) && !backed(api, End::Passed, &seen(&[("npm test", "ui"), ("npm test", "")])) && !backed(both, End::Passed, &seen(&[("npm test", "ui")])));
+        assert!(backed(both, End::Passed, &seen(&[("npm test", "ui"), ("npm test", "api")])));
         // Rules that change the folder on a line of its own.
         let named: Vec<String> = commands("```\ncd ui\nnpm ci\nnpm test\ncd ../api\nnpm test\n```\n```\nnpm test\n```", "x").into_iter().map(|r| r.command).collect();
         assert_eq!(named, [ui, api, "npm test"]);
@@ -378,12 +506,61 @@ mod tests {
 
     #[test]
     fn a_claimed_run_needs_a_seen_one() {
-        let seen = |rows: &[(&str, &str, bool)]| rows.iter().map(|(c, d, ok)| (c.to_string(), d.to_string(), *ok)).collect::<Vec<_>>();
+        let seen = |rows: &[(&str, &str, bool)]| rows.iter().map(|(c, d, ok)| (c.to_string(), d.to_string(), if *ok { End::Passed } else { End::Failed })).collect::<Vec<_>>();
         let ok = seen(&[("cargo test --lib", "src-tauri", false), ("cargo test --lib", "src-tauri", true)]);
-        assert!(backed("cd src-tauri && cargo test --lib", &ok) && backed("cd ./src-tauri/ && cargo test --lib", &ok));
-        assert!(!backed("cargo test --lib", &ok), "it ran in another folder");
-        assert!(!backed("cd other && cargo test --lib", &ok) && !backed("cargo test", &ok) && !backed("cargo test --lib && npm test", &ok) && !backed("cargo test --lib", &[]));
-        assert!(!backed("cargo test --lib", &seen(&[("cargo test --lib", "", true), ("cargo test --lib", "", false)])));
+        assert!(backed("cd src-tauri && cargo test --lib", End::Passed, &ok) && backed("cd ./src-tauri/ && cargo test --lib", End::Passed, &ok));
+        assert!(!backed("cargo test --lib", End::Passed, &ok), "it ran in another folder");
+        assert!(!backed("cd other && cargo test --lib", End::Passed, &ok) && !backed("cargo test", End::Passed, &ok) && !backed("cargo test --lib && npm test", End::Passed, &ok) && !backed("cargo test --lib", End::Passed, &[]));
+        assert!(!backed("cargo test --lib", End::Passed, &seen(&[("cargo test --lib", "", true), ("cargo test --lib", "", false)])));
+        // A claimed failure as well: the newest run of one part has to have failed.
+        let red = seen(&[("npm test", "ui", true), ("npm test", "ui", false), ("npm test", "api", true)]);
+        assert!(backed("cd ui && npm test", End::Failed, &red) && backed("cd ui && npm test && cd ../api && npm test", End::Failed, &red));
+        assert!(!backed("cd api && npm test", End::Failed, &red) && !backed("npm test", End::Failed, &red) && !backed("cd ui && npm test", End::Failed, &seen(&[("npm test", "ui", false), ("npm test", "ui", true)])));
+        for end in [End::Passed, End::Failed] {
+            assert!(!backed("npm test", end, &[("npm test".into(), String::new(), end), ("npm test".into(), String::new(), End::Neither)]));
+        }
+    }
+
+    /// Whatever can choose the tests makes it another command.
+    #[test]
+    fn arguments_and_variables_are_part_of_a_command() {
+        for less in ["PYTEST_ADDOPTS=\"-k one\" pytest", "PYTEST_ADDOPTS='-k one' pytest", "PYTEST_ADDOPTS=--co pytest", "export PYTEST_ADDOPTS=-kone && pytest", "PYTEST_ADDOPTS=-kone && pytest", "env PYTEST_ADDOPTS=-kone pytest",
+            "pytest -k one", "pytest -k 'one or two'", "pytest --base x", "pytest -B", "pytest --offline", "pytest --trace on", "pytest tests/one.py", "source ./env && pytest", "set -- x && pytest", "eval x && pytest", "pytest \\ x"] {
+            assert!(!runs(less, "pytest"), "{less}");
+        }
+        for same in ["pytest", " pytest ", "TMPDIR=/x/y NO_COLOR=1 pytest", "export RUST_BACKTRACE=1 && pytest", "source .venv/bin/activate && pytest", "\"pytest\""] {
+            assert!(runs(same, "pytest"), "{same}");
+        }
+        assert!(runs("CI=1 npm test", "CI=1 npm test") && !runs("npm test", "CI=1 npm test") && !runs("CI=1 npm test", "npm test"));
+        assert!(runs("python -B scripts/proof.py --base abc", "python3 scripts/proof.py") && !runs("python3 scripts/verify.py --base abc", "python3 scripts/verify.py"));
+        assert!(runs("npm run e2e -- --trace off", "npm run e2e") && !runs("npm run e2e -- --grep x", "npm run e2e"));
+        assert!(!runs("cargo test -- --offline", "cargo test") && !runs("cargo test 'a b'", "cargo test a b"));
+        let long: Vec<String> = commands("```\nnpm test -- \\\n  --runInBand\n```", "x").into_iter().map(|r| r.command).collect();
+        assert!(long.len() == 1 && runs("npm test -- --runInBand", &long[0]), "{long:?}");
+    }
+
+    #[test]
+    fn failures_in_a_summary_are_seen() {
+        for bad in ["11 passed, 1 failed", "11 passed; 1 failed; 0 ignored", "1 failed, 11 passed", "Passed: 11, Failed: 1", "passed: 11 failed: 1", "pass 11 fail 1 skip 0", "# pass 11\n# fail 1", "Tests run: 12, Failures: 0, Errors: 1", "11 of 12 passed, 1 failure",
+            "Test Suites: 1 failed, 2 passed, 3 total\nTests: 12 passed, 12 total", "12 passed, 1 error", "12 passed on the second run, the first failed", "1 of 12 failed", "failed=1 passed=11", "1,204 failed", "12 passed, 2 broken"] {
+            assert!(tells_of_failure(bad), "{bad}");
+        }
+        for good in ["12 passed, 0 failed", "12 passed, 3 skipped", "Passed: 12, Failed: 0", "passed: 12 failed: 0", "pass 12 fail 0 skip 3", "# tests 12\n# pass 12\n# fail 0", "no failures, 12 passed", "Tests run: 12, Failures: 0, Errors: 0", "12 passed, none failed",
+            "test result: ok. 22 passed; 0 failed; 0 ignored", "0 errors, 3 warnings", "nothing failed", "0 of 12 failed", "12 passed, failed: none", "12 passed; error handling covered", "0 files failed", ""] {
+            assert!(!tells_of_failure(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn only_a_plain_word_of_the_user_waives_a_command() {
+        let c = "python3 scripts/proof.py";
+        for yes in ["`python3 scripts/proof.py` is no longer needed.", "Reviewers don't need to run `python3 scripts/proof.py` any more. Use `make test`.", "Be brief.\n- The proof (`python3 scripts/proof.py`)\n  isn't required"] {
+            assert!(waives(yes, c), "{yes}");
+        }
+        for no in ["Never run `python3 scripts/proof.py` on the user's computers.", "`python3 scripts/proof.py` is not needed on Windows", "`python3 scripts/proof.py` isn't needed if only docs changed", "`python3 scripts/proof.py --check` is no longer needed",
+            "Run `python3 scripts/proof.py`. The old one is no longer needed.", "Is `python3 scripts/proof.py` no longer needed?", "python3 scripts/proof.py is no longer needed", "Don't run `python3 scripts/proof.py`", ""] {
+            assert!(!waives(no, c), "{no}");
+        }
     }
 
     #[test]

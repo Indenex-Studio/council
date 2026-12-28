@@ -109,7 +109,8 @@ fn a_pass_needs_its_own_proof_of_this_tree() {
     refused(&v, Outcome::Pass, "always apply: proof");
     // Set-up, a preflight, an empty run and a result that contradicts itself prove nothing.
     for (command, code, summary, why) in [("python3 scripts/proof.py --check", 0, "All 9 tools are there", "really ran"), ("npm ci", 0, "Installed 300 packages", "really ran"),
-        ("cargo test", 0, "ok, 0 passed", "No test passed"), ("cargo test", 0, "0 passed, 12 skipped", "No test passed"), ("cargo test", 0, "It works fine", "No test passed"), ("cargo test", 101, "12 tests", "exit_code")] {
+        ("cargo test", 0, "ok, 0 passed", "No test passed"), ("cargo test", 0, "0 passed, 12 skipped", "No test passed"), ("cargo test", 0, "It works fine", "No test passed"), ("cargo test", 101, "12 tests", "exit_code"),
+        ("cargo test", 0, "11 passed, 1 failed", "tells of a failure"), ("cargo build", 0, "2 errors", "tells of a failure")] {
         refused(&with(json!({"tree": TREE, "runs": [{"command": command, "result": "passed", "exit_code": code, "summary": summary}]})), Outcome::Pass, why);
     }
     refused(&with(json!({"tree": TREE, "runs": [{"command": "cargo test", "result": "passed", "summary": "12 tests"}]})), Outcome::Pass, "exit_code");
@@ -156,6 +157,27 @@ fn the_projects_own_proof_cant_be_replaced() {
     assert!(check(&s, &v, Outcome::Pass).is_empty(), "part of the whole proof");
     v["checks"].as_array_mut().unwrap().retain(|e| e["id"] != "run:npx tsc");
     says(&v, Outcome::Pass, "Not covered: run:npx tsc");
+    // The same when the commit itself takes the proof out of the rules, whatever else ran.
+    s.commands.as_mut().unwrap()[0].dropped = true;
+    let says = |v: &Value, o: Outcome, why: &str| { let p = check(&s, v, o).join("\n"); assert!(p.contains(why), "{why}: {p}"); };
+    let mut v = with(&["cargo test --lib", "npx tsc"]);
+    skip(&mut v, "run:python3 scripts/proof.py");
+    says(&v, Outcome::Pass, "always applies");
+    let mut v = with(&["npx tsc"]);
+    skip(&mut v, "run:python3 scripts/proof.py");
+    skip(&mut v, "run:cargo test --lib");
+    says(&v, Outcome::Pass, "no whole proof of the project ran instead: run:cargo test --lib");
+    // Only the user can say that it isn't needed, and take that back.
+    let note = |id: &str, from: &str, said: &str| Note { id: id.into(), source: id.into(), at: 1, from: from.into(), question: String::new(), options: vec![], said: said.into(), superseded_by: None };
+    let mut v = with(&["cargo test --lib", "npx tsc"]);
+    skip(&mut v, "run:python3 scripts/proof.py");
+    let free = "`python3 scripts/proof.py` is no longer needed.";
+    for (notes, ok) in [(vec![note("MSG-1", "the coordinator", free)], false), (vec![note("MSG-1", decisions::USER, free)], true),
+        (vec![note("MSG-1", decisions::USER, free), note("MSG-2", decisions::USER, "Do run `python3 scripts/proof.py` after all.")], false)] {
+        let of = Spec { notes, ..s.clone() };
+        assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), ok, "{:?}", check(&of, &v, Outcome::Pass));
+        assert_eq!(brief::text("x", &job().1, &of, Route::Local, &Default::default()).contains("isn't needed any more by MSG-1"), ok);
+    }
     // Something else can't stand in for all of it.
     s.commands.as_mut().unwrap().remove(0);
     let mut v = complete(&s, "PASS", "");
@@ -399,6 +421,32 @@ fn the_newest_answer_wins() {
     assert!(notes[0].at > second.ts && notes[1].at > notes[0].at, "dated by the answer");
 }
 
+/// Two questions that differ only in what a cloud may not see are two questions, and a message the
+/// worker never got asks nothing.
+#[test]
+fn decisions_are_compared_whole_and_only_what_arrived_counts() {
+    let (s, t) = job();
+    let ask = |q: &str, a: &str| {
+        let d = s.add_decision(&t.project_id, &t.id, "Worker", q, &[], None).unwrap();
+        s.answer_decision(&d.id, a).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    };
+    ask("May I clear /home/ana/old?", "Yes");
+    ask("May I clear /home/ana/new?", "No, keep it");
+    ask("May I clear /home/ana/Old?", "Not that one either");
+    ask("may I  clear \"/home/ana/old\"", "Only the logs");
+    for (n, status) in [None, Some("sent"), Some("cloud_sent"), Some("cloud_acknowledged"), Some("failed"), Some("sending"), Some("cloud_pending"), Some("cloud_queued"), Some("cloud_sending"), Some("cloud_retry"),
+        Some("cloud_rejected"), Some("cloud_uncertain")].into_iter().enumerate() {
+        s.add_item(&t.id, "user", "Ana", &format!("Message {n}"), None, status, None).unwrap();
+    }
+    for cloud in [false, true] {
+        let notes = decisions::collect(&s, &t, "Ana", cloud, None).unwrap();
+        assert_eq!(notes.iter().filter(|n| !n.question.is_empty()).map(|n| n.superseded_by.as_deref()).collect::<Vec<_>>(), [Some("DEC-4"), None, None, None], "cloud: {cloud}");
+        assert_eq!(notes.iter().filter(|n| n.question.is_empty()).map(|n| n.said.as_str()).collect::<Vec<_>>(), ["Message 0", "Message 1", "Message 2", "Message 3"]);
+        assert_eq!(notes.iter().any(|n| n.text().contains("ana")), !cloud);
+    }
+}
+
 #[test]
 fn acceptance_criteria_are_items() {
     let of = |v: Value| checklist::acceptance(&v).into_iter().map(|c| (c.id, c.text)).collect::<Vec<_>>();
@@ -459,6 +507,56 @@ fn findings_keep_their_number() {
     assert_eq!(saved[0].report.as_ref().unwrap().findings.len(), 2, "kept whole");
 }
 
+/// What two reviewers say about one commit gives the same result whoever is first, and one of them
+/// can't take back what the other confirmed.
+#[test]
+fn one_reviewer_cant_clear_what_another_confirmed() {
+    let next = "d".repeat(40);
+    for swapped in [false, true] {
+        let (s, t) = job();
+        let save = |reviewer: &str, head: &str, v: &Value| {
+            let r = report::parse(&v.to_string()).unwrap();
+            store::save(&s, &store::New { round: None, reviewer, target: &t.id, head, state: "complete", verdict: &r.verdict, source: None, body: "raw", report: Some(&r), problems: &[] }).unwrap().1
+        };
+        let state = || store::findings(&s, &t.id).unwrap().into_iter().map(|k| (k.n, k.open, k.finding.blocking(), k.finding.title, k.head)).collect::<Vec<_>>();
+        assert_eq!(save("r1", HEAD, &complete(&spec(), "FAIL", "Loses a line")), [1]);
+        // At the next commit one still sees it, and the other calls it fixed, or a detail.
+        let seen = json!({"id": "R1", "status": "checked", "evidence": "Ran its reproduction again"});
+        let mut still = complete(&spec(), "FAIL", "Still loses a line");
+        still["findings"][0]["id"] = json!("R1");
+        still["checks"].as_array_mut().unwrap().push(seen.clone());
+        let mut fixed = complete(&spec(), "PASS", "");
+        fixed["checks"].as_array_mut().unwrap().push(seen);
+        let both = [("r1", &still), ("r2", &fixed)];
+        for (who, v) in if swapped { [both[1], both[0]] } else { both } {
+            // Each is asked about it, and isn't told what the other said.
+            assert_eq!(store::open_before(&s, &t.id, &next).unwrap().iter().map(|k| (k.n, k.finding.title.as_str())).collect::<Vec<_>>(), [(1, "Loses a line")]);
+            save(who, &next, v);
+        }
+        assert_eq!(state(), [(1, true, true, "Still loses a line".to_string(), next.clone())], "swapped: {swapped}");
+        assert!(held(&s, &t.id, &next).unwrap().unwrap().contains("R1") && held(&s, &t.id, HEAD).unwrap().is_none());
+        let mut small = still.clone();
+        small["findings"][0]["severity"] = json!("follow_up");
+        small["findings"][0]["title"] = json!("A detail");
+        save("r2", &next, &small);
+        assert!(state()[0].2 && state()[0].3 == "Still loses a line");
+        // Its own reviewer can take it back. The other one still calls it a detail.
+        save("r1", &next, &fixed);
+        assert_eq!(state(), [(1, true, false, "A detail".to_string(), next.clone())]);
+        assert!(held(&s, &t.id, &next).unwrap().is_none());
+        save("r2", &next, &fixed);
+        assert!(!state()[0].1);
+    }
+    // A confirmed problem isn't made small under its own number.
+    let mut s = spec();
+    s.checks.push(Check { id: "R1".into(), kind: Kind::Earlier, text: "Loses a line".into() });
+    s.known_findings.push(1);
+    let mut v = complete(&s, "PASS", "");
+    v["findings"] = complete(&s, "FAIL", "A detail")["findings"].clone();
+    for (k, x) in [("id", "R1"), ("severity", "follow_up"), ("kind", "other")] { v["findings"][0][k] = json!(x); }
+    assert!(check(&s, &v, Outcome::Pass).join("\n").contains("R1 was confirmed as blocking"));
+}
+
 /// Upgrading: a review that was under way finishes without a report, once, on its worker and for its
 /// commit. A read-only worker that was doing something else gets no exception.
 #[test]
@@ -505,7 +603,7 @@ fn only_reviews_under_way_at_the_update_are_legacy() {
     judged(&answered, HEAD);
     let resting = thread("read_only", "reviewer", "idle", "-");
     // The database as the version before left it.
-    s.conn().execute_batch("DROP TRIGGER review_answered; DROP TABLE review_answers; DROP TABLE review_findings; DROP TABLE review_reports; DROP TABLE review_rounds;").unwrap();
+    s.conn().execute_batch("DROP TRIGGER review_answered; DROP TABLE review_answers; DROP TABLE review_opinions; DROP TABLE review_findings; DROP TABLE review_reports; DROP TABLE review_rounds;").unwrap();
     init(&s.conn()).unwrap();
     init(&s.conn()).unwrap();
     let later = thread("read_only", "worker", "working", &task);

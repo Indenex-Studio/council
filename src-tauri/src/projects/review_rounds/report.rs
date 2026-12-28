@@ -4,7 +4,7 @@
 //! in a fenced `council-review` block above its `COUNCIL_VERDICT` line.
 
 use super::checklist::{Kind, Spec};
-use super::proof::{runs, shows, tests_passed, Shows};
+use super::proof::{runs, shows, tells_of_failure, tests_passed, Shows};
 use crate::projects::cloud::{Outcome, VERDICT_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -355,6 +355,10 @@ fn proof(spec: &Spec, r: &Report, tree: &str, verdict: Outcome, out: &mut Vec<St
     if !uncounted.is_empty() {
         out.push(format!("No test passed in {}, or the summary doesn't say how many did (for example \"212 passed, 0 failed, 3 skipped\"). A run that tested nothing proves nothing.", list(&uncounted)));
     }
+    let red: Vec<String> = runs.iter().filter(|x| x.passed() && shows(&x.command) > Shows::Nothing && tells_of_failure(&x.summary)).map(|x| format!("`{}`", x.command.trim())).collect();
+    if !red.is_empty() {
+        out.push(format!("Called passed, but the summary tells of a failure: {}. A run with a failure in it is a failed run. If nothing failed, say \"0 failed\".", list(&red)));
+    }
     let failed: Vec<String> = runs.iter().filter(|x| x.result == "failed").map(|x| format!("`{}`", x.command.trim())).collect();
     if !failed.is_empty() && verdict == Outcome::Pass {
         out.push(format!("PASS contradicts a failed run: {}.", list(&failed)));
@@ -366,24 +370,30 @@ fn proof(spec: &Spec, r: &Report, tree: &str, verdict: Outcome, out: &mut Vec<St
 
 /// Every build and test the project asks for was run whole, or says why it doesn't apply.
 fn required(spec: &Spec, r: &Report, verdict: Outcome, out: &mut Vec<String>) {
-    let (mut unrun, mut skipped) = (vec![], vec![]);
+    let (mut unrun, mut skipped, mut parts) = (vec![], vec![], vec![]);
+    let done = |command: &str, ok: bool| r.proof.runs.iter().any(|x| (!ok || x.passed()) && runs(&x.command, command));
+    let needed: Vec<_> = spec.commands.iter().flatten().filter(|c| spec.waived(c).is_none()).collect();
+    let whole = needed.iter().any(|c| c.whole && done(&c.command, verdict == Outcome::Pass));
     for need in spec.commands.iter().flatten() {
         let id = format!("run:{}", need.command);
-        let done = |ok: bool| r.proof.runs.iter().any(|x| (!ok || x.passed()) && runs(&x.command, &need.command));
         match r.checks.iter().find(|e| e.id.trim() == id).map(|e| e.status.as_str()) {
-            Some("checked") if !done(verdict == Outcome::Pass) => unrun.push(id),
-            Some("not_applicable") if need.whole && !need.dropped => skipped.push(id),
+            Some("checked") if !done(&need.command, verdict == Outcome::Pass) => unrun.push(id),
+            Some("not_applicable") if spec.waived(need).is_some() => {}
+            Some("not_applicable") if need.whole => skipped.push(id),
+            Some("not_applicable") if !whole => parts.push(id),
             _ => {}
         }
     }
     if !unrun.is_empty() {
-        out.push(format!("Marked checked, but the proof has no such run of the whole command: {}. A part of it, a filter, a preflight or the same command in another folder doesn't count.", list(&unrun)));
+        out.push(format!("Marked checked, but the proof has no such run of the whole command: {}. A part of it, a filter, a variable that can choose the tests, a preflight or the same command in another folder doesn't count.", list(&unrun)));
     }
     if !skipped.is_empty() {
-        out.push(format!("The project's own proof always applies: {}. Run it, or mark it blocked with what is missing.", list(&skipped)));
+        out.push(format!("The project's own proof always applies, also when this commit takes it out of the rules: {}. Run it, or mark it blocked with what is missing. Only the user can say that it isn't needed.", list(&skipped)));
     }
-    let named: Vec<&str> = spec.commands.iter().flatten().filter(|c| !c.dropped).map(|c| c.command.as_str()).collect();
-    if verdict == Outcome::Pass && !named.is_empty() && !named.iter().any(|c| r.proof.runs.iter().any(|x| x.passed() && runs(&x.command, c))) {
+    if !parts.is_empty() {
+        out.push(format!("Not run, and no whole proof of the project ran instead: {}. Run them, or mark them blocked with what is missing. Only the user can say that one isn't needed.", list(&parts)));
+    }
+    if verdict == Outcome::Pass && !needed.is_empty() && !needed.iter().any(|c| done(&c.command, true)) {
         out.push("PASS needs at least one of the builds and tests the project names, run whole. If none can run here, mark `proof` blocked and give BLOCKED.".into());
     }
     if verdict == Outcome::Pass && !r.proof.runs.is_empty() && !r.proof.runs.iter().any(|x| x.passed() && shows(&x.command) > Shows::Nothing) {
@@ -418,6 +428,9 @@ fn findings(spec: &Spec, r: &Report, out: &mut Vec<String>) {
             ("follow_up", k) if BLOCKING.contains(&k) => out.push(format!("{name} is a {k}, which always blocks. Make it blocking, or give it the kind `other` if it is none.")),
             ("blocking", _) => out.push(format!("{name} blocks, so its kind must be one of: {}.", BLOCKING.join(", "))),
             _ => out.push(format!("{name}: severity must be blocking or follow_up, and the kind of a follow-up is `other`.")),
+        }
+        if let Some(n) = f.known().filter(|n| f.severity == "follow_up" && spec.check(&format!("R{n}")) == Some(Kind::Earlier)) {
+            out.push(format!("{name}: R{n} was confirmed as blocking. If it is fixed, mark R{n} checked and say what you saw. If it was never right, mark it not_applicable with the reason. Report what is left of it under a new id."));
         }
         let check = f.check.trim();
         if let Some(newer) = spec.superseded(check) {

@@ -145,7 +145,7 @@ async fn the_users_instructions_reach_every_reviewer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_that_is_not_complete_counts_for_nothing() {
     for route in ROUTES {
-        for case in ["omission", "fake", "contradiction", "evidence", "preflight", "skipped", "same_finding", "not_applicable", "none"] {
+        for case in ["omission", "fake", "contradiction", "evidence", "preflight", "skipped", "red", "same_finding", "not_applicable", "none"] {
             let name = format!("{route}, {case}");
             let v = start(route).await;
             let mut report = v.report("PASS", "").await;
@@ -156,6 +156,7 @@ async fn a_report_that_is_not_complete_counts_for_nothing() {
                 "evidence" => { report["proof"] = json!({}); "The proof lists no run" }
                 "preflight" => { report["proof"]["runs"] = json!([{"command": "python3 scripts/proof.py --check", "result": "passed", "exit_code": 0, "summary": "All 9 tools are there"}]); "really ran" }
                 "skipped" => { report["proof"]["runs"][0]["summary"] = json!("0 passed, 12 skipped"); "No test passed" }
+                "red" => { report["proof"]["runs"][0]["summary"] = json!("11 passed, 1 failed"); "tells of a failure" }
                 // Another spelling of a number is no second finding.
                 "same_finding" => {
                     report = v.report("FAIL", "Old settings are lost").await;
@@ -448,9 +449,19 @@ async fn the_repositorys_proof_is_required() {
             let mut report = whole.clone();
             // A web reviewer is reminded once.
             let less = ["python3 scripts/proof.py --check", "cargo test"];
+            if file == "rules-before" && route != "web" {
+                // The commit took it out of the rules, and the reviewer calls that a reason.
+                let mut skip = report.clone();
+                *skip["checks"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == "run:python3 scripts/proof.py").unwrap() =
+                    json!({"id": "run:python3 scripts/proof.py", "status": "not_applicable", "reason": "This commit removes it from the rules"});
+                skip["proof"]["runs"][0]["command"] = json!("cargo check");
+                let told = v.answer("PASS", &v.head, "All good.", Some(&skip)).await.unwrap();
+                assert!(told.contains("Only the user can say that it isn't needed"), "{route}: {told}");
+                v.counts_for_nothing(route).await;
+            }
             for command in if route != "web" { &less[..] } else if file == "rules" { &less[..1] } else { &less[1..] } {
                 report["proof"]["runs"][0]["command"] = json!(command);
-                if route == "local" { fixture::seen(&v.st, &v.r.id, whole["proof"]["tree"].as_str().unwrap(), command, "passed"); }
+                if route == "local" { fixture::seen(&v.st, &v.r.id, &v.head, command, "passed"); }
                 let told = v.answer("PASS", &v.head, "All good.", Some(&report)).await;
                 // A cloud reviewer is told once; what it is told later is another step's.
                 if let Some(told) = told { assert!(told.contains("run:python3 scripts/proof.py"), "{route}: {told}"); }
@@ -469,21 +480,157 @@ async fn the_repositorys_proof_is_required() {
 async fn a_local_pass_needs_runs_council_saw() {
     let v = start("local").await;
     let mut report = v.report("PASS", "").await;
-    let tree = report["proof"]["tree"].as_str().unwrap().to_string();
     report["proof"]["runs"][0]["command"] = json!("cargo test --lib");
     let deny = |told: Option<String>| assert!(told.unwrap().contains("Council has no passing run of `cargo test --lib`"));
+    // Its parent can have the same files. It is still another commit.
+    fixture::seen(&v.st, &v.r.id, &"8".repeat(40), "cargo test --lib", "passed");
     deny(v.answer("PASS", &v.head, "All good.", Some(&report)).await);
     // Someone else's run, another tree's, and one that failed.
-    fixture::seen(&v.st, &v.t.id, &tree, "cargo test --lib", "passed");
+    fixture::seen(&v.st, &v.t.id, &v.head, "cargo test --lib", "passed");
     fixture::seen(&v.st, &v.r.id, &"9".repeat(40), "cargo test --lib", "passed");
     deny(v.answer("PASS", &v.head, "All good.", Some(&report)).await);
-    fixture::seen(&v.st, &v.r.id, &tree, "cargo test --lib", "failed");
+    fixture::seen(&v.st, &v.r.id, &v.head, "cargo test --lib", "failed");
     deny(v.answer("PASS", &v.head, "All good.", Some(&report)).await);
     v.counts_for_nothing("local").await;
-    fixture::seen(&v.st, &v.r.id, &tree, "cargo test --lib", "passed");
+    fixture::seen(&v.st, &v.r.id, &v.head, "cargo test --lib", "passed");
     assert_eq!(v.answer("PASS", &v.head, "All good.", Some(&report)).await, None);
     assert_eq!(v.verdicts(), ["passed"]);
     v.end().await;
+}
+
+/// A failure charges the worker, so what it says about runs has to be true too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_failure_needs_the_failed_run_it_claims() {
+    let v = start("local").await;
+    let mut report = v.report("FAIL", "Loses the last line").await;
+    report["proof"]["runs"] = json!([{"command": "cargo test --lib", "result": "failed", "exit_code": 101, "summary": "11 passed, 1 failed"}]);
+    for state in ["", "passed", "error", "interrupted"] {
+        if !state.is_empty() { fixture::seen(&v.st, &v.r.id, &v.head, "cargo test --lib", state); }
+        let told = v.answer("FAIL", &v.head, "Broken.", Some(&report)).await.unwrap();
+        assert!(told.contains("Council has no failed run of `cargo test --lib`"), "{state}: {told}");
+        v.counts_for_nothing(state).await;
+    }
+    fixture::seen(&v.st, &v.r.id, &v.head, "cargo test --lib", "failed");
+    assert_eq!(v.answer("FAIL", &v.head, "Broken.", Some(&report)).await, None);
+    assert_eq!(v.verdicts(), ["failed"]);
+    v.end().await;
+}
+
+/// A second reviewer's complete pass doesn't clear what the first one confirmed on the same commit,
+/// and the first one can't drop it without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_blocker_holds_the_commit_whoever_passes_it() {
+    for route in ROUTES {
+        for first in [true, false] {
+            let v = start(route).await;
+            let other = v.st.store.create_thread(&v.t.project_id, "Review", "Inspect", "claude", v.r.account_id.as_deref().unwrap(), None, "read_only", "user").unwrap();
+            let g = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: other.id.clone(), project_id: v.t.project_id.clone() };
+            let args = |passed: bool| json!({"id": v.t.id, "expected_sha": v.head, "passed": passed, "summary": "Loses the last line"});
+            let pass = v.report("PASS", "").await;
+            if first { fixture::record(&v.st, &g, &args(false)).await.unwrap(); }
+            assert_eq!(v.answer("PASS", &v.head, "All good.", Some(&pass)).await, None, "{route}");
+            if !first { fixture::record(&v.st, &g, &args(false)).await.unwrap(); }
+            std::thread::sleep(Duration::from_millis(2));
+            assert!(review_gate(&v.st, &v.t).await.is_err(), "{route}, {first}");
+            let held = || crate::projects::review_rounds::held(&v.st.store, &v.t.id, &v.head).unwrap();
+            assert!(held().unwrap().contains("R1"), "{route}, {first}");
+            // The one that found it has to say what became of it.
+            let e = fixture::record(&v.st, &g, &args(true)).await.unwrap_err().to_string();
+            assert!(e.contains("Not covered: R1"), "{route}: {e}");
+            assert!(held().is_some());
+            fixture::record(&v.st, &g, &args(true)).await.unwrap();
+            assert!(held().is_none(), "{route}, {first}");
+            review_gate(&v.st, &v.t).await.unwrap();
+            v.end().await;
+        }
+    }
+}
+
+/// The user's rules for graphical work are part of a graphical worker's review, and of no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn graphical_work_is_judged_by_its_rules() {
+    for route in ROUTES {
+        for how in ["visual", "signoff", "plain"] {
+            let v = start_on(route, "Review it", |_, st, t| {
+                st.settings.write().unwrap().visual_rules = "Show renders from /home/ana/renders. Prove them with `make test-renders`.".into();
+                match how {
+                    "visual" => { st.store.conn().execute("UPDATE threads SET visual=1 WHERE id=?1", [&t.id]).unwrap(); }
+                    "signoff" => { st.store.add_item(&t.id, "signoff", "You", "Fine", None, Some("approved"), None).unwrap(); }
+                    _ => {}
+                }
+            }).await;
+            let graphical = how != "plain";
+            for part in ["are the item [visual]", "Show renders from", "[run:make test-renders]"] {
+                assert_eq!(v.r.task.contains(part), graphical, "{route}, {how}: {part} in {}", v.r.task);
+            }
+            assert_eq!(v.r.task.contains("/home/ana"), graphical && route == "local", "{route}, {how}");
+            let mut report = v.report("PASS", "").await;
+            if graphical {
+                report["checks"].as_array_mut().unwrap().retain(|e| e["id"] != "visual");
+                let told = v.answer("PASS", &v.head, "All good.", Some(&report)).await.unwrap();
+                assert!(told.contains("Not covered: visual"), "{route}, {how}: {told}");
+                v.counts_for_nothing(route).await;
+            }
+            v.end().await;
+        }
+    }
+}
+
+/// A cloud worker gets the findings without private details, whoever sends them. The record on this
+/// computer keeps every word.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_for_a_cloud_worker_holds_no_private_details() {
+    for route in ROUTES {
+        let (d, st, sink, t) = claude_fixture().await;
+        let head = "c".repeat(40);
+        fs::write(d.path().join("head"), &head).unwrap();
+        fs::write(d.path().join("message"), claude_cloud::done_line(&t, 0)).unwrap();
+        enable_handoffs(&st, &t);
+        let r = st.store.create_thread(&t.project_id, "Review", "Inspect", if route == "codex" { "codex" } else { "claude" }, t.account_id.as_deref().unwrap(), None, "read_only", "user").unwrap();
+        st.store.conn().execute("UPDATE threads SET cloud=?2 WHERE id=?1", rusqlite::params![r.id, route != "local"]).unwrap();
+        let r = st.store.thread(&r.id).unwrap();
+        let spec = fixture::round(&st, &r.id, &t.id, &head).await.unwrap().spec;
+        let report = fixture::report(&spec, "FAIL", "Reads /home/ana/private.txt with password = demo-value").to_string();
+        let given = crate::projects::review_rounds::Given::arguments(false, "Broken in /home/ana/work.", Some(&json!(report)));
+        crate::mcp::tools::record_verdict(&st, &r, &mut st.store.thread(&t.id).unwrap(), &given, &head, &r.backend, "Reviewer").await.unwrap();
+        for _ in 0..3 { autopilot::advance(&st, &sink, &t.id).await; }
+        let sent = || fs::read_to_string(d.path().join("followups")).unwrap_or_default();
+        super::cloud_autopilot_tests::eventually("the correction", || sent().contains("Fix the findings below")).await;
+        let g = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: t.project_id.clone(), thread_id: "fixture".into() };
+        crate::mcp::tools::call(&st, &g, "message_worker", &json!({"id": t.id, "text": "Again, from the review:\nBroken in /home/ana/work.\nUse /opt/tools as I said."})).await.unwrap();
+        let all = sent();
+        assert!(all.contains("[withheld]") && !all.contains("demo-value") && !all.contains("/home/ana") && all.contains("/opt/tools"), "{route}: {all}");
+        let kept = st.store.items(&t.id, None).unwrap().into_iter().find(|i| i.kind == "review").unwrap().text;
+        assert!(kept.contains("/home/ana/private.txt") && kept.contains("demo-value") && kept.contains("/home/ana/work"), "{route}: {kept}");
+    }
+}
+
+/// GitHub is out of reach while a cloud verdict is read: the reviewer has answered, so it is neither
+/// asked nor retired, and the same verdict counts on a later pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verdict_that_cant_be_checked_now_is_read_again() {
+    for route in ["codex", "web"] {
+        for reminded in [false, true] {
+            let v = start(route).await;
+            let report = v.report("PASS", "").await;
+            v.st.store.conn().execute("UPDATE review_rounds SET spec=json_set(spec,'$.files',NULL) WHERE target=?1", [&v.t.id]).unwrap();
+            if reminded {
+                v.st.store.conn().execute("INSERT INTO autopilot_actions(thread_id,sha,action,created_at,completed) VALUES(?1,'','remind',1,1)", [&v.r.id]).unwrap();
+            }
+            fs::write(v.d.path().join("unreachable"), "2").unwrap();
+            assert_eq!(v.answer("PASS", &v.head, "All good.", Some(&report)).await, None, "{route}, {reminded}");
+            for pass in 0..2 {
+                v.counts_for_nothing(route).await;
+                assert_ne!(v.st.store.thread(&v.r.id).unwrap().status, "done", "{route}, {reminded}, {pass}");
+                let steps = autopilot::history(&v.st, &v.r.id).unwrap();
+                assert!(!steps.iter().any(|c| c.action == "silent" || (c.action == "remind" && !reminded)), "{route}, {pass}: {steps:?}");
+                assert!(fixture::saved(&v.st.store, &v.t.id).is_empty());
+                autopilot::advance(&v.st, &v.st.sink(), &v.r.id).await;
+            }
+            assert_eq!(v.verdicts(), ["passed"], "{route}, {reminded}");
+            v.end().await;
+        }
+    }
 }
 
 /// The worker pushes while Council checks a report: it is kept as refused, gives nothing a number,

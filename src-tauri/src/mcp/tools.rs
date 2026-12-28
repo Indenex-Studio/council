@@ -761,7 +761,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
                 return message_local_worker(st, &sink, &t, args).await;
             }
             let text = s(args, "text")?;
-            let text = if t.cloud && t.profile == "read_only" { review_rounds::cloud_safe(text) } else { text.to_string() };
+            let text = review_rounds::outgoing(&st.store, &t, text)?;
             projects::send(st.clone(), sink, &t.id, &text, "Coordinator").await?;
             if t.cloud && t.backend == "codex" {
                 return Ok(format!("Queued a follow-up turn for thread {} ({}). Delivery is unconfirmed. Council retries explicit busy rejections up to three times.", t.number, t.title));

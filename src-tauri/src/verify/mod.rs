@@ -601,17 +601,18 @@ impl Service {
 
     /// A finished run, for tests of what Council makes of it.
     #[cfg(test)]
-    pub fn note_run(&self, thread: &str, tree: &str, command: &str, state: &str) {
+    pub fn note_run(&self, thread: &str, sha: &str, command: &str, state: &str) {
         let (dir, command) = command.strip_prefix("cd ").and_then(|c| c.split_once(" && ")).unwrap_or(("", command));
-        self.db().execute("INSERT INTO runs(id,key,project_id,thread_id,command,dir,tree,source,lane,state,queued_ms,log_path,reusable) VALUES(?1,?1,'p',?2,?3,?7,?4,'commit','light',?5,?6,'',0)",
-            params![uuid::Uuid::new_v4().to_string(), thread, command, tree, state, now_ms(), dir]).unwrap();
+        self.db().execute("INSERT INTO runs(id,key,project_id,thread_id,command,dir,tree,source,lane,state,queued_ms,log_path,reusable) VALUES(?1,?1,'p',?2,?3,?7,'-','commit '||?4,'light',?5,?6,'',0)",
+            params![uuid::Uuid::new_v4().to_string(), thread, command, sha, state, now_ms(), dir]).unwrap();
     }
 
-    /// The finished runs one session started on a tree, oldest first.
-    pub fn runs_of(&self, thread: &str, tree: &str) -> Result<Vec<Record>> {
+    /// The finished runs one session itself started on a commit, oldest first. One on another commit
+    /// with the same files, or on files in a worktree, isn't among them.
+    pub fn runs_of(&self, thread: &str, sha: &str) -> Result<Vec<Record>> {
         let db = self.db();
-        let mut q = db.prepare(&format!("SELECT {COLUMNS} FROM runs WHERE thread_id=?1 AND tree=?2 AND state NOT IN ('queued','running') ORDER BY queued_ms, rowid"))?;
-        let rows = q.query_map(params![thread, tree], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut q = db.prepare(&format!("SELECT {COLUMNS} FROM runs WHERE thread_id=?1 AND source='commit '||?2 AND state NOT IN ('queued','running') ORDER BY queued_ms, rowid"))?;
+        let rows = q.query_map(params![thread, sha], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 

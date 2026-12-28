@@ -22,6 +22,9 @@ pub struct Note {
     pub superseded_by: Option<String>,
 }
 
+/// Whose word can change what a review needs.
+pub const USER: &str = "the user";
+
 impl Note {
     pub fn text(&self) -> String {
         let when = date(self.at);
@@ -36,7 +39,6 @@ impl Note {
 /// Decisions of this job, oldest first. `known` holds the ones this round started
 /// with: they keep their numbers, and only the user's own messages are added to them.
 pub fn collect(store: &Store, t: &Thread, user: &str, cloud: bool, known: Option<&[Note]>) -> Result<Vec<Note>> {
-    let safe = |s: &str| if cloud { cloud_safe(s) } else { s.to_string() };
     let mut found: Vec<Note> = vec![];
     let answered = super::store::answered(store)?;
     for d in store.decisions(&t.project_id)? {
@@ -50,8 +52,8 @@ pub fn collect(store: &Store, t: &Thread, user: &str, cloud: bool, known: Option
             continue;
         }
         found.push(Note {
-            id: String::new(), at: answered.get(&d.id).copied().unwrap_or(d.ts), source: d.id, from: "the user".into(), question: safe(d.question.trim()),
-            options: d.options.iter().map(|o| safe(o)).collect(), said: safe(answer.trim()), superseded_by: None,
+            id: String::new(), at: answered.get(&d.id).copied().unwrap_or(d.ts), source: d.id, from: USER.into(), question: d.question.trim().into(),
+            options: d.options.clone(), said: answer.trim().into(), superseded_by: None,
         });
     }
     let items = store.items(&t.id, None)?;
@@ -61,18 +63,28 @@ pub fn collect(store: &Store, t: &Thread, user: &str, cloud: bool, known: Option
         if !own && known.is_some_and(|k| !k.iter().any(|n| n.source == i.id)) {
             continue;
         }
-        let from = if own { "the user" } else { "the coordinator" };
-        found.push(Note { id: String::new(), source: i.id.clone(), at: i.created_at, from: from.into(), question: String::new(), options: vec![], said: safe(i.text.trim()), superseded_by: None });
+        let from = if own { USER } else { "the coordinator" };
+        found.push(Note { id: String::new(), source: i.id.clone(), at: i.created_at, from: from.into(), question: String::new(), options: vec![], said: i.text.trim().into(), superseded_by: None });
     }
     found.sort_by_key(|n| n.at);
     number(&mut found, known.unwrap_or_default());
+    // On the full texts: two questions can look the same once their private parts are gone.
     supersede(&mut found);
+    if cloud {
+        for n in &mut found {
+            n.question = cloud_safe(&n.question);
+            n.said = cloud_safe(&n.said);
+            n.options.iter_mut().for_each(|o| *o = cloud_safe(o));
+        }
+    }
     Ok(found)
 }
 
-/// A message to the worker from a person or the coordinator, after its assignment.
+/// A message from a person or the coordinator that reached the worker after its assignment. One that
+/// failed, still waits, or may not have arrived asks nothing of the work.
 fn told(i: &Item, t: &Thread) -> bool {
-    i.kind == "user" && i.label != "Council" && !i.text.trim().is_empty() && i.status.as_deref() != Some("cloud_rejected") && i.text.trim() != t.task.trim()
+    let arrived = matches!(i.status.as_deref(), None | Some("sent" | "cloud_sent" | "cloud_acknowledged"));
+    i.kind == "user" && i.label != "Council" && !i.text.trim().is_empty() && arrived && i.text.trim() != t.task.trim()
 }
 
 /// Whether a text names this worker: by its id, as `T12`, or as "thread 12" or "worker 12".
@@ -104,9 +116,14 @@ fn number(notes: &mut [Note], known: &[Note]) {
     }
 }
 
-/// The same question answered again: only the newest answer stands.
+/// The same question answered again: only the newest answer stands. It is the same with other spaces,
+/// capitals or punctuation around its words, but a path or a name with signs in it counts as written.
 fn supersede(notes: &mut [Note]) {
-    let key = |n: &Note| n.question.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase();
+    let word = |w: &str| {
+        let w = w.trim_end_matches(['.', ',', ';', ':', '?', '!', '"', '\'', ')', '`']).trim_start_matches(['"', '\'', '(', '`']);
+        if w.chars().all(char::is_alphanumeric) { w.to_lowercase() } else { w.to_string() }
+    };
+    let key = |n: &Note| n.question.split_whitespace().map(word).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
     for at in 0..notes.len() {
         let k = key(&notes[at]);
         if k.is_empty() {

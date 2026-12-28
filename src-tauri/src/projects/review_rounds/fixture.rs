@@ -18,7 +18,7 @@ pub async fn round(st: &AppState, reviewer: &str, target: &str, head: &str) -> O
     // What a reviewer on this computer ran through `verify`.
     if !r.cloud {
         for x in runs(&round.spec) {
-            seen(st, &r.id, round.spec.tree.as_deref().unwrap(), x["command"].as_str().unwrap(), "passed");
+            seen(st, &r.id, head, x["command"].as_str().unwrap(), "passed");
         }
     }
     Some(round)
@@ -34,8 +34,8 @@ fn runs(spec: &Spec) -> Vec<Value> {
 }
 
 /// A run in Council's own records.
-pub fn seen(st: &AppState, thread: &str, tree: &str, command: &str, state: &str) {
-    crate::verify::service(&st.paths.data).unwrap().note_run(thread, tree, command, state);
+pub fn seen(st: &AppState, thread: &str, sha: &str, command: &str, state: &str) {
+    crate::verify::service(&st.paths.data).unwrap().note_run(thread, sha, command, state);
 }
 
 /// A report that covers all of it. A failure carries one blocking finding named after `summary`.

@@ -1324,6 +1324,8 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
                     )
                 };
                 for finding in &findings {
+                    // The worker's record keeps the finding whole.
+                    let finding = if t.cloud { review_rounds::cloud_safe(finding) } else { finding.clone() };
                     text.push_str(&format!("\n- {finding}"));
                 }
                 send_step(st, sink, &t.id, &text, || release(st, &t.id, &head, "correct")).await?;
@@ -1675,6 +1677,15 @@ async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Re
 /// step finds it running and does nothing.
 async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, attempt: u32) -> Result<()> {
     let action = format!("resume:{attempt}");
+    // Restarted, stopped or replaced since this pass read it. What follows was read for that failure,
+    // and the turn after it may have ended in another way.
+    let moved = || Ok::<bool, anyhow::Error>({
+        let current = st.store.thread(&t.id)?;
+        current.status != "failed" || current.generation != t.generation || current.updated_at != t.updated_at || super::net::message_under_way(st, &current)
+    });
+    if moved()? {
+        return Ok(());
+    }
     if claim(st, &t.id, "", &crash_seen(t), None)? {
         complete(st, &t.id, "", &crash_seen(t));
     }
@@ -1708,9 +1719,7 @@ async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str,
         release(st, &t.id, head, &action);
         return Ok(());
     };
-    // Restarted, stopped or replaced since this pass read it.
-    let current = st.store.thread(&t.id)?;
-    if current.status != "failed" || current.generation != t.generation || current.updated_at != t.updated_at || super::net::message_under_way(st, &current) {
+    if moved()? {
         release(st, &t.id, head, &action);
         return Ok(());
     }
@@ -2995,9 +3004,12 @@ async fn web_reviewer(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: &str)
 }
 
 async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: &str) -> Result<()> {
-    // A verdict that can't be read or recorded doesn't end the pass: a silent session still ends.
+    // A verdict that doesn't count doesn't end the pass: a silent session still ends.
     if let Err(e) = cloud_verdict(st, r, target).await {
         eprintln!("council: cloud review by thread {} not recorded: {e:#}", r.number);
+        if e.is::<ReadLater>() {
+            return Ok(()); // its verdict is there: the next pass reads it again
+        }
     }
     if !super::same_turn(st, r)? {
         return Ok(());

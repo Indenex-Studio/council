@@ -71,12 +71,16 @@ async fn plan(st: &AppState, t: &Thread, head: &str, cloud: bool, reviewer: Opti
     let finished: BTreeSet<&str> = reports.iter().filter(|r| r.head == head && r.state == "complete").map(|r| r.reviewer.as_str()).collect();
     let mut back = brief::Background::default();
     let mut known = vec![];
-    for k in store::findings(&st.store, &t.id)?.into_iter().filter(|k| k.open && k.head != head) {
+    let mut open = store::open_before(&st.store, &t.id, head)?;
+    // Its own blocking ones on this commit, if it is asked again: it has to say what became of them.
+    for k in reviewer.map(|r| store::own_open(&st.store, r, &t.id, head)).transpose()?.into_iter().flatten().filter(|k| k.finding.blocking()) {
+        open.retain(|o| o.n != k.n);
+        open.push(k);
+    }
+    for k in open {
         known.push(k.n);
         if k.finding.blocking() {
-            let f = &k.finding;
-            let text = format!("[R{}] {} [{}] Where: {}. Reproduce: {} Fixed when: {}", k.n, f.title, f.kind, f.locations.join("; "), f.reproduction, f.acceptance);
-            checks.push(Check { id: format!("R{}", k.n), kind: Kind::Earlier, text: if cloud { cloud_safe(&text) } else { text } });
+            checks.push(earlier(&k, cloud));
         } else {
             back.follow_ups.push(k);
         }
@@ -85,6 +89,13 @@ async fn plan(st: &AppState, t: &Thread, head: &str, cloud: bool, reviewer: Opti
     let mut spec = Spec { head: head.into(), cloud, task, checks, acceptance: shown.join("\n"), ..Default::default() };
     for (id, text) in checklist::STANDING {
         spec.checks.push(Check { id: id.into(), kind: Kind::Standing, text: text.into() });
+    }
+    spec.visual = visual_rules(st, t)?;
+    if cloud {
+        spec.visual = cloud_safe(&spec.visual);
+    }
+    if !spec.visual.is_empty() {
+        spec.checks.push(Check { id: checklist::VISUAL.into(), kind: Kind::Standing, text: "The user's rules for graphical work.".into() });
     }
     spec.add_notes(decisions::collect(&st.store, t, &st.settings().user_name, cloud, None)?);
     // Without GitHub now, the reviewer lists the files itself and Council reads them for the verdict.
@@ -99,6 +110,42 @@ async fn plan(st: &AppState, t: &Thread, head: &str, cloud: bool, reviewer: Opti
     known.dedup();
     spec.known_findings = known;
     Ok((spec, back))
+}
+
+/// The user's rules for graphical work, if this work is graphical. Older workers can have a visual
+/// sign-off without being marked as such. The reviewer isn't graphical, so its own rules leave them out.
+fn visual_rules(st: &AppState, t: &Thread) -> Result<String> {
+    let rules = st.settings().visual_rules.trim().to_string();
+    let graphical = t.visual || (!rules.is_empty() && st.store.items(&t.id, None)?.iter().any(|i| i.kind == "signoff"));
+    Ok(if graphical { rules } else { String::new() })
+}
+
+/// What a cloud worker may be sent of `text`: a review's words lose their private details, whoever
+/// passes them on. The record on this computer keeps them.
+pub(crate) fn outgoing(store: &Store, t: &Thread, text: &str) -> Result<String> {
+    if !t.cloud {
+        return Ok(text.into());
+    }
+    if t.profile == "read_only" {
+        return Ok(cloud_safe(text));
+    }
+    let mut out = text.to_string();
+    for i in store.items(&t.id, None)?.iter().filter(|i| i.kind == "review") {
+        for part in std::iter::once(i.text.trim()).chain(i.text.lines().map(str::trim)) {
+            let safe = cloud_safe(part);
+            if safe != part && out.contains(part) {
+                out = out.replace(part, &safe);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The item for a blocking finding of an earlier report.
+fn earlier(k: &store::Known, cloud: bool) -> Check {
+    let f = &k.finding;
+    let text = format!("[R{}] {} [{}] Where: {}. Reproduce: {} Fixed when: {}", k.n, f.title, f.kind, f.locations.join("; "), f.reproduction, f.acceptance);
+    Check { id: format!("R{}", k.n), kind: Kind::Earlier, text: if cloud { cloud_safe(&text) } else { text } }
 }
 
 /// What Council itself reads about a commit.
@@ -129,18 +176,22 @@ async fn resolve(st: &AppState, t: &Thread, spec: &mut Spec) -> Result<()> {
     };
     ensure!(facts.tree.len() == 40 && facts.tree.bytes().all(|b| b.is_ascii_hexdigit()), "Unexpected tree of {head}");
     let settings = st.settings();
-    let own = [settings.worker_rules.as_str(), &settings.reviewer_rules, &project.instructions].join("\n\n");
+    let own = [settings.worker_rules.as_str(), &settings.reviewer_rules, &visual_rules(st, t)?, &project.instructions].join("\n\n");
     let own = if spec.cloud { cloud_safe(&own) } else { own };
     let mut all = proof::commands(&own, "the user's instructions");
     for (name, text) in &facts.rules {
         all.extend(proof::commands(text, name));
     }
-    // A commit can't take a proof off the list by changing the rules: its reviewer has to say why.
+    // A commit can't take a proof off the list by changing the rules: only the user can.
     for (name, text) in &facts.earlier {
         all.extend(proof::commands(text, name).into_iter().map(|r| proof::Required { dropped: true, ..r }));
     }
     let mut seen = BTreeSet::new();
     all.retain(|r| seen.insert(r.command.clone()));
+    let asked = proof::commands(&own, "");
+    for r in all.iter_mut().filter(|r| proof::waives(&own, &r.command) && !asked.iter().any(|a| a.command == r.command)) {
+        r.waived = Some("the user's instructions".into());
+    }
     spec.commands = Some(all);
     spec.tree = Some(facts.tree);
     spec.files = Some(facts.files.into_iter().collect());
@@ -291,9 +342,6 @@ pub(crate) async fn check(st: &AppState, reviewer: &Thread, t: &Thread, head: &s
             }
         }
     }
-    store::save_spec(&st.store, &round)?;
-    let spec = &round.spec;
-
     let report = match given.report.as_deref().map(report::parse) {
         Some(Ok(r)) => Some(r),
         Some(Err(e)) => {
@@ -302,6 +350,17 @@ pub(crate) async fn check(st: &AppState, reviewer: &Thread, t: &Thread, head: &s
         }
         None => None,
     };
+    if let Some(r) = &report {
+        // A blocking finding this reviewer confirmed on this commit doesn't go away by being left out.
+        let named = store::numbered(&st.store, &reviewer.id, &t.id, head, r)?;
+        for k in store::own_open(&st.store, &reviewer.id, &t.id, head)?.iter().filter(|k| k.finding.blocking() && !named.contains(&k.n)) {
+            if round.spec.check(&format!("R{}", k.n)).is_none() {
+                round.spec.checks.push(earlier(k, round.spec.cloud));
+            }
+        }
+    }
+    store::save_spec(&st.store, &round)?;
+    let spec = &round.spec;
     if let Some(r) = &report {
         problems.extend(report::problems(spec, r, given.outcome, head));
         problems.extend(store::doubled(&st.store, &reviewer.id, &t.id, head, r)?);
@@ -312,8 +371,8 @@ pub(crate) async fn check(st: &AppState, reviewer: &Thread, t: &Thread, head: &s
         if given.outcome == Outcome::Pass && super::autopilot::builds_held(reviewer) {
             problems.push("PASS needs a proof you ran, and nothing may be built or tested where this review runs. If nothing must change, mark `proof` blocked and give BLOCKED.".into());
         }
-        if let (false, Outcome::Pass, Some(tree)) = (cloud, given.outcome, &spec.tree) {
-            problems.extend(unseen(st, &reviewer.id, tree, r));
+        if !cloud {
+            problems.extend(unseen(st, &reviewer.id, head, r));
         }
     }
     Ok(Checked::Report { round: round.id, report, problems })
@@ -371,16 +430,26 @@ pub(crate) fn keep_refused(st: &AppState, reviewer: &Thread, t: &Thread, head: &
     }
 }
 
-/// Local reviewers build through Council, so it knows which runs of this tree they started and how
-/// those ended. A run it doesn't know of is no proof.
-fn unseen(st: &AppState, reviewer: &str, tree: &str, r: &Report) -> Vec<String> {
-    let runs = crate::verify::service(&st.paths.data).and_then(|s| s.runs_of(reviewer, tree)).unwrap_or_else(|e| {
+/// Local reviewers build through Council, so it knows which runs of this very commit they started and
+/// how those ended. A result it doesn't know of proves nothing, neither a pass nor a failure.
+fn unseen(st: &AppState, reviewer: &str, head: &str, r: &Report) -> Vec<String> {
+    let runs = crate::verify::service(&st.paths.data).and_then(|s| s.runs_of(reviewer, head)).unwrap_or_else(|e| {
         eprintln!("council: the runs of a review can't be read: {e:#}");
         vec![]
     });
-    let seen: Vec<(String, String, bool)> = runs.into_iter().map(|r| (r.command, r.dir, r.state == "passed")).collect();
-    r.proof.runs.iter().filter(|x| x.passed() && !proof::backed(&x.command, &seen))
-        .map(|x| format!("Council has no passing run of `{}` on this commit that you started, or its last one failed. Call `verify` with this commit and fresh true.", x.command.trim())).collect()
+    let seen: Vec<(String, String, proof::End)> = runs.into_iter().map(|r| {
+        let end = match r.state.as_str() {
+            // With a note, the files changed while it ran.
+            "passed" if r.note.is_none() => proof::End::Passed,
+            "failed" | "timed_out" => proof::End::Failed,
+            _ => proof::End::Neither,
+        };
+        (r.command, r.dir, end)
+    }).collect();
+    r.proof.runs.iter().filter_map(|x| {
+        let (end, what) = if x.passed() { (proof::End::Passed, "passing") } else { (proof::End::Failed, "failed") };
+        (!proof::backed(&x.command, end, &seen)).then(|| format!("Council has no {what} run of `{}` on this commit that you started, or its last one ended otherwise. Call `verify` with this commit and fresh true, and give the result it shows.", x.command.trim()))
+    }).collect()
 }
 
 fn shown(id: &str, summary: &str, r: &Report, numbers: &[i64], head: &str) -> String {
@@ -413,10 +482,14 @@ pub(crate) fn missing(st: &AppState, target: &str, report: &str) -> Option<Strin
     (!rows.is_empty()).then(|| rows.join("; "))
 }
 
-/// Why this commit can't be finished or published although a review passed it: another reviewer
-/// said that something must change, in a report that doesn't count yet. A later complete verdict
-/// on the same commit settles it.
+/// Why this commit can't be finished or published although a review passed it: a reviewer confirmed a
+/// blocking finding on it, or said that something must change in a report that doesn't count yet. The
+/// first is settled by its own reviewer or by a new commit, the second by a later complete verdict.
 pub(crate) fn held(store: &Store, target: &str, head: &str) -> Result<Option<String>> {
+    let there: Vec<String> = store::findings(store, target)?.iter().filter(|k| k.open && k.head == head && k.finding.blocking()).map(|k| format!("R{}", k.n)).collect();
+    if !there.is_empty() {
+        return Ok(Some(format!("A reviewer confirmed that this commit must change: {}. It takes a new commit, or that reviewer's own word that it isn't so.", there.join(", "))));
+    }
     let failed = |r: &store::Saved| r.verdict == "FAIL" || r.report.as_ref().is_some_and(|x| x.findings.iter().any(|f| f.blocking()));
     let Some(open) = store::reports(store, target)?.into_iter().rev().find(|r| r.head == head && r.state == "incomplete" && failed(r)) else { return Ok(None) };
     let settled = store.items(target, None)?.iter().any(|i| i.kind == "review" && i.created_at >= open.at && i.data.as_ref().is_some_and(|d| d["expected_sha"] == head && d["invalidated"] != true));

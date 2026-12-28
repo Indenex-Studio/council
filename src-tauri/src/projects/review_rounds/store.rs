@@ -66,6 +66,20 @@ CREATE TABLE review_findings(
     PRIMARY KEY(target, n),
     UNIQUE(target, reviewer, first_head, key)
 );
+-- What each reviewer says about a finding at one commit: still there, or not. `review_findings` holds
+-- what follows from all of them.
+CREATE TABLE review_opinions(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    target TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    n INTEGER NOT NULL,
+    head TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    there INTEGER NOT NULL,
+    severity TEXT,
+    body TEXT,
+    report TEXT NOT NULL,
+    UNIQUE(target, n, head, reviewer)
+);
 ";
 
 /// The first start with reports. Reviews that were under way then were briefed without one, so they
@@ -251,23 +265,81 @@ pub fn save(store: &Store, n: &New) -> Result<(String, Vec<i64>)> {
             anyhow::ensure!(!numbers.contains(&k), "Two findings of one report are R{k}");
             numbers.push(k);
         }
-        // An earlier finding that was looked at and not reported again is dealt with.
-        for e in r.checks.iter().filter(|e| e.status != "blocked") {
-            let Some(k) = super::report::r_number(&e.id) else { continue };
-            if !numbers.contains(&k) {
-                tx.execute("UPDATE review_findings SET state='closed', updated_at=?3 WHERE target=?1 AND n=?2", params![n.target, k, now])?;
-            }
+        // An earlier finding that was looked at and not reported again, and what this reviewer said
+        // about this commit before and doesn't say any more.
+        let mut gone: std::collections::BTreeSet<i64> = r.checks.iter().filter(|e| e.status != "blocked").filter_map(|e| super::report::r_number(&e.id)).collect();
+        gone.extend(own(&tx, n.reviewer, n.target, n.head)?.into_iter().map(|k| k.n));
+        for k in gone.into_iter().filter(|k| !numbers.contains(k)) {
+            opinion(&tx, n, k, None, &id, now)?;
         }
-        // What this reviewer said about this commit before, and doesn't say any more.
-        let kept = serde_json::to_string(&numbers)?;
-        tx.execute(
-            "UPDATE review_findings SET state='withdrawn', updated_at=?4
-             WHERE target=?1 AND head=?2 AND reviewer=?3 AND state='open' AND n NOT IN (SELECT value FROM json_each(?5))",
-            params![n.target, n.head, n.reviewer, now, kept],
-        )?;
     }
     tx.commit()?;
     Ok((id, numbers))
+}
+
+/// Write down what this reviewer says about a finding, and what follows for it: a reviewer's word
+/// changes only that reviewer's own, so the order in which they hand in makes no difference.
+fn opinion(tx: &Connection, n: &New, k: i64, there: Option<&Finding>, report: &str, now: i64) -> Result<()> {
+    let known: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM review_findings WHERE target=?1 AND n=?2)", params![n.target, k], |r| r.get(0))?;
+    if !known {
+        return Ok(());
+    }
+    tx.execute("INSERT OR REPLACE INTO review_opinions(target,n,head,reviewer,there,severity,body,report) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![n.target, k, n.head, n.reviewer, there.is_some(), there.map(|f| &f.severity), there.map(serde_json::to_string).transpose()?, report])?;
+    if let Some(f) = stands(tx, n.target, k, None)? {
+        tx.execute("UPDATE review_findings SET head=?3, severity=?4, state=?5, body=?6, updated_at=?7 WHERE target=?1 AND n=?2",
+            params![n.target, k, f.head, f.finding.severity, if f.open { "open" } else { "closed" }, serde_json::to_string(&f.finding)?, now])?;
+    } else {
+        // Nobody says so any more, at any commit. Its text stays.
+        tx.execute("UPDATE review_findings SET state='closed', updated_at=?3 WHERE target=?1 AND n=?2", params![n.target, k, now])?;
+    }
+    Ok(())
+}
+
+/// Where a finding stands by the newest commit it was judged at, leaving `without` out: there as long
+/// as one reviewer of that commit says so, and blocking as long as one of those does.
+fn stands(c: &Connection, target: &str, n: i64, without: Option<&str>) -> Result<Option<Known>> {
+    let head: Option<String> = c.query_row("SELECT head FROM review_opinions WHERE target=?1 AND n=?2 AND head IS NOT ?3 ORDER BY seq DESC LIMIT 1", params![target, n, without], |r| r.get(0)).optional()?;
+    let Some(head) = head else { return Ok(None) };
+    let row: Option<(String, bool)> = c.query_row(
+        "SELECT o.body, o.head=?3 FROM review_opinions o JOIN review_findings f ON f.target=o.target AND f.n=o.n WHERE o.target=?1 AND o.n=?2 AND o.there AND o.head IS NOT ?4
+         ORDER BY o.head=?3 DESC, CASE WHEN o.head=?3 THEN 0 ELSE -o.seq END, o.severity='follow_up', o.reviewer<>f.reviewer, o.reviewer LIMIT 1",
+        params![target, n, head, without], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    row.map(|(body, open)| Ok(Known { n, head: head.clone(), open, finding: serde_json::from_str(&body)? })).transpose()
+}
+
+/// What was still open before anyone judged this commit. It is the same for each of its reviewers,
+/// whoever is first, and tells none of them what another said.
+pub fn open_before(store: &Store, target: &str, head: &str) -> Result<Vec<Known>> {
+    let c = store.conn();
+    let mut q = c.prepare("SELECT n FROM review_findings WHERE target=?1 ORDER BY n")?;
+    let all = q.query_map([target], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+    let mut out = vec![];
+    for n in all {
+        out.extend(stands(&c, target, n, Some(head))?.filter(|k| k.open));
+    }
+    Ok(out)
+}
+
+/// What this reviewer itself last said is there at this commit.
+fn own(c: &Connection, reviewer: &str, target: &str, head: &str) -> Result<Vec<Known>> {
+    let mut q = c.prepare("SELECT n, body FROM review_opinions WHERE target=?1 AND reviewer=?2 AND head=?3 AND there ORDER BY n")?;
+    let rows = q.query_map([target, reviewer, head], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(|(n, body)| Ok(Known { n, head: head.into(), open: true, finding: serde_json::from_str(&body)? })).collect()
+}
+
+pub fn own_open(store: &Store, reviewer: &str, target: &str, head: &str) -> Result<Vec<Known>> {
+    own(&store.conn(), reviewer, target, head)
+}
+
+/// The numbers a report's findings already have.
+pub fn numbered(store: &Store, reviewer: &str, target: &str, head: &str, r: &Report) -> Result<Vec<i64>> {
+    let c = store.conn();
+    let mut out = vec![];
+    for f in &r.findings {
+        out.extend(has_number(&c, reviewer, target, head, f)?);
+    }
+    Ok(out)
 }
 
 /// The number a finding already has, by its `R` number or as this reviewer's own at this commit.
@@ -294,8 +366,7 @@ fn number(tx: &Connection, n: &New, f: &Finding, report: &str, now: i64) -> Resu
     let body = serde_json::to_string(f)?;
     let known = has_number(tx, n.reviewer, n.target, n.head, f)?;
     if let Some(k) = known {
-        tx.execute("UPDATE review_findings SET head=?3, severity=?4, state='open', body=?5, report=?6, updated_at=?7 WHERE target=?1 AND n=?2",
-            params![n.target, k, n.head, f.severity, body, report, now])?;
+        opinion(tx, n, k, Some(f), report, now)?;
         return Ok(k);
     }
     let k: i64 = tx.query_row("SELECT COALESCE(MAX(n),0)+1 FROM review_findings WHERE target=?1", [n.target], |r| r.get(0))?;
@@ -303,6 +374,7 @@ fn number(tx: &Connection, n: &New, f: &Finding, report: &str, now: i64) -> Resu
         "INSERT INTO review_findings(target,n,reviewer,first_head,head,key,severity,body,report,created_at,updated_at) VALUES(?1,?2,?3,?4,?4,?5,?6,?7,?8,?9,?9)",
         params![n.target, k, n.reviewer, n.head, f.id.trim(), f.severity, body, report, now],
     )?;
+    opinion(tx, n, k, Some(f), report, now)?;
     Ok(k)
 }
 
@@ -314,10 +386,10 @@ pub struct Known {
     pub finding: Finding,
 }
 
-/// The numbers of the findings that were last changed by this report.
+/// The numbers of the findings this report says are there.
 pub fn numbers(store: &Store, report: &str) -> Result<Vec<i64>> {
     let c = store.conn();
-    let mut q = c.prepare("SELECT n FROM review_findings WHERE report=?1")?;
+    let mut q = c.prepare("SELECT n FROM review_opinions WHERE report=?1 AND there")?;
     let rows = q.query_map([report], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
