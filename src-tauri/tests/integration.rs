@@ -529,5 +529,5 @@ fn review(helper: &mut Helper, worktree: &std::path::Path, sha: &str, verdict: &
     } else { json!([]) };
     json!({"id": "1", "expected_sha": sha, "passed": verdict == "PASS", "summary": summary, "report": {
         "version": 1, "commit": sha, "verdict": verdict, "checks": checks, "findings": findings,
-        "proof": {"tree": tree.trim(), "runs": [{"command": "python3 -m unittest", "result": "passed", "exit_code": 0, "summary": "1 test"}]}}})
+        "proof": {"tree": tree.trim(), "runs": [{"command": "python3 -m unittest", "result": "passed", "exit_code": 0, "summary": "1 passed"}]}}})
 }
