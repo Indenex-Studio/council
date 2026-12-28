@@ -66,7 +66,7 @@ For the worker that brings the parts together, once `scripts/council-launcher.py
    ```
 
 2. Run `python3 scripts/startup-packaging-check.py`, then the proof. The check exports the commit to a temporary
-   folder, builds it there from scratch (several minutes, about 10 GB), opens it on a v0.1.69 home folder and looks
+   folder, builds it there from scratch (about ten minutes, 4 GB), opens it on a v0.1.69 home folder and looks
    at the entry. Every start has to take the database lock and write the scripts itself. It uses stand-ins for
    scripts that are missing.
 3. Update **State** above.

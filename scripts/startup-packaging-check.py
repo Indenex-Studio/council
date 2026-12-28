@@ -7,7 +7,7 @@ Exports the commit to a temporary folder, builds it there with the launcher buil
 that has the menu entry of v0.1.69, opens it, and starts the entry it leaves the way a desktop does. While
 the real launcher and dialog aren't in the repository, the export gets stand-ins, which only write down how
 they were started. No container, account or real desktop is involved, and nothing in this checkout is used
-or changed. It compiles everything from scratch, which takes several minutes and about 10 GB.
+or changed. It compiles everything from scratch, which takes about ten minutes and 4 GB.
 Exit codes as for scripts/proof.py: 0 passed, 1 failed, 2 can't run here.
 """
 import fcntl
@@ -67,7 +67,8 @@ def build(tree):
         need(OFF in source.read_text(), "the launcher is off while its scripts are missing")
         source.write_text(source.read_text().replace(OFF, ON))
     target = tree.with_name("target")
-    env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
+    # Without debug information and incremental state, which nothing here uses: less to write.
+    env = {**os.environ, "CARGO_TARGET_DIR": str(target), "CARGO_INCREMENTAL": "0", "CARGO_PROFILE_DEV_DEBUG": "0"}
     for command in (["npm", "ci", "--no-audit", "--no-fund"], ["npx", "tauri", "build", "--debug", "--no-bundle"]):
         done = subprocess.run(command, cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if done.returncode:
@@ -116,6 +117,15 @@ def supervise(app, db, wait="60"):
                 child.wait()
 
 
+def window(command, auth):
+    """proof.window(), with a key file of ours: xvfb-run now and then fails to remove the folder of its own one, and
+    then exits with 5 whatever the command did."""
+    auth.touch()
+    argv = proof.window(command)
+    at = argv.index("-a") + 1
+    return [*argv[:at], "-f", str(auth), *argv[at:]]
+
+
 def rehearse(built, stand_ins, tree, home):
     share = home / ".local/share"
     app, entry = share / "council/app/council", share / "applications/council.desktop"
@@ -133,8 +143,9 @@ def rehearse(built, stand_ins, tree, home):
         """Once, until the entry is settled. For that start to show itself, it finds no scripts beside the app."""
         for n in NAMES:
             app.with_name(n).unlink(missing_ok=True)
-        done = subprocess.run(proof.window([sys.executable, "-B", __file__, "--supervise", str(app), str(home / "data/council/council.db")]),
-                              env=env, timeout=150, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+        command = [sys.executable, "-B", __file__, "--supervise", str(app), str(home / "data/council/council.db")]
+        done = subprocess.run(window(command, home.with_name("xauthority")), env=env, timeout=150,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         if done.returncode:
             print(done.stderr[-2000:])
         need(not done.returncode, f"{what}: the app came up and stayed open")
