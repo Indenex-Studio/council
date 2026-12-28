@@ -10,8 +10,8 @@ computer was read or changed, and no real container, journal or desktop was used
 |---|---|---|
 | Why did `podman start` fail with 125? | Podman worked in an **unmounted** container folder. Its own code trusts an old "already mounted" record when a container is `Stopped` but not cleaned up. | High that the folder was unmounted or lost its mount. Medium that the old record is why. What caused that state is unknown. |
 | Is the container damaged? | Unlikely. The code repairs a missing `/etc/passwd` and a missing `/etc`, and the next start worked. | High |
-| Why did the later start hang? | Distrobox waits, without a limit, for one log line. If that line is lost, it waits for as long as the container runs. | High (reproduced) |
-| Why was the line lost? | journald's rate limit fits: all of a user's services **share one** allowance, so another busy program can use it up. | Medium. The mechanism is proven, not that it happened here. |
+| Why did the later start hang? | Distrobox waits, without a limit, for one log line. If that line never reaches it, it waits for as long as the container runs. | High (reproduced) |
+| Why didn't the line arrive? | journald's rate limit fits: all of a user's services **share** one allowance per group of levels, so a program busy at the same levels can use it up. | Medium. The mechanism is proven, not that it dropped this line. |
 | Is Council's own logging to blame? | No sign of it. It repeats some lines, but orders of magnitude below the limit. | High for the lines Council writes itself |
 | Should Council become a native Bazzite app? | Not now. Both faults would remain for the workers' container. | High |
 
@@ -89,11 +89,16 @@ doesn't fit: Podman clears these records after one (`:619`).
 | Explanation | Fits the error | Fits "worked later" | Verdict |
 |---|---|---|---|
 | Old mount record trusted | Yes, reproduced | Yes, the failure clears it | Best fit |
-| Mount removed during the start, by another program | Yes | Yes | Possible. Podman's own cleanup is excluded by the container's lock, so it would take something else, such as `podman unmount` |
-| Late cleanup from the stop 13 minutes earlier racing the start | Only through the row above | Yes | Unlikely: long gap, same lock |
+| Another Podman command removes the mount during the start, such as a late cleanup from the stop 13 minutes earlier | – | – | Ruled out: it waits for the container's lock |
+| Something outside Podman removes the mount during the start | Yes | Yes | Not excluded, but nothing points to it |
 | `passwd` missing in the overlay | No, Podman creates it | – | Ruled out for these versions |
 | `/etc` missing or hidden in the overlay | No, Podman creates it | No, it would still be missing | Ruled out for these versions |
 | Missing lower layer, damaged storage or disk | No, the mount itself would fail | No, unless something repaired it | Unlikely. Not checked on the disk |
+
+The lock: a start holds it from beginning to end (`startNoPodLock`), and `podman container cleanup`
+(`Cleanup`) and `podman unmount` (`Unmount`) take the same one, so they run before or after it, never
+during it. `podman unmount` also refuses to remove a container's last mount. A cleanup that ran *before* the start would
+have left the container `Exited`, and Podman would have mounted it again.
 
 So nothing here justifies a reset, prune, `podman system migrate`, or recreating the container. Each could destroy
 the evidence, and some the user's work.
@@ -123,13 +128,38 @@ loop. Running the real script against a stand-in `podman` ([fixture](bazzite-sta
 | Case | Result, both versions |
 |---|---|
 | The line arrives | Enters |
-| The line is lost, the container runs | Still waiting when the test stopped it after 6 s; the source has no limit |
+| The line doesn't arrive, the container runs | Still waiting when the test stopped it after 6 s; the source has no limit |
 | `podman logs` ends early, the line is in the log | Reads the log again and enters |
 | `podman start` fails with 125 | Exits with 125 at once, no second try |
 | The container already runs | Enters without reading the log |
 
-The third row matters: a line that is *in* the journal is found on the next read. "Absent from the journal" is what
-makes the hang permanent. The app-menu entry has `Terminal=false`, so neither fault shows the user anything.
+The app-menu entry has `Terminal=false`, so neither fault shows the user anything.
+
+### A stored line can still be skipped
+
+The third row works because `distrobox-enter` reads again from the same start time. That finds a line only if Podman hands
+it on. Being in the journal isn't enough. Podman's log reader (`container_log_linux.go`, 5.8.11) keeps an entry only if all
+of these hold:
+
+| Check | Line | Compared with |
+|---|---|---|
+| Time | 109, 169 | Not before `--since`. This is when *journald received* the line ([`__REALTIME_TIMESTAMP`](https://www.freedesktop.org/software/systemd/man/latest/systemd.journal-fields.html)), by the wall clock |
+| Container | 93 | `CONTAINER_ID_FULL` is the full id of this container. The name isn't looked at |
+| User | 60 | `_UID` is the user running Podman, as journald saw the sender |
+
+`distrobox-enter` takes the start time once, just before `podman start`, rounded down to the second (line 707), and uses it for
+every read. So these stored lines don't count:
+
+- **From an earlier start.** Rightly skipped. Finding *some* `container_setup_done` in the journal proves nothing about this start.
+- **From this start, but dated earlier**, because the clock was set back in between. The wait is then as endless as for a lost line.
+- **From another container** that had the same name, for example before it was recreated.
+- **With another `_UID`.** Not expected here, since the same user starts and reads.
+
+Podman's own reader, given five made-up entries, handed on only the two that pass all three checks
+([fixture](bazzite-startup/podman_log_fixture_test.go)).
+
+So the wait never ends when the line was **not stored** or was **stored but skipped**. The report says the line was absent. Whether
+that came from `podman logs` or from the journal itself decides which of the two it is, and isn't known here.
 
 ### journald's limit is shared by the whole user session
 
@@ -140,15 +170,29 @@ between a user's own services:
 - journald counts per *system* unit (`journald-manager.c:1297`, `journald-context.c:318`), and every user
   service and Podman's `libpod-conmon-….scope` is inside `user@1000.service`. systemd's own test expects that
   name for `…/user@1000.service/server.service` (`test-cgroup-util.c:62`).
-- The default is 10,000 lines in 30 s, times 4 with 4 GB free and up to about 6 with more. Past that, everything is
-  dropped until the 30 s are over.
-- The count is separate per level. conmon writes a container's stdout as INFO (`ctr_logging.c:268`), the same level
-  as ordinary output of most programs. `distrobox-init` merges its stderr into it (`exec 2>&1`, line 31).
+- The default is 10,000 lines in 30 s, times 4 with 4 GB free and up to about 6 with more. Past that, everything in
+  the same pool (next point) is dropped until the 30 s are over.
+- Each unit has **five pools**, not one per level (`journald-rate-limit.c:14`, the same in both versions):
 
-With systemd's own functions ([fixture](bazzite-startup/journald_fixture.c)): a noisy user service and conmon land in
-the same `user@1000.service` bucket, 40,000 of 100,000 noisy lines are kept, and the container's next line is dropped.
+  | Pool | Levels |
+  |---|---|
+  | 1 | EMERG, ALERT, CRIT |
+  | 2 | ERR |
+  | 3 | WARNING |
+  | 4 | **NOTICE and INFO** |
+  | 5 | DEBUG |
 
-So a busy, unrelated program **can** remove the line. Two things could have filled the allowance:
+- conmon writes a container's stdout as INFO (`ctr_logging.c:268`), so the line is in pool 4. `distrobox-init` sends its stderr
+  the same way (`exec 2>&1`, line 31). Only a program that logs at NOTICE or INFO can crowd it out. INFO is systemd's default
+  for a service's plain output ([`SyslogLevel=`](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)). A flood of errors,
+  warnings or debug lines can't.
+
+With systemd's own functions ([fixture](bazzite-startup/journald_fixture.c)): a noisy user service and conmon count under
+the same `user@1000.service`. After 100,000 noisy INFO lines, of which 40,000 are kept, a container line at NOTICE or INFO is
+dropped, and one at ERR, WARNING or DEBUG is kept.
+
+So an unrelated program that is busy at NOTICE or INFO **can** remove the line. At which level the one seen here logs isn't
+known. Two things could have filled the allowance:
 
 - **The busy program** seen in the user service journal.
 - **`distrobox-init` itself.** It always runs with `--verbose` (`distrobox-create:994`), which logs every shell step.
@@ -159,13 +203,14 @@ So a busy, unrelated program **can** remove the line. Two things could have fill
 
 The two add up, so one doesn't rule out the other.
 
-### Other ways to lose the line
+### Other ways the line doesn't arrive
 
 | Cause | How to tell | Judgement |
 |---|---|---|
-| Rate limit | "Suppressed N messages from user@1000.service" covering the start | Best fit so far |
+| Rate limit | Not stored, and suppression at that moment (see below) | Best fit so far, not proven |
 | The line was never printed | The keepalive loop comes after it | Ruled out, if keepalive was really seen |
-| Clock set back after the start | Line present, dated before the start; `--since` skips it | Unlikely, and the line wouldn't be absent |
+| Clock set back after the start | Line stored, but dated before the start | Unlikely. Fits only if "absent" came from `podman logs` |
+| Container recreated under the same name, or another `_UID` | Line stored with another id or user | Unlikely, same condition |
 | journald restarted, or conmon's write failed | journald restart, or a `write_journald failed` warning | Possible |
 | Old journal files removed to save space | Journal begins after the start | Unlikely within seconds |
 | Low `MaxLevelStore`, or `Storage=none` | Container lines never appear at all | Ruled out if other lines of that start exist |
@@ -174,16 +219,41 @@ The two add up, so one doesn't rule out the other.
 
 ### What would settle it
 
-Read-only, for the time of the hang. The first asks for journald's own notices, the second for the container's lines:
+Read-only, run by the user. First, was the line stored? Search the whole boot (`-b`, or `-b -1` for the one before), without `--since`: that
+would hide a line with a wrong time, just as Podman does.
 
 ```
-journalctl --since "…" --until "…" MESSAGE_ID=a596d6fe7bfa4994828e72309e95d61e
-journalctl --user --since "…" --until "…" CONTAINER_NAME=claude
+podman inspect --type container --format "{{.Id}} {{.State.StartedAt}} {{.HostConfig.LogConfig.Type}}" claude
+journalctl -b -o json --output-fields=MESSAGE,CONTAINER_ID_FULL,_UID -g container_setup_done CONTAINER_NAME=claude
 ```
 
-Confirmed when the notice names `user@1000.service` and its window covers the moment the container's lines break off.
-The notice is written only with the first message after the window, so look a minute further. Only yes or no and the
-counts are needed, no log text.
+| Result | Meaning |
+|---|---|
+| A line from this start with this id and user, received after the start | Podman should have handed it on. The rate limit isn't the cause |
+| A line from this start with an earlier time, another id or another user | Stored but skipped. The rate limit isn't the cause |
+| Only lines from other starts, or none | Not stored, or removed since. Go on below |
+
+Then, was anything suppressed at that moment?
+
+```
+journalctl -b -o json --output-fields=MESSAGE,N_DROPPED MESSAGE_ID=a596d6fe7bfa4994828e72309e95d61e
+```
+
+What that can show is limited (`journald-manager.c:1291–1311`):
+
+- It gives a count for `user@1000.service`. It names neither the pool, nor the programs, nor the lines that were dropped. An `OBJECT_PID` in it
+  is the sender of the *next* line that got through, not of a dropped one.
+- It is written only with the first line in that pool after the 30 s. It comes late, and not at all if nothing follows.
+
+| Evidence | Strength |
+|---|---|
+| A suppression notice around that time | Suppression happened. It may have been another pool or other lines |
+| Also: line not stored, and this start's other lines break off within the 30 s before the notice, while the container reached keepalive | Strong circumstantial evidence that the line was dropped |
+| Also: the busy program logged at NOTICE or INFO | Stronger still, and shows who used up the pool |
+| No notice | Doesn't rule it out |
+| **Proof** | Not possible afterwards: journald keeps no record of what it dropped |
+
+Only yes or no, times and counts are needed, no other log text.
 
 ### Changes that look right but aren't
 
@@ -279,7 +349,7 @@ In this order. None of it is done.
    - Hold a lock, so a second click doesn't start a second attempt.
    - `scripts/install.sh` keeps the old menu entry beside it. Going back is restoring that one file.
    - Test with stand-ins for `podman`, like the fixture here, and once by the user on Bazzite.
-2. **Quieten the busy program** at its source. Everything in the session loses log lines while it runs, not only
+2. **Quieten the busy program** at its source, if it turns out to log at NOTICE or INFO. Then everything in the session loses lines at those levels, not only
    Council's container. Which program it is, and how, is the user's decision.
 3. **Update Distrobox** with Bazzite's normal updates, for the reduced start-up log. It doesn't add a limit to the wait.
 4. **Report upstream**, if the user wants to: to Podman, that `Stopped` trusts the mount record; to Distrobox, that the wait has no
@@ -288,6 +358,7 @@ In this order. None of it is done.
 
 ## Limits of this investigation
 
+- Whether the line was dropped, or stored and skipped, is open. That the container reached keepalive and other lines were suppressed doesn't prove the first.
 - The user's versions, settings, logs and storage weren't seen. "Proven" means in the versions above.
 - No real container was started, so the full fail-then-work sequence wasn't reproduced end to end.
 - What ended both containers and what the busy program is stay open.

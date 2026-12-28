@@ -28,10 +28,18 @@ TEST(shared_bucket) {
         for (unsigned i = 0; i < 100000; i++)
                 passed += journal_ratelimit_test(&rl, noisy, 30 * USEC_PER_SEC, 10000, LOG_INFO, space) > 0;
         printf("noisy INFO lines kept: %u of 100000 (30 s, burst 10000, 4 GB free)\n", passed);
-        int out = journal_ratelimit_test(&rl, conmon, 30 * USEC_PER_SEC, 10000, LOG_INFO, space);
-        int err = journal_ratelimit_test(&rl, conmon, 30 * USEC_PER_SEC, 10000, LOG_ERR, space);
-        printf("container stdout marker (INFO) kept=%d, container stderr (ERR) kept=%d\n", out > 0, err > 0);
-        ASSERT_EQ(out, 0);
-        ASSERT_GT(err, 0);
+        /* The container's lines come next, once at each level. */
+        static const struct { int level; const char *name; bool kept; } next[] = {
+                { LOG_ERR,     "ERR",     true  },
+                { LOG_WARNING, "WARNING", true  },
+                { LOG_NOTICE,  "NOTICE",  false }, /* Shares the INFO count. */
+                { LOG_INFO,    "INFO",    false }, /* What conmon uses for a container's stdout. */
+                { LOG_DEBUG,   "DEBUG",   true  },
+        };
+        FOREACH_ELEMENT(i, next) {
+                int r = journal_ratelimit_test(&rl, conmon, 30 * USEC_PER_SEC, 10000, i->level, space);
+                printf("container line at %-7s %s\n", i->name, r > 0 ? "kept" : "dropped");
+                ASSERT_EQ(r > 0, i->kept);
+        }
 }
 DEFINE_TEST_MAIN(LOG_INFO);
