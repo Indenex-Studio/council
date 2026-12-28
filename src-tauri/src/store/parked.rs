@@ -22,6 +22,8 @@ pub const LEGACY: &str = "legacy";
 /// Only a hand-saved card carries the user's name. The rest had one of these labels.
 pub(super) fn init(c: &Connection) -> Result<()> {
     let tx = c.unchecked_transaction()?;
+    let table = |name: &str| tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [name], |r| r.get::<_, bool>(0));
+    let knew_projects = table("message_projects")?;
     tx.execute_batch("
         CREATE TABLE IF NOT EXISTS human_sends(
             id TEXT PRIMARY KEY,
@@ -39,7 +41,19 @@ pub(super) fn init(c: &Connection) -> Result<()> {
         );
         CREATE TRIGGER IF NOT EXISTS message_project AFTER INSERT ON messages BEGIN
             INSERT OR IGNORE INTO message_projects SELECT NEW.id, project_id FROM chats WHERE id = NEW.chat_id;
+        END;
+        -- A message that is sent after all, or again, keeps its old time. Scans go back to it.
+        CREATE TRIGGER IF NOT EXISTS park_scan_again AFTER UPDATE OF status ON thread_items
+        WHEN NEW.kind = 'user' AND OLD.status IN ('sending', 'failed') AND NEW.status NOT IN ('sending', 'failed') BEGIN
+            UPDATE park_scans SET scanned_to = NEW.created_at - 1 WHERE scanned_to >= NEW.created_at AND source_id IN (
+                NEW.thread_id,
+                (SELECT 'ideas:' || project_id || ':' || id FROM threads WHERE id = NEW.thread_id),
+                (SELECT 'index:' || project_id || ':' || id FROM threads WHERE id = NEW.thread_id));
         END;")?;
+    if !knew_projects {
+        // Older messages belong where their chat is, unless it has moved since it was first linked.
+        tx.execute_batch("INSERT OR IGNORE INTO message_projects SELECT m.id, c.project_id FROM messages m JOIN chats c ON c.id = m.chat_id WHERE c.association_generation <= 1;")?;
+    }
     let has = |column: &str| tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('parked') WHERE name=?1)", [column], |r| r.get::<_, bool>(0));
     if !has("evidence")? {
         tx.execute_batch("ALTER TABLE parked ADD COLUMN evidence TEXT;")?;
@@ -308,11 +322,34 @@ impl Store {
         Ok(v)
     }
 
-    /// The messages written in a group chat while it belonged to this project.
-    pub fn messages_of_project(&self, project: &str, chat: &str) -> Result<HashSet<String>> {
+    /// The messages of a chat that were written for this project, or for none.
+    pub fn messages_of(&self, project: Option<&str>, chat: &str) -> Result<HashSet<String>> {
         let c = self.conn();
-        let mut q = c.prepare("SELECT m.id FROM messages m JOIN message_projects w ON w.id = m.id WHERE m.chat_id = ?1 AND w.project_id = ?2")?;
-        let v = q.query_map([chat, project], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut q = c.prepare("SELECT m.id FROM messages m JOIN message_projects w ON w.id = m.id WHERE m.chat_id = ?1 AND w.project_id IS ?2")?;
+        let v = q.query_map(params![chat, project], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    /// What assistants wrote anywhere in the project up to `at`, where it holds `word`.
+    pub fn assistants_said(&self, project: &str, word: &str, at: i64) -> Result<Vec<String>> {
+        let c = self.conn();
+        let mut q = c.prepare("SELECT i.text FROM thread_items i JOIN threads t ON t.id = i.thread_id
+                WHERE t.project_id = ?1 AND i.kind = 'assistant' AND i.created_at <= ?3 AND instr(lower(i.text), ?2) > 0
+            UNION ALL SELECT m.text FROM messages m JOIN message_projects w ON w.id = m.id
+                WHERE w.project_id = ?1 AND m.speaker IN ('seat', 'summary') AND m.created_at <= ?3 AND instr(lower(m.text), ?2) > 0")?;
+        let v = q.query_map(params![project, word, at], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    /// What the user typed anywhere in the project from `at` on, except the message `item` and its copy
+    /// in the other seat's thread.
+    pub fn user_said_since(&self, project: &str, at: i64, item: &str, send: Option<&str>) -> Result<Vec<String>> {
+        let c = self.conn();
+        let mut q = c.prepare("SELECT i.text FROM thread_items i JOIN threads t ON t.id = i.thread_id JOIN human_sends h ON h.id = i.ref AND h.project_id = t.project_id
+                WHERE t.project_id = ?1 AND i.kind = 'user' AND i.created_at >= ?2 AND i.id != ?3 AND i.ref IS NOT ?4
+            UNION ALL SELECT m.text FROM messages m JOIN human_sends h ON h.id = m.id
+                WHERE h.project_id = ?1 AND m.speaker = 'user' AND m.created_at >= ?2 AND m.id != ?3")?;
+        let v = q.query_map(params![project, at, item, send], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(v)
     }
 

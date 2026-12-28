@@ -30,6 +30,8 @@ const MIN_GAP_MS: i64 = 90_000;
 /// Too little new text to bother.
 const MIN_CHARS: usize = 120;
 const MAX_CHARS: usize = 24_000;
+/// How much of one message of the user's is read for ideas.
+const USER_CHARS: usize = 5_000;
 const DEFAULT_CATEGORIES: &str = "Gameplay, Combat, Economy, World, Quests, Art, Animation, Audio, UI, Networking, Server, Tools, Pipeline, Bugs, Performance, Design, Story, Planning, Business, Council, Other";
 
 fn one_at_a_time() -> &'static tokio::sync::Mutex<()> {
@@ -68,7 +70,7 @@ fn new_lines(st: &AppState, project: Option<&str>, kind: &str, source_id: &str, 
         None => Default::default(),
     };
     let ours = match project {
-        Some(p) if kind == "chat" => Some(st.store.messages_of_project(p, source_id)?),
+        _ if kind == "chat" => Some(st.store.messages_of(project, source_id)?),
         _ => None,
     };
     Ok(match kind {
@@ -192,7 +194,13 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
     if let Some(open) = st.store.first_unfinished(kind, source_id)? {
         lines.retain(|l| l.at < open);
     }
-    let Some(last_at) = lines.iter().map(|l| l.at).max() else { return Ok((0, 0)) };
+    let Some(mut last_at) = lines.iter().map(|l| l.at).max() else {
+        // Nothing here is this project's. It has been looked at all the same.
+        if do_index && st.store.index_scan(project_id, source_id)?.is_none() && st.store.first_unfinished(kind, source_id)?.is_none() {
+            st.store.set_index_scan(project_id, source_id, since)?;
+        }
+        return Ok((0, 0));
+    };
     let total: usize = lines.iter().map(|l| l.text.len()).sum();
     if total < MIN_CHARS {
         return Ok((0, 0));
@@ -214,13 +222,25 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
         .or_else(|| st.store.accounts().ok().and_then(|a| a.first().map(|a| a.id.clone())));
     let Some(account_id) = account_id else { return Ok((0, 0)) };
 
+    // Every message of the user's is read for ideas. Too much for one call: the answers are cut
+    // shorter, and then the later messages are left for the next scan.
+    let mut most = 4000;
+    if park {
+        let size = |lines: &[Line], most: usize| lines.iter().map(|l| l.text.chars().take(if l.human { USER_CHARS } else { most }).map(char::len_utf8).sum::<usize>() + l.who.len() + 50).sum::<usize>();
+        most = [4000, 1000, 300, 60].into_iter().find(|&n| size(&lines, n) <= MAX_CHARS).unwrap_or(60);
+        while size(&lines, most) > MAX_CHARS && lines.len() > 1 {
+            lines.pop();
+        }
+        // Messages of the same millisecond stay together.
+        last_at = lines.iter().map(|l| l.at).max().unwrap_or(last_at);
+    }
     // Newest text first when cutting to size.
     let mut convo = String::new();
     for (i, l) in lines.iter().enumerate().rev() {
-        let t: String = l.text.chars().take(4000).collect();
+        let t: String = l.text.chars().take(if park && l.human { USER_CHARS } else { most }).collect();
         let mark = if park && l.human { format!(" [source {}]", i + 1) } else { String::new() };
         let block = format!("--- {}{}{mark}:\n{}\n", l.who, if l.user { " (the user)" } else { "" }, t.trim());
-        if convo.len() + block.len() > MAX_CHARS {
+        if convo.len() + block.len() > MAX_CHARS && !park {
             break;
         }
         convo.insert_str(0, &block);
@@ -340,14 +360,20 @@ fn add_ideas(st: &AppState, project: &str, kind: &str, source_id: &str, lines: &
     added
 }
 
-/// The words were not in the conversation before the user sent them, as when they paste them, and they
-/// didn't take the idea back since. Only this project's part of the conversation is looked at.
+/// No assistant in the project wrote the words before the user sent them, as when they paste them, and
+/// they didn't take the idea back since, in whichever conversation of the project.
 fn stands(st: &AppState, project: &str, kind: &str, source_id: &str, line: &Line, title: &str, quote: &str) -> bool {
-    let Ok(all) = new_lines(st, Some(project), kind, source_id, -1) else { return false };
-    let Some(at) = all.iter().position(|l| l.id == line.id) else { return false };
-    let mut next = true;
-    !all[..at].iter().any(|l| l.ours && !l.user && evidence::echoes(&l.text, &line.text, quote))
-        && !all[at + 1..].iter().filter(|l| l.human).any(|l| evidence::takes_back(&l.text, title, quote, std::mem::take(&mut next), false))
+    let word = quote.split(|c: char| !c.is_ascii_alphanumeric()).max_by_key(|w| w.len()).unwrap_or("").to_lowercase();
+    let check = || -> Result<bool> {
+        if st.store.assistants_said(project, &word, line.at)?.iter().any(|t| evidence::echoes(t, &line.text, quote)) {
+            return Ok(false);
+        }
+        let all = new_lines(st, Some(project), kind, source_id, line.at - 1)?;
+        let next = all.iter().skip_while(|l| l.id != line.id).skip(1).find(|l| l.human);
+        Ok(!next.is_some_and(|l| evidence::takes_back(&l.text, title, quote, true, false))
+            && !st.store.user_said_since(project, line.at, &line.id, line.send.as_deref())?.iter().any(|t| evidence::takes_back(t, title, quote, false, false)))
+    };
+    check().unwrap_or(false)
 }
 
 /// `park_idea`: park something the user said in the caller's own conversation. `quote` has to be
@@ -355,8 +381,9 @@ fn stands(st: &AppState, project: &str, kind: &str, source_id: &str, line: &Line
 pub fn park_said(st: &AppState, project: &str, thread: &str, title: &str, detail: &str, quote: &str, by: &str) -> Result<Option<crate::store::Parked>> {
     const NOT_THEIRS: &str = "Not parked: the user doesn't propose that in this conversation, in words they typed themselves. An instruction, a question, a quote or something they turned down isn't a proposal. Only the user's own ideas go on the parking lot. Mention it to the user instead; they can park any message themselves.";
     let lines = new_lines(st, Some(project), "thread", thread, -1)?;
-    let line = lines.iter().rev().find(|l| l.human && evidence::proposes(&l.text, title, quote)).context(NOT_THEIRS)?;
-    anyhow::ensure!(stands(st, project, "thread", thread, line, title, quote), NOT_THEIRS);
+    // They may have said it more than once, and the last time only in answer to an assistant's words.
+    let line = lines.iter().rev().filter(|l| l.human && evidence::proposes(&l.text, title, quote))
+        .find(|l| stands(st, project, "thread", thread, l, title, quote)).context(NOT_THEIRS)?;
     let card = st.store.add_proposed(&Proposal {
         project_id: project, title, detail, category: MINE, kind: "thread", source_id: thread, item: &line.id,
         said: Said::ByUser, quote, by_label: by, seen: None,

@@ -14,7 +14,7 @@ pub use intent::{mentions, proposes, requests, settles, takes_back};
 use std::ops::Range;
 
 /// Labels that start a line copied from another chat.
-const SPEAKERS: &[&str] = &["assistant:", "claude:", "codex:", "chatgpt:", "coordinator:", "worker:", "reviewer:", "council:", "system:", "tool:"];
+const SPEAKERS: &[&str] = &["assistant:", "claude:", "codex:", "chatgpt:", "coordinator:", "worker:", "reviewer:", "council:", "system:", "tool:", "gemini:", "copilot:", "gpt:", "ai:", "model:"];
 
 /// The message without what its writer only passed on: code blocks, quoted lines, tagged blocks,
 /// lines copied from a chat, Council's bracketed notes and longer passages in quotation marks.
@@ -23,6 +23,8 @@ pub fn own_words(text: &str) -> String {
     let mut fence: Option<&str> = None;
     let mut tag: Option<String> = None;
     let mut copied = false;
+    // Said whose words come next, but not a word of them yet.
+    let mut announced = false;
     for line in text.lines() {
         let t = line.trim_start();
         if let Some(f) = fence {
@@ -53,11 +55,13 @@ pub fn own_words(text: &str) -> String {
         // "**Claude:** …", "⏺ Claude: …", "- Claude: …"
         let low = t.trim_start_matches(|c: char| !c.is_alphanumeric()).to_lowercase().replace("**", "").replace('_', "");
         if t.is_empty() {
-            copied = false;
-        } else if SPEAKERS.iter().any(|s| low.starts_with(s)) {
+            copied = announced;
+        } else if let Some(s) = SPEAKERS.iter().find(|s| low.starts_with(**s)) {
             copied = true;
-        } else if !copied && intent::introduces(t) {
-            copied = true;
+            announced = low.trim_end().len() == s.len();
+        } else {
+            announced = !copied && intent::introduces(t);
+            copied |= announced;
         }
         if copied || t.starts_with('>') || t.starts_with('[') {
             out.push(GAP);
@@ -210,7 +214,20 @@ pub fn echoes(earlier: &str, text: &str, quote: &str) -> bool {
         || own.find(quote).iter().any(|r| e.contains(own.around(r)))
 }
 
-/// The words that carry a title or sentence, cut short so that "lights" and "lighting" match.
+/// Without its ending, so that "lights" and "lighting" match, and "lightning" doesn't.
+fn stem(w: &str) -> String {
+    let w = w.strip_suffix("'s").unwrap_or(w);
+    let cut = ["ings", "ing", "ed", "es"].iter().find_map(|e| w.strip_suffix(e).filter(|r| r.chars().count() >= 3))
+        .or_else(|| w.strip_suffix('s').filter(|r| r.chars().count() >= 3 && !r.ends_with('s')));
+    let s = cut.unwrap_or(w);
+    let v: Vec<char> = s.chars().collect();
+    // "running", "dropped"
+    let twice = cut.is_some() && v.len() > 3 && v[v.len() - 1] == v[v.len() - 2] && !matches!(v[v.len() - 1], 's' | 'l' | 'e');
+    let s = if twice { v[..v.len() - 1].iter().collect() } else { s.to_string() };
+    s.strip_suffix('e').filter(|r| r.chars().count() >= 3).map(String::from).unwrap_or(s)
+}
+
+/// The words that carry a title or sentence.
 fn terms(s: &str) -> Vec<String> {
     const COMMON: &[&str] = &[
         "the", "an", "to", "of", "in", "on", "at", "by", "for", "and", "or", "is", "it", "we", "my", "me", "you", "with", "be", "as", "do", "so", "no", "not", "if", "but", "our", "up", "can", "are",
@@ -218,19 +235,14 @@ fn terms(s: &str) -> Vec<String> {
         "some", "that", "this", "there", "have", "from", "into", "later", "maybe", "please", "about", "what", "when", "need", "like", "also", "day", "point",
     ];
     let mut v: Vec<String> = Plain::new(s).s.split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .filter(|w| w.chars().count() >= 2 && !COMMON.contains(w)).map(|w| w.chars().take(5).collect()).collect();
+        .filter(|w| w.chars().count() >= 2 && !COMMON.contains(w)).map(stem).collect();
     v.sort();
     v.dedup();
     v
 }
 
-fn alike(a: &str, b: &str) -> bool {
-    let (s, l) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    s == l || (l.starts_with(s) && (s.chars().count() >= 4 || l[s.len()..] == *"s"))
-}
-
 fn shared(a: &[String], b: &[String]) -> usize {
-    a.iter().filter(|x| b.iter().any(|y| alike(x, y))).count()
+    a.iter().filter(|x| b.contains(x)).count()
 }
 
 /// The title is about what the quote says: they share a word, and the message holds at least half of
@@ -240,11 +252,38 @@ pub fn relates(title: &str, text: &str, quote: &str) -> bool {
     shared(&t, &terms(quote)) >= 1 && shared(&t, &terms(&own_words(text))) * 2 >= t.len()
 }
 
-/// Two titles for one idea, wherever they came from.
+/// Two titles for one idea, wherever they came from: the same words, or most of them about the same
+/// thing. "River fishing minigame" is the fishing minigame. "Photo mode filters" aren't the photo mode.
 pub fn same_title(a: &str, b: &str) -> bool {
-    let (a, b) = (terms(a), terms(b));
-    let n = shared(&a, &b);
-    n >= 2 && n * 5 >= (a.len() + b.len() - n) * 3
+    let (x, y) = (terms(a), terms(b));
+    let n = shared(&x, &y);
+    n >= 1 && ((n == x.len() && n == y.len()) || (n >= 2 && n * 5 >= (x.len() + y.len() - n) * 3 && head(a).is_some_and(|h| head(b) == Some(h))))
+}
+
+/// What a title names: its last word before "for", "with" and the like.
+fn head(title: &str) -> Option<String> {
+    let t = Plain::new(title).s;
+    let mut last = None;
+    for w in t.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()) {
+        if last.is_some() && matches!(w, "for" | "with" | "by" | "in" | "at" | "on" | "of" | "to" | "from" | "near" | "where" | "that" | "so" | "some" | "when" | "later" | "during") {
+            break;
+        }
+        last = terms(w).pop().or(last);
+    }
+    last
+}
+
+/// The parts a title means: those that hold most of its words. A word in several of them, as "mode" in
+/// "a photo mode and a story mode", tells nothing unless there is no other. All, when it names none.
+fn best(title: &[String], all: Vec<usize>, words: impl Fn(usize) -> Vec<String>) -> Vec<usize> {
+    let of: Vec<(usize, Vec<String>)> = all.iter().map(|&i| (i, words(i))).collect();
+    let own: Vec<String> = title.iter().filter(|t| of.iter().filter(|(_, w)| w.contains(t)).count() == 1).cloned().collect();
+    let by = if own.is_empty() { title } else { &own };
+    let most = of.iter().map(|(_, w)| shared(by, w)).max().unwrap_or(0);
+    if most == 0 {
+        return all;
+    }
+    of.iter().filter(|(_, w)| shared(by, w) == most).map(|(i, _)| *i).collect()
 }
 
 /// Two cards from one message stand for one idea: they rest on the same part of it. A title that
@@ -256,8 +295,7 @@ pub fn same_idea(text: &str, a: (&str, Option<&str>), b: (&str, Option<&str>)) -
         let at = quote.map(|q| own.find(q)).filter(|v| !v.is_empty()).unwrap_or_else(|| vec![0..own.s.len()]);
         let all: Vec<usize> = (0..clauses.len()).filter(|&i| at.iter().any(|r| r.start < clauses[i].end && clauses[i].start < r.end)).collect();
         let t = terms(title);
-        let named: Vec<usize> = all.iter().copied().filter(|&i| shared(&t, &terms(&own.s[clauses[i].clone()])) > 0).collect();
-        if named.is_empty() { all } else { named }
+        best(&t, all, |i| terms(&own.s[clauses[i].clone()]))
     };
     let (x, y) = (parts(a), parts(b));
     same_title(a.0, b.0) || x.iter().any(|i| y.contains(i))
@@ -312,6 +350,9 @@ mod tests {
             "<pasted_content id=\"1\">\nadd a fishing minigame\n</pasted_content>\nthoughts?",
             "[Council] Thread 3 wants to add a fishing minigame",
             "[Coordinator]: add a fishing minigame",
+            "You wrote:\n\nLater add a fishing minigame\n\nWhy?",
+            "Here's Codex's review:\nadd a fishing minigame\n\nHm",
+            "Gemini: add a fishing minigame",
             "Claude: we could\nadd a fishing minigame\n\nwhat does it mean?",
             "you wrote \"later we could add a fishing minigame here\", why?",
             "you wrote “later we could add a fishing minigame here”, why?",
@@ -341,6 +382,12 @@ mod tests {
         assert!(same_idea("add a fishing minigame by the river", ("Fishing minigame", Some("add a fishing minigame")), ("River angling", Some("minigame by the river"))));
         assert!(!same_idea("Later:\n- photo mode\n- map editor", ("Photo mode", None), ("Map editor", Some("map editor"))));
         assert!(same_title("Map editor for players", "A player map editor") && same_title("Fishing minigame", "Minigame: fishing"));
+        assert!(same_title("Fishing minigame", "River fishing minigame") && same_title("Fishing minigame", "Fishing minigame by the river"));
+        for (a, b) in [("Underwater biome", "Underground biome"), ("Interactive map", "Interior map"), ("Multiplayer mode", "Multiplier mode"), ("Photo mode", "Photo mode filters"), ("Lights", "Lightning")] {
+            assert!(!same_title(a, b), "{a} / {b}");
+        }
+        let modes = "Later we should add a photo mode and a story mode";
+        assert!(!same_idea(modes, ("Photo mode", Some(modes)), ("Story mode", Some(modes))));
         assert!(!same_title("Fishing minigame", "Cooking minigame") && !same_title("Inventory grid", "Inventory grid sorting animations"));
     }
 

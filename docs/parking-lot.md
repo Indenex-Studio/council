@@ -36,11 +36,11 @@ Before Council adds a card by itself, `Store::add_proposed` checks in one transa
 - the sentence means it (`parking/intent.rs`). For `mine` the user wants the thing or sets it aside for later. An
   order to do it now, a step of the work ("run the tests"), a question about it and something they don't want are
   refused. For `missed` they ask for it, and don't put it off or on hold
-- the user didn't take it back in a later message
+- the user didn't take it back in a later message, in any conversation of the project
 - the title is about the quoted words
 - it repeats no card on the board, dropped and done ones included, and none the user deleted
 
-Text the user pastes back from an assistant earlier in the same conversation doesn't count either. When any
+Text the user pastes back from an assistant doesn't count either, whichever conversation of the project it is from. When any
 check fails, no card is made.
 
 A card keeps the words it rests on (`evidence`, not sent to clients). Two cards from one message are the same
@@ -68,7 +68,9 @@ A scan for one project reads only what was said for it, and its prompt names onl
 categories and cards. The plain conversation id is still kept too: it says that the index has read it at all.
 
 A scan stops before a reply that is still being written and before a message that is still being sent, so that
-its place doesn't pass them.
+its place doesn't pass them. When a failed message is sent again, the place goes back to it. In a long stretch
+every message of the user's is read for ideas: answers are cut shorter, and what still doesn't fit waits for
+the next scan.
 
 ## Overlooked requests
 
@@ -77,7 +79,7 @@ promise is considered when:
 
 - it is between 24 hours and 14 days old
 - the user has said something else since, and got an answer to that
-- nothing about it came up again since, from either side: no answer, reminder, withdrawal or "put it on hold"
+- nothing about it came up again since, from either side: no answer, reminder, withdrawal, "I'll do it myself" or "put it on hold"
 - the conversation is quiet: nothing running, queued, half sent, waiting for approval or held by a usage limit
 - the whole conversation since then fits in what the model reads
 
@@ -90,7 +92,7 @@ By itself this runs at most once a day per conversation. While there is an open 
 read, with no waiting time, also one the user sends only to the second seat or posts without starting a round.
 When a later reply settles the finding, its card moves to done. That only happens to a card nobody has edited
 or moved. The sentence that settles it has to name what the card is about and say that it is done, answered or no
-longer wanted. A plan, a question, or news about something else settles nothing.
+longer wanted, in words that say so. A plan, a question, thanks, or news about something else settles nothing.
 
 The place kept for this is a checksum of the finished messages, not the newest one. A slow or retried reply
 changes it when it is finished, even when later messages were read before that.
@@ -108,7 +110,8 @@ Worker or "Thread N: …" become `legacy`, as do cards without a label. A catego
 ## Limits
 
 - Messages from before this version have no recorded send, so they never lead to an automatic card. They are
-  still read as context, and the user can save any of them.
+  still read as context, and the user can save any of them. Those in a group chat that had already moved between
+  projects are left out, because it isn't known which project they were written for.
 - A title in quite other words than the message is refused, and so is a quote of a single word.
 - The checks on what a sentence means are English word lists. A sentence they can't place makes no card. The user
   can always save it by hand.

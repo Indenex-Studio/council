@@ -832,3 +832,97 @@ fn a_retitled_message_is_still_that_message_and_a_card_of_its_own_is_not() {
     assert!(save("Replay system", None).is_none(), "the same card typed twice");
     assert!(save("Another idea in it", Some(&item)).is_some(), "a title the user gives it is another card");
 }
+
+#[tokio::test]
+async fn both_seats_count_when_an_idea_is_checked() {
+    let f = fx();
+    let s = &f.st.store;
+    let a = s.accounts().unwrap()[0].id.clone();
+    let second = s.create_thread_kind(&f.p, "Reviewer", "chat", "claude", &a, None, "read_only", "user", "reviewer").unwrap().id;
+    let pasted = s.add_item(&second, "assistant", "Reviewer", "Later we should add a fishing minigame by the river.", None, None, None).unwrap().id;
+    f.age(&pasted, 5);
+    f.user("Later we should add a fishing minigame by the river.", 4);
+    f.user("Some day I want a photo mode.", 3);
+    f.user("I also want a map editor for players.", 3);
+    f.typed(&f.p, &second, "Forget the photo mode, I don't want it.", 2);
+    let park = |title: &str, quote: &str| park_said(&f.st, &f.p, &f.c, title, "", quote, "Coordinator");
+    assert!(park("Fishing minigame", "add a fishing minigame by the river").is_err(), "pasted from the other seat");
+    assert!(park("Photo mode", "I want a photo mode").is_err(), "taken back at the other seat");
+    assert!(park("Map editor", "I also want a map editor").unwrap().is_some());
+    // Said, repeated by an assistant, and said again: the first time counts.
+    let first = f.user("Some day I want a replay system for races.", 2);
+    f.says("Noted: some day I want a replay system for races.", 1);
+    f.user("Some day I want a replay system for races.", 0);
+    assert_eq!(park("Replay system", "I want a replay system for races").unwrap().unwrap().source_item, Some(first));
+}
+
+#[tokio::test]
+async fn a_message_that_is_sent_again_is_read_after_all() {
+    let f = fx();
+    let send = uuid::Uuid::new_v4().to_string();
+    f.st.store.record_human_send(&send, &f.p).unwrap();
+    let id = f.st.store.add_item(&f.c, "user", "You", &format!("Some day I want a map editor for players. {LONG}"), None, Some("failed"), Some(&format!("send-{send}"))).unwrap().id;
+    f.age(&id, 2);
+    f.user(&format!("Hello. {LONG}"), 1);
+    assert_eq!(f.look().await, 0);
+    f.st.store.update_item(&id, None, None, Some("sent")).unwrap();
+    f.answer("ideas", idea(1, "Map editor", "I want a map editor"));
+    assert_eq!(f.look().await, 1);
+}
+
+#[tokio::test]
+async fn a_long_conversation_loses_no_message_of_the_users() {
+    let f = fx();
+    f.user("Some day I want a map editor for players.", 9);
+    for n in 0..12 { f.says(&format!("{n} {}", LONG.repeat(30)), 8); }
+    f.answer("ideas", idea(1, "Map editor", "I want a map editor"));
+    assert_eq!(f.look().await, 1);
+    assert!(f.prompt().contains("I want a map editor") && f.prompt().len() < 30_000);
+    // More of the user's own words than fit: the rest waits for the next scan.
+    for n in 0..7 { f.user(&format!("{n} {}", LONG.repeat(35)), 5); f.age(&f.st.store.items(&f.c, None).unwrap().pop().unwrap().id, 7 - n / 2); }
+    f.user("Some day I want a replay system for races.", 1);
+    f.answer("ideas", json!({}));
+    f.look().await;
+    assert!(!f.prompt().contains("replay system"));
+    f.look().await;
+    assert!(f.prompt().contains("replay system"));
+}
+
+#[tokio::test]
+async fn a_chat_without_a_project_reads_only_what_was_said_without_one() {
+    let f = fx();
+    let s = &f.st.store;
+    let g = group(&f, &f.p);
+    f.post(&f.p, &g, &format!("The secret of Hearthwood. {LONG}"), 3);
+    s.conn().execute("UPDATE chats SET project_id = NULL WHERE id = ?1", [&g]).unwrap();
+    assert_eq!(scan(&f.st, None, "chat", &g, For::Index).await.unwrap(), (0, 0));
+    assert_eq!(f.calls(), 0);
+    assert!(s.park_scan(&g).unwrap().is_some(), "and it isn't tried forever");
+    s.add_message(NewMessage { chat_id: &g, seat_id: None, speaker: "user", label: "You", text: &format!("Something else. {LONG}"), status: "done", exchange: 0 }).unwrap();
+    f.answer("ideas", json!({"topics": [{"title": "Something else", "quote": "Something else"}]}));
+    assert_eq!(scan(&f.st, None, "chat", &g, For::Index).await.unwrap(), (1, 0));
+    assert!(!f.prompt().contains("Hearthwood"));
+}
+
+#[test]
+fn older_group_messages_belong_where_their_chat_always_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("old.sqlite");
+    let (p, q, stayed, moved) = {
+        let s = Store::open(&path).unwrap();
+        let make = |n: &str| s.create_project(&ProjectInput { name: n.into(), short: n.to_lowercase(), ..Default::default() }).unwrap().id;
+        let (p, q) = (make("P"), make("Q"));
+        let chat = |to: &[&String]| {
+            let g = s.create_chat("group", "Talk").unwrap().id;
+            for t in to { s.set_chat_project(&g, t).unwrap(); }
+            s.add_message(NewMessage { chat_id: &g, seat_id: None, speaker: "user", label: "You", text: "Hello", status: "done", exchange: 0 }).unwrap();
+            g
+        };
+        let (stayed, moved) = (chat(&[&p]), chat(&[&q, &p]));
+        s.conn().execute_batch("DROP TRIGGER message_project; DROP TABLE message_projects;").unwrap();
+        (p, q, stayed, moved)
+    };
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.messages_of(Some(&p), &stayed).unwrap().len(), 1);
+    assert!(s.messages_of(Some(&p), &moved).unwrap().is_empty() && s.messages_of(Some(&q), &moved).unwrap().is_empty(), "not certain");
+}
