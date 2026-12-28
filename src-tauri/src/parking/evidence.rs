@@ -7,6 +7,10 @@ const GAP: char = '\u{0}';
 const OPEN: char = '\u{1}';
 const CLOSE: char = '\u{2}';
 
+#[path = "intent.rs"]
+mod intent;
+pub use intent::{mentions, proposes, requests, settles, takes_back};
+
 use std::ops::Range;
 
 /// Labels that start a line copied from another chat.
@@ -46,10 +50,13 @@ pub fn own_words(text: &str) -> String {
             out.push(GAP);
             continue;
         }
-        let low = t.to_lowercase();
+        // "**Claude:** …", "⏺ Claude: …", "- Claude: …"
+        let low = t.trim_start_matches(|c: char| !c.is_alphanumeric()).to_lowercase().replace("**", "").replace('_', "");
         if t.is_empty() {
             copied = false;
         } else if SPEAKERS.iter().any(|s| low.starts_with(s)) {
+            copied = true;
+        } else if !copied && intent::introduces(t) {
             copied = true;
         }
         if copied || t.starts_with('>') || t.starts_with('[') {
@@ -99,6 +106,13 @@ fn unquoted(text: &str) -> String {
                     out.extend([OPEN].into_iter().chain(inner.chars()).chain([CLOSE]));
                 }
                 i = end + 1;
+            }
+            // Opened and never closed: the rest of the line may all be quoted.
+            None if !close.is_empty() && !single && !word(i.checked_sub(1)) && word(Some(i + 1)) => {
+                out.push(GAP);
+                while i < v.len() && v[i] != '\n' {
+                    i += 1;
+                }
             }
             None => {
                 out.push(v[i]);
@@ -188,21 +202,6 @@ pub fn holds(text: &str, quote: &str) -> bool {
     !Plain::new(&own_words(text)).find(quote).is_empty()
 }
 
-/// As [holds], for something the user proposes: not where they only tell an assistant what it said
-/// ("you suggested a fishing minigame, why?"), unless they say they want it.
-pub fn proposes(text: &str, quote: &str) -> bool {
-    let own = Plain::new(&own_words(text));
-    let found = own.find(quote);
-    found.iter().any(|r| {
-        let s = format!(" {} ", own.around(r));
-        let has = |v: &[&str]| v.iter().any(|w| s.contains(w));
-        let told = has(&[" you said", " you suggest", " you propos", " you mention", " you wrote", " you recommend", " your suggestion", " your idea", " your proposal",
-            " claude s", " codex s", " chatgpt s", " coordinator s", " reviewer s", " worker s", " assistant s"])
-            && has(&[" said", " suggest", " propos", " mention", " wrote", " recommend", " your ", " says"]);
-        !told || has(&[" later", " park ", " want ", " i'd like ", " let's ", " some day", " someday", " at some point", " save ", " keep "])
-    })
-}
-
 /// The user pasted this: an assistant wrote the quote, or the whole sentence it is in, before.
 pub fn echoes(earlier: &str, text: &str, quote: &str) -> bool {
     let e = Plain::new(earlier).s;
@@ -268,7 +267,7 @@ pub fn same_idea(text: &str, a: (&str, Option<&str>), b: (&str, Option<&str>)) -
 pub fn promises(quote: &str) -> bool {
     let q = format!(" {} ", Plain::new(quote).s);
     [" i'll ", " i will ", " i'm going to ", " i am going to ", " we'll ", " we will "].iter().any(|p| q.contains(p))
-        && ![" if you", " want me to", " would you", " should i ", " shall i "].iter().any(|p| q.contains(p))
+        && ![" once you ", " after you ", " when you ", " until you ", " as soon as you ", " if you", " want me to", " would you", " should i ", " shall i "].iter().any(|p| q.contains(p))
 }
 
 /// The words that say what a text is about, cut short so that "lights" and "lighting" match.
@@ -322,18 +321,6 @@ mod tests {
         assert!(!holds("add a fish\n> quoted\ning minigame", "add a fish ing minigame"), "not across a gap");
         assert!(!holds("Readd a fishing minigame", "add a fishing minigame"), "whole words");
         assert!(!holds("yes", "yes") && !holds("do it", "do it") && !holds("anything", ""));
-    }
-
-    #[test]
-    fn a_quoted_or_reported_suggestion_is_not_the_users_proposal() {
-        for t in ["You wrote \"add a fishing minigame\", why?", "'add a fishing minigame' - what is that?", "What is `add a fishing minigame`?", "«add a fishing minigame»?", "“Add a fishing minigame”?",
-            "You suggested to add a fishing minigame. Why?", "The worker said to add a fishing minigame?"] {
-            assert!(!proposes(t, "add a fishing minigame"), "{t}");
-        }
-        for t in ["The players' houses are fine, add a fishing minigame for the dogs' owners", "You suggested to add a fishing minigame, let's park that for later", "Some day add a fishing minigame"] {
-            assert!(proposes(t, "add a fishing minigame"), "{t}");
-        }
-        assert!(proposes("Add a mode called 'zen mode' some day", "Add a mode called 'zen mode'"));
     }
 
     #[test]

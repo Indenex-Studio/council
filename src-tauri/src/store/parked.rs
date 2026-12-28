@@ -29,7 +29,7 @@ pub(super) fn init(c: &Connection) -> Result<()> {
         );
         CREATE TABLE IF NOT EXISTS park_deleted(
             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-            title TEXT NOT NULL, source_item TEXT, evidence TEXT, category TEXT, at INTEGER NOT NULL
+            title TEXT NOT NULL, origin_title TEXT, source_item TEXT, send TEXT, evidence TEXT, category TEXT, at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS park_deleted_project ON park_deleted(project_id);
         -- The project a group chat belonged to when each message was written. The chat can move on.
@@ -44,10 +44,18 @@ pub(super) fn init(c: &Connection) -> Result<()> {
     if !has("evidence")? {
         tx.execute_batch("ALTER TABLE parked ADD COLUMN evidence TEXT;")?;
     }
+    if !has("origin_title")? {
+        tx.execute_batch("ALTER TABLE parked ADD COLUMN origin_title TEXT;")?;
+    }
+    if !has("send")? {
+        tx.execute_batch("ALTER TABLE parked ADD COLUMN send TEXT;
+            UPDATE parked SET send = (SELECT ref FROM thread_items WHERE id = source_item AND kind = 'user') WHERE source_kind = 'thread';")?;
+    }
     if !has("category")? {
         // Ideas and the index shared one cursor until now. Each goes on from there on its own.
         tx.execute_batch("ALTER TABLE parked ADD COLUMN category TEXT;
-            INSERT OR IGNORE INTO park_scans SELECT 'ideas:' || source_id, scanned_to, scanned_at FROM park_scans;")?;
+            INSERT OR IGNORE INTO park_scans SELECT 'ideas:' || t.project_id || ':' || s.source_id, scanned_to, scanned_at FROM park_scans s JOIN threads t ON t.id = s.source_id;
+            INSERT OR IGNORE INTO park_scans SELECT 'ideas:' || c.project_id || ':' || s.source_id, scanned_to, scanned_at FROM park_scans s JOIN chats c ON c.id = s.source_id WHERE c.project_id IS NOT NULL;")?;
     }
     tx.execute("UPDATE parked SET category = CASE
             WHEN trim(by_label) IN ('', 'Caught automatically', 'Coordinator', 'Reviewer', 'Worker', 'Council')
@@ -114,41 +122,81 @@ pub struct Proposal<'a> {
     pub seen: Option<&'a Seen>,
 }
 
-/// The conversations a claim was read from, and their newest message then.
+/// The conversations a claim was read from, and what they held then.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Seen {
     pub kind: String,
     pub sources: Vec<String>,
-    pub row: i64,
+    /// Stands for every finished message. A reply that was running, failed or half sent changes it
+    /// once it is finished, wherever it is in the conversation, and so does one that is retried.
+    pub mark: i64,
 }
 
-/// The newest message, by insertion. A generated summary is no part of the talk.
-fn newest(c: &Connection, kind: &str, sources: &[String]) -> Result<i64> {
+/// What [Seen::mark] is now. A generated summary is no part of the talk.
+fn mark(c: &Connection, kind: &str, sources: &[String]) -> Result<i64> {
     let sql = if kind == "thread" {
-        "SELECT coalesce(max(rowid), 0) FROM thread_items WHERE thread_id = ?1 AND kind IN ('user', 'assistant')"
+        "SELECT id, length(text) FROM thread_items WHERE thread_id = ?1 AND (kind = 'assistant' OR (kind = 'user' AND coalesce(status, '') NOT IN ('sending', 'failed'))) ORDER BY rowid"
     } else {
-        "SELECT coalesce(max(rowid), 0) FROM messages WHERE chat_id = ?1 AND speaker IN ('user', 'seat')"
+        "SELECT id, length(text) FROM messages WHERE chat_id = ?1 AND speaker IN ('user', 'seat') AND status = 'done' ORDER BY rowid"
     };
-    let mut row = 0;
+    // FNV-1a: it is stored, so it has to stay the same between versions.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut q = c.prepare(sql)?;
     for s in sources {
-        row = row.max(c.query_row(sql, [s], |r| r.get(0))?);
+        let mut rows = q.query([s])?;
+        while let Some(r) = rows.next()? {
+            for b in r.get::<_, String>(0)?.bytes().chain(r.get::<_, i64>(1)?.to_le_bytes()) {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
     }
-    Ok(row)
+    Ok(h as i64)
 }
 
-/// A card the user deleted.
+/// A card on the board, or one the user deleted, as far as telling a repeat needs it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Deleted {
+pub struct Known {
     pub title: String,
-    pub source_item: Option<String>,
+    /// The title it was made with. The user or a model may have changed it since.
+    pub origin: Option<String>,
+    pub item: Option<String>,
+    /// The user's one send. A message to both seats is stored in each seat's thread.
+    pub send: Option<String>,
     pub evidence: Option<String>,
     pub category: Option<String>,
 }
 
-fn deleted(c: &Connection, project: &str) -> Result<Vec<Deleted>> {
-    let mut q = c.prepare("SELECT title, source_item, evidence, category FROM park_deleted WHERE project_id = ?1 ORDER BY at DESC")?;
-    let v = q.query_map([project], |r| Ok(Deleted { title: r.get(0)?, source_item: r.get(1)?, evidence: r.get(2)?, category: r.get(3)? }))?.collect::<rusqlite::Result<_>>()?;
+const KNOWN: &str = "title, origin_title, source_item, send, evidence, category";
+
+fn known(c: &Connection, table: &str, project: &str) -> Result<Vec<Known>> {
+    let mut q = c.prepare(&format!("SELECT {KNOWN} FROM {table} WHERE project_id = ?1 ORDER BY rowid DESC"))?;
+    let v = q.query_map([project], |r| Ok(Known { title: r.get(0)?, origin: r.get(1)?, item: r.get(2)?, send: r.get(3)?, evidence: r.get(4)?, category: r.get(5)? }))?.collect::<rusqlite::Result<_>>()?;
     Ok(v)
+}
+
+impl Known {
+    /// It came from the same message, in whichever seat's thread.
+    pub fn is_from(&self, item: &str, send: Option<&str>) -> bool {
+        self.item.as_deref() == Some(item) || (send.is_some() && self.send.as_deref() == send)
+    }
+
+    /// It stands for the idea that `title` and `quote` name in `text`, the message `item`.
+    fn repeats(&self, title: &str, quote: &str, text: &str, item: &str, send: Option<&str>) -> bool {
+        let first = self.origin.as_deref().unwrap_or(&self.title);
+        if [first, &self.title].iter().any(|t| dedupe_key(t) == dedupe_key(title) || evidence::same_title(t, title)) {
+            return true;
+        }
+        if self.is_from(item, send) {
+            return evidence::same_idea(text, (first, self.evidence.as_deref()), (title, Some(quote)));
+        }
+        self.evidence.as_deref().is_some_and(|e| evidence::same_title(e, quote) || evidence::same_title(e, title)) || evidence::same_title(first, quote)
+    }
+}
+
+/// The send a stored message belongs to.
+fn send_of(c: &Connection, kind: Option<&str>, item: Option<&str>) -> Result<Option<String>> {
+    let (Some("thread"), Some(item)) = (kind, item) else { return Ok(None) };
+    Ok(c.query_row("SELECT ref FROM thread_items WHERE id = ?1 AND kind = 'user'", [item], |r| r.get(0)).optional()?.flatten())
 }
 
 /// The board lets one card have a title's plain key. Another card with that title gets a longer one.
@@ -228,6 +276,12 @@ fn check_source(c: &Connection, p: &NewParked) -> Result<()> {
     Ok(())
 }
 
+/// The key of a scan's place: what it looks for, in which project, in which conversation. A group
+/// chat can move, and each project has only read its own part.
+pub fn scan_key(what: &str, project: &str, source: &str) -> String {
+    format!("{what}:{project}:{source}")
+}
+
 impl Store {
     /// Remember that a person sent this from a message box in this project. `send_id` is the client's.
     pub fn record_human_send(&self, send_id: &str, project_id: &str) -> Result<()> {
@@ -262,9 +316,38 @@ impl Store {
         Ok(v)
     }
 
+    /// When the first message was written that isn't finished yet: a reply that is running, or a message
+    /// that is still being sent. A scan stops before it. After a day it has been abandoned.
+    pub fn first_unfinished(&self, kind: &str, source: &str) -> Result<Option<i64>> {
+        let sql = if kind == "thread" {
+            "SELECT min(created_at) FROM thread_items WHERE thread_id = ?1 AND kind = 'user' AND status = 'sending' AND created_at > ?2"
+        } else {
+            "SELECT min(created_at) FROM messages WHERE chat_id = ?1 AND speaker = 'seat' AND status = 'running' AND created_at > ?2"
+        };
+        Ok(self.conn().query_row(sql, params![source, now_ms() - 24 * 3_600_000], |r| r.get(0))?)
+    }
+
+    /// Where the index of a project's conversation goes on. The plain key is from before each project had
+    /// its own place, and is still kept for the list of conversations that were never read.
+    pub fn index_scan(&self, project: Option<&str>, source: &str) -> Result<Option<(i64, i64)>> {
+        let Some(p) = project else { return self.park_scan(source) };
+        if let Some(at) = self.park_scan(&scan_key("index", p, source))? {
+            return Ok(Some(at));
+        }
+        let moved: bool = self.conn().query_row("SELECT EXISTS(SELECT 1 FROM park_scans WHERE source_id LIKE 'index:%:' || ?1)", [source], |r| r.get(0))?;
+        if moved { Ok(None) } else { self.park_scan(source) }
+    }
+
+    pub fn set_index_scan(&self, project: Option<&str>, source: &str, to: i64) -> Result<()> {
+        if let Some(p) = project {
+            self.set_park_scan(&scan_key("index", p, source), to)?;
+        }
+        self.set_park_scan(source, to)
+    }
+
     pub fn seen(&self, kind: &str, sources: Vec<String>) -> Result<Seen> {
-        let row = newest(&self.conn(), kind, &sources)?;
-        Ok(Seen { kind: kind.into(), sources, row })
+        let mark = mark(&self.conn(), kind, &sources)?;
+        Ok(Seen { kind: kind.into(), sources, mark })
     }
 
     /// Add a card Council found by itself. Its source must be a message of this project, by who it
@@ -272,41 +355,33 @@ impl Store {
     /// card or one the user deleted, whatever its title, or when the talk has gone on since `seen`.
     pub fn add_proposed(&self, p: &Proposal) -> Result<Option<Parked>> {
         let title: String = p.title.trim().chars().take(200).collect();
-        let key = dedupe_key(&title);
-        if key.is_empty() {
+        if dedupe_key(&title).is_empty() {
             bail!("Give the idea a title");
         }
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let text = match p.said {
-            Said::ByUser => human_text(&tx, p.project_id, p.kind, p.source_id, p.item)?.filter(|t| evidence::proposes(t, p.quote)),
+            Said::ByUser => human_text(&tx, p.project_id, p.kind, p.source_id, p.item)?.filter(|t| if p.category == MISSED { evidence::requests(t, &title, p.quote) } else { evidence::proposes(t, &title, p.quote) }),
             Said::ToUser => promise_text(&tx, p.project_id, p.kind, p.source_id, p.item)?.filter(|t| evidence::holds(t, p.quote) && evidence::promises(p.quote)),
         }
-        .context("No such words in a message of this project")?;
+        .context("The user doesn't say that in a message of this project, in words of their own that ask for it or set it aside for later")?;
         if !evidence::relates(&title, &text, p.quote) {
             bail!("The title isn't about the quoted words. Use the words of the message in it");
         }
-        if p.seen.map(|s| Ok::<_, anyhow::Error>(newest(&tx, &s.kind, &s.sources)? != s.row)).transpose()?.unwrap_or(false) {
+        if p.seen.map(|s| Ok::<_, anyhow::Error>(mark(&tx, &s.kind, &s.sources)? != s.mark)).transpose()?.unwrap_or(false) {
             return Ok(None);
         }
-        let mut known = deleted(&tx, p.project_id)?;
-        {
-            let mut q = tx.prepare("SELECT title, source_item, evidence, category FROM parked WHERE project_id = ?1")?;
-            known.extend(q.query_map([p.project_id], |r| Ok(Deleted { title: r.get(0)?, source_item: r.get(1)?, evidence: r.get(2)?, category: r.get(3)? }))?.collect::<rusqlite::Result<Vec<_>>>()?);
-        }
-        let repeats = |k: &Deleted| {
-            dedupe_key(&k.title) == key
-                || evidence::same_title(&k.title, &title)
-                || (k.source_item.as_deref() == Some(p.item) && evidence::same_idea(&text, (&k.title, k.evidence.as_deref()), (&title, Some(p.quote))))
-        };
-        if known.iter().any(repeats) {
+        let send = send_of(&tx, Some(p.kind), Some(p.item))?;
+        let mut all = known(&tx, "parked", p.project_id)?;
+        all.extend(known(&tx, "park_deleted", p.project_id)?);
+        if all.iter().any(|k| k.repeats(&title, p.quote, &text, p.item, send.as_deref())) {
             return Ok(None);
         }
         let detail: String = p.detail.trim().chars().take(4000).collect();
         let id = uuid::Uuid::new_v4().to_string();
         tx.execute(
-            "INSERT INTO parked(id, project_id, title, detail, status, source_kind, source_id, source_item, by_label, dedupe, category, evidence, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'parked', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
-            params![id, p.project_id, title, detail, p.kind, p.source_id, p.item, p.by_label, free_key(&tx, p.project_id, &title, &id)?, p.category, p.quote.trim(), now_ms()],
+            "INSERT INTO parked(id, project_id, title, detail, status, source_kind, source_id, source_item, by_label, dedupe, category, evidence, created_at, updated_at, origin_title, send) VALUES (?1, ?2, ?3, ?4, 'parked', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?3, ?13)",
+            params![id, p.project_id, title, detail, p.kind, p.source_id, p.item, p.by_label, free_key(&tx, p.project_id, &title, &id)?, p.category, p.quote.trim(), now_ms(), send],
         )?;
         tx.commit()?;
         drop(c);
@@ -318,7 +393,7 @@ impl Store {
     pub fn settle_missed(&self, project_id: &str, id: &str, seen: &Seen) -> Result<bool> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if newest(&tx, &seen.kind, &seen.sources)? != seen.row {
+        if mark(&tx, &seen.kind, &seen.sources)? != seen.mark {
             return Ok(false);
         }
         let n = tx.execute(
@@ -330,14 +405,28 @@ impl Store {
     }
 
     /// The cards the user deleted, newest first.
-    pub fn park_deleted(&self, project_id: &str) -> Result<Vec<Deleted>> {
-        deleted(&self.conn(), project_id)
+    pub fn park_deleted(&self, project_id: &str) -> Result<Vec<Known>> {
+        known(&self.conn(), "park_deleted", project_id)
+    }
+
+    /// Every card of the project, dropped, done and deleted ones too.
+    pub fn park_known(&self, project_id: &str) -> Result<Vec<Known>> {
+        let c = self.conn();
+        let mut v = known(&c, "parked", project_id)?;
+        v.extend(known(&c, "park_deleted", project_id)?);
+        Ok(v)
+    }
+
+    /// The words an automatic card rests on.
+    pub fn park_evidence(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT evidence FROM parked WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
     }
 
     /// Add a card the user saves by hand, from any message of the project, an assistant's too. None
     /// when that very card is on the board: it then counts as the user's, and keeps its status, text
-    /// and link. One they had dropped comes back. Another card that only has the same title is no
-    /// reason to lose this one.
+    /// and link. One they had dropped comes back. A message's card is the same one after it got another
+    /// title, and in either seat's thread. A card without a message only repeats another one without.
+    /// Any other card that has the same title is no reason to lose this one.
     pub fn add_parked(&self, p: NewParked) -> Result<Option<Parked>> {
         let title: String = p.title.trim().chars().take(200).collect();
         if title.is_empty() {
@@ -349,13 +438,19 @@ impl Store {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_source(&tx, &p)?;
+        let send = send_of(&tx, p.source_kind, p.source_item)?;
         let same: Option<(String, String)> = {
-            let mut q = tx.prepare("SELECT id, status, title, detail, source_item FROM parked WHERE project_id = ?1 ORDER BY created_at, rowid")?;
-            let rows = q.query_map([p.project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter().find(|(_, _, t, d, item)| {
-                dedupe_key(t) == key && (!key.is_empty() || *t == title)
-                    && if p.source_item.is_some() { item.as_deref() == p.source_item } else { detail.is_empty() || *d == detail }
-            }).map(|r| (r.0, r.1))
+            let mut q = tx.prepare(&format!("SELECT {KNOWN}, id, status, detail, source_id FROM parked WHERE project_id = ?1 ORDER BY created_at, rowid"))?;
+            let rows = q.query_map([p.project_id], |r| {
+                let k = Known { title: r.get(0)?, origin: r.get(1)?, item: r.get(2)?, send: r.get(3)?, evidence: r.get(4)?, category: r.get(5)? };
+                Ok((k, r.get::<_, String>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?, r.get::<_, Option<String>>(9)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let titled = |t: &str| if key.is_empty() { t == title } else { dedupe_key(t) == key };
+            let is = |(k, _, _, d, source): &&(Known, String, String, String, Option<String>), first: bool| match p.source_item {
+                Some(item) => k.is_from(item, send.as_deref()) && if first { k.origin.as_deref().is_some_and(titled) } else { titled(&k.title) },
+                None => !first && k.item.is_none() && source.as_deref() == p.source_id && titled(&k.title) && (detail.is_empty() || *d == detail),
+            };
+            rows.iter().find(|r| is(r, false)).or_else(|| rows.iter().find(|r| is(r, true))).map(|r| (r.1.clone(), r.2.clone()))
         };
         let (id, shown) = match same {
             Some((id, status)) => {
@@ -368,8 +463,8 @@ impl Store {
             None => {
                 let id = uuid::Uuid::new_v4().to_string();
                 tx.execute(
-                    "INSERT INTO parked(id, project_id, title, detail, status, source_kind, source_id, source_item, by_label, dedupe, category, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'parked', ?5, ?6, ?7, ?8, ?9, 'mine', ?10, ?10)",
-                    params![id, p.project_id, title, detail, p.source_kind, p.source_id, p.source_item, p.by_label, free_key(&tx, p.project_id, &title, &id)?, now],
+                    "INSERT INTO parked(id, project_id, title, detail, status, source_kind, source_id, source_item, by_label, dedupe, category, created_at, updated_at, origin_title, send) VALUES (?1, ?2, ?3, ?4, 'parked', ?5, ?6, ?7, ?8, ?9, 'mine', ?10, ?10, ?3, ?11)",
+                    params![id, p.project_id, title, detail, p.source_kind, p.source_id, p.source_item, p.by_label, free_key(&tx, p.project_id, &title, &id)?, now, send],
                 )?;
                 (id, true)
             }
@@ -412,8 +507,8 @@ impl Store {
     pub fn delete_parked(&self, id: &str) -> Result<()> {
         let mut c = self.conn();
         let tx = c.transaction()?;
-        tx.execute("INSERT INTO park_deleted(project_id, title, source_item, evidence, category, at)
-            SELECT project_id, title, source_item, evidence, category, ?2 FROM parked WHERE id = ?1", params![id, now_ms()])?;
+        tx.execute("INSERT INTO park_deleted(project_id, title, origin_title, source_item, send, evidence, category, at)
+            SELECT project_id, title, origin_title, source_item, send, evidence, category, ?2 FROM parked WHERE id = ?1", params![id, now_ms()])?;
         tx.execute("DELETE FROM parked WHERE id = ?1", [id])?;
         tx.commit()?;
         Ok(())

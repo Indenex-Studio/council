@@ -19,7 +19,7 @@ mod missed;
 mod tests;
 
 use crate::state::AppState;
-use crate::store::{NewTopic, Proposal, Said, MINE};
+use crate::store::{scan_key, NewTopic, Proposal, Said, MINE};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -68,8 +68,8 @@ fn new_lines(st: &AppState, project: Option<&str>, kind: &str, source_id: &str, 
         None => Default::default(),
     };
     let ours = match project {
-        Some(p) if kind == "chat" => st.store.messages_of_project(p, source_id)?,
-        _ => Default::default(),
+        Some(p) if kind == "chat" => Some(st.store.messages_of_project(p, source_id)?),
+        _ => None,
     };
     Ok(match kind {
         "thread" => st
@@ -84,7 +84,7 @@ fn new_lines(st: &AppState, project: Option<&str>, kind: &str, source_id: &str, 
             .messages(source_id)?
             .into_iter()
             .filter(|m| m.created_at > since && m.status == "done" && (m.speaker == "user" || m.seat_id.is_some()))
-            .map(|m| Line { human: human.contains(&m.id), second: false, ours: ours.contains(&m.id), generated: m.speaker == "summary", send: None, id: m.id, user: m.speaker == "user", who: m.label, text: m.text, at: m.created_at })
+            .map(|m| Line { human: human.contains(&m.id), second: false, ours: ours.as_ref().is_none_or(|v| v.contains(&m.id)), generated: m.speaker == "summary", send: None, id: m.id, user: m.speaker == "user", who: m.label, text: m.text, at: m.created_at })
             .collect(),
     })
 }
@@ -151,16 +151,16 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
     let settings = st.settings();
     let do_index = why == For::Index || (why == For::Turn && settings.index_auto);
     let parks = project_id.filter(|p| (why == For::Parking || (why == For::Turn && settings.parking_auto)) && belongs(st, p, kind, source_id));
-    let ideas_key = format!("ideas:{source_id}");
-    let (index_from, index_ran) = st.store.park_scan(source_id)?.unwrap_or((0, 0));
-    let (ideas_from, ideas_ran) = st.store.park_scan(&ideas_key)?.unwrap_or((0, 0));
+    let (index_from, index_ran) = st.store.index_scan(project_id, source_id)?.unwrap_or((0, 0));
+    let (ideas_from, ideas_ran) = match parks {
+        Some(p) => st.store.park_scan(&scan_key("ideas", p, source_id))?.unwrap_or((0, 0)),
+        None => (0, 0),
+    };
     let ran = if do_index { index_ran } else { 0 }.max(if parks.is_some() { ideas_ran } else { 0 });
     let soon = why == For::Turn && crate::store::now_ms() - ran < MIN_GAP_MS;
     let read_all = async {
         let mut n = (0, 0);
-        // What was said for another project isn't shown to the model that looks for ideas in this one.
-        let mixed = parks.is_some() && new_lines(st, parks, kind, source_id, ideas_from)?.iter().any(|l| !l.ours);
-        if do_index && parks.is_some() && index_from == ideas_from && !mixed {
+        if do_index && parks.is_some() && index_from == ideas_from {
             n = read(st, project_id, kind, source_id, index_from, true, true).await?;
         } else {
             if do_index {
@@ -186,15 +186,18 @@ pub async fn scan(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, sour
 /// Read what is new since `since`, for the index, for ideas, or for both with one model call.
 async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_id: &str, since: i64, do_index: bool, do_park: bool) -> Result<(usize, usize)> {
     let mut lines = new_lines(st, project_id, kind, source_id, since)?;
-    if !do_index {
-        lines.retain(|l| l.ours);
+    // What was said for another project is neither shown to the model nor filed under this one.
+    lines.retain(|l| l.ours);
+    // Nor is anything read past a reply that is still being written: the place kept below would pass it.
+    if let Some(open) = st.store.first_unfinished(kind, source_id)? {
+        lines.retain(|l| l.at < open);
     }
     let Some(last_at) = lines.iter().map(|l| l.at).max() else { return Ok((0, 0)) };
     let total: usize = lines.iter().map(|l| l.text.len()).sum();
     if total < MIN_CHARS {
         return Ok((0, 0));
     }
-    let ideas_key = format!("ideas:{source_id}");
+    let ideas_key = scan_key("ideas", project_id.unwrap_or_default(), source_id);
     // Nothing the user typed: no ideas to look for.
     let park = do_park && lines.iter().any(|l| l.human);
     if do_park && !park {
@@ -224,6 +227,8 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
     }
     let where_ = match kind {
         "thread" => st.store.thread(source_id).map(|t| if t.kind == "coordinator" { "the project chat with the coordinator".to_string() } else { format!("worker thread {} \"{}\"", t.number, t.title) }).unwrap_or_default(),
+        // The title may be about what was said for another project.
+        _ if project_id.is_some() && new_lines(st, project_id, kind, source_id, -1)?.iter().any(|l| !l.ours) => "a group chat".into(),
         _ => st.store.chat(source_id).map(|c| format!("the chat \"{}\"", c.title)).unwrap_or_else(|_| "a chat".into()),
     };
     let in_project = project.as_ref().map(|p| format!(" in the project \"{}\"", p.name)).unwrap_or_default();
@@ -238,11 +243,11 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
         asks.push("\"chat_title\": a short, specific title for this whole conversation (at most 60 characters; name the subject, not \"Question about…\")".to_string());
     }
     if do_index {
-        let mut cats: Vec<String> = st.store.topic_categories()?.into_iter().take(25).map(|c| c.0).collect();
+        let mut cats: Vec<String> = st.store.project_categories(project_id)?;
         if cats.len() < 6 {
             cats = DEFAULT_CATEGORIES.split(", ").map(String::from).collect();
         }
-        let done = st.store.topic_titles(source_id)?;
+        let done = st.store.topic_titles(source_id, project_id)?;
         asks.push(format!(
             "\"topics\": an index entry for each distinct question or topic the user raised in this excerpt (usually one per question; merge follow-ups on the same thing). Each: \"title\": a one-line summary someone could scan later to find it (at most 90 characters, specific: name the system, feature or problem), \"category\": one of [{}] (or a new short one only if none fits), \"tags\": 1 to 4 lowercase topic words, \"quote\": a few exact words from the user's message where it starts. Skip greetings and trivial acknowledgements.{}",
             cats.join(", "),
@@ -253,7 +258,7 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
         let pid = project_id.unwrap_or_default();
         let board: Vec<String> = st.store.parked(pid)?.into_iter().map(|p| p.title).chain(st.store.park_deleted(pid)?.into_iter().map(|d| d.title)).take(120).collect();
         asks.push(format!(
-            "\"ideas\": side ideas the user themselves raised for the project's parking lot: something they said they want but not now (\"later\", \"park that\"), or an idea of theirs for something other than the current task. Only from messages marked [source N], and only in the user's own words there. Never an assistant's suggestion, plan, to-do or open question, nothing the user only quoted or pasted, no routine step of the current task, no request to do something now, nothing done or settled here, and nothing already on the board. If you aren't sure, leave it out. Usually none, at most 5. Each: \"source\": N, \"title\" (at most 80 characters, in the user's own words where possible), \"detail\" (one or two sentences: what and why), \"quote\": the user's exact words that raise it, copied from that message.{}",
+            "\"ideas\": side ideas the user themselves raised for the project's parking lot: something they said they want but not now (\"later\", \"park that\"), or an idea of theirs for something other than the current task. Only from messages marked [source N], and only in the user's own words there. Never an assistant's suggestion, plan, to-do or open question, nothing the user only quoted or pasted, no routine step of the current task, no request to do something now, nothing they say they don't want, nothing done or settled here, and nothing already on the board. If you aren't sure, leave it out. Usually none, at most 5. Each: \"source\": N, \"title\" (at most 80 characters, in the user's own words where possible), \"detail\" (one or two sentences: what and why), \"quote\": the user's exact words that raise it, copied from that message.{}",
             if board.is_empty() { String::new() } else { format!(" Already on the board, or dismissed by the user: {}.", board.join(" | ")) }
         ));
     }
@@ -301,7 +306,7 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
         st.store.set_park_scan(&ideas_key, last_at)?;
     }
     if do_index {
-        st.store.set_park_scan(source_id, last_at)?;
+        st.store.set_index_scan(project_id, source_id, last_at)?;
     }
     if topics > 0 {
         crate::chats::emit_raw(st, "index-changed", serde_json::json!({}));
@@ -319,7 +324,7 @@ fn add_ideas(st: &AppState, project: &str, kind: &str, source_id: &str, lines: &
     let mut added = 0;
     for i in ideas.into_iter().take(5) {
         let Some(line) = number(lines, i.source).filter(|l| l.human) else { continue };
-        if echoed(st, kind, source_id, line, &i.quote) {
+        if !stands(st, project, kind, source_id, line, &i.title, &i.quote) {
             continue;
         }
         let card = st.store.add_proposed(&Proposal {
@@ -335,18 +340,23 @@ fn add_ideas(st: &AppState, project: &str, kind: &str, source_id: &str, lines: &
     added
 }
 
-/// The words were in the conversation before the user sent them: they pasted them. Unknown counts too.
-fn echoed(st: &AppState, kind: &str, source_id: &str, line: &Line, quote: &str) -> bool {
-    new_lines(st, None, kind, source_id, -1).map_or(true, |v| v.iter().any(|l| !l.user && l.at <= line.at && evidence::echoes(&l.text, &line.text, quote)))
+/// The words were not in the conversation before the user sent them, as when they paste them, and they
+/// didn't take the idea back since. Only this project's part of the conversation is looked at.
+fn stands(st: &AppState, project: &str, kind: &str, source_id: &str, line: &Line, title: &str, quote: &str) -> bool {
+    let Ok(all) = new_lines(st, Some(project), kind, source_id, -1) else { return false };
+    let Some(at) = all.iter().position(|l| l.id == line.id) else { return false };
+    let mut next = true;
+    !all[..at].iter().any(|l| l.ours && !l.user && evidence::echoes(&l.text, &line.text, quote))
+        && !all[at + 1..].iter().filter(|l| l.human).any(|l| evidence::takes_back(&l.text, title, quote, std::mem::take(&mut next), false))
 }
 
 /// `park_idea`: park something the user said in the caller's own conversation. `quote` has to be
 /// their words. The newest message that holds them is the card's source.
 pub fn park_said(st: &AppState, project: &str, thread: &str, title: &str, detail: &str, quote: &str, by: &str) -> Result<Option<crate::store::Parked>> {
-    const NOT_THEIRS: &str = "Not parked: those aren't words the user typed in this conversation. Only the user's own ideas go on the parking lot. Mention it to the user instead; they can park any message themselves.";
+    const NOT_THEIRS: &str = "Not parked: the user doesn't propose that in this conversation, in words they typed themselves. An instruction, a question, a quote or something they turned down isn't a proposal. Only the user's own ideas go on the parking lot. Mention it to the user instead; they can park any message themselves.";
     let lines = new_lines(st, Some(project), "thread", thread, -1)?;
-    let line = lines.iter().rev().find(|l| l.human && evidence::proposes(&l.text, quote)).context(NOT_THEIRS)?;
-    anyhow::ensure!(!echoed(st, "thread", thread, line, quote), NOT_THEIRS);
+    let line = lines.iter().rev().find(|l| l.human && evidence::proposes(&l.text, title, quote)).context(NOT_THEIRS)?;
+    anyhow::ensure!(stands(st, project, "thread", thread, line, title, quote), NOT_THEIRS);
     let card = st.store.add_proposed(&Proposal {
         project_id: project, title, detail, category: MINE, kind: "thread", source_id: thread, item: &line.id,
         said: Said::ByUser, quote, by_label: by, seen: None,

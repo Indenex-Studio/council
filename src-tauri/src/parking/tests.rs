@@ -77,6 +77,13 @@ impl Fx {
     fn cards(&self) -> Vec<crate::store::Parked> {
         self.st.store.parked(&self.p).unwrap()
     }
+    /// As when a scan was cut off before it saved its place.
+    fn reread(&self, id: &str) {
+        self.st.store.set_park_scan(&scan_key("ideas", &self.p, id), 0).unwrap();
+    }
+    fn prompt(&self) -> String {
+        std::fs::read_to_string(self.tmp.path().join("prompt")).unwrap_or_default()
+    }
     async fn look(&self) -> usize {
         scan(&self.st, Some(&self.p), "thread", &self.c, For::Parking).await.unwrap().1
     }
@@ -114,12 +121,12 @@ async fn the_users_own_idea_is_mine_and_a_second_scan_adds_nothing() {
     assert_eq!((card.category.as_deref(), card.source_kind.as_deref(), card.source_id.as_deref(), card.source_item.as_deref()), (Some(MINE), Some("thread"), Some(f.c.as_str()), Some(said.as_str())));
     assert_eq!(serde_json::to_value(&card).unwrap()["category"], "mine");
     // A scan cut off before it saved its place reads the message again, and the model words it anew.
-    f.st.store.set_park_scan(&format!("ideas:{}", f.c), 0).unwrap();
+    f.reread(&f.c);
     f.answer("ideas", idea(1, "Catching fish at the river", "add a fishing minigame by the river"));
     assert_eq!(f.look().await, 0);
     // Deleted by the user: gone for good, as far as Council is concerned.
     f.st.store.delete_parked(&card.id).unwrap();
-    f.st.store.set_park_scan(&format!("ideas:{}", f.c), 0).unwrap();
+    f.reread(&f.c);
     assert_eq!(f.look().await, 0);
     assert!(f.cards().is_empty());
 }
@@ -136,7 +143,7 @@ async fn stored_as_user_is_not_enough() {
     f.st.store.add_item(&w, "assistant", "Worker", "TODO: later we should add a fishing minigame", None, None, None).unwrap();
     for n in 1..=6 {
         f.answer("ideas", idea(n, "Fishing minigame", "we should add a fishing minigame"));
-        f.st.store.set_park_scan(&format!("ideas:{w}"), 0).unwrap();
+        f.reread(&w);
         assert_eq!(f.look_in("thread", &w).await, 0);
     }
     assert_eq!(f.calls(), 0, "nothing the user typed, so no model call either");
@@ -145,7 +152,7 @@ async fn stored_as_user_is_not_enough() {
     let real = f.typed(&f.p, &w, "How is it going with the lamps, are they done?", 0);
     for (n, q) in [(1, "we should add a fishing minigame"), (6, "we should add a fishing minigame"), (7, "we should add a fishing minigame"), (0, "going with the lamps"), (99, "going with the lamps")] {
         f.answer("ideas", idea(n, "Fishing minigame", q));
-        f.st.store.set_park_scan(&format!("ideas:{w}"), 0).unwrap();
+        f.reread(&w);
         assert_eq!(f.look_in("thread", &w).await, 0, "{n} {q}");
     }
     assert!(f.calls() > 0 && f.cards().is_empty());
@@ -369,7 +376,7 @@ async fn group_chats_are_read_for_ideas_and_indexing_stays_separate() {
     s.add_message(NewMessage { chat_id: &g, seat_id: None, speaker: "user", label: "You", text: &format!("Later we should add a fishing minigame. {LONG}"), status: "done", exchange: 0 }).unwrap();
     f.answer("ideas", json!({"topics": [{"title": "Lamp shadows", "category": "Art", "tags": ["lamps"], "quote": "The lamps now cast shadows"}], "ideas": [{"source": 1, "title": "Fishing", "quote": "add a fishing minigame"}]}));
     assert_eq!(scan(&f.st, Some(&f.p), "chat", &g, For::Index).await.unwrap(), (1, 0));
-    assert!(s.park_scan(&g).unwrap().is_some() && s.park_scan(&format!("ideas:{g}")).unwrap().is_none(), "indexing leaves the ideas for later");
+    assert!(s.park_scan(&g).unwrap().is_some() && s.park_scan(&scan_key("ideas", &f.p, &g)).unwrap().is_none(), "indexing leaves the ideas for later");
     let send = uuid::Uuid::new_v4().to_string();
     s.record_human_send(&send, &f.p).unwrap();
     let attempt = crate::outgoing::Attempt::begin(Some(&send)).unwrap();
@@ -386,8 +393,10 @@ fn older_boards_keep_every_card_and_get_a_careful_category() {
     drop(Store::open(&path).unwrap());
     let c = rusqlite::Connection::open(&path).unwrap();
     c.execute_batch("ALTER TABLE parked DROP COLUMN category; ALTER TABLE parked DROP COLUMN evidence;
+        ALTER TABLE parked DROP COLUMN origin_title; ALTER TABLE parked DROP COLUMN send;
         DROP TRIGGER message_project; DROP TABLE message_projects; DROP TABLE human_sends; DROP TABLE park_deleted;
         INSERT INTO projects(id, name, created_at) VALUES('p', 'P', 1);
+        INSERT INTO threads(id, project_id, title, task, backend, profile, status, created_by) VALUES('t', 'p', 'T', 't', 'claude', 'read_only', 'idle', 'user');
         INSERT INTO park_scans VALUES('t', 7, 8);").unwrap();
     let labels = [("Justin", MINE), ("Caught automatically", LEGACY), ("Coordinator", LEGACY), ("Reviewer", LEGACY), ("Worker", LEGACY), ("Thread 12: Fix: lamps", LEGACY), ("", LEGACY)];
     for (n, (label, _)) in labels.iter().enumerate() {
@@ -402,7 +411,7 @@ fn older_boards_keep_every_card_and_get_a_careful_category() {
             assert_eq!(p.category.as_deref(), Some(*want), "{label}");
             assert_eq!((p.status.as_str(), p.source_item.as_deref(), p.updated_at, p.by_label.as_str()), ("next", Some("i"), 2, *label));
         }
-        assert_eq!(s.park_scan("ideas:t").unwrap(), Some((7, 8)));
+        assert_eq!(s.park_scan("ideas:p:t").unwrap(), Some((7, 8)));
         // A category this version doesn't know is left as it is.
         if round == 0 {
             s.conn().execute("INSERT INTO parked(id, project_id, title, category, created_at, updated_at) VALUES('new', 'p', 'n', 'later', 1, 1)", []).unwrap();
@@ -426,7 +435,7 @@ async fn a_dismissed_idea_stays_away_under_any_title_and_its_neighbour_does_not(
         if delete {
             f.st.store.delete_parked(&c.id).unwrap();
         }
-        let again = || f.st.store.set_park_scan(&format!("ideas:{}", f.c), 0).unwrap();
+        let again = || f.reread(&f.c);
         again();
         f.answer("ideas", json!({"ideas": [
             {"source": 1, "title": "River minigames", "quote": "we should add a fishing minigame"},
@@ -445,7 +454,7 @@ async fn the_card_has_to_be_about_what_the_user_said() {
     f.user("How is it going with the lamps? You wrote \"add a fishing minigame\", what is that?", 0);
     f.says(LONG, 0);
     for (title, quote) in [("Fishing minigame", "going with the lamps"), ("Fishing minigame", "add a fishing minigame"), ("Rework the economy", "How is it going with the lamps")] {
-        f.st.store.set_park_scan(&format!("ideas:{}", f.c), 0).unwrap();
+        f.reread(&f.c);
         f.answer("ideas", idea(1, title, quote));
         assert_eq!(f.look().await, 0, "{title}: {quote}");
         assert!(park_said(&f.st, &f.p, &f.c, title, "", quote, "Coordinator").is_err(), "{title}: {quote}");
@@ -607,4 +616,219 @@ async fn a_generated_summary_neither_answers_nor_gets_in_the_way() {
     f.answer("review", json!({"resolved": [{"card": 1, "line": 5, "quote": "Never mind the quest log"}]}));
     f.turn("chat", &g).await;
     assert_eq!(f.cards()[0].status, "done");
+}
+
+#[tokio::test]
+async fn only_the_users_own_wish_makes_a_card() {
+    for (said, title, quote) in [
+        ("You suggested to add a fishing minigame later. Why?", "Fishing minigame", "add a fishing minigame later"),
+        ("What does \"add a fishing minigame later\" mean?", "Fishing minigame", "What does \"add a fishing minigame later\" mean"),
+        ("Run the lamp tests again later and push it", "Run the lamp tests", "Run the lamp tests again later"),
+        ("Please make the shadows of the lamps softer", "Softer shadows", "make the shadows of the lamps softer"),
+        ("I don't want a fishing minigame, not even later", "Fishing minigame", "I don't want a fishing minigame"),
+        ("A fishing minigame would be nice, but we don't need it", "Fishing minigame", "A fishing minigame would be nice"),
+    ] {
+        let f = fx();
+        let item = f.user(said, 0);
+        f.says(LONG, 0);
+        f.answer("ideas", idea(1, title, quote));
+        assert_eq!(f.look().await, 0, "{said}");
+        assert_eq!(f.calls(), 1, "the model did suggest it");
+        assert!(park_said(&f.st, &f.p, &f.c, title, "", quote, "Coordinator").is_err(), "{said}");
+        let p = Proposal { project_id: &f.p, title, detail: "", category: MINE, kind: "thread", source_id: &f.c, item: &item, said: Said::ByUser, quote, by_label: "x", seen: None };
+        assert!(f.st.store.add_proposed(&p).is_err(), "{said}");
+        // The user can still save that very message.
+        assert!(f.st.store.add_parked(NewParked { project_id: &f.p, title, source_kind: Some("thread"), source_id: Some(&f.c), source_item: Some(&item), by_label: "Justin", ..Default::default() }).unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn an_idea_the_user_took_back_since_is_not_parked() {
+    for (later, n) in [("Actually, forget the photo mode.", 0), ("Never mind.", 0), ("The lamps look fine.", 1)] {
+        let f = fx();
+        f.user("Later we could add a photo mode for players.", 1);
+        f.says(LONG, 1);
+        f.user(later, 0);
+        f.answer("ideas", idea(1, "Photo mode", "add a photo mode for players"));
+        assert_eq!(f.look().await, n, "{later}");
+    }
+}
+
+#[tokio::test]
+async fn each_project_reads_its_own_part_of_a_group_chat_from_its_own_place() {
+    let f = fx();
+    let (other, _) = project(&f.st, "Other");
+    let s = &f.st.store;
+    let g = group(&f, &f.p);
+    let read = |p: &str, why| { let (st, p, g) = (f.st.clone(), p.to_string(), g.clone()); async move { scan(&st, Some(&p), "chat", &g, why).await.unwrap() } };
+    f.post(&f.p, &g, &format!("Later we should add a fishing minigame. {LONG}"), 9);
+    f.answer("ideas", json!({"topics": [{"title": "Secret lamp shadows", "category": "Hearthlamps", "quote": "The lamps now cast shadows"}], "ideas": [{"source": 1, "title": "Fishing minigame", "quote": "add a fishing minigame"}]}));
+    assert_eq!(read(&f.p, For::Turn).await, (1, 1));
+    // Not read yet when the chat moves on.
+    f.post(&f.p, &g, &format!("Some day I want a map editor for players of Hearthwood. {LONG}"), 8);
+    s.set_chat_project(&g, &other).unwrap();
+    s.rename_chat(&g, "Hearthwood plans").unwrap();
+    f.post(&other, &g, &format!("Some day I want a replay system for races. {LONG}"), 7);
+    f.answer("ideas", json!({"topics": [{"title": "Race replays", "category": "Tools", "quote": "a replay system"}], "ideas": [{"source": 1, "title": "Replay system", "quote": "I want a replay system"}]}));
+    assert_eq!(read(&other, For::Turn).await, (1, 1), "its own first message is number 1");
+    let asked = f.prompt();
+    assert!(asked.contains("replay system for races"));
+    for theirs in ["fishing", "map editor", "Hearthwood", "Secret lamp", "Hearthlamps"] {
+        assert!(!asked.contains(theirs), "{theirs}: {asked}");
+    }
+    assert_eq!(s.parked(&other).unwrap().len(), 1);
+    // Back again: the other project's reading didn't move this one's place.
+    s.set_chat_project(&g, &f.p).unwrap();
+    f.answer("ideas", idea(1, "Map editor", "I want a map editor for players"));
+    assert_eq!(read(&f.p, For::Parking).await, (0, 1));
+    assert!(!f.prompt().contains("replay system"));
+}
+
+#[tokio::test]
+async fn a_reply_that_was_still_being_written_is_read_once_it_is_finished() {
+    let f = fx();
+    let s = &f.st.store;
+    let g = group(&f, &f.p);
+    f.post(&f.p, &g, "Please check why the savegame loses the quest log.", 50);
+    f.seat(&g, "seat", "First the lamps.", 49);
+    f.post(&f.p, &g, "Make the shadows softer.", 30);
+    f.seat(&g, "seat", LONG, 28);
+    f.answer("review", overlooked(1, 3, "Quest log lost in savegame", ASK));
+    assert_eq!(f.look_in("chat", &g).await, 1);
+    // Its row is there from the start, before a message that is finished first.
+    let slow = f.seat(&g, "seat", "", 0);
+    s.conn().execute("UPDATE messages SET status = 'running' WHERE id = ?1", [&slow]).unwrap();
+    f.seat(&g, "seat", "The grass is greener.", 0);
+    f.answer("review", json!({}));
+    f.turn("chat", &g).await;
+    s.finish_message(&slow, "The savegame keeps the quest log now.", "done", None, None).unwrap();
+    f.answer("review", json!({"resolved": [{"card": 1, "line": 5, "quote": "keeps the quest log now"}]}));
+    f.turn("chat", &g).await;
+    assert_eq!(f.cards()[0].status, "done");
+}
+
+#[tokio::test]
+async fn a_failed_reply_that_is_retried_settles_too() {
+    let f = fx();
+    let s = &f.st.store;
+    let g = group(&f, &f.p);
+    f.post(&f.p, &g, "Please check why the savegame loses the quest log.", 50);
+    f.seat(&g, "seat", "First the lamps.", 49);
+    f.post(&f.p, &g, "Make the shadows softer.", 30);
+    let failed = f.seat(&g, "seat", "", 29);
+    s.finish_message(&failed, "", "error", None, Some("limit")).unwrap();
+    f.seat(&g, "seat", LONG, 28);
+    f.answer("review", overlooked(1, 3, "Quest log lost in savegame", ASK));
+    assert_eq!(f.look_in("chat", &g).await, 1);
+    s.restart_message(&failed).unwrap();
+    s.finish_message(&failed, "The savegame keeps the quest log now.", "done", None, None).unwrap();
+    f.answer("review", json!({"resolved": [{"card": 1, "line": 4, "quote": "keeps the quest log now"}]}));
+    f.turn("chat", &g).await;
+    assert_eq!(f.cards()[0].status, "done");
+}
+
+#[tokio::test]
+async fn ideas_and_index_stop_before_an_unfinished_message() {
+    let f = fx();
+    f.user(&format!("Hello. {LONG}"), 3);
+    let send = uuid::Uuid::new_v4().to_string();
+    f.st.store.record_human_send(&send, &f.p).unwrap();
+    let half = f.st.store.add_item(&f.c, "user", "You", "Some day I want a map editor for players.", None, Some("sending"), Some(&format!("send-{send}"))).unwrap().id;
+    f.age(&half, 2);
+    f.says(LONG, 1);
+    scan(&f.st, Some(&f.p), "thread", &f.c, For::Index).await.unwrap();
+    f.look().await;
+    f.st.store.update_item(&half, None, None, Some("sent")).unwrap();
+    f.answer("ideas", json!({"topics": [{"title": "Map editor", "quote": "a map editor"}], "ideas": [{"source": 1, "title": "Map editor", "quote": "I want a map editor"}]}));
+    assert_eq!(f.look().await, 1);
+    assert_eq!(scan(&f.st, Some(&f.p), "thread", &f.c, For::Index).await.unwrap().0, 1);
+}
+
+#[tokio::test]
+async fn a_request_that_was_put_off_held_or_picked_up_again_is_not_overlooked() {
+    async fn run(ask: &str, reply: &str, next: &str, last: &str) -> usize {
+        let f = fx();
+        f.user(ask, 50);
+        f.says(reply, 49);
+        f.user(next, 30);
+        f.says(last, 29);
+        f.answer("review", overlooked(1, 3, "Quest log lost in savegame", ASK));
+        f.look().await
+    }
+    let (ask, reply, next) = ("Please check why the savegame loses the quest log.", "First the lamps.", "Make the shadows softer.");
+    assert_eq!(run(ask, reply, next, LONG).await, 1, "the control");
+    assert_eq!(run("Please check why the savegame loses the quest log. Wait with that until the lamps are done.", reply, next, LONG).await, 0, "held");
+    assert_eq!(run("Later, please check why the savegame loses the quest log.", reply, next, LONG).await, 0, "put off");
+    assert_eq!(run(ask, reply, "Put the quest log on hold and make the shadows softer.", LONG).await, 0, "held afterwards");
+    assert_eq!(run(ask, reply, "Never mind that. Make the shadows softer.", LONG).await, 0, "taken back");
+    assert_eq!(run(ask, "The savegame drops the quest log because a field is missing.", next, LONG).await, 0, "answered");
+    assert_eq!(run(ask, reply, next, "Shadows done. The quest log in the savegame waits for your answer about the format.").await, 0, "held by the assistant");
+}
+
+#[tokio::test]
+async fn only_a_reply_about_that_card_settles_it() {
+    let f = fx();
+    neglected(&f);
+    f.answer("review", overlooked(1, 3, "Quest log lost in savegame", ASK));
+    assert_eq!(f.look().await, 1);
+    for (text, by_user) in [("The savegame loads twice as fast now.", false), ("The lamps are fixed and tested.", false), ("I'll look at the quest log in the savegame next.", false), ("The quest log in the savegame still isn't fixed.", false), ("What about the quest log in the savegame?", true), ("Never mind the lamps.", true)] {
+        if by_user { f.user(text, 0) } else { f.says(text, 0) };
+        let line = f.st.store.items(&f.c, None).unwrap().len();
+        f.answer("review", json!({"resolved": [{"card": 1, "line": line, "quote": text}]}));
+        f.turn("thread", &f.c).await;
+        assert_eq!(f.cards()[0].status, "parked", "{text}");
+    }
+    f.says("The savegame keeps the quest log now.", 0);
+    let line = f.st.store.items(&f.c, None).unwrap().len();
+    f.answer("review", json!({"resolved": [{"card": 1, "line": line, "quote": "The savegame keeps the quest log now"}]}));
+    f.turn("thread", &f.c).await;
+    assert_eq!(f.cards()[0].status, "done");
+}
+
+#[tokio::test]
+async fn one_send_to_both_seats_makes_one_card() {
+    for dismissed in [None, Some("dropped"), Some("deleted")] {
+        let f = fx();
+        let s = &f.st.store;
+        let a = s.accounts().unwrap()[0].id.clone();
+        let second = s.create_thread_kind(&f.p, "Reviewer", "chat", "claude", &a, None, "read_only", "user", "reviewer").unwrap().id;
+        let send = uuid::Uuid::new_v4().to_string();
+        s.record_human_send(&send, &f.p).unwrap();
+        let text = "Later we should add a fishing minigame by the river. I also want a map editor for players.";
+        let copies: Vec<String> = [&f.c, &second].iter().map(|t| s.add_item(t, "user", "You", text, None, Some("sent"), Some(&format!("send-{send}"))).unwrap().id).collect();
+        let first = park_said(&f.st, &f.p, &f.c, "Fishing minigame", "", "we should add a fishing minigame", "Coordinator").unwrap().unwrap();
+        match dismissed {
+            Some("deleted") => s.delete_parked(&first.id).unwrap(),
+            Some(status) => { s.update_parked(&first.id, "Angling", "", status).unwrap(); }
+            None => {}
+        }
+        // Other words of the same idea, from the other seat's copy.
+        assert!(park_said(&f.st, &f.p, &second, "River pastime", "", "add a fishing minigame by the river", "Reviewer").unwrap().is_none(), "{dismissed:?}");
+        assert!(park_said(&f.st, &f.p, &second, "Map editor", "", "I also want a map editor", "Reviewer").unwrap().is_some());
+        // By hand, from either copy, it is one card as well.
+        let save = |thread: &str, item: &str| s.add_parked(NewParked { project_id: &f.p, title: "Later we should", source_kind: Some("thread"), source_id: Some(thread), source_item: Some(item), by_label: "Justin", ..Default::default() }).unwrap();
+        assert!(save(&f.c, &copies[0]).is_some() && save(&second, &copies[1]).is_none());
+        // The same words in a new message are a dismissed idea all the same.
+        f.user("Some day I want a fishing minigame by the river.", 0);
+        assert!(park_said(&f.st, &f.p, &f.c, "Fishing minigame", "", "I want a fishing minigame by the river", "Coordinator").unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_retitled_message_is_still_that_message_and_a_card_of_its_own_is_not() {
+    let f = fx();
+    let s = &f.st.store;
+    let item = f.says("We could add a replay system.", 0);
+    let save = |title: &str, item: Option<&str>| s.add_parked(NewParked { project_id: &f.p, title, source_kind: item.map(|_| "thread"), source_id: item.map(|_| f.c.as_str()), source_item: item, by_label: "Justin", ..Default::default() }).unwrap();
+    let card = save("We could add a replay system.", Some(&item)).unwrap();
+    // As the automatic title does a few seconds later.
+    s.update_parked(&card.id, "Replay system", "Watch a race again", "next").unwrap();
+    assert!(save("We could add a replay system.", Some(&item)).is_none(), "saved already");
+    assert_eq!((f.cards().len(), f.cards()[0].title.as_str(), f.cards()[0].status.as_str()), (1, "Replay system", "next"));
+    // Typed on the board: a card without a message, whatever that one is or was called.
+    let own = save("Replay system", None).unwrap();
+    let old = save("We could add a replay system.", None).unwrap();
+    assert!(own.source_item.is_none() && old.source_item.is_none() && f.cards().len() == 3);
+    assert!(save("Replay system", None).is_none(), "the same card typed twice");
+    assert!(save("Another idea in it", Some(&item)).is_some(), "a title the user gives it is another card");
 }

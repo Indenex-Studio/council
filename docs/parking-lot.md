@@ -32,7 +32,11 @@ Before Council adds a card by itself, `Store::add_proposed` checks in one transa
 - the message is in the named conversation, which is in the card's project now and was when it was sent
 - the user typed the message, or for a promise, that an assistant wrote it in the project chat or a group chat
 - the quoted words are in it, as the writer's own (`parking/evidence.rs`): not in a quoted line, code block,
-  pasted block, copied chat line or quotation marks, and not where the user only repeats what an assistant said
+  pasted block, copied chat line or quotation marks, and not where the user only repeats what somebody else said
+- the sentence means it (`parking/intent.rs`). For `mine` the user wants the thing or sets it aside for later. An
+  order to do it now, a step of the work ("run the tests"), a question about it and something they don't want are
+  refused. For `missed` they ask for it, and don't put it off or on hold
+- the user didn't take it back in a later message
 - the title is about the quoted words
 - it repeats no card on the board, dropped and done ones included, and none the user deleted
 
@@ -41,20 +45,30 @@ check fails, no card is made.
 
 A card keeps the words it rests on (`evidence`, not sent to clients). Two cards from one message are the same
 idea when they rest on the same part of it, whatever their titles say, so a dismissed idea doesn't come back
-under a new title. Another idea in the same message is still parked. Between messages, titles are compared.
+under a new title. Another idea in the same message is still parked. Between messages, the titles and the quoted
+words are compared, the title a card was made with (`origin_title`) included.
+
+A message to both seats is stored in each seat's thread, under the one id of the send. A card keeps that id
+(`send`), so either copy counts as the same message, also after a card from the other copy was deleted.
 
 ## What adds cards
 
 | Path | Result |
 |---|---|
-| The user saves a card or a message | `mine`. The conversation must be in the project and hold the message. If that very card is already there, it becomes `mine` and keeps its status, text and link, or comes back if it was dropped. Another card with the same title doesn't stop the save |
+| The user saves a card or a message | `mine`. The conversation must be in the project and hold the message. If that very card is already there, it becomes `mine` and keeps its status, text and link, or comes back if it was dropped. A message's card is still that card after a new title, given by the user or automatically. A card typed on the board only repeats another typed one. No other card with the same title stops the save |
 | `park_idea` (coordinator, reviewer, worker) | `mine`, only with the user's exact words from the caller's own conversation. Otherwise it is refused, with the reason |
 | Scan after a turn, or "Look for side ideas" | `mine`, from new messages the user typed. Without any, no model is asked |
 | The same scan, for overlooked requests | `missed`, see below |
 | "Index older conversations" | Index entries only, no cards |
 
-The index and the ideas have a cursor each (`park_scans`: the conversation's id, and `ideas:` with the id).
-They share one model call when both are at the same place. Turning one off doesn't make it skip messages.
+The index, the ideas and the overlooked requests each keep their own place per project and conversation
+(`park_scans`: `index:`, `ideas:` or `missed:`, then the project's id, `:` and the conversation's). The index and
+the ideas share one model call when both are at the same place. Turning one off doesn't make it skip messages.
+A scan for one project reads only what was said for it, and its prompt names only that project's index entries,
+categories and cards. The plain conversation id is still kept too: it says that the index has read it at all.
+
+A scan stops before a reply that is still being written and before a message that is still being sent, so that
+its place doesn't pass them.
 
 ## Overlooked requests
 
@@ -63,18 +77,23 @@ promise is considered when:
 
 - it is between 24 hours and 14 days old
 - the user has said something else since, and got an answer to that
+- nothing about it came up again since, from either side: no answer, reminder, withdrawal or "put it on hold"
 - the conversation is quiet: nothing running, queued, half sent, waiting for approval or held by a usage limit
 - the whole conversation since then fits in what the model reads
 
 A model reads from there to the end, so a later answer counts whichever scan saw it. A finding must name the
 message, quote it, name the later message where the user moved on, and be certain. Code checks each of these.
 It drops the finding when an unfinished worker, one active since the request, a follow-up, an open question, a
-waiting note or a card seems to be about the same subject.
+waiting note, a question answered since or a card seems to be about the same subject.
 
 By itself this runs at most once a day per conversation. While there is an open finding, each new message is
 read, with no waiting time, also one the user sends only to the second seat or posts without starting a round.
 When a later reply settles the finding, its card moves to done. That only happens to a card nobody has edited
-or moved. `missed:` with the conversation's id keeps the last message that was read.
+or moved. The sentence that settles it has to name what the card is about and say that it is done, answered or no
+longer wanted. A plan, a question, or news about something else settles nothing.
+
+The place kept for this is a checksum of the finished messages, not the newest one. A slow or retried reply
+changes it when it is finished, even when later messages were read before that.
 
 When anything is said while the model is reading, its answer is thrown away and it reads once more. When the
 call fails, the messages still count as unread. A generated summary is left out: it neither asks for, answers
@@ -91,6 +110,9 @@ Worker or "Thread N: …" become `legacy`, as do cards without a label. A catego
 - Messages from before this version have no recorded send, so they never lead to an automatic card. They are
   still read as context, and the user can save any of them.
 - A title in quite other words than the message is refused, and so is a quote of a single word.
+- The checks on what a sentence means are English word lists. A sentence they can't place makes no card. The user
+  can always save it by hand.
+- What was said for one project and not indexed when its group chat moved is indexed only if the chat moves back.
 - Code proves who said the words. Whether they are a side idea, or a request was really overlooked, is still a
   model's judgement.
 - Whether other work covers a request is a comparison of words, set to err towards yes. Some overlooked requests

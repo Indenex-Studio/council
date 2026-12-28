@@ -119,6 +119,14 @@ impl Store {
         Ok(v)
     }
 
+    /// The categories a project's own topics use, most used first.
+    pub fn project_categories(&self, project_id: Option<&str>) -> Result<Vec<String>> {
+        let c = self.conn();
+        let mut q = c.prepare("SELECT category FROM topics WHERE project_id IS ?1 GROUP BY category ORDER BY COUNT(*) DESC, category LIMIT 25")?;
+        let v = q.query_map([project_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
     /// The most used tags.
     pub fn topic_tags(&self, limit: usize) -> Result<Vec<(String, i64)>> {
         let c = self.conn();
@@ -142,10 +150,10 @@ impl Store {
     }
 
     /// Titles already indexed for a conversation (so the model doesn't repeat them).
-    pub fn topic_titles(&self, source_id: &str) -> Result<Vec<String>> {
+    pub fn topic_titles(&self, source_id: &str, project_id: Option<&str>) -> Result<Vec<String>> {
         let c = self.conn();
-        let mut q = c.prepare("SELECT title FROM topics WHERE source_id = ?1 ORDER BY created_at DESC LIMIT 40")?;
-        let v = q.query_map([source_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut q = c.prepare("SELECT title FROM topics WHERE source_id = ?1 AND project_id IS ?2 ORDER BY created_at DESC LIMIT 40")?;
+        let v = q.query_map(params![source_id, project_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(v)
     }
 }

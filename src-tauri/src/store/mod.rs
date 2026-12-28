@@ -21,7 +21,7 @@ pub use coordinator_notes::CoordinatorNote;
 pub(crate) use coordinator_notes::insert_coordinator_note;
 pub use followups::Followup;
 pub use knowledge::{Entry, Hit, NewEntry};
-pub use parked::{NewParked, Parked, Proposal, Said, Seen, LEGACY, MINE, MISSED, PARK_STATUSES};
+pub use parked::{scan_key, NewParked, Parked, Proposal, Said, Seen, LEGACY, MINE, MISSED, PARK_STATUSES};
 pub use topics::{NewTopic, Topic, TopicFilter};
 
 use crate::backends::{Account, BackendKind};
