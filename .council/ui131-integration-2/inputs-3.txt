@@ -1,0 +1,11 @@
+# Inputs of combined-3.patch, in the order applied. Each patch was applied to the tree on the line above it.
+# The base candidate and its own six inputs are in inputs.txt, unchanged.
+# Columns: role task branch commit path patch_sha256 tree_after_applying
+base main main afa015e47d5ddbfa2a7ae506106873cc41c8487a - - 48267d9f1fb15ce95e473165a5d97ae35fd26382
+candidate-2 T789 claude/council-t789-ui131-verify-combined-appearance-saves-a 99391500fe5240b58906e79169aa02cbc7c3c755 .council/ui131-integration-2/combined.patch 004f8611256e6cbaeaea16092e8a61a1c10d1e2a7e6177cf4a7d4ce0336f1709 20d9d8aded759324139d2f22e07461059c51f025
+increment T765 claude/council-t765-worker-holds-and-reconnect-fixes-replace 183ba3b58b2acd9582445dca88f5dc7a75cf5b70 .council/ui131-fixes/T619/t789-increment.patch b2c9f2e303fbb758be9130e9400a1440c34933470168e86de0df6b171f526a76 d61097eba27aa40fd4d7823c10a5db1774220d5f
+increment T769 claude/council-t769-ui-131-combined-six-section-integration 7cd64f8d2d689e7d4367ce730b6d7bc2392ff2a6 .council/ui131-integration/t789-t765-increment.patch 5556ecc1e270c37bb0685fdcc1b8f8617338839eaf4c21756a0fadf9cc74bfdd 7799857efa5137af538ed585bbd86445941f50f4
+increment T780 claude/council-t780-ui131-atomic-appearance-save-integration 113e3bebece98a9d3ca46f9ef30dac32132d4041 .council/ui131-preference-fix/t789-increment.patch 2083bb6b9212e924a0f2ef6d98b0804c5ab9c38305a8dc9f9022821634833243 31b9bcf770745231a034071eb10d0e11facc3005
+increment T763 claude/council-t763-focus-keyboard-and-preview-fixes-replace 0c63f59ab1fc6060288c09290abf424403b06f02 .council/ui131-fixes/T616/t789-r2-increment.patch 09a2a4d905d752cb17b73443735508816bba1d47eb454c12abcfe4f414137746 6e9400ae778b6524807b0d8f83338b99cc92a58f
+increment T767 claude/council-t767-review-evidence-and-selection-fixes-repl a2f6eb3d83b28a99dbf2bb729037699d8f68d2f4 .council/ui131-fixes/T620/t789-incremental.patch eb7c043eb85ba842d89c9bee5fb357fcee8ad050c977268719b7f771e344dcae 06e9b7fa9abbb9de7bb1ef4a7b00ce8688c4096d
+result T789 claude/council-t789-ui131-verify-combined-appearance-saves-a - .council/ui131-integration-2/combined-3.patch 68ec9db558d4af3dfeb849d8b544d69200eec7fff057141246d3437b3aae6cab 06e9b7fa9abbb9de7bb1ef4a7b00ce8688c4096d
