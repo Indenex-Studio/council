@@ -4,7 +4,7 @@ import { tick } from "svelte";
 import { anchor, draftFor, PAGE } from "./timeline.svelte";
 import { chatIn, historyCache, onForget, forgetHistory, MAX_WINDOW, type Removal } from "./historyCache";
 import { projects } from "./projects.svelte";
-import { refreshLinkedGroups, type Relink } from "./groupLists";
+import { associationRead, refreshLinkedGroups, type Relink } from "./groupLists";
 import { Flash } from "./flash.svelte";
 
 class ChatStore {
@@ -43,7 +43,6 @@ class ChatStore {
     for (const post of this.pendingPosts) {
       if (post.id === id && (generation === undefined ? post.project !== project : generation > post.generation)) post.moved = true;
     }
-    chatIn(id, project);
   }
 
   contextReady = $state(false);
@@ -114,6 +113,7 @@ class ChatStore {
       if (generation !== undefined && this.view?.chat.id === e.chat_id && this.view.chat.association_generation > generation) return;
       if (!refreshLinkedGroups(e, projects.groupChats, id => void projects.loadGroupChats(id))) return;
       this.observeProject(e.chat_id, e.project_id, generation);
+      chatIn(e.chat_id, e.project_id);
       this.sidebar?.relinked.add(e.chat_id);
       if (e.project_id) this.recent = this.recent.filter(c => c.id !== e.chat_id);
       this.queueRecent();
@@ -275,7 +275,11 @@ class ChatStore {
       const response = after ? await api.chatGet(id, PAGE, undefined, after, finished, expanded?.runningAfter)
         : cached?.revision ? await api.chatGet(id, limit, cached.revision) : await api.chatGet(id, limit);
       if (request !== this.request || id !== this.target) return;
-      if (response.chat.id === id) this.observeProject(id, response.chat.project_id ?? null, response.chat.association_generation);
+      if (response.chat.id === id) {
+        const project = response.chat.project_id ?? null;
+        this.observeProject(id, project, response.chat.association_generation);
+        if (associationRead(id, response.chat.association_generation)) chatIn(id, project);
+      }
       if (response.chat.id !== id || (response.chat.project_id ?? null) !== this.expectedProject || response.messages.some(m => m.chat_id !== id) ||
           (response.unchanged && (!cached || response.revision !== cached.revision))) throw new Error("Mismatched chat");
       let v = response.unchanged && cached

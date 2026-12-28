@@ -27,7 +27,10 @@ holds message or draft text.
 - Closing a rail or switching views dropped keyboard focus.
 - Fixed in `follow.ts`, so it works in today's app too: scrolling to a tool run, a note or an unfinished
   reply didn't save the place. A place inside an unfinished reply is saved by its seat, so it holds when
-  another reply above it grows or finishes.
+  another reply above it grows or finishes. It goes by the reply's message ID when the stream has one, so an
+  earlier reply that arrives late doesn't take its place.
+- Also in `follow.ts`: when the row being read drops out of the loaded page or is deleted, the nearest row that
+  is left stays where it was on screen.
 
 ## Contract
 
@@ -35,6 +38,7 @@ holds message or draft text.
 enter(place): Visit                       // on mount
 visit.current, visit.guard(fn), visit.leave()
 visit.follow(conversation): { settle(), stop() }   // instead of follow()
+historyOf(loading, verified, hasOlder): History   // for conversation.history
 visit.trackFocus(root): stop
 visit.restoreFocus(root): boolean
 jumpTo(place, itemId)                     // open a conversation at a message
@@ -47,7 +51,7 @@ The newest visit to a conversation owns its memory. Its predecessor's late callb
 conversation shown twice at once shares one memory, and only the newer copy writes it, loads history and
 gets `refresh` calls. On a handover the caret and a message still to be found pass to the newer copy.
 
-`history()` must say "loading" until the cached preview is verified. Until then a remembered place is kept,
+`history()` must say "loading" until the cached preview is verified, also after a try that failed. Until then a remembered place is kept,
 even when its row is missing or already on screen, and nothing older is loaded.
 
 ## Hookup for the shell (T616)
@@ -86,9 +90,11 @@ even when its row is missing or already on screen, and nothing older is loaded.
 2. `history` for a `Timeline`, and for the chats in `chat.svelte.ts`:
 
    ```ts
-   timeline.loading || (!timeline.verified && !timeline.error) ? "loading" : timeline.view?.has_older ? "older" : "complete"
-   chat.loading || (!chat.contextReady && !chat.verificationFailed) ? "loading" : chat.view?.has_older ? "older" : "complete"
+   historyOf(timeline.loading, timeline.verified, timeline.view?.has_older)
+   historyOf(chat.loading, chat.contextReady, chat.view?.has_older)
    ```
+
+   Don't treat a failed verification as an answer. The place, or the message to jump to, waits for the retry.
 
 3. In the component that owns the chat, call `enter(place)` once per conversation and `visit.leave()` in its
    cleanup, after `stop()`. `Ask.svelte` isn't keyed, so enter again when its chat ID changes.

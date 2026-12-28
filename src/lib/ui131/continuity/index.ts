@@ -100,13 +100,20 @@ export function lastIn(projectId: string | null, kinds: readonly Kind[] = ["proj
   return last?.place;
 }
 
+export type History = "loading" | "older" | "complete";
+/** What is loaded of a conversation. A preview stays "loading" until it is verified, also when a try failed:
+ * offline, a missing row says nothing about whether it still exists. */
+export function historyOf(loading: boolean, verified: boolean, hasOlder: boolean | undefined): History {
+  return loading || !verified ? "loading" : hasOlder ? "older" : "complete";
+}
+
 export type Conversation = {
   scroller: HTMLElement;
   /** Selector of the user's own messages, as for `follow`. */
   mine: string;
   refresh(atBottom: boolean, hasMine: boolean): void;
-  /** "loading" also covers a cached preview that isn't verified yet. */
-  history(): "loading" | "older" | "complete";
+  /** Use `historyOf`. */
+  history(): History;
   /** Load everything older. Asked for at most once, only when `history()` is "older" and the row isn't loaded. */
   loadOlder(): void;
 };
@@ -194,6 +201,8 @@ export class Visit {
     // a cached preview can lack rows, so that it is missing or can't be scrolled to its offset yet.
     let target: Reading | { jump: string } | undefined = jump ? { jump } : memory?.reading;
     let landed = false;
+    // Showing the nearest row instead, because loading the older ones failed. The target still counts.
+    let instead = false;
     let waiting = false;
     let asking = false;
     let asked = false;
@@ -213,9 +222,9 @@ export class Visit {
       landed = waiting = false;
       return follow(scroller, c.mine, focus, report, {
         saved,
-        save: position => {
-          target = undefined;
-          record(position);
+        save: (position, moved = true) => {
+          if (moved) target = undefined;
+          if (!target) record(position);
         },
         reveal: () => {
           if (stopped || !this.current) return;
@@ -242,7 +251,7 @@ export class Visit {
     // follow reports last in each layout, so by then it has moved to the row if that is there.
     const report = (bottom: boolean, any: boolean) => {
       if (stopped || !this.current) return;
-      const at = find();
+      const at = instead ? undefined : find();
       if (at && landed) confirm(at);
       else if (at && target) {
         const offset = top(at.row);
@@ -272,7 +281,13 @@ export class Visit {
     return {
       settle: () => {
         if (stopped || !this.current || !target) return;
+        const again = () => target && restart("jump" in target ? undefined : target, "jump" in target ? target.jump : null);
         const at = find();
+        if (at && instead) {
+          instead = false;
+          again();
+          return;
+        }
         if (at) {
           // Otherwise follow goes there at its next layout.
           if (landed) confirm(at);
@@ -282,11 +297,13 @@ export class Visit {
         if (history === "loading") return;
         if (history === "older" && !asked) {
           // follow asks once, at a layout. If that was too early, start over so that it asks now.
-          if (waiting || landed) restart("jump" in target ? undefined : target, "jump" in target ? target.jump : null);
+          if (waiting || landed) again();
           return;
         }
-        // Gone, or the older rows failed to load.
-        target = undefined;
+        if (instead && history === "older") return;
+        // Failed to load, or gone.
+        instead = history === "older";
+        if (!instead) target = undefined;
         restart(survivor(scroller, memories.get(keyOf(this.place))?.reading));
       },
       stop: () => {

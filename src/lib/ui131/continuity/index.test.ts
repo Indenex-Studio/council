@@ -3,9 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chatIn, forgetHistory, historyCache, type Removal } from "../../historyCache";
 import { api, type ProjectChat, type ThreadEvent } from "../../api.svelte";
 import { projectDraft } from "../../projectDrafts.svelte";
-import { draftFor, Timeline } from "../../timeline.svelte";
+import { draftFor, observeThreads, Timeline } from "../../timeline.svelte";
 import { chat as chats } from "../../chat.svelte";
-import { chatPlace, enter, jumpTo, lastIn, MAX_PLACES, placeOf, projectPlace, RailFocus, threadPlace, viewOf,
+import { associationRead } from "../../groupLists";
+import { projects } from "../../projects.svelte";
+import { chatPlace, enter, historyOf, jumpTo, lastIn, MAX_PLACES, placeOf, projectPlace, RailFocus, threadPlace, viewOf,
   type Conversation, type Following, type Place, type Visit } from "./index";
 
 const events = vi.hoisted(() => new Map<string, Set<(e: unknown) => void>>());
@@ -429,6 +431,142 @@ describe("two replies written at once", () => {
   });
 });
 
+describe("a reply with a known message ID", () => {
+  const say = (message_id: string) => emit("thread-event", { kind: "delta", thread_id: "c", project_id: "A", generation: 1, message_id, text: "x" });
+  const reply = (id: string): Row => ({ id, seat: "c", h: 400 });
+  const live: Row = { live: "c", h: 400 };
+  const topOf = (pane: Pane, id: string) => id === "live" ? pane.el.querySelector(".live")!.getBoundingClientRect().top : pane.top(id);
+  let stop: () => void;
+  beforeEach(() => { stop = observeThreads(() => {}); say("second"); });
+  afterEach(() => stop());
+
+  // 110px into the second reply, before the first one has been saved.
+  async function reading() {
+    const o = open(A, [...range(0, 3), live]);
+    await layout();
+    o.pane.scrollTo(350);
+    return o;
+  }
+
+  it.each<[string, Row[], string, string?]>([
+    ["is still written", [reply("first"), live], "live"],
+    ["finished too", [reply("first"), reply("second")], "second"],
+    ["finished before the seat's next reply", [reply("first"), reply("second"), live], "second", "third"],
+    ["finished and the message before it was deleted", [reply("second"), live], "second", "third"],
+  ])("isn't mistaken for the seat's earlier reply that was saved late, when it %s", async (_, after, id, next) => {
+    (await reading()).close();
+    if (next) say(next);
+    const base = _.includes("deleted") ? range(0, 2) : range(0, 3);
+    const back = open(A, [...base, ...after, ...range(3, 6)]);
+    back.following.settle();
+    await layout();
+    expect(topOf(back.pane, id)).toBe(-110);
+  });
+
+  it("falls back to the seat when no row has that ID", async () => {
+    (await reading()).close();
+    const back = open(A, [...range(0, 3), reply("renamed"), ...range(3, 6)]);
+    await layout();
+    expect(back.pane.top("renamed")).toBe(-110);
+  });
+
+  it.each<[string, Row[]]>([
+    ["with the late earlier one", [reply("first"), reply("second")]],
+    ["as the next one takes over its live row", [reply("first"), reply("second"), live]],
+  ])("keeps its place on screen when it is saved %s", async (_, after) => {
+    const { pane } = await reading();
+    say("third");
+    pane.render([...range(0, 3), ...after, ...range(3, 6)]);
+    await layout();
+    expect(pane.top("second")).toBe(-110);
+  });
+});
+
+describe("rows removed under the reader", () => {
+  it("keeps the next message where it was as the page moves on", async () => {
+    const first = open(A, range(0, 40));
+    await layout();
+    first.pane.scrollTo(170);
+    first.close();
+    const back = open(A, range(0, 40), { history: () => "older" });
+    back.following.settle();
+    await layout();
+    expect(back.pane.top("m2")).toBe(-10);
+    // m2 drops out. m3 can't stay 70px down with nothing above it, but nothing is skipped.
+    back.pane.render(range(3, 43));
+    back.following.settle();
+    await layout();
+    expect(back.pane.top("m3")).toBe(0);
+    for (let i = 4; i < 9; i++) {
+      back.pane.render(range(i, i + 40));
+      back.following.settle();
+      await layout();
+      expect(back.pane.top("m" + i)).toBe(0);
+    }
+    back.close();
+    const again = open(A, range(0, 50));
+    await layout();
+    expect(again.pane.top("m8")).toBe(0);
+  });
+
+  it("holds what is on screen when the row being read is deleted in the middle", async () => {
+    const { pane } = open(A, range(0, 20));
+    await layout();
+    pane.scrollTo(250);
+    pane.render(range(0, 20).filter(r => r.id !== "m3"));
+    await layout();
+    expect(pane.top("m4")).toBe(70);
+  });
+
+  it("goes to the nearest message left when nothing on screen is", async () => {
+    const { pane } = open(A, range(0, 60));
+    await layout();
+    pane.scrollTo(810);
+    pane.render(range(30, 70));
+    await layout();
+    expect(pane.top("m30")).toBe(0);
+    pane.scrollTo(810);
+    pane.render(range(100, 140));
+    await layout();
+    expect(pane.top("m100")).toBe(0);
+    pane.scrollTo(810);
+    pane.render(range(100, 105));
+    await layout();
+    expect(pane.top("m104")).toBe(20);
+  });
+
+  it("still goes to the exact place when the row drops out of an unverified preview", async () => {
+    const first = open(A, range(0, 40));
+    await layout();
+    first.pane.scrollTo(170);
+    first.close();
+    let history: "loading" | "older" | "complete" = "loading";
+    const loadOlder = vi.fn(() => { history = "loading"; });
+    const back = open(A, range(0, 40), { history: () => history, loadOlder });
+    await layout();
+    back.pane.render(range(5, 45));
+    await layout();
+    back.following.settle();
+    history = "older";
+    back.following.settle();
+    await layout();
+    expect(loadOlder).toHaveBeenCalledTimes(1);
+    history = "complete";
+    back.pane.render(range(0, 45));
+    back.following.settle();
+    await layout();
+    expect(back.pane.top("m2")).toBe(-10);
+  });
+
+  it("stays at the latest when the page moves on for a reader who follows it", async () => {
+    const { pane } = open(A, range(0, 40));
+    await layout();
+    pane.render(range(5, 45));
+    await layout();
+    expect(pane.atBottom).toBe(true);
+  });
+});
+
 describe("ownership", () => {
   it("never loads or refreshes for a superseded or deleted visit", async () => {
     for (const end of ["superseded", "deleted", "moved"] as const) {
@@ -578,6 +716,26 @@ describe("jumping to a message", () => {
     expect(back.pane.top("m2")).toBe(10);
   });
 
+  it("still opens it when the older messages arrive after a load that failed", async () => {
+    jumpTo(A, "m2");
+    let history: "loading" | "older" | "complete" = "older";
+    const loadOlder = vi.fn(() => { history = "loading"; });
+    const { pane, following } = open(A, range(10, 20), { history: () => history, loadOlder });
+    await layout();
+    history = "older";
+    for (let i = 0; i < 3; i++) {
+      following.settle();
+      await layout();
+      expect(pane.atBottom).toBe(true);
+    }
+    expect(loadOlder).toHaveBeenCalledTimes(1);
+    history = "complete";
+    pane.render(range(0, 20));
+    following.settle();
+    await layout();
+    expect(pane.top("m2")).toBe(10);
+  });
+
   it("goes to the remembered place when the message was deleted", async () => {
     const first = open(A, range(0, 10));
     await layout();
@@ -619,7 +777,7 @@ describe("with a real timeline", () => {
         visit ??= enter(projectPlace(id));
         following ??= visit.follow({
           scroller: pane.el, mine: ".user", refresh() {}, loadOlder: () => void timeline.older(true),
-          history: () => timeline.loading || (!timeline.verified && !timeline.error) ? "loading" : timeline.view?.has_older ? "older" : "complete",
+          history: () => historyOf(timeline.loading, timeline.verified, timeline.view?.has_older),
         });
         following.settle();
       }
@@ -696,6 +854,32 @@ describe("with a real timeline", () => {
     await a.timeline.refresh();
     await a.render();
     expect(a.pane.top("m4")).toBe(0);
+  });
+
+  it("keeps a message to open through failed verification, and opens it once back online", async () => {
+    const read = vi.spyOn(api, "projectChat").mockImplementation(async id => project(id, ids.slice(6), { has_older: true }));
+    const a = chat("A");
+    await vi.waitFor(() => expect(a.timeline.verified).toBe(true));
+    await a.render();
+    a.close();
+    projectDraft("A").text = "unsent";
+    jumpTo(A, "m2");
+    read.mockRejectedValue(new Error("network down"));
+    const back = chat("A");
+    for (let i = 0; i < 3; i++) {
+      await back.timeline.refresh();
+      await back.render();
+      expect([back.timeline.verified, back.timeline.canAct, back.timeline.error]).toEqual([false, false, "Error: network down"]);
+    }
+    expect(read.mock.calls.every(([, limit]) => limit !== undefined)).toBe(true);
+    read.mockImplementation(async (id, limit) => limit ? project(id, ids.slice(6), { has_older: true }) : project(id, ids));
+    await back.timeline.refresh();
+    await back.render();
+    await vi.waitFor(() => expect(back.timeline.view?.items).toHaveLength(10));
+    await back.render();
+    expect(back.pane.top("m2")).toBe(10);
+    expect(read.mock.calls.filter(([, limit]) => limit === undefined)).toHaveLength(1);
+    expect(projectDraft("A").text).toBe("unsent");
   });
 
   it("asks for older rows of a cached tail once it is verified, and lands on the place", async () => {
@@ -911,6 +1095,38 @@ describe("the way back", () => {
     await layout();
     expect(moved.pane.atBottom).toBe(true);
     expect(lastIn(to)).toEqual(chatPlace("c", to));
+  });
+
+  it("ignores a delayed move that is older than what was read", async () => {
+    await chats.init();
+    const read = (association_generation: number, project_id: string) => vi.spyOn(api, "chatGet").mockResolvedValue(
+      { chat: { id: "late", project_id, association_generation }, messages: [], seats: [] } as never);
+    const relink = (project_id: string, association_generation: number) =>
+      emit("chat-relinked", { chat_id: "late", previous_project_id: "X", project_id, association_generation });
+    read(4, "A");
+    await chats.open("late", "A");
+    const visit = enter(chatPlace("late", "A"));
+    await chats.open(null);
+    relink("B", 3);
+    expect(visit.current).toBe(true);
+    expect(lastIn("A")).toEqual(chatPlace("late", "A"));
+    // The event of the association that was read still updates the lists.
+    projects.groupChats = { X: [{ id: "late", project_id: "X", association_generation: 3 } as never] };
+    relink("A", 4);
+    expect(projects.groupChats.X).toEqual([]);
+    expect(visit.current).toBe(true);
+    relink("B", 5);
+    expect(visit.current).toBe(false);
+    projects.groupChats = {};
+  });
+
+  it("keeps a bounded number of associations", () => {
+    expect(associationRead("chat0", 4)).toBe(true);
+    expect(associationRead("chat0", 3)).toBe(false);
+    for (let i = 1; i < 128; i++) associationRead("chat" + i, 1);
+    expect(associationRead("chat0", 3)).toBe(false);
+    for (let i = 1; i < 129; i++) associationRead("other" + i, 1);
+    expect(associationRead("chat0", 3)).toBe(true);
   });
 
   it("learns of a missed move when the chat is read, and skips places the caller rules out", async () => {
