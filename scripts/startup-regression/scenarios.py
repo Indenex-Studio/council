@@ -1,9 +1,9 @@
 """What the launcher has to do, seen only from outside. Each function builds a Host and returns it judged.
 `b` holds the time limits: open (seconds until Council is up) and fail (seconds until the user is told)."""
+import filecmp
 import os
 import shlex
 import shutil
-import signal
 import subprocess
 import time
 
@@ -321,7 +321,7 @@ def no_desktop_tools_at_all(new, b):
 
 def end(h, pid):
     h.killed.add(pid)
-    os.kill(pid, signal.SIGKILL)
+    h.check(h.kill(pid), "scenario ends only its own process", pid)
 
 
 @scenario
@@ -376,7 +376,7 @@ def many_workers_and_helpers(new, b):
 
 @scenario
 def council_runs_but_never_gets_ready(new, b):
-    """A running Council is the user's data at work: say so if need be, but leave it alone."""
+    """A running Council is the user's data at work: warn on the screen, not only in a log, and leave it alone."""
     h = new(status="running")
     (h.fix / "no-socket").touch()
     p = h.launch()
@@ -384,7 +384,9 @@ def council_runs_but_never_gets_ready(new, b):
     h.wait(lambda: p.poll() is not None or [c for c in h.calls() if c["program"] in MESSAGES] or h.dialogs(), b.fail)
     time.sleep(1)
     h.check(len(h.live()) == 1, "Council keeps running", h.read("app.jsonl"))
-    h.notes.append("tells the user" if h.dialogs() or [c for c in h.calls() if c["program"] in MESSAGES] else "says nothing")
+    shown = [c["program"] for c in h.calls() if c["program"] in MESSAGES] + ["the dialog"] * len(h.dialogs())
+    h.check(shown, "warns the user visibly", "nothing on the screen")
+    h.notes.append(f"warns with {shown[0]}" if shown else "says nothing")
     return h.finish()
 
 
@@ -437,14 +439,26 @@ def log_leaves_secrets_of_council_out(new, b):
 @scenario
 def logs_rotate(new, b):
     h = new(status="running", app_fault="council: " + "x" * 200_000)
-    sizes = []
+    sizes, first, last = [], None, None
+
+    def kept():
+        return {f: f.read_bytes() for f in h.logs.rglob("*") if f.is_file() and f.stat().st_size} if h.logs.exists() else {}
     for _ in range(25):
+        earlier = kept()
         h.launch()
         if not h.check(h.ended(h.procs[-1], b.fail) is not None, "ends in time"):
             break
         sizes.append((sum(f.stat().st_size for f in h.logs.rglob("*") if f.is_file()), sum(1 for f in h.logs.rglob("*") if f.is_file())) if h.logs.exists() else (0, 0))
+        now = kept()
+        # What this launch wrote: the end of each file that is new or grew.
+        wrote = [t[len(earlier[f]):] if t.startswith(earlier.get(f, b"\0")) else t for f, t in now.items() if t != earlier.get(f)]
+        last = max(wrote, key=len, default=b"")
+        first = first if sizes[1:] else last
     size, files = sizes[-1] if sizes else (0, 0)
-    h.check(size, "keeps a log")
+    h.check(size and last, "keeps a log of the newest launch")
+    # A size below the limit proves nothing: the oldest launch has to be gone by now, and the newest there.
+    h.check(first and not any(first in t for t in kept().values()), "old logs are rotated out", f"{files} files, {size} bytes")
+    h.check(last and any(last in t for t in kept().values()), "the newest log is kept")
     h.check(size <= 5_000_000 and files <= 20, "log is limited", sizes[-1:])
     h.notes.append(f"{files} files, {size // 1000} kB after {len(sizes)} failures")
     return h.finish()
@@ -497,11 +511,20 @@ def packaging(f):
 
 
 def entry(h):
-    """The one menu entry for Council, as (path, the main command's words)."""
+    """The one menu entry for Council, as words. None for a command that can't be read."""
     files = [f for f in (h.home / ".local/share/applications").glob("*.desktop") if "council" in f.name.lower()]
     h.check(len(files) == 1, "one menu entry", files)
-    line = next((x for f in files for x in f.read_text().splitlines() if x.startswith("Exec=")), "Exec=")
-    return files[0] if files else None, shlex.split(line[5:])
+    group, lines = None, []
+    for x in files[0].read_text().splitlines() if files else ():
+        group = x if x.startswith("[") else group
+        lines += [x[5:]] if group == "[Desktop Entry]" and x.startswith("Exec=") else []
+    if not h.check(len(lines) == 1, "one command in the menu entry", lines):
+        return None
+    try:
+        return shlex.split(lines[0])
+    except ValueError as e:
+        h.check(False, "menu entry can be read", f"{e}: {lines[0]}")
+        return None
 
 
 def install(h, tag="edge"):
@@ -522,28 +545,32 @@ def install(h, tag="edge"):
 
 
 def installed(h):
-    """The menu entry's words, after checking them and the two programs against the commit."""
-    _, argv = entry(h)
-    script = str(h.app.parent / "council-launcher.py")
-    h.check(argv == ["/usr/bin/python3", script, "--box", "claude", "--app", str(h.app)], "menu entry follows the contract", argv)
+    """The command to run, or None unless the menu entry is exactly the agreed one and all three installed programs
+    are the commit's own. Whatever else an entry says is reported, never run."""
+    argv, good = entry(h), ["/usr/bin/python3", str(h.app.parent / "council-launcher.py"), "--box", "claude", "--app", str(h.app)]
+    ok = h.check(argv == good, "menu entry follows the contract", argv)
+    ok &= h.check(h.app.is_file() and not h.app.is_symlink() and os.access(h.app, os.X_OK) and not h.app.stat().st_mode & 0o022
+                  and filecmp.cmp(h.app, h.council, shallow=False), "installed Council is the build under test", h.app)
     for name in ("council-launcher.py", "council-startup-dialog.py"):
         path = h.app.parent / name
-        if h.check(path.is_file() and not path.is_symlink() and not path.stat().st_mode & 0o022, "both programs are installed", path):
-            h.check(path.read_bytes() == (h.package / "scripts" / name).read_bytes(), "installed copy is this version", path)
-    return argv
+        there = h.check(path.is_file() and not path.is_symlink() and not path.stat().st_mode & 0o022, "both programs are installed", path)
+        ok &= there and h.check(path.read_bytes() == (h.package / "scripts" / name).read_bytes(), "installed copy is this version", path)
+    return good if ok else None
 
 
 def opens_from_menu(h, b, before, argv, version="0.1.69"):
-    """Installing changed only its own files. Then the entry opens Council, played by the stand-in."""
+    """Installing changed only its own files. Then the entry opens Council, played by the stand-in, which takes the
+    real one's place only after that was checked."""
     now = h.snapshot()
     h.check(not {k for k, v in before.items() if now.get(k) != v}, "user data unchanged by installing")
+    if not argv:
+        return h
     h.install_app(version)
     h.before = h.snapshot()
     h.quiet = True
-    if h.check(argv and "council-launcher.py" in " ".join(argv), "menu entry starts the launcher", argv):
-        h.launch(argv=argv)
-        h.check(h.opened(b.open + 2) is not None, "Council opens")
-        h.check([e["version"] for e in h.events("start")] == [version], "the installed version opens", h.events("start"))
+    h.launch(argv=argv)
+    h.check(h.opened(b.open + 2) is not None, "Council opens")
+    h.check([e["version"] for e in h.events("start")] == [version], "the installed version opens", h.events("start"))
     return h.finish()
 
 
@@ -557,15 +584,14 @@ def first_install_then_menu_entry(new, b):
 
 @packaging
 def old_entry_is_replaced_once(new, b):
-    """0.1.69's entry, then installing twice: one entry, the same each time, and it opens the new version."""
+    """0.1.69's entry, then installing twice: one entry, the agreed one each time, and it opens the new version."""
     h = new(path_app=False, status="running")
     before = h.before
     (h.home / ".local/share/applications/council.desktop").write_text(OLD_ENTRY.format(app=h.app))
     install(h)
     first = installed(h)
     install(h)
-    h.check(installed(h) == first, "same entry each time")
-    return opens_from_menu(h, b, before, first, "9.9.9")
+    return opens_from_menu(h, b, before, first and installed(h), "9.9.9")
 
 
 @packaging

@@ -12,10 +12,12 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BOX = "claude"
+PREFIX = "csr-"
 SECRETS = {"token": "ghp_" + "Fixture0" * 4 + "abcd", "key": "sk-ant-api03-" + "FIXTURE" * 6, "bearer": "eyJmaXh0dXJl" * 3}
 TOOLS = ["podman", "distrobox", "distrobox-enter", "distrobox-create", "distrobox-stop", "distrobox-rm", "distrobox-list",
          "systemctl", "journalctl", "systemd-run", "docker", "kdialog", "zenity", "notify-send", "xmessage",
@@ -41,6 +43,13 @@ def app_binary():
     return _app
 
 
+def scratch():
+    """Why scenarios can't run in this temporary folder, or None. A socket's path has room for 107 bytes."""
+    path = os.path.join(os.path.realpath(tempfile.gettempdir()), PREFIX + "x" * 8, "run/council/mcp.sock")
+    if len(os.fsencode(path)) > 107:
+        return f"The temporary folder's path is too long for Council's socket ({path}). Set TMPDIR to a shorter one."
+
+
 def alive(pid):
     try:
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
@@ -50,10 +59,11 @@ def alive(pid):
 
 class Host:
     def __init__(self, target, real_distrobox=None, xdg_state=True, umask=0o022, app_dir=None, path_app=True, **state):
-        self.fix = Path(tempfile.mkdtemp(prefix="council-startup-")).resolve()
+        self.fix = Path(tempfile.mkdtemp(prefix=PREFIX)).resolve()
         self.home = self.fix / "home/fixture"
         self.app = Path(app_dir.format(home=self.home) if app_dir else self.home / ".local/share/council/app") / "council"
         self.state = self.home / ("custom-state" if xdg_state else ".local/state")
+        self.token = uuid.uuid4().hex  # in the environment of every process of this fixture, and of no other
         self.xdg_state, self.umask = xdg_state, umask
         self.logs = self.state / "council/startup"
         self.procs, self.problems, self.gaps, self.notes = [], [], [], []
@@ -89,13 +99,13 @@ class Host:
             # A box that is up already has finished its setup, unless the scenario says when it started.
             if "started" not in state:
                 self.change(init=0)
-            subprocess.run([sys.executable, "-I", str(HERE / "fakes/fake.py"), str(self.fix), "boot"], check=True)
+            subprocess.run([sys.executable, "-I", str(HERE / "fakes/fake.py"), str(self.fix), "boot"], check=True, env=self.env())
         self.before = self.snapshot()
 
     # Building it
 
     def stub(self, path, name):
-        path.write_text(f"#!{sys.executable} -I\nimport os, sys\n"
+        path.write_text(f"#!{sys.executable} -I\nimport os, sys\nos.environ['COUNCIL_FIXTURE_OWNER'] = {self.token!r}\n"
                         f"os.execv(sys.executable, [sys.executable, '-I', {str(HERE / 'fakes/fake.py')!r}, {str(self.fix)!r}, {name!r}, *sys.argv[1:]])\n")
         os.chmod(path, 0o755)
 
@@ -143,7 +153,7 @@ class Host:
         e = {"HOME": str(self.home), "USER": "fixture", "LOGNAME": "fixture", "PATH": str(self.fix / "bin"), "LANG": "C.UTF-8",
              "TMPDIR": str(self.fix / "tmp"), "XDG_RUNTIME_DIR": str(self.fix / "run"), "XDG_CACHE_HOME": str(self.home / ".cache"),
              "XDG_CURRENT_DESKTOP": "KDE", "DISPLAY": ":fixture", "SHELL": "/bin/bash", "GH_TOKEN": SECRETS["token"],
-             "PYTHONPATH": str(HERE / "guard"), "PYTHONDONTWRITEBYTECODE": "1", "COUNCIL_FIXTURE": str(self.fix)}
+             "PYTHONPATH": str(HERE / "guard"), "PYTHONDONTWRITEBYTECODE": "1", "COUNCIL_FIXTURE": str(self.fix), "COUNCIL_FIXTURE_OWNER": self.token}
         if self.xdg_state:
             e["XDG_STATE_HOME"] = str(self.state)
         return {**e, **extra}
@@ -161,7 +171,7 @@ class Host:
 
     def helper(self, *args):
         """A process of Council's that is running already: a worker's `council mcp`."""
-        env = {"PATH": str(self.fix / "container-bin"), "HOME": str(self.home), "COUNCIL_FAKE_CONTAINER": str(self.fix)}
+        env = {"PATH": str(self.fix / "container-bin"), "HOME": str(self.home), "COUNCIL_FAKE_CONTAINER": str(self.fix), "COUNCIL_FIXTURE_OWNER": self.token}
         p = subprocess.Popen([str(self.app), *args], env=env, stdin=subprocess.DEVNULL, start_new_session=True)
         self.expected.add(p.pid)
         self.procs.append(p)
@@ -227,16 +237,40 @@ class Host:
                 found[str(p.relative_to(self.home))] = hashlib.sha256(p.read_bytes()).hexdigest()
         return found
 
+    def owns(self, pid):
+        """Is this process the fixture's? Its token decides, never a path that anybody's command may mention."""
+        try:
+            return (os.stat(f"/proc/{pid}").st_uid == os.getuid() and
+                    f"COUNCIL_FIXTURE_OWNER={self.token}".encode() in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"))
+        except OSError:
+            return False
+
+    def kill(self, pid):
+        """End one process after checking that it is the fixture's. The handle keeps a reused pid safe."""
+        try:
+            handle = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return False
+        try:
+            if not self.owns(pid):
+                return False
+            signal.pidfd_send_signal(handle, signal.SIGKILL)
+            return True
+        except ProcessLookupError:
+            return False
+        finally:
+            os.close(handle)
+
     def leftovers(self, keep_box=True):
         """Processes of this fixture that nobody asked to keep."""
-        mark, found = str(self.fix).encode(), []
+        found = []
         box = self.box().get("pid") if keep_box else None
         for p in Path("/proc").glob("[0-9]*"):
             pid = int(p.name)
             try:
                 if box and box in (pid, int((p / "stat").read_text().rsplit(")", 1)[1].split()[1])):
                     continue  # the container itself keeps running
-                if pid not in self.expected and alive(pid) and (mark in (p / "cmdline").read_bytes() or mark in (p / "environ").read_bytes()):
+                if pid not in self.expected and alive(pid) and self.owns(pid):
                     found.append((pid, (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")[:200]))
             except OSError:
                 continue
@@ -270,6 +304,7 @@ class Host:
         calls, guard = self.read("calls.jsonl"), self.read("guard.jsonl")
         self.gaps += [f"{c['program']} {c['args']}" for c in calls if c["kind"] == "unmodelled"]
         self.check(not [c for c in calls if c["kind"] == "destructive"], "nothing destructive", [c for c in calls if c["kind"] == "destructive"])
+        self.check(not [c for c in calls if c["kind"] == "unsafe"], "no command for a shell to interpret", [c["args"][-1] for c in calls if c["kind"] == "unsafe"])
         self.check(any(g["kind"] == "loaded" for g in guard), "guard was active")
         self.check(not [g for g in guard if g["bad"]], "stays inside its host", [(g["kind"], g["detail"]) for g in guard if g["bad"]])
         changed = {k for k, v in self.snapshot().items() if self.before.get(k) != v} | set(self.before) - set(self.snapshot())
@@ -308,15 +343,12 @@ class Host:
         return code
 
     def close(self):
-        """End what is left of this fixture, by its own unique path only."""
+        """End what is left of this fixture, and nothing else."""
         for _ in range(5):
             self.expected = set()
             left = self.leftovers(keep_box=False)
             for pid, _ in left:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                self.kill(pid)
             if not left:
                 break
             time.sleep(.1)

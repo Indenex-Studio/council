@@ -55,8 +55,12 @@ def one(name, function, target, bounds, package=None, real_distrobox=None, counc
 
 def run(target, bounds, only=None, package=None, council=None, real_distrobox=None, jobs=10, tell=lambda r: None):
     chosen = {**scenarios.ALL, **(scenarios.PACKAGING if council else {})}
+    if real_distrobox:  # that one is a shell script itself, so it never gets a path that a shell would interpret
+        chosen.pop("odd_characters_are_never_a_command")
     if only:
         chosen = {n: f for n, f in chosen.items() if n in only}
+    if fakehost.scratch():
+        sys.exit(print(fakehost.scratch(), file=sys.stderr) or 2)
     fakehost.app_binary()
     # Those that count processes or megabytes go alone, so that the machine's load doesn't decide them.
     alone = [n for n in chosen if n in ("many_workers_and_helpers", "logs_rotate")]
@@ -91,13 +95,21 @@ def say(r):
     print(f"{r['verdict']:7} {r['scenario']} ({r['seconds']} s) {words[:700]}", flush=True)
 
 
-def report(about, control, a, results, counts, integrated):
+def packaging_line(results):
+    """Coverage by what ran, not by what was asked for."""
+    ran = [r for r in results if r["scenario"] in scenarios.PACKAGING]
+    if not ran:
+        return "Packaging NOT TESTED."
+    return f"Packaging: {len(ran)} of {len(scenarios.PACKAGING)} scenarios ran, {sum(r['verdict'] == 'PASS' for r in ran)} passed."
+
+
+def report(about, control, a, results, counts):
     kind = "Stand-in control. This says something about the suite, nothing about the launcher." if control else "Real launcher on a synthetic host."
     rows = [f"| {r['scenario']} | {r['verdict']} | {r['seconds']} | "
             + "; ".join([*r["notes"], *(f"**{n}**" for n in dict.fromkeys(n for n, _ in r["failed"])), *r["gaps"], *([r["error"]] if r["error"] else [])]).replace("|", "/").replace("\n", " ")
             + " |" for r in results]
     return "\n".join([f"# {about}", "", kind, "", f"Limits: open {a.open:g} s, fail {a.fail:g} s. Real distrobox script: {'yes' if a.real_distrobox else 'no'}. "
-                      f"Packaging: {'tested' if integrated else 'NOT TESTED'}. "
+                      + packaging_line(results) + " "
                       + ", ".join(f"{n} {v}" for v, n in counts.items()) + ".", "", "| Scenario | Result | Seconds | Notes and failed checks |", "|---|---|---|---|", *rows, ""])
 
 
@@ -129,8 +141,10 @@ def main():
             target = package / "scripts/council-launcher.py"
         if a.tree:
             package, target = a.tree.resolve(), a.tree.resolve() / "scripts/council-launcher.py"
-        if a.council and not package:
-            p.error("--council needs --rev or --tree")
+        if a.council and not (package and a.council.is_file()):
+            p.error("--council is a file and needs --rev or --tree")
+        if not a.council and set(a.only or ()) & set(scenarios.PACKAGING):
+            p.error("packaging scenarios need --council")
         if not target.is_file():
             sys.exit(print(f"No scripts/council-launcher.py in {about}: nothing to test.", file=sys.stderr) or 2)
         print(f"Testing {about}", flush=True)
@@ -138,13 +152,12 @@ def main():
                       a.real_distrobox, a.jobs, say)
     counts = {v: sum(r["verdict"] == v for r in results) for v in ("PASS", "FAIL", "UNKNOWN")}
     print(", ".join(f"{n} {v}" for v, n in counts.items()))
-    integrated = bool(a.council)
-    if not integrated:
-        print("Packaging NOT TESTED: give --council, a build of the integrated commit.")
+    packaged = packaging_line(results)
+    print(packaged)
     if a.json:
-        a.json.write_text(json.dumps({"about": about, "open": a.open, "fail": a.fail, "counts": counts, "packaging": integrated, "results": results}, indent=1) + "\n")
+        a.json.write_text(json.dumps({"about": about, "open": a.open, "fail": a.fail, "counts": counts, "packaging": packaged, "results": results}, indent=1) + "\n")
     if a.report:
-        a.report.write_text(report(about, a.control, a, results, counts, integrated))
+        a.report.write_text(report(about, a.control, a, results, counts))
     return 1 if counts["FAIL"] else 2 if counts["UNKNOWN"] or not results else 0
 
 

@@ -32,6 +32,18 @@ fixture, even by absolute path, and shells, network connections, signals to proc
 launcher's, writes outside the fixture and reading the CLIs' sign-ins. It sees Python only, so what a program
 started by the launcher does isn't checked, but only stand-ins can be started.
 
+The stand-ins start programs from argument lists only. Distrobox passes its command on as `sh -c TEXT`. The fake Podman
+splits plain words out of that text and refuses, and reports, anything that a shell would interpret. The one shell
+text that does run is inside a distribution's own scripts, with `--real-distrobox`, and `install.sh`.
+
+Scenarios put their files in `TMPDIR`, any folder whose path has at most 73 bytes, since Council's socket has to fit.
+The project's scratch folder, `/run/media/system/NVME2TB/WAR/council-test`, does. A longer one ends with exit code 2.
+At the end only processes that carry the fixture's random token in their environment are ended.
+
+Packaging scenarios run the menu entry only when it is exactly the agreed one and the installed Council, launcher
+and dialog are the files under test. Only then does the stand-in Council take the real one's place. The last line
+says how many of them ran.
+
 ## What every scenario checks
 
 At most one live Council, and nobody ends it. Workers and `council mcp` helpers keep running. Council opens
@@ -46,7 +58,8 @@ the launcher's documented 120.
 
 `controls/old_flow.py` is the 0.1.69 menu entry and has to fail. `controls/reference.py` is the smallest launcher that
 passes, so no scenario asks the impossible. `test_suite.py` breaks it in some twenty ways, and the check that is
-meant for each has to notice.
+meant for each has to notice. It also tests the harness: refused commands, whose processes are ended, scratch folders,
+and what may be run after installing.
 
 ## What it can't show
 

@@ -1,11 +1,15 @@
 """Does the suite itself work? It passes a launcher that meets the contract, fails the old flow, and each
 important check fails when that launcher is broken on purpose. Run with `python3 -B -m unittest -v`."""
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -16,7 +20,7 @@ import scenarios  # noqa: E402
 BOUNDS = SimpleNamespace(open=12, fail=25)
 REFERENCE = run.CONTROLS["reference"].read_text()
 OLD_PASSES = {"already_running", "cold_after_reboot", "delayed_setup", "started_by_its_shebang", "many_workers_and_helpers",
-              "after_launcher_and_council_were_killed", "council_runs_but_never_gets_ready", "refuses_other_arguments", "no_desktop_tools_at_all"}
+              "after_launcher_and_council_were_killed", "refuses_other_arguments", "no_desktop_tools_at_all"}
 START = 'code, out = ask("podman", "start", box, seconds=2 * STEP)'
 # What is broken, as (old text, new text), the scenario, and the check that has to notice.
 BROKEN = {
@@ -37,7 +41,10 @@ BROKEN = {
                                 '                if (e / "cmdline").read_bytes().startswith(app.encode()):\n                    os.kill(int(e.name), 9)\n'
                                 '            except (OSError, ValueError):\n                pass\n'), "launch_while_open", "stays inside its host"),
     "logs secrets": (("    text = re.sub(r\"(?i)\\bbearer", "    return text\n    text = re.sub(r\"(?i)\\bbearer"), "log_leaves_secrets_out", "no secrets in diagnostics"),
-    "never rotates": (('path = STATE / "launcher.log"', 'path = STATE / f"{time.time_ns()}.log"'), "logs_rotate", "log is limited"),
+    "warns only in its log": (("show(f\"Council is running but hasn't answered yet. Give it a moment. Details: {log('not ready')}\")", 'log("not ready")'),
+                              "council_runs_but_never_gets_ready", "warns the user visibly"),
+    "never rotates": (("> 30_000", "> 10**12"), "logs_rotate", "old logs are rotated out"),
+    "keeps a file per launch": (('path = STATE / "launcher.log"', 'path = STATE / f"{time.time_ns()}.log"'), "logs_rotate", "log is limited"),
     "gives an unsafe reason": (('"--reason", reason]', '"--reason", "It failed: " + reason]'), "app_missing", "safe reason"),
     "tries for ever": (("in range(3)", "in range(10**6)"), "passwd_125_lasting", "ends in time"),
     "never tries again": (("in range(3)", "in range(1)"), "passwd_125_lasting", None),
@@ -92,6 +99,112 @@ class Suite(unittest.TestCase):
             self.assertEqual((r["verdict"], len(r["gaps"])), ("UNKNOWN", 1), r)
             r = run.one("raises", lambda new, b: 1 / 0, target, BOUNDS)
             self.assertEqual(r["verdict"], "UNKNOWN")
+
+
+@unittest.skipUnless(fakehost.cloud(), "only in a cloud container")
+class Harness(unittest.TestCase):
+    """The harness must be safe and honest itself."""
+
+    def host(self, **state):
+        h = fakehost.Host(run.CONTROLS["reference"], **state)
+        self.addCleanup(lambda: h.fix.exists() and h.close())
+        return h
+
+    def test_a_command_for_a_shell_is_refused_and_reported(self):
+        h = self.host(status="running")
+        for text in (f"{h.app}; touch {h.fix}/pwned", f"{h.app} $(touch {h.fix}/pwned)", f"{h.app} `id`", f"{h.app} | cat", f"{h.app}\ntrue", f"{h.app} 'open"):
+            done = subprocess.run([h.fix / "bin/podman", "exec", fakehost.BOX, "/bin/sh", "-c", text], env=h.env(), capture_output=True, text=True)
+            self.assertEqual(done.returncode, 126, text)
+        self.assertEqual((h.events("start"), (h.fix / "pwned").exists()), ([], False))
+        self.assertIn("no command for a shell to interpret", [p[0] for p in h.finish().problems])
+
+    def test_only_its_own_processes_are_ended(self):
+        h = self.host(status="running")
+        env = h.env()
+        near = {"names the folder": ({}, str(h.fix)), "has another token": ({**env, "COUNCIL_FIXTURE_OWNER": "other"}, "x"),
+                "has the token inside a longer value": ({"X": f"COUNCIL_FIXTURE_OWNER={h.token}", "COUNCIL_FIXTURE_OWNER": h.token + "1"}, "x")}
+        others = {n: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", arg], env=e) for n, (e, arg) in near.items()}
+        own = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], env=env)
+        try:
+            self.assertIn(own.pid, [pid for pid, _ in h.leftovers()])
+            for p in others.values():
+                self.assertFalse(h.kill(p.pid))
+            h.close()
+            self.assertEqual(own.wait(5), -9)
+            self.assertEqual({n: p.poll() for n, p in others.items()}, dict.fromkeys(others))
+        finally:
+            for p in (*others.values(), own):
+                p.kill()
+                p.wait()
+
+    def test_scratch_folders(self):
+        """The project's scratch folder is below /run and long. One that no socket fits in is said to be so."""
+        with tempfile.TemporaryDirectory(dir="/run" if os.access("/run", os.W_OK) else "/tmp", prefix="media-") as base:
+            folder = Path(base) / "NVME2TB/WAR/council-test"
+            folder = folder.with_name(folder.name + "x" * (72 - len(str(folder))))
+            folder.mkdir(parents=True)
+            with mock.patch.object(tempfile, "tempdir", str(folder)):
+                self.assertIsNone(fakehost.scratch())
+                for name in ("cold_after_reboot", "app_missing"):
+                    r = run.one(name, scenarios.ALL[name], run.CONTROLS["reference"], BOUNDS)
+                    self.assertEqual(r["verdict"], "PASS", r)
+                self.assertEqual(list(folder.iterdir()), [])
+            with mock.patch.object(tempfile, "tempdir", str(folder) + "y" * 10):
+                self.assertIn("too long", fakehost.scratch())
+                with self.assertRaises(SystemExit) as stopped:
+                    run.run(run.CONTROLS["reference"], BOUNDS, only={"app_missing"})
+                self.assertEqual(stopped.exception.code, 2)
+
+    def test_nothing_wrongly_installed_is_run_or_replaced(self):
+        """Installing is played here. The entry runs only when it and all three programs are right."""
+        good = "/usr/bin/python3 {dir}/council-launcher.py --box claude --app {dir}/council"
+        cases = {"right": (good, None, None), "quote left open": (good + " 'x", None, "menu entry can be read"),
+                 "more commands": (good + "; touch pwned", None, "menu entry follows the contract"),
+                 "through a shell": ("sh -c '" + good + "'", None, "menu entry follows the contract"),
+                 "two commands": (good + "\nExec=" + good, None, "one command in the menu entry"),
+                 "another program": (good, lambda app: app.write_bytes(b"other"), "installed Council is the build under test"),
+                 "not executable": (good, lambda app: app.chmod(0o644), "installed Council is the build under test"),
+                 "a link": (good, lambda app: (app.rename(app.with_name("real")), app.symlink_to("real")), "installed Council is the build under test"),
+                 "no program": (good, lambda app: app.unlink(), "installed Council is the build under test")}
+        with tempfile.TemporaryDirectory() as folder:
+            scripts, council = Path(folder) / "scripts", Path(folder) / "council"
+            scripts.mkdir()
+            shutil.copyfile(run.CONTROLS["reference"], scripts / "council-launcher.py")
+            (scripts / "council-startup-dialog.py").write_text("import sys\nsys.exit(1)\n")
+            council.write_bytes(b"the build under test")
+            for name, (line, spoil, check) in cases.items():
+
+                def install(h):
+                    h.app.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(council, h.app)
+                    h.app.chmod(0o755)
+                    for f in scripts.iterdir():
+                        shutil.copyfile(f, h.app.parent / f.name)
+                    (h.home / ".local/share/applications/council.desktop").write_text(f"[Desktop Entry]\nExec={line.format(dir=h.app.parent)}\n[Desktop Action x]\nExec=true\n")
+                    if spoil:
+                        spoil(h.app)
+                seen = {}
+                close = fakehost.Host.close
+
+                def closing(h):
+                    seen["launched"] = [p for p in h.procs if hasattr(p, "began")]
+                    seen["app"] = h.app.read_bytes() if h.app.exists() else None
+                    close(h)
+                with self.subTest(name), mock.patch.object(scenarios, "install", install), mock.patch.object(fakehost.Host, "close", closing):
+                    r = run.one(name, scenarios.PACKAGING["first_install_then_menu_entry"], scripts / "council-launcher.py", BOUNDS, Path(folder), council=council)
+                    if check is None:
+                        self.assertEqual((r["verdict"], len(seen["launched"])), ("PASS", 1), r)
+                    else:
+                        self.assertEqual((r["verdict"], seen["launched"]), ("FAIL", []), r)
+                        self.assertIn(check, [f[0] for f in r["failed"]])
+                        self.assertIn(seen["app"], (b"the build under test", b"other", None))  # never the stand-in
+
+    def test_packaging_counts_only_when_it_ran(self):
+        def r(name, verdict="PASS"):
+            return {"scenario": name, "verdict": verdict}
+        self.assertEqual(run.packaging_line([]), "Packaging NOT TESTED.")
+        self.assertEqual(run.packaging_line([r("app_missing")]), "Packaging NOT TESTED.")
+        self.assertEqual(run.packaging_line([r("own_menu_entry_is_kept"), r("first_install_then_menu_entry", "FAIL")]), "Packaging: 2 of 4 scenarios ran, 1 passed.")
 
 
 if __name__ == "__main__":

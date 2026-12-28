@@ -37,10 +37,13 @@ static int told(const char *name) {
 /* mcp::serve: Council's socket appears once its database and window are there. */
 static int serve(void) {
     struct sockaddr_un a = {.sun_family = AF_UNIX};
-    char folder[80];
-    snprintf(folder, sizeof folder, "%.70s/council", getenv("XDG_RUNTIME_DIR"));
+    char folder[PATH_MAX];
+    if (snprintf(folder, sizeof folder, "%s/council", getenv("XDG_RUNTIME_DIR")) >= (int)sizeof folder ||
+        snprintf(a.sun_path, sizeof a.sun_path, "%s/mcp.sock", folder) >= (int)sizeof a.sun_path) {
+        event("socket-failed"); /* never a shortened name, which nobody would find */
+        _exit(95);
+    }
     mkdir(folder, 0700);
-    snprintf(a.sun_path, sizeof a.sun_path, "%s/mcp.sock", folder);
     unlink(a.sun_path);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 64)) { event("socket-failed"); _exit(95); }

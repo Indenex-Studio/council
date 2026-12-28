@@ -32,7 +32,7 @@ def clean(text):
 def log(text):
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = STATE / "launcher.log"
-    if path.exists() and path.stat().st_size > 200_000:
+    if path.exists() and path.stat().st_size > 30_000:
         path.replace(STATE / "launcher.log.1")
     with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
         f.write(f"{time.strftime('%FT%T')} {clean(text)}\n")
@@ -127,7 +127,7 @@ def launch(box, app):
                 return p
             time.sleep(.1)
         if running(app):
-            log("Council runs but isn't ready")
+            show(f"Council is running but hasn't answered yet. Give it a moment. Details: {log('not ready')}")
             return p
         os.killpg(p.pid, signal.SIGKILL)
         p.wait()
@@ -142,6 +142,11 @@ def tell(reason, path):
     if code in (0, 10):
         return code == 10
     text = f"Council didn't open ({reason}). Details: {path}"
+    show(text)
+    return False
+
+
+def show(text):
     print(text, file=sys.stderr)
     for tool in (["kdialog", "--error", text], ["zenity", "--error", "--text", text], ["notify-send", "Council", text]):
         try:
@@ -149,7 +154,6 @@ def tell(reason, path):
                 break
         except OSError:
             continue
-    return False
 
 
 def main():

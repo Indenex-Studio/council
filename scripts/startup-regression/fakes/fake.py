@@ -17,6 +17,7 @@ FIX, PROGRAM, ARGS = Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
 PASSWD = ('Error: unable to start container "{id}": creating temporary passwd file for container {id}: open '
           "/home/fixture/.local/share/containers/storage/overlay/{layer}/merged/etc/passwd: no such file or directory")
 ID = "c0ffee" + "0" * 58
+OWNER = {"COUNCIL_FIXTURE_OWNER": os.environ.get("COUNCIL_FIXTURE_OWNER", "")}
 CONTAINER_TOOLS = {"true", "cat", "ls", "stat", "id", "readlink"}  # look, never change
 
 
@@ -71,7 +72,7 @@ def boot(d):
     """Start the container's main process, detached, and keep its pid."""
     p = subprocess.Popen(["/bin/sh /usr/bin/entrypoint", "-I", str(Path(__file__).with_name("init.py")), str(FIX), str(d["init"]),
                           str(d.get("crash_after") or -1)], executable=sys.executable, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True, env={"COUNCIL_FAKE_CONTAINER": str(FIX)})
+                         stderr=subprocess.DEVNULL, start_new_session=True, env={"COUNCIL_FAKE_CONTAINER": str(FIX), **OWNER})
     d.update(status="running", started=time.time(), pid=p.pid)
 
 
@@ -168,6 +169,17 @@ def pgrep(args, d):
     return 0 if hits else 1
 
 
+def plain_words(text):
+    """What a shell would run for a plain command: bare words and 'quoted' ones. None for anything that a shell
+    would interpret. Nothing is ever given to a shell here."""
+    word = r"(?:[\w./@+:,=-]|'[^']*')+"
+    return shlex.split(text) if re.fullmatch(rf" *{word}( +{word})* *", text) else None
+
+
+def own(path):
+    return os.path.abspath(path).startswith(str(FIX) + "/")
+
+
 def podman_exec(args):
     opts, rest = options(args, {"-u", "--user", "-w", "--workdir", "-e", "--env", "--detach-keys", "--env-file", "--preserve-fds"})
     d = host()
@@ -183,10 +195,19 @@ def podman_exec(args):
         print("Error: OCI runtime error: crun: open `/proc/self/fd`: No such file or directory", file=sys.stderr)
         return 126
     command = rest[1:]
-    name = os.path.basename(command[0])
     app = d["app"]
-    shell = name == "sh" and len(command) > 2 and command[1] == "-c"
-    if command[0] == app or shell and app in command[2]:
+    if os.path.basename(command[0]) == "sh":  # how distrobox passes the command on
+        words = plain_words(command[2]) if len(command) == 3 and command[1] == "-c" else None
+        if words is None:
+            call("unsafe")
+            print("fixture: refused a command that a shell would interpret", file=sys.stderr)
+            return 126
+        if words[0] != app:
+            print(f"sh: 1: {words[0]}: not found", file=sys.stderr)
+            return 127
+        command = words
+    name = os.path.basename(command[0])
+    if command[0] == app:
         if not os.path.exists(app):
             print(f"Error: crun: executable file `{app}` not found: No such file or directory: OCI runtime attempted to invoke "
                   "a command that was not found", file=sys.stderr)
@@ -200,19 +221,13 @@ def podman_exec(args):
             add("app.jsonl", {"ev": "fault", "pid": 0, "t": time.time()})
             print(d["app_fault"], file=sys.stderr)
             return 127
-        if command[0] == app and "mcp" not in command and not set_up(d):
+        if "mcp" not in command and not set_up(d):
             add("app.jsonl", {"ev": "early", "pid": 0, "t": time.time()})
-        if shell and not set_up(d):
-            add("app.jsonl", {"ev": "early", "pid": 0, "t": time.time()})
-        command = ["/bin/sh", *command[1:]] if shell else command
-    elif shell and re.fullmatch(r"[a-z]+", command[2]):
-        print(f"sh: 1: {command[2]}: not found", file=sys.stderr)
-        return 127
     elif name == "pgrep":
         return pgrep(command[1:], d)
     elif name in ("test", "["):
         words = [w for w in command[1:] if w != "]"]
-        if len(words) != 2 or words[0] not in ("-e", "-f", "-x", "-r", "-d", "-S") or words[1].startswith("/run/"):
+        if len(words) != 2 or words[0] not in ("-e", "-f", "-x", "-r", "-d", "-S") or words[1].startswith("/run/") and not own(words[1]):
             unmodelled(f"test {words}")
         check = {"-e": os.path.exists, "-f": os.path.isfile, "-d": os.path.isdir, "-S": os.path.exists}.get(words[0])
         return 0 if (check(words[1]) if check else os.path.isfile(words[1]) and os.access(words[1], os.X_OK if words[0] == "-x" else os.R_OK)) else 1
@@ -232,12 +247,12 @@ def podman_exec(args):
         written = d["started"] + d["init"] * .5
         print(int(written if written <= time.time() else d["started"] - 86400))  # until then the one from an earlier start
         return 0
-    elif name in CONTAINER_TOOLS and not any(a.startswith(("/run", "/proc", "/etc")) for a in command[1:]):
+    elif name in CONTAINER_TOOLS and not any(a.startswith(("/run", "/proc", "/etc")) and not own(a) for a in command[1:]):
         command = [f"/usr/bin/{name}", *command[1:]]
     else:
         unmodelled(f"podman exec {command}")
     given = dict(v.partition("=")[::2] for v in opts.get("--env", []) + opts.get("-e", []) if "=" in str(v))
-    env = {**given, "PATH": str(FIX / "container-bin"), "HOME": d["home"], "CONTAINER_ID": d["box"], "COUNCIL_FAKE_CONTAINER": str(FIX)}
+    env = {**given, "PATH": str(FIX / "container-bin"), "HOME": d["home"], "CONTAINER_ID": d["box"], "COUNCIL_FAKE_CONTAINER": str(FIX), **OWNER}
     # A session of its own: ending `podman exec` doesn't end what it started in the container.
     child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
     if "-d" in opts or "--detach" in opts:
