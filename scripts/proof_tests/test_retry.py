@@ -100,6 +100,11 @@ really_folders = tool_folders
 tool_folders = lambda environ: (found := really_folders(environ)) and [f for f in found if not f.startswith("/usr")]
 root_access = lambda: []
 """
+# `npm ci` puts what the registry holds in place of what was there.
+NPM = """#!/bin/sh
+[ "$1" = ci ] && [ -d "$HOME/registry" ] && { /bin/rm -rf node_modules; /bin/cp -r "$HOME/registry" node_modules; }
+echo npm 1
+"""
 TOOL = '#!/bin/sh\n[ "$TOOL_FAILS" = "${0##*/}" ] && exit 1\necho "$0 ${TOOL_SAYS:-1.0}"\n'
 
 
@@ -124,6 +129,7 @@ class Repo(unittest.TestCase):
         for tool in ("npm", "rustc", "cargo", "node", "cc", "pkg-config", "dpkg-query"):
             (self.bin / tool).write_text(TOOL)
             (self.bin / tool).chmod(0o755)
+        (self.bin / "npm").write_text(NPM)
         # Nothing else of this machine's path: every program on it, and its Node packages, would be looked at in every run.
         (self.bin / "git").symlink_to(shutil.which("git"))
         outside = {k: v for k, v in os.environ.items() if k in ("LANG", "LC_ALL", "TMPDIR")}
@@ -596,6 +602,7 @@ class NoReuse(Repo):
         for s in fake["steps"]:
             s["pass"] = True
         fake = json.dumps(fake | {"pass": True})
+        other_tree = self.git("rev-parse", f"{self.base}^{{tree}}")
         sealed_in = {**end, "report": {**end["report"], "proof.json": hashlib.sha256(fake.encode()).hexdigest()}}
         fresh = [n for n in start["fresh"] if n != "types"]
         for n, args in enumerate((
@@ -603,7 +610,12 @@ class NoReuse(Repo):
                 ({**start, "fresh": []}, {**end, "passed": {}}), ({**start, "fresh": [*start["fresh"], "x"]}, end),
                 (start, {**end, "passed": {**end["passed"], "types": end["passed"]["rust"]}}),
                 (start, {**end, "passed": {k: v for k, v in end["passed"].items() if k != "rust"}}),
-                (start, {**end, "commit": self.base}), (start, {**end, "tree": self.base}), (start, end, fake), (start, sealed_in, fake), (start, end, "{}"))):
+                (start, {**end, "commit": self.base}), (start, {**end, "tree": self.base}),
+                # The same run on two commits, or on a commit with another's files.
+                ({**start, "commit": self.base}, end), ({**start, "commit": self.base}, {**end, "commit": self.base}), ({k: v for k, v in start.items() if k != "commit"}, end),
+                *((start_too, {**end, **what, "report": {**end["report"], "proof.json": hashlib.sha256(text.encode()).hexdigest()}}, text) for start_too, what, text in (
+                    ({**start, "commit": self.base}, {"commit": self.base}, whole.replace(end["commit"], self.base)),
+                    (start, {"tree": other_tree}, whole.replace(end["tree"], other_tree)), (start, {}, whole.replace(end["run"], "1-1")))), (start, end, fake), (start, sealed_in, fake), (start, end, "{}"))):
             told(*args)
             with self.subTest(n):
                 self.assertEqual(self.planned(-1), {})
@@ -612,8 +624,37 @@ class NoReuse(Repo):
             listed.write_text(listing.replace('"FAIL (types)"', outcome))
             with self.subTest(outcome):
                 self.assertEqual(self.planned(-1), {})
+        for n in range(len(listing.split(end["commit"])) - 1):  # each of its lines in turn names another commit
+            parts = listing.split(end["commit"])
+            listed.write_text("".join(part + (self.base if i == n else end["commit"]) for i, part in enumerate(parts[:-1])) + parts[-1])
+            with self.subTest(f"line {n}"):
+                # The run before says nothing any more about what ran again since, so its lines (the first two) don't matter.
+                self.assertEqual(sorted(self.planned(-1)), sorted({*ALL} - {"types"}) if n < 2 else [])
+        listed.write_text(listing.replace(end["commit"], self.base))
+        self.assertEqual(self.planned(-1), {})
         listed.write_text(listing)
+        # The words of the report, which are what a reader sees, say something else than its other half.
+        words = self.kept("proof.md")
+        read = words.read_text()
+        words.write_text(read.replace(end["commit"], self.base))
+        self.assertEqual(self.planned(-1), {})
+        words.write_text(read)
         self.assertEqual(self.retry()[0], ["types"])
+        # A retry whose report took a pass from another commit than the one that run was on.
+        record_now, report_now = runs.read_text(), self.kept("proof.json")
+        text, last = report_now.read_text(), json.loads(record_now.splitlines()[-1])
+        taken = json.loads(text)
+        taken["reused"][0]["commit"] = self.base
+        taken = json.dumps(taken)
+        report_now.write_text(taken)
+        words = self.kept("proof.md")
+        read = words.read_text()
+        words.write_text(proof.report(json.loads(taken)))
+        now = {name: hashlib.sha256(f.read_bytes()).hexdigest() for name, f in (("proof.json", report_now), ("proof.md", words))}
+        runs.write_text(record_now.replace(json.dumps(last), json.dumps({**last, "report": now})))
+        self.assertEqual(self.planned(-1), {})
+        for file, was in ((report_now, text), (words, read), (runs, record_now)):
+            file.write_text(was)
         # A retry's report names what it reused. A record that says it ran less than that is none either.
         self.assertEqual(sorted(self.planned(-1)), ALL)
         runs.write_text(runs.read_text().replace('"fresh": ["types"]', '"fresh": []'))
@@ -727,9 +768,91 @@ class NoReuse(Repo):
                 self.assertEqual(self.retry()[0], ALL, path)
             (self.root / path).unlink()
             self.assertEqual(self.retry()[0], ALL, path)
-        # What every run installs anew makes no difference.
-        self.write("node_modules/x/index.js", "x")
+
+    def test_installed_packages_have_to_be_the_same_and_to_stay_so(self):
+        for name in ("mermaid", "vite"):
+            (self.home / "registry" / name).mkdir(parents=True)
+            (self.home / "registry" / name / "index.js").write_text("one")
+        installed = self.root / "node_modules/mermaid/index.js"
+        self.passed()
+        # What lies there before each run is replaced, and what the front-end checks keep there is theirs.
+        installed.write_text("changed before")
+        self.tell(tools=f"write {self.root}/node_modules/.vite/results.json")
         self.assertEqual(self.retry()[0], [])
+        self.passed()
+        self.assertEqual(self.retry()[0], [])
+        # Something changes a package while a retry runs, one that only the checks left out have read.
+        for path in (installed, self.root / "node_modules/mermaid/new.js", self.root / "node_modules/extra/index.js"):
+            self.tell(types="fail", tools="pass")
+            self.prove(code=1)
+            self.tell(types=f"write {path}")
+            ran, said = self.retry(code=1)
+            self.assertEqual(ran, ["types"], path)
+            self.assertIn("| What the reused checks rely on | **FAIL**", said)
+            self.tell(types="pass")
+            self.assertEqual(self.retry()[0], ALL, path)
+        # Also while a whole proof runs: its passes don't count then.
+        self.tell(types=f"write {installed}")
+        self.passed()
+        self.tell(types="pass")
+        self.assertEqual(self.retry()[0], ALL)
+        self.assertEqual(self.retry()[0], [])
+        # The install itself brings something else, or a link to what nobody compares.
+        (self.home / "registry/mermaid/index.js").write_text("two")
+        ran, said = self.retry()
+        self.assertEqual(ran, ALL)
+        self.assertIn("the installed npm packages aren't the ones it last passed with", said)
+        self.assertEqual(self.retry()[0], [])
+        (self.home / "registry/linked").symlink_to(self.home / "elsewhere")
+        for _ in range(2):
+            self.assertEqual(self.retry()[0], ALL)
+
+    def test_settings_for_cargo_leave_nothing_out(self):
+        wrapper = self.home / "wrapper"
+        wrapper.write_text("one")
+        (self.root / ".git/info").mkdir(exist_ok=True)
+        (self.root / ".git/info/exclude").write_text(".cargo/\n")
+        self.passed()
+        self.assertEqual(self.retry()[0], [])
+        for n, folder in enumerate((self.root / ".cargo", self.root / "src-tauri/.cargo", self.home / ".cargo", self.home / "other-cargo")):
+            for name in ("config.toml", "config"):
+                env = {"CARGO_HOME": str(folder)} if folder.name == "other-cargo" else {}
+                folder.mkdir(exist_ok=True)
+                (folder / name).write_text(f'[build]\nrustc-wrapper = "{wrapper}"\n')
+                self.prove(**env)
+                for text in ("two", "three"):
+                    wrapper.write_text(f"{text} {n} {name}")
+                    ran, said = self.retry(**env)
+                    self.assertEqual(ran, ALL, folder / name)
+                    self.assertIn("something they use can't be looked at, so nothing is reused", said)
+                (folder / name).unlink()
+        # The same when it is in the commit. Once it is gone, passes count again.
+        self.git("config", "core.excludesFile", "/dev/null")
+        (self.root / ".git/info/exclude").write_text("")
+        (self.root / ".cargo").mkdir(exist_ok=True)
+        self.change(".cargo/config.toml", '[build]\nrustc-wrapper = "wrapper-by-name"\n')
+        for _ in range(2):
+            self.assertEqual(self.retry()[0], ALL)
+        self.git("rm", "-q", ".cargo/config.toml")
+        self.commit("without it")
+        self.assertEqual(self.retry()[0], ALL)
+        self.assertEqual(self.retry()[0], [])
+
+    def test_what_the_checkouts_settings_and_a_named_script_name_counts(self):
+        plugin, program, shell = self.home / "plugin.js", self.home / "program", self.home / "shell"
+        wrapper = self.home / "wrapper"
+        for file in (plugin, program, shell):
+            file.write_text("one")
+        wrapper.write_text(f"#!/bin/sh\ncd /tmp\nexec {program} \"$@\" 2>/dev/null\n")
+        self.write("vite.config.ts", f'// a comment\nimport x from "{plugin}";\n')
+        self.write("src-tauri/.npmrc", f"script-shell={shell}\n")
+        self.commit("settings that name files outside")
+        env = {"SOME_WRAPPER": str(wrapper)}
+        self.prove(**env)
+        for file in (plugin, program, shell):
+            self.assertEqual(self.retry(**env)[0], [], file)
+            file.write_text("two")
+            self.assertEqual(self.retry(**env)[0], ALL, file)
 
     def test_files_left_in_cargos_folder_run_everything(self):
         self.passed()
@@ -884,8 +1007,7 @@ class NoReuse(Repo):
         for file in (wrapper, linker, part):
             file.write_text("#!/bin/sh\n")
             file.chmod(0o755)
-        (self.home / ".cargo").mkdir()
-        (self.home / ".cargo/config.toml").write_text(f'[build]\nrustc-wrapper = "{linker}"\n')
+        (self.home / ".npmrc").write_text(f"script-shell={linker}\n")
         (self.root / ".git/info").mkdir(exist_ok=True)
         (self.root / ".git/info/exclude").write_text("hidden.sh\n")
         self.write("hidden.sh", "x")
@@ -976,7 +1098,7 @@ class NoReuse(Repo):
         """What a retry would reuse now. Nothing runs and nothing is written down. Files the checks made don't count."""
         with mock.patch.multiple(proof, ROOT=self.root, STORE=self.store(), EARLIER=self.root / "src-tauri/target/proof-runs.jsonl"):
             entry = [json.loads(line) for line in (self.store() / "runs.jsonl").read_text().splitlines() if '"end"' in line][end]
-            last = proof.last_runs("now", entry["identity"], entry["surroundings"], entry["other"], entry["left"])
+            last = proof.last_runs("now", entry["identity"], entry["surroundings"], entry["other"], entry["left"], (entry["packages"], "marks"))
         return {name: how for name, how in last.items() if not isinstance(how, str)}
 
     def test_names_that_are_no_text_run_everything_and_can_be_reported(self):
@@ -1410,7 +1532,6 @@ class Telling(unittest.TestCase):
             self.assertEqual(around(), seen[0])  # what a push writes
             for change in (lambda: named.write_text("two"), lambda: (tools / "tool").write_text("x"), lambda: (tools / "tool").write_text("longer"),
                            lambda: (root.parent / ".npmrc").write_text("x"), lambda: (root.parent / "postcss.config.js").write_text("x"), lambda: (root.parent / ".postcssrc.json").write_text("x"),
-                           lambda: ((root.parent / ".cargo").mkdir(), (root.parent / ".cargo/config.toml").write_text("x")),
                            lambda: subprocess.run(["git", "-C", str(root), "config", "core.autocrlf", "true"], check=True),
                            lambda: (root / ".git/info/attributes").write_text("* text")):
                 change()
@@ -1423,6 +1544,12 @@ class Telling(unittest.TestCase):
             for chance in (".git_signing_buffer_tmpOunTRC", ".tmpz6dNRc", "tmpab12xyrc"):
                 (root.parent / chance).write_text("x")
             self.assertEqual(around(), seen[-1])
+            for folder in (root.parent / ".cargo", root / ".cargo", root / "src-tauri/.cargo"):
+                folder.mkdir(parents=True)
+                (folder / "config.toml").write_text("")
+                self.assertIsNone(around(), folder)
+                (folder / "config.toml").unlink()
+                self.assertEqual(around(), seen[-1])
             (root.parent / "node_modules").mkdir()
             self.assertIsNone(around())
 

@@ -260,6 +260,7 @@ CARGOS = {"build": "src-tauri/target", "offline": "src-tauri/target/core"}
 WRITES = {"build": "build", "rust": "build", "offline": "offline"}
 LINKS = {"src-tauri/target/core/tests": "../../tests", "src-tauri/target/docs": "../../docs"}
 # Settings that differ from one shell to the next and that no check reads. Every other one counts.
+CACHES = (".vite", ".vite-temp", ".vitest-cache")  # what the front-end checks keep in node_modules, gone with each install
 HARMLESS = ("_", "SHLVL", "OLDPWD", "TRACEPARENT")
 # Settings that name a file or folder which Claude itself writes to all the time.
 TEMPORARY = ("HOME", "PWD", "TMPDIR", "TMP", "TEMP")  # name a folder that is in use for everything
@@ -453,6 +454,12 @@ def tool_folders(environ):
             *(folder for python in pythons for folder in json.loads(python)[2])]
 
 
+def cargo_settings(environ):
+    """The settings files that cargo reads for this checkout, wherever they are."""
+    places = [folder / ".cargo" for folder in (ROOT / "src-tauri", ROOT, *ROOT.parents)] + [Path(environ.get("CARGO_HOME") or Path.home() / ".cargo")]
+    return [place / name for place in places for name in ("config.toml", "config") if os.path.lexists(place / name)]
+
+
 def surroundings(environ):
     """Everything outside the checkout that a check's result can hang on, as one value: this script, the tools
     and system packages, all settings, and the files those name. None when a part of it can't be known."""
@@ -467,22 +474,44 @@ def surroundings(environ):
     parts = git_settings.split("\0")
     git_settings = [pair for pair in zip(parts[::2], parts[1::2]) if not pair[1].startswith(("branch.", "remote."))]
     settings = sorted((k, v) for k, v in environ.items() if k not in HARMLESS)
-    cargo, rustup = (Path(environ.get(k) or Path.home() / d) for k, d in (("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")))
+    # Settings for cargo can put any program or folder in place of another, and those can name more in their turn.
+    # Nothing here follows all of that, so nothing is reused while there are any.
+    if cargo_settings(environ):
+        return None
+    rustup = Path(environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
     try:
-        files = [Path(__file__), cargo / "config.toml", cargo / "config", rustup / "settings.toml", Path.home() / ".npmrc",
+        files = [Path(__file__), rustup / "settings.toml", Path.home() / ".npmrc",
                  ROOT / git("rev-parse", "--git-path", "info/attributes")]
         for folder in ROOT.parents:
             if (folder / "node_modules").exists():
                 return None  # packages from there can stand in for this checkout's own
-            files += [folder / ".cargo/config.toml", folder / ".cargo/config", *(f for f in sorted(folder.iterdir()) if re.search(ABOVE, f.name) and f.is_file())]
+            files += [*(f for f in sorted(folder.iterdir()) if re.search(ABOVE, f.name) and f.is_file())]
+        # The checkout's own settings are compared with the commit, but not the files outside it that they name.
+        own = [f for folder in (ROOT, ROOT / "src-tauri") if folder.is_dir() for f in sorted(folder.iterdir()) if re.search(ABOVE, f.name) and f.is_file()]
         found = [(f, os.listdir(f) and [(e.name, marks(e.path)) for e in sorted(os.scandir(f), key=lambda e: e.name)])
                  for f in environ.get("PATH", "").split(os.pathsep) if os.path.isdir(f)]
         # A folder that holds the checkout, the home folder or everyone's passing files can't be looked at whole.
         busy = {str(up) for f in (ROOT, Path.home(), Path(tempfile.gettempdir())) for up in (f.resolve(), *f.resolve().parents)}
         named = [v for k, v in settings if k not in ("PATH", *WRITTEN, *TEMPORARY)] + [value for _, value in git_settings]
-        # The settings files name others in their turn, such as the wrapper for rustc or the linker in cargo's.
-        named += [line for f in files[1:] if os.path.isfile(f) for line in Path(f).read_text(errors="surrogateescape").splitlines()]
-        for path in sorted({path for v in named for path in named_paths(v)}):
+        paths = {path for v in named for path in named_paths(v)}
+        # Settings files and scripts name others in their turn: npm's settings, or a wrapper that starts another program.
+        look, looked, named_files = [*files[1:], *own, *sorted(paths)], set(), set(paths)
+        for file in map(str, look):
+            if file in looked or not os.path.isfile(file):
+                continue
+            looked.add(file)
+            settings_file = file not in named_files or re.search(ABOVE, os.path.basename(file))
+            with open(file, "rb") as text:
+                if text.read(2) != b"#!" and not settings_file:
+                    continue
+            # A name of nothing but slashes is a comment there, not the whole disk.
+            told = {path for line in Path(file).read_text(errors="surrogateescape").splitlines() for path in named_paths(line) if path.strip("/")}
+            if not settings_file:  # most scripts name such folders for a word or two, which says nothing about their files
+                told = {path for path in told if os.path.realpath(path) not in busy and not os.path.realpath(path).startswith(("/proc/", "/sys/", "/dev/"))}
+            named_files |= told
+            paths |= told
+            look += sorted(told)  # the loop goes on to these
+        for path in sorted(paths):
             if os.path.isfile(path):
                 files.append(path)
             elif os.path.isdir(path):
@@ -560,6 +589,26 @@ def left_behind(made):
     return None if None in made.values() else hashlib.sha256(repr(sorted(made.items())).encode()).hexdigest()
 
 
+def packages():
+    """The installed npm packages: what they hold, which is the same after each install, and their marks, which show any
+    change since this one. None when that can't be known."""
+    folder = ROOT / "node_modules"
+    if not os.path.lexists(folder):
+        return "missing", "missing"
+    if folder.is_symlink():
+        return None
+    skip = [f"node_modules/{name}" for name in CACHES]
+    try:
+        held = []
+        for path, mode, data, who in files_in("node_modules", *skip):
+            if mode == "120000" and not os.path.realpath(ROOT / path).startswith(os.path.realpath(folder) + os.sep):
+                return None  # it can stand for anything
+            held.append((path, mode, hashlib.sha256(data).hexdigest(), who))
+        return tuple(hashlib.sha256(repr(part).encode()).hexdigest() for part in (held, tree(str(folder), *(str(ROOT / f) for f in skip))))
+    except (OSError, ValueError):
+        return None
+
+
 def other_files(commit):
     """What is in the checkout that neither the commit nor a run put there, as one value, whatever git was told to
     ignore. None when that can't be known, or when a file of the commit isn't exactly as committed. Git's own answer
@@ -601,7 +650,7 @@ def record(entry):
 
 
 def listed_runs():
-    """The checkout's own list of runs, in order: [run, how it ended]. None stands for anything there that a run
+    """The checkout's own list of runs, in order: [run, how it ended, its commit]. None stands for anything there that a run
     doesn't write: a line that can't be read, or lines out of order, such as a pass after a failure."""
     runs, seen, failed = [], set(), False
     try:
@@ -611,15 +660,15 @@ def listed_runs():
     for line in filter(str.strip, lines):
         try:
             entry = json.loads(line)
-            run, outcome = str(entry["run"]), str(entry["outcome"])
+            run, outcome, commit = str(entry["run"]), str(entry["outcome"]), str(entry["commit"])
         except (ValueError, KeyError, TypeError):
             runs.append(None)
             continue
         if run not in seen and outcome == "cut off":  # the first line of a run
             seen.add(run)
-            runs.append([run, outcome])
+            runs.append([run, outcome, commit])
             failed = False
-        elif runs and runs[-1] and runs[-1][0] == run and runs[-1][1].endswith("cut off") and not (failed and outcome == "PASS"):
+        elif runs and runs[-1] and runs[-1][::2] == [run, commit] and runs[-1][1].endswith("cut off") and not (failed and outcome == "PASS"):
             runs[-1][1] = outcome
             failed = outcome.startswith("FAIL")
         else:
@@ -627,29 +676,36 @@ def listed_runs():
     return runs
 
 
-def reported(entry, fresh):
-    """How a run ended by its own saved report, in the words of the checkout's list. ValueError unless what the record
-    says of it is the same: which checks it ran, and which of them passed."""
-    text = (STORE / "runs" / str(entry["run"]) / "proof.json").read_bytes()
+def reported(entry, start, passes):
+    """How a run ended by its own saved report, in the words of the checkout's list, and its commit. ValueError unless
+    everything that is said of it in one place is the same in the others: its commit, which checks it ran, which of
+    them passed, and where the others were taken from. `passes`: the reports of the runs before it; this one is added."""
+    text, words = ((STORE / "runs" / str(entry["run"]) / name).read_bytes() for name in ("proof.json", "proof.md"))
     result = json.loads(text)
-    ran = {s["name"]: s for s in result["steps"]}
+    ran, reused = {s["name"]: s for s in result["steps"]}, result.get("reused", [])
     passed = {n: (s["detail"], s["seconds"]) for n, s in ran.items() if s["pass"] and n in STEPS}
     failed = [s["name"] for s in result["steps"] if not s["pass"]]
-    if (hashlib.sha256(text).hexdigest() != entry["report"]["proof.json"] or (result["commit"], result["tree"]) != (entry["commit"], entry["tree"])
+    if (hashlib.sha256(text).hexdigest() != entry["report"]["proof.json"] or words.decode() != report(result)
+            or result["run"] != entry["run"] or not result["commit"] == entry["commit"] == start["commit"]
+            or not result["tree"] == entry["tree"] == git("rev-parse", "--verify", f"{result['commit']}^{{tree}}")
             or result["pass"] == bool(failed) or len(ran) != len(result["steps"])
-            or set(fresh) != set(STEPS) - {s["name"] for s in result.get("reused", [])} or not set(passed) <= set(fresh)
+            or set(start["fresh"]) != set(STEPS) - {s["name"] for s in reused} or not set(passed) <= set(start["fresh"])
             or {n: (p["detail"], p["seconds"]) for n, p in entry["passed"].items()} != (passed if entry["sealed"] is True else {})):
         raise ValueError("the record and the report differ")
-    return f"FAIL ({', '.join(failed)})" if failed else "PASS"
+    for s in reused:
+        if s["run"] in passes and passes[s["run"]] != (s["commit"], s["tree"], passes[s["run"]][2] | {s["name"]: (s["detail"], s["seconds"])}):
+            raise ValueError("it took a pass that isn't the one of that run")
+    passes[entry["run"]] = result["commit"], result["tree"], passed
+    return f"FAIL ({', '.join(failed)})" if failed else "PASS", result["commit"]
 
 
-def last_runs(run_id, mine, around, other, left):
+def last_runs(run_id, mine, around, other, left, installed):
     """For each check, how it last ran here: its pass (a dict), when that can still be relied on, or else why
     not (a sentence). Only a check's last run counts: an older pass says nothing once it has failed since, or
     was started again and never finished. Every run is written down in two places, the checkout's list and the
     record. From a pass on, both must tell of the same runs in the same order, and of each run what its own report
     says: what is missing, out of place or different may have been a failure."""
-    last, begun, open_run, ended, reports = {}, [], None, None, {}
+    last, begun, open_run, ended, reports, earlier_passes = {}, [], None, None, {}, {}
     damaged = "the record of earlier runs here is damaged or not whole"
     try:
         lines = (STORE / "runs.jsonl").read_text().splitlines()
@@ -666,15 +722,15 @@ def last_runs(run_id, mine, around, other, left):
                 if open_run:  # the one before never ended, so nothing says what it ran
                     last = dict.fromkeys(STEPS, "an earlier run here was cut off")
                 begun.append(run)
-                open_run = run, [str(n) for n in entry["fresh"]]
-                last.update(dict.fromkeys(open_run[1], "its last run here was cut off"))
+                open_run = entry
+                last.update(dict.fromkeys(map(str, entry["fresh"]), "its last run here was cut off"))
                 continue
-            (began, fresh), open_run = open_run, None  # only the run that began last can end, and once
-            if began != run:
+            start, open_run = open_run, None  # only the run that began last can end, and once
+            if start["run"] != run:
                 raise ValueError("another run ended")
             passes, files = entry["passed"], entry["report"]
-            reports[run] = reported(entry, fresh)
-            for name in fresh:
+            reports[run] = reported(entry, start, earlier_passes)
+            for name in start["fresh"]:
                 passed = passes.get(name)
                 if entry["sealed"] is not True:
                     last[name] = "the checkout or the tools changed while it last ran"
@@ -690,15 +746,17 @@ def last_runs(run_id, mine, around, other, left):
                     last[name] = "the tools, system packages, settings or this script changed since its last pass"
                 elif not other or entry["other"] != other:
                     last[name] = "files that aren't part of the commit changed since its last pass"
+                elif not installed or entry["packages"] != installed[0]:
+                    last[name] = "the installed npm packages aren't the ones it last passed with"
                 else:
                     last[name] = {"commit": str(entry["commit"]), "tree": str(entry["tree"]), "run": run, "detail": str(passed["detail"]),
                                   "seconds": int(passed["seconds"]), "files": {str(k): str(v) for k, v in {**files, **passed["files"]}.items()}}
             ended = entry["left"]
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError):
             # What can't be read may have been a failure. Nothing before it counts.
             last, open_run = dict.fromkeys(STEPS, damaged), None
     runs = [r for r in listed_runs() if not r or r[0] != run_id]
-    order, outcomes = [r and r[0] for r in runs], dict(filter(None, runs))
+    order, outcomes = [r and r[0] for r in runs], {r[0]: tuple(r[1:]) for r in runs if r}
     for name, passed in last.items():
         if isinstance(passed, str):
             continue
@@ -777,7 +835,7 @@ def kept(passed):
         return None
 
 
-def plan(run_id, commit, base_commit, mine, around, other, left):
+def plan(run_id, commit, base_commit, mine, around, other, left, installed):
     """For --retry. ({check: its earlier pass, which stands}, {check: why it runs again})."""
     never = ("this worker and container can't be told from any other, so nothing is reused" if not mine else
              "the tools here don't all answer, or something they use can't be looked at, so nothing is reused" if not around else
@@ -785,7 +843,7 @@ def plan(run_id, commit, base_commit, mine, around, other, left):
              "main itself, and a commit that changes the version, are always proven whole" if release(base_commit, commit) else None)
     if never:
         return {}, dict.fromkeys(STEPS, never)
-    last, reused, why = last_runs(run_id, mine, around, other, left), {}, {}
+    last, reused, why = last_runs(run_id, mine, around, other, left, installed), {}, {}
     for name in STEPS:
         passed = last.get(name, "it has not run here before")
         if isinstance(passed, str):
@@ -1113,12 +1171,25 @@ def prove(base, retry=False):
     base_commit = git("rev-parse", base)
     run_id = f"{os.getpid()}-{time.time_ns()}"
     note_run(run_id, commit, "cut off")
-    done, active, drifted = {}, {}, set()
+    done, active, drifted, broken_install = {}, {}, set(), None
+    # The packages this commit locks, not whatever an earlier commit left installed. Before anything is compared: the
+    # checks to leave out passed with packages, too.
+    began = time.monotonic()
+    try:
+        run("packages", ["npm", "ci", "--prefer-offline"])
+    except Failed as e:
+        log = OUT / "packages.log"
+        # npm's words for a package.json it can't read, or one that doesn't fit its lock file.
+        if not re.search(r"^npm error code (EUSAGE|EJSONPARSE)$", log.read_text(), re.M):
+            cannot(f"**Council proof: NOT RUN.** npm ci failed, {e} (log: {log})")
+        broken_install = {"name": "packages", "title": "Locked npm packages", "pass": False, "seconds": round(time.monotonic() - began),
+                          "detail": f"package.json and package-lock.json can't be installed as committed, so no other check ran (log: {log})"}
+    installed = packages()
     mine, around = identity(os.environ), surroundings(os.environ)
     other, made = other_files(commit), {name: made_files(name) for name in MADE}
     left = left_behind(made)
     after = [r and r[0] for r in listed_runs()][-2:-1]  # the run before this one
-    reused, why = plan(run_id, commit, base_commit, mine, around, other, left) if retry else ({}, {})
+    reused, why = plan(run_id, commit, base_commit, mine, around, other, left, installed) if retry and not broken_install else ({}, {})
     # Written before any check starts: from here on, a check that runs has no earlier pass to fall back on. When it
     # can't be written, the checkout's list has a run that the record doesn't, and that voids what came before.
     if not record({"event": "start", "run": run_id, "commit": commit, "after": after[0] if after else None, "fresh": [n for n in STEPS if n not in reused]}) and reused:
@@ -1132,8 +1203,8 @@ def prove(base, retry=False):
 
     def as_begun():
         """Whether everything but the commit is still what this run began with, or made itself."""
-        return bool(mine and around and other and all(made.values())) and (mine, around, other, made) == (
-            identity(os.environ), surroundings(os.environ), other_files(commit), {name: made_files(name) for name in MADE})
+        return bool(mine and around and other and installed and all(made.values())) and (mine, around, other, installed, made) == (
+            identity(os.environ), surroundings(os.environ), other_files(commit), packages(), {name: made_files(name) for name in MADE})
 
     def finish(steps):
         # The reused checks passed on what was here at the start. If that is gone, there is nothing to say about them.
@@ -1141,7 +1212,7 @@ def prove(base, retry=False):
             steps.append({"name": "relied on", "title": "What the reused checks rely on", "pass": False, "seconds": 0,
                           "detail": "files, settings or tools changed while the other checks ran, so nothing can be reused. Run the proof again"})
         failed = ", ".join(s["name"] for s in steps if not s["pass"])
-        result = {"pass": not failed, "commit": commit, "tree": tree, "base": base, "base_commit": base_commit,
+        result = {"run": run_id, "pass": not failed, "commit": commit, "tree": tree, "base": base, "base_commit": base_commit,
                   "environment": environment(), "earlier": earlier(run_id, commit), "steps": steps}
         if retry:
             result |= {"retry": True, "why": why, "reused": [{"name": n, "title": STEPS[n][1], "run": p["run"], "commit": p["commit"], "tree": p["tree"],
@@ -1164,20 +1235,11 @@ def prove(base, retry=False):
                 shutil.rmtree(old, ignore_errors=True)
         except OSError:
             return
-        record({"event": "end", "run": run_id, "commit": commit, "tree": tree, "identity": mine, "surroundings": around, "other": other,
+        record({"event": "end", "run": run_id, "commit": commit, "tree": tree, "identity": mine, "surroundings": around, "other": other, "packages": installed and installed[0],
                 "left": left_behind(made) if sealed else None, "sealed": sealed, "report": files, "passed": passed})
 
-    # The packages this commit locks, not whatever an earlier commit left installed.
-    began = time.monotonic()
-    try:
-        run("packages", ["npm", "ci", "--prefer-offline"])
-    except Failed as e:
-        log = OUT / "packages.log"
-        # npm's words for a package.json it can't read, or one that doesn't fit its lock file.
-        if not re.search(r"^npm error code (EUSAGE|EJSONPARSE)$", log.read_text(), re.M):
-            cannot(f"**Council proof: NOT RUN.** npm ci failed, {e} (log: {log})")
-        return finish([{"name": "packages", "title": "Locked npm packages", "pass": False, "seconds": round(time.monotonic() - began),
-                        "detail": f"package.json and package-lock.json can't be installed as committed, so no other check ran (log: {log})"}])
+    if broken_install:
+        return finish([broken_install])
 
     def column(names):
         for name in [n for n in names if n not in reused]:
