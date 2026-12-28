@@ -1,0 +1,732 @@
+diff --git a/docs/review-rounds.md b/docs/review-rounds.md
+index eaf2e6c47c811a03c302036b783d3bf2eb138e1d..cf1d30c2557984063bafa7daf655511406c24595 100644
+--- a/docs/review-rounds.md
++++ b/docs/review-rounds.md
+@@ -129,13 +129,14 @@ placeholders, and what a sentence advises against ("never run ..."). The reposit
+ command that the commit itself took out of the rules stays as mandatory as it was. A script such as `scripts/proof.py` is the project's own
+ proof: it is run whole or `blocked`. Any other command may be not applicable only when that whole proof ran. Only the user can excuse a command: a plain sentence
+ without a condition ("`make old-test` is no longer needed", "Reviewers don't need to run `make old-test`") in the house rules, the project instructions, a message to the worker or an answer. The whole sentence has to be of
+-that form, with nothing around it that limits it (`proof::waives`): "no longer optional" or "not needed on Windows" excuses nothing. The newest word about a command counts, so any later mention that isn't as clear takes the excuse back. Arguments and variables belong to the command: with `PYTEST_ADDOPTS=...`, `CI=1` or a filter it is another one. Only options and
++that form, with nothing around it that limits it (`proof::waives`): "no longer optional" or "not needed on Windows" excuses nothing. The newest word about a command counts, so any later mention that isn't as clear takes the excuse back (`proof::mentions`, `proof::asks`): inside a longer line, by another path to the same script, with other
++options, without code marks, or as "run it after all", "run the tests" or a word about the proof. The same words next to the waiver in one text keep it from counting. Arguments and variables belong to the command: with `PYTEST_ADDOPTS=...`, `CI=1` or a filter it is another one. Only options and
+ variables that can't choose tests are ignored (`HARMLESS` and `plain` in `proof.rs`). The folder belongs to it too:
+ `cd ui && npm test` is no proof for `cd api && npm test`, and a command without a folder is one for the top of the checkout. In a block of code a `cd` line holds for the lines
+ below it. If the project names none, a PASS needs some build or test that really ran.
+ 
+ **Decisions.** One belongs to the job when the worker asked it, when it is the worker's visual sign-off, or when the question names the worker (its id,
+-`T12`, "thread 12", "worker 12"). Allow/Deny cards are permissions for one action, so they are left out. When the same question is answered
++`T12`, "thread 12", "worker 12"). The number has to be the whole word, so an id that starts with digits names no other worker. Allow/Deny cards are permissions for one action, so they are left out. When the same question is answered
+ again, the newest answer stands, by when the user answered and not by when the question was asked (`review_answers`). Questions are compared as they were asked, before anything is withheld from a cloud. The older one is shown as replaced and asks for nothing, and a finding that rests on it is refused.
+ A message counts only once it has reached the worker: one that failed, still waits or may not have arrived is no item.
+ What the user decides or tells the worker while a review runs joins its checklist. What the coordinator says meanwhile doesn't.
+@@ -285,7 +286,7 @@ A report doesn't count when:
+ | `review_findings` | Finding of a complete report: its R number, unique in the job, and what follows from all opinions at the newest commit it was judged at |
+ 
+ A finding keeps its number when a later review reports it again under it. It is open as long as one reviewer
+-of the newest judged commit says it is there, and blocking as long as one of those does. So the order of the reports makes no difference, and a reviewer can only take back its own word. While a blocking one
++of the newest judged commit says it is there, and blocking as long as one of those does. So the order of the reports makes no difference, and a reviewer can only take back its own word. An earlier finding marked `blocked` stays exactly as it was, whatever the verdict. While a blocking one
+ is open at a commit, that commit isn't published (`review_rounds::held`), whoever passed it: it takes a new commit, or the reviewer's own word that it isn't so. Every reviewer of the next commit is asked about it. The coordinator reads all of it with `review_reports`. Follow-ups pass, stay in the `review` entry and
+ `review_reports`, and later reviewers are told about them. Deleting a worker deletes its rows.
+ 
+diff --git a/src-tauri/src/projects/review_rounds/checklist.rs b/src-tauri/src/projects/review_rounds/checklist.rs
+index 2f1363b429e7b665dd08108123299aed89bd2f68..e95e5a5617576d66fc347d0b1a42c107e58a4b69 100644
+--- a/src-tauri/src/projects/review_rounds/checklist.rs
++++ b/src-tauri/src/projects/review_rounds/checklist.rs
+@@ -98,13 +98,17 @@ impl Spec {
+     }
+ 
+     /// Where the user says that this build or test isn't needed. Only the user can: a commit that takes
+-    /// it out of the rules can't. The newest word about it counts, and only a clear one excuses it.
++    /// it out of the rules can't. The newest word about it counts, and only a clear one excuses it: a later
++    /// one that names the command in any way, or asks for "it" or the tests, takes the excuse back.
+     pub fn waived(&self, need: &Required) -> Option<String> {
+         let mut by = need.waived.clone();
+         for n in self.notes.iter().filter(|n| n.from == super::decisions::USER && n.superseded_by.is_none()) {
+-            if super::proof::waives(&n.said, &need.command) {
++            // "Yes, run it" belongs to its question, which can be about something else.
++            let about = super::proof::mentions(&n.question, &need.command);
++            let asked = (n.question.is_empty() || about) && super::proof::asks(&n.said, &need.command);
++            if super::proof::waives(&n.said, &need.command) && !asked {
+                 by = Some(n.id.clone());
+-            } else if super::proof::mentions(&n.said, &need.command) {
++            } else if about || asked || super::proof::mentions(&n.said, &need.command) {
+                 by = None;
+             }
+         }
+diff --git a/src-tauri/src/projects/review_rounds/decisions.rs b/src-tauri/src/projects/review_rounds/decisions.rs
+index 0c89030c65c17bf27fc1ec37f6fb9a070ffb1ad0..033f1b50bc872d0c4e19e935f2254b42fd7be1a7 100644
+--- a/src-tauri/src/projects/review_rounds/decisions.rs
++++ b/src-tauri/src/projects/review_rounds/decisions.rs
+@@ -87,17 +87,21 @@ fn told(i: &Item, t: &Thread) -> bool {
+     i.kind == "user" && i.label != "Council" && !i.text.trim().is_empty() && arrived && i.text.trim() != t.task.trim()
+ }
+ 
+-/// Whether a text names this worker: by its id, as `T12`, or as "thread 12" or "worker 12".
++/// Whether a text names this worker: by its id, as `T12`, or as "thread 12" or "worker 12". The number
++/// has to be the whole word: "thread 2a5b81ec-..." is an id and says nothing about thread 2.
+ pub fn names(text: &str, id: &str, number: i64) -> bool {
+     let low = text.to_lowercase();
+-    if text.split(|c: char| !c.is_alphanumeric()).any(|w| w.strip_prefix('T').is_some_and(|n| n.parse() == Ok(number))) {
++    let number = number.to_string();
++    if text.split(|c: char| !c.is_alphanumeric()).any(|w| w.strip_prefix('T') == Some(number.as_str())) {
+         return true;
+     }
+     low.contains(id) || ["thread", "worker"].iter().any(|w| {
+         low.match_indices(w).any(|(at, _)| {
+             let rest = low[at + w.len()..].trim_start_matches([' ', '#']);
+-            let n: String = rest.chars().take_while(char::is_ascii_digit).collect();
+-            n.parse() == Ok(number)
++            let word = rest.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_')).next().unwrap_or_default();
++            // "thread 2.5" is no whole number either.
++            let more = rest[word.len()..].strip_prefix('.').is_some_and(|r| r.starts_with(|c: char| c.is_alphanumeric()));
++            word.trim_end_matches(['-', '_']) == number && !more
+         })
+     })
+ }
+diff --git a/src-tauri/src/projects/review_rounds/mod.rs b/src-tauri/src/projects/review_rounds/mod.rs
+index c8161c0fd67b4253b34aec9dbddff02530f15339..bb1fa26c11cf153a5b6ad42ca663bf61c5d4a44f 100644
+--- a/src-tauri/src/projects/review_rounds/mod.rs
++++ b/src-tauri/src/projects/review_rounds/mod.rs
+@@ -352,6 +352,10 @@ pub(crate) async fn check(st: &AppState, reviewer: &Thread, t: &Thread, head: &s
+     if let Some(r) = &report {
+         // A blocking finding this reviewer confirmed on this commit doesn't go away by being left out.
+         let named = store::numbered(&st.store, &reviewer.id, &t.id, head, r)?;
++        let blocked = r.blocked_findings();
++        for (i, n) in named.iter().filter(|(i, n)| blocked.contains(n) && r.findings[*i].known().is_none()) {
++            problems.push(format!("Finding {} is R{n}, which is marked blocked. Mark R{n} checked and say what you saw, or leave the finding out.", r.findings[*i].id.trim()));
++        }
+         for k in store::own_open(&st.store, &reviewer.id, &t.id, head)?.iter().filter(|k| k.finding.blocking()) {
+             // Under whatever id it comes back, it is the same finding.
+             if let Some((i, _)) = named.iter().find(|(_, n)| *n == k.n) {
+diff --git a/src-tauri/src/projects/review_rounds/proof.rs b/src-tauri/src/projects/review_rounds/proof.rs
+index 18c1e551a981fb46d9a5b1f0c57c970741c39654..1ae22d992228d5d858c9f69a23bc97f8669a0c4f 100644
+--- a/src-tauri/src/projects/review_rounds/proof.rs
++++ b/src-tauri/src/projects/review_rounds/proof.rs
+@@ -438,34 +438,285 @@ fn exempts(sentence: &str) -> bool {
+     who(not) && matches!(&words[at + 1..], ["\u{1}"] | ["to", "run", "\u{1}"])
+ }
+ 
++const LIMITS: [&str; 29] = ["if", "when", "whenever", "unless", "until", "except", "only", "while", "for", "during", "before", "after", "but", "however", "this", "that", "these", "those", "then",
++    "otherwise", "still", "yet", "on", "in", "though", "although", "provided", "usually", "mostly"];
++
++fn limits(text: &str) -> bool {
++    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| LIMITS.contains(&w))
++}
++
++/// Whether a sentence further on limits what came before it: "Only on Windows", "That holds for docs".
++fn limits_back(sentence: &str) -> bool {
++    let low = sentence.to_lowercase();
++    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
++    words.len() <= 3 && limits(sentence) || words.iter().any(|w| matches!(*w, "only" | "except" | "unless" | "though"))
++        || matches!(words.as_slice(), ["if" | "when" | "whenever" | "until" | "while" | "but" | "however" | "otherwise" | "although" | "still" | "yet" | "provided" | "usually" | "mostly", ..]
++            | ["this" | "that" | "it" | "these" | "those", "holds" | "applies" | "goes" | "counts" | "means", ..])
++}
++
++/// A text cut into sentences. The stop in `proof.py` ends none.
++fn cut(text: &str) -> Vec<&str> {
++    let (mut out, mut from) = (vec![], 0);
++    for (i, c) in text.char_indices() {
++        let end = i + c.len_utf8();
++        if c == '\n' || matches!(c, '.' | '!' | '?' | ';') && text[end..].chars().next().is_none_or(char::is_whitespace) {
++            out.push(&text[from..end]);
++            from = end;
++        }
++    }
++    out.push(&text[from..]);
++    out.retain(|s| !s.trim().is_empty());
++    out
++}
++
++/// The words of prose or code in small letters, without the signs around them.
++fn tokens(text: &str) -> Vec<String> {
++    let text = text.replace('’', "'").to_lowercase();
++    text.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '“' | '”' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '|' | '&' | '=' | '$'))
++        .map(|w| w.trim_matches(['*', '_', ':', '!', '?', '…']).trim_end_matches(['.', ':', '!', '?'])).filter(|w| !w.is_empty()).map(String::from).collect()
++}
++
++/// The last part of a path, without a line number behind it.
++fn base(path: &str) -> &str {
++    path.rsplit(['/', '\\']).next().unwrap_or(path).split([':', '#']).next().unwrap_or_default()
++}
++
++/// What one build or test is known by, however it is started.
++enum Name {
++    /// A script, by its file name.
++    Script(String),
++    /// A program, and for one that does many things the first thing it is told to do.
++    Program(String, Option<String>),
++}
++
++fn name(step: &Step) -> Option<Name> {
++    if shows_one(&step.words) == Shows::Nothing {
++        return None;
++    }
++    let mut words = step.words.iter().map(|w| w.to_lowercase()).peekable();
++    let mut started = false;
++    while words.peek().is_some_and(|w| matches!(w.as_str(), "python3" | "bash" | "sh" | "node" | "ruby" | "perl" | "npx" | "bunx") || started && w.starts_with('-')) {
++        started = true;
++        words.next();
++    }
++    let first = words.next()?;
++    let program = base(&first).to_string();
++    if !many(&program) {
++        return Some(if first.contains('/') || started && program.contains('.') { Name::Script(program) } else { Name::Program(program, None) });
++    }
++    let task = words.find(|w| !w.starts_with(['-', '+']) && !(packages(&program) && matches!(w.as_str(), "run" | "run-script")));
++    Some(Name::Program(program, task.map(|t| if t == "t" { "test".into() } else { t })))
++}
++
++/// Programs that do something else with each task they are given.
++fn many(program: &str) -> bool {
++    packages(program) || matches!(program, "cargo" | "make" | "just" | "task" | "rake" | "gradle" | "gradlew" | "mvn" | "mvnw" | "deno" | "bazel" | "mix" | "swift" | "dotnet" | "go")
++}
++
++fn packages(program: &str) -> bool {
++    matches!(program, "npm" | "pnpm" | "yarn" | "bun")
++}
++
++/// Whether these words start it, or name it in a way that nothing else has.
++fn found(name: &Name, words: &[String]) -> bool {
++    match name {
++        Name::Script(file) => {
++            let bare = stem(file);
++            // `./x/proof.py`, `x/proof` and `-m x.proof` are the same script as `x/proof.py`.
++            words.iter().any(|w| base(w) == file || w.contains(['/', '\\']) && base(w) == bare || w.contains('.') && w.rsplit('.').next() == Some(bare.as_str()))
++        }
++        Name::Program(program, None) if many(program) => words.windows(2).any(|w| matches!(w[0].as_str(), "run" | "rerun" | "running") && base(&w[1]) == program),
++        Name::Program(program, None) => words.iter().any(|w| base(w) == program),
++        Name::Program(program, Some(task)) => {
++            // `old-test` is no word of its own accord.
++            if task.len() > 4 && task.contains(['-', '_', ':', '.', '/']) && words.contains(task) {
++                return true;
++            }
++            (0..words.len()).filter(|i| base(&words[*i]) == program).any(|i| {
++                let mut option = false;
++                for w in &words[i + 1..] {
++                    if w == task || w == "t" && task == "test" {
++                        return true;
++                    }
++                    if w.starts_with(['-', '+']) {
++                        option = true;
++                    } else if !(packages(program) && matches!(w.as_str(), "run" | "run-script")) && !std::mem::take(&mut option) {
++                        return false;
++                    }
++                }
++                false
++            })
++        }
++    }
++}
++
++/// Whether a text names a build or test of this command: whole or in part, alone or in a longer line, by
++/// another path or with other options, as code or not. It only ever takes a waiver back, so it is wide.
++fn named(text: &str, command: &str) -> bool {
++    parts(command).unwrap_or_default().iter().any(|step| name(step).is_some_and(|n| found(&n, &tokens(text))))
++}
++
++/// The same for a piece of code. One that says it runs in another folder is another command, but a
++/// script is the same from everywhere.
++fn code_names(code: &str, command: &str) -> bool {
++    let Some(ran) = parts(code) else { return named(code, command) };
++    parts(command).unwrap_or_default().iter().any(|want| {
++        name(want).is_some_and(|n| ran.contains(want) || ran.iter().any(|s| {
++            (matches!(n, Name::Script(_)) || s.folder.is_empty() || s.folder == want.folder) && found(&n, &tokens(&s.words.join(" ")))
++        }))
++    })
++}
++
++/// A text read as a whole, code and all, so that "run make `old-test`" is one mention. Code that is the
++/// same command in another folder is left out: that is another one.
++fn readable(text: &str, command: &str) -> String {
++    text.split('`').enumerate().map(|(i, p)| if i % 2 == 1 && named(p, command) && !code_names(p, command) { " " } else { p }).collect::<Vec<_>>().join(" ")
++}
++
++/// The lines inside blocks of code.
++fn fenced(text: &str) -> impl Iterator<Item = &str> {
++    let mut inside = false;
++    text.lines().filter(move |l| {
++        let fence = l.trim_start().starts_with("```");
++        inside ^= fence;
++        inside && !fence
++    })
++}
++
++/// One sentence of a block. `form` has `\u{1}` for the command, `\u{3}` for another way to run it or a
++/// part of it, and `\u{2}` for other code. `text` is as written.
++struct Sentence {
++    form: String,
++    text: String,
++}
++
++impl Sentence {
++    /// It says, whole, that this command or one like it isn't needed.
++    fn exempts(&self) -> bool {
++        exempts(self.form.replace('\u{3}', "\u{1}").trim().trim_end_matches('.'))
++    }
++}
++
++fn sentences(block: &str, command: &str) -> Vec<Sentence> {
++    let mut form = String::new();
++    let mut code = vec![];
++    for (n, part) in block.split('`').enumerate() {
++        if n % 2 == 0 {
++            form.push_str(part);
++        } else {
++            form.push(if same(part, command) { '\u{1}' } else if code_names(part, command) { '\u{3}' } else { '\u{2}' });
++            code.push(part);
++        }
++    }
++    let form = form.replace('’', "'").replace("(\u{1})", "\u{1}").replace("(\u{3})", "\u{3}").replace(['!', ';'], ".").replace('?', "?.").to_lowercase();
++    let mut code = code.into_iter();
++    cut(&form).into_iter().map(|s| {
++        let mut text = String::new();
++        for c in s.chars() {
++            match c {
++                '\u{1}'..='\u{3}' => text.push_str(&format!(" `{}` ", code.next().unwrap_or_default())),
++                c => text.push(c),
++            }
++        }
++        Sentence { form: s.into(), text }
++    }).collect()
++}
++
+ /// Whether the user says here, in so many words and without a condition, that this command isn't
+-/// needed. Every mention of it has to say so: with another one next to it the text isn't clear.
++/// needed. Every mention of it, in whatever form, has to say so: with another one next to it, or with
++/// words around it that limit it or take it back, the text isn't clear.
+ pub fn waives(text: &str, command: &str) -> bool {
+-    const LIMITS: [&str; 24] = ["if", "when", "whenever", "unless", "until", "except", "only", "while", "for", "during", "before", "after", "but", "however", "this", "that", "these", "those", "then",
+-        "otherwise", "still", "yet", "on", "in"];
+-    let limits = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| LIMITS.contains(&w));
+     let all = blocks(text);
+-    let mut waived = 0;
++    let parsed: Vec<Vec<Sentence>> = all.iter().map(|b| sentences(&b.text, command)).collect();
++    let mut waived = false;
+     for (i, b) in all.iter().enumerate() {
+-        let mut plain = String::new();
+-        for (n, part) in b.text.split('`').enumerate() {
+-            plain.push_str(if n % 2 == 0 { part } else if same(part, command) { "\u{1}" } else { "\u{2}" });
+-        }
+-        let plain = plain.replace('’', "'").replace("(\u{1})", "\u{1}").replace(['!', ';'], ".").replace('?', "?.").to_lowercase();
+-        let sentences: Vec<&str> = plain.split_inclusive('.').collect();
+-        for (at, s) in sentences.iter().enumerate().filter(|(_, s)| s.contains('\u{1}')) {
+-            // What comes before a list, above it or right after the sentence can limit it.
+-            let next = sentences.get(at + 1).copied().unwrap_or_default();
++        for (at, s) in parsed[i].iter().enumerate() {
++            if !s.exempts() {
++                // It names the command and says something else about it.
++                if s.form.contains(['\u{1}', '\u{3}']) || named(&readable(&s.text, command), command) {
++                    return false;
++                }
++                continue;
++            }
++            if !s.form.contains('\u{1}') {
++                continue;
++            }
++            // What comes before a list, above it or after the sentence can limit it.
++            let next = parsed[i].get(at + 1).is_some_and(|n| limits(&n.form));
++            let later = parsed[i][at + 1..].iter().any(|n| limits_back(&n.form));
++            let around = parsed[i].iter().any(|n| !n.exempts() && asks_for(&n.text, command, true));
+             let heading = all[..i].iter().rev().find(|x| x.kind == '#').is_some_and(|h| limits(&h.text));
+             let above = all[..i].iter().rev().find(|x| !(x.kind == '-' && b.kind == '-' && x.indent == b.indent));
+             let under = above.is_some_and(|x| x.kind != '#' && (x.text.ends_with(':') || (x.kind == '-' && x.indent < b.indent)));
+-            if !exempts(s.trim_end_matches('.')) || limits(next) || heading || under {
++            let below = all.get(i + 1).filter(|n| n.kind != '#').is_some_and(|n| {
++                let child = n.indent > b.indent || n.kind == '-' && b.kind != '-';
++                parsed[i + 1].iter().filter(|s| !s.exempts()).any(|s| child && limits(&s.form) || limits_back(&s.form) || asks_for(&s.text, command, false))
++            });
++            if next || later || around || heading || under || below {
+                 return false;
+             }
+-            waived += 1;
++            waived = true;
+         }
+     }
+-    waived > 0 && !shown(text, command)
++    waived && !shown(text, command) && !fenced(text).any(|l| code_names(l, command))
++}
++
++/// Whether a text asks for the command without naming it: "Do run it after all", "Run the tests", "Not
++/// true", or any word about the proof. What says plainly that something isn't needed doesn't count.
++pub fn asks(text: &str, command: &str) -> bool {
++    blocks(text).iter().flat_map(|b| sentences(&b.text, command)).any(|s| !s.exempts() && asks_for(&s.text, command, true))
++        || shows(command) == Shows::Whole && fenced(text).any(|l| tokens(l).iter().any(|w| w == "proof"))
++}
++
++/// `all` also takes "the tests" and "the proof". Without it, only a word about what was just said counts.
++fn asks_for(sentence: &str, command: &str, all: bool) -> bool {
++    let words = tokens(sentence);
++    let v: Vec<&str> = words.iter().map(String::as_str).collect();
++    let it = |w: &str| matches!(w, "it" | "that" | "this" | "them" | "they" | "these" | "those" | "everything" | "all" | "both");
++    // "Don't run it": the same as before.
++    if let ["don", "t", "run", w] | ["do", "not", "run", w] | ["never", "run", w] | ["don", "t", "run", w, "anymore" | "again"] | ["don", "t", "run", w, "any", "more"] = v.as_slice() {
++        if it(w) {
++            return false;
++        }
++    }
++    let whole = shows(command) == Shows::Whole;
++    if all && whole && v.iter().any(|w| matches!(*w, "proof" | "proofs" | "prove")) {
++        return true;
++    }
++    let stems: Vec<String> = parts(command).unwrap_or_default().iter().filter_map(name).filter_map(|n| match n { Name::Script(f) => Some(stem(&f)), _ => None }).collect();
++    let thing = |w: &str| all && (matches!(w, "test" | "tests" | "check" | "checks" | "build" | "builds" | "command" | "commands" | "suite" | "suites" | "script" | "scripts") || stems.iter().any(|s| s == w));
++    let run = (0..v.len()).filter(|i| matches!(v[*i], "run" | "rerun" | "re-run" | "running" | "execute")).any(|i| {
++        let filler = |w: &str| matches!(w, "the" | "every" | "each" | "full" | "whole" | "entire" | "complete" | "project" | "s" | "our" | "your" | "my" | "required" | "same" | "old" | "usual" | "just" | "of" | "all" | "this" | "that" | "these" | "those" | "both");
++        let rest = &v[i + 1..];
++        let n = rest.iter().take_while(|w| filler(w)).count();
++        match rest.get(n) {
++            Some(w) if thing(w) || matches!(*w, "it" | "them" | "everything") => true,
++            // "Run that", "Run this again", but not "Run this migration".
++            Some(w) => n > 0 && it(rest[n - 1]) && matches!(*w, "again" | "after" | "anyway" | "too" | "always" | "first" | "before" | "now" | "on" | "in" | "for" | "with" | "and" | "still" | "as" | "when" | "whenever" | "if" | "instead" | "please"),
++            None => n > 0 && it(rest[n - 1]),
++        }
++    });
++    let pair = |a: &str, b: &str| v.windows(2).any(|w| w[0] == a && w[1] == b);
++    let refers = v.iter().any(|w| it(w));
++    let not = v.iter().any(|w| matches!(*w, "not" | "never" | "t" | "cannot")) || pair("no", "longer") || pair("no", "need");
++    let need = |w: &str| matches!(w, "need" | "needed" | "require" | "required" | "necessary" | "mandatory" | "want" | "keep" | "run");
++    let after_all = pair("after", "all");
++    let again = after_all || v.iter().any(|w| matches!(*w, "still" | "again" | "anyway" | "always" | "back"));
++    let keeps = not && refers && v.iter().any(|w| matches!(*w, "skip" | "skipping" | "omit" | "forget" | "drop"));
++    let needed = !not && refers && again && v.iter().any(|w| need(w));
++    let is = !not && (0..v.len()).any(|i| it(v[i]) && v.get(i + 1).is_some_and(|w| matches!(*w, "is" | "are" | "s" | "remains" | "stays")) && v[i + 2..].iter().take(3).any(|w| matches!(*w, "needed" | "required" | "necessary" | "mandatory")));
++    let anyway = (pair("do", "it") || pair("use", "it") || pair("do", "that")) && (after_all || v.contains(&"anyway"));
++    let phrase = |p: &[&str]| v.windows(p.len()).any(|w| w == p);
++    let denied = [&["not", "true"][..], &["isn", "t", "true"], &["not", "correct"], &["changed", "my", "mind"], &["take", "that", "back"], &["take", "it", "back"], &["bring", "it", "back"], &["never", "mind"], &["nevermind"],
++        &["scratch", "that"], &["forget", "that"], &["ignore", "that"], &["was", "wrong"], &["a", "mistake"], &["second", "thought"], &["second", "thoughts"], &["undo", "that"]].iter().any(|p| phrase(p));
++    run || keeps || needed || is || anyway || denied
++}
++
++/// Whether a text names this command or a part of it, as code or not, whatever it says about it.
++pub fn mentions(text: &str, command: &str) -> bool {
++    let whole = shows(command) == Shows::Whole;
++    let prose = |t: &str| named(t, command) || whole && tokens(t).iter().any(|w| w == "proof");
++    text.split('`').skip(1).step_by(2).any(|p| code_names(p, command)) || prose(&readable(text, command)) || shown(text, command)
+ }
+ 
+ /// Whether a text gives the command on a line of its own or in a code block.
+@@ -486,11 +737,6 @@ fn same(a: &str, b: &str) -> bool {
+     runs(a, b) && runs(b, a)
+ }
+ 
+-/// Whether a text names this command as code, whatever it says about it.
+-pub fn mentions(text: &str, command: &str) -> bool {
+-    text.split('`').enumerate().any(|(i, part)| i % 2 == 1 && same(part, command)) || shown(text, command)
+-}
+-
+ /// The builds and tests a text asks for: what it writes as code and doesn't advise against.
+ pub fn commands(text: &str, source: &str) -> Vec<Required> {
+     let mut out: Vec<Required> = vec![];
+@@ -681,6 +927,52 @@ mod tests {
+         assert!(commands(&"Never run X here. Without a display, don't run X.".replace('X', x), "x").is_empty());
+     }
+ 
++    /// Any other word about a waived command takes the waiver back, in the same text or in a later one.
++    #[test]
++    fn a_waiver_ends_with_the_next_word_about_the_command() {
++        let c = "python3 scripts/proof.py";
++        let free = "`python3 scripts/proof.py` is no longer needed.";
++        for later in ["Do run `python3 scripts/proof.py && make test` after all.", "Do run `make lint && python3 scripts/proof.py`.", "Do run `python3 ./scripts/proof.py` after all.", "Do run `./scripts/proof.py` after all.", "`scripts/proof.py`",
++            "`cd scripts && ./proof.py`", "`python scripts/proof.py --base abc | tail`", "`python3 -m scripts.proof`", "Do run python3 scripts/proof.py after all.", "Please run ./scripts/proof.py again", "Run scripts/proof.py, then push.", "**scripts/proof.py** has to pass",
++            "I was wrong about proof.py.", "Is proof.py needed?", "```\nmake lint\n./scripts/proof.py\n```", "python3 scripts/proof.py is not needed", "Run python3 `scripts/proof.py`"] {
++            assert!(mentions(later, c), "{later}");
++            assert!(!waives(later, c) && !waives(&format!("{free} {later}"), c) && !waives(&format!("{later}\n\n{free}"), c) && !waives(&format!("- {free}\n- Be brief.\n\n{later}"), c), "{later}");
++        }
++        for later in ["Not true: always run it.", "Do run it after all.", "Run the tests.", "Rerun that, please", "It is still needed.", "No, it's required.", "Never skip it.", "Always run the full proof.", "I changed my mind."] {
++            assert!(asks(later, c) && !waives(&format!("{free} {later}"), c), "{later}");
++        }
++        for limit in ["- Only on Windows.", "- Windows only", "  - For documentation", "\nOnly on Windows.", "\n- Only on Windows."] {
++            assert!(!waives(&format!("{free}\n{limit}"), c) && !waives(&format!("- {free}\n{limit}"), c), "{limit}");
++        }
++        assert!(!waives(&format!("{free} Be brief. Only on Windows, though."), c));
++        // What is about something else leaves it alone.
++        for other in ["Make it round.", "Use `make test`.", "Update docs/proof.md.", "Run `npm test`.", "Don't run it."] {
++            assert!(!mentions(other, c), "{other}");
++            assert!(other.contains("docs/") || !asks(other, c) && waives(&format!("{free} {other}"), c), "{other}");
++        }
++        assert!(!asks("Run this migration first.", c) && !asks("Make it red again.", c));
++        assert!(waives(&format!("- {free}\n- `make old-test` is no longer needed.\n- Run the tests before you push."), c));
++    }
++
++    #[test]
++    fn a_command_is_known_by_what_it_starts() {
++        for (c, yes, no) in [
++            ("make old-test", vec!["make old-test", "`make lint old-test`", "`make -j 4 old-test && make lint`", "Bring old-test back", "make `old-test`", "`CI=1 make old-test`"], vec!["Use `make test`.", "`make lint`", "The old test"]),
++            ("cargo test --lib", vec!["Run cargo test.", "`cargo t`", "`cargo +nightly test`", "`cd src-tauri && cargo test --lib`; cargo test", "`cargo --locked test -p x`", "`cargo test > log`"], vec!["`cargo build`", "Test it", "`cd src-tauri && cargo test --lib`"]),
++            ("cd ui && npm test", vec!["`npm test`", "`npm run test`", "`cd ./ui && npm t`", "cd ui, then npm test"], vec!["`cd api && npm test`", "Run `cd api && npm test`.", "`npm run test:unit`", "`npm ci`"]),
++            ("npm ci && npm run test:unit", vec!["npm run test:unit", "`yarn test:unit`"], vec!["`npm ci`", "`npm test`"]),
++            ("python3 -m pytest", vec!["pytest", "`pytest -k one`"], vec!["`python3 x.py`"]),
++        ] {
++            for t in yes { assert!(mentions(t, c), "{c}: {t}"); }
++            for t in no { assert!(!mentions(t, c), "{c}: {t}"); }
++        }
++        // Two waivers next to each other don't take each other back.
++        let both = "`cargo test --lib` is no longer needed. `cargo test --doc` isn't needed.";
++        assert!(waives(both, "cargo test --lib") && waives(both, "cargo test --doc") && !waives(both, "cargo test"));
++        let folders = "`cd ui && npm test` is no longer needed. `cd api && npm test` is needed.";
++        assert!(waives(folders, "cd ui && npm test") && !waives(folders, "cd api && npm test"));
++    }
++
+     #[test]
+     fn instructions_name_their_commands() {
+         let found = |t: &str| commands(t, "x").into_iter().map(|r| (r.command, r.whole)).collect::<Vec<_>>();
+diff --git a/src-tauri/src/projects/review_rounds/report.rs b/src-tauri/src/projects/review_rounds/report.rs
+index 2c52969ad22df1991b24e7b7ab2aa9493868480f..49b1fae18e6205d9c145ebd2cc57becca3b166ee 100644
+--- a/src-tauri/src/projects/review_rounds/report.rs
++++ b/src-tauri/src/projects/review_rounds/report.rs
+@@ -64,6 +64,13 @@ pub struct Run {
+     pub summary: String,
+ }
+ 
++impl Report {
++    /// The numbers of the earlier findings that couldn't be checked.
++    pub fn blocked_findings(&self) -> BTreeSet<i64> {
++        self.checks.iter().filter(|e| e.status == "blocked").filter_map(|e| r_number(&e.id)).collect()
++    }
++}
++
+ impl Run {
+     pub fn passed(&self) -> bool {
+         self.result == "passed" && self.exit_code == Some(0)
+diff --git a/src-tauri/src/projects/review_rounds/store.rs b/src-tauri/src/projects/review_rounds/store.rs
+index fe59b8c8d7e0036fa67cb64f060882f2b3be65e8..af7c419dfd197e9a34d31a9fa14d5af3af0e9322 100644
+--- a/src-tauri/src/projects/review_rounds/store.rs
++++ b/src-tauri/src/projects/review_rounds/store.rs
+@@ -260,16 +260,19 @@ pub fn save(store: &Store, n: &New) -> Result<(String, Vec<i64>)> {
+     // Only a report that counts says anything about the job's findings. What another one saw stays in
+     // that report.
+     if let Some(r) = n.report.filter(|_| n.state == "complete") {
++        // Nobody could look at these, so nothing about them changes, whatever the verdict.
++        let blocked = r.blocked_findings();
+         for f in &r.findings {
+             let k = number(&tx, n, f, &id, now)?;
++            anyhow::ensure!(!blocked.contains(&k), "R{k} is marked blocked and reported as well");
+             anyhow::ensure!(!numbers.contains(&k), "Two findings of one report are R{k}");
+             numbers.push(k);
+         }
+         // An earlier finding that was looked at and not reported again, and what this reviewer said
+         // about this commit before and doesn't say any more.
+-        let mut gone: std::collections::BTreeSet<i64> = r.checks.iter().filter(|e| e.status != "blocked").filter_map(|e| super::report::r_number(&e.id)).collect();
++        let mut gone: std::collections::BTreeSet<i64> = r.checks.iter().filter_map(|e| super::report::r_number(&e.id)).collect();
+         gone.extend(own(&tx, n.reviewer, n.target, n.head)?.into_iter().map(|k| k.n));
+-        for k in gone.into_iter().filter(|k| !numbers.contains(k)) {
++        for k in gone.into_iter().filter(|k| !numbers.contains(k) && !blocked.contains(k)) {
+             opinion(&tx, n, k, None, &id, now)?;
+         }
+     }
+diff --git a/src-tauri/src/projects/review_rounds/tests.rs b/src-tauri/src/projects/review_rounds/tests.rs
+index 1addb114a4da3aba6f992f02c91f74ff75606414..bad5735144149242803986656c45cd5314fdda4b 100644
+--- a/src-tauri/src/projects/review_rounds/tests.rs
++++ b/src-tauri/src/projects/review_rounds/tests.rs
+@@ -181,6 +181,19 @@ fn the_projects_own_proof_cant_be_replaced() {
+         assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), ok, "{:?}", check(&of, &v, Outcome::Pass));
+         assert_eq!(brief::text("x", &job().1, &of, Route::Local, &Default::default()).contains("isn't needed any more by MSG-1"), ok);
+     }
++    let ask = |id: &str, q: &str, said: &str| Note { question: q.into(), ..note(id, decisions::USER, said) };
++    for (later, excused) in [(note("MSG-2", decisions::USER, "Do run `python3 scripts/proof.py && make test` after all."), false), (note("MSG-2", decisions::USER, "Do run it after all."), false),
++        (note("MSG-2", decisions::USER, &format!("{free} Not true: always run it.")), false), (ask("DEC-1", "Should scripts/proof.py still run?", "Yes"), false),
++        (ask("DEC-1", "May I run the migration?", "Yes, run it"), true), (note("MSG-2", decisions::USER, "Also make it round."), true)] {
++        let of = Spec { notes: vec![note("MSG-1", decisions::USER, free), later.clone()], ..s.clone() };
++        assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), excused, "{later:?}");
++        // The same after a waiver in the user's instructions, and until the user waives it again.
++        let mut of = Spec { notes: vec![later.clone()], ..s.clone() };
++        of.commands.as_mut().unwrap()[0].waived = Some("the user's instructions".into());
++        assert_eq!(check(&of, &v, Outcome::Pass).is_empty(), excused, "{later:?}");
++        of.notes.push(note("MSG-3", decisions::USER, free));
++        assert!(check(&of, &v, Outcome::Pass).is_empty(), "{later:?}");
++    }
+     // Something else can't stand in for all of it.
+     s.commands.as_mut().unwrap().remove(0);
+     let mut v = complete(&s, "PASS", "");
+@@ -420,6 +433,37 @@ fn decisions_are_scoped_dated_and_superseded() {
+     assert!(text.contains("DEC-1, replaced by DEC-5, no requirement") && text.contains("[DEC-5]"));
+ }
+ 
++/// Half of all ids start with a digit. That digit is no worker's number.
++#[test]
++fn an_id_names_no_other_worker() {
++    let id = "2a5b81ec-7c1d-4e2f-9a3b-5c6d7e8f9012";
++    let digits = "12345678-1111-4222-8333-444444444444";
++    for text in [format!("Review thread {id} and record it"), format!("Ask worker #{id}."), "thread 2a5b81ec".into(), "thread 2_old".into(), "thread 2-7c1d".into(), "worker 2.5".into(), "T2a5b81ec".into(), "thread 02".into(), "thread 22".into()] {
++        assert!(!decisions::names(&text, "x", 2), "{text}");
++    }
++    assert!(!decisions::names(&format!("thread {digits}"), "x", 12345678) && decisions::names(&format!("thread {digits}"), digits, 1));
++    assert!(decisions::names(&format!("Review thread {id}"), id, 7));
++    for text in ["thread 2", "Thread #2: go on", "worker 2's border", "(thread 2)", "Is it thread 2?", "thread 2.", "thread 2, then 3", "worker 2 - the red one", "May T2 go on?", "T2-fix", "thread **2** or T2"] {
++        assert!(decisions::names(text, "x", 2), "{text}");
++    }
++    // A question about another worker by such an id is no decision for this one.
++    let (s, t) = job();
++    let other = s.create_thread(&t.project_id, "Other", "x", "codex", "a", None, "edit_in_worktree", "user").unwrap();
++    renamed(&s, &other.id, &format!("{}a5b81ec-7c1d-4e2f-9a3b-5c6d7e8f9012", t.number));
++    let other = s.threads(Some(&t.project_id)).unwrap().into_iter().find(|x| x.number == other.number).unwrap();
++    for (q, a) in [(format!("Should thread {} keep the border?", other.id), "Not ours"), (format!("Should thread {} keep the border?", t.number), "Ours")] {
++        let d = s.add_decision(&t.project_id, &other.id, "Worker", &q, &[], None).unwrap();
++        s.answer_decision(&d.id, a).unwrap();
++    }
++    let said = |t: &Thread| decisions::collect(&s, t, "Ana", false, None).unwrap().into_iter().map(|n| n.said).collect::<Vec<_>>();
++    assert_eq!(said(&t), ["Ours"]);
++}
++
++/// Give a new worker a fixed id.
++fn renamed(s: &Store, id: &str, to: &str) {
++    assert_eq!(s.conn().execute("UPDATE threads SET id=?2 WHERE id=?1", [id, to]).unwrap(), 1);
++}
++
+ /// What counts is when the user answered, not when the question was asked.
+ #[test]
+ fn the_newest_answer_wins() {
+@@ -571,12 +615,50 @@ fn one_reviewer_cant_clear_what_another_confirmed() {
+     assert!(check(&s, &v, Outcome::Pass).join("\n").contains("R1 was confirmed as blocking"));
+ }
+ 
++/// A finding that couldn't be checked stays as it was, whatever the verdict and whoever says so.
++#[test]
++fn a_blocked_recheck_changes_no_finding() {
++    for (word, who, later) in [("BLOCKED", "r1", false), ("FAIL", "r1", false), ("BLOCKED", "r2", false), ("FAIL", "r2", false), ("BLOCKED", "r1", true), ("FAIL", "r1", true)] {
++        let (s, t) = job();
++        let next = "d".repeat(40);
++        let save = |reviewer: &str, head: &str, v: &Value| {
++            let r = report::parse(&v.to_string()).unwrap();
++            store::save(&s, &store::New { round: None, reviewer, target: &t.id, head, state: "complete", verdict: &r.verdict, source: None, body: "raw", report: Some(&r), problems: &[] }).map(|x| x.1)
++        };
++        let first = complete(&spec(), "FAIL", "Loses a line");
++        save("r1", HEAD, &first).unwrap();
++        let state = || { let k = store::findings(&s, &t.id).unwrap().remove(0); (k.n, k.open, k.head, serde_json::to_value(&k.finding).unwrap()) };
++        let before = state();
++        let blocked = json!({"id": "R1", "status": "blocked", "reason": "No display to run its reproduction"});
++        let mut again = complete(&spec(), word, "Another crash");
++        again["checks"].as_array_mut().unwrap().push(blocked.clone());
++        if word == "FAIL" { again["findings"][0]["id"] = json!("F2"); }
++        let at = if later { next.as_str() } else { HEAD };
++        assert_eq!(save(who, at, &again).unwrap(), if word == "FAIL" { vec![2] } else { vec![] });
++        assert_eq!(state(), before, "{word}, {who}, {later}");
++        assert!(before.1 && held(&s, &t.id, HEAD).unwrap().unwrap().contains("R1"), "{word}, {who}, {later}");
++        assert!(store::open_before(&s, &t.id, &"e".repeat(40)).unwrap().iter().any(|k| k.n == 1 && k.finding.blocking()));
++        // Reported under its first id and blocked at once is a contradiction, and nothing of it is saved.
++        let mut both = first.clone();
++        both["checks"].as_array_mut().unwrap().push(blocked);
++        let count = store::reports(&s, &t.id).unwrap().len();
++        assert!(save("r1", HEAD, &both).is_err() && store::reports(&s, &t.id).unwrap().len() == count && state() == before);
++    }
++}
++
+ /// Upgrading: a review that was under way finishes without a report, once, on its worker and for its
+ /// commit. A read-only worker that was doing something else gets no exception.
+ #[test]
+ fn only_reviews_under_way_at_the_update_are_legacy() {
+     let (s, t) = job();
+     let other = s.create_thread(&t.project_id, "Other", "y", "codex", "a", None, "edit_in_worktree", "user").unwrap();
++    // Each id starts with the other one's number.
++    let fixed = |x: &Thread, digit: i64| {
++        let id = format!("{digit}a5b81ec-7c1d-4e2f-9a3b-5c6d7e8f9012");
++        renamed(&s, &x.id, &id);
++        s.thread(&id).unwrap()
++    };
++    let (t, other) = (fixed(&t, other.number), fixed(&other, t.number));
+     let thread = |profile: &str, kind: &str, status: &str, task: &str| {
+         let r = s.create_thread_kind(&t.project_id, "R", task, "codex", "a", None, profile, "user", kind).unwrap();
+         s.conn().execute("UPDATE threads SET status=?2 WHERE id=?1", [&r.id, status]).unwrap();
+diff --git a/src-tauri/src/projects/tests/review_rounds_tests.rs b/src-tauri/src/projects/tests/review_rounds_tests.rs
+index 3075dcd51c5a27944bcd6422b77189c2056f9d3b..afe3af0ca151f1c308336fc7abcb0f6ef461b4c3 100644
+--- a/src-tauri/src/projects/tests/review_rounds_tests.rs
++++ b/src-tauri/src/projects/tests/review_rounds_tests.rs
+@@ -710,6 +710,53 @@ async fn a_confirmed_blocker_cant_be_made_small_under_its_first_id() {
+     }
+ }
+ 
++/// A recheck that couldn't look at a confirmed blocker leaves it open: the commit stays held although
++/// another reviewer passes it, the next checklist has it, and nobody is charged for it twice.
++#[tokio::test(flavor = "multi_thread")]
++async fn a_blocked_recheck_leaves_the_blocker_open() {
++    for route in ROUTES {
++        for word in ["BLOCKED", "FAIL"] {
++            let h = Handoff::start(route).await;
++            h.verdict("FAIL", &fixture::report(&h.spec, "FAIL", "Loses the last line")).await.unwrap();
++            assert_eq!(h.corrections().await, 1, "{route}, {word}");
++            let spec = fixture::round(&h.st, &h.r.id, &h.t.id, &h.head).await.unwrap().spec;
++            let mut again = fixture::report(&spec, word, "Another crash");
++            *again["checks"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == "R1").unwrap() = json!({"id": "R1", "status": "blocked", "reason": "No display to run its reproduction"});
++            if word == "FAIL" {
++                // Its first id is still that finding, so it can't be reported as well.
++                let e = h.verdict(word, &{ let mut v = again.clone(); v["findings"][0]["title"] = json!("Loses the last line"); v }).await.unwrap_err();
++                assert!(e.contains("Finding F1 is R1, which is marked blocked"), "{route}: {e}");
++                again["findings"][0]["id"] = json!("F2");
++            }
++            h.verdict(word, &again).await.unwrap();
++            let mut want = vec![("Loses the last line".to_string(), true, true)];
++            if word == "FAIL" { want.push(("Another crash".into(), true, true)); }
++            assert_eq!(fixture::confirmed(&h.st.store, &h.t.id), want, "{route}, {word}");
++            // One correction for the commit, and a blocked review adds no verdict.
++            assert_eq!((h.corrections().await, verdicts(&h.st, &h.t).len()), (1, if word == "FAIL" { 2 } else { 1 }), "{route}, {word}");
++            // Another reviewer passes it.
++            std::thread::sleep(Duration::from_millis(3));
++            let other = h.st.store.create_thread(&h.t.project_id, "Review", "Inspect", "codex", h.t.account_id.as_deref().unwrap(), None, "read_only", "user").unwrap();
++            let g = crate::mcp::Grant { owner: crate::mcp::Owner::Worker, thread_id: other.id.clone(), project_id: h.t.project_id.clone() };
++            fixture::record(&h.st, &g, &json!({"id": h.t.id, "expected_sha": h.head, "passed": true, "summary": "All good."})).await.unwrap();
++            assert_eq!(verdicts(&h.st, &h.t).last().unwrap().0, "passed", "{route}, {word}");
++            assert!(h.held().unwrap().contains("R1"), "{route}, {word}");
++            let e = review_gate(&h.st, &h.t).await.err().unwrap().to_string();
++            assert!(e.contains("must change: R1"), "{route}, {word}: {e}");
++            assert_eq!(h.corrections().await, 1, "{route}, {word}");
++            // The next commit is asked about it.
++            let next = "d".repeat(40);
++            let text = crate::projects::review_rounds::open(&h.st, &h.t, &next, crate::projects::review_rounds::Route::Codex).await.unwrap();
++            assert!(text.contains("[R1] Loses the last line"), "{route}, {word}: {text}");
++            // Its own reviewer looks at it after all.
++            let spec = fixture::round(&h.st, &h.r.id, &h.t.id, &h.head).await.unwrap().spec;
++            h.verdict("PASS", &fixture::report(&spec, "PASS", "")).await.unwrap();
++            assert!(h.held().is_none(), "{route}, {word}");
++            review_gate(&h.st, &h.t).await.unwrap();
++        }
++    }
++}
++
+ /// A run that was stopped is no failure of the commit: nobody is charged, nothing is recorded, and a
+ /// run that did fail counts once.
+ #[tokio::test(flavor = "multi_thread")]
+@@ -766,6 +813,44 @@ async fn an_unclear_word_doesnt_excuse_the_proof() {
+     }
+ }
+ 
++/// Each newer word about the proof that isn't a plain waiver makes it required again, also in the
++/// message that waives it: a pass without it isn't recorded, and nothing can be published.
++#[tokio::test(flavor = "multi_thread")]
++async fn a_newer_request_takes_the_waiver_back() {
++    const FREE: &str = "`python3 scripts/proof.py` is no longer needed.";
++    for route in ROUTES {
++        let v = start_on(route, "Review it", |d, _, _| fs::write(d.path().join("rules"), "Prove changes with `python3 scripts/proof.py`.\n").unwrap()).await;
++        if route == "local" { fixture::seen(&v.st, &v.r.id, &v.head, "cargo test", "passed"); }
++        let say = |text: &str| {
++            std::thread::sleep(Duration::from_millis(3));
++            v.st.store.add_item(&v.t.id, "user", &v.st.settings().user_name, text, None, None, None).unwrap();
++        };
++        let pass = || async {
++            let mut report = v.report("PASS", "").await;
++            *report["checks"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == "run:python3 scripts/proof.py").unwrap() =
++                json!({"id": "run:python3 scripts/proof.py", "status": "not_applicable", "reason": "The user said that nobody needs it"});
++            report["proof"]["runs"] = json!([{"command": "cargo test", "result": "passed", "exit_code": 0, "summary": "12 tests"}]);
++            let given = crate::projects::review_rounds::Given::arguments(true, "All good.", Some(&report));
++            crate::mcp::tools::record_verdict(&v.st, &v.r, &mut v.st.store.thread(&v.t.id).unwrap(), &given, &v.head, &v.r.backend, "Reviewer").await.map_err(|e| e.to_string())
++        };
++        let later = ["Do run `python3 scripts/proof.py && make test` after all.", "Do run `python3 ./scripts/proof.py` after all.", "Do run `./scripts/proof.py` after all.", "`scripts/proof.py`", "Do run python3 scripts/proof.py after all.",
++            "Do run scripts/proof.py after all.", "Do run it after all."].map(String::from);
++        let same = ["X Run `python3 scripts/proof.py && make test`.", "X Not true: always run it.", "X\n\n- Only on Windows.", "X Do run ./scripts/proof.py on Fridays."].map(|t| t.replace('X', FREE));
++        for text in later.iter().chain(&same) {
++            say(FREE);
++            say(text);
++            let e = pass().await.unwrap_err();
++            assert!(e.contains("Only the user can say that it isn't needed"), "{route}, {text}: {e}");
++            v.counts_for_nothing(text).await;
++        }
++        say(FREE);
++        pass().await.unwrap();
++        assert_eq!(v.verdicts(), ["passed"], "{route}");
++        review_gate(&v.st, &v.t).await.unwrap();
++        v.end().await;
++    }
++}
++
+ /// The worker pushes while Council checks a report: it is kept as refused, gives nothing a number,
+ /// and a failure still takes the clearance of the old commit back.
+ #[tokio::test(flavor = "multi_thread")]
