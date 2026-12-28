@@ -1926,6 +1926,90 @@ async fn a_replacement_does_not_start_after_the_verdict() {
     }
 }
 
+/// A verdict that is saved right before the queue claims its replacement: no other pass took that one
+/// back yet, and it still doesn't start. What critical work needs starts, and so does a review whose
+/// commit is open. Its verdict afterwards leaves the started one alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_queue_itself_never_claims_a_decided_review() {
+    for case in ["ordinary", "failed", "critical", "critical decided", "open"] {
+        let l = lost_review(false).await;
+        if case.starts_with("critical") { l.critical(); }
+        let (first, second) = (l.reviewer().account_id.unwrap(), l.account("second"));
+        let queued = l.other("autopilot", &l.account("third"), "queued");
+        let project = l.st.store.project(&l.t.project_id).unwrap();
+        // Queued the way a cloud launch is.
+        l.sql("UPDATE threads SET status='starting' WHERE id=?1", [&queued.id]);
+        l.st.store.queue_cloud_launch(&l.st.store.thread(&queued.id).unwrap(), &project, "codex/second-review", "main", None, "Council").unwrap();
+        let queued = l.st.store.thread(&queued.id).unwrap();
+        assert_eq!(queued.status, "queued");
+        let review = |by: &str, account: &str, passed: bool| {
+            l.st.store.add_item(&l.t.id, "review", "Reviewer", "Checked it.", Some(&json!({"passed":passed,"commit":l.head,"expected_sha":l.head,
+                "by_thread":by,"by_account":account,"by_backend":"codex","branch":"codex/work"})), Some(if passed { "passed" } else { "failed" }), None).unwrap();
+        };
+        if case != "open" { review(&l.id, &first, case != "failed"); }
+        if case == "critical decided" {
+            let other = l.other("cloud-review", &second, "done");
+            review(&other.id, &second, true);
+        }
+        crate::projects::queue::recheck(&l.st, &l.sink).await;
+        let started = l.st.store.thread(&queued.id).unwrap().status != "queued";
+        assert_eq!(started, matches!(case, "critical" | "open"), "{case}: {:?}", l.st.store.thread(&queued.id).unwrap());
+        if case == "open" {
+            review(&l.id, &first, true);
+            crate::projects::queue::start_queued(&l.st, &l.sink).await;
+            assert!(l.exists(&queued.id), "one that has started is not removed");
+        }
+    }
+}
+
+/// The reviewer's session changes while Council reads GitHub to record its PASS: another task's ID
+/// arrives, or another account, session or run takes over. The PASS is not saved. A session that
+/// changes only afterwards leaves the saved one alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_changes_while_its_verdict_is_recorded_approves_nothing() {
+    for case in ["nothing", "conflict", "session", "account", "run", "conflict afterwards"] {
+        let l = lost_review(false).await;
+        let root = l.d.path();
+        let gh = root.join("slow-gh");
+        fs::write(&gh, "#!/bin/sh\ndir=$(dirname \"$0\")\n: > \"$dir/reading\"\nfor n in $(seq 400); do [ -f \"$dir/gh-hold\" ] || break; sleep 0.05; done\nexec \"$dir/fake\" \"$@\"\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        l.said("assistant", "Codex", &l.verdict_line("PASS"), 9);
+        l.quiet(6);
+        let account = l.account("second");
+        l.touch("gh-hold");
+        l.st.settings.write().unwrap().gh_path = gh.display().to_string();
+        let r = l.reviewer();
+        let conflict = || l.st.store.pin_codex_receipt(&r.id, r.generation, r.account_id.as_deref().unwrap(), r.cloud_env.as_deref(), "cloud-review-2").unwrap_err();
+        let during = async {
+            // The verdict was read and accepted as the task's final answer: only saving it is left.
+            eventually("the request to GitHub", || root.join("reading").exists()
+                && autopilot::history(&l.st, &l.id).unwrap().iter().any(|c| c.action == "cloud-verdict")).await;
+            assert!(l.verdicts().is_empty());
+            match case {
+                "conflict" => { conflict(); }
+                "session" => l.sql("UPDATE threads SET session_id='cloud-review-2' WHERE id=?1", [&l.id]),
+                "account" => l.sql("UPDATE threads SET account_id=?2 WHERE id=?1", [&l.id, &account]),
+                "run" => l.sql("UPDATE threads SET generation=generation+1 WHERE id=?1", [&l.id]),
+                _ => {}
+            }
+            fs::remove_file(root.join("gh-hold")).unwrap();
+        };
+        tokio::join!(autopilot::reconcile(&l.st, &l.sink), during);
+        if case == "conflict afterwards" { conflict(); }
+        if matches!(case, "nothing" | "conflict afterwards") {
+            assert_eq!(l.verdicts(), [true], "{case}");
+            continue;
+        }
+        assert!(l.verdicts().is_empty(), "{case}");
+        assert_ne!(l.worker(), "done", "{case}");
+        // Nothing is used up: a run that is confirmed can still answer.
+        assert!(autopilot::history(&l.st, &l.id).unwrap().iter().all(|c| c.action != "cloud-verdict"), "{case}");
+    }
+}
+
 /// With handoffs off Council replaces nothing, so the coordinator hears once that its review is lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_review_is_reported_once_with_handoffs_off() {

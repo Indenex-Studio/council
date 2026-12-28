@@ -276,6 +276,12 @@ async fn start_ready(st: &Arc<AppState>, sink: &Sink, heartbeat: bool, launch: &
                     if registry.contains_key(&t.id) {
                         continue;
                     }
+                    // Saved verdicts already decide this review's commit. Unreadable: don't start
+                    // what may be a duplicate. The autopilot takes it back.
+                    if super::autopilot::review_not_needed(st, &t).unwrap_or(true) {
+                        record(Some(false));
+                        continue;
+                    }
                     let intent = if review {
                         match review_host::claim(st, &t, || admission::preflight_review(st, &t, selected)) {
                             Ok(launch) => Some(launch),

@@ -1698,7 +1698,7 @@ fn written_to(st: &AppState, r: &Thread) -> Result<bool> {
 }
 
 /// This waiting review is one that Council queued itself, and saved verdicts already decide its
-/// commit. It must not start. Reads the database only, so the queue can ask under its lock right
+/// commit. It must not start. Reads the database only, so the queue asks under its lock right
 /// before a claim. Whether the commit was replaced takes a request, so [`cancel_obsolete_review`]
 /// looks at that.
 pub(crate) fn review_not_needed(st: &AppState, r: &Thread) -> Result<bool> {
@@ -3060,12 +3060,28 @@ fn cloud_reviewer_target(st: &AppState, t: &Thread) -> Option<String> {
 
 /// This Codex session is still the one that Council started, with the same account, environment and
 /// run. A stream that named another task puts it in quarantine (`pin_codex_receipt`): nothing it said
-/// can be trusted then. Read from the database, not from `r`, which may be older.
+/// can be trusted then. Read from the database, not from the reviewer at hand, which may be older.
+const CONFIRMED: &str = "EXISTS(SELECT 1 FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent'
+    AND length(trim(session_id))>0 AND session_id=?2 AND account_id=?3 AND cloud_env IS ?4 AND generation=?5)";
+
 fn confirmed(st: &AppState, r: &Thread) -> Result<bool> {
-    Ok(st.store.conn().query_row(
-        "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent'
-            AND length(trim(session_id))>0 AND session_id=?2 AND account_id IS ?3 AND cloud_env IS ?4 AND generation=?5)",
+    Ok(st.store.conn().query_row(&format!("SELECT {CONFIRMED}"),
         params![r.id, r.session_id, r.account_id, r.cloud_env, r.generation], |x| x.get(0))?)
+}
+
+/// Save a verdict of reviewer `r` on worker `target`. For a Codex cloud reviewer only while its
+/// session is still confirmed, decided in the statement that saves it: nothing can change in between.
+pub(crate) fn add_verdict(st: &AppState, r: &Thread, target: &str, by: &str, summary: &str, data: &Value, status: &str) -> Result<Item> {
+    if !(r.cloud && r.backend == "codex") {
+        return st.store.add_item(target, "review", by, summary, Some(data), Some(status), None);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let saved = st.store.conn().execute(
+        &format!("INSERT INTO thread_items(id,thread_id,kind,label,text,data,status,created_at)
+            SELECT ?6,?7,'review',?8,?9,?10,?11,?12 WHERE {CONFIRMED}"),
+        params![r.id, r.session_id, r.account_id, r.cloud_env, r.generation, id, target, by, summary, data.to_string(), status, now_ms()])?;
+    anyhow::ensure!(saved == 1, "The reviewer's Codex session changed or is in conflict, so its verdict isn't recorded");
+    st.store.item(&id)
 }
 
 /// The message that a reviewer's verdict is read from. After a completed turn that is its newest one,
@@ -3146,6 +3162,11 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
                 let _ = super::mark_done_if(st, &st.sink(), r).await;
             }
             Ok(())
+        }
+        // Its session changed meanwhile. Nothing it said before counts, but a new run may answer.
+        Err(e) if codex_cloud(r) && !confirmed(st, r)? => {
+            release(st, &r.id, &sha, step);
+            Err(e)
         }
         Err(e) => {
             // A network failure may pass later: retried on the next passes, a few times. Anything
