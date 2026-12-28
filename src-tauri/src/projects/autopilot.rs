@@ -1393,7 +1393,7 @@ async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, 
     // Whatever cut one review off from Codex may do it to the next one too.
     let found = match lost_at(st, &t.id, head)?.then(|| other_provider(st, &project, t, count, &used)).flatten() {
         Some(accounts) => Ok(accounts),
-        None => cloud_reviewer_accounts(st, &project, t, count, &used),
+        None => cloud_reviewer_accounts(st, &project, t, count, &used, &passed_by(st, &t.id, head)?),
     };
     // Local work is pushed to its branch on GitHub first, so a cloud reviewer can fetch it.
     let cloud_accounts = match found {
@@ -1555,14 +1555,22 @@ pub(super) async fn replace_unstarted(st: &Arc<AppState>, sink: &Sink, r: &Threa
     Ok(())
 }
 
-/// The accounts that Council's reviews of this commit were given to.
+/// The accounts that Council's reviews of this commit were given to, and those that passed it for
+/// someone else.
 fn reviewed_by(st: &AppState, thread: &str, head: &str) -> Result<Vec<String>> {
     Ok(history(st, thread)?
         .into_iter()
         .filter(|c| c.sha == head && c.action.starts_with("review:"))
         .filter_map(|c| c.detail)
         .filter_map(|id| st.store.thread(&id).ok().and_then(|r| r.account_id))
+        .chain(passed_by(st, thread, head)?)
         .collect())
+}
+
+/// The accounts whose pass of this commit counts. Another review by one of them adds nothing:
+/// critical work needs two different ones.
+fn passed_by(st: &AppState, thread: &str, head: &str) -> Result<Vec<String>> {
+    Ok(verdicts(&st.store.items(thread, None)?).into_iter().filter(|v| v.passed && v.sha == head).filter_map(|v| v.by_account).collect())
 }
 
 /// A finished worker needs no review any more, unless the coordinator asked for one of this commit
@@ -1704,6 +1712,15 @@ async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Re
 /// someone else (the coordinator, the user, a redelivered instruction) restarts it first, this
 /// step finds it running and does nothing.
 async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, attempt: u32) -> Result<()> {
+    // Restarted, stopped or replaced since this pass read it. What follows was read for that failure,
+    // and the turn after it may have ended in another way.
+    let moved = || Ok::<bool, anyhow::Error>({
+        let current = st.store.thread(&t.id)?;
+        current.status != "failed" || current.generation != t.generation || current.updated_at != t.updated_at || super::net::message_under_way(st, &current)
+    });
+    if moved()? {
+        return Ok(());
+    }
     let action = format!("resume:{attempt}");
     if claim(st, &t.id, "", &crash_seen(t), None)? {
         complete(st, &t.id, "", &crash_seen(t));
@@ -1738,9 +1755,7 @@ async fn resume_crashed(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str,
         release(st, &t.id, head, &action);
         return Ok(());
     };
-    // Restarted, stopped or replaced since this pass read it.
-    let current = st.store.thread(&t.id)?;
-    if current.status != "failed" || current.generation != t.generation || current.updated_at != t.updated_at || super::net::message_under_way(st, &current) {
+    if moved()? {
         release(st, &t.id, head, &action);
         return Ok(());
     }
@@ -2582,7 +2597,8 @@ fn web_reviewer_accounts(st: &AppState, project: &crate::store::Project, author:
 /// Codex, or Claude on the web when Codex can't review it or is nearly out of usage. Cloud reviews need cloud first on, a cloud author (its commit is already on GitHub) or
 /// local work Council can push, and Codex accounts that independence rules allow: never the author's account when
 /// another exists (always for critical work), and not at all when policy requires another provider.
-pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Project, author: &Thread, count: usize, used: &[String]) -> std::result::Result<Vec<Account>, String> {
+/// One in `used` that gave no verdict may try again when no other can. One in `passed` never does.
+pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Project, author: &Thread, count: usize, used: &[String], passed: &[String]) -> std::result::Result<Vec<Account>, String> {
     if !st.settings().cloud_first {
         return Err("cloud first is off".into());
     }
@@ -2633,7 +2649,7 @@ pub(crate) fn cloud_reviewer_accounts(st: &AppState, project: &crate::store::Pro
         }
     }
     pick_reviewers(&codex, &[], preferred, "", &author_account, false, critical, count, used)
-        .or_else(|_| pick_reviewers(&codex, &limited, preferred, "", &author_account, false, critical, count, &[]))
+        .or_else(|_| pick_reviewers(&codex, &limited, preferred, "", &author_account, false, critical, count, passed))
         .map_err(|e| format!("{e:#}"))
 }
 

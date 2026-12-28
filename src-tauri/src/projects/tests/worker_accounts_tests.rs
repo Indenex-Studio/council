@@ -25,7 +25,7 @@ async fn councils_cloud_reviews_keep_to_the_projects_accounts() {
     let (d, st, t, _head) = pushed().await;
     let (claude, codex) = (account(&st, BackendKind::Claude), account(&st, BackendKind::Codex));
     let other = second(&d, &st, BackendKind::Codex, "other-codex");
-    let cloud = |p: &Project, used: &[String]| autopilot::cloud_reviewer_accounts(&st, p, &t, 1, used).map(|a| a[0].id.clone());
+    let cloud = |p: &Project, used: &[String]| autopilot::cloud_reviewer_accounts(&st, p, &t, 1, used, &[]).map(|a| a[0].id.clone());
     assert_eq!(cloud(&allow(&st, &t.project_id, &[]), &[]), Ok(other.id.clone()), "as before: Codex, not the author's account");
     let only = allow(&st, &t.project_id, &[&claude]);
     assert_eq!(cloud(&only, &[]), Ok(claude.id.clone()), "although Codex has all its usage");
@@ -104,4 +104,154 @@ async fn a_queued_cloud_review_is_held_and_told_once() {
     assert_eq!(worker_accounts::hold(&st, &st.store.thread(&r.id).unwrap()).unwrap(), None);
     coordinator::start_queued(&st, &st.sink()).await;
     assert_ne!(st.store.thread(&r.id).unwrap().status, "queued");
+}
+
+fn reviewers(st: &AppState, t: &Thread) -> Vec<Thread> {
+    let mut all = cloud_autopilot_tests::reviewers(st, t);
+    all.sort_by_key(|r| r.number);
+    all
+}
+
+/// The pushed work is critical, and these accounts have a model that is confirmed for its reviews.
+fn critical(st: &AppState, t: &Thread, reviewers: &[&Account]) {
+    st.store.conn().execute("INSERT OR REPLACE INTO orchestration_tasks(id,body) VALUES(?1,?2)", rusqlite::params![t.id, json!({"risk":"critical"}).to_string()]).unwrap();
+    for a in reviewers {
+        let model = json!({"model":"fixture","hidden":false,"inputModalities":["text","image"],"supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}]});
+        crate::orchestration::events::catalog(&st.store, &a.id, &json!({"data":[model],"nextCursor":null})).unwrap();
+        crate::orchestration::subscription::set(&st.store, &json!({"action":"confirm","account_id":a.id,"provider":"codex","model":"fixture",
+            "transport":"cloud","subscription_only":true,"current_generation":true,"capabilities":["review","leadership"],"evidence_ref":"fixture","expires_at_ms":crate::store::now_ms() + 600_000})).unwrap();
+    }
+    crate::orchestration::ipc::set_state(st, json!({"scope":"project","project_id":t.project_id,"provider":"codex","policy":{"model":"fixture"}})).unwrap();
+}
+
+/// Critical work needs two accounts. When one reviewer passed it and the other ended without a
+/// verdict, the retry used to go to the one that had passed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_critical_retry_never_goes_to_the_account_that_passed() {
+    let (d, st, t, head) = pushed().await;
+    let author = account(&st, BackendKind::Codex);
+    let (b, c) = (second(&d, &st, BackendKind::Codex, "codex-b"), second(&d, &st, BackendKind::Codex, "codex-c"));
+    allow(&st, &t.project_id, &[&author, &b, &c]);
+    critical(&st, &t, &[&b, &c]);
+    cloud_autopilot_tests::enable_handoffs(&st, &t);
+    let idle = || {
+        let m = crate::store::CloudMonitor { state: "completed".into(), since: 1, last_event: Some(1), ..Default::default() };
+        st.store.conn().execute("UPDATE threads SET status='idle',cloud_monitor=?2 WHERE id=?1", rusqlite::params![t.id, serde_json::to_string(&m).unwrap()]).unwrap();
+    };
+    idle();
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let first = reviewers(&st, &t);
+    assert_eq!(first.len(), 2, "{:?}", autopilot::history(&st, &t.id));
+    for r in &first {
+        stop_and_wait(&st, &r.id).await;
+    }
+    let passed = first[0].account_id.clone().unwrap();
+    let verdict = json!({"expected_sha":head,"commit":head,"passed":true,"by_thread":first[0].id,"by_account":passed});
+    st.store.add_item(&t.id, "review", "Reviewer", "Fine", Some(&verdict), Some("passed"), None).unwrap();
+    for r in &first {
+        st.store.set_thread_status(&r.id, "done", None).unwrap();
+    }
+    // The one that ended isn't allowed any more: nobody is left, so it waits and says why.
+    let one = st.store.account(&passed).unwrap();
+    allow(&st, &t.project_id, &[&author, &one]);
+    idle();
+    for _ in 0..2 {
+        autopilot::advance(&st, &st.sink(), &t.id).await;
+    }
+    assert_eq!(reviewers(&st, &t).len(), 2, "no second review by the account that passed");
+    let why: Vec<_> = autopilot::history(&st, &t.id).unwrap().into_iter().filter(|c| c.action == "escalate").filter_map(|c| c.detail).collect();
+    assert!(why.len() == 1 && why[0].contains(&format!("{}: already had a review of this commit", one.name)), "{why:?}");
+    // Allowed again, that one may try once more.
+    allow(&st, &t.project_id, &[&author, &b, &c]);
+    autopilot::advance(&st, &st.sink(), &t.id).await;
+    let now = reviewers(&st, &t);
+    assert_eq!(now.len(), 3, "{:?}", autopilot::history(&st, &t.id));
+    assert_eq!(now[2].account_id, first[1].account_id);
+    stop_and_wait(&st, &now[2].id).await;
+}
+
+/// A review by the coordinator counts too: Council's second one goes to someone else.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_that_passed_is_out_for_council_and_the_cloud() {
+    let (d, st, t, _head) = pushed().await;
+    let (b, c) = (second(&d, &st, BackendKind::Codex, "codex-b"), second(&d, &st, BackendKind::Codex, "codex-c"));
+    critical(&st, &t, &[&b, &c]);
+    let p = allow(&st, &t.project_id, &[]);
+    let both = [b.id.clone(), c.id.clone()];
+    let pick = |passed: &[String]| autopilot::cloud_reviewer_accounts(&st, &p, &t, 1, &both, passed).map(|a| a[0].id.clone());
+    assert_eq!(pick(&both[..1]), Ok(c.id.clone()));
+    assert_eq!(pick(&both[1..]), Ok(b.id.clone()));
+    assert!(pick(&both).unwrap_err().contains("critical work needs two accounts"));
+}
+
+/// Its account is left out while the launch downloads the repository: nothing is sent, and the
+/// review waits in the queue instead of failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_review_left_out_during_its_launch_waits_in_the_queue() {
+    let (d, st, t, head) = pushed().await;
+    web(&d, &st, &head);
+    let (claude, codex) = (account(&st, BackendKind::Claude), account(&st, BackendKind::Codex));
+    allow(&st, &t.project_id, &[&claude]);
+    fs::write(d.path().join("pause"), "repo clone").unwrap();
+    let launch = {
+        let (st, t) = (st.clone(), t.clone());
+        tokio::spawn(async move { spawn(&st, &t, review(&t, json!({}))).await })
+    };
+    cloud_autopilot_tests::eventually("the download", || d.path().join("waiting").exists()).await;
+    allow(&st, &t.project_id, &[&codex]);
+    fs::write(d.path().join("release"), "").unwrap();
+    let (r, row) = launch.await.unwrap().unwrap();
+    assert!(r.backend == "claude" && r.cloud, "{row}");
+    let held = |r: &Thread| {
+        assert_eq!((r.status.as_str(), r.generation, &r.session_id, &r.error), ("queued", 0, &None, &None));
+        assert_eq!(overflow_tests::launches(&d), 0);
+        let why = queue::waiting_for(&st, r).unwrap()["reason"].as_str().unwrap().to_string();
+        assert!(why.contains(&claude.name) && why.contains("no longer among this project's worker accounts"), "{why}");
+    };
+    held(&r);
+    assert!(st.cloud_waits.lock().unwrap().is_empty(), "no failed try");
+    let said = format!("Queued: {} is no longer among this project's worker accounts, so this review doesn't start on it. Nothing was sent.", claude.name);
+    assert!(st.store.items(&r.id, None).unwrap().iter().any(|i| i.text == said));
+    // It stays there on later passes, and starts once, when its account is allowed again.
+    coordinator::start_queued(&st, &st.sink()).await;
+    held(&st.store.thread(&r.id).unwrap());
+    allow(&st, &t.project_id, &[&claude]);
+    for _ in 0..2 {
+        coordinator::start_queued(&st, &st.sink()).await;
+    }
+    cloud_autopilot_tests::eventually("the launch", || st.store.thread(&r.id).unwrap().status == "cloud_pending").await;
+    assert_eq!(overflow_tests::launches(&d), 1);
+}
+
+/// The same for Codex, right after the queue claimed it and right before the task is requested.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_review_left_out_after_its_claim_waits_in_the_queue() {
+    let (d, st, t, _head) = pushed().await;
+    let (claude, codex) = (account(&st, BackendKind::Claude), account(&st, BackendKind::Codex));
+    let launching = st.cloud_start.clone().try_lock_owned().unwrap();
+    let (r, row) = spawn(&st, &t, review(&t, json!({}))).await.unwrap();
+    assert!(r.status == "queued" && r.account_id.as_ref() == Some(&codex.id), "{row}");
+    for late in [false, true] {
+        allow(&st, &t.project_id, &[&claude, &codex]);
+        // As a queue pass reads it.
+        let r = crate::store::Store::thread_in(&st.store.conn(), &r.id).unwrap();
+        assert!(crate::optimization::admission::claim(&st, &r).unwrap(), "late={late}");
+        let claimed = claim_cloud_launch(&st, &r).unwrap().unwrap();
+        allow(&st, &t.project_id, &[&claude]);
+        if late {
+            let e = start_codex_cloud(st.clone(), st.sink(), &claimed.thread, Some("Review it".into()), worker::CloudStart::Create).await.unwrap_err();
+            assert!(crate::orchestration::dispatch::held(&e), "{e:#}");
+            assert!(cloud_capacity::try_later(&st, &st.sink(), &claimed.thread, &e).await);
+        } else {
+            run_cloud_launch(&st, &st.sink(), claimed).await.unwrap();
+        }
+        let now = st.store.thread(&r.id).unwrap();
+        assert_eq!((now.status.as_str(), now.generation, now.session_id, now.error), ("queued", 0, None, None), "late={late}");
+        assert_eq!(overflow_tests::launches(&d), 0);
+    }
+    drop(launching);
+    allow(&st, &t.project_id, &[&claude, &codex]);
+    coordinator::start_queued(&st, &st.sink()).await;
+    assert_ne!(st.store.thread(&r.id).unwrap().status, "queued", "it starts again by itself");
+    stop_and_wait(&st, &r.id).await;
 }

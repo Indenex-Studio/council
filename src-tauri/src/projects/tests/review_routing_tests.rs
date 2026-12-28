@@ -326,7 +326,7 @@ async fn autopilots_reviews_move_to_claude_when_codex_is_nearly_out() {
     let (_d, st, t, _head) = pushed().await;
     let project = st.store.project(&t.project_id).unwrap();
     let (claude, codex) = (account(&st, BackendKind::Claude), account(&st, BackendKind::Codex));
-    let cloud = || autopilot::cloud_reviewer_accounts(&st, &project, &t, 1, &[]);
+    let cloud = || autopilot::cloud_reviewer_accounts(&st, &project, &t, 1, &[], &[]);
     assert_eq!(cloud().unwrap()[0].id, codex.id);
     weekly_left(&st, &codex, 1.);
     assert_eq!(cloud().unwrap()[0].id, claude.id);
@@ -437,14 +437,14 @@ async fn an_expired_reading_is_unknown_and_the_review_goes_to_the_other_claude_a
     assert!(!crate::chats::nearly_out(&st, &author.id) && !crate::chats::exhausted(&st, &author.id));
 
     let own = st.store.insert_thread(&t.project_id, "Web", "task", "claude", &author.id, None, "edit_in_worktree", "user", "worker", true).unwrap();
-    let picked = autopilot::cloud_reviewer_accounts(&st, &project, &own, 1, &[]).unwrap();
+    let picked = autopilot::cloud_reviewer_accounts(&st, &project, &own, 1, &[], &[]).unwrap();
     assert_eq!(picked[0].id, other.id);
     let mut options = json!({"task":{"review_of":own.id,"task_kind":"review"}});
     assert_eq!(crate::orchestration::delegate_or_default(&st, &project, &review(&own, json!({})), &mut options).unwrap().id, other.id);
     // Only the author's account has room: it reviews once Codex has nothing left.
     weekly_left(&st, &other, 0.);
     weekly_left(&st, &codex, 0.);
-    assert_eq!(autopilot::cloud_reviewer_accounts(&st, &project, &own, 1, &[]).unwrap()[0].id, author.id);
+    assert_eq!(autopilot::cloud_reviewer_accounts(&st, &project, &own, 1, &[], &[]).unwrap()[0].id, author.id);
 }
 
 /// A download from GitHub that takes too long is tried once more before the launch fails: no

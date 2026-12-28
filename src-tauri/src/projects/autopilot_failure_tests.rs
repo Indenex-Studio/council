@@ -747,6 +747,21 @@ async fn a_worker_that_is_about_to_go_on_gets_no_second_message() {
     }
 }
 
+/// The message is saved between two looks of the same pass, which then sees neither a lost
+/// connection nor a message under way. It counted the drop as a crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_that_a_message_overtakes_counts_no_crash() {
+    let mut r = rig(6, 1);
+    let sink = r.st().sink();
+    let a = cut_off_worker(&mut r, "Parser").await;
+    net::seen(r.st(), &sink, false).await;
+    let seen = r.st().store.thread(&a).unwrap();
+    r.st().store.add_item(&a, "user", "Council", net::GO_ON, None, Some("sending"), None).unwrap();
+    autopilot::advance_worker(r.st(), &sink, &seen).await.unwrap();
+    let actions = r.actions(&a);
+    assert!(!actions.iter().any(|x| x.starts_with("crash:") || x.starts_with("resume:")), "{actions:?}");
+}
+
 /// The planner refuses the ones too many. That is a wait, not a failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn more_workers_than_places_go_on_one_after_another() {

@@ -197,6 +197,10 @@ async fn register_prepared(st: &AppState, sink: &Sink, id: &str, account: &str, 
             bail!("The cloud profile changed during restore");
         }
     } else {
+        // The project may have left its account out while this launch was prepared.
+        if let Some(reason) = super::worker_accounts::hold(st, &candidate)? {
+            return Err(crate::orchestration::dispatch::Held(reason).into());
+        }
         let planned = crate::orchestration::dispatch::snapshot(st, &candidate)?;
         if let Some(plan) = &planned {
             crate::orchestration::dispatch::check(plan, &candidate)?;

@@ -144,15 +144,29 @@ pub(super) fn stop_waiting(st: &AppState) -> bool {
 }
 
 /// A launch failed with `e`. True when the provider was never asked for anything and the cause can
-/// pass: the worker is back in the cloud queue and starts again after a wait.
+/// pass: the worker is back in the cloud queue and starts again after a wait. A review whose account
+/// the project left out during the launch goes back too, and uses up no try: the queue holds it and
+/// says why (see `worker_accounts`).
 pub(super) async fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &anyhow::Error) -> bool {
+    let left_out = super::worker_accounts::barred(&format!("{e:#}"));
     // A lock file that a killed git left in the launcher checkout goes away too (`prepare_launcher`).
-    if !super::autopilot::may_pass(e) && !format!("{e:#}").contains(".lock': File exists") {
+    if !left_out && !super::autopilot::may_pass(e) && !format!("{e:#}").contains(".lock': File exists") {
         return false;
     }
     // The thread and its queue entry change together: a queue pass that saw only one of the two
     // would take the launch for a lost one, and the worker would wait for good.
     let queue = st.queue_lock.lock().await;
+    if left_out {
+        if !st.store.requeue_unsent_cloud(t).unwrap_or(false) {
+            return false;
+        }
+        back_in_queue(st, sink, t);
+        drop(queue);
+        // Without the launcher's own words around it. None when it was allowed again since.
+        let why = st.store.thread(&t.id).and_then(|t| super::worker_accounts::hold(st, &t)).ok().flatten();
+        super::note(st, sink, &t.id, &format!("Queued: {}. Nothing was sent.", why.as_deref().unwrap_or("its account was left out during the launch")));
+        return true;
+    }
     let tries = st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).get(&t.id).map_or(0, |(n, _)| *n) + 1;
     // While the connection is known to be away, a try says nothing about the launch.
     let tries = if super::net::link(st).away(now_ms()) { tries.min(UNSENT_TRIES) } else { tries };
@@ -162,18 +176,26 @@ pub(super) async fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &a
     }
     let wait = backoff(tries);
     st.cloud_waits.lock().unwrap_or_else(|p| p.into_inner()).insert(t.id.clone(), (tries, now_ms() + wait));
-    // Its queue entry follows it. A worker launched directly gets its first one here.
-    if let Err(e) = crate::optimization::admission::never_launched(st, t) {
-        eprintln!("council: could not return cloud launch {} to the queue: {e:#}", t.number);
-    }
-    if !super::queue::stage(st, sink, t).unwrap_or(false) {
+    if !back_in_queue(st, sink, t) {
         return true;
     }
     drop(queue);
     super::note(st, sink, &t.id, &format!("This cloud launch failed before anything was sent ({e:#}). It tries again in {} min.", (wait + 59_999) / 60_000));
+    super::queue::recheck_after(st.clone(), sink.clone(), wait as u64 + 50);
+    true
+}
+
+/// The queue entry of a launch that is queued again follows it, under the caller's queue lock. A
+/// worker launched directly gets its first one here. False when it can't be enrolled.
+fn back_in_queue(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> bool {
+    if let Err(e) = crate::optimization::admission::never_launched(st, t) {
+        eprintln!("council: could not return cloud launch {} to the queue: {e:#}", t.number);
+    }
+    if !super::queue::stage(st, sink, t).unwrap_or(false) {
+        return false;
+    }
     super::worker::emit(sink, &t.id, "status", serde_json::json!({"status":"queued","generation":t.generation,"project_id":t.project_id}));
     super::status_changed(st, &t.id, "starting", "queued");
-    super::queue::recheck_after(st.clone(), sink.clone(), wait as u64 + 50);
     true
 }
 
