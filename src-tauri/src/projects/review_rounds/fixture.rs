@@ -15,6 +15,12 @@ pub async fn round(st: &AppState, reviewer: &str, target: &str, head: &str) -> O
     resolve(st, &t, &mut round.spec).await.inspect_err(|e| eprintln!("no report for {head}: {e:#}")).ok()?;
     let notes = decisions::collect(&st.store, &t, &st.settings().user_name, round.spec.cloud, Some(&round.spec.notes)).unwrap();
     round.spec.add_notes(notes);
+    // It answers for what it found on this commit before.
+    for k in store::own_open(&st.store, &r.id, target, head).unwrap().iter().filter(|k| k.finding.blocking()) {
+        if round.spec.check(&format!("R{}", k.n)).is_none() {
+            round.spec.checks.push(earlier(k, r.cloud));
+        }
+    }
     // What a reviewer on this computer ran through `verify`.
     if !r.cloud {
         for x in runs(&round.spec) {

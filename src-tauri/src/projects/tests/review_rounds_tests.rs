@@ -535,7 +535,10 @@ async fn a_confirmed_blocker_holds_the_commit_whoever_passes_it() {
             let held = || crate::projects::review_rounds::held(&v.st.store, &v.t.id, &v.head).unwrap();
             assert!(held().unwrap().contains("R1"), "{route}, {first}");
             // The one that found it has to say what became of it.
-            let e = fixture::record(&v.st, &g, &args(true)).await.unwrap_err().to_string();
+            let mut silent = args(true);
+            silent["report"] = fixture::report(&fixture::round(&v.st, &other.id, &v.t.id, &v.head).await.unwrap().spec, "PASS", "");
+            silent["report"]["checks"].as_array_mut().unwrap().retain(|e| e["id"] != "R1");
+            let e = crate::mcp::tools::call(&v.st, &g, "record_review", &silent).await.unwrap_err().to_string();
             assert!(e.contains("Not covered: R1"), "{route}: {e}");
             assert!(held().is_some());
             fixture::record(&v.st, &g, &args(true)).await.unwrap();
