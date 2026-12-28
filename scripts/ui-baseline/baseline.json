@@ -1,0 +1,2632 @@
+{
+ "commit": "7b9952db6813f08867c317f63e631dd0f91abf1e",
+ "tree": "72b08e67f0b7f4890d4a9cf993540f5131819a33",
+ "dirty": false,
+ "chromium": "159.0.8154.112",
+ "node": "v22.24.0",
+ "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+ "cores": 4,
+ "production": "afa015e47d5ddbfa2a7ae506106873cc41c8487a",
+ "scenarios": {
+  "every view on the desktop": {
+   "checks": {
+    "index: shows its content": {
+     "ok": true
+    },
+    "ask: shows its content": {
+     "ok": true
+    },
+    "all artifacts: shows its content": {
+     "ok": true
+    },
+    "check setup: shows its content": {
+     "ok": true
+    },
+    "settings: shows its content": {
+     "ok": true
+    },
+    "new project: shows its content": {
+     "ok": true
+    },
+    "project chat: shows its content": {
+     "ok": true
+    },
+    "new thread: shows its content": {
+     "ok": true
+    },
+    "board: shows its content": {
+     "ok": true
+    },
+    "orchestration: shows its content": {
+     "ok": true
+    },
+    "parking lot: shows its content": {
+     "ok": true
+    },
+    "knowledge: shows its content": {
+     "ok": true
+    },
+    "visuals: shows its content": {
+     "ok": true
+    },
+    "files: shows its content": {
+     "ok": true
+    },
+    "project artifacts: shows its content": {
+     "ok": true
+    },
+    "project settings: shows its content": {
+     "ok": true
+    },
+    "group chat: shows its content": {
+     "ok": true
+    },
+    "worker: shows its content": {
+     "ok": true
+    },
+    "worker changes: shows its content": {
+     "ok": true
+    },
+    "project chat again: shows its content": {
+     "ok": true
+    },
+    "visiting every view: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "visiting every view: reaches nothing outside Council": {
+     "ok": true
+    },
+    "visiting every view: never mixes two projects": {
+     "ok": true
+    },
+    "visiting every view: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "visiting every view: no errors": {
+     "ok": true
+    },
+    "every bundled font is allowed by the content policy": {
+     "ok": false,
+     "detail": 1,
+     "at": {
+      "blocked fonts": 1
+     }
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "start": {
+     "account_limits": 1,
+     "accounts_list": 1,
+     "artifacts_list": 1,
+     "backup_status": 1,
+     "chats_recent": 1,
+     "decisions_open": 1,
+     "parked_list": 6,
+     "projects_list": 1,
+     "selftest_mode": 1,
+     "settings_get": 1,
+     "setup_status": 1,
+     "update_status": 1,
+     "workers_list": 1
+    },
+    "index": {
+     "index_list": 1
+    },
+    "ask": {},
+    "all artifacts": {
+     "artifacts_list": 1
+    },
+    "check setup": {},
+    "settings": {},
+    "new project": {},
+    "project chat": {
+     "project_chat": 1,
+     "project_group_chats": 1
+    },
+    "new thread": {
+     "orchestration_get": 1,
+     "orchestration_preview": 1
+    },
+    "board": {
+     "board_get": 2
+    },
+    "orchestration": {
+     "orchestration_dashboard": 1
+    },
+    "parking lot": {
+     "parked_list": 1
+    },
+    "knowledge": {
+     "knowledge_overview": 1
+    },
+    "visuals": {
+     "visuals_list": 1
+    },
+    "files": {
+     "files_list": 1
+    },
+    "project artifacts": {
+     "artifacts_list": 1
+    },
+    "project settings": {
+     "project_get": 1
+    },
+    "group chat": {
+     "chat_get": 1
+    },
+    "worker": {
+     "thread_get": 2
+    },
+    "worker changes": {
+     "thread_changes": 2
+    },
+    "project chat again": {
+     "project_chat": 1
+    }
+   }
+  },
+  "every view on a phone": {
+   "checks": {
+    "index: shows its content": {
+     "ok": true
+    },
+    "ask: shows its content": {
+     "ok": true
+    },
+    "all artifacts: shows its content": {
+     "ok": true
+    },
+    "check setup: shows its content": {
+     "ok": true
+    },
+    "settings: shows its content": {
+     "ok": true
+    },
+    "new project: shows its content": {
+     "ok": true
+    },
+    "project chat: shows its content": {
+     "ok": true
+    },
+    "new thread: shows its content": {
+     "ok": true
+    },
+    "board: shows its content": {
+     "ok": true
+    },
+    "orchestration: shows its content": {
+     "ok": true
+    },
+    "parking lot: shows its content": {
+     "ok": true
+    },
+    "knowledge: shows its content": {
+     "ok": true
+    },
+    "visuals: shows its content": {
+     "ok": true
+    },
+    "files: shows its content": {
+     "ok": true
+    },
+    "project artifacts: shows its content": {
+     "ok": true
+    },
+    "project settings: shows its content": {
+     "ok": true
+    },
+    "group chat: shows its content": {
+     "ok": true
+    },
+    "worker: shows its content": {
+     "ok": true
+    },
+    "worker changes: shows its content": {
+     "ok": true
+    },
+    "project chat again: shows its content": {
+     "ok": true
+    },
+    "visiting every view: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "visiting every view: reaches nothing outside Council": {
+     "ok": true
+    },
+    "visiting every view: never mixes two projects": {
+     "ok": true
+    },
+    "visiting every view: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "visiting every view: no errors": {
+     "ok": true
+    },
+    "every bundled font is allowed by the content policy": {
+     "ok": false,
+     "detail": 1,
+     "at": {
+      "blocked fonts": 1
+     }
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "start": {
+     "account_limits": 1,
+     "accounts_list": 1,
+     "artifacts_list": 1,
+     "backup_status": 1,
+     "chats_recent": 1,
+     "decisions_open": 1,
+     "parked_list": 6,
+     "projects_list": 1,
+     "settings_get": 1,
+     "setup_status": 1,
+     "update_status": 1,
+     "workers_list": 1
+    },
+    "index": {
+     "index_list": 1
+    },
+    "ask": {},
+    "all artifacts": {
+     "artifacts_list": 1
+    },
+    "check setup": {},
+    "settings": {},
+    "new project": {},
+    "project chat": {
+     "project_chat": 1,
+     "project_group_chats": 1
+    },
+    "new thread": {},
+    "board": {
+     "board_get": 2
+    },
+    "orchestration": {},
+    "parking lot": {
+     "parked_list": 1
+    },
+    "knowledge": {
+     "knowledge_overview": 1
+    },
+    "visuals": {
+     "visuals_list": 1
+    },
+    "files": {
+     "files_list": 1
+    },
+    "project artifacts": {
+     "artifacts_list": 1
+    },
+    "project settings": {
+     "project_get": 1
+    },
+    "group chat": {
+     "chat_get": 1
+    },
+    "worker": {
+     "thread_get": 2
+    },
+    "worker changes": {
+     "thread_changes": 2
+    },
+    "project chat again": {
+     "project_chat": 1
+    }
+   }
+  },
+  "left alone": {
+   "checks": {
+    "project chat reads nothing while left alone, after leaving views that refresh": {
+     "ok": true
+    },
+    "worker reads nothing while left alone, after leaving views that refresh": {
+     "ok": true
+    },
+    "check setup reads nothing while left alone, after leaving views that refresh": {
+     "ok": true
+    },
+    "ask reads nothing while left alone, after leaving views that refresh": {
+     "ok": true
+    },
+    "leaving the app alone: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "leaving the app alone: reaches nothing outside Council": {
+     "ok": true
+    },
+    "leaving the app alone: never mixes two projects": {
+     "ok": true
+    },
+    "leaving the app alone: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "leaving the app alone: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "Orchestration": {
+     "orchestration_dashboard": 1
+    },
+    "Board": {
+     "board_get": 2
+    },
+    "project chat left alone for 10 min": {},
+    "worker left alone for 10 min": {},
+    "check setup left alone for 10 min": {},
+    "ask left alone for 10 min": {}
+   }
+  },
+  "hidden window": {
+   "checks": {
+    "Orchestration stops reading while the window is hidden": {
+     "ok": true
+    },
+    "Board stops reading while the window is hidden": {
+     "ok": false,
+     "detail": {
+      "board_get": 5
+     },
+     "at": {
+      "board_get": 5
+     }
+    },
+    "leaving the app alone: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "leaving the app alone: reaches nothing outside Council": {
+     "ok": true
+    },
+    "leaving the app alone: never mixes two projects": {
+     "ok": true
+    },
+    "leaving the app alone: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "leaving the app alone: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "Orchestration open for 1 min": {
+     "orchestration_dashboard": 12
+    },
+    "Orchestration open for 1 min in a hidden window": {},
+    "Board open for 10 min": {
+     "board_get": 5
+    },
+    "Board open for 10 min in a hidden window": {
+     "board_get": 5
+    }
+   }
+  },
+  "switch projects midstream": {
+   "checks": {
+    "a reader can scroll up while a reply streams": {
+     "ok": true
+    },
+    "the draft is back before its history answers": {
+     "ok": true
+    },
+    "the last project clicked is the one shown": {
+     "ok": true
+    },
+    "the reader's place is kept across switches": {
+     "ok": true
+    },
+    "the streaming reply is whole after switching": {
+     "ok": true
+    },
+    "another project has its own draft": {
+     "ok": true
+    },
+    "a reply finishing elsewhere stays elsewhere": {
+     "ok": true
+    },
+    "a reply that finished elsewhere shows once, without its stream": {
+     "ok": true
+    },
+    "the first draft survives the round trip": {
+     "ok": true
+    },
+    "the second draft survives the round trip": {
+     "ok": true
+    },
+    "switching projects: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "switching projects: reaches nothing outside Council": {
+     "ok": true
+    },
+    "switching projects: never mixes two projects": {
+     "ok": true
+    },
+    "switching projects: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "switching projects: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "five switches before any answer": {
+     "project_chat": 5,
+     "project_group_chats": 2
+    }
+   }
+  },
+  "switch projects midstream on a phone": {
+   "checks": {
+    "a reader can scroll up while a reply streams": {
+     "ok": true
+    },
+    "the draft is back before its history answers": {
+     "ok": true
+    },
+    "the last project clicked is the one shown": {
+     "ok": true
+    },
+    "the reader's place is kept across switches": {
+     "ok": true
+    },
+    "the streaming reply is whole after switching": {
+     "ok": true
+    },
+    "another project has its own draft": {
+     "ok": true
+    },
+    "a reply finishing elsewhere stays elsewhere": {
+     "ok": true
+    },
+    "a reply that finished elsewhere shows once, without its stream": {
+     "ok": true
+    },
+    "the first draft survives the round trip": {
+     "ok": true
+    },
+    "the second draft survives the round trip": {
+     "ok": true
+    },
+    "switching projects: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "switching projects: reaches nothing outside Council": {
+     "ok": true
+    },
+    "switching projects: never mixes two projects": {
+     "ok": true
+    },
+    "switching projects: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "switching projects: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "five switches before any answer": {
+     "project_chat": 5,
+     "project_group_chats": 2
+    }
+   }
+  },
+  "switch workers midstream": {
+   "checks": {
+    "a worker's draft survives switching projects": {
+     "ok": true
+    },
+    "a worker's reading place is kept": {
+     "ok": true
+    },
+    "a worker's late answer never replaces the open worker": {
+     "ok": true
+    },
+    "a worker's stream started offscreen is there on return": {
+     "ok": true
+    },
+    "the open worker's new message shows once": {
+     "ok": true
+    },
+    "the open worker's new state shows": {
+     "ok": true
+    },
+    "both workers' new states show in every list": {
+     "ok": true
+    },
+    "a message that arrived elsewhere is there when its worker is opened": {
+     "ok": true
+    },
+    "switching workers: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "switching workers: reaches nothing outside Council": {
+     "ok": true
+    },
+    "switching workers: never mixes two projects": {
+     "ok": true
+    },
+    "switching workers: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "switching workers: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "reconnect": {
+   "checks": {
+    "a reply missed during a short gap appears once": {
+     "ok": true
+    },
+    "a worker that changed during a short gap shows its new state": {
+     "ok": false,
+     "detail": {
+      "1": "T1 Section 1 ‹p0› Working",
+      "2": "T2 Section 2 ‹p0› Working",
+      "4": "T4 Section 4 ‹p0› Queued"
+     }
+    },
+    "a short gap keeps the page": {
+     "ok": true
+    },
+    "a short gap keeps the draft": {
+     "ok": true
+    },
+    "a short gap keeps the reader's place": {
+     "ok": true
+    },
+    "a long gap comes back to the same project": {
+     "ok": false,
+     "detail": "Ask\n\nSend one prompt to Claude and ChatGPT at the same time and read the answers side by side. Each model sees only your"
+    },
+    "a long gap keeps the draft": {
+     "ok": false
+    },
+    "a removed device is told to pair and shows no project": {
+     "ok": true
+    },
+    "losing the connection: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "losing the connection: reaches nothing outside Council": {
+     "ok": true
+    },
+    "losing the connection: never mixes two projects": {
+     "ok": true
+    },
+    "losing the connection: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "losing the connection: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "after a short gap": {
+     "thread_get": 1
+    }
+   }
+  },
+  "reconnect on a phone": {
+   "checks": {
+    "a phone says it is offline": {
+     "ok": true
+    },
+    "a reply missed during a short gap appears once": {
+     "ok": true
+    },
+    "a worker that changed during a short gap shows its new state": {
+     "ok": false,
+     "detail": {
+      "1": "T1 Section 1 ‹p0› Working",
+      "2": "T2 Section 2 ‹p0› Working",
+      "4": "T4 Section 4 ‹p0› Queued"
+     }
+    },
+    "a short gap keeps the page": {
+     "ok": true
+    },
+    "a short gap keeps the draft": {
+     "ok": true
+    },
+    "a short gap keeps the reader's place": {
+     "ok": true
+    },
+    "a long gap comes back to the same project": {
+     "ok": false,
+     "detail": "Ask\n\nSend one prompt to Claude and ChatGPT at the same time and read the answers side by side. Each model sees only your"
+    },
+    "a long gap keeps the draft": {
+     "ok": false
+    },
+    "a removed device is told to pair and shows no project": {
+     "ok": true
+    },
+    "losing the connection: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "losing the connection: reaches nothing outside Council": {
+     "ok": true
+    },
+    "losing the connection: never mixes two projects": {
+     "ok": true
+    },
+    "losing the connection: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "losing the connection: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "after a short gap": {
+     "thread_get": 1
+    }
+   }
+  },
+  "300 workers": {
+   "checks": {
+    "the last of 300 workers can be reached": {
+     "ok": true
+    },
+    "scrolling the worker list reads nothing": {
+     "ok": true
+    },
+    "100 changes at once share their list reads": {
+     "ok": true
+    },
+    "100 changes at once all show": {
+     "ok": true
+    },
+    "a changed worker makes the list read again": {
+     "ok": true
+    },
+    "changes that come while the list is being read all show": {
+     "ok": true
+    },
+    "a single change shows": {
+     "ok": true
+    },
+    "the message box still works beside 300 workers": {
+     "ok": true
+    },
+    "a long queue: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "a long queue: reaches nothing outside Council": {
+     "ok": true
+    },
+    "a long queue: never mixes two projects": {
+     "ok": true
+    },
+    "a long queue: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "a long queue: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "open a project with 300 workers": {
+     "project_chat": 1,
+     "project_group_chats": 1,
+     "thread_get": 6
+    },
+    "100 workers change at once": {
+     "workers_list": 1
+    }
+   }
+  },
+  "300 workers on a phone": {
+   "checks": {
+    "100 changes at once share their list reads": {
+     "ok": true
+    },
+    "100 changes at once all show": {
+     "ok": true
+    },
+    "a changed worker makes the list read again": {
+     "ok": true
+    },
+    "changes that come while the list is being read all show": {
+     "ok": true
+    },
+    "a single change shows": {
+     "ok": true
+    },
+    "the message box still works beside 300 workers": {
+     "ok": true
+    },
+    "a long queue: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "a long queue: reaches nothing outside Council": {
+     "ok": true
+    },
+    "a long queue: never mixes two projects": {
+     "ok": true
+    },
+    "a long queue: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "a long queue: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "open a project with 300 workers": {
+     "project_chat": 1,
+     "project_group_chats": 1
+    },
+    "100 workers change at once": {
+     "workers_list": 1
+    }
+   }
+  },
+  "requests and reviews": {
+   "checks": {
+    "an open request offers Approve": {
+     "ok": true
+    },
+    "a remembered request offers nothing until it is checked again": {
+     "ok": true
+    },
+    "it offers Approve again once checked": {
+     "ok": true
+    },
+    "reading requests: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "reading requests: reaches nothing outside Council": {
+     "ok": true
+    },
+    "reading requests: never mixes two projects": {
+     "ok": true
+    },
+    "reading requests: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "reading requests: no errors": {
+     "ok": true
+    },
+    "Approve answers that one request, once": {
+     "ok": true
+    },
+    "a failed review names its result and commit": {
+     "ok": true
+    },
+    "a stale review names its result and commit": {
+     "ok": true
+    },
+    "a passed review names its result and commit": {
+     "ok": true
+    },
+    "reading reviews: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "reading reviews: reaches nothing outside Council": {
+     "ok": true
+    },
+    "reading reviews: never mixes two projects": {
+     "ok": true
+    },
+    "reading reviews: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "reading reviews: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "keyboard": {
+   "checks": {
+    "Tab reaches the message box": {
+     "ok": true
+    },
+    "Tab only stops on things that can be seen": {
+     "ok": false,
+     "detail": [
+      "button \"Copy the message\""
+     ],
+     "at": {
+      "button \"Copy the message\"": 13
+     }
+    },
+    "every Tab stop shows its focus": {
+     "ok": true
+    },
+    "every Tab stop has a name": {
+     "ok": true
+    },
+    "Control+k opens search with the cursor in it": {
+     "ok": true
+    },
+    "Escape closes search opened with Control+k": {
+     "ok": true
+    },
+    "Control+k and Escape return to the message box": {
+     "ok": false
+    },
+    "Meta+k opens search with the cursor in it": {
+     "ok": true
+    },
+    "Escape closes search opened with Meta+k": {
+     "ok": true
+    },
+    "Meta+k and Escape return to the message box": {
+     "ok": false
+    },
+    "Shift+Enter makes a new line": {
+     "ok": true
+    },
+    "using the keyboard: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "using the keyboard: reaches nothing outside Council": {
+     "ok": true
+    },
+    "using the keyboard: never mixes two projects": {
+     "ok": true
+    },
+    "using the keyboard: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "using the keyboard: no errors": {
+     "ok": true
+    },
+    "Enter sends the message once, to the seats shown": {
+     "ok": true
+    },
+    "a sent message clears the box and shows once": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "keyboard in a narrow window": {
+   "checks": {
+    "Tab reaches the message box": {
+     "ok": true
+    },
+    "Tab only stops on things that can be seen": {
+     "ok": false,
+     "detail": [
+      "button \"✦ Ask\"",
+      "button \"☰ Index\"",
+      "button \"Recent ▾\"",
+      "input \"Search the index\"",
+      "button \"New project\"",
+      "button \"A Atlas ‹p0› 4 ✓\"",
+      "button \"B Beacon ‹p1› 4\"",
+      "button \"G Generated shoreline atlas with every reef name r\"",
+      "button \"D Dune ‹p3› 4\"",
+      "button \"E Ember ‹p4› 300\"",
+      "button \"F Fjord ‹p5› 4\"",
+      "button \"◫ Project chat\"",
+      "button \"New thread\"",
+      "button \"T1 Section 1 ‹p0› Working\"",
+      "button \"T2 Section 2 ‹p0› Working\"",
+      "button \"T4 Section 4 ‹p0› Queued\"",
+      "button \"▸ Threads 1\"",
+      "button \"⁂ Group chats\"",
+      "button \"▦ Board\"",
+      "button \"⎇ Orchestration\"",
+      "button \"P Parking lot\"",
+      "button \"✦ Knowledge\"",
+      "button \"▧ Visuals\"",
+      "button \"▱ Files\"",
+      "button \"◫ Artifacts\"",
+      "button \"⚙ Settings\"",
+      "button \"Artifacts\"",
+      "button \"Check setup\"",
+      "button \"Settings\"",
+      "button \"C Test Claude\"",
+      "button \"G Test Codex\"",
+      "button \"Copy the message\""
+     ],
+     "at": {
+      "button \"✦ Ask\"": 1,
+      "button \"☰ Index\"": 1,
+      "button \"Recent ▾\"": 1,
+      "input \"Search the index\"": 1,
+      "button \"New project\"": 1,
+      "button \"A Atlas ‹p0› 4 ✓\"": 1,
+      "button \"B Beacon ‹p1› 4\"": 1,
+      "button \"G Generated shoreline atlas with every reef name r\"": 1,
+      "button \"D Dune ‹p3› 4\"": 1,
+      "button \"E Ember ‹p4› 300\"": 1,
+      "button \"F Fjord ‹p5› 4\"": 1,
+      "button \"◫ Project chat\"": 1,
+      "button \"New thread\"": 1,
+      "button \"T1 Section 1 ‹p0› Working\"": 1,
+      "button \"T2 Section 2 ‹p0› Working\"": 1,
+      "button \"T4 Section 4 ‹p0› Queued\"": 1,
+      "button \"▸ Threads 1\"": 1,
+      "button \"⁂ Group chats\"": 1,
+      "button \"▦ Board\"": 1,
+      "button \"⎇ Orchestration\"": 1,
+      "button \"P Parking lot\"": 1,
+      "button \"✦ Knowledge\"": 1,
+      "button \"▧ Visuals\"": 1,
+      "button \"▱ Files\"": 1,
+      "button \"◫ Artifacts\"": 1,
+      "button \"⚙ Settings\"": 1,
+      "button \"Artifacts\"": 1,
+      "button \"Check setup\"": 1,
+      "button \"Settings\"": 1,
+      "button \"C Test Claude\"": 1,
+      "button \"G Test Codex\"": 1,
+      "button \"Copy the message\"": 13
+     }
+    },
+    "every Tab stop shows its focus": {
+     "ok": true
+    },
+    "every Tab stop has a name": {
+     "ok": true
+    },
+    "Control+k opens search with the cursor in it": {
+     "ok": true
+    },
+    "Escape closes search opened with Control+k": {
+     "ok": true
+    },
+    "Control+k and Escape return to the message box": {
+     "ok": false
+    },
+    "Meta+k opens search with the cursor in it": {
+     "ok": true
+    },
+    "Escape closes search opened with Meta+k": {
+     "ok": true
+    },
+    "Meta+k and Escape return to the message box": {
+     "ok": false
+    },
+    "Shift+Enter makes a new line": {
+     "ok": true
+    },
+    "using the keyboard: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "using the keyboard: reaches nothing outside Council": {
+     "ok": true
+    },
+    "using the keyboard: never mixes two projects": {
+     "ok": true
+    },
+    "using the keyboard: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "using the keyboard: no errors": {
+     "ok": true
+    },
+    "Enter sends the message once, to the seats shown": {
+     "ok": true
+    },
+    "a sent message clears the box and shows once": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "layout, desktop 1400": {
+   "checks": {
+    "long titles: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long titles: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long titles: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "long titles: at least 120px of conversation is readable": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: at least 120px of conversation is readable": {
+     "ok": true
+    },
+    "long worker title: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long worker title: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long worker title: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "long worker title: at least 120px of conversation is readable": {
+     "ok": true
+    },
+    "unbroken worker title: the page never scrolls sideways": {
+     "ok": true
+    },
+    "unbroken worker title: the message box is wholly on screen": {
+     "ok": true
+    },
+    "unbroken worker title: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "unbroken worker title: at least 120px of conversation is readable": {
+     "ok": true
+    },
+    "requests and a question: the page never scrolls sideways": {
+     "ok": true
+    },
+    "requests and a question: the message box is wholly on screen": {
+     "ok": true
+    },
+    "requests and a question: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "requests and a question: at least 120px of conversation is readable": {
+     "ok": true
+    },
+    "looking at each size: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "looking at each size: reaches nothing outside Council": {
+     "ok": true
+    },
+    "looking at each size: never mixes two projects": {
+     "ok": true
+    },
+    "looking at each size: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "looking at each size: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "layout, desktop 951": {
+   "checks": {
+    "long titles: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long titles: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long titles: nothing in the middle is cut off at the side": {
+     "ok": false,
+     "detail": {
+      "button \"New thread\"": 40
+     },
+     "at": {
+      "button \"New thread\"": 40
+     }
+    },
+    "long titles: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 12,
+     "at": {
+      "pixels short": 108
+     }
+    },
+    "long titles, set-up tip dismissed: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: nothing in the middle is cut off at the side": {
+     "ok": false,
+     "detail": {
+      "button \"New thread\"": 40
+     },
+     "at": {
+      "button \"New thread\"": 40
+     }
+    },
+    "long titles, set-up tip dismissed: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 55,
+     "at": {
+      "pixels short": 65
+     }
+    },
+    "long worker title: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long worker title: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long worker title: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "long worker title: at least 120px of conversation is readable": {
+     "ok": true
+    },
+    "unbroken worker title: the page never scrolls sideways": {
+     "ok": true
+    },
+    "unbroken worker title: the message box is wholly on screen": {
+     "ok": true
+    },
+    "unbroken worker title: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "unbroken worker title: at least 120px of conversation is readable": {
+     "ok": true
+    },
+    "requests and a question: the page never scrolls sideways": {
+     "ok": true
+    },
+    "requests and a question: the message box is wholly on screen": {
+     "ok": true
+    },
+    "requests and a question: nothing in the middle is cut off at the side": {
+     "ok": false,
+     "detail": {
+      "button \"New thread\"": 40
+     },
+     "at": {
+      "button \"New thread\"": 40
+     }
+    },
+    "requests and a question: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 12,
+     "at": {
+      "pixels short": 108
+     }
+    },
+    "looking at each size: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "looking at each size: reaches nothing outside Council": {
+     "ok": true
+    },
+    "looking at each size: never mixes two projects": {
+     "ok": true
+    },
+    "looking at each size: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "looking at each size: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "layout, desktop 900": {
+   "checks": {
+    "long titles: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long titles: the message box is wholly on screen": {
+     "ok": false,
+     "detail": {
+      "left": 275,
+      "right": 395,
+      "below": -152,
+      "width": 230
+     },
+     "at": {
+      "pixels off below": 152
+     }
+    },
+    "long titles: nothing in the middle is cut off at the side": {
+     "ok": false,
+     "detail": {
+      "button \"New thread\"": 91
+     },
+     "at": {
+      "button \"New thread\"": 91
+     }
+    },
+    "long titles: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": -44,
+     "at": {
+      "pixels short": 164
+     }
+    },
+    "long titles, set-up tip dismissed: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: nothing in the middle is cut off at the side": {
+     "ok": false,
+     "detail": {
+      "button \"New thread\"": 91
+     },
+     "at": {
+      "button \"New thread\"": 91
+     }
+    },
+    "long titles, set-up tip dismissed: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 12,
+     "at": {
+      "pixels short": 108
+     }
+    },
+    "long worker title: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long worker title: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long worker title: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "long worker title: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 8,
+     "at": {
+      "pixels short": 112
+     }
+    },
+    "unbroken worker title: the page never scrolls sideways": {
+     "ok": true
+    },
+    "unbroken worker title: the message box is wholly on screen": {
+     "ok": true
+    },
+    "unbroken worker title: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "unbroken worker title: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 8,
+     "at": {
+      "pixels short": 112
+     }
+    },
+    "requests and a question: the page never scrolls sideways": {
+     "ok": true
+    },
+    "requests and a question: the message box is wholly on screen": {
+     "ok": false,
+     "detail": {
+      "left": 275,
+      "right": 395,
+      "below": -158,
+      "width": 230
+     },
+     "at": {
+      "pixels off below": 158
+     }
+    },
+    "requests and a question: nothing in the middle is cut off at the side": {
+     "ok": false,
+     "detail": {
+      "button \"New thread\"": 91
+     },
+     "at": {
+      "button \"New thread\"": 91
+     }
+    },
+    "requests and a question: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 12,
+     "at": {
+      "pixels short": 108
+     }
+    },
+    "looking at each size: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "looking at each size: reaches nothing outside Council": {
+     "ok": true
+    },
+    "looking at each size: never mixes two projects": {
+     "ok": true
+    },
+    "looking at each size: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "looking at each size: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "layout, desktop at 200% zoom": {
+   "checks": {
+    "long titles: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long titles: the message box is wholly on screen": {
+     "ok": false,
+     "detail": {
+      "left": 35,
+      "right": 35,
+      "below": -58,
+      "width": 630
+     },
+     "at": {
+      "pixels off below": 58
+     }
+    },
+    "long titles: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "long titles: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 12,
+     "at": {
+      "pixels short": 108
+     }
+    },
+    "long titles, set-up tip dismissed: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 12,
+     "at": {
+      "pixels short": 108
+     }
+    },
+    "long worker title: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long worker title: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long worker title: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "long worker title: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 57,
+     "at": {
+      "pixels short": 63
+     }
+    },
+    "unbroken worker title: the page never scrolls sideways": {
+     "ok": true
+    },
+    "unbroken worker title: the message box is wholly on screen": {
+     "ok": true
+    },
+    "unbroken worker title: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "unbroken worker title: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 57,
+     "at": {
+      "pixels short": 63
+     }
+    },
+    "requests and a question: the page never scrolls sideways": {
+     "ok": true
+    },
+    "requests and a question: the message box is wholly on screen": {
+     "ok": false,
+     "detail": {
+      "left": 35,
+      "right": 35,
+      "below": -91,
+      "width": 630
+     },
+     "at": {
+      "pixels off below": 91
+     }
+    },
+    "requests and a question: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "requests and a question: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 12,
+     "at": {
+      "pixels short": 108
+     }
+    },
+    "looking at each size: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "looking at each size: reaches nothing outside Council": {
+     "ok": true
+    },
+    "looking at each size: never mixes two projects": {
+     "ok": true
+    },
+    "looking at each size: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "looking at each size: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "layout, phone 390": {
+   "checks": {
+    "long titles: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long titles: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long titles: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "long titles: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 88,
+     "at": {
+      "pixels short": 32
+     }
+    },
+    "long titles, set-up tip dismissed: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: at least 120px of conversation is readable": {
+     "ok": true
+    },
+    "long worker title: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long worker title: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long worker title: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "long worker title: at least 120px of conversation is readable": {
+     "ok": true
+    },
+    "unbroken worker title: the page never scrolls sideways": {
+     "ok": true
+    },
+    "unbroken worker title: the message box is wholly on screen": {
+     "ok": true
+    },
+    "unbroken worker title: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "unbroken worker title: at least 120px of conversation is readable": {
+     "ok": true
+    },
+    "requests and a question: the page never scrolls sideways": {
+     "ok": true
+    },
+    "requests and a question: the message box is wholly on screen": {
+     "ok": true
+    },
+    "requests and a question: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "requests and a question: at least 120px of conversation is readable": {
+     "ok": true
+    },
+    "looking at each size: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "looking at each size: reaches nothing outside Council": {
+     "ok": true
+    },
+    "looking at each size: never mixes two projects": {
+     "ok": true
+    },
+    "looking at each size: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "looking at each size: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "layout, phone 320": {
+   "checks": {
+    "long titles: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long titles: the message box is wholly on screen": {
+     "ok": false,
+     "detail": {
+      "left": 35,
+      "right": 35,
+      "below": -95,
+      "width": 250
+     },
+     "at": {
+      "pixels off below": 95
+     }
+    },
+    "long titles: nothing in the middle is cut off at the side": {
+     "ok": false,
+     "detail": {
+      "button \"New thread\"": 71
+     },
+     "at": {
+      "button \"New thread\"": 71
+     }
+    },
+    "long titles: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 12,
+     "at": {
+      "pixels short": 108
+     }
+    },
+    "long titles, set-up tip dismissed: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long titles, set-up tip dismissed: nothing in the middle is cut off at the side": {
+     "ok": false,
+     "detail": {
+      "button \"New thread\"": 71
+     },
+     "at": {
+      "button \"New thread\"": 71
+     }
+    },
+    "long titles, set-up tip dismissed: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 12,
+     "at": {
+      "pixels short": 108
+     }
+    },
+    "long worker title: the page never scrolls sideways": {
+     "ok": true
+    },
+    "long worker title: the message box is wholly on screen": {
+     "ok": true
+    },
+    "long worker title: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "long worker title: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 30,
+     "at": {
+      "pixels short": 90
+     }
+    },
+    "unbroken worker title: the page never scrolls sideways": {
+     "ok": true
+    },
+    "unbroken worker title: the message box is wholly on screen": {
+     "ok": true
+    },
+    "unbroken worker title: nothing in the middle is cut off at the side": {
+     "ok": true
+    },
+    "unbroken worker title: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 30,
+     "at": {
+      "pixels short": 90
+     }
+    },
+    "requests and a question: the page never scrolls sideways": {
+     "ok": true
+    },
+    "requests and a question: the message box is wholly on screen": {
+     "ok": false,
+     "detail": {
+      "left": 35,
+      "right": 35,
+      "below": -101,
+      "width": 250
+     },
+     "at": {
+      "pixels off below": 101
+     }
+    },
+    "requests and a question: nothing in the middle is cut off at the side": {
+     "ok": false,
+     "detail": {
+      "button \"New thread\"": 71
+     },
+     "at": {
+      "button \"New thread\"": 71
+     }
+    },
+    "requests and a question: at least 120px of conversation is readable": {
+     "ok": false,
+     "detail": 12,
+     "at": {
+      "pixels short": 108
+     }
+    },
+    "looking at each size: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "looking at each size: reaches nothing outside Council": {
+     "ok": true
+    },
+    "looking at each size: never mixes two projects": {
+     "ok": true
+    },
+    "looking at each size: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "looking at each size: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "sending from several places": {
+   "checks": {
+    "a picture pasted into one project is saved once": {
+     "ok": true
+    },
+    "another project's pictures stay with it": {
+     "ok": true
+    },
+    "a picture pasted into another project is saved once": {
+     "ok": true
+    },
+    "a project's pictures stay out of its worker's message": {
+     "ok": true
+    },
+    "a picture pasted into a worker is saved once": {
+     "ok": true
+    },
+    "a message goes to its own project, with its own picture": {
+     "ok": true
+    },
+    "a send that ends late leaves the next project's message alone": {
+     "ok": true
+    },
+    "the first project's message still has its own picture": {
+     "ok": true
+    },
+    "a message without a picture takes none along": {
+     "ok": true
+    },
+    "a worker's message goes to that worker, with its own picture": {
+     "ok": true
+    },
+    "a sent message leaves nothing behind": {
+     "ok": true
+    },
+    "sending messages: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "sending messages: reaches nothing outside Council": {
+     "ok": true
+    },
+    "sending messages: never mixes two projects": {
+     "ok": true
+    },
+    "sending messages: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "sending messages: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "sending from several places on a phone": {
+   "checks": {
+    "a picture pasted into one project is saved once": {
+     "ok": true
+    },
+    "another project's pictures stay with it": {
+     "ok": true
+    },
+    "a picture pasted into another project is saved once": {
+     "ok": true
+    },
+    "a project's pictures stay out of its worker's message": {
+     "ok": true
+    },
+    "a picture pasted into a worker is saved once": {
+     "ok": true
+    },
+    "a message goes to its own project, with its own picture": {
+     "ok": true
+    },
+    "a send that ends late leaves the next project's message alone": {
+     "ok": true
+    },
+    "the first project's message still has its own picture": {
+     "ok": true
+    },
+    "a message without a picture takes none along": {
+     "ok": true
+    },
+    "a worker's message goes to that worker, with its own picture": {
+     "ok": true
+    },
+    "a sent message leaves nothing behind": {
+     "ok": true
+    },
+    "sending messages: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "sending messages: reaches nothing outside Council": {
+     "ok": true
+    },
+    "sending messages: never mixes two projects": {
+     "ok": true
+    },
+    "sending messages: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "sending messages: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "media on the desktop": {
+   "checks": {
+    "every shared item is listed, missing or not": {
+     "ok": true
+    },
+    "a missing image still has its description": {
+     "ok": true
+    },
+    "an image that is there loads, with its description": {
+     "ok": true
+    },
+    "video and models are not fetched until opened": {
+     "ok": true
+    },
+    "looking at media: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "looking at media: reaches nothing outside Council": {
+     "ok": true
+    },
+    "looking at media: never mixes two projects": {
+     "ok": true
+    },
+    "looking at media: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "looking at media: no errors": {
+     "ok": true
+    },
+    "nothing is open before a video is": {
+     "ok": true
+    },
+    "a missing video says so": {
+     "ok": true
+    },
+    "a missing video can be closed from the keyboard": {
+     "ok": true
+    },
+    "a missing video can be closed with its button": {
+     "ok": true
+    },
+    "opening media: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "opening media: reaches nothing outside Council": {
+     "ok": true
+    },
+    "opening media: never mixes two projects": {
+     "ok": true
+    },
+    "opening media: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "opening media: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "visuals with missing files": {
+     "visuals_list": 1
+    }
+   }
+  },
+  "media on a phone": {
+   "checks": {
+    "every shared item is listed, missing or not": {
+     "ok": true
+    },
+    "a missing image still has its description": {
+     "ok": true
+    },
+    "an image that is there loads, with its description": {
+     "ok": true
+    },
+    "video and models are not fetched until opened": {
+     "ok": true
+    },
+    "looking at media: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "looking at media: reaches nothing outside Council": {
+     "ok": true
+    },
+    "looking at media: never mixes two projects": {
+     "ok": true
+    },
+    "looking at media: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "looking at media: no errors": {
+     "ok": true
+    },
+    "nothing is open before a video is": {
+     "ok": true
+    },
+    "a missing video says so": {
+     "ok": true
+    },
+    "a missing video can be closed from the keyboard": {
+     "ok": true
+    },
+    "a missing video can be closed with its button": {
+     "ok": true
+    },
+    "opening media: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "opening media: reaches nothing outside Council": {
+     "ok": true
+    },
+    "opening media: never mixes two projects": {
+     "ok": true
+    },
+    "opening media: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "opening media: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "visuals with missing files": {
+     "visuals_list": 1
+    }
+   }
+  },
+  "preferences": {
+   "checks": {
+    "saved type and size are used for messages": {
+     "ok": true
+    },
+    "code keeps its own typeface": {
+     "ok": true
+    },
+    "the theme is right before settings answer": {
+     "ok": true
+    },
+    "restarting changes no preference": {
+     "ok": true
+    },
+    "Everything stays on": {
+     "ok": true
+    },
+    "restarting: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "restarting: reaches nothing outside Council": {
+     "ok": true
+    },
+    "restarting: never mixes two projects": {
+     "ok": true
+    },
+    "restarting: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "restarting: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {}
+  },
+  "cold and warm on the desktop": {
+   "checks": {
+    "a second warm start costs what the first did": {
+     "ok": true
+    },
+    "starting and opening twice: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "starting and opening twice: reaches nothing outside Council": {
+     "ok": true
+    },
+    "starting and opening twice: never mixes two projects": {
+     "ok": true
+    },
+    "starting and opening twice: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "starting and opening twice: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "cold start": {
+     "account_limits": 1,
+     "accounts_list": 1,
+     "artifacts_list": 1,
+     "backup_status": 1,
+     "chats_recent": 1,
+     "decisions_open": 1,
+     "parked_list": 6,
+     "projects_list": 1,
+     "selftest_mode": 1,
+     "settings_get": 1,
+     "setup_status": 1,
+     "update_status": 1,
+     "workers_list": 1
+    },
+    "warm start": {
+     "account_limits": 1,
+     "accounts_list": 1,
+     "artifacts_list": 1,
+     "backup_status": 1,
+     "chats_recent": 1,
+     "decisions_open": 1,
+     "parked_list": 6,
+     "projects_list": 1,
+     "selftest_mode": 1,
+     "settings_get": 1,
+     "setup_status": 1,
+     "update_status": 1,
+     "workers_list": 1
+    },
+    "warm start again": {
+     "account_limits": 1,
+     "accounts_list": 1,
+     "artifacts_list": 1,
+     "backup_status": 1,
+     "chats_recent": 1,
+     "decisions_open": 1,
+     "parked_list": 6,
+     "projects_list": 1,
+     "selftest_mode": 1,
+     "settings_get": 1,
+     "setup_status": 1,
+     "update_status": 1,
+     "workers_list": 1
+    },
+    "cold project": {
+     "project_chat": 1,
+     "project_group_chats": 1
+    },
+    "cold worker": {
+     "thread_get": 2
+    },
+    "cold other project": {
+     "project_chat": 1,
+     "project_group_chats": 1
+    },
+    "warm project": {
+     "project_chat": 1
+    },
+    "warm worker": {
+     "thread_get": 2
+    },
+    "warm other project": {
+     "project_chat": 1
+    }
+   },
+   "fileSteps": [
+    "cold start",
+    "warm start",
+    "warm start again",
+    "cold project",
+    "cold worker",
+    "cold other project",
+    "warm project",
+    "warm worker",
+    "warm other project"
+   ]
+  },
+  "cold and warm on a phone": {
+   "checks": {
+    "a second warm start costs what the first did": {
+     "ok": true
+    },
+    "starting and opening twice: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "starting and opening twice: reaches nothing outside Council": {
+     "ok": true
+    },
+    "starting and opening twice: never mixes two projects": {
+     "ok": true
+    },
+    "starting and opening twice: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "starting and opening twice: no errors": {
+     "ok": true
+    },
+    "ran to the end": {
+     "ok": true
+    },
+    "the whole visit: starts, approves and changes nothing": {
+     "ok": true
+    },
+    "the whole visit: reaches nothing outside Council": {
+     "ok": true
+    },
+    "the whole visit: never mixes two projects": {
+     "ok": true
+    },
+    "the whole visit: asks for nothing the content policy blocks": {
+     "ok": true
+    },
+    "the whole visit: no errors": {
+     "ok": true
+    }
+   },
+   "reads": {
+    "cold start": {
+     "account_limits": 1,
+     "accounts_list": 1,
+     "artifacts_list": 1,
+     "backup_status": 1,
+     "chats_recent": 1,
+     "decisions_open": 1,
+     "parked_list": 6,
+     "projects_list": 1,
+     "settings_get": 1,
+     "setup_status": 1,
+     "update_status": 1,
+     "workers_list": 1
+    },
+    "warm start": {
+     "account_limits": 1,
+     "accounts_list": 1,
+     "artifacts_list": 1,
+     "backup_status": 1,
+     "chats_recent": 1,
+     "decisions_open": 1,
+     "parked_list": 6,
+     "projects_list": 1,
+     "settings_get": 1,
+     "setup_status": 1,
+     "update_status": 1,
+     "workers_list": 1
+    },
+    "warm start again": {
+     "account_limits": 1,
+     "accounts_list": 1,
+     "artifacts_list": 1,
+     "backup_status": 1,
+     "chats_recent": 1,
+     "decisions_open": 1,
+     "parked_list": 6,
+     "projects_list": 1,
+     "settings_get": 1,
+     "setup_status": 1,
+     "update_status": 1,
+     "workers_list": 1
+    },
+    "cold project": {
+     "project_chat": 1,
+     "project_group_chats": 1
+    },
+    "cold worker": {
+     "thread_get": 2
+    },
+    "cold other project": {
+     "project_chat": 1,
+     "project_group_chats": 1
+    },
+    "warm project": {
+     "project_chat": 1
+    },
+    "warm worker": {
+     "thread_get": 2
+    },
+    "warm other project": {
+     "project_chat": 1
+    }
+   },
+   "fileSteps": [
+    "cold start",
+    "warm start",
+    "warm start again",
+    "cold project",
+    "cold worker",
+    "cold other project",
+    "warm project",
+    "warm worker",
+    "warm other project"
+   ]
+  }
+ }
+}

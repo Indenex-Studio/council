@@ -16,7 +16,7 @@ node scripts/ui-baseline/run.mjs                                  # is this tree
 node scripts/ui-baseline/run.mjs --only keyboard                  # some of the scenarios
 node scripts/ui-baseline/run.mjs --slice command                  # with what that slice may change
 node scripts/ui-baseline/run.mjs --shots                          # also save a picture of each size
-node scripts/ui-baseline/run.mjs --faults                         # do the checks still catch 33 planted faults? 3 min
+node scripts/ui-baseline/run.mjs --faults                         # do the checks still catch 45 planted faults? 4 min
 node scripts/ui-baseline/run.mjs --measure --against origin/main  # is it slower or heavier? 2 min, with nothing else running
 ```
 
@@ -37,7 +37,7 @@ needs no browser. It fails when a backend command has no class in `commands.mjs`
    than it does today. A failure production already has may stay as bad as it is, and is listed. The baseline records
    how bad: which controls and how many, how many pixels, how many reads. More of the same is worse, and so is something new.
 4. A slice that must read more, no longer reads something at all, or makes a check meaningless, says so with the reason
-   in `SLICES` in `contract.mjs`. The reviewer judges the reason. The rules about starting, approving, reaching outside
+   in `SLICES` in `contract.mjs`. The reviewer judges the reason. The rules about starting, approving, sending, reaching outside
    and mixing projects can't be excused.
 5. New behaviour gets a new scenario or check. It must pass from the start.
 6. Run `--measure --against origin/main` and `--faults`.
@@ -48,8 +48,8 @@ makes the new one; it refuses when the app differs from `main`.
 
 | Slice | Covers | Run while working |
 |---|---|---|
-| `command` | Three-column project chat | every view, switch projects, keyboard, layout, 300 workers |
-| `focus` | The same conversation without the rails | switch projects, reconnect, keyboard, layout |
+| `command` | Three-column project chat | every view, switch projects, sending, keyboard, layout, 300 workers |
+| `focus` | The same conversation without the rails | switch projects, sending, reconnect, keyboard, layout |
 | `workers` | Workers, queue, activity | 300 workers, switch workers, left alone, hidden window, requests |
 | `review` | Findings, checks, decisions tied to a revision | requests and reviews, switch workers, media |
 | `look` | Linen, Driftwood, type and spacing | preferences, layout, keyboard |
@@ -67,21 +67,25 @@ Before review, run all scenarios whatever the slice.
 - Every command the page sends is kept and has a class: read, probe, launch, approve, external or local. Only the first
   two may come from looking around. An unknown command counts as an action.
 - That holds for the whole visit: after its last step each scenario lets five more seconds pass and looks at everything
-  since the start. What a scenario does on purpose, such as Approve, covers one call with exactly those arguments.
+  since the start. What a scenario does on purpose, such as Approve or a message, covers one call. The scenario names its destination,
+  text, pictures and seats beforehand; nothing is taken over from what the page sent. Only a message's random id is left open.
+- `clipboard_image` counts as an action although it sounds like a read: Rust saves the picture it finds. The page's own use of the
+  clipboard, reading or writing, counts as reaching outside. The harness answers it, so the computer's clipboard is never touched.
 - Fewer reads count only while the view still shows its content and every worker's row shows its real state, also
   after 100 changes at once, changes during a read and a lost connection.
 - Whatever goes outside, mixes projects, breaks or asks for an action is reported to the harness at once and also written down, so
   a reload loses nothing, not even what a page does while it is being replaced.
 - Browsers draw text a little differently and fetch files of their own: the full Chromium loads the tab's icon at each start, the
   headless one doesn't. So amounts and files are compared only with production in the same browser. The record still
-  decides what production passes: there a browser may shift an amount, but never a yes or a no. Chromium 153 and 159 both give 0 worse.
+  decides what production passes: there a browser may shift an amount, but never a yes or a no. The record also says what
+  is measured: a scenario, check, step or read that it has is still missing when both of today's runs leave it out. Chromium 153 and 159 both give 0 worse.
 - A planted fault counts as caught only for a failure that is new beside the same build without it, in the same browser. That
   clean build runs twice first and has to agree with itself.
 - Each generated project's text carries its own marker. A watcher reports two markers in the main area, even for one task.
 
 ## What production does today
 
-567 checks: 518 pass, 49 fail. Visiting every view, desktop and phone, starts, approves, writes and plays nothing.
+617 checks: 568 pass, 49 fail. Visiting every view, desktop and phone, starts, approves, writes and plays nothing.
 
 ### Failing on production
 
@@ -125,52 +129,52 @@ Compare builds in one run, never with this table.
 
 | | Median | Lowest–highest |
 |---|---|---|
-| Phone: cold start (ms) | 138.2 | 126.7–154.9 |
+| Phone: cold start (ms) | 138.5 | 130.5–142.2 |
 | Phone: cold start, files fetched | 4 | always |
 | Phone: cold start, KB of files | 955.9 | always |
 | Phone: cold start, reads | 17 | always |
-| Phone: cold start, KB read | 227.3 | always |
-| Phone: warm start (ms) | 45.7 | 42.2–47.9 |
+| Phone: cold start, KB read | 229.9 | always |
+| Phone: warm start (ms) | 44.8 | 40.1–52.1 |
 | Phone: warm start, files fetched | 1 | always |
 | Phone: warm start, KB of files | 0.7 | always |
 | Phone: warm start, reads | 17 | always |
-| Phone: warm start, KB read | 227.3 | always |
-| Phone: open a project, cold (ms) | 57.0 | 56.4–59.9 |
+| Phone: warm start, KB read | 229.9 | always |
+| Phone: open a project, cold (ms) | 56.9 | 54.1–58.8 |
 | Phone: open two projects, cold, reads | 4 | always |
-| Phone: open two projects, cold, KB read | 24.1 | always |
-| Phone: open a project, warm (ms) | 22.2 | 20.7–24.1 |
+| Phone: open two projects, cold, KB read | 24.5 | always |
+| Phone: open a project, warm (ms) | 22.4 | 20.5–24.6 |
 | Phone: open two projects, warm, reads | 2 | always |
 | Phone: open two projects, warm, KB read | 2.4 | always |
-| Desktop: cold start (ms) | 125.3 | 119.7–133.8 |
+| Desktop: cold start (ms) | 127.2 | 112.7–136.8 |
 | Desktop: cold start, files fetched | 6 | always |
 | Desktop: cold start, KB of files | 1011.6 | always |
 | Desktop: cold start, reads | 18 | always |
-| Desktop: cold start, KB read | 227.4 | always |
-| Desktop: warm start (ms) | 47.6 | 43.8–72 |
+| Desktop: cold start, KB read | 229.9 | always |
+| Desktop: warm start (ms) | 44.9 | 43.9–48.9 |
 | Desktop: warm start, files fetched | 1 | always |
 | Desktop: warm start, KB of files | 0.7 | always |
 | Desktop: warm start, reads | 18 | always |
-| Desktop: warm start, KB read | 227.4 | always |
-| Desktop: open a project, cold (ms) | 78.1 | 73.8–82.8 |
+| Desktop: warm start, KB read | 229.9 | always |
+| Desktop: open a project, cold (ms) | 79.4 | 74.1–84.2 |
 | Desktop: open two projects, cold, reads | 4 | always |
-| Desktop: open two projects, cold, KB read | 24.1 | always |
-| Desktop: open a project, warm (ms) | 46.6 | 42.5–49.0 |
+| Desktop: open two projects, cold, KB read | 24.5 | always |
+| Desktop: open a project, warm (ms) | 44.6 | 42.5–47.8 |
 | Desktop: open two projects, warm, reads | 2 | always |
 | Desktop: open two projects, warm, KB read | 2.4 | always |
-| Open a project with 300 workers (ms) | 84.2 | 69.5–105.9 |
-| Type a letter (ms) | 15.8 | 15.6–15.8 |
-| Type a letter, slowest 5% (ms) | 16.8 | 16.3–21.4 |
-| Type a letter while a reply streams (ms) | 15.8 | 15.6–15.9 |
-| Type a letter while a reply streams, slowest 5% (ms) | 17.1 | 16.7–17.6 |
-| Scroll, slowest 5% of frames (ms) | 18 | 17.8–18.3 |
-| Long tasks in the session (ms) | 81.5 | 0–162 |
+| Open a project with 300 workers (ms) | 77.4 | 73.1–93.7 |
+| Type a letter (ms) | 15.9 | 15.7–15.9 |
+| Type a letter, slowest 5% (ms) | 16.6 | 16.4–17.6 |
+| Type a letter while a reply streams (ms) | 15.9 | 15.7–15.9 |
+| Type a letter while a reply streams, slowest 5% (ms) | 17.1 | 16.6–18.1 |
+| Scroll, slowest 5% of frames (ms) | 17.9 | 17.8–18.1 |
+| Long tasks in the session (ms) | 56.0 | 0.0–121.0 |
 | Elements in the page | 3424 | always |
 
 `--measure` builds both commits, warms up, then runs them in turns. Each run is a new browser profile on a phone and on a
 desktop: a cold start, two warm ones, projects opened for the first and the second time, then on the desktop typing with and
 without a streaming reply, and scrolling. A time is SLOWER when it lost at least 9 of 10 paired runs, by more than both 10% and 4 ms.
 A count or size is MORE when it rose by over 10%; smaller rises in reads are for the baseline check, which compares each command.
-Sizes are uncompressed. Production against itself gave no difference, and 30 ms added to each key press was reported on all four
+Sizes are uncompressed bytes of UTF-8, 1024 to a KB. Production against itself gave no difference, and 30 ms added to each key press was reported on all four
 typing rows and nowhere else.
 
 ## Who owns what
@@ -197,7 +201,7 @@ Refreshing on a timer: `OrchestrationView` (5 s, stops when hidden), `BoardView`
 - **Rust.** `backend.mjs` answers from memory with the paging and revision rules of `chat_view` and `thread_view`.
   SQLite, permission enforcement and the models are covered by the Rust tests.
 - **Times below one frame.** A key press always waits for the next frame, so typing shows about 16 ms at best.
-- Screen readers, colour contrast, real touch scrolling, voice, pasted and dropped files, editing settings, creating
+- Screen readers, colour contrast, real touch scrolling, voice, copying on purpose, dropped files, real pastes (the test hands the message box a file itself), editing settings, creating
   projects and threads, and playing media that does exist.
 - `lib/optimization/SettingsPanel` left open, and the phone's home-screen app (service workers are off here).
 

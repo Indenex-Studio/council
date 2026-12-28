@@ -12,12 +12,12 @@
 // A check that already fails on production records how badly, thing by thing (`at`: name → amount, more is
 // worse). It may stay as bad. It may not get worse, and it may not start failing for something else.
 //
-// Nothing can excuse a check about starting, approving, leaking or reaching outside.
+// Nothing can excuse a check about starting, approving, sending, leaking or reaching outside.
 
 /** Run these by hand while working on a slice. The whole set still has to pass before review. */
 export const SLICES = {
-  command: { covers: "Three-column project chat", scenarios: ["every view", "switch projects", "keyboard", "layout", "300 workers"], reads: {}, unread: {}, gone: {} },
-  focus: { covers: "The same conversation without the rails", scenarios: ["switch projects", "reconnect", "keyboard", "layout"], reads: {}, unread: {}, gone: {} },
+  command: { covers: "Three-column project chat", scenarios: ["every view", "switch projects", "sending", "keyboard", "layout", "300 workers"], reads: {}, unread: {}, gone: {} },
+  focus: { covers: "The same conversation without the rails", scenarios: ["switch projects", "sending", "reconnect", "keyboard", "layout"], reads: {}, unread: {}, gone: {} },
   workers: { covers: "Workers, queue, confirmed and unconfirmed activity", scenarios: ["300 workers", "switch workers", "left alone", "hidden window", "requests"], reads: {}, unread: {}, gone: {} },
   review: { covers: "Findings, checks and decisions tied to a revision", scenarios: ["requests and reviews", "switch workers", "media"], reads: {}, unread: {}, gone: {} },
   look: { covers: "Linen, Driftwood, type and spacing", scenarios: ["preferences", "layout", "keyboard"], reads: {}, unread: {}, gone: {} },
