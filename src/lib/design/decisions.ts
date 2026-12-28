@@ -22,14 +22,26 @@ export const SCOPE_HELP: Record<Scope, string> = {
 };
 const isVerdict = (v: unknown): v is Verdict => typeof v === "string" && Object.hasOwn(VERDICTS, v);
 
+/** The same decision keeps this ID wherever it stands in the files and whichever import it came with. */
+function contentId(d: DecisionData): string {
+  const text = JSON.stringify([d.record, d.media?.id, d.media?.sha256, d.scope, d.verdict, d.reason, d.alternatives, d.tradeoffs, d.thread, d.supersedes, d.by].map(x => x ?? null));
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 2654435761);
+    b = Math.imul(b ^ c, 1597334677);
+  }
+  return "file-" + [a, b].map(n => (n >>> 0).toString(36).padStart(7, "0")).join("");
+}
+
 /** Everything decided so far, newest first. Decisions from the files have no date and come last. */
 export function decisions(snapshot: Snapshot | null, entries: Entry[]): Decision[] {
   const own = (entries.filter(e => e.kind === "decision") as Entry<"decision">[])
     .map((e): Decision => ({ ...e.data, id: e.id, subject: e.subject ?? e.data.media?.id ?? e.data.record ?? null, revision: e.revision, by: e.by, at: e.created_at, origin: "council" }))
     .sort((a, b) => b.at! - a.at!);
   const seen = new Set(own.map(d => d.id));
-  const filed = (snapshot?.decisions ?? []).flatMap((d, i): Decision[] => {
-    const id = d.id || `file-${i + 1}`;
+  const filed = (snapshot?.decisions ?? []).flatMap((d): Decision[] => {
+    const id = d.id || contentId(d);
     if (seen.has(id) || !isVerdict(d.verdict)) return [];
     seen.add(id);
     return [{ ...d, id, subject: d.media?.id ?? d.record ?? null, origin: "files" }];

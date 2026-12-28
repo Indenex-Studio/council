@@ -95,3 +95,11 @@ it("marks where a decision came from and filters by verdict, scope, item and wor
   expect(ids({ item: "knife" })).toEqual(["d1"]);
   expect(ids({ text: "tusk SHORT" })).toEqual(["a"]);
 });
+
+it("keeps the ID of a decision from the files when others are added before it", () => {
+  const d = (reason: string): DecisionData => ({ verdict: "approve", scope: "design", reason, record: "r1" });
+  const first = decisions({ ...empty, decisions: [d("Old")] }, [])[0];
+  const later = all({ ...empty, decisions: [{ ...d("New"), revision: "v2" }, { ...d("Old"), revision: "v2" }] }, [entry("mine", "r1", { scope: "design", supersedes: first.id })]);
+  expect(later.list.filter(x => !stands(later, x)).map(x => x.reason)).toEqual(["Old"]);
+  expect(later.list).toHaveLength(3);
+});

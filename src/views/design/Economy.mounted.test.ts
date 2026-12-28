@@ -41,8 +41,8 @@ afterEach(() => { close(); target.replaceChildren(); target.remove(); });
 it("shows at once that displaced sales make the fee remove less", () => {
   open();
   expect(text()).toContain("These fees remove less coin than the stalls did");
-  expect(text()).toContain("800c less is destroyed each week than before");
-  expect(text()).toContain("One order pays 4c. It replaces 3 sales of 100c that each destroyed 2c, so 6c in all.");
+  expect(text()).toContain("400c less is destroyed each week than before");
+  expect(text()).toContain("One order pays 5c. It replaces 2 sales of 100c that each destroyed 3c, so 6c in all.");
   expect(text()).toContain("It starts with invented sample values.");
   expect(text()).toContain("A surplus alone doesn't prove inflation");
   expect(text()).toContain("Staple pricesNot available:");
@@ -71,7 +71,7 @@ it("explains a wrong number, keeps the last result and doesn't remember it", () 
   type("Orders per 100 players", "");
   expect(target.querySelector('[role="alert"]')!.textContent).toContain("Orders per 100 players: enter a whole number from 0 to 10,000.");
   expect(input("Orders per 100 players").getAttribute("aria-invalid")).toBe("true");
-  expect(text()).toContain("800c less is destroyed");
+  expect(text()).toContain("400c less is destroyed");
   expect(button("Save").disabled).toBe(true);
   close();
   open();
@@ -114,7 +114,7 @@ it("says so when a save fails", async () => {
 });
 
 it("checks the simulator against results from the files", () => {
-  const rows = [{ logins: 100, mix: "mixed", scenario: "calm", mint_c: 4_920, net_c: 1_820 }, { logins: 100, mix: "mixed", scenario: "wild", mint_c: 1, net_c: 1 }];
+  const rows = [{ logins: 100, mix: "mixed", scenario: "calm", mint_c: 4_920, net_c: 1_020 }, { logins: 100, mix: "mixed", scenario: "wild", mint_c: 1, net_c: 1 }];
   open({ economy: { rows } });
   expect(text()).toContain("The files don't include the assumptions behind them.");
   click("No uptake");

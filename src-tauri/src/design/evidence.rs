@@ -39,6 +39,10 @@ pub struct Release {
     pub tag: String,
     pub url: String,
     pub published_at: String,
+    pub prerelease: bool,
+    /// The last sign of life, for a build that is replaced under the same tag.
+    #[serde(skip)]
+    touched_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -256,14 +260,21 @@ fn published(v: &Value) -> Option<Release> {
     if v["draft"] != false {
         return None;
     }
-    Some(Release { tag: text(&v["tag_name"])?, url: text(&v["html_url"])?, published_at: text(&v["published_at"])? })
+    let published_at = text(&v["published_at"])?;
+    let touched_at = text(&v["updated_at"]).filter(|t| *t > published_at).unwrap_or_else(|| published_at.clone());
+    Some(Release { tag: text(&v["tag_name"])?, url: text(&v["html_url"])?, published_at, prerelease: v["prerelease"] == true, touched_at })
+}
+
+/// A tag without a number, such as "nightly", usually moves to each new build and keeps its first date.
+fn rolling(tag: &str) -> bool {
+    !tag.bytes().any(|b| b.is_ascii_digit())
 }
 
 /// Which releases to compare with a commit from `after`, and whether those are all that could contain it.
 /// Both are GitHub's UTC times, which sort as text.
 fn candidates<'a>(releases: &'a Releases, after: &str) -> (Vec<&'a Release>, bool) {
-    let later: Vec<&Release> = releases.list.iter().filter(|r| r.published_at.as_str() >= after).collect();
-    let complete = !releases.more || later.len() < releases.list.len();
+    let later: Vec<&Release> = releases.list.iter().filter(|r| r.touched_at.as_str() >= after || rolling(&r.tag)).collect();
+    let complete = !releases.more || releases.list.iter().any(|r| r.published_at.as_str() < after);
     if later.len() <= COMPARE_EACH {
         return (later, complete);
     }
@@ -390,13 +401,19 @@ impl Reader<'_> {
         };
         let (list, mut complete) = candidates(releases, after);
         let mut why = "There are more builds than Council compares.".to_string();
+        // A full release says more than a pre-release, so the search goes on after one of those.
+        let mut early = None;
         for r in list {
+            if early.is_some() && r.prerelease {
+                continue;
+            }
             if self.compares.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= COMPARE_ALL {
                 complete = false;
                 break;
             }
             match self.api(&format!("compare/{sha}...{}?per_page=1", encode(&r.tag))).await {
                 Ok(v) => match v["status"].as_str() {
+                    Some("ahead" | "identical") if r.prerelease => early = Some(r.clone()),
                     Some("ahead" | "identical") => return e.release = Some(Some(r.clone())),
                     Some("behind" | "diverged") => {}
                     _ => (complete, why) = (false, "GitHub's answer can't be read.".into()),
@@ -409,6 +426,9 @@ impl Reader<'_> {
                     }
                 }
             }
+        }
+        if early.is_some() {
+            return e.release = Some(early);
         }
         if complete { e.release = Some(None) } else { e.message = unknown(&why) }
     }
@@ -596,7 +616,7 @@ mod tests {
 
     #[test]
     fn which_releases_to_compare() {
-        let many = Releases { list: (10..30).map(|d| Release { tag: format!("v{d}"), url: "u".into(), published_at: format!("2026-12-{d}T00:00:00Z") }).collect(), more: false };
+        let many = Releases { list: (10..30).map(|d| Release { tag: format!("v{d}"), url: "u".into(), published_at: format!("2026-12-{d}T00:00:00Z"), prerelease: false, touched_at: format!("2026-12-{d}T00:00:00Z") }).collect(), more: false };
         let (few, complete) = candidates(&many, "2026-12-25T00:00:00Z");
         assert_eq!((few.len(), complete), (5, true));
         let (some, complete) = candidates(&many, "2026-12-11T00:00:00Z");
@@ -624,6 +644,29 @@ mod tests {
         answer(t.path(), &[("pr\\ view*", &pr("MERGED")), ("*releases?per_page*", &releases), ("*compare/*", r#"{"status":"ahead"}"#)]);
         let e = &evidence(&st, &id, vec![PULL.into()], true).await.unwrap()[0];
         assert_eq!(e.release.clone().flatten().unwrap().tag, "v2");
+    }
+
+    #[tokio::test]
+    async fn pre_releases_and_builds_whose_tag_moves() {
+        let t = tempfile::tempdir().unwrap();
+        let (st, id) = state(t.path());
+        let with = |mut r: Value, more: Value| { r.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); r };
+        let ask = |releases: Value, compare: &[(&str, &str)]| {
+            let mut cases = vec![("pr\\ view*".to_string(), pr("MERGED")), ("*releases?per_page*".into(), releases.to_string())];
+            cases.extend(compare.iter().map(|(tag, status)| (format!("*compare/*...{tag}?*"), json!({ "status": status }).to_string())));
+            answer(t.path(), &cases.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect::<Vec<_>>());
+        };
+        let got = async || evidence(&st, &id, vec![PULL.into()], true).await.unwrap().remove(0).release.unwrap().map(|r| (r.tag, r.prerelease));
+        let beta = with(rel("v2-beta", "2026-12-05T00:00:00Z", false), json!({ "prerelease": true }));
+        ask(json!([beta]), &[("v2-beta", "ahead")]);
+        assert_eq!(got().await, Some(("v2-beta".into(), true)));
+        ask(json!([beta, rel("v2", "2026-12-09T00:00:00Z", false)]), &[("v2-beta", "ahead"), ("v2", "ahead")]);
+        assert_eq!(got().await, Some(("v2".into(), false)), "the full release says more");
+        // Published before the merge, and moved since.
+        ask(json!([rel("nightly", "2026-11-01T00:00:00Z", false)]), &[("nightly", "ahead")]);
+        assert_eq!(got().await, Some(("nightly".into(), false)));
+        ask(json!([with(rel("build1", "2026-11-01T00:00:00Z", false), json!({ "updated_at": "2026-12-06T00:00:00Z" }))]), &[("build1", "identical")]);
+        assert_eq!(got().await, Some(("build1".into(), false)));
     }
 
     #[tokio::test]

@@ -128,6 +128,6 @@ export interface Evidence {
   title?: string; state?: "open" | "closed" | "merged"; number?: number; head?: string; mergeCommit?: string;
   checks?: "passed" | "failed" | "pending" | "none"; closedAt?: string; labels?: string[]; boardStatus?: string;
   /** A published, non-draft release that contains the merge commit. Null: looked, none found. Undefined: not known. */
-  release?: { tag: string; url: string; publishedAt: string } | null;
+  release?: { tag: string; url: string; publishedAt: string; prerelease?: boolean } | null;
   checkedAt: number; message?: string;
 }

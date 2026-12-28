@@ -1,6 +1,7 @@
 // One project's open Design Studio: the current snapshot, what people wrote, and where the reader is.
 import { api, onEvent } from "../api.svelte";
 import { buildSnapshot } from "./adapt";
+import { memoryKey } from "./enabled.svelte";
 import type { DesignRecord, DesignState, Edge, Entry, EntryDataOf, EntryKind, Snapshot } from "./types";
 
 export type Tab = "home" | "library" | "encyclopedia" | "progression" | "economy" | "visuals" | "decisions" | "delivery" | "quests";
@@ -13,7 +14,6 @@ export const TABS: readonly (readonly [Tab, string])[] = [
 ];
 
 const emptyState: DesignState = { enabled: false, current: null, revisions: [], entries: [] };
-const memoryKey = (project: string) => "council.design." + project;
 
 export class Studio {
   state = $state.raw<DesignState>(emptyState);
@@ -26,6 +26,8 @@ export class Studio {
   private memory: Record<string, unknown> = {};
   private history: Place[] = [];
   private run = 0;
+  /** The snapshot has to be read again, even by a later load that overtakes the one that asked for it. */
+  private outdated = false;
   private stop: (() => void) | undefined;
 
   readonly byId = $derived(new Map((this.snapshot?.records ?? []).map(r => [r.id, r])));
@@ -54,13 +56,15 @@ export class Studio {
   /** `fresh` reads the open revision again even if it is the same one, after its files were repaired. */
   async load(fresh = false) {
     const run = ++this.run;
+    this.outdated ||= fresh;
     try {
       const state = await api.designGet(this.projectId);
       if (run !== this.run) return;
-      if (fresh || state.current !== this.snapshot?.revision) {
+      if (this.outdated || state.current !== this.snapshot?.revision) {
         const next = state.current ? await buildSnapshot(this.projectId, state.current, state.revisions.find(r => r.id === state.current)?.label ?? "") : null;
         if (run !== this.run) return;
         this.snapshot = next;
+        this.outdated = false;
       }
       this.state = state;
       this.error = null;

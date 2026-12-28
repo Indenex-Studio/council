@@ -2,7 +2,7 @@
   // One stored picture or video. It is read only when it comes near the screen.
   import type { Media } from "./types";
   import type { Studio } from "./studio.svelte";
-  import { mediaUrl } from "./media";
+  import { mediaUrl, videoUrl } from "./media";
 
   let { studio, media, fit = "cover", controls = false, element = $bindable() }: {
     studio: Studio; media: Media; fit?: "cover" | "contain"; controls?: boolean; element?: HTMLImageElement | HTMLVideoElement;
@@ -21,18 +21,19 @@
   $effect(() => {
     const revision = studio.snapshot?.revision;
     if (!near || !revision) return;
-    let current = true;
+    let current = true, mine: string | undefined;
     url = null;
     failed = false;
-    mediaUrl(studio.projectId, revision, media.path).then(u => { if (current) url = u; }, () => { if (current) failed = true; });
-    return () => { current = false; };
+    if (media.kind === "video") videoUrl(studio.projectId, revision, media.path).then(u => { if (current) url = mine = u; else URL.revokeObjectURL(u); }, () => { if (current) failed = true; });
+    else mediaUrl(studio.projectId, revision, media.path).then(u => { if (current) url = u; }, () => { if (current) failed = true; });
+    return () => { current = false; if (mine) URL.revokeObjectURL(mine); };
   });
 </script>
 
 <div class="picture" bind:this={box} style:--fit={fit}>
-  {#if failed}<span class="muted small">This file is missing or can't be read.</span>
+  {#if failed}<span class="muted small">This file is missing or can't be shown.</span>
   {:else if !url}<span class="muted small">Loading…</span>
-  {:else if media.kind === "video"}<!-- svelte-ignore a11y_media_has_caption --><video bind:this={element} src={url} {controls} muted loop playsinline preload="metadata" aria-label={media.title}></video>
+  {:else if media.kind === "video"}<!-- svelte-ignore a11y_media_has_caption --><video bind:this={element} src={url} {controls} muted loop playsinline preload="metadata" aria-label={media.title} onerror={() => (failed = true)}></video>
   {:else}<img bind:this={element} src={url} alt={media.title} draggable="false" onerror={() => (failed = true)} />{/if}
 </div>
 

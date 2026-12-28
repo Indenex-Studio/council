@@ -118,11 +118,12 @@ export function facts(e: Evidence): Shown[] {
   if (e.kind === "commit") add("Commit", e.head?.slice(0, 7));
   if (e.boardStatus) add("Project board", e.boardStatus);
   if (e.kind === "commit" || e.kind === "release" || e.state === "merged") {
-    add("Published build", e.release ? `${e.release.tag}, ${day(e.release.publishedAt)}` : e.release === null ? e.kind === "release" ? "Not published" : "None found with this change" : undefined);
+    add("Published build", e.release ? `${e.release.tag}, ${day(e.release.publishedAt)}${e.release.prerelease ? " (pre-release)" : ""}` : e.release === null ? e.kind === "release" ? "Not published" : "None found with this change" : undefined);
   }
   return out;
 }
 
+const build = (r: NonNullable<Evidence["release"]>) => r.prerelease ? "pre-release" : "published build";
 const changes = (list: readonly Evidence[]) => list.filter(e => e.kind === "pull" || e.kind === "commit");
 const named = (e: Evidence) => readLink(e.url)?.label ?? "The link";
 const lower = (s: string) => s[0].toLowerCase() + s.slice(1);
@@ -141,8 +142,9 @@ export function summary(links: readonly ItemLink[], known: ReadonlyMap<string, E
   const waiting = work.find(e => (e.state === "merged" || e.kind === "commit") && e.release === null);
   if (waiting) return say((waiting.state === "merged" ? "Merged, not in a published build yet" : "Not in a published build yet") + old);
   if (work.some(e => blank(e) || (e.release === undefined && e.state !== "closed"))) return say("Not known whether a published build has it", false);
-  const release = (work.find(e => e.release) ?? all.find(e => e.release))?.release;
-  if (release) return say(`In published build ${release.tag}`);
+  // A build linked next to a change says nothing about whether it has that change.
+  const release = (work.length ? work : all).find(e => e.release)?.release;
+  if (release) return say(`In ${build(release)} ${release.tag}`);
   if (work.length) return say(`${named(work[0])} was closed without merging${old}`);
   const issue = all.find(e => e.kind === "issue" && e.state);
   if (issue) return say(`${named(issue)} is ${issue.state}${old}`);
@@ -162,7 +164,7 @@ export function mismatches(stage: Stage | null, links: readonly ItemLink[], know
   const open = work.filter(e => now(e) && e.state === "open");
   const merged = work.filter(e => e.state === "merged" || (e.kind === "commit" && !blank(e)));
   const unreleased = merged.filter(e => now(e) && e.release === null);
-  const released = read.filter(e => e.release);
+  const released = (work.length ? work : read).filter(e => e.release);
   const closed = work.filter(e => now(e) && e.state === "closed");
   const unsure = all.some(e => e === null || (e.kind !== "issue" && (blank(e) || (e.state !== "open" && e.state !== "closed" && !e.release && !(now(e) && e.release === null)))));
 
@@ -175,7 +177,7 @@ export function mismatches(stage: Stage | null, links: readonly ItemLink[], know
     }
   } else {
     if (unreleased.length) say(`${unreleased.some(e => e.state === "merged") ? "Merged" : "Committed"}, not in a published build yet.`);
-    else if (released.length && !open.length && !unsure) say(`Published build ${released[0].release!.tag} has the linked change${stage ? `, but you have this at ${stage}` : ""}.`);
+    else if (released.length && !open.length && !unsure) say(`${released[0].release!.prerelease ? "Pre-release" : "Published build"} ${released[0].release!.tag} has the linked change${stage ? `, but you have this at ${stage}` : ""}.`);
     if (stage && at(stage) < at("Development") && merged.some(e => e.state === "merged")) say(`Work on this has been merged, but you have it at ${stage}.`);
     if (stage && at(stage) >= at("Development") && closed.length && !open.length && !merged.length) say(`${named(closed[0])} was closed without merging.`);
   }

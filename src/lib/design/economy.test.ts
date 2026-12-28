@@ -11,7 +11,7 @@ describe("coin made and destroyed", () => {
     expect([ordinaryPay(DEFAULTS), hunterPay(DEFAULTS)]).toEqual([40, 82]);
     expect(simulate(make(), 100)).toMatchObject({
       weeks: 4, jobMint: 90 * 40 * 4, huntMint: 10 * 82 * 4, otherMint: 2_000, minted: 19_680,
-      land: 6_000, stallBefore: 6_400, destroyed: 12_400, net: 7_280, netBefore: 7_280, added: 0, newFees: 0,
+      land: 6_000, stallBefore: 9_600, destroyed: 15_600, net: 4_080, netBefore: 4_080, added: 0, newFees: 0,
     });
   });
   it("caps pay and lowers it for later jobs", () => {
@@ -35,23 +35,23 @@ describe("coin made and destroyed", () => {
 });
 
 describe("new fees and the fees they displace", () => {
-  it("destroys 2c less when a 4c order replaces three sales that destroyed 2c each", () => {
+  it("destroys 1c less when a 5c order replaces two sales that destroyed 3c each", () => {
     const r = simulate(make({ orders: 1, ordersMoved: 1, weeks: 1 }), 100);
-    expect([r.newFees, r.stallLost, r.added]).toEqual([4, 6, -2]);
-    expect(r.net).toBe(r.netBefore + 2);
-    expect(units(DEFAULTS)[0]).toMatchObject({ fee: 4, sales: 3, each: 2, lost: 6, change: -2 });
+    expect([r.newFees, r.stallLost, r.added]).toEqual([5, 6, -1]);
+    expect(r.net).toBe(r.netBefore + 1);
+    expect(units(DEFAULTS)[0]).toMatchObject({ fee: 5, sales: 2, each: 3, lost: 6, change: -1 });
   });
   it("destroys the whole fee when the order replaces a free direct trade", () => {
-    expect(simulate(make({ orders: 1, weeks: 1 }), 100).added).toBe(4);
+    expect(simulate(make({ orders: 1, weeks: 1 }), 100).added).toBe(5);
   });
   it("backfires for expensive lots with a fixed fee", () => {
-    expect(simulate(make({ lots: 1, lotsMoved: 1, lotPrice: 450, weeks: 1 }), 100).added).toBe(0);
-    expect(simulate(make({ lots: 1, lotsMoved: 1, lotPrice: 900, weeks: 1 }), 100).added).toBe(-9);
+    expect(simulate(make({ lots: 1, lotsMoved: 1, lotPrice: 300, weeks: 1 }), 100).added).toBe(0);
+    expect(simulate(make({ lots: 1, lotsMoved: 1, lotPrice: 600, weeks: 1 }), 100).added).toBe(-9);
     expect(simulate(scenario("dear"), 100).added).toBeLessThan(0);
   });
   it("charges only the events that fit", () => {
     const full = simulate(make({ eventRequests: 3, skippedSales: 5 }), 1_000), crowded = simulate(make({ eventRequests: 12, skippedSales: 5 }), 1_000);
-    expect(crowded).toMatchObject({ requested: 120, eventsHeld: 30, places: 30, turnedAway: 90, eventFees: 7_500, stallLost: 300 });
+    expect(crowded).toMatchObject({ requested: 120, eventsHeld: 30, places: 30, turnedAway: 90, eventFees: 7_500, stallLost: 450 });
     expect(crowded.destroyed).toBe(full.destroyed);
     expect(simulate(make({ eventRequests: 12, eventCapacity: 0, skippedSales: 5 }), 100)).toMatchObject({ eventsHeld: 0, added: 0 });
   });
@@ -66,9 +66,9 @@ it("never destroys what players pay each other, reserve or put in a treasury", (
 });
 
 it("rounds a fee as the game does, exactly at the half", () => {
-  const fee = (price: number, rounding: Assumptions["rounding"]) => feeOn(price, { stallFee: 200, rounding });
-  expect([fee(24, "nearest"), fee(25, "nearest"), fee(75, "nearest")]).toEqual([0, 1, 2]);
-  expect([fee(99, "down"), fee(101, "up"), fee(100, "up")]).toEqual([1, 3, 2]);
+  const fee = (price: number, rounding: Assumptions["rounding"]) => feeOn(price, { stallFee: 300, rounding });
+  expect([fee(16, "nearest"), fee(17, "nearest"), fee(50, "nearest")]).toEqual([0, 1, 2]);
+  expect([fee(99, "down"), fee(101, "up"), fee(100, "up")]).toEqual([2, 4, 3]);
   // 1.15% of 1,000 is 11.5. Floating point gives 11.499999999999998.
   expect(feeOn(1_000, { stallFee: 115, rounding: "nearest" })).toBe(12);
 });
@@ -90,7 +90,7 @@ describe("wrong input", () => {
     expect(says({ hunts: [1, NaN] })).toContain("commas");
     expect(says({ orders: 2, ordersMoved: 3 })).toContain("Only 2 orders");
     expect(says({ lots: 0, lotsMoved: 1 })).toContain("Only 0 auctions");
-    expect(says({ orders: 300, ordersMoved: 300 })).toContain("3,600 stall sales in 4 weeks, but 100 players only make 3,200");
+    expect(says({ orders: 500, ordersMoved: 500 })).toContain("4,000 stall sales in 4 weeks, but 100 players only make 3,200");
     expect(says({}, 150)).toContain("multiple of 100");
     expect(says({ rounding: "sideways" as "up" })).toContain("rounded");
   });
@@ -99,7 +99,7 @@ describe("wrong input", () => {
     expect(() => simulate(make({ orders: 10_000, makers: 50, makerPay: 1_000_000 }), 1_000_000)).toThrow("too large");
   });
   it("keeps every ready scenario valid when there are few or no stall sales", () => {
-    for (const stallSales of [0, 1, 100]) for (const stallFee of [0, 200]) {
+    for (const stallSales of [0, 1, 100]) for (const stallFee of [0, 300]) {
       const a = make({ stallSales, stallFee });
       for (const s of scenarios(a)) expect(validate({ ...a, ...s.change })).toEqual([]);
     }
@@ -108,7 +108,7 @@ describe("wrong input", () => {
 
 it("puts the usual lot price back after the scenario with expensive lots", () => {
   const dear = scenario("dear");
-  expect(dear.lotPrice).toBe(900);
+  expect(dear.lotPrice).toBe(600);
   expect(same(dear, scenarios(dear).find(s => s.id === "dear")!.change)).toBe(true);
   expect(scenario("busy", dear).lotPrice).toBe(DEFAULTS.lotPrice);
   expect(scenario("busy", make({ lotPrice: 777 })).lotPrice).toBe(777);
@@ -127,17 +127,17 @@ it("reads saved values without trusting them", () => {
 });
 
 describe("results that came with the files", () => {
-  // By hand: 100 players make 4,920c a week with hunters or 4,500c without, and destroy 3,100c before new fees.
+  // By hand: 100 players make 4,920c a week with hunters or 4,500c without, and destroy 3,900c before new fees.
   const rows = [
-    { logins: 100, mix: "ordinary", scenario: "calm", mint_c: 4_500, net_c: 1_400, incremental_burn_c: 0 },
-    { logins: 200, mix: "mixed", scenario: "moved", mint_c: 9_840, net_c: 3_644, incremental_burn_c: -4 },
+    { logins: 100, mix: "ordinary", scenario: "calm", mint_c: 4_500, net_c: 600, incremental_burn_c: 0 },
+    { logins: 200, mix: "mixed", scenario: "moved", mint_c: 9_840, net_c: 2_042, incremental_burn_c: -2 },
   ];
   const cases = { calm: NONE, moved: { ...NONE, orders: 1, ordersMoved: 1 } };
   it("matches exactly, or shows the difference", () => {
     const study = readStudy({ rows, cases } as never);
     expect(checkStudy(study, DEFAULTS).map(c => c.status)).toEqual(["match", "match"]);
-    const [, off] = checkStudy(study, { ...DEFAULTS, orderFee: 5 });
-    expect(off).toMatchObject({ status: "differs", differences: [{ column: "incremental_burn_c", expected: -4, got: -2 }, { column: "net_c", expected: 3_644, got: 3_642 }] });
+    const [, off] = checkStudy(study, { ...DEFAULTS, orderFee: 6 });
+    expect(off).toMatchObject({ status: "differs", differences: [{ column: "incremental_burn_c", expected: -2, got: 0 }, { column: "net_c", expected: 2_042, got: 2_040 }] });
   });
   it("doesn't guess what a scenario means", () => {
     const study = readStudy({ rows });
@@ -148,8 +148,8 @@ describe("results that came with the files", () => {
     const columns = ["orders_per_100", "lots_per_100", "orders_shifted_per_100", "lots_shifted_per_100", "event_requests_per_100", "lost_sales_per_event"];
     const read = readCases(columns, { a: [4, 3, 2, 1, 0.25, 6], b: [4, 3, 2, 1, 0.3, 6], c: [1] }, 4);
     expect(read).toEqual({ a: { orders: 4, lots: 3, ordersMoved: 2, lotsMoved: 1, eventRequests: 1, skippedSales: 6 } });
-    const study = readStudy({ rows: [{ logins: 100, events_4wk: 1 }], caseColumns: columns, cases: { a: [4, 3, 2, 1, 0.25, 6] }, fees: { shared_order: 5, auction: 6, parade: 70 }, assumptions: { lotFee: 8 } } as never);
-    expect(study.assumptions).toEqual({ weeks: 4, orderFee: 5, lotFee: 8, eventFee: 70 });
+    const study = readStudy({ rows: [{ logins: 100, events_4wk: 1 }], caseColumns: columns, cases: { a: [4, 3, 2, 1, 0.25, 6] }, fees: { shared_order: 7, auction: 6, parade: 70 }, assumptions: { lotFee: 8 } } as never);
+    expect(study.assumptions).toEqual({ weeks: 4, orderFee: 7, lotFee: 8, eventFee: 70 });
     expect(study.cases.get("a")?.eventRequests).toBe(1);
     expect(readCases(["something else"], { a: [1] }, 4)).toEqual({});
   });

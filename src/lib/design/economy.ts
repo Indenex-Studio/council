@@ -27,9 +27,9 @@ export type NumberKey = { [K in keyof Assumptions]: Assumptions[K] extends numbe
 export const DEFAULTS: Assumptions = {
   jobs: 6, jobPay: 8, fullJobs: 4, taperPercent: 50, payCap: 120,
   hunterShare: 10, hunts: [30, 45], partyBonus: 10, otherMint: 5,
-  stallSales: 8, salePrice: 100, stallFee: 200, rounding: "nearest",
+  stallSales: 8, salePrice: 100, stallFee: 300, rounding: "nearest",
   plots: 30, landTax: 50,
-  orderFee: 4, makers: 3, makerPay: 90, salesPerOrder: 3,
+  orderFee: 5, makers: 2, makerPay: 90, salesPerOrder: 2,
   lotFee: 9, lotPrice: 150,
   eventFee: 250, eventCapacity: 3, weeks: 4,
   orders: 40, ordersMoved: 40, lots: 0, lotsMoved: 0, eventRequests: 0, skippedSales: 0,

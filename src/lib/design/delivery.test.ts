@@ -68,6 +68,17 @@ describe("GitHub next to the stage", () => {
     // A build linked by hand doesn't prove that a merged change is in it.
     expect(texts("Released", merged, ev("releases/tag/v0.4", { release }))[0]).toContain("no published build");
   });
+  it("doesn't take a build linked next to a closed pull request for one that has it", () => {
+    const closed = ev("pull/12", { state: "closed" }), build = ev("releases/tag/v0.4", { release });
+    expect(summary([link("pull/12"), link("releases/tag/v0.4")], known(closed, build)).value).toBe("Pull request 12 was closed without merging");
+    expect(texts("Released", closed, build)).toEqual(["You marked this Released, but pull request 12 was closed without merging."]);
+    expect(texts("Playtest", closed, build)).toEqual(["Pull request 12 was closed without merging."]);
+  });
+  it("says when a build is a pre-release", () => {
+    const e = { ...merged, release: { ...release, prerelease: true } };
+    expect(summary([link("pull/12")], known(e)).value).toBe("In pre-release v0.4");
+    expect(facts(e).at(-1)!.value).toContain("(pre-release)");
+  });
   it("shows missing access as not known, never as failed or not done", () => {
     for (const access of ["denied", "missing", "offline", "limited"] as const) {
       const e = ev("pull/12", { access, title: undefined });

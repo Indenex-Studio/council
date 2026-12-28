@@ -6,6 +6,7 @@ import { endsReply, OpeningThread } from "./openingThread";
 import { untrack } from "svelte";
 import { app } from "./state.svelte";
 import { Flash } from "./flash.svelte";
+import { forgetStudio } from "./design/enabled.svelte";
 import { isCodexHistory, isSavedHistory } from "./codexHistory";
 
 
@@ -144,7 +145,9 @@ class ProjectStore {
   async load() {
     const before = this.workerRequest;
     try {
-      this.list = await api.projectsList();
+      const list = await api.projectsList(), have = new Set(list.map((p) => p.id));
+      for (const p of this.list) if (!have.has(p.id)) forgetStudio(p.id);
+      this.list = list;
       for (const p of this.list) void this.loadParked(p.id);
       // While the stream is down, the workers are asked for when it reopens.
       if (this.streamDown && this.workersApplied) return;

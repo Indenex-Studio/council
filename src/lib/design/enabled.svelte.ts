@@ -22,3 +22,8 @@ class DesignEnabled {
   }
 }
 export const designEnabled = new DesignEnabled();
+
+/** Where this computer keeps drafts, the last import folder and the reader's place in a project's studio. */
+export const memoryKey = (project: string) => "council.design." + project;
+/** After a project is deleted, here or in another window. */
+export function forgetStudio(project: string) { try { localStorage.removeItem(memoryKey(project)); } catch { /* Nothing was kept. */ } }
