@@ -117,7 +117,7 @@ index 1de0ad5a909d64a7923b09a22dad3588f9e99d03..56849d195646a400e97b4f8876a9b290
                <p>{record.item.text}</p>
                <button class="link" onclick={() => openThread(worker!.id, record.item.id)}>Open source {@render arrow()}</button>
 diff --git a/src/views/reviewDashboard.mounted.test.ts b/src/views/reviewDashboard.mounted.test.ts
-index 6b7c98fc9c9e921152064566c25b24b86a6cdc7d..8ea25b364f24f01ff69baef7b6a094f174524420 100644
+index 6b7c98fc9c9e921152064566c25b24b86a6cdc7d..b2c336fca416aecea2d889285c8b12b86fe4c21d 100644
 --- a/src/views/reviewDashboard.mounted.test.ts
 +++ b/src/views/reviewDashboard.mounted.test.ts
 @@ -40,7 +40,7 @@ const body = () => target.textContent!;
@@ -149,7 +149,7 @@ index 6b7c98fc9c9e921152064566c25b24b86a6cdc7d..8ea25b364f24f01ff69baef7b6a094f1
        case "thread_get": return { revision: "snapshot", unchanged: !!(args as { known?: string }).known, ...await page(id) as object };
        case "visual_get": return { id, project_id: "x", mime: "image/png", caption: "Private" };
        default: throw Error(cmd);
-@@ -191,3 +193,210 @@ it("keeps concept approval separate from a revision and excludes foreign items",
+@@ -191,3 +193,299 @@ it("keeps concept approval separate from a revision and excludes foreign items",
    expect(body()).not.toMatch(/Earlier pass|Recorded pass|Pending/);
    expect(button("View decision")).toBeUndefined();
  });
@@ -266,6 +266,95 @@ index 6b7c98fc9c9e921152064566c25b24b86a6cdc7d..8ea25b364f24f01ff69baef7b6a094f1
 +  expect(section("Blocking findings")).toContain("R1 Overlap");
 +});
 +
++// Council records the account with each verdict, and that account is the reviewer (`critical_verdicts`).
++const by = (thread: string, account: string, passed: boolean, at: number, text: string) => {
++  const row = verdict(thread, passed, at, text);
++  return { ...row, data: { ...row.data, by_account: account } };
++};
++
++it("keeps a failure when its reviewer's thread switches accounts and passes", async () => {
++  items = [by("p2", "a", false, 1, "R1 Overlap"), by("p2", "b", true, 2, "Looks right")];
++  await start();
++  expect(check("Independent review")).toBe("Failed");
++  expect(section("Blocking findings")).toContain("R1 Overlap");
++  expect(section("Review notes")).toContain("Looks right");
++  // Only the account that failed it can replace that verdict.
++  items.push(by("p2", "a", true, 3, "R1 is fixed"));
++  button("Refresh").click();
++  await settle();
++  expect(check("Independent review")).toBe("Recorded pass");
++  expect(section("Blocking findings")).toBe("");
++});
++
++it("replaces a failure when the same account reviews again from another thread", async () => {
++  threads = third;
++  items = [by("p2", "a", false, 1, "R1 Overlap"), by("p3", "a", true, 2, "R1 is fixed")];
++  await start();
++  expect(check("Independent review")).toBe("Recorded pass");
++  expect(section("Blocking findings")).toBe("");
++  expect(section("Review notes")).toContain("R1 is fixed");
++  expect(target.querySelector("details")?.textContent).toMatch(/Excluded[^]*R1 Overlap/);
++  items = [by("p2", "a", true, 1, "Looks right"), by("p3", "a", false, 2, "R2 Contrast")];
++  button("Refresh").click();
++  await settle();
++  expect(check("Independent review")).toBe("Failed");
++  expect(section("Review notes")).toBe("");
++});
++
++it("does not revive a thread's earlier pass after it switched accounts", async () => {
++  const revoked = by("p2", "b", true, 2, "Second look");
++  revoked.status = "stale";
++  revoked.data.invalidated = true;
++  items = [by("p2", "a", true, 1, "Looks right"), revoked];
++  await start();
++  expect(check("Independent review")).toBe("Unconfirmed");
++});
++
++// The first page has 100 messages. "Load earlier evidence" brings in the rows before them.
++const paged = (earlier: unknown[], recent: unknown[]) => {
++  page = async id => {
++    const all = (calls("thread_get").at(-1)![1] as { limit: number }).limit > 100;
++    return { thread: worker(id), items: all ? [...earlier, ...recent] : recent, has_older: !all };
++  };
++};
++
++it.each([[true, null], [false, null], [false, head.slice(0, 8)]])("stays unconfirmed when an older review without a full commit is loaded (passed: %s, commit: %j)", async (passed, commit) => {
++  paged([verdict("p2", passed, 1, "No commit", commit as string)], [message(2), report(head, 3)]);
++  task = { latest_review: { passed, commit, summary: "", by_thread: "p2", at: 1 }, reviews_failed: passed ? 0 : 1 };
++  await start();
++  const unconfirmed = () => {
++    expect(check("Author proof")).toBe("Unconfirmed");
++    expect(check("Independent review")).toBe("Unconfirmed");
++    expect(button("View decision").disabled).toBe(true);
++  };
++  unconfirmed();
++  button("Load earlier").click();
++  await settle();
++  expect(body()).toContain("No commit");
++  expect(button("Load earlier")).toBeUndefined();
++  unconfirmed();
++  button("View decision").click();
++  await settle();
++  expect(app.view.kind).toBe("ask");
++});
++
++it("does not confirm a pass by loading another reviewer's failure without a commit", async () => {
++  threads = third;
++  const failure = verdict("p2", false, 1, "R1 Overlap", null as unknown as string);
++  paged([failure], [verdict("p3", true, 2, "Looks right")]);
++  task = { reviews_failed: 1 };
++  await start();
++  expect(check("Independent review")).toBe("Unconfirmed");
++  button("Load earlier").click();
++  await settle();
++  expect(body()).toContain("R1 Overlap");
++  expect(check("Independent review")).toBe("Unconfirmed");
++  paged([], [failure, verdict("p3", true, 2, "Looks right"), verdict("p2", true, 3, "R1 is fixed")]);
++  button("Refresh").click();
++  await settle();
++  expect(check("Independent review")).toBe("Recorded pass");
++});
++
 +// The ordinary correction: a failed review, a message, then a new commit with its own evidence.
 +const corrected = () => [verdict("p2", false, 1, "R12 Overlap", old), message(2), report(head, 3)];
 +const usable = () => {
@@ -361,7 +450,7 @@ index 6b7c98fc9c9e921152064566c25b24b86a6cdc7d..8ea25b364f24f01ff69baef7b6a094f1
 +  expect(select().value).toBe("p1");
 +});
 diff --git a/src/views/reviewEvidence.ts b/src/views/reviewEvidence.ts
-index be45d30e4a5b64ed7e4591c03c387d1ed6b3da7a..f260537170d42c3a02698ff75a85320a56c789c8 100644
+index be45d30e4a5b64ed7e4591c03c387d1ed6b3da7a..9e61d6c2dfd9ac04baaa14fa7435806bce778455 100644
 --- a/src/views/reviewEvidence.ts
 +++ b/src/views/reviewEvidence.ts
 @@ -32,7 +32,9 @@ export async function readQueue(projectId: string) {
@@ -375,7 +464,7 @@ index be45d30e4a5b64ed7e4591c03c387d1ed6b3da7a..f260537170d42c3a02698ff75a85320a
      holds: holds?.holds.filter(h => h.hold.project === projectId), moreHolds: holds?.next != null };
  }
  
-@@ -69,33 +71,61 @@ export async function readEvidence(queue: Queue, worker: Thread, limit: number)
+@@ -69,33 +71,67 @@ export async function readEvidence(queue: Queue, worker: Thread, limit: number)
    }
    const items = view.items.filter(i => i.thread_id === worker.id);
    const requests = queue.requests.filter(d => d.signoff_for === worker.id);
@@ -390,9 +479,12 @@ index be45d30e4a5b64ed7e4591c03c387d1ed6b3da7a..f260537170d42c3a02698ff75a85320a
 -    return [{ item, proof, commit, invalid: !!invalid, at: item.created_at }];
 +    const by = item.kind === "review" ? data?.by_thread : null;
 +    const reviewer: string | null = typeof by === "string" && by && by !== worker.id ? by : null;
++    // Verdicts belong to the account that gave them. Records without one go by their thread, as in `decide`.
++    const account = data?.by_account;
++    const identity = reviewer && (typeof account === "string" && account ? "account:" + account : "thread:" + reviewer);
 +    // A pass needs a reviewer that is still known. Without one it is shown, but never counts.
 +    const unidentified = item.kind === "review" && (!reviewer || (data?.passed === true && !queue.reviewers.has(reviewer)));
-+    return [{ item, index, proof, commit, reviewer, unidentified, invalid: !!invalid, at: item.created_at }];
++    return [{ item, index, proof, commit, reviewer, identity, unidentified, invalid: !!invalid, at: item.created_at }];
    });
    // A recorded revision is a scope for reading, never a claim about live HEAD.
    const reviews = records.filter(r => r.item.kind === "review");
@@ -418,24 +510,27 @@ index be45d30e4a5b64ed7e4591c03c387d1ed6b3da7a..f260537170d42c3a02698ff75a85320a
 +  const latestCommit = ahead ? sha(ahead.commit) : last?.commit ?? null;
 +  const newest = recent[0]?.at ?? 0;
 +  const conflict = own.some(o => !timeValid(o.at) || reviews.some(r => r.index > o.index && r.at < o.at));
-+  // A review that can't be placed before this commit's evidence may be about a newer commit.
-+  const unplaced = !!last && last.commit !== commit && (!timeValid(last.at) || last.at > newest);
++  // A latest review without a commit, or that can't be placed before this commit's evidence, may be about it or a newer one.
++  const unplaced = !!last && last.commit !== commit && (!last.commit || !timeValid(last.at) || last.at > newest);
 +  const unread = !!ahead && (!latestCommit || latestCommit === commit || ahead.at >= newest);
 +  const uncertain = !!(conflict || unplaced || unread || own[0]?.invalid);
 +  const askedAfter = (r: { index: number }) => items.slice(r.index + 1).some(i => i.kind === "user" && i.status !== "failed");
 +  const askedSince = own.length > 0 && askedAfter(own[0]);
 +
-+  // As `critical_verdicts`: each reviewer's latest verdict counts, so nobody erases somebody else's
-+  // failure. The identity is used up before the verdict is checked, so an invalidated one never
-+  // brings back that reviewer's previous pass.
-+  const seen = new Set<string>();
-+  const latest = own.filter(r => !r.reviewer || (!seen.has(r.reviewer) && seen.add(r.reviewer)));
++  // As `critical_verdicts`: each account's latest verdict counts, from whichever thread, so nobody erases
++  // somebody else's failure. The identity is used up before the verdict is checked, so an invalidated one
++  // never brings back that reviewer's previous pass. A thread that switched accounts gives one pass at most.
++  const newestBy = (key: "identity" | "reviewer") => (r: typeof own[number]) => !r[key] || own.find(o => o[key] === r[key]) === r;
++  const latest = own.filter(newestBy("identity"));
 +  const failures = latest.filter(r => r.reviewer && !r.invalid && r.item.status === "failed" && r.item.data?.passed === false);
-+  const passes = latest.filter(r => !r.unidentified && !r.invalid && r.item.status === "passed" && r.item.data?.passed === true);
++  const passes = latest.filter(newestBy("reviewer")).filter(r => !r.unidentified && !r.invalid && r.item.status === "passed" && r.item.data?.passed === true);
 +  // A failure that can't be attributed, was invalidated or isn't loaded doesn't count as one, but no pass outweighs it.
 +  const failedVerdict = (i: Item) => i.data?.passed !== true || i.status === "failed";
 +  const loadedFailures = reviews.filter(r => r.item.data?.invalidated !== true && failedVerdict(r.item)).length;
++  // Nor does it outweigh a failure without a commit, unless that reviewer has given a verdict here since.
 +  const unresolved = latest.some(r => !failures.includes(r) && failedVerdict(r.item)) ||
++    reviews.some(r => !r.commit && r.item.data?.invalidated !== true && failedVerdict(r.item) &&
++      !own.some(o => o.identity && o.identity === r.identity && o.index > r.index)) ||
 +    (view.has_older && (!task || task.reviews_failed > loadedFailures));
 +  const passed = !failures.length && !unresolved && last?.commit === commit && passes.some(r => !askedAfter(r));
    const proof = matching.find(r => r.proof)?.proof;
@@ -446,7 +541,7 @@ index be45d30e4a5b64ed7e4591c03c387d1ed6b3da7a..f260537170d42c3a02698ff75a85320a
    const pending = requests.filter(d => commit && !d.concept_only && d.signoff_sha === commit && timeValid(d.ts));
    const other = requests.filter(d => !pending.includes(d));
    const decision = pending.length === 1 && requests.length === 1 && pending[0].images.length > 0 ? pending[0] : null;
-@@ -103,8 +133,8 @@ export async function readEvidence(queue: Queue, worker: Thread, limit: number)
+@@ -103,8 +139,8 @@ export async function readEvidence(queue: Queue, worker: Thread, limit: number)
    const preview = image && image.project_id === queue.projectId && image.thread_id === worker.id && image.id === decision?.images[0] &&
      image.mime.startsWith("image/") ? image : null;
  
