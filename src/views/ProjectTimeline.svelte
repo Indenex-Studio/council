@@ -5,12 +5,13 @@
   import DeliveryStatus from "../lib/DeliveryStatus.svelte";
   import MessageImages from "../lib/MessageImages.svelte";
   import { imageInput } from "../lib/images.svelte";
-  import { Timeline } from "../lib/timeline.svelte";
+  import { PAGE, Timeline } from "../lib/timeline.svelte";
   import { projectDraft } from "../lib/projectDrafts.svelte";
   import { onMount, tick, untrack } from "svelte";
   import { isSend } from "../lib/enter";
   import ToolRun from "../lib/ToolRun.svelte";
-  import { groupItems } from "../lib/toolrun";
+  import { projectBlocks } from "../lib/workerUpdates";
+  import WorkerUpdates from "./chat/WorkerUpdates.svelte";
   import CopyButton from "../lib/CopyButton.svelte";
   import JumpNav from "../lib/JumpNav.svelte";
   import MicButton from "../lib/MicButton.svelte";
@@ -81,9 +82,15 @@
     }
     if (!timeline.active) return;
     scroller?.dispatchEvent(new Event("unpin"));
+    const batch = containing(id);
+    if (batch) {
+      openUpdates[batch.id] = true;
+      await tick();
+      if (!timeline.active) return;
+    }
     const el = scroller?.querySelector<HTMLElement>(`[data-item="${CSS.escape(id)}"]`);
     if (!el) return;
-    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    el.scrollIntoView({ block: "center", behavior: batch ? "instant" : "smooth" });
     el.classList.add("flash");
     setTimeout(() => el.classList.remove("flash"), 2200);
   }
@@ -112,7 +119,11 @@
       e.preventDefault();
       openIndex();
     } else if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
-      if (menuOpen || picking) {
+      const details = e.target instanceof Element && e.target.closest<HTMLDetailsElement>("details.worker-updates[open]");
+      if (details) {
+        details.open = false;
+        details.querySelector("summary")?.focus();
+      } else if (menuOpen || picking) {
         menuOpen = picking = false;
         moreButton.focus();
       } else if (showIndex) closeIndex();
@@ -122,7 +133,6 @@
       }
     }
   }
-  const blocks = $derived(groupItems(items));
   function day(item?: Item) {
     return item?.created_at ? new Date(item.created_at).toDateString() : "";
   }
@@ -160,6 +170,43 @@
   const reviewerId = $derived(c?.reviewer?.id);
   const seatIds = $derived([coordinatorId, reviewerId].filter((x): x is string => !!x));
   const hasOlder = $derived(c?.has_older);
+  const group = projectBlocks();
+  const blocks = $derived(group(items, coordinatorId));
+  const openUpdates = $state<Record<string, boolean>>({});
+  const containing = (id: string) => blocks.find(b => b.updates?.some(u => u.item.id === id));
+
+  // An Index destination may arrive in an older page. Reveal its row before
+  // JumpNav measures it, then position it within the disclosure's own list.
+  let destination = untrack(() => app.focusItem);
+  $effect.pre(() => {
+    if (!destination) return;
+    const id = destination;
+    const batch = containing(id);
+    if (!batch) {
+      if (items.some(i => i.id === id) || (timeline.verified && !hasOlder)) destination = null;
+      return;
+    }
+    destination = null;
+    openUpdates[batch.id] = true;
+    void tick().then(() => {
+      const row = scroller?.querySelector<HTMLElement>(`li[data-item="${CSS.escape(id)}"]`);
+      const list = row?.parentElement;
+      if (timeline.active && list && row) list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    });
+  });
+
+  // A full tail of push notes can displace its own context and stop the
+  // count at PAGE. Extend that first window once via normal history paging.
+  // Any further backfill is explicit, using Load older messages.
+  let extended = false;
+  $effect.pre(() => {
+    if (extended || destination || !timeline.verified || timeline.loading || timeline.error || !hasOlder || items.length < PAGE) return;
+    if (items.filter(i => i.kind !== "approval" || i.status !== "open").length > PAGE) return;
+    const first = blocks.find(b => b.item?.kind !== "approval");
+    if (!first?.updates || first.updates.length < PAGE / 2) return;
+    extended = true;
+    untrack(() => void timeline.older());
+  });
   let searchItems = $state.raw<Item[] | null>(null);
   $effect(() => {
     if (!showIndex || !hasOlder) return;
@@ -381,7 +428,7 @@
   </div>
   {#if showIndex}
     <div class="search" bind:this={search}>
-      <ChatIndex projectId={project.id} items={searchItems ?? items} {seatIds} onJump={jumpTo} onClose={closeIndex} />
+      <ChatIndex projectId={project.id} items={searchItems ?? items} {seatIds} {coordinatorId} onJump={jumpTo} onClose={closeIndex} />
     </div>
   {/if}
 
@@ -431,7 +478,9 @@
       {#if day(first) && day(first) !== day(previous?.item ?? previous?.tools?.at(-1))}
         <div class="day muted small">{day(first) === today ? "Today" : new Date(first.created_at).toLocaleDateString(undefined, { dateStyle: "medium" })}</div>
       {/if}
-      {#if b.tools}
+      {#if b.updates}
+        <WorkerUpdates updates={b.updates} projectId={project.id} {today} bind:open={openUpdates[b.id]} />
+      {:else if b.tools}
         <ToolRun tools={b.tools} active={bi === blocks.length - 1 && !!((coordinator && c?.coordinator_running) || (reviewer && c?.reviewer_running))} />
       {:else}
       {@const i = b.item}
@@ -455,7 +504,7 @@
           {/if}
         </div>
       {:else if i.kind === "note"}
-        <div class="note small muted"><ThreadText text={i.text.replace(/^\[Council\]\s*/, "")} projectId={project.id} /></div>
+        <div class="note small muted" data-item={i.id}><ThreadText text={i.text.replace(/^\[Council\]\s*/, "")} projectId={project.id} /></div>
       {:else if i.kind === "tool"}
         <button class="ghost tool small row" onclick={() => (expanded[i.id] = !expanded[i.id])}>
           <span class="mono ell grow">{i.label === "mcp" ? "⚙ " : "$ "}{i.text}</span><span class="muted">{i.status === "running" ? "…" : i.status === "error" ? "failed" : ""}</span>
@@ -586,6 +635,8 @@
     padding: 18px max(10px, (100% - var(--measure)) / 2) 8px;
     scroll-padding-block: 12px 52px;
     scrollbar-gutter: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
   }
   .day { display: flex; gap: 16px; align-items: center; }
   .day::before, .day::after { content: ""; height: 1px; background: var(--border); flex: 1; }

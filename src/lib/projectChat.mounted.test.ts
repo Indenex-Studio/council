@@ -3,9 +3,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mount, tick, unmount } from "svelte";
 import { invoke } from "@tauri-apps/api/core";
 import ProjectChat from "../views/ProjectChat.svelte";
-import { api, type Item, type Project, type ProjectChat as Snapshot, type Thread } from "./api.svelte";
+import { api, type Item, type Project, type ProjectChat as Snapshot, type Thread, type ThreadEvent } from "./api.svelte";
 import { forgetHistory, historyCache, PAGE } from "./historyCache";
 import { projectDraft } from "./projectDrafts.svelte";
+import { projects } from "./projects.svelte";
 import { app } from "./state.svelte";
 
 // Catch every IPC outside the explicitly requested reads and answers below.
@@ -13,7 +14,13 @@ vi.hoisted(() => Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {
 vi.mock("@tauri-apps/api/core", async original => ({
   ...await original<typeof import("@tauri-apps/api/core")>(), invoke: vi.fn(),
 }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+let threadEvent: (event: { payload: ThreadEvent }) => void;
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, cb: typeof threadEvent) => {
+    if (name === "thread-event") threadEvent = cb;
+    return () => {};
+  },
+}));
 
 const project = {
   id: "garden", name: "Spring print edition", coordinator_account_id: "lead", reviewer_account_id: null,
@@ -54,6 +61,7 @@ afterEach(async () => {
   target.remove();
   target.removeAttribute("style");
   forgetHistory(null);
+  projects.threads = {};
   app.view = { kind: "ask" };
   app.accounts = [];
   vi.useRealTimers();
@@ -232,4 +240,198 @@ it("reserves the keyboard inset only when the visual viewport shrinks without la
   viewport.dispatchEvent(new Event("resize"));
   expect(root.style.marginBottom).toBe("0px");
   expect(document.activeElement).toBe(field());
+});
+
+// Heartbeat notifications are delivered individually on the coordinator's timeline.
+const automatic = "Council starts an independent review once the session marks its last commit finished, or when the branch stays unchanged for a while.";
+function pushNote(n: number, suffix = automatic): Item {
+  const sha = n.toString(16).padStart(40, "a");
+  return {
+    ...question, id: "push-" + n, kind: "note", label: "Council", created_at: new Date(2026, 4, 3, 12, n).getTime(),
+    text: `[Council] Claude web thread ${n} pushed claude/index-${n} at ${sha}. ${suffix}`,
+  };
+}
+const groups = () => [...target.querySelectorAll<HTMLDetailsElement>(".scroll details.worker-updates")];
+const summaries = () => groups().map(g => g.querySelector("summary")!.textContent.trim());
+const notices = () => [...target.querySelectorAll<HTMLElement>("details.worker-updates ol li[data-item]")];
+async function toggleUpdates() {
+  groups()[0].querySelector("summary")!.click();
+  await settle();
+}
+
+it("groups pushes without an earlier reply and preserves the reader's choice across live arrivals", async () => {
+  projects.threads = { [project.id]: [{ kind: "worker", number: 2, id: "layout", title: "Layout" } as Thread] };
+  const read = vi.spyOn(api, "projectChat").mockResolvedValue({ ...snapshot(), items: [pushNote(1)] });
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  const append = (n: number) => threadEvent({ payload: { kind: "item", thread_id: "coord", item: pushNote(n) } });
+  expect(summaries()).toEqual(["Worker updates (1)"]);
+  append(2);
+  await tick();
+  expect(summaries()).toEqual(["Worker updates (2)"]);
+  expect(groups()[0].open).toBe(false);
+  expect(notices()).toHaveLength(0);
+  expect(target.textContent).not.toContain("claude/index-1");
+  await toggleUpdates();
+  append(3);
+  await tick();
+  expect(groups()[0].open).toBe(true);
+  expect(summaries()).toEqual(["Worker updates (3)"]);
+  expect(notices().map(row => row.dataset.item)).toEqual(["push-1", "push-2", "push-3"]);
+  const second = notices()[1];
+  expect(second.textContent.replace(/\s+/g, " ")).toContain(pushNote(2).text);
+  expect(second.querySelector("time")?.dateTime).toBe(new Date(pushNote(2).created_at).toISOString());
+  expect(second.querySelector("a.thread-link")?.textContent).toBe("thread 2");
+  expect(app.view).toEqual({ kind: "project", id: project.id, section: "chat" });
+  await toggleUpdates();
+  expect(notices()).toHaveLength(0);
+  expect(read).toHaveBeenCalledOnce();
+});
+
+it("leaves uncertain checkpoints, errors and permissions visible between same-day runs", async () => {
+  const checkpoint = "This may be a checkpoint. Confirm completion in Claude before review.";
+  const blocked = { ...pushNote(7), text: "[Council] Thread 25 is blocked. The proof needs your permission." };
+  const error: Item = { ...pushNote(6), kind: "error", text: "Could not read the branch" };
+  const tomorrow = { ...pushNote(9), created_at: new Date(2026, 4, 4, 12).getTime() };
+  const items = [
+    { ...question, kind: "assistant" as const, text: "Checking margins" }, pushNote(1), pushNote(2),
+    pushNote(3, checkpoint), pushNote(4), pushNote(5), error, blocked, { ...request, created_at: blocked.created_at },
+    pushNote(8), tomorrow,
+  ];
+  vi.spyOn(api, "projectChat").mockResolvedValue({ ...snapshot(), items });
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  expect(summaries()).toEqual(["Worker updates (2)", "Worker updates (2)", "Worker updates (1)", "Worker updates (1)"]);
+  expect(notices()).toHaveLength(0);
+  for (const text of ["Checking margins", checkpoint, error.text, "Thread 25 is blocked", request.text]) {
+    expect(target.textContent).toContain(text);
+  }
+  expect(button("Approve")?.disabled).toBe(false);
+  expect(button("Deny")?.disabled).toBe(false);
+});
+
+it("keeps only the expanded run open when an older page extends it at the front", async () => {
+  const tail = [pushNote(3), { ...question, created_at: pushNote(4).created_at }, pushNote(5)];
+  vi.spyOn(api, "projectChat").mockResolvedValueOnce({ ...snapshot(), items: tail, has_older: true })
+    .mockResolvedValueOnce({ ...snapshot(), items: [pushNote(1), pushNote(2), ...tail] });
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  await toggleUpdates();
+  button("Load older messages")!.click();
+  await settle();
+  expect(groups().map(g => g.open)).toEqual([true, false]);
+  expect(notices().map(row => row.dataset.item)).toEqual(["push-1", "push-2", "push-3"]);
+});
+
+it("finds a push in unloaded history and opens just its group at the matching item", async () => {
+  const tail = [{ ...question, created_at: pushNote(3).created_at }, pushNote(4)];
+  const read = vi.spyOn(api, "projectChat").mockResolvedValueOnce({ ...snapshot(), items: tail, has_older: true })
+    .mockResolvedValue({ ...snapshot(), items: [pushNote(1), pushNote(2), ...tail] });
+  vi.spyOn(api, "indexList").mockResolvedValue({ items: [], categories: [], tags: [], unindexed: 0 });
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  toggle("Index").click();
+  await settle();
+  const search = target.querySelector<HTMLInputElement>('[aria-label="Search this chat"]')!;
+  search.value = "claude/index-2";
+  search.dispatchEvent(new Event("input", { bubbles: true }));
+  await tick();
+  expect(notices()).toHaveLength(0);
+  const result = target.querySelector<HTMLButtonElement>(".cindex .list button")!;
+  expect(result.textContent).toContain(search.value);
+  // jsdom lacks scrollIntoView. Verify the actual target after the asynchronous expansion.
+  const scroll = vi.fn();
+  HTMLElement.prototype.scrollIntoView = scroll;
+  try {
+    result.click();
+    await settle();
+    expect(read).toHaveBeenLastCalledWith(project.id, undefined);
+    expect(groups().map(g => g.open)).toEqual([true, false]);
+    expect(notices().map(row => row.dataset.item)).toEqual(["push-1", "push-2"]);
+    expect(scroll.mock.contexts).toContain(notices()[1]);
+  } finally {
+    Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  }
+});
+
+it("keeps a large batch with its coordinator and preserves keyboard access on narrow screens", async () => {
+  const pushes = Array.from({ length: 48 }, (_, i) => pushNote(i + 1));
+  const reply: Item = { ...question, id: "reply", kind: "assistant", created_at: pushes[0].created_at - 1 };
+  const items = [reply, ...pushes, request];
+  const read = vi.spyOn(api, "projectChat").mockImplementation(async (_, limit) => ({
+    ...snapshot(), items: limit ? items.slice(-limit) : items, has_older: !!limit && items.length > limit,
+  }));
+  projects.threads = { [project.id]: [{ kind: "worker", number: 2, id: "layout", title: "Layout" } as Thread] };
+  target.style.width = "320px";
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  expect(read.mock.calls.map(call => call[1])).toEqual([PAGE, PAGE * 2]);
+  expect(summaries()).toEqual(["Worker updates (48)"]);
+  const batch = groups()[0];
+  expect(batch.previousElementSibling?.getAttribute("data-item")).toBe("reply");
+  const summary = batch.querySelector("summary")!;
+  summary.focus();
+  await toggleUpdates();
+  const list = batch.querySelector("ol")!;
+  expect(list.tabIndex).toBe(0);
+  const link = list.querySelector("a")!;
+  link.focus();
+  for (const width of ["1280px", "760px", "320px"]) {
+    target.style.width = width;
+    window.dispatchEvent(new Event("resize"));
+    await tick();
+    expect(document.activeElement).toBe(link);
+    expect(groups()[0]).toBe(batch);
+    expect(button("Approve")?.disabled).toBe(false);
+  }
+  link.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await settle();
+  expect(document.activeElement).toBe(summary);
+  expect(batch.open).toBe(false);
+  expect(notices()).toHaveLength(0);
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("never folds lookalikes from people, partial notices or additional instructions", async () => {
+  const exact = pushNote(1);
+  const messages: Partial<Item>[] = [
+    { kind: "user" }, { kind: "assistant" }, { kind: "system" }, { label: "Claude" },
+    { text: exact.text + " Please approve." }, { text: exact.text + "\nBlocked on a question." },
+    { text: exact.text.replace("Council starts", "Council may start") },
+    { text: exact.text.replace(/a{39}1/, "abc123") }, { text: exact.text.replace("[Council] ", "") },
+    { status: "failed" }, { data: { warning: true } }, { ref: "other" }, { created_at: 0 },
+  ];
+  const items = messages.map((change, n) => ({ ...exact, id: "manual-" + n, ...change }));
+  vi.spyOn(api, "projectChat").mockResolvedValue({ ...snapshot(), items: [exact, ...items, pushNote(2)] });
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  expect(summaries()).toEqual(["Worker updates (1)", "Worker updates (1)"]);
+  expect(target.querySelectorAll(".scroll .note")).toHaveLength(items.length - 2);
+  expect(target.querySelector(".scroll .user")?.textContent).toContain("Claude web thread 1");
+  expect(target.querySelector(".scroll .assistant")?.textContent).toContain("Claude web thread 1");
+  expect(target.textContent).toContain("Blocked on a question.");
+});
+
+it("keeps a focused link in the first page when a live burst exceeds the cache window", async () => {
+  const items = [pushNote(1)];
+  projects.threads = { [project.id]: [{ kind: "worker", number: 1, id: "index", title: "Index" } as Thread] };
+  vi.spyOn(api, "projectChat").mockImplementation(async (_, limit) => ({
+    ...snapshot(), items: items.slice(-(limit ?? items.length)), has_older: !!limit && items.length > limit,
+  }));
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  await toggleUpdates();
+  const link = target.querySelector<HTMLAnchorElement>("details a.thread-link")!;
+  link.focus();
+  for (let n = 2; n <= 67; n++) {
+    const item = pushNote(n);
+    items.push(item);
+    threadEvent({ payload: { kind: "item", thread_id: "coord", item } });
+  }
+  await tick();
+  expect(document.activeElement).toBe(link);
+  await vi.advanceTimersByTimeAsync(120);
+  expect(summaries()).toEqual(["Worker updates (67)"]);
+  expect(notices()).toHaveLength(67);
+  expect(document.activeElement).toBe(link);
 });

@@ -2,8 +2,12 @@
   // The project chat's own index: one line per question (from Council's Index), and a search over every
   // message in the chat. Picking a line jumps to that message.
   import { api, type IndexTopic, type Item } from "./api.svelte";
+  import { workerUpdate } from "./workerUpdates";
 
-  let { projectId, items, seatIds, onJump, onClose }: { projectId: string; items: Item[]; seatIds: string[]; onJump: (itemId: string) => void; onClose: () => void } = $props();
+  let { projectId, items, seatIds, coordinatorId, onJump, onClose }: {
+    projectId: string; items: Item[]; seatIds: string[]; coordinatorId?: string;
+    onJump: (itemId: string) => void; onClose: () => void;
+  } = $props();
 
   let q = $state("");
   let topics = $state<IndexTopic[]>([]);
@@ -44,7 +48,7 @@
   // Without a search: your messages that aren't indexed yet. With one: every matching message.
   const messages = $derived(
     items
-      .filter((i) => (i.kind === "user" || i.kind === "assistant") && i.text.trim())
+      .filter((i) => (i.kind === "user" || i.kind === "assistant" || (words.length && workerUpdate(i, coordinatorId))) && i.text.trim())
       .filter((i) => (words.length ? has(i.text) : i.kind === "user" && !indexed.has(i.id)))
       .slice()
       .reverse()
