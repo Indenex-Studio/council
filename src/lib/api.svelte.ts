@@ -693,6 +693,8 @@ export type ParkStatus = "parked" | "next" | "doing" | "done" | "dropped";
 export interface Parked {
   id: string;
   project_id: string;
+  /** Independent of status. Older servers omit this, so recover those cards under All. */
+  category?: "mine" | "missed" | "legacy";
   title: string;
   detail: string;
   status: ParkStatus;
