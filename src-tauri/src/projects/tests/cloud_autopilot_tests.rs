@@ -1891,7 +1891,7 @@ impl LostReview {
     fn github(&self, up: bool) {
         use std::os::unix::fs::PermissionsExt;
         let gh = self.d.path().join("maybe-gh");
-        fs::write(&gh, "#!/bin/sh\ndir=$(dirname \"$0\")\n[ -f \"$dir/gh-down\" ] && { echo 'error connecting to api.github.com' >&2; exit 1; }\nexec \"$dir/fake\" \"$@\"\n").unwrap();
+        fs::write(&gh, "#!/bin/sh\ndir=$(dirname \"$0\")\n[ -f \"$dir/gh-once\" ] && { rm \"$dir/gh-once\"; echo 'error connecting to api.github.com' >&2; exit 1; }\n[ -f \"$dir/gh-down\" ] && { echo 'error connecting to api.github.com' >&2; exit 1; }\nexec \"$dir/fake\" \"$@\"\n").unwrap();
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
         if up { let _ = fs::remove_file(self.d.path().join("gh-down")); } else { self.touch("gh-down"); }
         self.st.settings.write().unwrap().gh_path = gh.display().to_string();
@@ -2065,6 +2065,22 @@ async fn nothing_is_recorded_for_archived_work() {
     }
 }
 
+/// One request to GitHub fails while a saved verdict is checked. The next pass records it; in between
+/// nobody is asked for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verdict_check_that_fails_once_asks_nobody() {
+    let l = lost_review(false).await;
+    l.said("assistant", "Codex", &l.verdict_line("PASS"), 11);
+    l.quiet(11);
+    l.github(true);
+    l.touch("gh-once");
+    l.pass().await;
+    assert!(!l.d.path().join("gh-once").exists(), "GitHub was read");
+    assert_eq!((l.asked().len(), l.questions(), l.verdicts()), (0, 0, vec![]));
+    l.pass().await;
+    assert_eq!((l.asked().len(), l.questions(), l.verdicts()), (0, 0, vec![true]));
+}
+
 /// The review's final answer is saved, but GitHub can't be read to check it. Nobody is asked again and
 /// nothing takes its place, however long that lasts. It is said once, and the verdict is recorded once
 /// GitHub is back.
@@ -2148,7 +2164,8 @@ async fn a_lost_review_is_not_replaced_before_a_saved_verdict_is_read() {
     let l = lost_review(false).await;
     let other = l.answered(&l.account("second"), &l.verdict_line("PASS"));
     l.lost_for(50);
-    l.sql("UPDATE threads SET cloud_monitor=json_set(cloud_monitor,'$.last_event',?2) WHERE id=?1", rusqlite::params![other.id, now_ms() - 3_600_000]);
+    let hour_ago = now_ms() - 3_600_000;
+    l.sql("UPDATE threads SET cloud_monitor=json_set(cloud_monitor,'$.last_event',?2,'$.since',?2), updated_at=?2 WHERE id=?1", rusqlite::params![other.id, hour_ago]);
     autopilot::advance(&l.st, &l.sink, &l.t.id).await;
     assert_eq!((l.steps("lost:"), reviewers(&l.st, &l.t).len()), (0, 1), "{:?}", autopilot::history(&l.st, &l.t.id));
     autopilot::reconcile(&l.st, &l.sink).await;
