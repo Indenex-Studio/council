@@ -68,15 +68,15 @@ function systemOf(path: string): string | undefined {
 export function toPage(path: string, source: string): Page {
   const { meta, body } = frontMatter(source.replace(/^\uFEFF/, ""));
   const heads = headings(body);
-  return compact<Page>({
-    id: path, path, markdown: body, headings: heads,
+  return { headings: heads, ...compact<Omit<Page, "headings">>({
+    id: path, path, markdown: body,
     title: text(own(meta, "title")) ?? heads[0]?.title ?? words(stem(path)),
     system: text(own(meta, "system"), 80) ?? systemOf(path),
     state: evidenceState(own(meta, "state") ?? own(meta, "status")),
     owner: text(own(meta, "owner") ?? own(meta, "author"), 120),
     date: date(own(meta, "date") ?? own(meta, "updated")) ?? statedDate(body),
     pinned: isReadme(path) || undefined,
-  });
+  }) };
 }
 
 /** Paths that a page links to, each once, within the import. A folder stands for its README. */

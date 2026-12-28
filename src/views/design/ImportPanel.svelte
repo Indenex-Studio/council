@@ -114,7 +114,7 @@
   });
   const bringIn = () => run("import", async () => {
     await api.designImport(project.id, checked, preview!.revision);
-    await studio.load();
+    await studio.load(true);
     preview = null;
     done = "Imported. This version is open now.";
   });
@@ -131,6 +131,8 @@
     preview = null;
     done = "Council's copies are removed. Notes, decisions and the source folder are untouched.";
   });
+  /** The open version again, though Council's own copies of it no longer match. */
+  const repair = $derived(!!preview && !preview.same && preview.revision === studio.state.current);
   async function askClear() { clearing = true; await tick(); keep?.focus(); }
   async function leaveClearing() { clearing = false; await tick(); remove?.focus(); }
 </script>
@@ -175,8 +177,8 @@
 
   {#if preview && !work}
     <section class="preview" aria-labelledby="import-result">
-      <h3 id="import-result" bind:this={result} tabindex="-1">{preview.same ? "Nothing changed" : first ? "Ready to import" : "What would change"}</h3>
-      <p class="muted">{preview.same ? "The folder has the same files as the version that is open." : `${preview.label ? preview.label + ". " : ""}${files(preview.files)}, ${size(preview.bytes)}. Nothing is saved yet.`}</p>
+      <h3 id="import-result" bind:this={result} tabindex="-1">{preview.same ? "Nothing changed" : first ? "Ready to import" : repair ? "Council's copies are damaged" : "What would change"}</h3>
+      <p class="muted">{preview.same ? "The folder has the same files as the version that is open." : repair ? "This folder has the same files as the version that is open. Import it again to repair Council's copies." : `${preview.label ? preview.label + ". " : ""}${files(preview.files)}, ${size(preview.bytes)}. Nothing is saved yet.`}</p>
       {#if !preview.same}<div class="act"><button class="primary" onclick={bringIn}>Import {files(preview.files)}</button><button onclick={() => (preview = null)}>Not now</button></div>{/if}
       {#each groups as g (g.id)}
         <details open={g.paths.length <= 8}>

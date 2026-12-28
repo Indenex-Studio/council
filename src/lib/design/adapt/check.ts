@@ -45,7 +45,8 @@ export function list<T>(v: unknown, max: number, read: (item: unknown) => T | un
   return out;
 }
 export const texts = (v: unknown, max = 50, length = 300) => [...new Set(list(v, max, x => text(x, length)))];
-/** Leaves out keys without a value, so that "not stated" stays different from an empty value. */
+/** Leaves out keys without a value and empty lists, so that "not stated" stays different from an empty value.
+    A list that a type requires is added after this. */
 export function compact<T extends object>(o: T): T {
   for (const k of Object.keys(o) as (keyof T)[]) if (o[k] === undefined || (Array.isArray(o[k]) && !(o[k] as unknown[]).length)) delete o[k];
   return o;

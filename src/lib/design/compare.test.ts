@@ -43,3 +43,9 @@ it("folds long stretches without a change", () => {
   const out = blocks(compareLines(a.join("\n"), b.join("\n")));
   expect(out.map(x => x.skipped?.length ?? -x.lines.length)).toEqual([17, -8, 16]);
 });
+
+it("compares pages with more lines than a call can have arguments", () => {
+  const n = 150_000;
+  expect(counts(compareLines("a\n".repeat(n), "b\n".repeat(n)))).toEqual({ added: n, removed: n });
+  expect(counts(compareLines("same\n", "b\n".repeat(n) + "same\n"))).toEqual({ added: n, removed: 0 });
+});

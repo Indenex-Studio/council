@@ -479,7 +479,8 @@ pub fn preview(st: &AppState, project_id: &str, path: &str) -> Result<ImportPrev
     let mut removed: Vec<String> = gone.into_values().flatten().map(String::from).collect();
     removed.sort();
     Ok(ImportPreview {
-        same: current.as_ref() == Some(&scan.revision),
+        // Damaged copies are not the same: the window then offers to import the folder again.
+        same: current.as_ref() == Some(&scan.revision) && complete(&store::revisions_dir(st, project_id).join(&scan.revision), &scan.files),
         files: scan.files.len(),
         bytes: scan.files.iter().map(|f| f.bytes).sum(),
         revision: scan.revision,
@@ -542,9 +543,9 @@ pub(super) fn import_as(st: &AppState, run: &Running, path: &str, revision: &str
     store::state(st, project_id)
 }
 
-/// Whether a stored revision still has all its files.
+/// Whether a stored revision still has all its files, byte for byte.
 fn complete(dir: &Path, files: &[StoredFile]) -> bool {
-    store::manifest(dir).is_ok_and(|m| m == files) && files.iter().all(|f| fs::symlink_metadata(dir.join("files").join(&f.path)).is_ok_and(|m| m.is_file() && m.len() == f.bytes))
+    store::manifest(dir).is_ok_and(|m| m == files) && files.iter().all(|f| fs::symlink_metadata(dir.join("files").join(&f.path)).is_ok_and(|m| m.is_file() && m.len() == f.bytes) && hash_file(&dir.join("files").join(&f.path)).is_ok_and(|h| h == f.sha256))
 }
 
 fn hash_file(p: &Path) -> std::io::Result<String> {

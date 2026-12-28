@@ -51,12 +51,13 @@ export class Studio {
   }
   close() { this.stop?.(); this.run++; }
 
-  async load() {
+  /** `fresh` reads the open revision again even if it is the same one, after its files were repaired. */
+  async load(fresh = false) {
     const run = ++this.run;
     try {
       const state = await api.designGet(this.projectId);
       if (run !== this.run) return;
-      if (state.current !== this.snapshot?.revision) {
+      if (fresh || state.current !== this.snapshot?.revision) {
         const next = state.current ? await buildSnapshot(this.projectId, state.current, state.revisions.find(r => r.id === state.current)?.label ?? "") : null;
         if (run !== this.run) return;
         this.snapshot = next;

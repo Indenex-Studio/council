@@ -68,6 +68,14 @@ it("says when nothing changed and offers no import", async () => {
   expect(body()).toContain("Nothing changed");
   expect(button("Import")).toBeUndefined();
 });
+it("offers to repair the open version when Council's copies are damaged", async () => {
+  await start();
+  api.designPreview.mockResolvedValue({ ...preview, revision: "b", added: [], changed: [], removed: [], renamed: [], skipped: [], same: false });
+  await click("Choose…");
+  expect(body()).toContain("Council's copies are damaged");
+  await click("Import 4 files");
+  expect(api.designImport).toHaveBeenCalledWith("p", "/games/reedmere", "b");
+});
 it("stops an import on request, and never through Escape", async () => {
   let fail = (_: string) => {};
   api.designImport.mockImplementation(() => new Promise((_, reject) => { fail = reject; }));

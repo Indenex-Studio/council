@@ -14,7 +14,8 @@ export function diff<T>(a: T[], b: T[]): { change: Change; a: number; b: number 
   while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB--; }
   const out: { change: Change; a: number; b: number }[] = [];
   for (let i = 0; i < start; i++) out.push({ change: "same", a: i, b: i });
-  out.push(...middle(a, b, start, endA, endB));
+  // One at a time: a long page has more lines than a call can have arguments.
+  for (const c of middle(a, b, start, endA, endB)) out.push(c);
   for (let i = 0; i < a.length - endA; i++) out.push({ change: "same", a: endA + i, b: endB + i });
   return out;
 }
@@ -68,13 +69,15 @@ export function compareLines(before: string, after: string): Line[] {
   const text = (s: string) => s.replace(/\r\n?/g, "\n").replace(/\n+$/, "").split("\n");
   const a = before ? text(before) : [], b = after ? text(after) : [];
   // Within one change, everything removed comes before everything added.
-  const lines: Line[] = [], added: Line[] = [];
+  const lines: Line[] = [];
+  let added: Line[] = [];
+  const flush = () => { for (const l of added) lines.push(l); added = []; };
   for (const c of diff(a, b)) {
     if (c.change === "added") { added.push({ change: "added", text: b[c.b], new: c.b + 1 }); continue; }
-    if (c.change === "same") { lines.push(...added.splice(0)); lines.push({ change: "same", text: a[c.a], old: c.a + 1, new: c.b + 1 }); }
+    if (c.change === "same") { flush(); lines.push({ change: "same", text: a[c.a], old: c.a + 1, new: c.b + 1 }); }
     else lines.push({ change: "removed", text: a[c.a], old: c.a + 1 });
   }
-  lines.push(...added);
+  flush();
   for (let i = 0; i < lines.length;) {
     if (lines[i].change === "same") { i++; continue; }
     const from = i;

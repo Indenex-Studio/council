@@ -284,6 +284,15 @@ fn an_interrupted_import_leaves_nothing_active_and_is_cleaned_up() {
     // A copy that was changed on disk isn't shown as the original.
     fs::write(f.revisions().join(&p.revision).join("files/docs/gate.md"), "# Gata\n").unwrap();
     said(store::texts(&f.st, &f.project, &p.revision, &["docs/gate.md".into()]), "damaged");
+    // Importing the folder again repairs it, also when the damaged file has the same length.
+    let copy = f.revisions().join(&p.revision).join("files/docs/gate.md");
+    let good = fs::read(f.src().join("docs/gate.md")).unwrap();
+    fs::write(&copy, vec![b'x'; good.len()]).unwrap();
+    assert!(!f.preview().same);
+    f.import();
+    assert_eq!(fs::read(&copy).unwrap(), good);
+    assert!(f.preview().same);
+    assert_eq!(f.folders(), 1);
 }
 
 #[test]

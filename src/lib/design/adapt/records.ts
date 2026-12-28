@@ -212,7 +212,7 @@ export class Records {
     const start = idOf(own(v, "start"));
     if (!start || !ids.has(start)) return bad("Quests without a first step were left out");
     const state = evidenceState(own(v, "state"));
-    this.quests.push(compact<QuestGraph>({ id, title, summary: text(own(v, "summary"), 20_000), state, basis: basisOf(own(v, "basis")) ?? (state === "proposal" ? "hypothesis" : "source"), start, nodes, links }));
+    this.quests.push({ nodes, links, ...compact<Omit<QuestGraph, "nodes" | "links">>({ id, title, summary: text(own(v, "summary"), 20_000), state, basis: basisOf(own(v, "basis")) ?? (state === "proposal" ? "hypothesis" : "source"), start }) });
   }
 
   private claim(origin: Origin, v: unknown) {

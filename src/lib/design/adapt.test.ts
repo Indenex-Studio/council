@@ -16,6 +16,7 @@ vi.mock("../api.svelte", () => ({
 import { assemble, buildSnapshot, headings, slug } from "./adapt";
 import { date, resolvePath } from "./adapt/check";
 import { Mentions } from "./adapt/markdown";
+import { index } from "./quests";
 
 const KINDS: Record<string, StoredFile["kind"]> = { json: "json", csv: "csv", md: "markdown", webp: "image", webm: "video" };
 const stored = (path: string, text = ""): StoredFile => ({ path, bytes: text.length, sha256: "a".repeat(64), kind: KINDS[path.split(".").pop()!] });
@@ -86,6 +87,12 @@ describe("records", () => {
     expect(s).toMatchObject({ project: "Reedmere", date: "2026-05-04", commits: { game: "ab".repeat(20) } });
     expect(s.records.map(r => [r.id, r.source.commit])).toEqual([["y", "ab".repeat(20)]]);
     expect(reasons(s)).toContain("belong to the project “demo”");
+  });
+  it("opens a page without headings and a quest with a single step", () => {
+    const s = build({ "note.md": "Only a sentence.", "other.md": "", "game.json": records({ quests: [{ id: "q", title: "Short", start: "a", nodes: [{ id: "a", kind: "end", title: "Done" }] }] }) });
+    expect(s.pages.map(p => p.headings)).toEqual([[], []]);
+    expect(s.quests[0]).toMatchObject({ links: [] });
+    expect(() => index(s.quests[0])).not.toThrow();
   });
   it("reads quests and drops paths to steps that don't exist", () => {
     const q = { id: "q", title: "The weir", state: "proposal", start: "a", nodes: [{ id: "a", kind: "notice", title: "A note" }, { id: "b", kind: "end", title: "Done" }, { id: "c", kind: "teleport", title: "?" }], links: [{ from: "a", to: "b" }, { from: "a", to: "c" }] };
