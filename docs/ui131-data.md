@@ -53,7 +53,7 @@ Nothing here authorizes anything. Council's own gate (`projects/publication.rs`)
 
 | `binding` | Meaning |
 |---|---|
-| `published` | The latest verdict passed, and Council's later publication entry names the same commit and the worker's pull request. Nothing was asked of the worker since |
+| `published` | The latest verdict passed, and Council's later publication entry names the same commit and the worker's pull request. The loaded conversation shows no message to the worker since the verdict |
 | `unconfirmed` | The verdict names one commit. Whether that is still the head isn't known |
 | `stale` | Council invalidated the verdict, or it is for another branch |
 | `unbound` | It doesn't name one exact commit |
