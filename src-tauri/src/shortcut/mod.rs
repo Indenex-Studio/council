@@ -10,6 +10,7 @@
 //! belongs to the user and stays as it is.
 
 use anyhow::{bail, ensure, Context, Result};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -51,6 +52,8 @@ enum Starts {
     Direct { bx: String },
     /// The app in a distrobox, through the launcher.
     Launcher { bx: String },
+    /// The AppImage that Council was up to v0.1.2. Only `install` replaces it: it names no distrobox.
+    AppImage,
 }
 
 enum Entry {
@@ -107,6 +110,7 @@ fn page(exec: &str, more: &str) -> String {
 fn render(app: &Path, starts: &Starts) -> Result<String> {
     let quoted = exec_arg(text(app)?)?;
     Ok(match starts {
+        Starts::AppImage => bail!("the AppImage is no longer installed"),
         Starts::Native => page(&quoted, ""),
         Starts::Direct { bx } => page(&format!("distrobox enter {bx} -- {quoted}"), ""),
         Starts::Launcher { bx } => {
@@ -120,6 +124,11 @@ fn render(app: &Path, starts: &Starts) -> Result<String> {
     })
 }
 
+/// The home folder that an installed app is in.
+fn home_of(app: &Path) -> Option<&Path> {
+    app.ancestors().nth(5) // .local/share/council/app/council
+}
+
 /// The entry's meaning when its whole text is one Council writes, else None.
 fn recognise(entry: &str, apps: &[PathBuf]) -> Option<(PathBuf, Starts)> {
     let exec = entry.lines().find_map(|l| l.strip_prefix("Exec="))?;
@@ -127,7 +136,7 @@ fn recognise(entry: &str, apps: &[PathBuf]) -> Option<(PathBuf, Starts)> {
     let direct = exec.strip_prefix("distrobox enter ").and_then(|r| named(r.split_once(" -- ")?.0));
     // The box name comes after the launcher's path, which could hold the same words.
     let launched = exec.rsplit_once(" --app ").and_then(|(r, _)| named(r.rsplit_once(" --box ")?.1));
-    let starts: Vec<Starts> = std::iter::once(Starts::Native)
+    let starts: Vec<Starts> = [Starts::Native, Starts::AppImage].into_iter()
         .chain(direct.map(|bx| Starts::Direct { bx }))
         .chain(launched.map(|bx| Starts::Launcher { bx }))
         .collect();
@@ -137,6 +146,7 @@ fn recognise(entry: &str, apps: &[PathBuf]) -> Option<(PathBuf, Starts)> {
             let plain = app.to_str().and_then(|a| match s {
                 Starts::Native => Some(page(a, "")),
                 Starts::Direct { bx } => Some(page(&format!("distrobox enter {bx} -- {a}"), "")),
+                Starts::AppImage => Some(page(home_of(app)?.join("Applications/Council.AppImage").to_str()?, "")),
                 Starts::Launcher { .. } => None,
             });
             if render(app, s).is_ok_and(|t| t == entry) || plain.is_some_and(|t| t == entry) {
@@ -203,11 +213,15 @@ fn put(path: &Path, content: &[u8], mode: u32) -> Result<()> {
 }
 
 /// Put the launcher pair beside the app unless it is already there. The dialog first: the launcher
-/// that is there next must find it.
+/// that is there next must find it. Fails, also when both are there, if someone else could swap them.
 fn put_scripts(app: &Path, s: Scripts) -> Result<()> {
+    let home = home_of(app).context("no home folder")?;
+    for dir in app.ancestors().skip(1).take_while(|d| d.starts_with(home)) {
+        trusted_folder(dir)?;
+    }
     for (name, content) in [(DIALOG, s.dialog), (LAUNCHER, s.launcher)] {
         let to = app.with_file_name(name);
-        let same = fs::symlink_metadata(&to).is_ok_and(|m| m.is_file() && m.mode() & 0o777 == 0o755)
+        let same = fs::symlink_metadata(&to).is_ok_and(|m| m.is_file() && m.uid() == me() && m.mode() & 0o7777 == 0o755)
             && fs::read(&to).is_ok_and(|now| now == content);
         if !same {
             put(&to, content, 0o755)?;
@@ -216,9 +230,41 @@ fn put_scripts(app: &Path, s: Scripts) -> Result<()> {
     Ok(())
 }
 
-/// The host, not this box, runs the launcher, so its Python counts. Its link may point anywhere there.
+/// Where a path of the host leads. Its links are read as the host reads them: an absolute one starts at the
+/// host's root, not at this box's.
+fn on_host(host: &Path, path: &str) -> Option<PathBuf> {
+    let mut at = host.to_path_buf();
+    let mut todo: Vec<OsString> = Path::new(path).iter().rev().map(Into::into).collect();
+    let mut links = 0;
+    while let Some(part) = todo.pop() {
+        if part == "/" {
+            at = host.to_path_buf();
+        } else if part == ".." {
+            if at != host {
+                at.pop();
+            }
+        } else if part != "." {
+            at.push(part);
+            if fs::symlink_metadata(&at).ok()?.is_symlink() {
+                links += 1;
+                if links > 40 {
+                    return None; // as many as Linux follows
+                }
+                let to = fs::read_link(&at).ok()?;
+                at.pop();
+                todo.extend(to.iter().rev().map(OsString::from));
+            }
+        }
+    }
+    Some(at)
+}
+
+/// The host, not this box, runs the launcher, so it must have a Python that this user can start.
 fn host_has_python(at: &Places) -> bool {
-    fs::symlink_metadata(at.host.join(PYTHON)).is_ok()
+    on_host(&at.host, PYTHON).and_then(|p| fs::metadata(p).ok()).is_some_and(|m| {
+        let run = if m.uid() == me() { 0o100 } else { 0o001 };
+        m.is_file() && m.len() > 0 && m.mode() & run != 0
+    })
 }
 
 fn write_entry(at: &Places, app: &Path, starts: &Starts, was: Option<&str>) -> Result<Done> {
@@ -243,7 +289,9 @@ fn refresh_at(at: &Places, scripts: Option<Scripts>) -> Result<Done> {
     let Some(scripts) = scripts else { return Ok(Done::Unchanged) };
     let (text, app, bx) = match read_entry(at)? {
         Entry::Ours { text, app, starts: Starts::Direct { bx } } if host_has_python(at) => (text, app, bx),
-        Entry::Ours { text, app, starts: Starts::Launcher { bx } } => (text, app, bx),
+        Entry::Ours { text, app, starts: Starts::Launcher { bx } } if host_has_python(at) => (text, app, bx),
+        // The host lost its Python, so the launcher can't start any more.
+        Entry::Ours { text, app, starts: Starts::Launcher { bx } } => return write_entry(at, &app, &Starts::Direct { bx }, Some(&text)),
         Entry::Ours { .. } => return Ok(Done::Unchanged),
         // An entry the user changed may still start the launcher.
         Entry::Missing | Entry::Theirs(_) => {
