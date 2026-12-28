@@ -3,17 +3,21 @@
 
     python3 scripts/startup-packaging-check.py
 
-Builds the commit in a temporary checkout with the launcher built in, installs it in an empty home folder
+Exports the commit to a temporary folder, builds it there with the launcher built in, installs it in an empty home folder
 that has the menu entry of v0.1.69, opens it, and starts the entry it leaves the way a desktop does. While
-the real launcher and dialog aren't in the repository, the temporary checkout gets stand-ins, which only
-write down how they were started. No container, account or real desktop is involved.
+the real launcher and dialog aren't in the repository, the export gets stand-ins, which only write down how
+they were started. No container, account or real desktop is involved, and nothing in this checkout is used
+or changed. It compiles everything from scratch, which takes several minutes and about 10 GB.
 Exit codes as for scripts/proof.py: 0 passed, 1 failed, 2 can't run here.
 """
+import fcntl
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -40,9 +44,19 @@ def need(ok, what):
         sys.exit(1)
 
 
+def export(commit, tree):
+    """The commit's own files: no worktree, and nothing uncommitted, ignored or built."""
+    tree.mkdir()
+    packed = tree.with_name("source.tar")
+    subprocess.run(["git", "archive", f"--output={packed}", commit], cwd=proof.ROOT, check=True)
+    with tarfile.open(packed) as tar:
+        tar.extractall(tree, filter="data")
+    packed.unlink()
+
+
 def build(tree):
     """The app of this commit, with the scripts built in. Returns (executable, whether they are stand-ins)."""
-    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(tree), "HEAD"], cwd=proof.ROOT, check=True)
+    export("HEAD", tree)
     source = tree / "src-tauri/src/shortcut/mod.rs"
     there = [(tree / "scripts" / n).exists() for n in NAMES]
     if any(there) != all(there):
@@ -52,10 +66,54 @@ def build(tree):
             (tree / "scripts" / n).write_text(STAND_IN.format(name=n, filler="." * 500))
         need(OFF in source.read_text(), "the launcher is off while its scripts are missing")
         source.write_text(source.read_text().replace(OFF, ON))
-    (tree / "node_modules").symlink_to(proof.ROOT / "node_modules")
-    subprocess.run(["npx", "tauri", "build", "--debug", "--no-bundle"], cwd=tree, check=True, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, env={**os.environ, "CARGO_TARGET_DIR": str(proof.ROOT / "src-tauri/target")})
-    return proof.ROOT / "src-tauri/target/debug/council", not all(there)
+    target = tree.with_name("target")
+    env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
+    for command in (["npm", "ci", "--no-audit", "--no-fund"], ["npx", "tauri", "build", "--debug", "--no-bundle"]):
+        done = subprocess.run(command, cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if done.returncode:
+            print(done.stdout.decode(errors="replace")[-4000:])
+            need(False, " ".join(command))
+    return target / "debug/council", not all(there)
+
+
+def lock_holder(db):
+    """The process that holds Council's lock on its database (docs/startup-packaging.md), else None."""
+    try:
+        with open(db, "rb") as f:
+            ask = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0x40000000, 512, 0)
+            kind, _, _, _, pid = struct.unpack("hhqqi", fcntl.fcntl(f, fcntl.F_GETLK, ask))
+            return None if kind == fcntl.F_UNLCK else pid
+    except FileNotFoundError:
+        return None
+
+
+def supervise(app, db, wait="60"):
+    """Runs inside the virtual desktop: start the app, see that this very start came up, let its entry settle, stop
+    it. The database of an earlier start doesn't count: this process must hold the lock, and must have written the
+    launcher pair that open_app() took away."""
+    scripts = [Path(app).with_name(n) for n in NAMES]
+    if lock_holder(db) or any(s.exists() for s in scripts):
+        sys.exit("something of an earlier start is still there")
+    child = subprocess.Popen([app])
+    try:
+        end = time.monotonic() + float(wait)
+        while not (lock_holder(db) == child.pid and all(s.exists() for s in scripts)):
+            if child.poll() is not None:
+                sys.exit(f"the app ended with code {child.returncode} before it was ready")
+            if time.monotonic() > end:
+                sys.exit("the app wasn't ready in time")
+            time.sleep(0.1)
+        time.sleep(2)  # the entry is written right after the scripts
+        if child.poll() is not None:
+            sys.exit(f"the app ended with code {child.returncode} after it was ready")
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(15)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
 
 
 def rehearse(built, stand_ins, tree, home):
@@ -71,26 +129,30 @@ def rehearse(built, stand_ins, tree, home):
           f"Exec=distrobox enter claude -- {app}\nIcon=council\nTerminal=false\nCategories=Utility;Development;\nStartupWMClass=council\n"
     env = proof.desktop(home)
 
-    def open_app():
-        """Until the entry is settled; then stop it."""
-        seen = 'for i in $(seq 60); do sleep .5; kill -0 $app || exit 3; [ ! -e "$2" ] || break; done; sleep 2'
-        subprocess.run(proof.window(["bash", "-c", f'"$1" & app=$!; {seen}; kill $app; wait $app; exit 0', "bash", str(app),
-                                     str(home / "data/council/council.db")]),
-                       env=env, check=True, timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def open_app(what):
+        """Once, until the entry is settled. For that start to show itself, it finds no scripts beside the app."""
+        for n in NAMES:
+            app.with_name(n).unlink(missing_ok=True)
+        done = subprocess.run(proof.window([sys.executable, "-B", __file__, "--supervise", str(app), str(home / "data/council/council.db")]),
+                              env=env, timeout=150, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+        if done.returncode:
+            print(done.stderr[-2000:])
+        need(not done.returncode, f"{what}: the app came up and stayed open")
 
     entry.write_text(old)
-    open_app()
+    open_app("first start after the update")
     new = entry.read_text()
     need("council-launcher.py" in new and " --box claude --app " in new, "opening the updated app moved the v0.1.69 entry to the launcher")
     need(all((app.with_name(n)).read_bytes() == (tree / "scripts" / n).read_bytes() for n in NAMES), "both scripts are beside the app, unchanged")
     if shutil.which("desktop-file-validate"):
         need(not subprocess.run(["desktop-file-validate", str(entry)], capture_output=True).returncode, "desktop-file-validate accepts the entry")
-    open_app()
+    open_app("second start")
     need(entry.read_text() == new, "the next start changes nothing")
 
-    mine = old + "X-Mine=1\n"
+    # Changed by hand, and it starts the launcher: the scripts are kept up to date, the entry isn't touched.
+    mine = new + "X-Mine=1\n"
     entry.write_text(mine)
-    open_app()
+    open_app("start with an entry changed by hand")
     need(entry.read_text() == mine, "an entry changed by hand stays")
     entry.unlink()
     done = subprocess.run([str(app), "shortcut", "--box", "claude"], env=env, capture_output=True, text=True, timeout=60)
@@ -117,14 +179,14 @@ def main():
         proof.cannot(why)
     with tempfile.TemporaryDirectory(prefix="council-startup-", ignore_cleanup_errors=True) as folder:
         tree = Path(folder) / "tree"
-        try:
-            built, stand_ins = build(tree)
-            print(f"Commit {proof.git('rev-parse', 'HEAD')}, with {'stand-in' if stand_ins else 'the real'} launcher scripts")
-            rehearse(built, stand_ins, tree, Path(folder) / "home of $USER 100%")
-        finally:
-            subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=proof.ROOT)
+        built, stand_ins = build(tree)
+        print(f"Commit {proof.git('rev-parse', 'HEAD')}, with {'stand-in' if stand_ins else 'the real'} launcher scripts")
+        rehearse(built, stand_ins, tree, Path(folder) / "home of $USER 100%")
     print("Passed.")
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--supervise"]:  # started by open_app()
+        supervise(*sys.argv[2:])
+    else:
+        main()
