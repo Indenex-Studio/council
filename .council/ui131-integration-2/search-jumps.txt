@@ -1,0 +1,42 @@
+Chromium 159.0.8154.112
+390px no banner loaded notice push-6 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1440px no banner loaded notice push-6 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1100px no banner loaded notice push-6 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+320px no banner loaded notice push-6 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1440px no banner loaded user tail-3 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1100px no banner loaded user tail-3 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+390px no banner loaded user tail-3 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+320px no banner loaded user tail-3 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1440px no banner loaded assistant tail-4 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1100px no banner loaded assistant tail-4 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+320px no banner loaded assistant tail-4 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+390px no banner loaded assistant tail-4 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1440px no banner unloaded user row-11 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1100px no banner unloaded user row-11 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+390px no banner unloaded user row-11 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+320px no banner unloaded user row-11 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1440px no banner unloaded assistant row-12 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1100px no banner unloaded assistant row-12 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+390px no banner unloaded assistant row-12 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+320px no banner unloaded assistant row-12 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1440px banner loaded notice push-6 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1100px banner loaded notice push-6 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+390px banner loaded notice push-6 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+320px banner loaded notice push-6 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1440px banner loaded user tail-3 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1100px banner loaded user tail-3 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+390px banner loaded user tail-3 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+320px banner loaded user tail-3 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1440px banner loaded assistant tail-4 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1100px banner loaded assistant tail-4 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+390px banner loaded assistant tail-4 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+320px banner loaded assistant tail-4 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1440px banner unloaded user row-11 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1100px banner unloaded user row-11 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+390px banner unloaded user row-11 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1440px banner unloaded assistant row-12 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+1100px banner unloaded assistant row-12 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+320px banner unloaded user row-11 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+390px banner unloaded assistant row-12 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+320px banner unloaded assistant row-12 {'shellPx': 0, 'chatPx': 0, 'pagePx': 0, 'fixedPx': 0, 'clippedPx': 0, 'overflowPx': 0}
+40 of 40 search jumps passed (1 CSS px tolerance)
