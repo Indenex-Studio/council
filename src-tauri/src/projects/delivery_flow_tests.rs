@@ -74,8 +74,9 @@ fn waiting(r: &Rig) -> Vec<(Thread, String, String, std::path::PathBuf)> {
         if release.exists() {
             continue;
         }
-        let text = std::fs::read_to_string(entry.path()).unwrap();
-        let Some(t) = r.threads().into_iter().find(|t| t.profile == "read_only" && t.status == "working" && text.contains(&t.task) && !out.iter().any(|o| o.0.id == t.id)) else { continue };
+        // By its session: two reviewers of critical work have the very same task.
+        let session = format!("lifecycle-{pid}");
+        let Some(t) = r.threads().into_iter().find(|t| t.profile == "read_only" && t.status == "working" && t.session_id.as_deref() == Some(&session)) else { continue };
         let round = delivery::round(&r.st().store, &t.id).unwrap();
         let target = autopilot::review_target(r.st(), &t).or_else(|| round.as_ref().map(|r| r.target.clone())).unwrap();
         let sha = round.map_or_else(|| head(r, &target), |r| r.sha);
@@ -472,7 +473,7 @@ async fn disagreement_and_late_verdicts_unlock_nothing() {
     // One fails. The other is still reading, so the author doesn't get half of the findings.
     answer(&r, &w[0], json!({"passed": false, "summary": "Rounds wrong.", "findings": [finding("Rounds down")]})).await.unwrap();
     beats(&r, 2).await;
-    assert_eq!(delivery::events(&r.st().store, &id).unwrap().iter().filter(|e| e.kind == "correction").count(), 0);
+    assert_eq!(delivery::events(&r.st().store, &id).unwrap().iter().filter(|e| e.kind == "correction").count(), 0, "{:?} {:?}", r.summary(), autopilot::history(r.st(), &id));
     // The other one passes the same commit. That doesn't answer the failure.
     answer(&r, &w[1], json!({})).await.unwrap();
     let gate = review_gate(r.st(), &thread(&r, &id)).await.err().unwrap().to_string();
