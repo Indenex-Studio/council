@@ -102,7 +102,7 @@ root_access = lambda: []
 """
 # `npm ci` puts what the registry holds in place of what was there.
 NPM = """#!/bin/sh
-[ "$1" = ci ] && [ -d "$HOME/registry" ] && { /bin/rm -rf node_modules; /bin/cp -r "$HOME/registry" node_modules; }
+[ "$1" = ci ] && cd .. && [ -d registry ] && { /bin/rm -rf repo/node_modules; /bin/cp -r registry repo/node_modules; }
 echo npm 1
 """
 TOOL = '#!/bin/sh\n[ "$TOOL_FAILS" = "${0##*/}" ] && exit 1\necho "$0 ${TOOL_SAYS:-1.0}"\n'
@@ -854,6 +854,139 @@ class NoReuse(Repo):
             file.write_text("two")
             self.assertEqual(self.retry(**env)[0], ALL, file)
 
+    def reaches(self, files, **env):
+        """Each of these files counts for every check: one that changes runs them all, once."""
+        self.prove(**env)
+        for file in files:
+            self.assertEqual(self.retry(**env)[0], [], file)
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(file.read_bytes() + b"\n# changed\n" if file.exists() else b"new")
+            self.assertEqual(self.retry(**env)[0], ALL, file)
+        self.assertEqual(self.retry(**env)[0], [])
+
+    def place(self, path, text="one", mode=0o755):
+        file = self.home / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+        file.chmod(mode)
+        return file
+
+    def test_what_a_wrapper_on_the_path_starts_counts(self):
+        real, other, deep = self.place("real/bin/cc"), self.place("other/linker"), self.place("deep/last")
+        middle = self.place("middle/step", f"exec {deep}\n")  # no script by its first line, but it is run like one
+        default, by_home, beside = self.place("default/tool"), self.place("by-home/tool"), self.place("wrapped/lib/part.sh")
+        by_variable = self.place("tree/a/b/tool")
+        self.place("wrapped/bin/ld", "#!/bin/sh\n. \"$(dirname \"$0\")/../lib/part.sh\"\n")
+        self.place("tools/bin/ar", f"#!/bin/sh\n{self.home}/wrapped/bin/ld\n")
+        self.place("tools/bin/cc", f"""#!/bin/sh
+[ "$1" = --version ] && {{ echo 1.0; exit; }}
+sh {middle}
+folder={self.home}/tree
+"$folder/a/$NAME/tool"
+"$HOME/by-home/tool"
+"${{LINKER:-{default}}}"
+LD={other} exec {real} "$@"
+""")
+        self.reaches([real, other, middle, deep, default, by_home, beside, by_variable, self.home / "real/lib/new.so"])
+
+    def test_a_wrapper_that_cant_be_followed_runs_everything(self):
+        cc = self.bin / "cc"
+        for line in ('exec "$HOME/$NAME" "$@"', 'folder=$HOME; exec "$folder/$NAME"', 'exec ~/"$NAME"', f'exec {self.home}/*/cc'):
+            cc.write_text(f'#!/bin/sh\n[ "$1" = --version ] && {{ echo 1.0; exit; }}\n{line}\n')
+            self.prove()
+            for _ in range(2):
+                self.assertEqual(self.retry()[0], ALL, line)
+        # What it loads from its own folder, when that is one that can't be compared whole.
+        cc.unlink()
+        cc.symlink_to(self.place("cc", '#!/bin/sh\n[ "$1" = --version ] && { echo 1.0; exit; }\n. "$(dirname "$(readlink -f "$0")")/part.sh"\n'))
+        for _ in range(2):
+            self.assertEqual(self.retry()[0], ALL)
+
+    def test_what_lies_beside_a_tool_that_a_link_leads_to_counts(self):
+        self.place("one/bin/tool")
+        self.place("two/tool-1/run")
+        self.place("three/package/dist/cli.js", "#!/usr/bin/env node\n")
+        self.place("three/package/package.json", "{}")
+        self.place("four/bin/last")
+        self.place("five/bin/tool")
+        for name, to in (("a", "one/bin/tool"), ("b", "two/tool-1/run"), ("c", "three/package/dist/cli.js"), ("d", "hop")):
+            (self.bin / name).symlink_to(self.home / to)
+        (self.home / "hop").symlink_to(self.home / "four/bin/last")
+        (self.home / "one/bin/helper").symlink_to(self.home / "five/bin/tool")  # beside it, and a link in its turn
+        self.reaches([self.place(f) for f in ("one/lib/libtool.so", "one/share/data", "two/tool-1/lib/libtool.so", "three/package/lib/index.js",
+                                               "three/node_modules/other/index.js", "four/lib/libtool.so", "five/lib/libtool.so")] + [self.home / "one/lib/new.so"])
+
+    def test_a_program_that_a_setting_names_is_followed_like_one_on_the_path(self):
+        real, wrapper = self.place("ext/bin/real"), self.place("wrap/bin/sccache")
+        wrapper.write_text(f"#!/bin/sh\nPATH={self.home}/more/bin:$PATH\nexec {real} \"$@\"\n")
+        deep = self.place("deep/last")
+        self.place("more/bin/helper", f"#!/bin/sh\nexec {deep}\n")
+        env = {"RUSTC_WRAPPER": str(wrapper)}
+        self.reaches([real, self.home / "ext/lib/part.so", self.home / "wrap/lib/part.so", self.home / "more/bin/new", deep], **env)
+        wrapper.write_text('#!/bin/sh\nexec "$HOME/$TOOL" "$@"\n')
+        self.prove(**env)
+        for _ in range(2):
+            self.assertEqual(self.retry(**env)[0], ALL)
+
+    def test_the_libraries_a_program_is_linked_with_count(self):
+        program = self.home / "loose"  # right in the home folder, so nothing beside it can be compared
+        shutil.copy(os.path.realpath("/bin/true"), program)
+        library = self.place("far/libs/libc.so.6")
+        shutil.copy(os.path.realpath(next(line for line in subprocess.run(["ldd", "/bin/true"], capture_output=True, text=True).stdout.split() if "libc.so" in line and line[0] == "/")), library)
+        (self.bin / "tool").symlink_to(program)
+        env = {"LD_LIBRARY_PATH": str(library.parent)}
+        found, said = proof.libraries("/bin/true", {})
+        self.assertIn("libc.so", said)
+        self.assertNotIn("0x", said)  # where they are loaded differs each time
+        self.assertIn(str(library), proof.libraries(str(program), env)[0])
+        self.reaches([program, self.home / "far/libs/new.so"], **env)
+
+    def test_npm_settings_under_any_name_are_read(self):
+        shell, more, by_name, shared = self.place("shells/shell"), self.place("more/program"), self.place("named/x"), self.place("shared/ca.pem")
+        shell.write_text(f"#!/bin/sh\nexec {more}\n")
+        user, everyone = self.place("settings/mine", f"script-shell={shell}\ncafile=${{HOME}}/shared/ca.pem\n"), self.place("settings/everyone", f"editor={by_name}\n")
+        prefix = self.place("prefix/etc/npmrc", f"git={self.place('git/tool')}\n")
+        self.reaches([user, shell, more, shared, everyone, by_name, prefix, self.home / "git/tool"], NPM_CONFIG_USERCONFIG=str(user),
+                     npm_config_globalconfig=str(everyone), npm_config_prefix=str(self.home / "prefix"))
+        # npm hands these on to every Node program that it starts.
+        user.write_text(f"node-options=--require {self.place('preload.js')}\n")
+        for _ in range(2):
+            self.assertEqual(self.retry(NPM_CONFIG_USERCONFIG=str(user))[0], ALL)
+
+    def test_files_that_node_loads_first_leave_nothing_out(self):
+        last = self.place("c/last.js")
+        self.place("b/next.js", f'require("{self.home}/c/last")\n')
+        first = self.place("a/first.js", 'require("../b/next"); require("package")\n')
+        self.place("a/node_modules/package/index.js")
+        for options in (f"--require {first}", f"-r {first}", f"-r={first}", f"--import={first}", f"--import 'data:text/javascript,import \"{first}\"'", f"--loader {first}", "--require package",
+                        f"--max-old-space-size=100 --experimental-loader={first}", f"--env-file={first}", f"--openssl-config={first}", "--not-known-here"):
+            for name in ("NODE_OPTIONS", "npm_config_node_options", "NPM_CONFIG_NODE_OPTIONS"):
+                env = {name: options}
+                self.assertIsNone(self.around(**env), options)
+        env = {"NODE_OPTIONS": f"--require {first}"}
+        self.prove(**env)
+        last.write_text("changed")
+        for _ in range(2):
+            ran, said = self.retry(**env)
+            self.assertEqual(ran, ALL)
+            self.assertIn("something they use can't be looked at, so nothing is reused", said)
+        # A program on the path that hands them on is no way around that.
+        self.place("tools/bin/tool", f'#!/bin/sh\nNODE_OPTIONS="--require {first}" exec node "$@"\n')
+        for _ in range(2):
+            self.assertEqual(self.retry()[0], ALL)
+        (self.bin / "tool").unlink()
+        # Options that load nothing are compared like any other setting.
+        env = {"NODE_OPTIONS": "--use-openssl-ca --max-old-space-size=8192"}
+        self.prove(**env)
+        self.assertEqual(self.retry(**env)[0], [])
+        self.assertEqual(self.retry(NODE_OPTIONS="--max-old-space-size=4096")[0], ALL)
+
+    def around(self, **env):
+        """What the script in this checkout makes of its surroundings."""
+        code = "import os, sys; sys.path.insert(0, 'scripts'); import proof; print(proof.surroundings(os.environ))"
+        said = subprocess.run([sys.executable, "-B", "-c", code], cwd=self.root, env={**self.env, **env}, check=True, capture_output=True, text=True).stdout.strip()
+        return None if said == "None" else said
+
     def test_files_left_in_cargos_folder_run_everything(self):
         self.passed()
         target = self.root / "src-tauri/target"
@@ -1481,9 +1614,11 @@ class Telling(unittest.TestCase):
         # Every setting counts, also one that nobody thought of. Only what differs from shell to shell doesn't.
         for name in ("TAURI_CONFIG", "VITE_X", "VITEST", "PYTHONPATH", "CMAKE_GENERATOR", "LIBCLANG_PATH", "BINDGEN_EXTRA_CLANG_ARGS", "OPENSSL_DIR", "CPATH",
                      "LIBRARY_PATH", "LD_LIBRARY_PATH", "AR", "CC", "CC_x86_64_unknown_linux_gnu", "MAKEFLAGS", "GIT_CONFIG_GLOBAL", "SHELL", "TZ", "LANG",
-                     "CI", "HOME", "RUSTFLAGS", "CARGO_BUILD_JOBS", "CARGO_PROFILE_DEV_DEBUG", "NODE_OPTIONS", "npm_config_registry", "TERM", "UNHEARD_OF"):
+                     "CI", "HOME", "RUSTFLAGS", "CARGO_BUILD_JOBS", "CARGO_PROFILE_DEV_DEBUG", "npm_config_registry", "TERM", "UNHEARD_OF"):
             one, two = around({"PATH": "/bin", name: "/one"}), around({"PATH": "/bin", name: "/two"})
             self.assertEqual(len({same, one, two}), 3, name)
+        one, two = (around({"PATH": "/bin", "NODE_OPTIONS": f"--max-old-space-size={size}"}) for size in (1000, 2000))
+        self.assertEqual(len({same, one, two, None}), 4)
         self.assertNotEqual(around({"PATH": "/usr/sbin"}), same)
         self.assertEqual(around({"PATH": "/bin", "OLDPWD": "/x", "SHLVL": "7", "_": "/bin/x", "TRACEPARENT": "0"}), same)
         self.assertEqual(proof.HARMLESS, ("_", "SHLVL", "OLDPWD", "TRACEPARENT"))

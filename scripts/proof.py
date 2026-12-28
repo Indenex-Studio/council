@@ -267,6 +267,18 @@ TEMPORARY = ("HOME", "PWD", "TMPDIR", "TMP", "TEMP")  # name a folder that is in
 WRITTEN = ("CLAUDE_CODE_DIAGNOSTICS_FILE", "CLAUDE_SESSION_INGRESS_TOKEN_FILE", "CLAUDE_CODE_CHILD_NOTES_DIR")
 # Where the system's programs, libraries and settings are.
 SYSTEM = ("/usr", "/etc")
+PACKAGED = ("/usr/", "/etc/")
+# Folders for what comes and goes while a machine runs.
+PASSING = ("/proc/", "/sys/", "/dev/", "/run/", "/var/run/", "/var/lock/", "/var/log/", "/var/cache/", "/var/spool/", "/var/tmp/")
+# In the home folder: the CLIs keep their sign-ins there, so only programs are opened.
+PRIVATE = (".claude", ".codex")
+# Claude cloud's own browser and helpers, on its PATH. No check starts them, so they are compared but not followed.
+HELPERS = ("/opt/pw-browsers/", "/opt/cu-desktop/", "/usr/bin/google-chrome", "/usr/local/bin/check-tools")
+# What cargo writes to in its home while it runs, apart from the packages it unpacks there.
+CARGO_WRITES = (".global-cache", ".package-cache", ".package-cache-mutate", "registry/index", "registry/cache", "git/db")
+# The options for Node that load no file.
+LOADS_NOTHING = (r"--(max-old-space-size|max-semi-space-size|stack-trace-limit)=\d+|--use-(openssl|bundled|system)-ca"
+                 r"|--(no-)?(warnings|deprecation)|--enable-source-maps")
 # Files in the folders above the checkout that cargo, npm, vite and others take their settings from.
 ABOVE = r"^\.[a-z]+rc(\.[a-z]+)?$|(?i:config|^(cargo|package|rust-toolchain|\.env))"
 PICTURES = {"restart": ["window-1.png", "window-2.png"]}
@@ -394,8 +406,8 @@ def allowed(about):
 
 
 def tree(folder, *skip):
-    """The marks of every file below a folder, and the links in it to folders, which are not followed, and to files of
-    Node's packages. OSError when a part of it can't be looked at: a check could still read a file there by its name."""
+    """The marks of every file below a folder, and the links in it to folders, which are not followed, and to programs,
+    libraries and Node's packages somewhere else. OSError when a part of it can't be looked at: a check could still read a file there by its name."""
     if not os.path.lexists(folder):
         return [(folder, "missing")], []
 
@@ -406,9 +418,17 @@ def tree(folder, *skip):
         folders[:] = sorted(f for f in folders if os.path.join(at, f) not in skip)
         found += [(os.path.join(at, f), marks(os.path.join(at, f))) for f in sorted(files) if os.path.join(at, f) not in skip]
         links += [os.path.join(at, f) for f in folders if os.path.islink(os.path.join(at, f))]
-        links += [link for f in files if os.path.islink(link := os.path.join(at, f)) and packages_of(link)]
+        links += [link for f in files if os.path.islink(link := os.path.join(at, f)) and leads_out(link, folder)]
         found += [(os.path.join(at, f), allowed(os.lstat(os.path.join(at, f)))) for f in folders]
     return found + [(link, os.readlink(link)) for link in links], links
+
+
+def leads_out(link, folder):
+    """Whether a link leads to a file outside the folder that loads what lies beside it: a program, a library, a package."""
+    real = os.path.realpath(link)
+    if real.startswith(os.path.realpath(folder) + "/") or not os.path.isfile(real):
+        return False
+    return bool(packages_of(real) or os.access(real, os.X_OK) or ".so" in os.path.basename(real))
 
 
 def packages_of(path):
@@ -418,17 +438,17 @@ def packages_of(path):
     return before + "/node_modules" if inside else None
 
 
-def named_paths(value):
+def named_paths(value, *folders):
     """Every file and folder that a setting names, alone, in a list or behind a flag, also with spaces in its name.
-    What a name could mean in more than one way counts in each."""
+    What a name could mean in more than one way counts in each. A relative one starts from one of these
+    folders, or from where the checks run."""
     found = {value} if os.path.exists(value) else set()
     ends = [m.start() for m in re.finditer(r"[\s:=,;\"'()\[\]{}]|$", value)]
     # Where a path can begin: not in the middle of one, but right behind a flag like -I.
-    for start in (m.start() for m in re.finditer(r"(?:(?<![\w./~-])|(?<=[\s:=,;\"']-[A-Za-z])|(?<=^-[A-Za-z])|(?<=system))(?:~?/|\.\.?/)", value)):
+    for start in (m.start() for m in re.finditer(r"(?:(?<![\w./~-])|(?<=:-)|(?<=[\s:=,;\"']-[A-Za-z])|(?<=^-[A-Za-z])|(?<=system))(?:~?/|\.\.?/)", value)):
         for end in (e for e in ends if start < e < start + 4096):
             path = value[start:end]
-            # A relative one starts from where the checks run.
-            for at in [os.path.expanduser(path)] if path[0] in "/~" else [str(ROOT / path), str(ROOT / "src-tauri" / path)]:
+            for at in [os.path.expanduser(path)] if path[0] in "/~" else [os.path.join(folder, path) for folder in folders or (ROOT, ROOT / "src-tauri")]:
                 if os.path.exists(at):
                     found.add(at)
     return found
@@ -458,6 +478,175 @@ def cargo_settings(environ):
     """The settings files that cargo reads for this checkout, wherever they are."""
     places = [folder / ".cargo" for folder in (ROOT / "src-tauri", ROOT, *ROOT.parents)] + [Path(environ.get("CARGO_HOME") or Path.home() / ".cargo")]
     return [place / name for place in places for name in ("config.toml", "config") if os.path.lexists(place / name)]
+
+
+class Unknown(ValueError):
+    """Something that the checks can use can't be compared, so nothing may be reused."""
+
+
+def by_system(path):
+    """Whether a file came with a system package: outside /usr/local, those only start what the system holds, too."""
+    return path.startswith(PACKAGED) and not path.startswith("/usr/local/")
+
+
+def node_loads(options):
+    """Whether these options for Node can make it load a file. What that loads in its turn can't all be followed."""
+    return any(not re.fullmatch(LOADS_NOTHING, option) for option in options.split())
+
+
+def installed_with(path):
+    """The folder that a program or library was installed in with all it comes with, as far as its place tells."""
+    folder = os.path.dirname(path)
+    for up in [Path(folder), *Path(folder).parents]:
+        if (up / "package.json").is_file():
+            return str(up)
+    return os.path.dirname(folder) if os.path.basename(folder) in ("bin", "sbin", "lib", "lib64", "libexec") else folder
+
+
+def libraries(program, environ):
+    """The libraries that a program is linked with, as the system's loader finds them, and all it says of them."""
+    said = subprocess.run(["/usr/bin/ldd", program], capture_output=True, text=True, env={"PATH": os.defpath, **environ, "LC_ALL": "C"})
+    if said.returncode and "not a dynamic executable" not in said.stdout + said.stderr:
+        raise Unknown(f"no libraries known of {program}")
+    return re.findall(r"(?:=> |^\s*)(/\S+) \(0x", said.stdout, re.M), re.sub(r"\(0x\w+\)", "", said.stdout)
+
+
+class Trail:
+    """All that settings, programs on the PATH and links lead to, one from the other: settings files name programs,
+    a wrapper starts another one, and each loads what was installed beside it. Unknown when a step can't be followed."""
+
+    def __init__(self, environ, busy):
+        self.environ, self.busy = environ, busy
+        self.files, self.folders, self.said, self.seen, self.todo = set(), set(), [], set(), []
+        self.passing = {os.path.realpath(tempfile.gettempdir()), "/tmp", "/var/tmp"}
+
+    def add(self, path, kind):
+        """`kind` is "setting" for what settings name or are, "program" for what can be run, and "named" for what a script
+        speaks of, which can be anything."""
+        self.todo.append((str(path), kind))
+
+    def follow(self):
+        while self.todo:
+            path, kind = self.todo.pop()
+            path = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))  # one name for each
+            if (path, kind) in self.seen:
+                continue
+            self.seen.add((path, kind))
+            if os.path.isdir(path):
+                self.folder(path, kind)
+            elif os.path.isfile(path):
+                self.file(path, kind)
+
+    def folder(self, path, kind):
+        real = os.path.realpath(path)
+        if kind != "setting" and (real in self.busy or f"{real}/".startswith(PASSING) or self.private(real)):
+            return  # `refuse` has the last word on what a script does there
+        self.folders.add(path)
+        if real.startswith(PACKAGED):
+            return
+        self.add(os.path.join(path, "etc/npmrc"), "setting")  # where npm looks when this is its prefix
+        for entry in os.scandir(path):  # it can be put on the PATH
+            if entry.is_file() and os.access(entry.path, os.X_OK):
+                self.add(entry.path, "program")
+
+    def file(self, path, kind):
+        real = os.path.realpath(path)
+        if not Path(real).is_relative_to(ROOT) and (kind == "setting" or not real.startswith((*PACKAGED, "/proc/", "/sys/", "/dev/"))):  # the system's are all looked at anyway
+            self.files.add(path)
+        if real.startswith(("/proc/", "/sys/", "/dev/")):
+            return
+        if by_system(real) and kind != "setting" and not self.script(real):
+            return
+        if self.private(real) and not os.access(real, os.X_OK):
+            return
+        if Path(real).is_relative_to(ROOT) and (kind != "setting" or Path(real).is_relative_to(ROOT / "node_modules")):
+            return  # compared with the commit, as left behind or as the installed packages
+        with open(real, "rb") as file:
+            start = file.read(4096)
+        if kind == "setting" and start.startswith((b"#!", b"\x7fELF")):
+            kind = "program"
+        home = installed_with(real)
+        apart = home not in self.busy and not f"{home}/".startswith(PASSING)
+        if kind != "setting" and not real.startswith(PACKAGED) and not Path(real).is_relative_to(ROOT):
+            if apart and not self.private(real):
+                self.folders.add(home)
+            for up in Path(real).parents:  # where Node looks for packages from there
+                if (up / "node_modules").is_dir():
+                    self.folders.add(str(up / "node_modules"))
+        if real.startswith(HELPERS) or kind == "named" and packages_of(real):  # those are thousands that load each other
+            return
+        if start.startswith(b"\x7fELF"):
+            if not by_system(real):
+                found, said = libraries(real, self.environ)
+                self.said.append((path, said))
+                for library in found:
+                    if not library.startswith(("/lib/", "/lib64/", *PACKAGED)):
+                        self.files.add(library)
+                        if installed_with(os.path.realpath(library)) not in self.busy:
+                            self.folders.add(installed_with(os.path.realpath(library)))
+            return
+        if b"\0" in start:
+            return
+        if os.path.getsize(real) > 1 << 22:
+            raise Unknown(f"{path} is too long to be read")
+        self.text(path, real, kind, apart)
+
+    def private(self, path):
+        return any(Path(path).is_relative_to((Path.home() / folder).resolve()) for folder in PRIVATE)
+
+    def script(self, path):
+        with open(path, "rb") as file:
+            return file.read(2) == b"#!"
+
+    def text(self, path, real, kind, apart):
+        """Follow what a script or a settings file names, with the environment's variables filled in."""
+        beside = sorted({os.path.dirname(real), *([] if packages_of(real) else [os.path.dirname(path)])})
+        if (real, kind == "setting", *beside) in self.seen:
+            return
+        self.seen.add((real, kind == "setting", *beside))
+        # Claude puts programs of its own first on its PATH, which hand on to the next one of that name.
+        strict = kind == "setting" or not by_system(real) and not self.private(real)
+        known = {name: value for name, value in self.environ.items() if name not in HARMLESS}
+        for line in Path(real).read_text(errors="surrogateescape").splitlines():
+            line = re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: known.get(m[1] or m[2], m[0]), line)
+            if strict:
+                self.refuse(path, line, apart, kind)
+            if "/" not in line:
+                continue
+            for named in named_paths(line, *(beside if kind != "setting" else [])):
+                # A name of nothing but slashes is a comment, or a part of a pattern, not the whole disk.
+                # And what a system package speaks of is the system's, but for files it may start.
+                if named.strip("/") and (strict or os.path.isfile(named) and not named.startswith(PASSING)):
+                    self.add(named, kind if kind == "setting" else "named")
+            for up in re.findall(r"(?:\.\./)+[\w.+@/-]*", line) if strict else []:
+                for folder in beside:
+                    self.add(os.path.normpath(os.path.join(folder, up)), "named")
+            # Node adds the ending of a name itself.
+            for name in re.findall(r"""["'](\.{0,2}/[^"'$]*[^"'$/])["']""", line) if strict else []:
+                for folder in beside:
+                    full = os.path.join(folder, name)
+                    for ending in (".js", ".cjs", ".mjs", ".json", ".node") if not os.path.exists(full) else ():
+                        self.add(full + ending, "named")
+
+    def refuse(self, path, line, apart, kind):
+        """Unknown for a line that can lead to what isn't compared."""
+        options = re.search(r"""(?i)node[-_]options["']?\s*[:=]\s*(.*)""", line)
+        if options and node_loads(" ".join(re.findall(r"(?<!\S)-[^\s\"']*", re.sub(r"[\"']", " ", options[1])))):
+            raise Unknown(f"{path} makes Node load something first")
+        if kind == "setting":
+            return
+        if not apart and re.search(r"""\$0|\$\{0|BASH_SOURCE|__dirname|__filename|__file__|__FILE__|import\.meta|(?<![\w.])\.\.?/""", line):
+            raise Unknown(f"{path} can use what lies beside it, in a folder that can't be compared")
+        # A folder that can't be compared, with a name behind it that only comes about when the script runs.
+        for folder in re.findall(r"""(?:^|[\s"'=:;|&(`!]|:-)(~?/(?:[\w.+@-]+/)*[\w.+@-]*)["']?/?["']?[$`*?\[]""", line):
+            folder = os.path.expanduser(folder)
+            folder = os.path.realpath(folder if os.path.isdir(folder) else os.path.dirname(folder))
+            if folder in self.busy - {"/", str(ROOT)}:
+                raise Unknown(f"{path} uses something in {folder}")
+        for named in re.findall(r"""(?:^|[\s"'=:;|&(`!]|:-)(~?/[\w.+@/-]*)(?=$|[\s"':;|&)`}])""", line) + re.findall(r"(?:\b\w+=|\bcd\s+)(~)(?=$|[\s;&|)])", line):
+            named = os.path.expanduser(named)
+            if not named.startswith(PASSING) and os.path.realpath(named) in self.busy - self.passing - {"/", str(ROOT)}:
+                raise Unknown(f"{path} uses {named}")
 
 
 def surroundings(environ):
@@ -492,35 +681,29 @@ def surroundings(environ):
                  for f in environ.get("PATH", "").split(os.pathsep) if os.path.isdir(f)]
         # A folder that holds the checkout, the home folder or everyone's passing files can't be looked at whole.
         busy = {str(up) for f in (ROOT, Path.home(), Path(tempfile.gettempdir())) for up in (f.resolve(), *f.resolve().parents)}
+        if any(node_loads(v) for k, v in settings if k.lower() in ("node_options", "npm_config_node_options")):
+            return None
         named = [v for k, v in settings if k not in ("PATH", *WRITTEN, *TEMPORARY)] + [value for _, value in git_settings]
-        paths = {path for v in named for path in named_paths(v)}
-        # Settings files and scripts name others in their turn: npm's settings, or a wrapper that starts another program.
-        look, looked, named_files = [*files[1:], *own, *sorted(paths)], set(), set(paths)
-        for file in map(str, look):
-            if file in looked or not os.path.isfile(file):
-                continue
-            looked.add(file)
-            settings_file = file not in named_files or re.search(ABOVE, os.path.basename(file))
-            with open(file, "rb") as text:
-                if text.read(2) != b"#!" and not settings_file:
-                    continue
-            # A name of nothing but slashes is a comment there, not the whole disk.
-            told = {path for line in Path(file).read_text(errors="surrogateescape").splitlines() for path in named_paths(line) if path.strip("/")}
-            if not settings_file:  # most scripts name such folders for a word or two, which says nothing about their files
-                told = {path for path in told if os.path.realpath(path) not in busy and not os.path.realpath(path).startswith(("/proc/", "/sys/", "/dev/"))}
-            named_files |= told
-            paths |= told
-            look += sorted(told)  # the loop goes on to these
-        for path in sorted(paths):
-            if os.path.isfile(path):
-                files.append(path)
-            elif os.path.isdir(path):
-                folders.append(path)
-        programs = (os.path.join(f, name) for f, marked in found for name, _ in marked)
-        folders += filter(None, (packages_of(path) for path in [*files, *(f for f, _ in found), *filter(os.path.islink, programs)]))
-        # Links to folders are followed, too. Each folder is looked at once, so a circle of links ends.
+        trail = Trail(environ, busy)
+        npm = Path(shutil.which("node")).resolve().parents[1]
+        for file in [*files[1:], *own, *sorted({path for v in named for path in named_paths(v)}), npm / "etc/npmrc", npm / "lib/node_modules/npm/npmrc"]:
+            trail.add(file, "setting")
+        for folder, marked in found:
+            if not os.path.realpath(folder).startswith(PACKAGED):
+                trail.add(folder, "program")
+                trail.folders |= {up for up in [installed_with(os.path.realpath(folder) + "/x")] if up not in busy}
+            for name, _ in marked:
+                if os.path.isfile(program := os.path.join(folder, name)):
+                    trail.add(program, "program")
+        # Links are followed, too. Each folder is looked at once, so a circle of links ends.
         walked = []
-        for folder in folders:
+        while folders or trail.todo:
+            trail.follow()
+            folders += sorted(trail.folders)
+            trail.folders.clear()
+            if not folders:
+                break
+            folder = folders.pop(0)
             real = packages_of(folder) or os.path.realpath(folder)
             if real in busy or real.startswith(("/proc", "/sys", "/dev")):
                 return None
@@ -532,9 +715,16 @@ def surroundings(environ):
                 continue
             if Path(real).is_relative_to(ROOT):
                 continue  # compared with the commit, or as left behind
-            below, links = tree(real)
+            cargo = os.path.realpath(environ.get("CARGO_HOME") or Path.home() / ".cargo")
+            below, links = tree(real, *(os.path.join(cargo, name) for name in CARGO_WRITES))
             found.append((real, below))
-            folders += [os.path.realpath(link) for link in links]  # the loop goes on to these
+            for link in links:
+                if os.path.isfile(link):
+                    trail.add(link, "program")
+                else:
+                    folders.append(os.path.realpath(link))
+        found += sorted(trail.said)
+        files += sorted(trail.files - {str(f) for f in files})
         files = [(str(f), contents(f)) for f in files]
     except (OSError, ValueError, subprocess.CalledProcessError):
         return None

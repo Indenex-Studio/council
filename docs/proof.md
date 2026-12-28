@@ -97,7 +97,8 @@ It runs what failed, what belongs with it, and everything the fix can reach. It 
   `src-tauri/gen` and `src-tauri/target` must be as the last run left them, so after a build or `cargo test` by hand a retry
   runs everything. So does a change that something else makes there between two checks of a run. While cargo itself is at
   work, its files can't be told from others. The root's `node_modules` is installed anew first. It must then hold what
-  the check passed with, and stay like that to the end of the run. While there is a link in the checkout, in the commit or not, nothing is left out, because what it points to
+  the check passed with, and stay like that to the end of the run. While there is a link in the checkout, in the
+  commit or not, nothing is left out, because what it points to
   can change unseen.
 - **The tools and settings are the same:** this script, every installed system package, the files under `/usr` and `/etc`,
   the folders of Rust, Node and Python with everybody's and the user's own packages, the unpacked crates, every program
@@ -106,11 +107,25 @@ It runs what failed, what belongs with it, and everything the fix can reach. It 
   folder counts for all of that folder. One to a folder that is always in use, such as the home folder, makes the retry
   run everything. A tool replaced by another of the same version, size
   and date shows, and so does a change of who may run, read or write a file or folder. While a folder among these can't
-  be listed, nothing is left out. Files that settings files or named scripts name in their turn are compared too, but not
-  what a script puts together itself. Settings for cargo (`.cargo/config.toml`) can put any program in place of another,
+  be listed, nothing is left out. Settings for cargo (`.cargo/config.toml`) can put any program in place of another,
   so while there are any, in the checkout, above it or in cargo's home, nothing is left out. Four variables that differ from shell to shell don't count (`HARMLESS` in the
   script). Values are only kept as part of one hash. A session that was started again has other variables, so its first
   retry runs everything.
+- **What the tools and settings lead to is the same, too.** The retry follows each script on the path, each program or
+  settings file that a variable names, and npm's settings under any name, to the files and folders they speak of, and so on
+  from there. A program or library outside the system's folders, also one behind a link, counts with all of the folder it
+  was installed in (the one above `bin` or `lib`, or the one with its `package.json`) and with the libraries it is linked
+  with. Nothing is left out when that can't be done:
+  - `NODE_OPTIONS`, npm's `node-options` or a script hands Node anything but a few options known to load no file. So
+    `--require`, `--import` and `--loader` always run everything.
+  - A script uses a name that only comes about when it runs, in the home folder, the one for passing files or another that
+    is always in use. The same goes for a script lying right in such a folder that uses what lies beside it.
+  - A script or settings file is longer than 4 MB, or can't be read.
+
+  What a script puts together in any other way, such as a path from the output of another program, can't be seen. Nor
+  can the paths inside a compiled program. Scripts of system packages are followed only to the files they name. Claude
+  cloud's own browser and helpers (`HELPERS` in the script) are compared but not followed, because no check starts them.
+  In the CLIs' own folders only programs are opened.
 - **All of that still holds at the end.** When anything a reused check relies on changed while the others ran, the
   retry fails and says so.
 - **Its report, log and pictures from that run are all still there, unchanged.** They are copied to
