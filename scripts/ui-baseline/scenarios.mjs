@@ -309,6 +309,7 @@ async function keyboard(t, options) {
   const stops = [];
   for (let n = 0; n < 200; n++) {
     await page.keyboard.press("Tab");
+    await w.settle();
     const stop = await page.evaluate(() => {
       const el = document.activeElement;
       if (!el || el === document.body) return null;

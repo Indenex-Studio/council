@@ -91,6 +91,9 @@ export async function serve(dist, root = ROOT) {
 /** Runs before the app: Tauri's IPC, and a record of anything that would reach outside or leak. */
 function prepare({ desktop, markers, watch }) {
   const probe = window.__probe = { outside: [], leaks: [], errors: [], asked: 0, answered: 0, heard: 0, emit() {} };
+  // Taken before page time is stopped: scroll, resize and visibility events only arrive with a drawn frame.
+  const frame = window.requestAnimationFrame.bind(window);
+  probe.drawn = () => new Promise(done => frame(() => frame(() => done())));
   const note = what => probe.outside.push(what);
   window.open = url => (note("window.open " + url), null);
   navigator.sendBeacon = url => (note("sendBeacon " + url), true);
@@ -223,8 +226,9 @@ export async function open(browser, site, backend, { remote = false, width = 140
   }));
   const w = {
     page, context, backend, site, remote,
-    /** Let everything already due happen: calls, answers and what they lead to, but no timers. */
+    /** Let everything already due happen: a drawn frame, calls, answers and what they lead to, but no timers. */
     async settle() {
+      if (clock) await page.evaluate(() => window.__probe.drawn());
       for (let quiet = 0, last = -1; quiet < 2;) {
         const [asked, answered] = await turn();
         await backend.settled();
