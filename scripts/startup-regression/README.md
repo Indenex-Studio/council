@@ -73,7 +73,12 @@ program (or the desktop message), and at least two filled rows of its diagnostic
 don't count. What each cause has to say is the table at the top of `scenarios.py`.
 
 When nothing failed, nobody may be told so. That is checked in every scenario that doesn't expect a failure. A failure that
-several clicks share gets one window, also after the user closed it.
+several clicks share gets one window, also after the user closed it. Without a window program, the message has to lead to a log that the
+user can read, that names the cause and holds no secrets.
+
+Council gets no arguments. After it closed, the runtime folder holds its own socket and at most one lock, and the log folder no
+half-written file. After a crash, a scenario launches again only when every process of the last launch is gone and its socket is dead, and
+gives that five seconds. After an update the menu entry is written anew and launched, first beside the open Council, then after it closed.
 
 A desktop message counts only when a person would have seen it: a call that shows a text about Council, with a display,
 from a tool that could draw. A menu entry counts only when KDE lists it.
@@ -83,7 +88,8 @@ from a tool that could draw. A menu entry counts only when KDE lists it.
 `controls/old_flow.py` is the 0.1.69 menu entry and has to fail. `controls/reference.py` is the smallest launcher that
 passes, so no scenario asks the impossible. `controls/window.py` is the same for the failure window. `test_suite.py` breaks it in 45 ways, and the check that is
 meant for each has to notice. It also tests the harness: refused commands, whose processes are ended, scratch folders,
-sign-ins, and what may be run after installing. `controls/install.sh` is the smallest installer that passes, broken in seven ways.
+sign-ins, and what may be run after installing. `controls/install.sh` is the smallest installer that passes, and
+`controls/council.py` the smallest `council shortcut`. Together they are broken in 13 ways.
 
 ## What it can't show
 
@@ -91,8 +97,8 @@ sign-ins, and what may be run after installing. `controls/install.sh` is the sma
   rate limit. Exit code 125 and the missing `container_setup_done` are played back, their cause isn't known.
 - Which distrobox the computer has. 1.7.0 is what Ubuntu 24.04 packages.
 - A process that the kernel can't end (a frozen disk). "Hangs" here still die to SIGKILL.
-- How anything looks, and that the real app writes its menu entry when it first opens
-  after an update (`scripts/startup-packaging-check.py` is for that).
+- How anything looks, and that the real app writes its menu entry by itself when it first opens
+  after an update. Here `council shortcut` of the same commit writes it (`scripts/startup-packaging-check.py` is for that).
 - A box with its own init system, a rootful box, or a second user.
 
 Results: [evidence/](evidence/). Real launchers and stand-in controls have separate files.

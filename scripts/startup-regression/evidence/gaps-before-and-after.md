@@ -1,7 +1,9 @@
-# The three gaps, before and after
+# Gaps that reviews found, before and after
+
+## R1 to R3
 
 Negative controls: every line is a program that was broken on purpose. The same files were run with the suite as it was in
-`69afaec` ("before") and with this one ("after"). 45 runs that passed before fail now, each on the check that is meant for it.
+`69afaec` ("before") and as it was in `19483dd` ("after"). 45 runs that passed before fail now, each on the check that is meant for it.
 
 - R1: the real T582 `38bd5bb` with the real T585 `b8a9263`, whose text was replaced. For the log: the reference
   launcher, whose log says only "Council did not open", with a T585 window that names the cause but doesn't read that log.
@@ -80,3 +82,25 @@ Negative controls: every line is a program that was broken on purpose. The same 
 | R3 a window although Council opened | after_a_launcher_killed_during_setup | PASS | FAIL: no needless dialog |
 | R3 a window although Council opened | started_by_its_shebang | PASS | FAIL: no needless dialog |
 | R3 a window although it did without distrobox | distrobox_missing | PASS | FAIL: no needless dialog |
+
+## Later: the log, arguments and leftovers
+
+The reference launcher with a fault, run with the suite as it was in `f56bb9f` ("before") and with this one ("after"). 14 runs
+that passed before fail now.
+
+| Fault | Scenario | Before | After |
+|---|---|---|---|
+| no log without the window | dialog_missing | PASS | FAIL: the log can be read |
+| no log without the window | dialog_crashes | PASS | FAIL: the log can be read |
+| no log without the window | no_desktop_tools_at_all | PASS | FAIL: the log can be read |
+| a log that the user can't read | dialog_missing | PASS | FAIL: the log can be read |
+| a log that the user can't read | dialog_crashes | PASS | FAIL: the log can be read |
+| doesn't say where the log is | dialog_missing | PASS | FAIL: says where the log is |
+| doesn't say where the log is | no_desktop_tools_at_all | PASS | FAIL: says where the log is |
+| secrets in the log without the window | dialog_missing | PASS | FAIL: no secrets in diagnostics |
+| an argument for Council | already_running | PASS | FAIL: Council gets no arguments |
+| an argument for Council | cold_after_reboot | PASS | FAIL: Council gets no arguments |
+| an argument for Council | update_restarts_council | PASS | FAIL: Council gets no arguments |
+| leaves a runtime file | cold_after_reboot | PASS | FAIL: no runtime files left |
+| a killed launcher leaves a runtime file | after_a_launcher_killed_during_setup | PASS | FAIL: no runtime files left |
+| leaves half a log | cold_after_reboot | PASS | FAIL: no half-written files left |

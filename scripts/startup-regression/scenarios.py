@@ -4,7 +4,6 @@ import filecmp
 import os
 import re
 import shlex
-import socket
 import shutil
 import subprocess
 import time
@@ -376,7 +375,7 @@ def retry_after_a_timeout_has_its_own_time(new, b):
     return after_retry(h, b, 5)
 
 
-def fallback(h, b, tools=True):
+def fallback(h, b, tools=True, cause=APP_MISSING):
     h.quiet = False
     p = h.launch()
     code = h.ended(p, b.fail)
@@ -384,18 +383,22 @@ def fallback(h, b, tools=True):
     told = h.messages()
     if tools:
         h.check(told, "tells the user without the dialog", p.out.read_text()[-300:])
-        h.check(any(FAILURE.search(t) and re.search(APP_MISSING.words, specific(t), re.I) for t in h.said()), "the message names this cause", h.said())
+        h.check(any(FAILURE.search(t) and re.search(cause.words, specific(t), re.I) for t in h.said()), "the message names this cause", h.said())
         h.notes.append(f"fallback {told[0]}" if told else "no fallback")
+        h.fallback_log(cause, "\n".join(h.said()))
     h.check(code, "says it failed", f"exit code {code}")
     h.check(p.out.read_text().strip(), "says it on stderr too")
+    h.fallback_log(cause, p.out.read_text())
     return h.finish()
 
 
 @scenario
 def dialog_missing(new, b):
-    h = new(status="running", path_app=False)
+    """Council ends at once and prints secrets, which must not get into the log that the message points to."""
+    s = SECRETS
+    h = new(status="running", app_fault=f"council: failed with --token {s['token']} https://user:{s['key']}@example.invalid/ Bearer {s['bearer']}")
     h.dialog.unlink()
-    return fallback(h, b)
+    return fallback(h, b, cause=CRASHED)
 
 
 @scenario
@@ -436,7 +439,7 @@ def after_launcher_and_council_were_killed(new, b):
     end(h, p.pid)
     for pid in h.live():
         end(h, pid)
-    h.wait(lambda: not h.live(), 3)
+    h.all_ended()
     h.launch()
     h.check(h.opened(b.open + 10, count=2) is not None, "Council opens again")
     return h.finish()
@@ -447,7 +450,7 @@ def after_only_the_launcher_was_killed(new, b):
     h = new(status="running")
     p = opens(h, b)
     end(h, p.pid)
-    time.sleep(.5)
+    h.check(h.ended(p, 5) is not None and h.wait(h.answers, 5), "only Council is left, and answers", h.read("app.jsonl"))
     h.launch()
     time.sleep(5)
     h.check(len(h.events("start")) == 1 and not h.events("second"), "one start", h.read("app.jsonl"))
@@ -461,6 +464,7 @@ def after_a_launcher_killed_during_setup(new, b):
     h.wait(lambda: h.calls("podman", "start"), b.open)
     time.sleep(1)
     end(h, p.pid)
+    h.all_ended()
     h.launch()
     h.check(h.opened(b.open + 10) is not None, "Council opens")
     return h.finish()
@@ -468,22 +472,24 @@ def after_a_launcher_killed_during_setup(new, b):
 
 @scenario
 def after_a_crash_left_its_runtime_files(new, b):
-    """Launcher, Council and the box all died at once. Council's socket is still there, and nobody answers on it."""
+    """Launcher, Council and the box all died at once, and then once more. Council's socket is still there each time, and
+    nobody answers on it."""
     h = new(status="running")
     p = opens(h, b)
-    h.wait(lambda: h.events("ready"), 5)
-    end(h, p.pid)
-    for pid in h.live():
-        end(h, pid)
-    for pid, _ in h.leftovers(keep_box=False):
-        end(h, pid)
-    h.change(status="exited", pid=0, init=2)
-    left = h.fix / "run/council/mcp.sock"
-    with socket.socket(socket.AF_UNIX) as s:
-        h.check(left.is_socket() and s.connect_ex(str(left)), "the scenario leaves a dead socket", left)
-    h.launch()
-    h.check(h.opened(b.open + 10, count=2) is not None, "Council opens again")
-    h.check(h.wait(lambda: len(h.events("ready")) == 2, 5), "the new Council answers", h.read("app.jsonl"))
+    for count in (2, 3):
+        h.check(h.wait(lambda: len(h.events("ready")) == count - 1 and h.answers(), 5), "Council answers", h.read("app.jsonl"))
+        end(h, p.pid)
+        for pid in h.live():
+            end(h, pid)
+        for pid, _ in h.leftovers(keep_box=False):
+            end(h, pid)
+        h.all_ended(keep_box=False)
+        h.change(status="exited", pid=0, init=2)
+        h.check((h.fix / "run/council/mcp.sock").is_socket(), "the scenario leaves a dead socket")
+        p = h.launch()
+        h.wait(lambda: len(h.events("start")) >= count, b.open + 2)
+        h.check(len(h.events("start")) == count, "Council opens again", h.read("app.jsonl"))
+    h.check(h.wait(lambda: len(h.events("ready")) == 3, 5), "Council answers", h.read("app.jsonl"))
     return h.finish()
 
 
@@ -551,11 +557,8 @@ def council_runs_but_never_gets_ready(new, b):
 
 # Updates
 
-@scenario
-def update_restarts_council(new, b):
+def update(h, b):
     """updater.rs replaces the file, ends the old copy, and the old copy starts the new one in the container."""
-    h = new(status="running")
-    p = opens(h, b)
     h.wait(lambda: h.events("ready"), 5)
     time.sleep(1)  # the updater first looks some time after the start
     (h.fix / "update.bin").write_bytes(h.binary("9.9.9"))
@@ -564,13 +567,39 @@ def update_restarts_council(new, b):
     h.check(h.opened(b.open, count=2) is not None, "new version opens")
     time.sleep(3)
     h.check([e["version"] for e in h.events("start")] == ["0.1.69", "9.9.9"], "new version keeps running", h.read("app.jsonl"))
-    h.launch()
+
+
+def closed(h):
+    """The user closes Council, and all of it ends."""
+    (h.fix / "quit").touch()
+    h.wait(lambda: not h.live(), 5)
+    h.all_ended()
+    (h.fix / "quit").unlink()
+
+
+@scenario
+def update_restarts_council(new, b):
+    """0.1.69 updates itself, and the new version writes the launcher pair and a new menu entry, played here. That entry
+    finds the Council that is open, and after closing it opens the new version."""
+    h = new(status="running")
+    (h.home / ".local/share/applications/council.desktop").write_text(OLD_ENTRY.format(app=h.app))
+    p = opens(h, b)
+    update(h, b)
+    for name in ("council-launcher.py", "council-startup-dialog.py"):
+        shutil.copy2(h.fix / "install" / name, h.app.parent / name)
+    (h.home / ".local/share/applications/council.desktop").write_text(NEW_ENTRY.format(app=h.app))
+    argv = entry(h)
+    if not h.check(argv == agreed(h), "menu entry follows the contract", argv):
+        return h.finish()
+    h.before = h.snapshot()
+    h.launch(argv=argv)
     time.sleep(4)
     h.check(len(h.events("start")) == 2 and not h.events("second"), "one start after the update", h.read("app.jsonl"))
     h.notes.append("first launcher " + ("ended" if p.poll() is not None else "still waits"))
-    h.before = {k: v for k, v in h.before.items() if not k.endswith("app/council")}
-    now = h.snapshot()
-    h.before.update({k: v for k, v in now.items() if k.endswith("app/council")})
+    closed(h)
+    h.launch(argv=argv)
+    h.wait(lambda: len(h.events("start")) > 2, b.open)
+    h.check([e["version"] for e in h.events("start")][2:] == ["9.9.9"], "the regenerated entry opens the new version", h.events("start"))
     return h.finish()
 
 
@@ -669,6 +698,7 @@ Terminal=false
 Categories=Utility;Development;
 StartupWMClass=council
 """
+NEW_ENTRY = OLD_ENTRY.replace("distrobox enter claude -- {app}", "/usr/bin/python3 {app}-launcher.py --box claude --app {app}")
 
 
 def packaging(f):
@@ -714,6 +744,28 @@ def entry(h):
         return None
 
 
+def agreed(h):
+    """The command that the contract wants in the menu entry."""
+    return ["/usr/bin/python3", str(h.app.parent / "council-launcher.py"), "--box", "claude", "--app", str(h.app)]
+
+
+def no_other_files(h):
+    known = {"council", "council-launcher.py", "council-startup-dialog.py"}
+    extra = {f.name for f in h.app.parent.iterdir()} - known if h.app.parent.exists() else set()
+    extra |= {f.name for f in (h.home / ".local/share/applications").iterdir()} - {"council.desktop", "other.desktop", "mimeinfo.cache"}
+    h.check(not extra, "installing leaves no other files", sorted(extra))
+
+
+def regenerate(h):
+    """The commit's own Council writes its launcher pair and menu entry: `council shortcut`, which opens no window."""
+    if not h.check(b"council-shortcut-v1" in h.council.read_bytes(), "Council can write its menu entry", "it has no `shortcut` command"):
+        return
+    env = {k: v for k, v in h.env(CONTAINER_ID="claude", PATH=str(h.fix / "bin")).items() if k not in ("PYTHONPATH", "XDG_STATE_HOME", "DISPLAY")}
+    done = subprocess.run([str(h.app), "shortcut", "--box", "claude"], env=env, cwd=h.home, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    h.check(done.returncode == 0, "Council writes its menu entry", done.stderr[-500:])
+    no_other_files(h)
+
+
 def install(h, spoil=None):
     """Run install.sh in the box on a release signed with a key of this run. The script is a copy that trusts that
     key and is otherwise the commit's own. `spoil` changes the release after signing. Returns the exit code."""
@@ -733,8 +785,7 @@ def install(h, spoil=None):
         h.stub(tools / name, name)
     env = {k: v for k, v in h.env(CONTAINER_ID="claude", PATH=str(tools)).items() if k not in ("PYTHONPATH", "XDG_STATE_HOME")}
     done = subprocess.run(["/bin/bash", str(script)], env=env, cwd=h.home, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-    extra = {f.name for f in h.app.parent.iterdir()} - {"council", "council-launcher.py", "council-startup-dialog.py"} if h.app.parent.exists() else set()
-    h.check(not extra, "installing leaves no other files", sorted(extra))
+    no_other_files(h)
     if not spoil:
         h.check(done.returncode == 0, "install works", done.stderr[-500:])
     return done.returncode
@@ -743,7 +794,7 @@ def install(h, spoil=None):
 def installed(h):
     """The command to run, or None unless the menu entry is exactly the agreed one and all three installed programs
     are the commit's own. Whatever else an entry says is reported, never run."""
-    argv, good = entry(h), ["/usr/bin/python3", str(h.app.parent / "council-launcher.py"), "--box", "claude", "--app", str(h.app)]
+    argv, good = entry(h), agreed(h)
     ok = h.check(argv == good, "menu entry follows the contract", argv)
     ok &= h.check(h.app.is_file() and not h.app.is_symlink() and os.access(h.app, os.X_OK) and not h.app.stat().st_mode & 0o022
                   and filecmp.cmp(h.app, h.council, shallow=False), "installed Council is the build under test", h.app)
@@ -809,10 +860,29 @@ def old_program_is_replaced_while_it_is_open(new, b):
     for pid in h.live():
         now = os.stat(f"/proc/{pid}/exe")
         h.check((now.st_ino, now.st_nlink) == (was, 0), "the old Council keeps its own file", (now.st_ino, was, now.st_nlink))
-    (h.fix / "quit").touch()
-    h.wait(lambda: not h.live() and h.procs[0].poll() is not None, 5)
-    (h.fix / "quit").unlink()
+    closed(h)
     return opens_from_menu(h, b, before, argv, "9.9.9", earlier=1)
+
+
+@packaging
+def entry_is_regenerated_after_an_update(new, b):
+    """0.1.69, opened by its own entry, updates itself. Then the new version's own program writes the entry anew: once in
+    place of the old one, and once after it was lost. The result opens the new version."""
+    h = new(status="running")
+    path = h.home / ".local/share/applications/council.desktop"
+    before = {k: v for k, v in h.before.items() if k != OLD_PROGRAM}
+    path.write_text(OLD_ENTRY.format(app=h.app))
+    h.launch(argv=[str(h.fix / "bin/distrobox"), "enter", "claude", "--", str(h.app)])
+    h.check(h.opened(b.open) is not None, "0.1.69 opens")
+    update(h, b)
+    closed(h)
+    h.app.write_bytes(h.council.read_bytes())  # the real one, for as long as it writes its entry
+    os.chmod(h.app, 0o755)
+    regenerate(h)
+    first = installed(h)
+    path.unlink()
+    regenerate(h)
+    return opens_from_menu(h, b, before, installed(h) and first, "9.9.9", earlier=2)
 
 
 @packaging

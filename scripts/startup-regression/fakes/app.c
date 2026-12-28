@@ -83,6 +83,7 @@ int main(int argc, char **argv) {
         event("no-display");
         return 1;
     }
+    if (argc > 1) event("arguments"); /* the contract starts Council without any */
     snprintf(path, sizeof path, "%s/app.lock", dir); /* what Council's database lock does */
     int lock = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     int tries = 0;

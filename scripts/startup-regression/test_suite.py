@@ -3,9 +3,12 @@ important check fails when that launcher is broken on purpose. Run with `python3
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -21,7 +24,7 @@ import scenarios  # noqa: E402
 BOUNDS = SimpleNamespace(open=12, fail=25)
 REFERENCE = run.CONTROLS["reference"].read_text()
 OLD_PASSES = {"already_running", "cold_after_reboot", "delayed_setup", "started_by_its_shebang", "many_workers_and_helpers",
-              "after_launcher_and_council_were_killed", "after_a_crash_left_its_runtime_files", "refuses_other_arguments", "no_desktop_tools_at_all"}
+              "after_launcher_and_council_were_killed", "after_a_crash_left_its_runtime_files", "refuses_other_arguments"}
 START = 'code, out = ask("podman", "start", box, seconds=2 * STEP)'
 QUEUES = ("fcntl.LOCK_EX | fcntl.LOCK_NB", "fcntl.LOCK_EX")
 # What is broken, as (old text, new text) or several of these, the scenario, and the check that has to notice.
@@ -96,8 +99,9 @@ LOGS = ('f.write(f"{time.strftime(\'%FT%T\')} {clean(text)}\\n")', 'f.write("Cou
 FAILS = [n for n, f in scenarios.ALL.items() if "broken" in f.__code__.co_names]  # every broken() case
 SPURIOUS = ("            if running(app) and ready():\n", '            if running(app) and ready():\n                tell("app_not_ready", log("not ready"))\n')
 WITHOUT_DISTROBOX = ('["distrobox", "enter", box, "--", app]', '["podman", "exec", *(f"--env={n}={os.environ[n]}" for n in ("DISPLAY", "XDG_RUNTIME_DIR")), box, app]')
-SERIAL = [('        p.error("a box name and an absolute path")\n', '        p.error("a box name and an absolute path")\n    turn = open(RUNTIME / "turn", "w")\n    fcntl.flock(turn, fcntl.LOCK_EX)\n'),
+SERIAL = [('        p.error("a box name and an absolute path")\n', '        p.error("a box name and an absolute path")\n    turn = os.open(RUNTIME, os.O_RDONLY)\n    fcntl.flock(turn, fcntl.LOCK_EX)\n'),
           ("            child = launch(a.box, a.app)\n", "            child = launch(a.box, a.app)\n            fcntl.flock(turn, fcntl.LOCK_UN)\n")]
+TOLD = """    text = f"Council didn't open."""
 WORDS, PAGE, ABOUT, LOG = ("the words on the screen name this cause", "the window shows its diagnostics", "its diagnostics are about this cause", "log names the cause")
 GAPS = {
     "R1 only the heading and general sentences, exit code 125": ([], [(SAYS, "<p>Council couldn't start.</p>")], ["passwd_125_lasting"], WORDS),
@@ -110,6 +114,16 @@ GAPS = {
     "R2 one window after the other": (SERIAL, None, ["parallel_failure_and_close"], "one failure window"),
     "R2 a window for every click": ([QUEUES], None, ["parallel_failure_and_close"], "one failure window"),
     "R3 a window although Council opened": ([SPURIOUS], None, ["started_by_its_shebang", "after_a_launcher_killed_during_setup"], "no needless dialog"),
+    "T725 no log without the window": ([(TOLD, "    path.unlink()\n" + TOLD)], None, ["dialog_missing", "dialog_crashes", "no_desktop_tools_at_all"], "the log can be read"),
+    "T725 a log that the user can't read": ([(TOLD, "    path.chmod(0o200)\n" + TOLD)], None, ["dialog_missing", "dialog_crashes"], "the log can be read"),
+    "T725 doesn't say where the log is": ([(". Details: {path}\"\n    show", ".\"\n    show")], None, ["dialog_missing", "no_desktop_tools_at_all"], "says where the log is"),
+    "T725 secrets in the log without the window": ([("{clean(text)}", "{text}")], None, ["dialog_missing"], "no secrets in diagnostics"),
+    "T725 an argument for Council": ([('"--", app]', '"--", app, "--from-launcher"]')], None, ["already_running", "cold_after_reboot", "update_restarts_council"], "Council gets no arguments"),
+    "T725 leaves a runtime file": ([(START, '(RUNTIME / f"attempt-{os.getpid()}").touch(); ' + START)], None, ["cold_after_reboot"], "no runtime files left"),
+    "T725 a killed launcher leaves a runtime file": ([(START, 'mark = RUNTIME / f"attempt-{os.getpid()}"; mark.touch(); ' + START),
+                                                      ('    code, out = ask("podman", "exec", box, "test"', '    (RUNTIME / f"attempt-{os.getpid()}").unlink(missing_ok=True)\n    code, out = ask("podman", "exec", box, "test"')],
+                                                     None, ["after_a_launcher_killed_during_setup"], "no runtime files left"),
+    "T725 leaves half a log": ([(START, '(STATE / ".launcher.log.tmp").touch(); ' + START)], None, ["cold_after_reboot"], "no half-written files left"),
     "R3 a window although it did without distrobox": ([SPURIOUS, WITHOUT_DISTROBOX], None, ["distrobox_missing"], "no needless dialog"),
 }
 
@@ -390,6 +404,44 @@ sys.exit({0: 10, 2: 0}.get(code, 1))
             r = run.one("retry", scenarios.ALL["retry_after_the_app_is_back"], run.CONTROLS["reference"], BOUNDS, dialog=program)
             self.assertEqual(r["verdict"], "PASS", r)
 
+    def test_the_next_launch_waits_for_the_last_one(self):
+        """Processes that end late are waited for. One that stays, or a socket that answers, is reported in time."""
+        def look(late=None, stays=False, listens=False):
+            h = fakehost.Host(run.CONTROLS["reference"])
+            try:
+                if late or stays:
+                    h.expected.discard(h.helper("node").pid)
+                    h.wait(lambda: h.events("node"), 5)
+                if late:
+                    threading.Timer(late, (h.fix / "quit-helpers").touch).start()
+                (h.fix / "run/council").mkdir()
+                with socket.socket(socket.AF_UNIX) as s:
+                    s.bind(str(h.fix / "run/council/mcp.sock"))
+                    if listens:
+                        s.listen()
+                    began = time.monotonic()
+                    ok = h.all_ended(2)
+                return ok, time.monotonic() - began, [p[0] for p in h.problems]
+            finally:
+                h.close()
+        name = "all has ended before the next launch"
+        for _ in range(3):
+            self.assertEqual(look()[::2], (True, []))
+            ok, took, problems = look(late=1)
+            self.assertEqual((ok, problems, .9 < took < 2.5), (True, [], True), took)
+            for more in ({"stays": True}, {"listens": True}):
+                ok, took, problems = look(**more)
+                self.assertEqual((ok, problems, 2 <= took < 4), (False, [name], True), (more, took))
+
+    def test_only_the_agreed_entry_is_launched_after_an_update(self):
+        good = scenarios.NEW_ENTRY
+        for text, check in ((scenarios.OLD_ENTRY, "menu entry follows the contract"), (good + "NoDisplay=true\n", "KDE shows the menu entry"),
+                            (good.replace("--app {app}", "--app {app} --new"), "menu entry follows the contract"),
+                            (good.replace("--box claude", "--box other"), "menu entry follows the contract")):
+            with mock.patch.object(scenarios, "NEW_ENTRY", text):
+                r = run.one("update", scenarios.ALL["update_restarts_council"], run.CONTROLS["reference"], BOUNDS)
+            self.assertEqual(([f[0] for f in r["failed"]][:1], any("launcher.py" in c for c in r["calls"])), ([check], False), r)
+
     def test_a_process_that_ended_by_itself_is_no_finding(self):
         h = fakehost.Host(run.CONTROLS["reference"])
         other = subprocess.Popen(["sleep", "60"])
@@ -407,6 +459,7 @@ sys.exit({0: 10, 2: 0}.get(code, 1))
 
     def test_packaging_scenarios(self):
         """The smallest installer passes all of them, and each check notices what it is for."""
+        UPDATED = ["entry_is_regenerated_after_an_update"]
         move = 'mv -fT "$tmp/council-linux-x86_64" "$app"'
         cases = {
             "good": ("", "", list(scenarios.PACKAGING), None),
@@ -417,20 +470,27 @@ sys.exit({0: 10, 2: 0}.get(code, 1))
             "takes any download": ("|| { echo", "|| true || { echo", ["a_refused_download_changes_nothing"], "refuses a bad download"),
             "makes room before it checks": ('gh release', 'rm -f "$app"; gh release', ["a_refused_download_changes_nothing"], "a refused download changes nothing"),
             "leaves its download behind": ("trap 'rm -rf \"$tmp\"' EXIT", ":", ["first_install_then_menu_entry"], "installing leaves no other files"),
+            "keeps the old entry after an update": ("new.replace(entry)", "new.unlink()", UPDATED, "menu entry follows the contract"),
+            "writes an entry that KDE hides": ('"Terminal=false"]', '"Terminal=false", "NoDisplay=true"]', UPDATED, "KDE shows the menu entry"),
+            "gives Council an argument in the entry": ('--app {app}"', '--app {app} --new"', UPDATED, "menu entry follows the contract"),
+            "writes the entry for another box": ("--box {box}", "--box other", UPDATED, "menu entry follows the contract"),
+            "updates without the launcher": ('for name in ("council-startup-dialog.py", "council-launcher.py")', 'for name in ("council-startup-dialog.py",)', UPDATED, "both programs are installed"),
+            "leaves its half-written entry": ("new.replace(entry)", "shutil.copyfile(new, entry)", UPDATED, "installing leaves no other files"),
             "keeps the old entry": ('[ ! -e "$entry" ] ||', '[ ! -e "$entry" ] || false &&', ["old_entry_is_replaced_once"], "menu entry follows the contract"),
         }
-        text = (run.HERE / "controls/install.sh").read_text()
+        texts = {name: (run.HERE / "controls" / name).read_text() for name in ("install.sh", "council.py")}
         jobs = []
         with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(8) as pool:
-            council = Path(folder) / "council"
-            council.write_bytes(b"\x7fELF the build under test")
             for i, (name, (old, new, chosen, check)) in enumerate(cases.items()):
                 package = Path(folder) / str(i)
                 (package / "scripts").mkdir(parents=True)
                 shutil.copyfile(run.CONTROLS["reference"], package / "scripts/council-launcher.py")
                 (package / "scripts/council-startup-dialog.py").write_text("import sys\nsys.exit(1)\n")
-                self.assertEqual(text.count(old) if old else 1, 1, name)
-                (package / "scripts/install.sh").write_text(text.replace(old, new).replace("PACKAGE", str(package)) if old else text.replace("PACKAGE", str(package)))
+                self.assertEqual(sum(t.count(old) for t in texts.values()) if old else 1, 1, name)
+                broken = {k: (t.replace(old, new) if old else t).replace("PACKAGE", str(package)) for k, t in texts.items()}
+                (package / "scripts/install.sh").write_text(broken["install.sh"])
+                council = package / "council"
+                council.write_text(broken["council.py"])
                 jobs += [(name, check, pool.submit(run.one, c, scenarios.PACKAGING[c], package / "scripts/council-launcher.py", BOUNDS, package, council=council)) for c in chosen]
             for name, check, job in jobs:
                 r = job.result()
@@ -516,7 +576,7 @@ sys.exit({0: 10, 2: 0}.get(code, 1))
             return {"scenario": name, "verdict": verdict}
         self.assertEqual(run.packaging_line([]), "Packaging NOT TESTED.")
         self.assertEqual(run.packaging_line([r("app_missing")]), "Packaging NOT TESTED.")
-        self.assertEqual(run.packaging_line([r("own_menu_entry_is_kept"), r("first_install_then_menu_entry", "FAIL")]), "Packaging: 2 of 6 scenarios ran, 1 passed.")
+        self.assertEqual(run.packaging_line([r("own_menu_entry_is_kept"), r("first_install_then_menu_entry", "FAIL")]), "Packaging: 2 of 7 scenarios ran, 1 passed.")
 
 
 if __name__ == "__main__":

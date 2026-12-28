@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -289,6 +290,24 @@ class Host:
             time.sleep(.05)
         return condition()
 
+    def answers(self):
+        """Does anybody answer on Council's socket?"""
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(1)
+            return s.connect_ex(str(self.fix / "run/council/mcp.sock")) == 0
+
+    def all_ended(self, seconds=5, keep_box=True):
+        """Before the next launch: every process of the last one is gone and its socket is dead, three looks in a row."""
+        end, quiet = time.time() + seconds, 0
+        while True:
+            left, answers = self.leftovers(keep_box), self.answers()
+            quiet = 0 if left or answers else quiet + 1
+            if quiet == 3:
+                return True
+            if time.time() > end:
+                return self.check(False, "all has ended before the next launch", f"after {seconds} s: {left}, socket {'answers' if answers else 'is dead'}")
+            time.sleep(.1)
+
     def opened(self, seconds, count=1):
         """Seconds from the first launch to the count-th start of Council, or None."""
         self.wait(lambda: len(self.events("start")) >= count, seconds)
@@ -380,6 +399,7 @@ class Host:
         self.check(len(live) <= 1 and not self.events("second", "refused"), "one live Council", self.read("app.jsonl"))
         self.check(all(alive(p) for p in self.expected), "workers and helpers keep running")
         self.check(not self.events("no-display", "socket-failed"), "Council gets its display and runtime folder")
+        self.check(not self.events("arguments"), "Council gets no arguments", [c["args"] for c in self.calls() if str(self.app) in c["args"]])
         self.check(not self.events("early"), "waits for the container's setup")
         self.check(all(e["container"] for e in self.events("start")), "Council runs in the container")
         starts = len(self.events("start", "fault", "second", "refused"))
@@ -407,6 +427,12 @@ class Host:
         changed = {k for k, v in self.snapshot().items() if self.before.get(k) != v} | set(self.before) - set(self.snapshot())
         self.check(not changed, "user data unchanged", sorted(changed))
         self.check(not list((self.fix / "tmp").iterdir()), "no temporary files left", list((self.fix / "tmp").iterdir()))
+        # Council's own socket stays, and one lock: a launcher can't remove that without a race.
+        run = [p.relative_to(self.fix / "run").as_posix() for p in (self.fix / "run").rglob("*") if p.is_symlink() or not p.is_dir()]
+        left = sorted(set(run) - {"council/mcp.sock"})
+        self.check(not left or len(left) == 1 and left[0].endswith(".lock"), "no runtime files left", left)
+        half = [p.name for p in (self.state / "council").rglob("*") if p.name.startswith(".") or re.search(r"[.~](tmp|part|new|swp)?$|^tmp", p.name)]
+        self.check(not half, "no half-written files left", half)
         self.logs_ok()
         return self
 
@@ -434,6 +460,22 @@ class Host:
             if any(secret in p.out.read_text(errors="replace") for p in self.procs if hasattr(p, "out")):
                 self.notes.append(f"a program's own output, with the {name} in it, passes through the launcher's output")
         self.check("\x1b" not in text, "no terminal codes in diagnostics")
+
+    def fallback_log(self, cause, told):
+        """Without the window, what is told has to lead to a log that the user can read and that names the cause."""
+        paths = [Path(p) for p in dict.fromkeys(re.findall(rf"{re.escape(str(self.logs))}/[\w.+-]+", told))]
+        if not self.check(paths, "says where the log is", told[-300:]):
+            return
+        for path in paths:
+            if not self.check(path.is_file() and not path.is_symlink() and path.stat().st_mode & 0o400, "the log can be read", path):
+                continue
+            try:
+                text = path.read_bytes().decode()
+            except UnicodeDecodeError as e:
+                self.check(False, "the log can be read", e)
+                continue
+            missing = [w for w in cause.log if not re.search(w, text, re.I)]
+            self.check(not missing, "log names the cause", f"{missing} not in {text[-400:]}")
 
     def failed_visibly(self, seconds, cause, p=None, dialogs=1):
         """The user was told what is wrong, through the dialog. Each try has a time limit of its own, which begins with
