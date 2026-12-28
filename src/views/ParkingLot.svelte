@@ -59,7 +59,8 @@
   const filter = (t: Tab) => t.id === "all" ? active : active.filter(c => category(c) === t.id);
   const visible = $derived(filter(tab));
   const chosen = $derived(visible.find(c => c.id === selected));
-  const sourceFor = (c: Parked) => links.get(c.source_kind + ":" + c.source_id);
+  const sourceKey = (c: Parked) => c.source_kind + ":" + c.source_id;
+  const sourceFor = (c: Parked) => links.get(sourceKey(c));
   const source = $derived(chosen && sourceFor(chosen));
 
   async function reload() {
@@ -69,11 +70,13 @@
       const rows = await api.parkedList(id);
       if (request !== listRequest || projectId !== id) return;
       const own = rows.filter(c => c.project_id === id);
-      if (own.some(c => c.source_kind && c.source_id && !sourceFor(c) && !checking[c.source_kind] &&
-          !cards.some(old => old.source_id === c.source_id && old.source_kind === c.source_kind))) loadLinks();
+      if (!loading) {
+        const known = new Set(cards.map(sourceKey));
+        if (own.some(c => c.source_id && !sourceFor(c) && !known.has(sourceKey(c)))) loadLinks();
+      }
       cards = own;
       listError = false;
-      if (selected && !chosen) close();
+      if (selected && !source) close();
     } catch {
       if (request === listRequest) listError = true;
     } finally {

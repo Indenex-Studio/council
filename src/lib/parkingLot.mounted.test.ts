@@ -2,9 +2,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import ParkingLot from "../views/ParkingLot.svelte";
-import { api, type Item, type Parked, type Project, type ProjectChat, type Thread, type ThreadView } from "./api.svelte";
+import { api, type Chat, type ChatView, type Item, type Parked, type Project, type ProjectChat, type Thread, type ThreadView } from "./api.svelte";
 import { app } from "./state.svelte";
 import { projects } from "./projects.svelte";
+import { fire } from "./devmock";
 import { chat } from "./chat.svelte";
 
 const project = (id: string) => ({ id, name: id, coordinator_account_id: "demo" }) as Project;
@@ -189,4 +190,93 @@ it("discards late board and history reads on a project switch", async () => {
   expect(titles()).toEqual(["B only"]);
   expect(target.querySelector(".reader")).toBeNull();
   expect(target.textContent).not.toContain("Original request");
+});
+
+it("checks late replies against a fresh snapshot, including a reply during the initial read", async () => {
+  const waiting = deferred<ThreadView>();
+  const reply = { ...item("w", "Verified reply"), kind: "assistant" as const, id: "later" };
+  vi.mocked(api.threadGet).mockReturnValueOnce(waiting.promise).mockResolvedValue({ ...history, items: [...history.items, reply] });
+  await open();
+  conversations()[0].click();
+  await settle();
+  fire("thread-event", { thread_id: "w", kind: "item", item: { ...reply, text: "Unverified text" } });
+  waiting.resolve(history);
+  await settle();
+  expect(target.querySelector(".reader")?.textContent).toContain("Verified reply");
+  expect(target.textContent).not.toContain("Unverified text");
+});
+
+it("never displays a nearby row in place of a missing original and retries an unavailable read", async () => {
+  vi.mocked(api.threadGet).mockRejectedValueOnce(new Error("private server response"))
+    .mockResolvedValue({ ...history, items: [{ ...item("w", "Unrelated row"), id: "wrong" }] });
+  await open();
+  conversations()[0].click();
+  await settle();
+  expect(target.textContent).toContain("Conversation unavailable");
+  expect(target.textContent).not.toContain("private server response");
+  button("Try again").click();
+  await settle();
+  expect(target.textContent).toContain("Original message unavailable");
+  expect(target.textContent).not.toContain("Unrelated row");
+  expect(target.querySelector(".reader .anchor")).toBeNull();
+  expect(button("Open thread")).toBeTruthy();
+});
+
+it("does not block worker history on a slow group list and hides a relinked group immediately", async () => {
+  const group = { id: "g", kind: "group", title: "Team", project_id: "A", association_generation: 1 } as Chat;
+  rows.push(card("Saved group message", { source_kind: "chat", source_id: "g", source_item: "m" }));
+  const list = deferred<Chat[]>();
+  vi.mocked(api.projectGroupChats).mockReturnValueOnce(list.promise);
+  vi.spyOn(api, "chatInfo").mockResolvedValue(group);
+  vi.spyOn(api, "chatGet").mockResolvedValue({
+    chat: group, messages: [{ id: "m", chat_id: "g", label: "You", text: "Group message", created_at: 100 }],
+    has_older: false,
+  } as ChatView);
+  await open();
+  conversations()[0].click();
+  await settle();
+  expect(target.querySelector(".anchor")?.textContent).toContain("Original request");
+  list.resolve([group]);
+  await settle();
+  conversations()[1].click();
+  await settle();
+  expect(target.querySelector(".anchor")?.textContent).toContain("Group message");
+  fire("chat-relinked", { chat_id: "g", previous_project_id: "A", project_id: "B", association_generation: 2 });
+  await settle();
+  expect(target.querySelector(".reader")).toBeNull();
+  expect(conversations()).toHaveLength(1);
+  expect(target.textContent).not.toContain("Group message");
+});
+
+it("does not jump when an earlier source check completes after a project switch", async () => {
+  const pending = deferred<ThreadView>();
+  vi.mocked(api.threadGet).mockReturnValue(pending.promise);
+  await open();
+  target.querySelector<HTMLButtonElement>("article.pcard button.link")!.click();
+  await settle();
+  app.view = route("B");
+  projects.list = [project("B")];
+  await settle();
+  pending.resolve(history);
+  await settle();
+  expect(app.view).toEqual(route("B"));
+  expect(app.focusItem).toBeNull();
+});
+
+it("paginates around the selected message without losing the original", async () => {
+  const prior = Array.from({ length: 6 }, (_, n) => ({ ...item("w", "Before " + n), id: "b" + n }));
+  const later = Array.from({ length: 7 }, (_, n) => ({ ...item("w", "After " + n), id: "a" + n }));
+  vi.mocked(api.threadGet).mockResolvedValue({ ...history, items: [...prior, ...history.items, ...later] });
+  await open();
+  conversations()[0].click();
+  await settle();
+  expect(target.querySelectorAll(".msg")).toHaveLength(6);
+  button("Earlier messages").click();
+  await settle();
+  expect(target.textContent).toContain("Before 0");
+  button("Later messages").click();
+  await settle();
+  expect(target.textContent).toContain("After 6");
+  expect(target.querySelectorAll(".anchor")).toHaveLength(1);
+  expect(target.querySelector(".anchor .words")?.textContent).toBe("Original request");
 });

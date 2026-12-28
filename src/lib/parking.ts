@@ -39,7 +39,10 @@ function lines(items: Item[], seats: Thread[]) {
     if (!seat) throw Error("Unexpected thread");
     if (item.kind !== "user" && item.kind !== "assistant") continue;
     const role = seat.kind === "coordinator" ? "Coordinator" : seat.kind === "reviewer" ? "Reviewer" : "Worker";
-    const speaker = item.kind === "user" ? item.label || "User" : role + " · " + (seat.backend === "claude" ? "Claude" : "Codex");
+    // A seat can switch accounts. Attribute old replies to the label that
+    // was saved with the message, not the account currently assigned.
+    const assistant = item.label && item.label !== role ? role + " · " + item.label : role;
+    const speaker = item.kind === "user" ? item.label || "User" : assistant;
     rows.push({ id: item.id, owner: seat.id, speaker, at: item.created_at, text: item.text });
   }
   return rows;

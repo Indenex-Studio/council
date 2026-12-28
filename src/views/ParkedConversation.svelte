@@ -67,7 +67,10 @@
     const top = feed.scrollTop;
     before += 20;
     await tick();
-    if (feed) feed.scrollTop = top + feed.scrollHeight - height;
+    if (feed) {
+      feed.scrollTop = top + feed.scrollHeight - height;
+      if (!earlier) feed.focus({ preventScroll: true });
+    }
   }
 
   async function newer() {
