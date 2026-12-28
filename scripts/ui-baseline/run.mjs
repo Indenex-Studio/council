@@ -56,7 +56,9 @@ async function scenario(browser, dist, name, before) {
       t.checks[id] = ok ? { ok: true } : { ok: false, detail, ...(at ? { at } : {}) };
     } };
   try {
-    await SCENARIOS[name](t);
+    // Only so that a page that never answers fails instead of hanging. Nothing is proven by it.
+    let limit;
+    await Promise.race([SCENARIOS[name](t), new Promise((_, no) => (limit = setTimeout(() => no(new Error("It never finished")), 120_000)))]).finally(() => clearTimeout(limit));
     t.check("ran to the end", true);
   } catch (e) {
     t.check("ran to the end", false, String(e.message ?? e).slice(0, 1500));

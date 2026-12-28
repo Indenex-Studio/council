@@ -295,8 +295,8 @@ async function queue(t, options) {
   // Changes that come while the list is being read, after the answer was already made up.
   const hold = b.hold(cmd => cmd === "workers_list");
   await b.status("p4-w13", "waiting_for_you");
-  await w.page.clock.runFor(2000);
-  await hold.reached(1);
+  await w.advance(2000);
+  t.check("a changed worker makes the list read again", hold.waiting.length > 0);
   await b.status("p4-w14", "failed");
   await b.status("p4-w13", "idle");
   await b.status("p4-w15", "usage_limit");
