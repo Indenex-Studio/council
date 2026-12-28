@@ -167,7 +167,7 @@ pub fn list(owner: Owner) -> Vec<Value> {
                 "add_allowed_commands": {"type": "array", "items": {"type": "string"}, "description": "Command prefixes workers may run without asking, e.g. godot --headless"},
                 "remove_allowed_commands": {"type": "array", "items": {"type": "string"}},
                 "claude_model": {"type": "string"}, "codex_model": {"type": "string"},
-                "max_workers": {"type": "integer"},
+                "max_workers": {"type": "integer", "description": "Workers of all projects at once on each computer. A project's own limit is max_parallel in its routing."},
                 "github_enabled": {"type": "boolean"}, "github_confirm_writes": {"type": "boolean"},
                 "auto_update": {"type": "boolean"}, "notifications": {"type": "boolean"}
             }),

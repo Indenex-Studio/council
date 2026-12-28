@@ -153,7 +153,7 @@
         <div class="meter" role="meter" aria-valuemin="0" aria-valuemax={s.max_workers} aria-valuenow={slotsUsed} aria-label="Local worker slots in use">
           {#each Array(s.max_workers) as _, i}<span class:on={i < slotsUsed}></span>{/each}
         </div>
-        <div class="sub">Shared by every project · {s.running} running here</div>
+        <div class="sub">This computer’s, shared by every project · {s.running} running in this one</div>
       </div>
       <div class="tile" class:alert={s.idle_ready > 0}>
         <div class="label">Ready but not started</div>

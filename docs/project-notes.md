@@ -94,10 +94,11 @@ Three separate limits apply:
 | Limit | Default | Counts |
 |---|---|---|
 | `max_parallel` (planner, Balanced profile) | 3 | Workers of one project, local and cloud |
-| `max_workers` ("Workers at once") | 3 | Local workers of all projects |
-| `cloud_task_limit` | 12 | Codex cloud tasks per Codex account |
+| `max_workers` ("Workers at once on each computer") | 3 | Workers of all projects on one computer, for each computer |
+| `cloud_task_limit` | 12 | Codex cloud tasks of one project on one Codex account |
 
-Raising one may only uncover the next. An active writer that declared no files reserves the whole project, and that conflict can
+None of them counts another project's cloud work, and a full computer never holds work for another one or for the cloud. What
+Codex itself refuses does hold every project on that account ([limits](limits.md)). Raising one may only uncover the next. An active writer that declared no files reserves the whole project, and that conflict can
 hide behind `parallel_limit`. "Queued: ..." in a worker's timeline is written once and goes stale; `waiting_for`
 gives the current reason.
 

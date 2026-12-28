@@ -367,7 +367,7 @@
 
         {:else if tab === "workers"}
     <div class="grid">
-      <label for="mw">Workers at once</label>
+      <label for="mw">Workers at once on each computer<span class="small muted block">All your projects share a computer’s places. Every computer has this many of its own, and cloud workers use none. How many workers one project may run is set in its Model routing (Parallel workers).</span></label>
       <input id="mw" type="number" min="1" max="64" bind:value={draft.max_workers} class="narrow" />
       <label for="hb">Check on workers every<span class="small muted block">Council itself looks for stalled workers, work that isn't on GitHub, and follow-ups the coordinator scheduled, and wakes the coordinator only when there's something to act on. 0 = off.</span></label>
       <div class="row small"><input id="hb" type="number" min="0" max="1440" bind:value={draft.heartbeat_minutes} class="narrow" /> minutes · stalled after <input type="number" min="5" max="1440" bind:value={draft.stall_minutes} class="narrow" /> minutes without progress</div>
@@ -380,8 +380,8 @@
       <span>Cloud overflow</span>
       <div class="col">
         <label class="check"><input type="checkbox" bind:checked={draft.cloud_overflow} /> When every worker slot on this computer is busy, move waiting work to a Codex cloud task instead of letting it wait. Only new, writable work in a project on GitHub moves (not reviews, graphical work, work with a chosen model or another computer); it keeps its branch and is reviewed and handed off like any cloud worker</label>
-        <div class="row small">At most <input type="number" min="1" max="32" bind:value={draft.cloud_overflow_limit} class="narrow" disabled={!draft.cloud_overflow && !draft.cloud_first} /> cloud tasks at once per Codex account</div>
-        <div class="row small">Start a new Codex cloud task only while fewer than <input type="number" min="1" max="64" bind:value={draft.cloud_task_limit} class="narrow" /> run on its account; the rest wait their turn. When Codex refuses one anyway, it stays in the cloud queue and Council tries it again after a cooldown (up to 12 times, then it waits for you). Work never moves to this computer for this</div>
+        <div class="row small">At most <input type="number" min="1" max="32" bind:value={draft.cloud_overflow_limit} class="narrow" disabled={!draft.cloud_overflow && !draft.cloud_first} /> cloud tasks at once for each project on a Codex account</div>
+        <div class="row small">Start a project’s new Codex cloud task only while fewer than <input type="number" min="1" max="64" bind:value={draft.cloud_task_limit} class="narrow" /> of that project run on its account; the rest wait their turn. Other projects don’t count. When Codex refuses one anyway, new tasks of every project on that account wait. The refused one stays in the cloud queue and Council tries it again after a cooldown (up to 12 times, then it waits for you). Work never moves to this computer for this</div>
       </div>
       <span>Model choice</span>
       <label class="check"><input type="checkbox" bind:checked={draft.adaptive_routing} /> Learn from finished work: for routed tasks, prefer the model and effort that have needed the fewest corrections in this project (after three finished tasks each)</label>

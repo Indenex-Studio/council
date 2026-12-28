@@ -31,7 +31,7 @@
 
 <details>
   <summary>Roles, reviews and scheduling</summary>
-  <p class="small muted">These defaults keep existing permissions and review gates. Disabled controls are unsupported by this build.</p>
+  <p class="small muted">These defaults keep existing permissions and review gates. Disabled controls are unsupported by this build. Parallel workers counts one project’s own workers, on every computer and in the cloud, never another project’s.</p>
   {#each Object.keys(roles) as name}
     {@const role = name as Role}
     {@const route = policy.role_defaults?.[role]}
