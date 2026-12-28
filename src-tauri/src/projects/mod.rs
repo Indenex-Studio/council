@@ -25,6 +25,7 @@ pub mod placement;
 pub(crate) mod player_reports;
 pub(crate) mod workspace;
 pub mod heartbeat;
+pub(crate) mod computers;
 pub mod net;
 pub mod instructions;
 pub(crate) mod queue;
@@ -876,7 +877,7 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     // The cap: extra workers wait in the queue and start when a slot frees.
     let _guard = st.queue_lock.lock().await;
     let hold = dispatch::hold(&st, &thread)?;
-    if crate::orchestration::review_host::assigned(&thread) || hold.is_some() || coordinator::running_workers(&st, Some(&thread.id)) + autopilot::reserved_slots(&st) >= st.settings().max_workers as usize {
+    if crate::orchestration::review_host::assigned(&thread) || hold.is_some() || computers::full(&st, &thread) {
         st.store.set_thread_kind_status_queued(&thread.id)?;
         if !queue::stage(&st, &sink, &thread)? { return st.store.thread(&thread.id); }
         let reason = if crate::orchestration::review_host::assigned(&thread) {

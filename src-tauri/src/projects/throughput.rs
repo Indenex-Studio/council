@@ -6,8 +6,8 @@
 //! those rows into aggregate measurements. Recording never blocks or changes
 //! dispatch: a failed write is dropped.
 //!
-//! Local slots are `max_workers` at the time of each event. Cloud workers never
-//! take a local slot, so they count toward launches and latency only.
+//! Local slots are this computer's `max_workers` at the time of each event. Cloud workers and
+//! workers on another computer never take one, so they count toward launches and latency only.
 use super::{status::RUNNING, AppState, Thread};
 use anyhow::Result;
 use rusqlite::{params, Connection};
@@ -121,6 +121,7 @@ fn dependencies(st: &AppState, id: &str) -> Vec<String> {
 
 fn write(st: &AppState, t: &Thread, kind: Kind, at: i64) -> Result<()> {
     let deps = if kind == Kind::Launch { dependencies(st, &t.id) } else { vec![] };
+    let local = super::computers::Places::read(st).of(t) == super::computers::Place::Here;
     let c = st.store.conn();
     init(&c)?;
     c.execute(
@@ -132,7 +133,7 @@ fn write(st: &AppState, t: &Thread, kind: Kind, at: i64) -> Result<()> {
             t.id,
             t.generation,
             kind.as_str(),
-            !t.cloud,
+            local,
             st.settings().max_workers,
             serde_json::to_string(&deps)?
         ],
@@ -236,7 +237,7 @@ pub(crate) struct Report {
     pub idle_slot_ms_while_ready: i64,
     /// Local workers that left the queue. Direct starts never waited and count only as busy time.
     pub launches: usize,
-    /// Cloud workers that left the queue. They take no local slot.
+    /// Workers in the cloud or on another computer that left the queue. They take no slot here.
     pub cloud_launches: usize,
     pub completions: usize,
     /// A second launch of the same worker generation, or a running worker entering a running status again.

@@ -1105,7 +1105,10 @@ fn hold(st: &Arc<AppState>, sink: &Sink, id: &str) {
     let retry = {
         let mut held = st.autopilot_held.lock().unwrap_or_else(|p| p.into_inner());
         held.early_read.insert(id.to_string());
-        let free = coordinator::running_workers(st, None) < st.settings().max_workers as usize;
+        // Only its own computer's slots can hold it. A cloud worker needs none.
+        let places = Places::read(st);
+        let free = st.store.thread(id).is_ok_and(|t| t.cloud
+            || places.running(st, &places.of(&t), None) < st.settings().max_workers as usize);
         let retry = free && held.retried.insert(id.to_string());
         if !retry {
             held.waiting.insert(id.to_string());
@@ -3425,6 +3428,8 @@ fn still_waiting(st: &AppState, id: &str) -> bool {
     })
 }
 
+use super::computers::{Place, Places};
+
 /// Council turns waiting for a local slot (oldest first), and turns granted one that haven't
 /// started yet.
 #[derive(Default)]
@@ -3472,8 +3477,8 @@ impl Drop for Slot {
 }
 
 /// Council's own turns (a commit request, a correction, a crash resume, a reviewer's reminder)
-/// respect `max_workers`, but go ahead of new work. A turn that finds no free local slot waits
-/// (in arrival order), the queue counts it as a reserved slot, and the next slot release runs it
+/// respect `max_workers` on their worker's computer, but go ahead of new work there. A turn that finds
+/// no free slot on it waits (in arrival order for that computer), the queue counts it as a reserved slot, and the next slot release runs it
 /// before starting anything new (`run_waiting`). Returns the slot to hold until the turn starts,
 /// or None to wait.
 ///
@@ -3489,10 +3494,13 @@ async fn take_slot(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Option<Slot> 
     let queue = st.queue_lock.lock().await;
     let registry = st.workers.lock().await;
     let max = st.settings().max_workers as usize;
-    let running = coordinator::running_workers(st, Some(&t.id));
+    let places = Places::read(st);
+    let place = places.of(t);
+    let running = places.running(st, &place, Some(&t.id));
     let mut b = book(st);
-    let granted = b.granted.iter().filter(|id| *id != &t.id).count();
-    let ahead = b.waiting.iter().position(|id| id == &t.id).unwrap_or(b.waiting.len());
+    let here = |id: &&String| *id != &t.id && place_of(st, &places, id) == place;
+    let granted = b.granted.iter().filter(here).count();
+    let ahead = b.waiting.iter().take_while(|id| *id != &t.id).filter(here).count();
     if running + granted + ahead < max {
         b.waiting.retain(|id| id != &t.id);
         if !b.granted.contains(&t.id) {
@@ -3508,45 +3516,60 @@ async fn take_slot(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Option<Slot> 
     drop(registry);
     drop(queue);
     if first {
-        super::note(st, sink, &t.id, "Every local worker slot is busy (max workers). Council's next step for this worker waits for the next free slot, ahead of new work.");
+        super::note(st, sink, &t.id, &format!("Every local worker slot on {} is busy (max workers). Council's next step for this worker waits for the next free slot, ahead of new work.", super::computers::name(t)));
     }
     None
 }
 
-/// Local slots promised to Council turns, waiting or granted. New local work counts them as taken.
-pub(crate) fn reserved_slots(st: &AppState) -> usize {
-    let b = book(st);
-    b.waiting.len() + b.granted.len()
+/// The computer whose slot this turn needs. A worker that can't be read counts here.
+fn place_of(st: &AppState, places: &Places, id: &str) -> Place {
+    st.store.thread(id).map_or(Place::Here, |t| places.of(&t))
 }
 
-/// Run waiting Council turns, oldest first, while local slots are free. Called on every slot
-/// release and heartbeat pass, before the queue starts new work.
+/// Slots of this computer promised to Council turns, waiting or granted. New work there counts them
+/// as taken.
+pub(crate) fn reserved_slots(st: &AppState, places: &Places, place: &Place) -> usize {
+    let b = book(st);
+    b.waiting.iter().chain(&b.granted).filter(|id| place_of(st, places, id) == *place).count()
+}
+
+/// Whether the waiting turn at `i` finds a slot free on its computer, after those granted there and
+/// those that waited longer for it.
+fn turn_fits(st: &AppState, places: &Places, b: &SlotBook, i: usize) -> bool {
+    let place = place_of(st, places, &b.waiting[i]);
+    let ahead = b.granted.iter().chain(&b.waiting[..i]).filter(|id| place_of(st, places, id) == place).count();
+    places.running(st, &place, None) + ahead < st.settings().max_workers as usize
+}
+
+/// Run waiting Council turns, oldest first, while their computers have a slot free. A full computer
+/// holds only its own turns. Called on every slot release and heartbeat pass, before the queue starts
+/// new work.
 pub(crate) async fn run_waiting(st: &Arc<AppState>, sink: &Sink) {
     let mut tried = std::collections::HashSet::new();
     loop {
-        let max = st.settings().max_workers as usize;
-        let next = {
-            let b = book(st);
-            let busy = b.granted.len();
-            b.waiting.iter().enumerate().find(|(_, id)| !tried.contains(*id)).map(|(i, id)| (i + busy, id.clone()))
-        };
-        let Some((ahead, id)) = next else { return };
+        if book(st).waiting.iter().all(|id| tried.contains(id)) {
+            return;
+        }
         if !enabled(st) {
             let mut b = st.slot_waiters.lock().unwrap_or_else(|p| p.into_inner());
             b.waiting.clear();
             return;
         }
-        if coordinator::running_workers(st, None) + ahead >= max {
-            return;
-        }
+        let places = Places::read(st);
+        let next = {
+            let b = book(st);
+            let i = (0..b.waiting.len()).find(|&i| !tried.contains(&b.waiting[i]) && turn_fits(st, &places, &b, i));
+            i.map(|i| b.waiting[i].clone())
+        };
+        let Some(id) = next else { return };
         tried.insert(id.clone());
         step(st, sink, &id).await;
         // A slot was free for it. If it's still waiting, its pass no longer needed the turn (or
         // failed for another reason, which the heartbeat reconcile retries): stop reserving.
+        let places = Places::read(st);
         let mut b = book(st);
-        let busy = b.granted.len();
         if let Some(i) = b.waiting.iter().position(|x| x == &id) {
-            if coordinator::running_workers(st, None) + busy + i < max {
+            if turn_fits(st, &places, &b, i) {
                 b.waiting.remove(i);
             }
         }
@@ -3577,15 +3600,15 @@ mod slot_tests {
         let sink = st.sink();
         let slot = take_slot(&st, &sink, &x).await.expect("the free slot");
         assert!(take_slot(&st, &sink, &y).await.is_none(), "the slot granted to X is still reserved");
-        assert_eq!(reserved_slots(&st), 2, "X granted, Y waiting");
+        assert_eq!(reserved_slots(&st, &Places::read(&st), &Place::Here), 2, "X granted, Y waiting");
         drop(slot);
         // X's send failed, so its slot is free again; Y is first in line.
-        assert_eq!(reserved_slots(&st), 1);
+        assert_eq!(reserved_slots(&st, &Places::read(&st), &Place::Here), 1);
         assert!(take_slot(&st, &sink, &x).await.is_none(), "Y waits ahead of X");
         let slot = take_slot(&st, &sink, &y).await.expect("Y's turn");
         st.store.set_thread_status(&y.id, "working", None).unwrap();
         drop(slot);
-        assert_eq!(reserved_slots(&st), 1, "only X waits now; Y counts as running");
+        assert_eq!(reserved_slots(&st, &Places::read(&st), &Place::Here), 1, "only X waits now; Y counts as running");
         st.store.set_thread_status(&y.id, "done", None).unwrap();
         assert!(take_slot(&st, &sink, &x).await.is_some());
     }

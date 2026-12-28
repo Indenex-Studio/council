@@ -1,6 +1,6 @@
 //! The store owns launch identities. A wakeup only requests a fresh planner
 //! check. Never reconstruct a task, resume an old run or replay a cloud turn.
-use super::{coordinator, dispatch, overflow, queue_health::{Evidence, Pass}, worker, AppState, Sink, Thread};
+use super::{computers, dispatch, overflow, queue_health::{Evidence, Pass}, worker, AppState, Sink, Thread};
 use crate::optimization::{admission, notices};
 use crate::orchestration::{review_host, review_outbox::Launch};
 use serde_json::json;
@@ -77,8 +77,8 @@ pub(crate) fn waiting_for(st: &AppState, t: &Thread) -> Option<serde_json::Value
     if super::overtaken::held(st, &t.id).unwrap_or(true) {
         return Some(json!({"reason": "overtaken", "action": "Newer workers were started while this one was stuck. Remove it with remove_unstarted_worker, or start it with keep_queued_worker."}));
     }
-    if !t.cloud && coordinator::running_workers(st, None) + super::autopilot::reserved_slots(st) >= st.settings().max_workers as usize {
-        return because("Every local worker slot on this computer is in use");
+    if computers::full(st, t) {
+        return because(&format!("Every local worker slot on {} is in use", computers::name(t)));
     }
     let Some(account) = t.account_id.as_deref() else {
         return because("It has no account");

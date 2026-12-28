@@ -814,6 +814,9 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let for_resources = args["reason"].as_str().is_some_and(projects::resource_pause::is_resource_reason);
             let remembered = !t.cloud && projects::resource_pause::stopped(st, &t, for_resources);
             let mut out = format!("Stopped thread {} ({}). It can be resumed.", t.number, t.title);
+            if for_resources && !remembered && projects::computers::elsewhere(st, &t) {
+                out.push_str(&format!(" Council can't read the memory of {}, so it won't tell you when that recovers. Resume it when that computer has room.", projects::computers::name(&t)));
+            }
             if let Some(left) = delivery.as_ref().and_then(|d| d.summary()) {
                 out.push_str(&format!(" Not on GitHub yet: {left} (kept in its worktree)."));
             }

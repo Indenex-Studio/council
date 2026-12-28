@@ -6,13 +6,14 @@ use crate::{
     state::AppState,
     store::{Store, Thread},
 };
+use crate::projects::computers::Places;
 use anyhow::{ensure, Context, Result};
 pub(crate) use queue::{retire_in, PAGE_SIZE};
 use queue::{Attempt, Eligibility, Entry, Observation, Phase, Task, MAX_CONTEXT};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn init(store: &Store) -> Result<()> {
     let c = store.conn();
@@ -226,6 +227,7 @@ pub(crate) fn stage(st: &AppState, t: &Thread) -> Result<()> {
         input: None,
         free_slots: 0,
         unregistered: Default::default(),
+        elsewhere: Default::default(),
     };
     queue::enqueue(&mut store.conn(), &[task], &host)?;
     Ok(())
@@ -242,6 +244,9 @@ struct Host {
     // Worker id -> cloud placement for claims not represented by a
     // running thread. Only local ones count against the machine cap.
     unregistered: HashMap<String, bool>,
+    // Those of them that run on another computer than this worker, or one of
+    // the two in the cloud. They share no slots or resources with it.
+    elsewhere: HashSet<String>,
 }
 
 impl queue::Host for Host {
@@ -271,6 +276,7 @@ impl queue::Host for Host {
                             | queue::Phase::LaunchUnknown
                     )
                     && self.unregistered.get(&other.task.id) == Some(&false)
+                    && !self.elsewhere.contains(&other.task.id)
             })
             .count();
         Some(Eligibility {
@@ -305,7 +311,7 @@ impl queue::Host for Host {
         // Before registration an uncertain launch has no active thread row
         // yet. Include its project reservation exactly once.
         if let Some(rows) = input["tasks"].as_array_mut() {
-            for task in tasks.into_iter().filter(|row| {
+            for mut task in tasks.into_iter().filter(|row| {
                 row["id"]
                     .as_str()
                     .is_some_and(|id| self.unregistered.contains_key(id))
@@ -315,6 +321,9 @@ impl queue::Host for Host {
                     )
             }) {
                 if !rows.iter().any(|v| v["id"] == task["id"]) {
+                    if task["id"].as_str().is_some_and(|id| self.elsewhere.contains(id)) {
+                        task["resources"] = json!({});
+                    }
                     rows.push(task);
                 }
             }
@@ -367,11 +376,13 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
     let revision = revision(&t, &facts);
     let parents = facts["dependencies"].as_array().map_or(0, Vec::len);
     ensure!(parents < MAX_CONTEXT, ContextLimit);
+    let places = Places::read(st);
+    let place = places.of(&t);
     let free_slots = if t.cloud {
         usize::MAX
     } else {
         (settings.max_workers as usize)
-            .saturating_sub(crate::projects::coordinator::running_workers(st, None))
+            .saturating_sub(places.running(st, &place, None))
     };
     // Bound the reservation read before filtering out already registered
     // workers. Reject overflow instead of using incomplete resource evidence.
@@ -394,16 +405,21 @@ fn evidence(st: &AppState, selected: &Thread) -> Result<Host> {
         1 + parents + reservations.len() <= MAX_CONTEXT,
         ContextLimit
     );
-    let unregistered = reservations
+    let unregistered: HashMap<_, _> = reservations
         .into_iter()
         .filter_map(|(id, cloud, missing)| missing.then_some((id, cloud)))
         .collect();
+    // A worker that was removed since has no known computer, so it isn't one of these.
+    let elsewhere = unregistered.keys()
+        .filter(|id| st.store.thread(id).is_ok_and(|o| places.of(&o) != place))
+        .cloned().collect();
     Ok(Host {
         worker: t,
         revision,
         input: Some(input),
         free_slots,
         unregistered,
+        elsewhere,
     })
 }
 

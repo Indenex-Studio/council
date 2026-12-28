@@ -291,9 +291,12 @@ async fn deliverable(st: &AppState, t: &Thread, i: &Instruction, start: bool) ->
         return Ok(true);
     }
     // In the background Council never restarts a worker someone stopped. After a crash it does,
-    // within the local worker limit.
+    // within the worker limit of its computer.
     Ok(i.attempts > 0 && t.status == "failed"
-        && super::coordinator::running_workers(st, Some(&t.id)) < st.settings().max_workers as usize)
+        && {
+            let places = super::computers::Places::read(st);
+            places.running(st, &places.of(t), Some(&t.id)) < st.settings().max_workers as usize
+        })
 }
 
 /// Hand every due instruction for one worker over, oldest first. `start` lets the first one start

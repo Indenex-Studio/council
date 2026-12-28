@@ -1,7 +1,7 @@
 //! Cloud overflow (opt-in, Settings → Workers, `cloud_overflow`). When every local worker slot is
 //! busy, the queue moves waiting work to a Codex cloud worker instead of letting it wait, as long
-//! as a Codex account has room for it (`cloud_overflow_limit` cloud tasks at once, not at a usage
-//! limit, allowed by routing policy).
+//! as a Codex account has room for it (`cloud_overflow_limit` cloud tasks of this project at once, not
+//! at a usage limit, allowed by routing policy).
 //!
 //! Only plain work that has never run moves: a writable worker on this computer with no model,
 //! routing pin or device of its own, not graphical, not a review, whose project is on GitHub and
@@ -10,7 +10,7 @@
 //! reviewed on this computer) and the coordinator see the same worker. Once moved it stays in the
 //! cloud. Off, nothing here runs and the queue behaves exactly as before.
 
-use super::{coordinator, dispatch, git, note, status, worker, AppState, Sink, Thread};
+use super::{dispatch, git, note, status, worker, AppState, Sink, Thread};
 use crate::backends::{Account, BackendKind};
 use crate::orchestration::review_host;
 use anyhow::{bail, Context, Result};
@@ -20,11 +20,11 @@ use std::sync::Arc;
 
 pub const DEFAULT_LIMIT: u32 = 2;
 
-/// Codex cloud tasks on this account that are starting, running or waiting to start.
-fn cloud_load(st: &AppState, account: &str) -> usize {
-    st.store
-        .threads(None)
-        .unwrap_or_default()
+/// Codex cloud tasks on this account that are starting, running or waiting to start: this project's,
+/// and every project's.
+fn cloud_load(st: &AppState, project: &str, account: &str) -> (usize, usize) {
+    let threads = st.store.threads(None).unwrap_or_default();
+    let load: Vec<_> = threads
         .iter()
         .filter(|t| {
             t.kind == "worker"
@@ -34,7 +34,8 @@ fn cloud_load(st: &AppState, account: &str) -> usize {
                 && (status::RUNNING.contains(&t.status.as_str())
                     || matches!(t.status.as_str(), "queued" | "cloud_pending"))
         })
-        .count()
+        .collect();
+    (load.iter().filter(|t| t.project_id == project).count(), load.len())
 }
 
 /// Why this worker can't move, or None when it can (before choosing an account).
@@ -104,7 +105,7 @@ fn account_for(st: &AppState, t: &Thread) -> Result<Option<Account>> {
     codex_account(st, &t.project_id, &facts, t.account_id.as_deref(), false)
 }
 
-/// A Codex account with room for one more cloud task (`cloud_overflow_limit`), not at a usage
+/// A Codex account with room for one more cloud task of this project (`cloud_overflow_limit`), not at a usage
 /// limit or in a launch cooldown or at its running-task limit (`cloud_capacity`), whose cloud route routing allows for work with these task facts without an effort
 /// override. `prefer` is tried first, then the least busy; `only` tries `prefer` alone.
 pub(super) fn codex_account(st: &AppState, project_id: &str, facts: &serde_json::Value, prefer: Option<&str>, only: bool) -> Result<Option<Account>> {
@@ -135,13 +136,15 @@ fn pick_codex(st: &AppState, project_id: &str, facts: &serde_json::Value, prefer
         .into_iter()
         .filter(|a| a.kind == BackendKind::Codex && (!only || prefer == Some(a.id.as_str())))
         .map(|a| {
-            let load = cloud_load(st, &a.id);
-            let busy = load >= limit
+            // The limit is this project's own. What the others run there only decides which account is
+            // the least busy.
+            let (own, load) = cloud_load(st, project_id, &a.id);
+            let busy = own >= limit
                 || limits.iter().any(|l| l.account_id == a.id && l.limited)
                 || !matches!(crate::orchestration::has_exhausted_window(&st.store, &a.id), Ok(false))
                 // Codex refused a launch on it recently (cooldown), or its running-task limit is
                 // reached: a new task there would only be refused or wait.
-                || super::cloud_capacity::account_hold(st, &a.id).is_some();
+                || super::cloud_capacity::account_hold(st, project_id, &a.id).is_some();
             (busy, load, prefer != Some(a.id.as_str()), a)
         })
         .collect();
@@ -178,7 +181,7 @@ pub(super) fn offload(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Option<Thr
     let settings = st.settings();
     if !settings.cloud_overflow
         || t.cloud
-        || coordinator::running_workers(st, None) + super::autopilot::reserved_slots(st) < settings.max_workers as usize
+        || !super::computers::full(st, t)
     {
         return None;
     }

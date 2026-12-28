@@ -9,7 +9,7 @@
 //! its review thread or project is deleted, which retires it for good.
 //! Neither recovery nor reconciliation can return a send right.
 use super::review_handoff;
-use crate::{orchestration, state::AppState, store::now_ms};
+use crate::{orchestration, projects::computers::{place, Place}, state::AppState, store::now_ms};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -339,15 +339,20 @@ pub fn claim(
         [],
         |r| r.get(0),
     )?;
-    let running: u64 = tx.query_row(
-        "SELECT count(*) FROM threads t LEFT JOIN optimization_work_queue q
+    // These reviews run on this computer, so only the work here takes their slots.
+    let running = tx.prepare(
+        "SELECT d.host,t.worktree_path FROM threads t LEFT JOIN optimization_work_queue q
          ON q.project=t.project_id AND q.id=t.id
+         LEFT JOIN worker_devices d ON d.thread_id=t.id
          WHERE t.kind='worker' AND t.cloud=0 AND
          (t.status IN ('starting','working','waiting_for_you') OR
          (t.status='queued' AND q.phase IN ('unsent','uncertain','launch_unknown')))",
-        [],
-        |r| r.get(0),
-    )?;
+    )?
+    .query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)))?
+    .collect::<rusqlite::Result<Vec<_>>>()?
+    .into_iter()
+    .filter(|(host, folder)| place(host.as_deref(), folder.as_deref(), &settings.devices) == Place::Here)
+    .count() as u64;
     if reserved >= g.snapshot["available_slots"].as_u64().unwrap_or(0)
         || running + reserved >= settings.max_workers as u64
     {

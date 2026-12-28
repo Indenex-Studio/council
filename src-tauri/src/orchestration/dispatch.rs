@@ -12,6 +12,7 @@ pub fn facts(store: &Store, id: &str) -> Result<Value> {
 }
 
 use crate::{projects::{cloud_capacity::lost, status::RUNNING, web_turns}, state::AppState, store::{now_ms, Thread}};
+use crate::projects::computers::Places;
 use std::collections::HashMap;
 
 pub fn validate_task(
@@ -231,7 +232,7 @@ fn reservation(store: &Store, peer: &Thread, candidate: &Thread, unconfirmed: &H
 struct Capacity {
     /// The project's limit, before a full computer pauses local work.
     max_parallel: u64,
-    /// Local turns in every project, against `max_workers`. None for a cloud candidate.
+    /// Turns of every project on the candidate's own computer, against `max_workers`. None for a cloud candidate.
     local: Option<(usize, usize)>,
     /// The candidate's provider and its limit, when the project limits providers.
     provider: String,
@@ -306,7 +307,7 @@ impl Capacity {
         let action = match limit {
             "paused" => "max_parallel is 0, which pauses new work. Raise it to start work.",
             "provider_paused" => "provider_caps gives this provider no slots, so waiting won't start it. Raise its cap, or use a provider that has slots.",
-            "local_workers" => "Every local worker slot on this computer is in use. Wait for one to finish.",
+            "local_workers" => "Every local worker slot on this worker's own computer is in use. Wait for one to finish. Other computers and cloud workers don't count.",
             _ if unsure => "Council can't see whether the uncertain workers finished. It replaces silent Claude web sessions by itself. Use read_worker on the others, and mark_worker_done on those that are finished or no longer needed. The rest keep their reservations for now: silent cloud work lets go of its files a day after its last sign.",
             _ => "Wait for a running worker to finish.",
         };
@@ -400,6 +401,8 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
     }
     let mut tasks = vec![];
     let mut other_local = 0usize;
+    let places = Places::read(st);
+    let place = places.of(t);
     // Silent work can't hold back a writer that declared no files: any one file would do, while
     // nothing says that both touch it.
     let undeclared = t.profile != "read_only" && task["files"].as_array().is_none_or(Vec::is_empty);
@@ -429,7 +432,9 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
     for peer in all.iter().filter(|r| r.kind == "worker" && r.id != t.id) {
         let state = states[peer.id.as_str()];
         let active = state.slot();
-        if active && !peer.cloud {
+        // Only work on the same computer shares its slots.
+        let together = places.of(peer) == place;
+        if active && !peer.cloud && together {
             other_local += 1
         }
         if peer.project_id == t.project_id && state != Reservation::Free {
@@ -458,6 +463,10 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
             && row["files"].as_array().is_none_or(Vec::is_empty)
         {
             row["files"] = json!(["."])
+        }
+        // `resources` name parts of a computer (a GPU, a build slot), so they hold nobody elsewhere.
+        if !together {
+            row["resources"] = json!({});
         }
         tasks.push(row);
     }

@@ -152,12 +152,12 @@ async fn the_cap_holds_new_cloud_tasks_and_a_refusal_lowers_it_for_a_while() {
     std::thread::sleep(Duration::from_millis(cloud_capacity::backoff(1) as u64 + 5));
     assert_eq!(cloud_capacity::refused(&st, &codex.id, 2), cloud_capacity::backoff(2), "the next cooldown doubles");
     std::thread::sleep(Duration::from_millis(cloud_capacity::backoff(2) as u64 + 5));
-    assert_eq!(cloud_capacity::limit(&st, &codex.id), 2);
+    assert_eq!(cloud_capacity::learned(&st, &codex.id), Some(2));
     assert!(cloud_capacity::hold(&st, &next).unwrap().contains("limit 2"));
     // An accepted launch ends the cooldown; the learned limit rises with what runs.
     st.store.conn().execute("UPDATE threads SET status='working' WHERE id=?1", [&running[0].id]).unwrap();
     cloud_capacity::accepted(&st, &codex.id);
-    assert_eq!(cloud_capacity::limit(&st, &codex.id), 3);
+    assert_eq!(cloud_capacity::learned(&st, &codex.id), Some(3));
 }
 
 #[tokio::test]

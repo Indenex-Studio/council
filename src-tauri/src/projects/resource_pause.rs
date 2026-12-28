@@ -99,14 +99,18 @@ fn init(c: &rusqlite::Connection) -> Result<()> {
     Ok(())
 }
 
-/// A local worker was just stopped. Remember it when that was for resources (said so, or memory is
+/// A worker on this computer was just stopped. Remember it when that was for resources (said so, or memory is
 /// short right now). Returns whether it was remembered.
 pub fn stopped(st: &AppState, t: &Thread, for_resources: bool) -> bool {
     stopped_with(st, t, for_resources, Memory::read())
 }
 
 pub(crate) fn stopped_with(st: &AppState, t: &Thread, for_resources: bool, now: Option<Memory>) -> bool {
-    if t.cloud || t.kind != "worker" || !(for_resources || now.is_some_and(|m| m.under_pressure())) {
+    // This computer's memory says nothing about a worker on another one.
+    if super::computers::Places::read(st).of(t) != super::computers::Place::Here {
+        return false;
+    }
+    if t.kind != "worker" || !(for_resources || now.is_some_and(|m| m.under_pressure())) {
         return false;
     }
     let c = st.store.conn();
