@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onEvent, visualUrl, type Project, type ThreadEvent, type Decision } from "../lib/api.svelte";
   import { app } from "../lib/state.svelte";
-  import { readQueue, readEvidence, stillOpen, type Queue } from "./reviewEvidence";
+  import { readQueue, readEvidence, stillOpen, type Queue, type SharedReview } from "./reviewEvidence";
 
-  let { project }: { project: Project } = $props();
+  let { project, reviewFor }: { project: Project; reviewFor?: (id: string) => SharedReview | null } = $props();
   let queue = $state.raw<Queue>();
   let evidence = $state.raw<Awaited<ReturnType<typeof readEvidence>>>();
   let selection = $state("");
@@ -15,12 +15,25 @@
   let broken = $state(false);
   const worker = $derived(queue?.workers.find(t => t.id === selection) ?? queue?.workers[0]);
   const task = $derived(worker && queue?.tasks.get(worker.id));
+  const shared = $derived.by(() => {
+    if (!worker) return null;
+    const data = reviewFor?.(worker.id);
+    return data?.worker.projectId === project.id && data.worker.id === worker.id &&
+      data.evidence.workerId === worker.id && data.worker.generation === (worker.generation ?? null) ? data : null;
+  });
+  const hold = $derived(queue?.holds?.find(h => h.hold.id === worker?.id));
+  const held = $derived(hold || shared?.worker.hold.state === "held");
+  const outdated = $derived(stale || !!evidence?.uncertain || !!evidence?.askedSince || !!shared && (
+    shared.evidence.askedSince || ["stale", "unknown", "unbound"].includes(shared.evidence.binding) ||
+    !!shared.evidence.latest && (shared.evidence.latest.revision !== evidence?.commit ||
+      shared.evidence.latest.outcome !== evidence?.review?.status)));
   const reviewer = $derived(queue?.workers.find(t => t.id === evidence?.review?.data?.by_thread && t.id !== worker?.id));
   const reviewFailed = $derived(evidence?.review?.status === "failed" && evidence.review.data?.passed === false);
-  const reviewPassed = $derived(evidence?.review?.status === "passed" && evidence.review.data?.passed === true);
-  const blocked = $derived(reviewFailed || task?.blocked_by.length || task?.stage === "blocked");
+  const reviewPassed = $derived(evidence?.review?.data?.by_thread !== worker?.id && evidence?.review?.status === "passed" && evidence.review.data?.passed === true);
+  const blocked = $derived(held || reviewFailed || task?.blocked_by.length || task?.stage === "blocked");
   const safeStages = { failed: "Failed", limited: "Usage limit", stopped: "Stopped", needs_you: "Needs you", correcting: "Correcting" };
 
+  let visit = 0;
   $effect(() => {
     const id = project.id;
     selection = "";
@@ -31,13 +44,13 @@
         if (event.project_id && event.project_id !== id) return;
         if ((!worker || event.thread_id === worker.id) && (event.kind === "status" || event.kind === "process" ||
             ((event.kind === "item" || event.kind === "item_updated") &&
-             ["review", "signoff", "assistant"].includes(event.item.kind)))) invalidate();
+             ["review", "signoff", "assistant", "user"].includes(event.item.kind)))) invalidate();
       }),
       onEvent<{ decision: Decision }>("decision", e => { if (e.decision?.project_id === id) invalidate(); }),
       onEvent("remote-reconnected", invalidate),
     ];
     for (const sub of subscriptions) void sub.catch(invalidate);
-    return () => { for (const sub of subscriptions) void sub.then(stop => stop(), () => {}); };
+    return () => { visit++; for (const sub of subscriptions) void sub.then(stop => stop(), () => {}); };
   });
 
   $effect(() => {
@@ -63,9 +76,11 @@
     return () => { active = false; };
   });
 
-  function openThread(id: string) {
-    if (queue?.projectId === project.id && queue.workers.some(t => t.id === id))
+  function openThread(id: string, itemId: string | null = null) {
+    if (queue?.projectId === project.id && queue.workers.some(t => t.id === id)) {
+      app.focusItem = itemId;
       app.view = { kind: "thread", projectId: project.id, id };
+    }
   }
 
   function chat() {
@@ -75,15 +90,20 @@
   // Only hand off to the existing timeline DecisionCard. The backend checks
   // the actual branch head, latest request and media when the user answers.
   async function openDecision(d: Decision) {
-    if (checking || stale || evidence?.decision !== d || project.id !== d.project_id) return;
+    if (!worker || checking || outdated || evidence?.decision !== d || project.id !== d.project_id) return;
+    const here = visit;
     checking = true;
-    const valid = await stillOpen(d).catch(() => false);
-    if (evidence?.decision !== d || project.id !== d.project_id) return;
+    const valid = await stillOpen(d, worker, limit, evidence.revision).catch(() => false);
+    if (here !== visit || evidence?.decision !== d || project.id !== d.project_id) return;
     checking = false;
-    if (valid && !stale) chat();
+    if (valid && !outdated) chat();
     else stale = true;
   }
 </script>
+
+{#snippet arrow()}
+  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 13 13 3M4 3h9v9"/></svg>
+{/snippet}
 
 <div class="review" role="region" aria-label="Review dashboard">
   <article>
@@ -118,27 +138,36 @@
         </div>
         <div class="meta">Recorded revision · <code>{e.commit ?? "Unknown"}</code></div>
         <div class="meta">{worker.branch ?? "Branch unknown"} · Live head unconfirmed</div>
+        {#if outdated && !stale}<p class="wait">Review evidence is unconfirmed. Check the latest worker messages.</p>{/if}
         <div class="checks">
           <div>Author proof
-            <strong>{e.proof && !stale ? "Reported " + e.proof.result : "Unconfirmed"}</strong>
+            <strong>{e.proof && !outdated ? "Reported " + e.proof.result : "Unconfirmed"}</strong>
           </div>
           <div>Independent review
-            <strong class:bad={reviewFailed}>{reviewFailed ? "Failed" : reviewPassed && !stale ? "Recorded pass" : "Unconfirmed"}</strong>
+            <strong class:bad={reviewFailed}>{reviewFailed ? "Failed" : reviewPassed && !outdated ? "Recorded pass" : "Unconfirmed"}</strong>
           </div>
           <div>Visual sign-off
             <strong class:wait={e.pending.length > 0}>{e.pending.length ? "Pending" : e.signoff?.status === "changes" ? "Changes requested" : "Unconfirmed"}</strong>
           </div>
         </div>
-        {#if !task}<p class="meta">Dependency and hold details unavailable.</p>{/if}
-        {#if task?.untracked || worker.error || task?.blocked_by.length || task?.queue_phase}
+        {#if !task}<p class="meta">Dependency details unavailable.</p>{/if}
+        {#if !held && (!queue.holds || queue.moreHolds)}<p class="meta">Hold status unconfirmed.</p>{/if}
+        {#if held || task?.untracked || worker.error || task?.blocked_by.length || task?.queue_phase}
           <h2>Blockers and queue</h2>
           <section>
+            {#if hold}
+              <p>Dispatch hold · {hold.hold.phase.replaceAll("_", " ")} · Attempt {hold.hold.attempt}</p>
+              <p>{hold.next_action}</p>
+            {:else if shared?.worker.hold.state === "held"}
+              <p>Dispatch hold · {shared.worker.hold.phase.replaceAll("_", " ")}</p>
+              <p>{shared.worker.hold.nextAction ?? "Inspect this hold in Settings."}</p>
+            {/if}
             {#if worker.error}<p>{worker.error}</p>{/if}
             {#if task?.untracked}<p>{task.untracked}</p>{/if}
             {#if task?.queue_phase}<p>Queue · {task.queue_phase}</p>{/if}
             {#each task?.blocked_by ?? [] as id}
               {@const dependency = queue.workers.find(t => t.id === id)}
-              {#if dependency}<button class="link" onclick={() => openThread(id)}>Waiting on #{dependency.number} · {dependency.title} ↗</button>
+              {#if dependency}<button class="link" onclick={() => openThread(id)}>Waiting on #{dependency.number} · {dependency.title} {@render arrow()}</button>
               {:else}Waiting on an unavailable worker{/if}
             {/each}
           </section>
@@ -149,7 +178,7 @@
             <div class="label">{e.review.label} · {new Date(e.review.created_at).toLocaleString()}</div>
             <!-- Keep T567's numbered findings, runs and report ID intact. -->
             <p>{e.review.text || "No summary recorded."}</p>
-            {#if reviewer}<button class="link" onclick={() => openThread(reviewer!.id)}>Open reviewer thread ↗</button>{/if}
+            {#if reviewer}<button class="link" onclick={() => openThread(reviewer!.id)}>Open reviewer thread {@render arrow()}</button>{/if}
           </section>
         {/if}
         {#if e.pending.length || e.signoff}
@@ -164,13 +193,13 @@
                 <div>
                   <div class="label">{d.asked_by} · {d.images.length} {d.images.length === 1 ? "visual" : "visuals"}</div>
                   <p>{d.question}</p>
-                  <button class="link" disabled={stale || checking} onclick={() => openDecision(d)}>
-                    {checking ? "Checking request…" : "View decision in project chat ↗"}
+                  <button class="link" disabled={outdated || checking} onclick={() => openDecision(d)}>
+                    {checking ? "Checking request…" : "View decision in project chat"} {@render arrow()}
                   </button>
                 </div>
               </div>
             {:else if e.pending.length}
-              Multiple requests. Check the latest decision in project chat.
+              Check the latest request and visuals in project chat.
             {/if}
             {#if e.signoff}<p class="meta">Recorded response · {e.signoff.text} Current validity unconfirmed.</p>{/if}
           </section>
@@ -195,13 +224,14 @@
               <summary>{record.proof ? "Worker report" : record.item.label} · <code>{record.commit?.slice(0, 10) ?? "Unknown"}</code> · {record.invalid ? "Unconfirmed or invalidated" : "Excluded"}</summary>
               <code>{record.commit ?? "No revision"}</code>
               <p>{record.item.text}</p>
+              <button class="link" onclick={() => openThread(worker!.id, record.item.id)}>Open source {@render arrow()}</button>
             </details>
           {/each}
         {/if}
         {#if e.older}<button onclick={() => limit += 100}>Load earlier evidence</button>{/if}
         <footer>
-          <button class="link" onclick={() => openThread(worker!.id)}>Worker thread ↗</button>
-          <button class="link" onclick={chat}>Project chat ↗</button>
+          <button class="link" onclick={() => openThread(worker!.id)}>Worker thread {@render arrow()}</button>
+          <button class="link" onclick={chat}>Project chat {@render arrow()}</button>
         </footer>
       {/if}
     {/if}
@@ -230,6 +260,7 @@
   img { width: min(100%, 200px); border-radius: 8px; max-height: 14em; object-fit: contain; }
   .picture div { flex: 1 1 15em; min-width: 0; }
   .link { color: var(--accent); font-weight: 650; background: transparent; border: none; padding: .45em 0; white-space: normal; text-align: left; }
+  svg { vertical-align: middle; }
   .link:hover { text-decoration: underline; }
   footer, details { border-top: 1px solid var(--border); padding-top: .8em; margin-top: 1em; }
   summary { cursor: pointer; }
