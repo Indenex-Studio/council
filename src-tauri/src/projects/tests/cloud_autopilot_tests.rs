@@ -1826,6 +1826,106 @@ async fn a_failure_sent_before_the_stream_was_lost_counts_after_an_earlier_pass(
     }
 }
 
+/// The review sent its final PASS, and then its stream named another task. That session is in
+/// quarantine and nothing it said counts, also when Council was closed before it wrote the error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_in_conflict_approves_nothing() {
+    for (conflict, error) in [(false, false), (true, false), (true, true)] {
+        let l = lost_review(false).await;
+        l.said("assistant", "Codex", &l.verdict_line("PASS"), 9);
+        l.quiet(6);
+        if conflict {
+            let r = l.reviewer();
+            l.st.store.pin_codex_receipt(&r.id, r.generation, r.account_id.as_deref().unwrap(), r.cloud_env.as_deref(), "cloud-review-2").unwrap_err();
+            assert!(l.reviewer().cloud_monitor.is_none());
+        }
+        if error { l.said("error", "Council", "Codex cloud session conflict.", 8); }
+        for _ in 0..3 { autopilot::reconcile(&l.st, &l.sink).await; }
+        if !conflict {
+            assert_eq!(l.verdicts(), [true], "the same message counts from a confirmed session");
+            continue;
+        }
+        assert!(l.verdicts().is_empty(), "{error}");
+        assert_eq!((l.worker().as_str(), l.reviewer().status.as_str(), l.asked().len()), ("idle", "failed", 0), "{error}");
+    }
+}
+
+/// The user acknowledges the question, or someone else's message takes its place, before a heartbeat
+/// has seen that its stream was lost. It may still have been taken, so there is no second one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_question_that_was_settled_before_the_next_pass_is_not_repeated() {
+    for how in ["drop", "die"] {
+        for by in ["user", "message"] {
+            let l = lost_review(false).await;
+            l.step("lost:gone", None);
+            l.touch(how);
+            l.quiet(6);
+            l.pass().await;
+            assert_eq!((l.waiting().as_deref(), l.asked().len()), (Some("cloud_uncertain"), 1), "{how} {by}");
+            let sent = if by == "user" {
+                let m = l.st.store.cloud_head(&l.id).unwrap().unwrap();
+                crate::projects::recover_cloud(&l.st, &l.sink, &l.id, l.reviewer().generation, &m.id, "cloud_uncertain").await.unwrap();
+                1
+            } else {
+                // Refused as busy four times, and then acknowledged too.
+                let _ = fs::remove_file(l.d.path().join("die"));
+                crate::projects::send(l.st.clone(), l.sink.clone(), &l.id, "Look at the tests", "Coordinator").await.unwrap();
+                eventually("the refusal", || l.waiting().as_deref() == Some("cloud_rejected")).await;
+                l.sql("UPDATE thread_items SET status='cloud_acknowledged' WHERE thread_id=?1 AND status='cloud_rejected'", [&l.id]);
+                5
+            };
+            for _ in 0..4 {
+                l.quiet(41);
+                l.pass().await;
+            }
+            assert_eq!((l.asked().len(), l.questions(), l.waiting()), (sent, 1, None), "{how} {by}");
+        }
+    }
+}
+
+/// A question that Codex refused was never taken. Withdrawing it for someone else's message doesn't
+/// use up the ones that are left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_question_that_was_withdrawn_can_be_asked_again() {
+    let l = lost_review(false).await;
+    l.quiet(6);
+    l.pass().await;
+    assert_eq!((l.waiting().as_deref(), l.asked().len()), (Some("cloud_rejected"), 4));
+    crate::projects::send(l.st.clone(), l.sink.clone(), &l.id, "Look at the tests", "Coordinator").await.unwrap();
+    eventually("the refusal", || l.asked().len() == 8 && l.waiting().as_deref() == Some("cloud_rejected")).await;
+    l.sql("UPDATE thread_items SET status='cloud_acknowledged' WHERE thread_id=?1 AND status='cloud_rejected'", [&l.id]);
+    l.touch("finished");
+    l.quiet(11);
+    l.pass().await;
+    assert_eq!((l.asked().len(), l.questions()), (9, 2));
+}
+
+/// The first review's verdict is saved, and a slot is released before the next heartbeat. The queued
+/// replacement goes instead of starting, unless critical work or somebody else needs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_does_not_start_after_the_verdict() {
+    for case in ["ordinary", "failed", "critical", "written to", "undecided"] {
+        let l = lost_review(false).await;
+        if case == "critical" { l.critical(); }
+        let queued = l.other("autopilot", &l.account("second"), "queued");
+        if case == "written to" {
+            l.st.store.add_item(&queued.id, "user", "You", "Look at the migration", None, None, None).unwrap();
+        }
+        if case != "undecided" {
+            let r = l.reviewer();
+            l.st.store.add_item(&l.t.id, "review", "Reviewer", "Checked it.", Some(&json!({"passed":case != "failed","commit":l.head,"expected_sha":l.head,
+                "by_thread":r.id,"by_account":r.account_id,"by_backend":"codex","branch":"codex/work"})), Some("passed"), None).unwrap();
+        }
+        let gone = matches!(case, "ordinary" | "failed");
+        assert_eq!(autopilot::review_not_needed(&l.st, &queued).unwrap(), gone, "{case}");
+        // What is kept doesn't start in this test.
+        if !gone { l.sql("UPDATE threads SET account_id=NULL WHERE id=?1", [&queued.id]); }
+        crate::projects::queue::start_queued(&l.st, &l.sink).await;
+        assert_eq!(l.exists(&queued.id), !gone, "{case}");
+        if !gone { assert_eq!(l.st.store.thread(&queued.id).unwrap().status, "queued", "{case}"); }
+    }
+}
+
 /// With handoffs off Council replaces nothing, so the coordinator hears once that its review is lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_review_is_reported_once_with_handoffs_off() {
