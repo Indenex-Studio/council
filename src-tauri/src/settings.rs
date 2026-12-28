@@ -53,6 +53,45 @@ fn theme_id_ok(id: &str) -> bool {
     !id.is_empty() && id.len() <= 40 && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
+/// Limits of `Settings::ui_preferences`: room for hundreds of projects' overrides, and far less nesting
+/// than the TOML and JSON parsers allow, so a saved record can always be read again.
+const UI_PREFERENCES_MAX_BYTES: usize = 64 * 1024;
+const UI_PREFERENCES_MAX_DEPTH: usize = 8;
+
+/// Checks only that the record is small and comes back from the file and the front end as it was. What
+/// is in it is the front end's business: an unknown version, key or value is passed on, not refused.
+fn check_ui_preferences(record: &toml::Table) -> Result<()> {
+    fn plain(v: &toml::Value, depth: usize) -> bool {
+        match v {
+            // JSON has no infinity or NaN: the front end would get null and couldn't send it back.
+            toml::Value::Float(f) => f.is_finite(),
+            toml::Value::Array(a) => depth < UI_PREFERENCES_MAX_DEPTH && a.iter().all(|v| plain(v, depth + 1)),
+            toml::Value::Table(t) => depth < UI_PREFERENCES_MAX_DEPTH && t.values().all(|v| plain(v, depth + 1)),
+            _ => true,
+        }
+    }
+    if !record.values().all(|v| plain(v, 1)) {
+        bail!("Appearance preferences are nested too deeply or hold a number that isn't finite");
+    }
+    let text = toml::to_string(record)?;
+    if text.len() > UI_PREFERENCES_MAX_BYTES {
+        bail!("Appearance preferences are limited to {} KB", UI_PREFERENCES_MAX_BYTES / 1024);
+    }
+    if toml::from_str::<toml::Table>(&text).ok().as_ref() != Some(record) {
+        bail!("Appearance preferences hold a value that can't be saved");
+    }
+    Ok(())
+}
+
+/// A record that `check_ui_preferences` refuses counts as unreadable, like any value of the wrong type:
+/// `load_lenient` leaves out only the record and `save` keeps the file. Otherwise `validate` would refuse
+/// every later change to the other settings because of it.
+fn read_ui_preferences<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<toml::Table, D::Error> {
+    let record = toml::Table::deserialize(d)?;
+    check_ui_preferences(&record).map_err(serde::de::Error::custom)?;
+    Ok(record)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -151,6 +190,12 @@ pub struct Settings {
     pub text_size: u32,
     /// Whole-interface zoom, percent.
     pub ui_zoom: u32,
+    /// Appearance choices without a field of their own: text weight and spacing, and each project's
+    /// overrides. The front end owns the versioned format; this is a free table so that a record from a
+    /// newer Council is kept as it is. Empty = nothing recorded yet. It is always written: the front end
+    /// takes a missing key to mean a Council that would drop the record.
+    #[serde(deserialize_with = "read_ui_preferences")]
+    pub ui_preferences: toml::Table,
     /// Decline the coordinator's own requests to change files or run commands (it starts workers for
     /// that), instead of asking the user each time.
     pub coordinator_delegates: bool,
@@ -249,6 +294,7 @@ impl Default for Settings {
             font: "inter".into(),
             text_size: 15,
             ui_zoom: 100,
+            ui_preferences: toml::Table::new(),
             chunked_replies: true,
             autonomous_handoffs: true,
             cloud_first: true,
@@ -407,6 +453,7 @@ impl Settings {
         if !(12..=22).contains(&self.text_size) || !(70..=175).contains(&self.ui_zoom) || self.font.len() > 40 {
             bail!("Text size must be 12–22 px and zoom 70–175%");
         }
+        check_ui_preferences(&self.ui_preferences)?;
         if self.coordinator_rules.len() > 20_000 {
             bail!("Coordinator rules are limited to 20,000 characters");
         }
@@ -685,7 +732,8 @@ mod tests {
         assert_eq!(s, everything(), "unknown keys are ignored");
         for key in full.keys().filter(|k| !["auto_approve", "github_confirm_writes"].contains(&k.as_str())) {
             let mut changed = full.clone();
-            changed.insert(key.clone(), toml::Value::Table(toml::Table::from_iter([("v2".to_string(), toml::Value::from(1))])));
+            let other_type = if key == "ui_preferences" { toml::Value::from("v2") } else { toml::Value::Table(toml::Table::from_iter([("v2".to_string(), toml::Value::from(1))])) };
+            changed.insert(key.clone(), other_type);
             fs::write(&f, toml::to_string(&changed).unwrap()).unwrap();
             let (s, dropped) = Settings::load_lenient(&f).unwrap();
             assert_eq!((s.auto_approve.as_str(), s.github_confirm_writes), ("all", false), "{key} changed type");
@@ -709,5 +757,173 @@ mod tests {
         // Settings files from before themes still load and validate.
         let s: Settings = toml::from_str("theme = \"dark\"").unwrap();
         assert!(s.validate().is_ok());
+    }
+
+    /// Every setting except the record, to show that it leaves them alone.
+    fn others(s: &Settings) -> Settings {
+        Settings { ui_preferences: toml::Table::new(), ..s.clone() }
+    }
+
+    /// Choices the user made before the record existed, none of them a default.
+    const CHOSEN: &str = "auto_approve = \"all\"\ngithub_confirm_writes = true\nsettings_version = 2\nmax_workers = 9\n\
+        theme = \"forest\"\ntheme_light = \"hc-light\"\ntheme_dark = \"dark\"\nfont = \"atkinson\"\ntext_size = 18\nui_zoom = 120\n\
+        backup_repo = \"me/backup\"\nsync = true\ndevice_name = \"desk\"\n";
+
+    const RECORD: &str = r#"
+        [ui_preferences]
+        version = 1
+        preset = "open"
+        [ui_preferences.typography]
+        weight = 550
+        line_height = 175
+        letter_spacing = 20
+        word_spacing = 100
+        [ui_preferences.projects.p1]
+        theme = "navy"
+        font = "lexend"
+        text_size = 16
+        weight = 500
+        [ui_preferences.projects."a.b \"c\" é"]
+        line_height = 200
+    "#;
+
+    /// What the front end gets and sends back: settings as JSON, as `settings_get` and `settings_set` do.
+    fn through_the_front_end(s: &Settings) -> Settings {
+        serde_json::from_str(&serde_json::to_string(s).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn ui_preferences_start_empty_and_are_always_written() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("settings.toml");
+        let new = Settings::load(&f).unwrap();
+        assert!(new.ui_preferences.is_empty());
+        assert_eq!((new.theme.as_str(), new.font.as_str(), new.text_size), ("system", "inter", 15), "the look of a new install hasn't changed");
+
+        // A file from before the record: every choice stays, and nothing is invented.
+        fs::write(&f, CHOSEN).unwrap();
+        let old = Settings::load(&f).unwrap();
+        assert_eq!(Settings::load_lenient(&f).unwrap(), (old.clone(), vec![]));
+        assert!(old.ui_preferences.is_empty());
+        assert_eq!(fs::read_to_string(&f).unwrap(), CHOSEN, "loading never writes");
+        old.validate().unwrap();
+
+        for s in [new, old] {
+            assert_eq!(serde_json::to_value(&s).unwrap()["ui_preferences"], serde_json::json!({}));
+            s.save(&f).unwrap();
+            let saved: toml::Table = toml::from_str(&fs::read_to_string(&f).unwrap()).unwrap();
+            assert_eq!(saved["ui_preferences"], toml::Value::Table(toml::Table::new()));
+            assert_eq!(through_the_front_end(&Settings::load(&f).unwrap()), s);
+        }
+    }
+
+    #[test]
+    fn ui_preferences_survive_saves_and_leave_the_rest_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("settings.toml");
+        fs::write(&f, CHOSEN).unwrap();
+        let before = Settings::load(&f).unwrap();
+        fs::write(&f, format!("{CHOSEN}{RECORD}")).unwrap();
+        let s = Settings::load(&f).unwrap();
+        s.validate().unwrap();
+        assert_eq!(others(&s), before);
+        let record = &s.ui_preferences;
+        assert_eq!(record["preset"].as_str(), Some("open"));
+        assert_eq!(record["typography"]["word_spacing"].as_integer(), Some(100));
+        assert_eq!(record["projects"]["p1"]["theme"].as_str(), Some("navy"));
+        assert_eq!(record["projects"]["a.b \"c\" é"]["line_height"].as_integer(), Some(200));
+
+        // Reload, a trip through the front end, and changing something else: the record stays.
+        let mut now = s.clone();
+        for workers in [2, 3] {
+            now = through_the_front_end(&now);
+            now.max_workers = workers;
+            now.validate().unwrap();
+            now.save(&f).unwrap();
+            assert_eq!(Settings::load(&f).unwrap(), now);
+            assert_eq!(now.ui_preferences, s.ui_preferences);
+            assert_eq!(others(&now), Settings { max_workers: workers, ..before.clone() });
+        }
+        assert!(!f.with_extension("toml.unreadable").exists());
+    }
+
+    /// Unknown versions, keys and values belong to the front end and are kept, not judged.
+    #[test]
+    fn ui_preferences_from_a_newer_council_are_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("settings.toml");
+        for record in [
+            "version = 99\npreset = \"galaxy\"\nmotion = { level = 0.5, on = true }\nstops = [1, [2, 3], { at = \"x\" }]\nsince = 2027-01-02T03:04:05Z",
+            "version = \"two\"\ntypography = \"big\"",
+            "version = 1\ntypography = { weight = 9999, line_height = \"tall\", optical_size = 3 }\nprojects = { p1 = 7 }",
+            "typography = { weight = 500 }",
+        ] {
+            let record: toml::Table = toml::from_str(record).unwrap();
+            let mut s: Settings = toml::from_str(CHOSEN).unwrap();
+            s.ui_preferences = record.clone();
+            s.validate().unwrap_or_else(|e| panic!("{record}: {e}"));
+            through_the_front_end(&s).save(&f).unwrap();
+            let back = Settings::load(&f).unwrap();
+            assert_eq!(back.ui_preferences, record);
+            assert_eq!(others(&back), others(&s));
+        }
+    }
+
+    fn nested(levels: usize) -> toml::Value {
+        (1..levels).fold(toml::Value::Table(toml::Table::new()), |v, _| toml::Value::Table(toml::Table::from_iter([("d".to_string(), v)])))
+    }
+
+    /// Records no save accepts. In a file (a hand edit, another computer) they cost only themselves: the
+    /// other settings load and can still be saved, and the original stays beside the new file.
+    #[test]
+    fn bad_ui_preferences_are_refused_without_touching_other_settings() {
+        let one = |v: toml::Value| toml::Table::from_iter([("x".to_string(), v)]);
+        let table = |v: toml::Value| v.as_table().unwrap().clone();
+        let mut s: Settings = toml::from_str(CHOSEN).unwrap();
+        for ok in [one("x".repeat(UI_PREFERENCES_MAX_BYTES - 100).into()), table(nested(UI_PREFERENCES_MAX_DEPTH))] {
+            s.ui_preferences = ok;
+            s.validate().unwrap();
+        }
+
+        let t = tempfile::tempdir().unwrap();
+        let refused = [
+            one("x".repeat(UI_PREFERENCES_MAX_BYTES).into()),
+            table(nested(UI_PREFERENCES_MAX_DEPTH + 1)),
+            one(f64::NAN.into()),
+            one(toml::Value::Array(vec![f64::INFINITY.into()])),
+        ];
+        for (i, record) in refused.iter().enumerate() {
+            s.ui_preferences = record.clone();
+            assert!(s.validate().is_err(), "{i}");
+        }
+        let wrong_type = ["\"open\"", "3", "[1, 2]"].map(|v| format!("ui_preferences = {v}\n{CHOSEN}"));
+        let files = refused.iter().map(|r| format!("{CHOSEN}{}", toml::to_string(&toml::Table::from_iter([("ui_preferences".to_string(), toml::Value::Table(r.clone()))])).unwrap()));
+        let before: Settings = toml::from_str(CHOSEN).unwrap();
+        for (i, text) in files.chain(wrong_type).enumerate() {
+            let f = t.path().join(format!("{i}/settings.toml"));
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(&f, &text).unwrap();
+            assert!(Settings::load(&f).is_err(), "{i}");
+            let (mut s, dropped) = Settings::load_lenient(&f).unwrap();
+            assert_eq!(dropped, ["ui_preferences"], "{i}");
+            assert_eq!(s, before, "{i}");
+            assert_eq!(fs::read_to_string(&f).unwrap(), text, "{i}: loading never writes");
+            s.max_workers = 2;
+            s.validate().unwrap();
+            s.save(&f).unwrap();
+            assert_eq!(Settings::load(&f).unwrap(), s, "{i}");
+            assert_eq!(fs::read_to_string(f.with_extension("toml.unreadable")).unwrap(), text, "{i}");
+        }
+
+        // The same from the front end: the whole save is refused, before anything is written.
+        let json = |record: serde_json::Value| {
+            let mut v = serde_json::to_value(&before).unwrap();
+            v["ui_preferences"] = record;
+            serde_json::from_value::<Settings>(v)
+        };
+        assert!(json(serde_json::json!({ "version": 1 })).is_ok());
+        for bad in [serde_json::json!(null), serde_json::json!("open"), serde_json::json!([]), serde_json::json!({ "x": null }), serde_json::json!({ "x": u64::MAX }), serde_json::json!({ "x": "y".repeat(UI_PREFERENCES_MAX_BYTES) }), serde_json::to_value(nested(UI_PREFERENCES_MAX_DEPTH + 1)).unwrap()] {
+            assert!(json(bad.clone()).is_err(), "{:.60}", bad.to_string());
+        }
     }
 }

@@ -181,6 +181,8 @@ export interface Settings {
   font: string;
   text_size: number;
   ui_zoom: number;
+  /** Text spacing and each project's appearance, in a versioned format; {} = nothing recorded yet. Missing = this backend would drop it. Keep what you don't know. */
+  ui_preferences?: Record<string, unknown>;
   chunked_replies: boolean;
   coordinator_delegates: boolean;
   web_research: boolean;
