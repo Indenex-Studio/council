@@ -1,13 +1,8 @@
 // Typed appearance preferences for the redesign: resolving, migrating and saving them.
-// Data only: nothing here touches the page, and nothing in the app uses it yet.
-//
-// Theme, font, text size and zoom stay in the Settings fields they already have. What has no field
-// yet (weight, spacing, project overrides) lives in one versioned record, `ui_preferences`, which the
-// backend still has to learn. Until then those saves are refused before anything is written.
-// The contract is in docs/ui131-preferences.md.
+// The record is persisted by settings.rs. See docs/ui131-preferences.md.
 import type { Settings } from "../../api.svelte";
 import { FONTS } from "../../fonts";
-import type { ThemeChoice } from "../../themes";
+import { ACCENTS, type Accent, type ThemeChoice } from "../../themes";
 
 export const RECORD_KEY = "ui_preferences";
 export const RECORD_VERSION = 1;
@@ -48,13 +43,13 @@ export type Preset = keyof typeof PRESETS;
 const THEME_KEYS = ["theme", "theme_light", "theme_dark"] as const;
 const SPACING_KEYS = ["weight", "line_height", "letter_spacing", "word_spacing"] as const;
 const TYPOGRAPHY_KEYS = ["font", "text_size", ...SPACING_KEYS] as const;
-const OVERRIDE_KEYS = [...THEME_KEYS, ...TYPOGRAPHY_KEYS] as const;
+const OVERRIDE_KEYS = ["accent", ...THEME_KEYS, ...TYPOGRAPHY_KEYS] as const;
 /** Global values that already have a Settings field. */
 const FIELD_KEYS = [...THEME_KEYS, "font", "text_size", "ui_zoom"] as const;
 
 type SpacingKey = (typeof SPACING_KEYS)[number];
 type FieldKey = (typeof FIELD_KEYS)[number];
-type Values = Required<ThemeChoice> & Typography & { ui_zoom: number };
+type Values = Required<ThemeChoice> & Typography & { ui_zoom: number; accent: Accent };
 type Key = keyof Values;
 
 /** What a Settings field holds when nobody has chosen (Settings::default in settings.rs). */
@@ -67,7 +62,7 @@ const FIELD_DEFAULTS: Pick<Values, FieldKey> = {
 export type PreferenceSettings = Settings & { [RECORD_KEY]?: unknown };
 export type Scope = "global" | { project: string };
 /** null puts a spacing value back to its preset. */
-export type GlobalPatch = Partial<Pick<Values, FieldKey>> & { [K in SpacingKey]?: number | null };
+export type GlobalPatch = { accent?: Accent | null } & Partial<Pick<Values, FieldKey>> & { [K in SpacingKey]?: number | null };
 /** null inherits the global value again. */
 export type ProjectPatch = { [K in (typeof OVERRIDE_KEYS)[number]]?: Values[K] | null };
 
@@ -99,6 +94,7 @@ export interface ResolvedPreferences {
   preset: Preset;
   /** Pass to resolveTheme() or applyThemeChoice(), which follow the OS while it is "system". */
   theme: Required<ThemeChoice>;
+  accent: Accent;
   typography: Typography;
   /** Global only: it zooms the whole window. */
   ui_zoom: number;
@@ -127,6 +123,7 @@ const isPreset = (v: unknown): v is Preset => typeof v === "string" && Object.ha
 
 type Checked = { value: string | number; exact: boolean } | null;
 function check(key: Key, v: unknown): Checked {
+  if (key === "accent") return typeof v === "string" && Object.hasOwn(ACCENTS, v) ? { value: v, exact: true } : null;
   if (key === "font") return isFont(v) ? { value: v, exact: true } : null;
   if (key === "theme" || key === "theme_light" || key === "theme_dark") return isThemeId(v) ? { value: v, exact: true } : null;
   if (typeof v !== "number" || !Number.isFinite(v)) return null;
@@ -176,9 +173,9 @@ export function resolvePreferences(settings: PreferenceSettings | null | undefin
   };
   const value = <K extends Key>(key: K): Values[K] => {
     const field = (FIELD_KEYS as readonly string[]).includes(key);
-    const fallback = field ? FIELD_DEFAULTS[key as FieldKey] : PRESETS[preset][key as SpacingKey];
+    const fallback = key === "accent" ? "default" : field ? FIELD_DEFAULTS[key as FieldKey] : PRESETS[preset][key as SpacingKey];
     // Both are checked, so a bad global value is reported even while a project hides it.
-    const g = take("global", key, own(field ? settings : global, key));
+    const g = take("global", key, own(key === "accent" ? record : field ? settings : global, key));
     const p = key === "ui_zoom" ? null : take("project", key, own(project, key));
     const found = p ?? g;
     sources[key] = p ? "project" : !g ? "default" : field && g.value === fallback ? "unrecorded" : "global";
@@ -188,6 +185,7 @@ export function resolvePreferences(settings: PreferenceSettings | null | undefin
   return {
     state: recordState(settings),
     preset,
+    accent: value("accent"),
     theme: { theme: value("theme"), theme_light: value("theme_light"), theme_dark: value("theme_dark") },
     typography: {
       font: value("font"), text_size: value("text_size"), weight: value("weight"),
@@ -271,7 +269,7 @@ export function setPreferences(settings: PreferenceSettings, scope: { project: s
 export function setPreferences(settings: PreferenceSettings, scope: Scope, patch: GlobalPatch | ProjectPatch): PreferenceSettings;
 export function setPreferences(settings: PreferenceSettings, scope: Scope, patch: GlobalPatch | ProjectPatch): PreferenceSettings {
   const project = projectOf(scope);
-  const allowed: readonly string[] = project ? OVERRIDE_KEYS : [...FIELD_KEYS, ...SPACING_KEYS];
+  const allowed: readonly string[] = project ? OVERRIDE_KEYS : ["accent", ...FIELD_KEYS, ...SPACING_KEYS];
   const fields: Obj = {};
   const recorded: Obj = {};
   for (const [key, v] of Object.entries(patch)) {
@@ -288,7 +286,11 @@ export function setPreferences(settings: PreferenceSettings, scope: Scope, patch
   if (Object.entries(fields).some(([k, v]) => own(settings, k) !== v)) next = { ...next, ...fields };
   if (Object.keys(recorded).length) {
     const record = writable(settings);
-    next = withRecord(next, project ? withProject(record, project, recorded) : { ...record, typography: patched(asObj(record.typography), recorded) });
+    if (project) return withRecord(next, withProject(record, project, recorded));
+    const { accent, ...spacing } = recorded;
+    const updated = accent === undefined ? record : patched(record, { accent });
+    next = withRecord(next, Object.keys(spacing).length
+      ? { ...updated, typography: patched(asObj(record.typography), spacing) } : updated);
   }
   return next;
 }

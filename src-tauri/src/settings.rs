@@ -341,6 +341,25 @@ pub fn codex_site_pattern(site: &str) -> Option<String> {
 const FORBIDDEN_PREFIXES: &[&str] = &["git push", "curl", "wget", "ssh", "scp", "nc", "sudo", "rm -rf /"];
 
 impl Settings {
+    /// Called once at startup after restore/sync and before SQLite creates its file.
+    /// Keep serde defaults unchanged for older files and installations without a saved theme.
+    pub(crate) fn initialize_appearance(&mut self, file: &Path, db: &Path) -> Result<()> {
+        if file.try_exists()? || db.try_exists()? {
+            return Ok(());
+        }
+        let mut fresh = self.clone();
+        fresh.theme = "linen-cream".into();
+        fresh.theme_light = "linen-cream".into();
+        fresh.theme_dark = "driftwood".into();
+        fresh.font = "lexend".into();
+        fresh.text_size = 16;
+        fresh.ui_preferences.insert("version".into(), toml::Value::Integer(1));
+        fresh.ui_preferences.insert("preset".into(), toml::Value::String("open".into()));
+        fresh.save(file)?;
+        *self = fresh;
+        Ok(())
+    }
+
     /// One-time changes to defaults for a file saved by an older Council. Only values the user
     /// couldn't have chosen yet change; everything else, Everything (`auto_approve = "all"`)
     /// included, stays exactly as it was. The next save records the version, so a choice made
@@ -517,6 +536,33 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_appearance_is_persistent_and_never_replaces_old_settings_or_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.toml");
+        let db = dir.path().join("council.db");
+        let mut s = Settings::default();
+        s.initialize_appearance(&file, &db).unwrap();
+        s.validate().unwrap();
+        assert_eq!(s, Settings::load(&file).unwrap());
+        assert_eq!(s.theme, "linen-cream");
+        assert_eq!(s.theme_dark, "driftwood");
+        assert_eq!(s.font, "lexend");
+        assert_eq!(s.text_size, 16);
+        assert_eq!(s.ui_preferences["preset"].as_str(), Some("open"));
+        fs::write(&file, "theme = 'paper'").unwrap();
+        let mut old = Settings::load(&file).unwrap();
+        old.initialize_appearance(&file, &db).unwrap();
+        assert_eq!(old.theme, "paper");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theme = 'paper'");
+        fs::write(&db, "").unwrap();
+        let missing = dir.path().join("absent.toml");
+        let mut defaults = Settings::default();
+        defaults.initialize_appearance(&missing, &db).unwrap();
+        assert_eq!(defaults, Settings::default());
+        assert!(!missing.exists());
+    }
 
     #[test]
     fn defaults_are_valid_and_round_trip() {

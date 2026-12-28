@@ -54,7 +54,10 @@ pub fn run() {
     if let Err(e) = store::guard::wait_until_free(&paths.db(), store::guard::WAIT) {
         return dbguard::cannot_open(&e);
     }
-    let settings = backup::startup_settings(&paths);
+    let mut settings = backup::startup_settings(&paths);
+    if let Err(e) = settings.initialize_appearance(&paths.settings_file(), &paths.db()) {
+        eprintln!("council: could not initialize appearance: {e}");
+    }
     devices::set(&settings.devices, &paths.runtime);
     let store = match store::Store::open_locked(&paths.db(), store::guard::WAIT) {
         Ok(s) => s,

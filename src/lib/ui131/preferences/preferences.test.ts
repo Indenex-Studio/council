@@ -350,3 +350,16 @@ describe("loading and saving", () => {
 function own(s: PreferenceSettings): Extra {
   return s.ui_preferences as Extra;
 }
+
+it("scopes accents, preserves future fields and keeps the accent on typography reset", () => {
+  const s = setPreferences(current({ future: 2 }), "global", { accent: "pine", weight: 500 });
+  const local = setPreferences(s, { project: "p1" }, { accent: "rose", weight: 600 });
+  const reset = resetTypography(local, { project: "p1" });
+  expect(resolvePreferences(reset, "p1").accent).toBe("rose");
+  expect(resolvePreferences(reset, "p2").accent).toBe("pine");
+  expect(resolvePreferences(reset, "p1").typography.weight).toBe(500);
+  expect(reset.ui_preferences?.future).toBe(2);
+  expect(resolvePreferences(setPreferences(reset, { project: "p1" }, { accent: null }), "p1").accent).toBe("pine");
+  expect(resolvePreferences(current({ accent: "unknown" })).accent).toBe("default");
+  expect(() => setPreferences(current({ version: 2 }), "global", { accent: "pine" })).toThrow(PreferenceError);
+});
