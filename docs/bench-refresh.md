@@ -65,6 +65,10 @@ samples the p95 is simply the worst one.
 | Script during the load, median ms | 5 | 435 → 522 | 483 → 539 | 484 → 505 |
 | Script until settled, median ms | 5 | 461 → 528 | 511 → 547 | 490 → 511 |
 
+These are the numbers of `19df1ac`. Two fixes to `projects.svelte.ts` came after it (`50e2002` and `ad74bc9`), and
+the times were not measured again, so they are no claim about the code since. The number of reads was checked again
+at `ad74bc9` in a single trial on the slow HTTP/1.1 link: 36 → 15, as before.
+
 On HTTP/1.1 one of the base's 30 first visits was overtaken by the next click. The head had none.
 
 The worker list was read again on a fixed timer after any worker event, even while earlier reads were still on
@@ -81,9 +85,10 @@ What it doesn't show, and what got worse:
   take up to 3.3 s, the longest that activity goes without a full read.
 - An update that needs a read and arrives while one is under way now waits for that one first.
 - While reads fail, the next is up to 8 s away, also when an event comes in. A Remote reconnect ends that wait.
-- At most four reads are under way. If three never get any answer at all, events cause no more until one ends, the
-  connection reports an error or Remote reconnects. A reconnect starts the count over, because replies from before
-  may be lost. Reads that somebody asks for still have the fourth.
+- At most four reads are under way, across reconnects too: a request counts until it has really ended. Remote ends
+  the lost ones when it reconnects, and the oldest when all four go without an answer. So a reply that takes about
+  50 s or longer can be given up for a newer read.
+- The desktop app can't end a call to Rust. If four calls there never return, the list isn't read again until one does.
 - **It says nothing about the desktop app's speed.** That is WebKitGTK over Tauri, and reads there also cost
   SQLite and Rust time that the synthetic server doesn't have.
 - How much a real project gains depends on its share of activity events and the length of its task texts.
