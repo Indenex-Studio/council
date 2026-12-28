@@ -14,7 +14,7 @@ here = pathlib.Path(sys.argv[0]).parent
 db = open(here / "council.db", "ab")
 def lock(): fcntl.fcntl(db, fcntl.F_SETLK, struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0x40000000, 512, 0))
 def scripts():
-    for n in {names}: (here / n).touch()
+    for n in {names}: (here / n).write_text("new")
 {body}
 """
 
@@ -39,21 +39,21 @@ class Supervisor(unittest.TestCase):
         self.assertEqual((self.dir / "started").read_text(), repr([str(self.dir / "council")]))
         self.assertFalse((self.dir / "hacked").exists())
         # What that start left behind isn't readiness of the next one.
-        self.assertIn("earlier start", self.supervise("lock(); time.sleep(60)").stderr)
+        self.assertIn("earlier start", self.supervise("lock(); time.sleep(60)").stdout)
         for n in NAMES:
-            (self.dir / n).unlink()
+            (self.dir / n).write_text("# from an older version\n")
         for body in ("time.sleep(60)", "lock(); time.sleep(60)"):
             done = self.supervise(body)
             self.assertEqual(done.returncode, 1)
-            self.assertIn("wasn't ready in time", done.stderr)
+            self.assertIn("wasn't ready in time", done.stdout)
         done = self.supervise("scripts(); time.sleep(60)")
-        self.assertIn("wasn't ready in time", done.stderr)
+        self.assertIn("wasn't ready in time", done.stdout)
 
     def test_an_app_that_ends_is_a_failure(self):
-        self.assertIn("code 3 before", self.supervise("sys.exit(3)", wait="20").stderr)
+        self.assertIn("code 3 before", self.supervise("sys.exit(3)", wait="20").stdout)
         done = self.supervise("lock(); scripts(); time.sleep(1); sys.exit(0)", wait="20")
         self.assertEqual(done.returncode, 1)
-        self.assertIn("code 0 after", done.stderr)
+        self.assertIn("code 0 after", done.stdout)
 
     def test_no_command_is_built_from_text(self):
         text = CHECK.read_text()

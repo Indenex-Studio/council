@@ -36,6 +36,7 @@ import json, sys
 json.dump(sys.argv, open(__file__ + ".started", "w"))
 """
 NAMES = ("council-launcher.py", "council-startup-dialog.py")
+OLD = b"# from an older version\n"
 
 
 def need(ok, what):
@@ -91,22 +92,30 @@ def lock_holder(db):
 def supervise(app, db, wait="60"):
     """Runs inside the virtual desktop: start the app, see that this very start came up, let its entry settle, stop
     it. The database of an earlier start doesn't count: this process must hold the lock, and must have written the
-    launcher pair that open_app() took away."""
+    launcher pair, which was missing or OLD until now."""
     scripts = [Path(app).with_name(n) for n in NAMES]
-    if lock_holder(db) or any(s.exists() for s in scripts):
-        sys.exit("something of an earlier start is still there")
-    child = subprocess.Popen([app])
+
+    def fail(why):
+        print(why)  # apart from what the app and the desktop say, which goes to stderr
+        sys.exit(1)
+
+    def written():
+        return [s.exists() and s.read_bytes() != OLD for s in scripts]
+
+    if lock_holder(db) or any(written()):
+        fail("something of an earlier start is still there")
+    child = subprocess.Popen([app], stdout=sys.stderr)
     try:
         end = time.monotonic() + float(wait)
-        while not (lock_holder(db) == child.pid and all(s.exists() for s in scripts)):
+        while not (lock_holder(db) == child.pid and all(written())):
             if child.poll() is not None:
-                sys.exit(f"the app ended with code {child.returncode} before it was ready")
+                fail(f"the app ended with code {child.returncode} before it was ready")
             if time.monotonic() > end:
-                sys.exit("the app wasn't ready in time")
+                fail("the app wasn't ready in time")
             time.sleep(0.1)
         time.sleep(2)  # the entry is written right after the scripts
         if child.poll() is not None:
-            sys.exit(f"the app ended with code {child.returncode} after it was ready")
+            fail(f"the app ended with code {child.returncode} after it was ready")
     finally:
         if child.poll() is None:
             child.terminate()
@@ -140,14 +149,15 @@ def rehearse(built, stand_ins, tree, home):
     env = proof.desktop(home)
 
     def open_app(what):
-        """Once, until the entry is settled. For that start to show itself, it finds no scripts beside the app."""
+        """Once, until the entry is settled. Later starts find old scripts to replace, and show themselves that way."""
         for n in NAMES:
-            app.with_name(n).unlink(missing_ok=True)
+            if app.with_name(n).exists():
+                app.with_name(n).write_bytes(OLD)
         command = [sys.executable, "-B", __file__, "--supervise", str(app), str(home / "data/council/council.db")]
         done = subprocess.run(window(command, home.with_name("xauthority")), env=env, timeout=150,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         if done.returncode:
-            print(done.stderr[-2000:])
+            print(done.stderr[-2000:], done.stdout, sep="\n")
         need(not done.returncode, f"{what}: the app came up and stayed open")
 
     entry.write_text(old)
