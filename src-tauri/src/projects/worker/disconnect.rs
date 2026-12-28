@@ -307,13 +307,27 @@ pub(super) struct Stderr {
 }
 
 impl Stderr {
-    /// When the launcher stated that its stream was lost, if it has. While
-    /// it is still writing, only whole lines count: the end of an unfinished
-    /// line could still change what it says.
-    pub(super) fn stream_error(&self, echo: &Echo, finished: bool) -> Option<When> {
+    /// What it says so far. While the launcher is still writing, only whole
+    /// lines count: the end of an unfinished line could still change what it says.
+    fn text(&self, finished: bool) -> Option<&str> {
         if self.truncated { return None; }
         let whole = if finished { self.bytes.len() } else { self.bytes.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1) };
-        let text = std::str::from_utf8(&self.bytes[..whole]).ok()?;
+        std::str::from_utf8(&self.bytes[..whole]).ok()
+    }
+
+    /// The reason it gives, and Council's words for it. Of a diagnostic that
+    /// didn't end, only a recognized reason is known.
+    pub(super) fn reason(&self, echo: &Echo, finished: bool) -> (Option<Reason>, Option<&'static str>) {
+        let Some(text) = self.text(finished) else {
+            return (Some(Reason::Unrecognized).filter(|_| finished), None);
+        };
+        let reason = Some(echo.reason(text)).filter(|r| finished || !matches!(r, Reason::None | Reason::Unrecognized));
+        (reason, echo.diagnostic(text).said())
+    }
+
+    /// When the launcher stated that its stream was lost, if it has.
+    pub(super) fn stream_error(&self, echo: &Echo, finished: bool) -> Option<When> {
+        let text = self.text(finished)?;
         let after = echo.diagnostic(text).stream_error_after()?;
         self.arrived.iter().find(|(total, _)| *total >= after).map(|(_, when)| *when)
     }
@@ -412,12 +426,26 @@ impl Tracker {
     }
 }
 
+/// The reason that says more. Between equals the first one stays.
+pub(super) fn telling(first: Option<Reason>, later: Option<Reason>) -> Option<Reason> {
+    let says = |reason: Option<Reason>| match reason {
+        None | Some(Reason::Unknown) => 0,
+        Some(Reason::None) => 1,
+        Some(Reason::Unrecognized) => 2,
+        Some(Reason::StreamLost) => 3,
+        Some(Reason::Busy | Reason::Capacity | Reason::SignIn) => 4,
+    };
+    if says(later) > says(first) { later } else { first }
+}
+
 /// Record the loss on the monitor. One turn keeps its first cause and time,
 /// so a later consequence in the same stream cannot rewrite them. Nothing
 /// else on the monitor changes: progress, activity and bindings stay as seen.
 pub(super) fn record(monitor: &mut CloudMonitor, lost: Lost, turn: &str, item: Option<&str>, task: Option<&str>) {
     if monitor.disconnect.as_ref().is_some_and(|d| d.turn.as_deref() == Some(turn)) {
         if let Some(task) = task { bind_task(monitor, turn, task); }
+        // The launcher can give its reason after the loss was recorded.
+        if let Some(d) = &mut monitor.disconnect { d.reason = telling(d.reason, lost.reason); }
         return;
     }
     let mut record = CloudDisconnect::new(lost.cause, lost.at, Some(turn), item, task, lost.last_progress, lost.exit_code);

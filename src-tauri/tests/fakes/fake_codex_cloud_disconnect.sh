@@ -271,6 +271,56 @@ case "$msg" in
       *-warning) printf '%s\n' '{"type":"item.completed","item":{"id":"w1","type":"error","message":"Deprecated: '"$secret"'"}}';;
     esac
     exit 1;;
+  t563-late-*)
+    # T563 review: a failure, then contradicting evidence well after it, without a line break. For
+    # -held a child keeps the output open behind it.
+    bound
+    printf '%s\n' '{"type":"turn.failed","error":{"code":"unauthorized","message":"'"$secret"'"}}'
+    sleep 0.6
+    case "$msg" in
+      *receipt*) printf '%s' '{"type":"thread.started","thread_id":"wrong-task"}';;
+      *transport*) printf '%s' '{"type":"error","message":"stream disconnected: '"$secret"'"}';;
+    esac
+    case "$msg" in *-held) sleep 30 & echo $! > descendant;; esac
+    exit 1;;
+  t563-mixed-*)
+    # T563 review: a failed turn whose message holds the busy sentence among other text.
+    case "$msg" in
+      *-lines) text='remote thread already has an active turn\nnote: '"$secret";;
+      *-suffix) text='Error: remote thread already has an active turn; '"$secret";;
+    esac
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' '{"type":"turn.failed","error":{"message":"'"$text"'"}}'
+    exit 1;;
+  t563-open-*)
+    # T563 review: the launcher exits with code 1 while a child keeps both outputs open.
+    trap '' TERM
+    sleep 30 &
+    echo $! > descendant
+    bound
+    case "$msg" in
+      *-done) printf '%s\n%s' '{"type":"item.completed","item":{"id":"a1","type":"agent_message","text":"Final answer"}}' '{"type":"turn.completed"}';;
+      *-reason) echo "error: unauthorized: $secret" >&2;;
+    esac
+    exit 1;;
+  t563-lost-then-*)
+    # T563 review: the stream is reported lost, and the diagnostic then gives a recognized reason.
+    bound
+    printf '%s\n' '{"type":"error","message":"stream disconnected: '"$secret"'"}'
+    sleep 0.2
+    case "$msg" in
+      *-signin) echo "error: unauthorized: $secret" >&2;;
+      *-limit) echo "Error: too many requests: $secret" >&2;;
+    esac
+    exit 1;;
+  t563-recover-*)
+    # T563 review: a failure is all the turn shows. Both outputs stay open past the recovery deadline.
+    trap '' TERM
+    sleep 30 &
+    echo $! > descendant
+    printf '%s\n' '{"type":"thread.started","thread_id":"cloud-thread-1"}' \
+      '{"type":"turn.failed","error":{"code":"unauthorized","message":"'"$secret"'"}}'
+    case "$msg" in *-ambiguous) echo "transport error: $secret" >&2;; esac
+    exit 1;;
   t563-code1-silent)
     # T563: a follow-up whose launcher gives up at once.
     exit 1;;

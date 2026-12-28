@@ -96,6 +96,12 @@ impl Fixture {
             i.kind == "user" && i.text == text && i.status.as_deref() == Some(status))).await;
     }
 
+    async fn settled(&self, prompt: &str, status: &str) {
+        self.until("settled", |f| f.items().iter().any(|i| i.kind == "user" && i.text == prompt
+            && !matches!(i.status.as_deref(), Some("cloud_queued" | "cloud_sending")))).await;
+        assert_eq!(self.user_item(prompt).status.as_deref(), Some(status), "{prompt}");
+    }
+
     async fn stop(&self) {
         let _ = stop(&self.st, &self.id).await;
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1607,4 +1613,159 @@ async fn a_transport_error_right_after_a_failure_leaves_it_uncertain() {
     f.delivered("t563-failed-then-warning", "cloud_failed").await;
     f.assert_redacted("warning");
     f.stop().await;
+}
+
+/// T563 review: a failure is only recorded once the output after it was read, to its last byte.
+#[tokio::test]
+async fn evidence_well_after_a_failure_and_without_a_line_break_still_counts() {
+    for prompt in ["t563-late-receipt", "t563-late-receipt-held"] {
+        let f = Fixture::new();
+        f.monitor(Some(prompt)).await;
+        f.settled(prompt, "cloud_uncertain").await;
+        // Quarantined: the output belongs to another task, so its failure isn't this one's.
+        f.until("ended", |f| f.thread().status == "failed").await;
+        let t = f.thread();
+        assert!(t.error.unwrap().starts_with("Codex cloud session conflict."), "{prompt}");
+        assert_eq!(t.session_id.as_deref(), Some("cloud-thread-1"), "{prompt}");
+        assert_eq!(f.launches(), 1, "{prompt}");
+        f.assert_redacted(prompt);
+        f.stop().await;
+    }
+    for prompt in ["t563-late-transport", "t563-late-transport-held"] {
+        let f = Fixture::new();
+        f.monitor(Some(prompt)).await;
+        f.settled(prompt, "cloud_uncertain").await;
+        f.until("notice", Fixture::noticed).await;
+        let t = f.thread();
+        assert_eq!((t.status.as_str(), t.cloud_monitor.unwrap().disconnect.unwrap().cause), ("working", Cause::StreamError), "{prompt}");
+        f.assert_redacted(prompt);
+        f.stop().await;
+    }
+}
+
+/// T563 review: a busy sentence among other text neither rejects the message nor fails the turn.
+#[tokio::test]
+async fn a_mixed_busy_response_is_uncertain_and_sent_once() {
+    for prompt in ["t563-mixed-lines", "t563-mixed-suffix"] {
+        let f = Fixture::new();
+        f.monitor(Some(prompt)).await;
+        f.settled(prompt, "cloud_uncertain").await;
+        f.until("notice", Fixture::noticed).await;
+        assert_eq!((f.thread().status.as_str(), f.launches()), ("working", 1), "{prompt}");
+        f.assert_redacted(prompt);
+        f.stop().await;
+    }
+}
+
+/// T563 review: once the launcher is gone, output that a child holds open is watched only for a while.
+#[tokio::test]
+async fn an_exited_launcher_with_held_output_ends_the_turn() {
+    for (prompt, reason) in [("t563-open-silent", None), ("t563-open-reason", Some(Reason::SignIn))] {
+        let f = Fixture::new();
+        f.monitor(Some(prompt)).await;
+        f.settled(prompt, "cloud_uncertain").await;
+        f.until("notice", Fixture::noticed).await;
+        let t = f.thread();
+        assert_eq!(t.status, "working", "{prompt}");
+        let d = t.cloud_monitor.unwrap().disconnect.unwrap();
+        // What a diagnostic that is still open doesn't say is not known.
+        assert_eq!((d.cause, d.exit_code, d.phase, d.reason), (Cause::LauncherExit, Some(1), Some(Phase::TurnStarted), reason), "{prompt}");
+        assert_eq!((f.launches(), f.notices().len()), (1, 1), "{prompt}");
+        f.assert_redacted(prompt);
+        f.stop().await;
+    }
+    // A whole result that only lacks its line break is still a result.
+    let f = Fixture::new();
+    f.monitor(Some("t563-open-done")).await;
+    f.settled("t563-open-done", "cloud_sent").await;
+    f.until("idle", |f| f.thread().status == "idle").await;
+    assert_eq!(f.answers(), ["Final answer"]);
+    f.stop().await;
+}
+
+/// T563 review: the reason that comes after a recorded loss completes the record, and nothing else changes.
+#[tokio::test]
+async fn a_reason_given_after_the_loss_is_added_to_its_record() {
+    for (prompt, reason) in [("t563-lost-then-signin", Reason::SignIn), ("t563-lost-then-limit", Reason::Capacity)] {
+        let f = Fixture::new();
+        f.monitor(Some(prompt)).await;
+        f.until("recorded", Fixture::noticed).await;
+        let first = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+        f.settled(prompt, "cloud_uncertain").await;
+        f.until("detached", |f| f.items().iter().any(|i| i.text.starts_with("Codex reported a "))).await;
+        let d = f.thread().cloud_monitor.unwrap().disconnect.unwrap();
+        assert_eq!(d.reason, Some(reason), "{prompt}");
+        assert_eq!(d, CloudDisconnect { reason: Some(reason), ..first }, "{prompt}");
+        assert_eq!(f.notices().len(), 1, "{prompt}");
+        f.assert_redacted(prompt);
+        f.stop().await;
+    }
+}
+
+/// T563 review: the recovery deadline waits for a failure that is being checked, and only for that.
+#[tokio::test]
+async fn a_recovery_deadline_neither_discards_a_failure_nor_loses_its_hold() {
+    for ambiguous in [false, true] {
+        let prompt = if ambiguous { "t563-recover-ambiguous" } else { "t563-recover-failed" };
+        let f = Fixture::new();
+        f.st.store.set_thread_status(&f.id, "working", None).unwrap();
+        f.st.store.mark_threads_interrupted().unwrap();
+        let claimed = f.st.store.begin_codex_recovery(&f.thread(), now_ms()).unwrap();
+        // An earlier start used up most of the interval.
+        let deadline = now_ms() + 1_500;
+        f.st.store.conn().execute("UPDATE threads SET cloud_monitor=json_set(cloud_monitor,'$.recovery.deadline_ms',?2) WHERE id=?1",
+            rusqlite::params![f.id, deadline]).unwrap();
+        f.st.store.mark_threads_interrupted().unwrap();
+        let t = f.thread();
+        assert_eq!(t.generation, claimed.generation);
+        let launch = CloudLaunch {
+            program: format!("{}/tests/fakes/fake_codex_cloud_disconnect.sh", env!("CARGO_MANIFEST_DIR")).into(),
+            account: f.st.store.account(t.account_id.as_deref().unwrap()).unwrap(),
+            cwd: f.dir.path().to_owned(), env: None, model: None,
+        };
+        let (report, _reports) = tokio::sync::mpsc::unbounded_channel();
+        crate::projects::worker::spawn_bound_cloud(f.st.clone(), f.sink.clone(), &t, launch, None,
+            crate::projects::worker::CloudStart::Recovery(report)).await.unwrap();
+        send(f.st.clone(), f.sink.clone(), &f.id, prompt, "Council").await.unwrap();
+        f.settled(prompt, if ambiguous { "cloud_uncertain" } else { "cloud_failed" }).await;
+        assert!(now_ms() >= deadline, "{prompt}: the case needs a deadline that passed meanwhile");
+        if ambiguous {
+            f.until("expired", |f| f.thread().status == "stopped").await;
+            let t = f.thread();
+            assert!(t.codex_recovery_held(), "{prompt}");
+            assert_eq!(t.cloud_status.unwrap().recovery, "timed_out", "{prompt}");
+        } else {
+            f.until("failed", |f| f.thread().status == "failed").await;
+            let t = f.thread();
+            assert!(!t.codex_recovery_held(), "{prompt}");
+            assert_eq!(t.cloud_monitor.unwrap().state, "failed", "{prompt}");
+        }
+        assert_eq!(f.launches(), 1, "{prompt}");
+        f.assert_redacted(prompt);
+        f.stop().await;
+    }
+}
+
+/// T563 review: closing reads what has arrived, keeps an unfinished line and never follows endless output.
+#[tokio::test]
+async fn closing_reads_what_arrived_and_always_ends() {
+    use crate::projects::worker::next_line;
+    use tokio::io::AsyncWriteExt;
+    let (mut into, out) = tokio::io::duplex(1024);
+    let mut out = tokio::io::BufReader::new(out);
+    let mut partial = vec![];
+    into.write_all(b"one\n\ntw").await.unwrap();
+    assert_eq!(next_line(&mut out, &mut partial, None).await.unwrap().as_deref(), Some(&b"one"[..]));
+    assert_eq!(next_line(&mut out, &mut partial, None).await.unwrap().as_deref(), Some(&b""[..]));
+    // Giving up on an unfinished line loses none of it.
+    assert!(tokio::time::timeout(Duration::from_millis(20), next_line(&mut out, &mut partial, None)).await.is_err());
+    into.write_all(b"o").await.unwrap();
+    let end = Some(tokio::time::Instant::now() + Duration::from_millis(300));
+    assert_eq!(next_line(&mut out, &mut partial, end).await.unwrap().as_deref(), Some(&b"two"[..]));
+    assert_eq!(next_line(&mut out, &mut partial, end).await.unwrap(), None);
+
+    let mut endless = tokio::io::BufReader::new(tokio::io::repeat(b'\n'));
+    let mut lines = 0u64;
+    while next_line(&mut endless, &mut partial, end).await.unwrap().is_some() { lines += 1; }
+    assert!(lines > 0 && end.unwrap() <= tokio::time::Instant::now());
 }

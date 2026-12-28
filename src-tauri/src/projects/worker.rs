@@ -12,7 +12,7 @@ use super::codex_progress::{CodexProgress, Observation};
 use super::status;
 use crate::orchestration::{events, review_host, review_outbox::Launch};
 use crate::backends::{claude, codex, BackendEvent, BackendKind, LaunchSpec, Prompt};
-use crate::backends::codex::{rejected_busy, stream_error};
+use crate::backends::codex::stream_error;
 use crate::chats::Sink;
 use crate::state::AppState;
 use crate::store::{now_ms, CloudDisconnectCause as Cause, CloudMonitor, CloudPhase, CloudReason, Item, ReceiptBinding, Thread};
@@ -1376,13 +1376,14 @@ pub(super) async fn spawn_bound_cloud(st: Arc<AppState>, sink: Sink, thread: &Th
     let sink = run_sink(sink, &thread);
     tokio::spawn(async move {
         let r = if let CloudStart::Recovery(report) = start {
-            let running = run_cloud(st.clone(), sink.clone(), thread.clone(), launch, rx, first);
+            let (settling, checking) = tokio::sync::watch::channel(false);
+            let running = run_cloud(st.clone(), sink.clone(), thread.clone(), launch, rx, first, settling);
             tokio::pin!(running);
             // The timer and stream have one owner. Expiry cannot race a
             // later write from a separately spawned monitor or its teardown.
             tokio::select! {
                 biased;
-                stopped = super::recovery::watch(&st, &sink, &thread) => {
+                stopped = recovery_cutoff(&st, &sink, &thread, checking) => {
                     if let Some(stopped) = stopped {
                         let _ = report.send(stopped);
                         return;
@@ -1393,7 +1394,7 @@ pub(super) async fn spawn_bound_cloud(st: Arc<AppState>, sink: Sink, thread: &Th
                 result = &mut running => result,
             }
         } else {
-            run_cloud(st.clone(), sink.clone(), thread, launch, rx, first).await
+            run_cloud(st.clone(), sink.clone(), thread, launch, rx, first, tokio::sync::watch::channel(false).0).await
         };
         if r.as_ref().is_err_and(|e| e.is::<SupersededTerminal>()) {
             // A stale result must not fail, pause or signal the new owner.
@@ -1404,6 +1405,22 @@ pub(super) async fn spawn_bound_cloud(st: Arc<AppState>, sink: Sink, thread: &Th
         finish(&st, &sink, &thread_id, generation, r.and(paused), false).await;
     });
     Ok(())
+}
+
+/// The recovery deadline. It waits while a failure that already arrived is being checked, which is
+/// itself bounded, and then applies at once if the outcome stayed unknown. The hold is untouched.
+async fn recovery_cutoff(st: &AppState, sink: &Sink, thread: &Thread, mut checking: tokio::sync::watch::Receiver<bool>) -> Option<Thread> {
+    let mut again = checking.clone();
+    loop {
+        // An error means that the run is over, and this future with it.
+        let _ = checking.wait_for(|checking| !checking).await;
+        tokio::select! {
+            biased;
+            // The cutoff only ever waits before its one transaction, so it can be dropped here.
+            Ok(_) = again.wait_for(|checking| *checking) => {}
+            stopped = super::recovery::watch(st, sink, thread) => return stopped,
+        }
+    }
 }
 
 pub(super) fn pause_cloud(st: &AppState, sink: &Sink, id: &str, generation: i64) -> Result<()> {
@@ -1419,7 +1436,7 @@ fn delivery(ctx: &Ctx, item: &Item, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>) -> Result<()> {
+async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudLaunch, mut rx: mpsc::UnboundedReceiver<Cmd>, first: Option<String>, settling: tokio::sync::watch::Sender<bool>) -> Result<()> {
     let thread_id = thread.id.clone();
     let mut ctx = Ctx {
         st: st.clone(),
@@ -1566,7 +1583,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
         monitor.state = "connecting".into();
         publish(&ctx, &monitor)?;
         let creating = ctx.codex_thread.is_none();
-        let Some(result) = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref()).await? else {
+        let Some(result) = cloud_turn(&mut ctx, &launch, &msg, &mut rx, &mut monitor, item.as_ref(), &settling).await? else {
             break;
         };
         if let CloudTurn::Refused(refusal) = result {
@@ -1648,6 +1665,8 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             }
         }
         retries = 0;
+        // Whatever the check found is stored by now.
+        settling.send_replace(false);
     }
     if ctx.status != "failed" {
         if ctx.status == "working" {
@@ -1947,13 +1966,36 @@ impl CloudStream {
     }
 }
 
-/// How long to keep checking a finished or failed turn's output before recording it.
+/// How long to keep checking a finished turn's output before recording it.
 const COMPLETION_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+/// A failure is checked against all output up to its end. This is the bound when it doesn't end.
+const FAILURE_DRAIN: std::time::Duration = std::time::Duration::from_secs(4);
+/// How long to watch output that something else still holds open after the launcher has exited.
+/// Every new event of the turn starts it again.
+const HELD_OUTPUT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+
+/// The next line without its line break. None is the end of the output. Dropping it loses nothing:
+/// what was read stays in `partial`. Once `closing` is set, only what has already arrived is read,
+/// until that time at the latest, and an unfinished line counts as the last one.
+async fn next_line(out: &mut (impl tokio::io::AsyncBufRead + Unpin), partial: &mut Vec<u8>, closing: Option<tokio::time::Instant>) -> std::io::Result<Option<Vec<u8>>> {
+    match closing {
+        None => { out.read_until(b'\n', partial).await?; }
+        // Output that never pauses ends here too.
+        Some(end) if tokio::time::Instant::now() >= end => {}
+        Some(end) => {
+            let soon = tokio::time::Instant::now() + std::time::Duration::from_millis(20);
+            if let Ok(read) = tokio::time::timeout_at(end.min(soon), out.read_until(b'\n', partial)).await { read?; }
+        }
+    }
+    if partial.is_empty() { return Ok(None); }
+    if partial.last() == Some(&b'\n') { partial.pop(); }
+    Ok(Some(std::mem::take(partial)))
+}
 
 /// None means Stop won before spawn, or arrived after a completion that is
 /// now recorded. Any other stop after spawn leaves delivery uncertain. The
 /// caller pauses any remaining unsent FIFO rows.
-async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, monitor: &mut CloudMonitor, item: Option<&Item>) -> Result<Option<CloudTurn>> {
+async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mpsc::UnboundedReceiver<Cmd>, monitor: &mut CloudMonitor, item: Option<&Item>, settling: &tokio::sync::watch::Sender<bool>) -> Result<Option<CloudTurn>> {
     let stopped = {
         let workers = ctx.st.workers.lock().await;
         let entry = workers.get(&ctx.thread_id).context("Cloud monitor stopped")?;
@@ -2092,7 +2134,12 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         }
     });
     // Split on bytes: one line that isn't text must not hide the lines after it.
-    let mut lines = BufReader::new(stdout).split(b'\n');
+    let mut stdout = BufReader::new(stdout);
+    let mut partial = vec![];
+    // Reading ends with what has arrived, and at this time at the latest.
+    let mut closing = None;
+    let mut held_until = None;
+    let close = || Some(tokio::time::Instant::now() + std::time::Duration::from_millis(500));
     let mut done = false;
     let mut completion = None;
     let mut commit_at = tokio::time::Instant::now();
@@ -2120,9 +2167,10 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         tokio::select! {
             status = child.wait(), if exit.is_none() => {
                 exit = Some((status.ok(), disconnect::When { at: now_ms(), last_progress: monitor.last_activity }));
+                held_until = Some(tokio::time::Instant::now() + HELD_OUTPUT);
             }
             _ = quiet_timer(monitor), if !monitor.warned && !done && failure.is_none() => warn_quiet(ctx, monitor).await?,
-            line = lines.next_segment() => match line {
+            line = next_line(&mut stdout, &mut partial, closing) => match line {
                 Ok(Some(l)) => {
                     any_output = true;
                     seen.reach(stream.phase(any_output), now_ms());
@@ -2167,12 +2215,10 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     if done { continue; }
                     if kind == "error" || kind == "turn.failed" {
                         let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or_default();
-                        // The first reason it gave that Council recognizes, or else that it gave one.
-                        let reason = echo.reason(message);
-                        if reason != CloudReason::None && matches!(stated, None | Some(CloudReason::Unrecognized)) {
-                            stated = Some(reason);
-                            stated_said = echo.diagnostic(message).said();
-                        }
+                        // The most telling reason it gave, or else that it gave one.
+                        let reason = Some(echo.reason(message)).filter(|r| *r != CloudReason::None);
+                        stated = disconnect::telling(stated, reason);
+                        stated_said = stated_said.or(echo.diagnostic(message).said());
                         if stream_error(message) {
                             outcome_unknown = true;
                             // The same text decides the cause only if it is not the prompt's.
@@ -2183,20 +2229,22 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             };
                             seen.note(cause, now_ms(), monitor.last_activity);
                             // A loss the launcher already stated in its diagnostic came first, and keeps its time.
-                            let stated = said.lock().ok().and_then(|said| said.stream_error(&echo, false));
-                            detached(ctx, monitor, Some(seen.finish(disconnect::End { stream_error: stated, ..Default::default() })), item)?;
+                            let early = said.lock().ok().and_then(|said| said.stream_error(&echo, false));
+                            detached(ctx, monitor, Some(seen.finish(disconnect::End { stream_error: early, reason: stated, ..Default::default() })), item)?;
                         } else if echo.rejection(message) {
                             busy = true;
-                        } else if rejected_busy(message) && message.trim().lines().count() == 1 {
-                            // It may be the prompt coming back, so it neither rejects nor fails the turn.
+                        } else if message.to_ascii_lowercase().contains("remote thread already has an active turn") {
+                            // Among other text, or maybe the prompt coming back: neither a clear
+                            // rejection nor a failure of this turn.
                             seen.note(Cause::AmbiguousStream, now_ms(), monitor.last_activity);
                             outcome_unknown = true;
                         } else if stream.matched && kind == "turn.failed" && !busy {
                             // An unknown cause is still terminal. A retryable hint
                             // never authorizes resending a possibly accepted prompt.
                             failure = Some(cloud_failure::classify(&v).unwrap_or_default());
-                            // As for a completion: a child can hold the output open for good.
-                            commit_at = tokio::time::Instant::now() + COMPLETION_GRACE;
+                            // Read on to the end of the output, but a child can hold it open for good.
+                            commit_at = tokio::time::Instant::now() + FAILURE_DRAIN;
+                            settling.send_replace(true);
                         } else if stream.matched && kind == "error" {
                             // Codex reports a server error before its turn.failed.
                             // Wait for that terminal event.
@@ -2259,6 +2307,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                             generation: ctx.generation, session, account: ctx.account_id.clone(), env: ctx.cloud_env.clone(),
                         });
                     }
+                    held_until = held_until.map(|_| tokio::time::Instant::now() + HELD_OUTPUT);
                     if stream.started {
                         disconnect::new_turn(monitor, &ctx.stream_turn);
                     }
@@ -2267,7 +2316,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                         ctx.apply(e);
                     }
                 }
-                Ok(None) => { eof = true; break; }
+                Ok(None) => { eof = closing.is_none(); break; }
                 // This cannot undo a completion that was already verified.
                 Err(_) => {
                     seen.note(Cause::ReadFailure, now_ms(), monitor.last_activity);
@@ -2276,8 +2325,10 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     break;
                 }
             },
-            _ = tokio::time::sleep_until(commit_at), if completion.is_some() || failure.is_some() => break,
-            c = rx.recv() => match c {
+            _ = tokio::time::sleep_until(commit_at), if closing.is_none() && (completion.is_some() || failure.is_some()) => closing = close(),
+            _ = tokio::time::sleep_until(held_until.unwrap_or(commit_at)), if closing.is_none()
+                && held_until.is_some() && completion.is_none() && failure.is_none() => closing = close(),
+            c = rx.recv(), if !stopping => match c {
                 Some(Cmd::Send(_) | Cmd::CloudWake | Cmd::CloudRelease) => {},
                 Some(Cmd::Stop) | None => {
                     // A launcher that ignores SIGTERM must not hold the seat.
@@ -2285,7 +2336,8 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
                     terminate(pid);
                     if completion.is_some() || failure.is_some() {
                         stopping = true;
-                        break;
+                        closing = close();
+                        continue;
                     }
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
                     ctx.flush_raw();
@@ -2317,9 +2369,11 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     seen.reach(stream.phase(any_output), now_ms());
     // The launcher may outlive its result or its stdout. Bound local cleanup.
     let mut exited = false;
+    // Output that didn't end was already given its time. Don't look away from it for longer.
+    let patience = std::time::Duration::from_millis(if eof || done { 2_000 } else { 50 });
     progress.store(monitor.last_activity.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     if exit.is_none() {
-        if let Ok(status) = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+        if let Ok(status) = tokio::time::timeout(patience, child.wait()).await {
             exit = Some((status.ok(), disconnect::When { at: now_ms(), last_progress: monitor.last_activity }));
         }
     }
@@ -2335,7 +2389,7 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
         let _ = child.start_kill();
     }
     // A partial diagnostic cannot establish that a busy retry is safe.
-    let complete = matches!(tokio::time::timeout(std::time::Duration::from_secs(2), &mut err_reader).await, Ok(Ok(Some(()))));
+    let complete = matches!(tokio::time::timeout(patience, &mut err_reader).await, Ok(Ok(Some(()))));
     if !complete { err_reader.abort(); }
     let said = said.lock().map(|mut said| std::mem::take(&mut *said)).unwrap_or_default();
     // One still held open can take back a failure with what it says so far, but not by being open.
@@ -2353,15 +2407,10 @@ async fn cloud_turn(ctx: &mut Ctx, launch: &CloudLaunch, msg: &str, rx: &mut mps
     // A loss the launcher stated is dated by when that statement arrived.
     // While it is held open, only its whole lines count.
     end.stream_error = said.stream_error(&echo, complete);
-    end.said = diagnostic.said().or(stated_said);
-    // The error event and the diagnostic can both hold a reason. A recognized one counts first.
-    let printed = if !complete { None } else if said.bytes.is_empty() { Some(CloudReason::None) }
-        else if err.is_empty() { Some(CloudReason::Unrecognized) } else { Some(echo.reason(&err)) };
-    end.reason = match (stated, printed) {
-        (Some(CloudReason::Unrecognized), Some(printed)) if printed != CloudReason::None => Some(printed),
-        (Some(stated), _) => Some(stated),
-        (None, printed) => printed,
-    };
+    let (printed, printed_said) = said.reason(&echo, complete);
+    end.said = printed_said.or(stated_said);
+    // The error event and the diagnostic can both hold a reason. The more telling one counts.
+    end.reason = disconnect::telling(stated, printed);
     if done {
         return Ok((!stopping).then_some(CloudTurn::Done));
     }

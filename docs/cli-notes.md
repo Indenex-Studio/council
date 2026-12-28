@@ -368,8 +368,10 @@ shown as an error by itself; only JSON error events count.
   `unrecognized`, `none`; absent when the diagnostic couldn't be read to its end) and, when several turns were
   lost in a row, `earlier` and the `first` loss. A follow-up that exits with code 1 seconds later is its own
   loss and never proves why the first stream ended. None of it is CLI text. Output is read to its end after the
-  launcher exits. One unreadable line doesn't hide a bound `turn.completed` after it, and a bound `turn.failed`
-  is recorded even if a child keeps the output open. A result that never arrived stays unknown.
+  launcher exits. If a child keeps it open, Council watches until 60 seconds pass without a new event of the
+  turn. One unreadable line doesn't hide a bound `turn.completed` after it. A bound `turn.failed` is recorded
+  once the output after it was checked, for at most 4 seconds if it stays open. Another task's receipt or word
+  of a lost stream there leaves the outcome uncertain. A result that never arrived stays unknown.
 
   To compare an authorized test task, match the task ID and branch in Council to the task at
   chatgpt.com/codex. Compare the last event time and last progress category with the last matching
