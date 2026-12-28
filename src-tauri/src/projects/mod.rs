@@ -2092,10 +2092,10 @@ impl Account {
 
 #[cfg(test)]
 mod tests {
+    mod worker_accounts_tests;
     mod merge_keeper_tests;
     mod publication_tests;
     mod review_routing_tests;
-    mod worker_accounts_tests;
     mod cloud_autopilot_tests;
     mod web_watch_tests;
     mod cloud_launch_tests;
