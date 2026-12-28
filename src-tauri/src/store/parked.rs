@@ -7,7 +7,7 @@ use crate::parking::evidence;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const PARK_STATUSES: &[&str] = &["parked", "next", "doing", "done", "dropped"];
 /// The user proposed it in their own words, or saved it by hand.
@@ -49,10 +49,18 @@ pub(super) fn init(c: &Connection) -> Result<()> {
                 NEW.thread_id,
                 (SELECT 'ideas:' || project_id || ':' || id FROM threads WHERE id = NEW.thread_id),
                 (SELECT 'index:' || project_id || ':' || id FROM threads WHERE id = NEW.thread_id));
+        END;
+        -- When a message got through that didn't go out in one go. Nobody can have overlooked it before.
+        CREATE TABLE IF NOT EXISTS park_delivered(
+            item_id TEXT PRIMARY KEY REFERENCES thread_items(id) ON DELETE CASCADE,
+            at INTEGER NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS park_got_through AFTER UPDATE OF status ON thread_items
+        WHEN NEW.kind = 'user' AND OLD.status IS NOT NEW.status AND NEW.status IN ('sent', 'cloud_acknowledged') BEGIN
+            INSERT OR REPLACE INTO park_delivered VALUES (NEW.id, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER));
         END;")?;
     if !knew_projects {
-        // Older messages belong where their chat is, unless it has moved since it was first linked.
-        tx.execute_batch("INSERT OR IGNORE INTO message_projects SELECT m.id, c.project_id FROM messages m JOIN chats c ON c.id = m.chat_id WHERE c.association_generation <= 1;")?;
+        place_older_messages(&tx, table("send_routes")?)?;
     }
     let has = |column: &str| tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('parked') WHERE name=?1)", [column], |r| r.get::<_, bool>(0));
     if !has("evidence")? {
@@ -76,6 +84,32 @@ pub(super) fn init(c: &Connection) -> Result<()> {
               OR by_label GLOB 'Thread [0-9]*:*' THEN 'legacy' ELSE 'mine' END
         WHERE category IS NULL", [])?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Which project older messages were written for. An Ask chat never has one. A group chat may have been
+/// linked, moved or unlinked at any time, and where it is now says nothing about what was said before.
+/// But each send is bound to the project and the link it was made under: from the first one made under
+/// the link the chat still has, everything is the current project's. What came before stays unplaced.
+fn place_older_messages(c: &Connection, routes: bool) -> Result<()> {
+    c.execute("INSERT OR IGNORE INTO message_projects SELECT m.id, NULL FROM messages m JOIN chats c ON c.id = m.chat_id WHERE c.kind = 'ask' AND c.project_id IS NULL", [])?;
+    if !routes {
+        return Ok(());
+    }
+    let groups: Vec<(String, Option<String>, i64)> = c.prepare("SELECT id, project_id, association_generation FROM chats WHERE kind = 'group'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut q = c.prepare("SELECT m.rowid, m.text, m.images, s.binding FROM messages m JOIN send_routes s ON s.id = m.id WHERE m.chat_id = ?1 AND m.speaker = 'user' ORDER BY m.rowid")?;
+    for (chat, project, generation) in groups {
+        let mut rows = q.query([&chat])?;
+        while let Some(r) = rows.next()? {
+            let (text, images): (String, Option<String>) = (r.get(1)?, r.get(2)?);
+            let images: Vec<String> = images.and_then(|i| serde_json::from_str(&i).ok()).unwrap_or_default();
+            if crate::outgoing::binding(("group", &chat, &project, generation, text, images))? == r.get::<_, Vec<u8>>(3)? {
+                c.execute("INSERT OR IGNORE INTO message_projects SELECT id, ?2 FROM messages WHERE chat_id = ?1 AND rowid >= ?3", params![chat, project, r.get::<_, i64>(0)?])?;
+                break;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -330,6 +364,14 @@ impl Store {
         Ok(v)
     }
 
+    /// When the user's messages in a thread got through, where that wasn't in one go.
+    pub fn deliveries(&self, thread: &str) -> Result<HashMap<String, i64>> {
+        let c = self.conn();
+        let mut q = c.prepare("SELECT d.item_id, d.at FROM park_delivered d JOIN thread_items i ON i.id = d.item_id WHERE i.thread_id = ?1")?;
+        let v = q.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
     /// What assistants wrote anywhere in the project up to `at`, where it holds `word`, and whether that was
     /// in the project chat, at either seat, or in this `chat`.
     pub fn assistants_said(&self, project: &str, chat: &str, word: &str, at: i64) -> Result<Vec<(String, bool)>> {
@@ -519,7 +561,7 @@ impl Store {
             Some((id, status)) => {
                 tx.execute("UPDATE parked SET category = 'mine' WHERE id = ?1", [&id])?;
                 if status == "dropped" {
-                    tx.execute("UPDATE parked SET status = 'parked', updated_at = ?2 WHERE id = ?1", params![id, now])?;
+                    tx.execute("UPDATE parked SET status = 'parked', updated_at = max(?2, created_at + 1) WHERE id = ?1", params![id, now])?;
                 }
                 (id, status == "dropped")
             }
@@ -564,6 +606,22 @@ impl Store {
             c.execute("UPDATE parked SET title = ?2, detail = ?3, status = ?4, dedupe = ?5, updated_at = ?6 WHERE id = ?1", params![id, title, detail.trim(), status, key, now_ms()])?;
         }
         self.parked_one(id)
+    }
+
+    /// Give a new card the title a model found for it. Not when the user has changed its words since:
+    /// theirs stay. Where they moved it meanwhile stays too.
+    pub fn title_parked(&self, was: &Parked, title: &str, detail: &str) -> Result<bool> {
+        let title: String = title.trim().chars().take(200).collect();
+        if title.is_empty() {
+            return Ok(false);
+        }
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let key = free_key(&tx, &was.project_id, &title, &was.id)?;
+        let n = tx.execute("UPDATE parked SET title = ?2, detail = ?3, dedupe = ?4, updated_at = max(?5, created_at + 1) WHERE id = ?1 AND title = ?6 AND detail = ?7",
+            params![was.id, title, detail.trim(), key, now_ms(), was.title, was.detail])?;
+        tx.commit()?;
+        Ok(n == 1)
     }
 
     /// Delete a card, and remember it so that no scan brings it back.

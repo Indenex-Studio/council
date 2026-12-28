@@ -25,7 +25,10 @@ workers, Council's prompts and group chat summaries are stored the same way. So 
 message that a message box sends (`human_sends`: the send's id and the project it was sent in). Buttons that
 send a ready-made text send no id, and aren't recorded. A group chat can move to another project, so Council
 also keeps which project each of its messages was written for (`message_projects`). A message only counts for
-that project, whoever wrote it, and the model that looks for cards sees only that project's messages.
+that project, whoever wrote it, and the model that looks for cards sees only that project's messages. It isn't told
+the title of a group chat, or of any chat that was ever linked, because the title may be from another project. The
+index shows a chat's title only next to entries of the project the chat is in now. When a chat moves while it is being
+read, the answer is thrown away and nothing counts as read.
 
 Before Council adds a card by itself, `Store::add_proposed` checks in one transaction that:
 
@@ -55,7 +58,7 @@ A message to both seats is stored in each seat's thread, under the one id of the
 
 | Path | Result |
 |---|---|
-| The user saves a card or a message | `mine`. The conversation must be in the project and hold the message. If that very card is already there, it becomes `mine` and keeps its status, text and link, or comes back if it was dropped. A message's card is still that card after a new title, given by the user or automatically. A card typed on the board only repeats another typed one. No other card with the same title stops the save |
+| The user saves a card or a message | `mine`. The conversation must be in the project and hold the message. If that very card is already there, it becomes `mine` and keeps its status, text and link, or comes back if it was dropped, with the title and detail it had. A model only titles a new card, and never over words the user has changed meanwhile. A message's card is still that card after a new title, given by the user or automatically. A card typed on the board only repeats another typed one. No other card with the same title stops the save |
 | `park_idea` (coordinator, reviewer, worker) | `mine`, only with the user's exact words from the caller's own conversation. Otherwise it is refused, with the reason |
 | Scan after a turn, or "Look for side ideas" | `mine`, from new messages the user typed. Without any, no model is asked |
 | The same scan, for overlooked requests | `missed`, see below |
@@ -68,7 +71,7 @@ A scan for one project reads only what was said for it, and its prompt names onl
 categories and cards. The plain conversation id is still kept too: it says that the index has read it at all.
 
 A scan stops before a reply that is still being written and before a message that is still being sent, so that
-its place doesn't pass them. When a failed message is sent again, the place goes back to it, also when that
+its place doesn't pass them. Messages of the same millisecond are always read together. When a failed message is sent again, the place goes back to it, also when that
 happens during a scan. In a long stretch
 every message of the user's is read for ideas: answers are cut shorter, and what still doesn't fit waits for
 the next scan.
@@ -78,8 +81,9 @@ the next scan.
 Only the project chat and group chats are read. What a worker still means to do is its own work. A request or
 promise is considered when:
 
-- it is between 24 hours and 14 days old
-- the user has said something else since, and got an answer to that
+- it is between 24 hours and 14 days old. For a message that failed first, that is since it got through
+  (`park_delivered`)
+- the user has written something else after it got through, and got an answer to that
 - nothing about it came up again since, from either side: no answer, reminder, withdrawal, "I'll do it myself" or "put it on hold"
 - the conversation is quiet: nothing running, queued, half sent, waiting for approval, failed or held by a usage limit, at either seat
 - the whole conversation since then fits in what the model reads
@@ -114,8 +118,9 @@ Worker or "Thread N: …" become `legacy`, as do cards without a label. A catego
 ## Limits
 
 - Messages from before this version have no recorded send, so they never lead to an automatic card. They are
-  still read as context, and the user can save any of them. Those in a group chat that had already moved between
-  projects are left out, because it isn't known which project they were written for.
+  still read as context, and the user can save any of them. In a group chat, only those from the
+  first send that is provably from the current link on count for its project (`send_routes` binds each send to its
+  project). Older ones are left out of scans and the index, because it isn't known which project they were written for.
 - A title in quite other words than the message is refused, and so is a quote of a single word.
 - The checks on what a sentence means are English word lists. A sentence they can't place makes no card. The user
   can always save it by hand.

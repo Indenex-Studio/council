@@ -314,22 +314,21 @@ pub fn auto_title_entry(st: std::sync::Arc<AppState>, id: String) {
     });
 }
 
-/// Same for a parking-lot card made from a message: a title and a one-sentence detail.
+/// Same for a parking-lot card made from a message: a title and a one-sentence detail. Only for a new
+/// card. One that came back after it was dropped keeps the words it had, which may be the user's.
 pub fn auto_title_parked(st: std::sync::Arc<AppState>, id: String) {
     tauri::async_runtime::spawn(async move {
         let Ok(p) = st.store.parked_one(&id) else { return };
-        let provisional = p.title.clone();
+        if p.updated_at != p.created_at {
+            return;
+        }
         let text: String = p.detail.chars().take(6000).collect();
         let prompt = format!("This message was put on a solo game developer's parking lot (side ideas to come back to). Name the idea in it. {TITLE_RULES} Detail: one or two sentences of context, what and why.\n\nReturn only JSON: {{\"title\": \"...\", \"detail\": \"...\"}}\n\nMessage:\n{text}");
         match quick(&st, Some(&p.project_id), &prompt).await.map(|t| parse_titled(&t)) {
             Ok(Some(t)) => {
-                let Ok(cur) = st.store.parked_one(&id) else { return };
-                if cur.title != provisional {
-                    return;
-                }
-                let detail = if t.detail.trim().is_empty() { cur.detail.clone() } else { t.detail };
-                if st.store.update_parked(&id, t.title.trim(), &detail, &cur.status).is_ok() {
-                    crate::parking::changed(&st, &cur.project_id);
+                let detail = if t.detail.trim().is_empty() { p.detail.clone() } else { t.detail };
+                if st.store.title_parked(&p, &t.title, &detail).unwrap_or(false) {
+                    crate::parking::changed(&st, &p.project_id);
                 }
             }
             Ok(None) => {}

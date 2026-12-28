@@ -131,7 +131,7 @@ pub(super) async fn prepare(st: &AppState, project: &str, kind: &str, source: &s
     let candidates: Vec<usize> = (0..if quiet { lines.len() } else { 0 }).filter(|&i| {
         let l = &lines[i];
         let theirs = !l.second && (l.human || (heard || lines[..i].iter().any(|b| b.human)) && evidence::promises(&evidence::own_words(&l.text)));
-        theirs && (now - MAX_AGE_MS..=now - GRACE_MS).contains(&l.at) && !used.iter().any(|k| k.is_from(&l.id, l.send.as_deref()))
+        theirs && (now - MAX_AGE_MS..=now - GRACE_MS).contains(&l.delivered) && !used.iter().any(|k| k.is_from(&l.id, l.send.as_deref()))
             && lines[i + 1..].iter().enumerate().any(|(j, _)| moved_on(&lines, i, i + 1 + j))
     }).collect();
     // Whatever was finished since the last look, whenever it was begun or its card was made.
@@ -147,9 +147,10 @@ pub(super) async fn prepare(st: &AppState, project: &str, kind: &str, source: &s
     Ok(Some(Review { candidates, cards, older, seen, other: other_work(st, project, since)?, lines }))
 }
 
-/// The user said `later` after `source`, and got an answer to it.
+/// The user said `later` after `source` had got through, and got an answer to it. Two messages on their
+/// way at once are no moving on, and neither is what was said while the first one was stuck.
 fn moved_on(lines: &[Line], source: usize, later: usize) -> bool {
-    later > source && lines.get(later).is_some_and(|l| l.human) && lines[later + 1..].iter().any(|l| !l.user)
+    later > source && lines.get(later).is_some_and(|l| l.human && l.at > lines[source].delivered && lines[later + 1..].iter().any(|a| !a.user && a.at >= l.delivered))
 }
 
 pub(super) fn prompt(r: &Review) -> String {

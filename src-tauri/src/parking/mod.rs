@@ -62,6 +62,8 @@ struct Line {
     send: Option<String>,
     text: String,
     at: i64,
+    /// When it got through. Later than `at` for a message that failed first or took its time.
+    delivered: i64,
 }
 
 fn new_lines(st: &AppState, project: Option<&str>, kind: &str, source_id: &str, since: i64) -> Result<Vec<Line>> {
@@ -73,6 +75,7 @@ fn new_lines(st: &AppState, project: Option<&str>, kind: &str, source_id: &str, 
         _ if kind == "chat" => Some(st.store.messages_of(project, source_id)?),
         _ => None,
     };
+    let delivered = if kind == "thread" { st.store.deliveries(source_id)? } else { Default::default() };
     Ok(match kind {
         "thread" => st
             .store
@@ -81,14 +84,14 @@ fn new_lines(st: &AppState, project: Option<&str>, kind: &str, source_id: &str, 
             // A message that is still being sent, or failed, hasn't been said. It must not count as read:
             // it keeps its time, and may be sent again while a scan is reading.
             .filter(|i| i.kind == "assistant" || (i.kind == "user" && !matches!(i.status.as_deref(), Some("sending" | "failed"))))
-            .map(|i| Line { human: human.contains(&i.id), second: false, ours: true, generated: false, send: i.ref_, id: i.id, who: if i.label.is_empty() { i.kind.clone() } else { i.label }, user: i.kind == "user", text: i.text, at: i.created_at })
+            .map(|i| Line { delivered: delivered.get(&i.id).map_or(i.created_at, |&at| at.max(i.created_at)), human: human.contains(&i.id), second: false, ours: true, generated: false, send: i.ref_, id: i.id, who: if i.label.is_empty() { i.kind.clone() } else { i.label }, user: i.kind == "user", text: i.text, at: i.created_at })
             .collect(),
         _ => st
             .store
             .messages(source_id)?
             .into_iter()
             .filter(|m| m.created_at > since && m.status == "done" && (m.speaker == "user" || m.seat_id.is_some()))
-            .map(|m| Line { human: human.contains(&m.id), second: false, ours: ours.as_ref().is_none_or(|v| v.contains(&m.id)), generated: m.speaker == "summary", send: None, id: m.id, user: m.speaker == "user", who: m.label, text: m.text, at: m.created_at })
+            .map(|m| Line { delivered: m.created_at, human: human.contains(&m.id), second: false, ours: ours.as_ref().is_none_or(|v| v.contains(&m.id)), generated: m.speaker == "summary", send: None, id: m.id, user: m.speaker == "user", who: m.label, text: m.text, at: m.created_at })
             .collect(),
     })
 }
@@ -231,13 +234,14 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
     if park {
         let size = |lines: &[Line], most: usize| lines.iter().map(|l| l.text.chars().take(if l.human { USER_CHARS } else { most }).map(char::len_utf8).sum::<usize>() + l.who.len() + 50).sum::<usize>();
         most = [4000, 1000, 300, 60].into_iter().find(|&n| size(&lines, n) <= MAX_CHARS).unwrap_or(60);
-        while size(&lines, most) > MAX_CHARS && lines.len() > 1 {
-            if let Some(l) = lines.pop() {
-                // One of the same millisecond as the last that is read would never come up again.
-                if !lines.last().is_some_and(|p| p.at == l.at) {
-                    read.remove(&l.id);
-                }
+        while size(&lines, most) > MAX_CHARS {
+            // Messages of the same millisecond stay together, however long: the place kept is a time, and
+            // the next scan would begin after all of them.
+            let end = lines.iter().map(|l| l.at).max().unwrap_or(0);
+            if lines.iter().all(|l| l.at == end) {
+                break;
             }
+            lines.retain(|l| l.at < end || !read.remove(&l.id));
         }
         last_at = lines.iter().map(|l| l.at).max().unwrap_or(last_at);
     }
@@ -254,9 +258,13 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
     }
     let where_ = match kind {
         "thread" => st.store.thread(source_id).map(|t| if t.kind == "coordinator" { "the project chat with the coordinator".to_string() } else { format!("worker thread {} \"{}\"", t.number, t.title) }).unwrap_or_default(),
-        // The title may be about what was said for another project.
-        _ if project_id.is_some() && new_lines(st, project_id, kind, source_id, -1)?.iter().any(|l| !l.ours) => "a group chat".into(),
-        _ => st.store.chat(source_id).map(|c| format!("the chat \"{}\"", c.title)).unwrap_or_else(|_| "a chat".into()),
+        // A title may be from when the chat was in another project, or in none. Only a chat that was never
+        // linked or moved has one that is certain to be from here.
+        _ => match st.store.chat(source_id)? {
+            c if project_id.is_none() && c.project_id.is_none() && c.association_generation == 0 && new_lines(st, None, kind, source_id, -1)?.iter().all(|l| l.ours) => format!("the chat \"{}\"", c.title),
+            c if c.kind == "group" => "a group chat".into(),
+            _ => "a chat".into(),
+        },
     };
     let in_project = project.as_ref().map(|p| format!(" in the project \"{}\"", p.name)).unwrap_or_default();
 
@@ -294,6 +302,14 @@ async fn read(st: &Arc<AppState>, project_id: Option<&str>, kind: &str, source_i
         asks.join("\n- ")
     );
     let (text, _) = crate::knowledge::quick_any(st, Some(&account_id), &prompt, Duration::from_secs(240)).await?;
+    // It moved while the model was reading. Nothing is kept, so it is all read again if it comes back.
+    let here = match project_id {
+        Some(p) => belongs(st, p, kind, source_id),
+        None => kind == "thread" || st.store.chat(source_id)?.project_id.is_none(),
+    };
+    if !here {
+        return Ok((0, 0));
+    }
     let found: Found = parse(&text).context("the model's answer wasn't the expected JSON")?;
     if retitle {
         if let Some(t) = found.chat_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {

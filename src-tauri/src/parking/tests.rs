@@ -915,7 +915,11 @@ fn older_group_messages_belong_where_their_chat_always_was() {
         let chat = |to: &[&String]| {
             let g = s.create_chat("group", "Talk").unwrap().id;
             for t in to { s.set_chat_project(&g, t).unwrap(); }
+            // From before sends were bound to a project, and after.
             s.add_message(NewMessage { chat_id: &g, seat_id: None, speaker: "user", label: "You", text: "Hello", status: "done", exchange: 0 }).unwrap();
+            if to.len() == 1 {
+                s.post_group_once(&crate::outgoing::Attempt::begin(None).unwrap(), &s.chat(&g).unwrap(), "You", "Hello again", &["an image".to_string()]).unwrap();
+            }
             g
         };
         let (stayed, moved) = (chat(&[&p]), chat(&[&q, &p]));
@@ -1044,4 +1048,202 @@ async fn words_shared_with_a_card_leave_it_open_in_a_scan() {
         f.turn("thread", &f.c).await;
         assert_eq!(f.cards()[0].status, want, "{text}");
     }
+}
+
+impl Fx {
+    /// A database from before Council kept which project a message was written for.
+    fn forget_projects(&self) {
+        let c = self.st.store.conn();
+        c.execute_batch("DROP TRIGGER message_project; DROP TABLE message_projects;").unwrap();
+        crate::store::init_parked(&c).unwrap();
+    }
+    fn unlink(&self, chat: &str) {
+        self.st.store.conn().execute("UPDATE chats SET project_id = NULL WHERE id = ?1", [chat]).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn older_messages_from_before_a_chat_was_linked_stay_out_of_the_project() {
+    let f = fx();
+    let s = &f.st.store;
+    // Written while the chat had no project. Linking it once is all that ever happened to it.
+    let g = s.create_chat("group", "Talk").unwrap().id;
+    let post = |project: Option<&str>, text: &str| {
+        let send = uuid::Uuid::new_v4().to_string();
+        if let Some(p) = project { s.record_human_send(&send, p).unwrap(); }
+        s.post_group_once(&crate::outgoing::Attempt::begin(Some(&send)).unwrap(), &s.chat(&g).unwrap(), "You", text, &[]).unwrap();
+    };
+    post(None, &format!("My tax letter. {LONG}"));
+    f.seat(&g, "seat", "The tax letter is ready.", 0);
+    s.set_chat_project(&g, &f.p).unwrap();
+    post(Some(&f.p), &format!("Some day I want a map editor. {LONG}"));
+    f.seat(&g, "seat", "The harbor is ready.", 0);
+    f.forget_projects();
+    assert_eq!(s.messages_of(Some(&f.p), &g).unwrap().len(), 2, "what was certainly written for it, and what followed");
+    scan(&f.st, Some(&f.p), "chat", &g, For::Index).await.unwrap();
+    assert!(f.prompt().contains("map editor") && f.prompt().contains("harbor") && !f.prompt().contains("tax"), "{}", f.prompt());
+}
+
+#[tokio::test]
+async fn a_moved_chats_title_goes_to_no_other_model_call() {
+    let f = fx();
+    let s = &f.st.store;
+    let (other, _) = project(&f.st, "Other");
+    let say = |g: &str| s.add_message(NewMessage { chat_id: g, seat_id: None, speaker: "user", label: "You", text: &format!("Something else. {LONG}"), status: "done", exchange: 0 }).unwrap();
+    // Named while it was Hearthwood's, and nothing had been said yet. Then taken out, or moved.
+    for to in [None, Some(&other)] {
+        let g = group(&f, &f.p);
+        s.rename_chat(&g, "Hearthwood secrets").unwrap();
+        match to { Some(p) => s.set_chat_project(&g, p).unwrap(), None => f.unlink(&g) }
+        say(&g);
+        scan(&f.st, to.map(|p| p.as_str()), "chat", &g, For::Index).await.unwrap();
+        assert!(f.prompt().contains("Something else") && !f.prompt().contains("Hearthwood secrets"), "{to:?}");
+    }
+    // An Ask chat never had a project. Its title helps.
+    let ask = s.create_chat("ask", "Loot tables").unwrap().id;
+    say(&ask);
+    scan(&f.st, None, "chat", &ask, For::Index).await.unwrap();
+    assert!(f.prompt().contains("Loot tables"));
+}
+
+#[tokio::test]
+async fn bringing_a_dropped_card_back_keeps_the_users_words() {
+    let f = fx();
+    let s = &f.st.store;
+    let item = f.says("A replay system would suit the races.", 1);
+    let save = || s.add_parked(NewParked { project_id: &f.p, title: "A replay system would", detail: "A replay system would suit the races.", source_kind: Some("thread"), source_id: Some(&f.c), source_item: Some(&item), by_label: "Sam" }).unwrap();
+    f.answer("ideas", json!({"title": "Model title", "detail": "Model detail"}));
+    let settled = |id: String, calls: usize| { let f = &f; async move {
+        for _ in 0..40 { if f.calls() > calls { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let c = f.st.store.parked_one(&id).unwrap();
+        (c.title, c.detail, c.status)
+    } };
+    let words = |t: &str, d: &str, s: &str| (t.to_string(), d.to_string(), s.to_string());
+
+    let card = save().unwrap();
+    crate::knowledge::auto_title_parked(f.st.clone(), card.id.clone());
+    assert_eq!(settled(card.id.clone(), 0).await, words("Model title", "Model detail", "parked"), "a new card gets a title");
+    for title in ["My own title", "A replay system would"] {
+        s.update_parked(&card.id, title, "My own detail", "dropped").unwrap();
+        let back = save().unwrap();
+        assert_eq!(back.id, card.id);
+        let calls = f.calls();
+        crate::knowledge::auto_title_parked(f.st.clone(), back.id.clone());
+        assert_eq!(settled(back.id, calls).await, words(title, "My own detail", "parked"));
+    }
+}
+
+#[tokio::test]
+async fn a_card_edited_while_it_is_being_titled_keeps_the_edit() {
+    for (title, detail) in [("Races", "Mine"), ("Mine", "The races need replays."), ("Races", "The races need replays.")] {
+        let f = fx();
+        let s = &f.st.store;
+        let card = s.add_parked(NewParked { project_id: &f.p, title: "Races", detail: "The races need replays.", by_label: "Sam", ..Default::default() }).unwrap().unwrap();
+        f.answer("ideas", json!({"title": "Model title", "detail": "Model detail"}));
+        let hold = f.tmp.path().join("hold");
+        std::fs::write(&hold, "").unwrap();
+        crate::knowledge::auto_title_parked(f.st.clone(), card.id.clone());
+        for _ in 0..400 { if f.calls() == 1 { break } tokio::time::sleep(Duration::from_millis(25)).await; }
+        let edited = (title, detail) != ("Races", "The races need replays.");
+        s.update_parked(&card.id, title, detail, "next").unwrap();
+        std::fs::remove_file(&hold).unwrap();
+        for _ in 0..40 { if s.parked_one(&card.id).unwrap().title == "Model title" { break } tokio::time::sleep(Duration::from_millis(25)).await; }
+        let c = s.parked_one(&card.id).unwrap();
+        let want = if edited { (title, detail) } else { ("Model title", "Model detail") };
+        assert_eq!((c.title.as_str(), c.detail.as_str(), c.status.as_str()), (want.0, want.1, "next"));
+    }
+}
+
+#[tokio::test]
+async fn the_grace_starts_when_the_message_got_through() {
+    let f = fx();
+    let id = uuid::Uuid::new_v4().to_string();
+    f.st.store.record_human_send(&id, &f.p).unwrap();
+    let text = "Please check why the savegame loses the quest log.";
+    send(&f, &f.c, &id, text, false).await;
+    let item = f.st.store.items(&f.c, None).unwrap()[0].id.clone();
+    f.age(&item, 60);
+    f.user("How are the lamps?", 50);
+    f.says(LONG, 49);
+    send(&f, &f.c, &id, text, true).await;
+    f.answer("review", overlooked(1, 2, "Quest log lost in savegame", ASK));
+    assert_eq!(f.look().await, 0, "it got through just now");
+    // A day and a half later. What was said before it got through is no moving on from it.
+    let delivered = |hours: i64| { f.st.store.conn().execute("UPDATE park_delivered SET at = ?1 WHERE item_id = ?2", params![now_ms() - hours * HOUR, item]).unwrap(); };
+    delivered(36);
+    f.st.store.conn().execute("DELETE FROM park_scans", []).unwrap();
+    assert_eq!(f.look().await, 0, "nothing was said since");
+    f.user("Make the shadows softer.", 30);
+    f.says(LONG, 29);
+    f.answer("review", overlooked(1, 4, "Quest log lost in savegame", ASK));
+    delivered(20);
+    assert_eq!(f.look().await, 0, "still within the grace");
+    delivered(36);
+    f.answer("review", overlooked(1, 2, "Quest log lost in savegame", ASK));
+    assert_eq!(f.look().await, 0, "that was said before it got through");
+    f.answer("review", overlooked(1, 4, "Quest log lost in savegame", ASK));
+    assert_eq!(f.look().await, 1);
+}
+
+#[tokio::test]
+async fn messages_sent_in_the_same_moment_are_all_read() {
+    let f = fx();
+    let at = now_ms() - 5 * HOUR;
+    let big = LONG.repeat(35);
+    // More than fits, and the cut would fall between two of the same millisecond.
+    for n in 0..3 { let id = f.user(&format!("Part {n}. {big}"), 6); f.st.store.conn().execute("UPDATE thread_items SET created_at = ?1 WHERE id = ?2", params![at - 10 + n, id]).unwrap(); }
+    for text in [format!("Part 4. {big}"), format!("Some day I want a map editor. {big}"), format!("Later we should add a replay system. {big}")] {
+        let id = f.user(&text, 5);
+        f.st.store.conn().execute("UPDATE thread_items SET created_at = ?1 WHERE id = ?2", params![at, id]).unwrap();
+    }
+    let mut seen = String::new();
+    for _ in 0..3 { f.look().await; seen += &f.prompt(); }
+    for t in ["Part 0", "Part 2", "Part 4", "map editor", "replay system"] { assert!(seen.contains(t), "{t}"); }
+}
+
+#[tokio::test]
+async fn sends_that_overlap_are_each_read_once_they_got_through() {
+    let f = fx();
+    let sink: crate::chats::Sink = Arc::new(|_, _| {});
+    let (slow, quick) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+    for id in [&slow, &quick] { f.st.store.record_human_send(id, &f.p).unwrap(); }
+    let (go, gate) = tokio::sync::oneshot::channel::<()>();
+    let first = crate::outgoing::Attempt::begin(Some(&slow)).unwrap();
+    let a = async {
+        first.deliver(&f.st.store, &sink, &f.c, "You", &format!("Some day I want a map editor. {LONG}"), None, async { gate.await.unwrap(); Ok(()) }).await.unwrap();
+    };
+    let b = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        send(&f, &f.c, &quick, &format!("Later we should add a replay system. {LONG}"), true).await;
+        f.look().await;
+        let early = f.prompt();
+        go.send(()).unwrap();
+        early
+    };
+    let (_, early) = tokio::join!(a, b);
+    assert!(!early.contains("map editor"));
+    f.look().await;
+    assert!(f.prompt().contains("map editor") && f.prompt().contains("replay system"));
+}
+
+#[tokio::test]
+async fn a_chat_that_moves_while_it_is_read_is_read_again_when_it_is_back() {
+    let f = fx();
+    let s = &f.st.store;
+    let (other, _) = project(&f.st, "Other");
+    let g = group(&f, &f.p);
+    f.post(&f.p, &g, &format!("Some day I want a map editor. {LONG}"), 1);
+    f.answer("ideas", json!({"topics": [{"title": "Map editor", "quote": "map editor"}], "ideas": [{"source": 1, "title": "Map editor", "quote": "I want a map editor"}]}));
+    let hold = f.tmp.path().join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let (st, p, c) = (f.st.clone(), f.p.clone(), g.clone());
+    let running = tokio::spawn(async move { scan(&st, Some(&p), "chat", &c, For::Turn).await.unwrap() });
+    for _ in 0..2400 { if f.calls() == 1 { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+    s.set_chat_project(&g, &other).unwrap();
+    std::fs::remove_file(&hold).unwrap();
+    assert_eq!(running.await.unwrap(), (0, 0));
+    assert!(f.cards().is_empty() && s.parked(&other).unwrap().is_empty());
+    s.set_chat_project(&g, &f.p).unwrap();
+    assert_eq!(scan(&f.st, Some(&f.p), "chat", &g, For::Turn).await.unwrap(), (1, 1));
 }

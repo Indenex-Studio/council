@@ -288,3 +288,9 @@ mod settings_real_copy {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "loading never rewrites the file");
     }
 }
+
+/// Run the parking lot's part of opening a file again.
+#[cfg(test)]
+pub(crate) fn init_parked(c: &rusqlite::Connection) -> anyhow::Result<()> {
+    parked::init(c)
+}

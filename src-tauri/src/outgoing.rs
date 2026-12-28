@@ -20,6 +20,11 @@ impl std::fmt::Display for UnconfirmedCloudSend {
     }
 }
 
+/// What a send is bound to: its conversation, content and recipients.
+pub(crate) fn binding(payload: impl Serialize) -> Result<Vec<u8>> {
+    Ok(Sha256::digest(serde_json::to_vec(&payload)?).to_vec())
+}
+
 pub struct Attempt {
     pub id: String,
 }
@@ -35,8 +40,8 @@ impl Attempt {
     // Bind once, including the ordered attachment IDs and actual recipients.
     // A stale client must not turn a replay into a different delivery.
     pub fn bind(&self, c: &rusqlite::Connection, payload: impl Serialize) -> Result<bool> {
-        let hash = Sha256::digest(serde_json::to_vec(&payload)?);
-        let args = rusqlite::params![self.id, &hash[..]];
+        let hash = binding(payload)?;
+        let args = rusqlite::params![self.id, hash];
         if c.execute("INSERT INTO send_routes VALUES (?1, ?2) ON CONFLICT DO NOTHING", args)? == 1 {
             return Ok(true);
         }

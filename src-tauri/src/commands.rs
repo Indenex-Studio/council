@@ -1601,23 +1601,29 @@ pub struct IndexView {
     unindexed: usize,
 }
 
+/// What a chat is called next to an index entry of `project`. Once it is somewhere else, its title is
+/// about what is said there.
+fn chat_label(c: &crate::store::Chat, project: Option<&str>) -> String {
+    if c.project_id.as_deref() == project { c.title.clone() } else { "A chat that has moved".into() }
+}
+
 #[tauri::command]
 pub fn index_list(st: State<'_, Shared>, filter: crate::store::TopicFilter) -> R<IndexView> {
     let topics = st.store.topics(&filter).map_err(err)?;
     let projects: std::collections::HashMap<String, String> = st.store.projects().map_err(err)?.into_iter().map(|p| (p.id, p.name)).collect();
-    let mut labels: std::collections::HashMap<String, (String, String)> = Default::default();
+    let mut labels: std::collections::HashMap<(String, Option<String>), (String, String)> = Default::default();
     let items = topics
         .into_iter()
         .map(|t| {
             let label = labels
-                .entry(t.source_id.clone())
+                .entry((t.source_id.clone(), t.project_id.clone()))
                 .or_insert_with(|| match t.source_kind.as_str() {
                     "thread" => st
                         .store
                         .thread(&t.source_id)
                         .map(|th| if th.kind == "coordinator" { ("Project chat".to_string(), "project_chat".to_string()) } else { (format!("Thread {}: {}", th.number, th.title), "thread".to_string()) })
                         .unwrap_or_else(|_| ("Removed thread".into(), "none".into())),
-                    _ => st.store.chat(&t.source_id).map(|c| (c.title, if c.kind == "group" && c.project_id.is_some() { "group".to_string() } else { "ask".to_string() })).unwrap_or_else(|_| ("Deleted chat".into(), "none".into())),
+                    _ => st.store.chat(&t.source_id).map(|c| (chat_label(&c, t.project_id.as_deref()), if c.kind == "group" && c.project_id.is_some() { "group".to_string() } else { "ask".to_string() })).unwrap_or_else(|_| ("Deleted chat".into(), "none".into())),
                 })
                 .clone();
             let project_name = t.project_id.as_ref().and_then(|p| projects.get(p).cloned());
@@ -1876,4 +1882,21 @@ pub fn orchestration_preview(st: State<'_, Shared>, input: serde_json::Value) ->
 #[tauri::command]
 pub fn orchestration_migration_preview(window: tauri::WebviewWindow, st: State<'_, Shared>, project_id: String) -> R<serde_json::Value> {
     crate::orchestration::ipc::migration_preview_state(&st, window.label(), &project_id).map_err(err)
+}
+
+#[cfg(test)]
+mod chat_label_tests {
+    #[test]
+    fn an_index_entry_doesnt_show_a_title_from_another_project() {
+        let s = crate::store::Store::in_memory().unwrap();
+        let g = s.create_chat("group", "Tax letter").unwrap().id;
+        assert_eq!(super::chat_label(&s.chat(&g).unwrap(), None), "Tax letter");
+        let a = s.create_project(&crate::store::ProjectInput { name: "A".into(), short: "a".into(), ..Default::default() }).unwrap().id;
+        s.set_chat_project(&g, &a).unwrap();
+        let c = s.chat(&g).unwrap();
+        assert_eq!(super::chat_label(&c, Some(&a)), "Tax letter");
+        for other in [None, Some("B")] {
+            assert!(!super::chat_label(&c, other).contains("Tax"));
+        }
+    }
 }
