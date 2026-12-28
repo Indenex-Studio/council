@@ -8,8 +8,8 @@ computer was read or changed, and no real container, journal or desktop was used
 
 | Question | Answer | Confidence |
 |---|---|---|
-| Why did `podman start` fail with 125? | Podman worked in an **unmounted** container folder. Its own code trusts an old "already mounted" record when a container is `Stopped` but not cleaned up. | High that the folder was unmounted or lost its mount. Medium that the old record is why. What caused that state is unknown. |
-| Is the container damaged? | Unlikely. The code repairs a missing `/etc/passwd` and a missing `/etc`, and the next start worked. | High |
+| Why did `podman start` fail with 125? | Not established. Podman couldn't open or create `passwd` in the container's `merged` folder. A plausible reason is an old "already mounted" record that Podman trusts for a container that is `Stopped` but not cleaned up. The same error also comes from an overlay that **is** mounted but lacks a part. | Medium for the old record. That Podman trusts such a record is proven, not that there was one. |
+| Is the container damaged? | Lasting damage is unlikely, because the next start worked. A passing fault in its storage isn't excluded. | Medium |
 | Why did the later start hang? | Distrobox waits, without a limit, for one log line. If that line never reaches it, it waits for as long as the container runs. | High (reproduced) |
 | Why didn't the line arrive? | journald's rate limit fits: all of a user's services **share** one allowance per group of levels, so a program busy at the same levels can use it up. | Medium. The mechanism is proven, not that it dropped this line. |
 | Is Council's own logging to blame? | No sign of it. It repeats some lines, but orders of magnitude below the limit. | High for the lines Council writes itself |
@@ -22,8 +22,8 @@ wait for a running container. Nothing needs to be stopped, reset, removed or rec
 
 ## What was compared
 
-The installed Podman, systemd and Distrobox versions aren't known here, so two versions of each were read where
-possible. The findings below are the same in both.
+The installed Podman, systemd and Distrobox versions aren't known here, so two or more versions of each were read where
+possible. The findings below are the same in all of them, unless it says otherwise.
 
 | Program | Source read | Where from |
 |---|---|---|
@@ -32,9 +32,19 @@ possible. The findings below are the same in both.
 | systemd | 257.13, 263 | Debian source |
 | conmon | 2.1.13 | Debian source |
 | Distrobox | 1.8.1.2, 1.8.2.5 | Debian source |
+| Distrobox | 1.8.2.6 | Fedora's source archive, checksum matches Fedora's package |
 
-The reported `distrobox-enter` lines 701–764 match 1.8.2.5 (the start block is at 701–764). The reported
-`distrobox-init` line 2706 is line 2694 there, so the installed copy is a nearby version, not this exact one.
+**The installed Distrobox very likely has the upstream fix for this kind of hang.** The reported lines match 1.8.2.6 exactly:
+
+| | 1.8.2.5 | 1.8.2.6 | Reported |
+|---|---|---|---|
+| `distrobox-enter`, start block | 701–764 | 701–764 (the file is identical) | 701–764 |
+| `distrobox-init`, `container_setup_done` | 2694 | **2706** | 2706 |
+
+The 12 lines between them are that fix, [#2226](https://github.com/89luca89/distrobox/pull/2226) (merged on 14 October 2026 for the
+1.8 branch, first in 1.8.2.6; [#2219](https://github.com/89luca89/distrobox/pull/2219) is the same for version 2). They turn off the shell's
+trace while the NVIDIA files are set up. An older version with the same patch would have the same lines. Line numbers don't
+prove what ran at the time, if the system was updated in between. What the fix changes is [below](#the-upstream-fix).
 
 ## 1. The failed start
 
@@ -42,15 +52,26 @@ Reported: exit 125, creating a temporary passwd file, `merged/etc/passwd` ENOENT
 
 ### What the error says
 
-- Podman opens that file with `O_CREATE` (`libpod/container_internal_common.go:2876`). A missing `passwd` would be
-  created. ENOENT therefore means that the folder **`merged/etc`** wasn't there.
-- Podman only gets this far when it finds no entry for the user. It treats a missing file as "no entry"
-  (`pkg/lookup/lookup.go:127`). Distrobox had already added the user in an earlier start, so finding no
-  entry also fits an empty folder.
-- After every fresh mount Podman creates `/etc` if it is missing (`container_internal.go:1847`). A fresh mount of
-  even a damaged container would have had `/etc` at this point, or failed earlier with another message.
+- Podman opens that file with `O_CREATE` (`libpod/container_internal_common.go:2876`). In a sound, mounted overlay a missing `passwd`
+  is simply created, so a missing `passwd` alone isn't the cause.
+- ENOENT with `O_CREATE` means that the file's folder can't be reached **or** that nothing can be created in it. It doesn't say
+  whether the overlay was mounted. On small overlays made for this ([fixture](bazzite-startup/overlay_fixture.py)):
 
-So Podman either skipped the mount or lost it moments later.
+  | Overlay | Still mounted | `passwd` readable | Opened as Podman does |
+  |---|---|---|---|
+  | Intact | Yes | Yes | Works |
+  | `passwd` deleted | Yes | No | Works, creates it |
+  | `/etc` deleted in the container | Yes | No | **ENOENT** |
+  | Files of the lower layer gone | Yes | No | **ENOENT** |
+  | Upper or work folder gone | Yes | Yes | **ENOENT** |
+  | Unmounted | No | No | **ENOENT** |
+
+  That was the kernel's overlay. `fuse-overlayfs` wasn't tried.
+- Podman only opens the file for writing when it finds no entry for the user, and treats a missing file as "no entry"
+  (`pkg/lookup/lookup.go:127`). Distrobox had probably added the user in an earlier start. If so, `passwd` wasn't readable either,
+  which speaks against the "upper or work folder" row but not against the others.
+- After every **fresh** mount Podman creates `/etc` if it is missing (`container_internal.go:1847`), or fails with another message.
+  So Podman probably didn't mount afresh in this start, or something changed right after it did.
 
 ### How Podman can skip the mount
 
@@ -69,52 +90,64 @@ if c.state.Mounted {
 ```
 
 It checks the real mount only in the state `Exited`. `Stopped` means that the process ended but its cleanup didn't
-finish, and there the record is trusted. The sequence that fits everything reported:
+finish, and there the record is trusted, and `/etc` isn't created. One sequence that fits everything reported:
 
 1. The container's process ends. Podman notes `Stopped`, still "mounted", and the cleanup doesn't finish.
-2. The mount disappears. Rootless mounts live in a mount namespace that ends with the processes holding it.
+2. The mount disappears, or this Podman runs in another mount namespace and can't see it. Rootless mounts live in a namespace of their own.
 3. `podman start` trusts the record, finds an empty `merged`, and fails with this error.
 4. The failed start cleans up after itself (`:842`) and clears the record (`:2128`).
 5. The next start mounts normally and works.
 
-Steps 3 and the state check were run with Podman's own code ([fixture](bazzite-startup/podman_fixture_test.go)).
-Steps 4 and 5 are read from the source, not run. Steps 1 and 2 are inferred.
+| Step | Basis |
+|---|---|
+| 1, 2 | **Assumed.** Nothing reported shows the state, the record or the mount at that time |
+| 3 | Run with Podman's own code, both versions, on a made-up container in that state ([fixture](bazzite-startup/podman_fixture_test.go), run by [this script](bazzite-startup/podman_fixtures.py)) |
+| 4, 5 | Read from the source, not run |
+
+So the fixture shows what Podman does *if* the record is old, not that it was.
 
 That **both** containers stopped at about the same time points to something they shared, such as the end of a session
-or of Podman's namespace, rather than to damage in one of them. It doesn't show which. A reboot in between
-doesn't fit: Podman clears these records after one (`:619`).
+or of Podman's namespace. It doesn't show which. A reboot in between doesn't fit: Podman clears these records after one (`:619`).
 
 ### The explanations compared
 
 | Explanation | Fits the error | Fits "worked later" | Verdict |
 |---|---|---|---|
-| Old mount record trusted | Yes, reproduced | Yes, the failure clears it | Best fit |
-| Another Podman command removes the mount during the start, such as a late cleanup from the stop 13 minutes earlier | – | – | Ruled out: it waits for the container's lock |
+| Old mount record trusted, nothing mounted or visible there | Yes, if that state is assumed | Yes, the failure clears it | Plausible, the best fit so far. Not established |
+| Old mount record trusted, still mounted, but `/etc` or lower files missing | Yes | For `/etc`: yes, a fresh mount creates it, though an almost empty `/etc` should have shown in the container. For lower files: only if they came back | Not excluded. Nothing reported points to it |
+| Upper or work folder missing | Yes, if the user wasn't in `passwd` | Only if something recreated it | Unlikely |
+| Another Podman command removes the mount during the start, such as a late cleanup from the stop 13 minutes earlier | – | – | Ruled out by the source: it waits for the container's lock |
 | Something outside Podman removes the mount during the start | Yes | Yes | Not excluded, but nothing points to it |
-| `passwd` missing in the overlay | No, Podman creates it | – | Ruled out for these versions |
-| `/etc` missing or hidden in the overlay | No, Podman creates it | No, it would still be missing | Ruled out for these versions |
-| Missing lower layer, damaged storage or disk | No, the mount itself would fail | No, unless something repaired it | Unlikely. Not checked on the disk |
+| Only `passwd` missing in the overlay | No, Podman creates it | – | Ruled out for these versions |
+| Lasting damage to storage or disk | Some forms | No, unless something repaired it | Unlikely. Not checked on the disk |
 
 The lock: a start holds it from beginning to end (`startNoPodLock`), and `podman container cleanup`
 (`Cleanup`) and `podman unmount` (`Unmount`) take the same one, so they run before or after it, never
 during it. `podman unmount` also refuses to remove a container's last mount. A cleanup that ran *before* the start would
 have left the container `Exited`, and Podman would have mounted it again.
 
-So nothing here justifies a reset, prune, `podman system migrate`, or recreating the container. Each could destroy
+Nothing here justifies a reset, prune, `podman system migrate`, or recreating the container. Each could destroy
 the evidence, and some the user's work.
 
 ### What would settle it
 
-Read-only, run by the user, and only if it happens again **before** starting anything:
+Run by the user, and only if it happens again **before** starting anything. These change no container:
 
 ```
 podman ps -a --format "{{.Names}} {{.State}}"
 podman inspect --type container --format "{{.State.Status}}" claude
+podman unshare grep /merged /proc/self/mountinfo
 ```
 
-`stopped` supports the old record. `exited` speaks against it. For the past failure, `podman events --since …
---until … --filter container=claude` showing `died` without a later `cleanup` supports it. Missing events
-prove little, because Podman's events go through the same journal that may have dropped lines.
+| Result | Meaning |
+|---|---|
+| `stopped`, and no `merged` line for this container's storage | The old record, with nothing mounted |
+| `stopped`, and a `merged` line for it | Mounted. The old record alone doesn't explain the error; look inside the overlay |
+| `exited` | Speaks against the old record |
+
+For the past failure, only the events are left: `podman events --since … --until … --filter container=claude` showing `died` without a
+later `cleanup` fits the state `Stopped`. It says nothing about the mount. Missing events prove little, because Podman's events go through
+the same journal that may have dropped lines.
 
 ## 2. The endless "Starting container…"
 
@@ -127,9 +160,9 @@ loop. Because it runs with `--verbose`, the shell first logs its own trace of th
 `+ printf 'container_setup_done\n'` (without the quotes in dash). `distrobox-enter` ignores lines that begin with `+`, so the
 trace doesn't count.
 
-Running the real script against a stand-in `podman`, in bash and in dash ([fixture](bazzite-startup/enter_fixture.py)):
+Running the real script (1.8.1.2, 1.8.2.5 and 1.8.2.6) against a stand-in `podman`, in bash and in dash ([fixture](bazzite-startup/enter_fixture.py)):
 
-| Case | Result, both versions |
+| Case | Result, all three versions |
 |---|---|
 | The line arrives | Enters |
 | The line doesn't arrive, the container runs | Still waiting when the test stopped it after 5 s; the source has no limit |
@@ -155,7 +188,7 @@ of these hold:
 
 | Check | Line | Compared with |
 |---|---|---|
-| Time | 109, 169 | Not before `--since`. This is when *journald received* the line ([`__REALTIME_TIMESTAMP`](https://www.freedesktop.org/software/systemd/man/latest/systemd.journal-fields.html)), by the wall clock |
+| Time | 109, 169 | Not before `--since`, the **cutoff**. This is when *journald received* the line ([`__REALTIME_TIMESTAMP`](https://www.freedesktop.org/software/systemd/man/latest/systemd.journal-fields.html)), by the wall clock |
 | Container | 93 | `CONTAINER_ID_FULL` is the full id of this container. The name isn't looked at |
 | User | 60 | `_UID` is the user running Podman, as journald saw the sender |
 
@@ -163,12 +196,16 @@ of these hold:
 every read. So these stored lines don't count:
 
 - **From an earlier start.** Rightly skipped. Finding *some* `container_setup_done` in the journal proves nothing about this start.
-- **From this start, but dated earlier**, because the clock was set back in between. The wait is then as endless as for a lost line.
+- **From this start, but dated before the cutoff**, because the clock was set back in between. The wait is then as endless as for a lost line.
 - **From another container** that had the same name, for example before it was recreated.
 - **With another `_UID`.** Not expected here, since the same user starts and reads.
 
-Podman's own reader, given five made-up entries, handed on only the two that pass all three checks
-([fixture](bazzite-startup/podman_log_fixture_test.go)).
+**The cutoff isn't `StartedAt`.** The cutoff comes first. Podman sets `StartedAt` only after the runtime has already started the container
+(`oci_conmon_common.go:221`), so a line can be dated between the two, and it counts. If the clock was set back in between, `StartedAt`
+can even be earlier than the cutoff. Only the cutoff decides.
+
+Podman's own reader, given six made-up entries, handed on only the three that pass all three checks, including one between the cutoff
+and `StartedAt` ([fixture](bazzite-startup/podman_log_fixture_test.go), 5.8.11 and 6.2.1).
 
 So the wait never ends when the line was **not stored** or was **stored but skipped**. The report says the line was absent. Whether
 that came from `podman logs` or from the journal itself decides which of the two it is, and isn't known here.
@@ -207,13 +244,25 @@ So an unrelated program that is busy at NOTICE or INFO **can** remove the line. 
 known. Two things could have filled the allowance:
 
 - **The busy program** seen in the user service journal.
-- **`distrobox-init` itself.** It always runs with `--verbose` (`distrobox-create:994`), which logs every shell step.
-  Distrobox's authors merged a fix for this same hang in October 2026: about 18,900 lines with `--nvidia`, 2,800
-  without ([#1589](https://github.com/89luca89/distrobox/issues/1589), [#2219](https://github.com/89luca89/distrobox/pull/2219),
-  [#2226](https://github.com/89luca89/distrobox/pull/2226)). Those are the reporters' numbers. Its last line is the one that gets
-  dropped. The 1.8.2.5 source doesn't have the fix. Whether the installed copy does, or the container uses `--nvidia`, isn't known here.
+- **`distrobox-init` itself.** It always runs with `--verbose` (`distrobox-create:999`), which logs every shell step. Its last line is
+  the one that gets dropped.
 
 The two add up, so one doesn't rule out the other.
+
+### The upstream fix
+
+In Distrobox's own reports this same hang comes from the second one, `distrobox-init`'s trace ([#1589](https://github.com/89luca89/distrobox/issues/1589)): about 18,900
+lines with `--nvidia` and 2,800 without. Those are the reporters' numbers. The fix in 1.8.2.6 stops the trace during the NVIDIA step.
+The installed copy very likely has it, and `distrobox-init` is mounted into existing containers from the host, so they use it from their next start. That means:
+
+- `distrobox-init`'s own NVIDIA trace is an **unlikely** cause here, unless the installed copy was updated after the failure.
+- What it still logs is by itself below the smallest limit of 10,000. So, if the limit dropped the line, most of the lines
+  came from somewhere else. That makes the busy program **more** likely, still without proof.
+- The fix makes the loss rarer. It doesn't limit the wait: `distrobox-enter` is identical in 1.8.2.5 and 1.8.2.6, and with 1.8.2.6 the
+  lost line still hangs in the fixture above. **Updating to 1.8.2.6 therefore doesn't settle this hang.**
+
+Version 2.0.0 (December 2026) is a rewrite in Go. Whether it limits the wait wasn't checked in its code. The author of #2219 says
+it doesn't.
 
 ### Other ways the line doesn't arrive
 
@@ -221,7 +270,7 @@ The two add up, so one doesn't rule out the other.
 |---|---|---|
 | Rate limit | Not stored, and suppression at that moment (see below) | Best fit so far, not proven |
 | The line was never printed | The keepalive loop comes after it | Ruled out, if keepalive was really seen |
-| Clock set back after the start | Line stored, but dated before the start | Unlikely. Fits only if "absent" came from `podman logs` |
+| Clock set back after the cutoff | Line stored, but dated before the cutoff | Unlikely. Fits only if "absent" came from `podman logs` |
 | Container recreated under the same name, or another `_UID` | Line stored with another id or user | Unlikely, same condition |
 | journald restarted, or conmon's write failed | journald restart, or a `write_journald failed` warning | Possible |
 | Old journal files removed to save space | Journal begins after the start | Unlikely within seconds |
@@ -231,22 +280,36 @@ The two add up, so one doesn't rule out the other.
 
 ### What would settle it
 
-Read-only, run by the user. First, was the line stored? Search the whole boot (`-b`, or `-b -1` for the one before), without `--since`: that
-would hide a line with a wrong time, just as Podman does.
+Read-only, run by the user. **While it still hangs**, first note the cutoff. Distrobox saves it nowhere, but it is in the command
+line of the waiting `podman logs`, after `--since`, in UTC:
+
+```
+pgrep -af "podman.* logs --since"
+```
+
+Then, was the line stored? Search the whole boot (`-b`, or `-b -1` for the one before), without `--since`: that would hide a line with a
+wrong time, just as Podman does.
 
 ```
 podman inspect --type container --format "{{.Id}} {{.State.StartedAt}} {{.HostConfig.LogConfig.Type}}" claude
-journalctl -b -o json --output-fields=MESSAGE,CONTAINER_ID_FULL,_UID MESSAGE=container_setup_done CONTAINER_NAME=claude
+journalctl -b -o json --output-fields=MESSAGE,CONTAINER_ID_FULL,_UID -g "^container_setup_done$" CONTAINER_NAME=claude
 ```
 
-`MESSAGE=` matches the whole line. Don't search with `-g container_setup_done`: it also finds the shell's trace, so a lost line would
-look stored ([fixture](bazzite-startup/marker_query_fixture.py), with real traces from bash and dash).
+Two searches that look right mislead ([fixture](bazzite-startup/marker_query_fixture.py), with real traces from bash and dash):
+
+- `MESSAGE=container_setup_done` finds **nothing**, even when the line is there. conmon stores the message with its newline
+  (`ctr_logging.c:301`, `:453`), Podman removes it only when reading (`container_log_linux.go:245`), and `MESSAGE=` compares every byte.
+  So a stored line would look lost.
+- `-g container_setup_done` without `^` and `$` also finds the shell's trace. So a lost line would look stored.
+
+Compare `__REALTIME_TIMESTAMP` (microseconds since 1970) with the cutoff:
 
 | Result | Meaning |
 |---|---|
-| A line from this start with this id and user, received after the start | Podman should have handed it on. The line wasn't dropped |
-| A line from this start with an earlier time, another id or another user | Stored but skipped. The line wasn't dropped |
-| Only lines from other starts, or none | Not stored, or removed since. Go on below |
+| A line of this start with this id and user, dated at or after the cutoff | Podman should have handed it on. The line wasn't dropped |
+| A line of this start dated before the cutoff, or with another id or user | Stored but skipped. The line wasn't dropped |
+| Cutoff not noted | The time check stays open. `StartedAt` can't replace it: a line dated shortly before `StartedAt` can still count. It only helps to tell this start from others |
+| Only lines of other starts, or none | Not stored, or removed since. Go on below |
 
 If it wasn't stored, the trace is worth a look by itself:
 
@@ -375,7 +438,8 @@ In this order. None of it is done.
    - Test with stand-ins for `podman`, like the fixture here, and once by the user on Bazzite.
 2. **Quieten the busy program** at its source, if it turns out to log at NOTICE or INFO. Then everything in the session loses lines at those levels, not only
    Council's container. Which program it is, and how, is the user's decision.
-3. **Update Distrobox** with Bazzite's normal updates, for the reduced start-up log. It doesn't add a limit to the wait.
+3. **Nothing to gain from updating Distrobox** to 1.8.2.6: the reported lines say that its fix is already there, and it doesn't limit the wait.
+   If `distrobox version` shows an older one without the patch, Bazzite's normal updates bring it.
 4. **Report upstream**, if the user wants to: to Podman, that `Stopped` trusts the mount record; to Distrobox, that the wait has no
    limit. No earlier report of the first was found in one search.
 5. **Council's repeated lines**, as in section 3.
@@ -383,8 +447,11 @@ In this order. None of it is done.
 ## Limits of this investigation
 
 - Whether the line was dropped, or stored and skipped, is open. That the container reached keepalive and other lines were suppressed doesn't prove the first.
+- Whether the overlay was unmounted, and whether Podman's record was old, is open. The error alone shows neither.
+- That the installed Distrobox is 1.8.2.6 is concluded from two line numbers, not seen.
 - The user's versions, settings, logs and storage weren't seen. "Proven" means in the versions above.
 - No real container was started, so the full fail-then-work sequence wasn't reproduced end to end.
 - What ended both containers and what the busy program is stay open.
-- Sources came from the Go module proxy and Debian, not from GitHub. Distrobox's reports were read as web pages, without their diffs.
+- Sources came from the Go module proxy and Debian, not from GitHub. Distrobox's
+  1.8.2.6 came from Fedora. Its reports and pull requests were read as web pages.
 - Option C was judged from Council's code, not tried on Bazzite.

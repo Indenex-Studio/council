@@ -3,13 +3,7 @@
 // Runs Podman's own start-up code on a container value that is only in memory. Evidence for
 // ../bazzite-startup.md. It opens no Podman runtime, storage or container.
 //
-// Get Podman's source as a Go module zip (proxy.golang.org), unpack it in a folder of its own, put this
-// file in libpod/ after removing the other *_test.go files there, and run:
-//
-//	GOFLAGS=-mod=mod go test -tags "exclude_graphdriver_btrfs containers_image_openpgp" ./libpod -run Fixture -v
-//
-// As written for v5.8.11. For v6.2.1 change the import to go.podman.io/podman/v6/libpod/define and
-// mountStorage() to mountStorage(t.Context()).
+// Run it with podman_fixtures.py. Written for v5.8.11; that script adapts it to v6.
 
 package libpod
 

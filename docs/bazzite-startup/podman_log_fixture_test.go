@@ -1,17 +1,14 @@
 //go:build !remote && linux && systemd
 
 // Which stored `container_setup_done` lines Podman's own log reader hands on. Evidence for
-// ../bazzite-startup.md. Put it in libpod/ like podman_fixture_test.go, add the tag `systemd`
-// (needs libsystemd-dev and systemd-journal-remote) and run as root in a throwaway cloud container:
-//
-//	COUNCIL_FIXTURE_CLOUD=1 GOFLAGS=-mod=mod go test -tags "systemd exclude_graphdriver_btrfs containers_image_openpgp" ./libpod -run FixtureLog -v
-//
-// Podman always reads the machine's journal folder, so this writes made-up entries there and removes
-// them again. It refuses to run where a journal exists. Never run it on the user's computer.
+// ../bazzite-startup.md. Run it with podman_fixtures.py, which points the reader at a temporary folder.
+// The machine's own journal is neither read nor written.
+
 package libpod
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,27 +29,17 @@ type noState struct{ State }
 func (noState) UpdateContainer(*Container) error { return nil }
 
 func TestFixtureLogFilters(t *testing.T) {
-	if os.Getenv("COUNCIL_FIXTURE_CLOUD") != "1" {
-		t.Skip("only in a throwaway cloud container")
+	dir := os.Getenv("FIXTURE_JOURNAL")
+	if dir == "" {
+		t.Fatal("run this with podman_fixtures.py")
 	}
-	id, err := os.ReadFile("/etc/machine-id")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Join("/var/log/journal", strings.TrimSpace(string(id)))
-	for _, d := range []string{dir, filepath.Join("/run/log/journal", strings.TrimSpace(string(id)))} {
-		if _, err := os.Stat(d); err == nil {
-			t.Fatalf("%s exists: this machine has a journal", d)
-		}
-	}
-	if err := os.Mkdir(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
 
 	t.Setenv("_CONTAINERS_ROOTLESS_UID", "1000")
 	box, other := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	// Podman notes StartedAt only after the runtime has started the container, so the line can be dated before it.
 	since := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	startedAt := since.Add(1400 * time.Millisecond)
+	const marker = "container_setup_done\n" // conmon stores the newline.
 	entries := []struct {
 		what, id, uid string
 		at            time.Duration
@@ -60,6 +47,7 @@ func TestFixtureLogFilters(t *testing.T) {
 	}{
 		{"a second before --since", box, "1000", -time.Second, false},
 		{"at --since", box, "1000", 0, true},
+		{"after --since, before StartedAt", box, "1000", 900 * time.Millisecond, true},
 		{"another container id, same name", other, "1000", 2 * time.Second, false},
 		{"another _UID", box, "1001", 3 * time.Second, false},
 		{"this container, after --since", box, "1000", 4 * time.Second, true},
@@ -67,8 +55,11 @@ func TestFixtureLogFilters(t *testing.T) {
 	var in strings.Builder
 	for i, e := range entries {
 		us := since.Add(e.at).UnixMicro()
-		fmt.Fprintf(&in, "__REALTIME_TIMESTAMP=%d\n__MONOTONIC_TIMESTAMP=%d\n_BOOT_ID=%s\n_UID=%s\nPRIORITY=6\nCONTAINER_NAME=claude\nCONTAINER_ID_FULL=%s\nMESSAGE=container_setup_done %s\n\n",
-			us, 1000000*(i+1), strings.Repeat("c", 32), e.uid, e.id, e.what)
+		fmt.Fprintf(&in, "__REALTIME_TIMESTAMP=%d\n__MONOTONIC_TIMESTAMP=%d\n_BOOT_ID=%s\n_UID=%s\nPRIORITY=6\nCONTAINER_NAME=claude\nCONTAINER_ID_FULL=%s\nMESSAGE\n",
+			us, 1000000*(i+1), strings.Repeat("c", 32), e.uid, e.id)
+		// The export format needs a length for a value that holds a newline.
+		binary.Write(&in, binary.LittleEndian, uint64(len(marker)))
+		in.WriteString(marker + "\n\n")
 	}
 	cmd := exec.Command("/usr/lib/systemd/systemd-journal-remote", "--output="+filepath.Join(dir, "system.journal"), "-")
 	cmd.Stdin = strings.NewReader(in.String())
@@ -86,7 +77,7 @@ func TestFixtureLogFilters(t *testing.T) {
 	}
 	c := &Container{
 		config:  &ContainerConfig{ID: box},
-		state:   &ContainerState{State: define.ContainerStateExited},
+		state:   &ContainerState{State: define.ContainerStateExited, StartedTime: startedAt},
 		runtime: &Runtime{state: noState{}, config: &config.Config{}},
 		lock:    l, valid: true,
 	}
@@ -97,13 +88,16 @@ func TestFixtureLogFilters(t *testing.T) {
 	}
 	wg.Wait()
 	close(lines)
-	got := map[string]bool{}
+	got := map[time.Duration]bool{}
 	for line := range lines {
-		got[strings.TrimPrefix(line.Msg, "container_setup_done ")] = true
+		if line.Msg != "container_setup_done" {
+			t.Errorf("unexpected line %q", line.Msg)
+		}
+		got[line.Time.Sub(since)] = true
 	}
 	for _, e := range entries {
-		t.Logf("%-34s stored, handed on=%v", e.what, got[e.what])
-		if got[e.what] != e.shown {
+		t.Logf("%-34s stored, handed on=%v", e.what, got[e.at])
+		if got[e.at] != e.shown {
 			t.Errorf("%s: expected %v", e.what, e.shown)
 		}
 	}
