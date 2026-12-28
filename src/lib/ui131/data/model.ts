@@ -1,7 +1,7 @@
 // Joins the app's snapshots of one project into one model. Pure: no store, no request, no clock,
 // and the input is never changed.
 import type { DashTask, Decision, DispatchHold, Item, Thread, ThreadView, WorkerRow } from "../../api.svelte";
-import { activityOf, chatLink, deviceOf, exactRevision, lastEvent, publicationOf, reviewEvidence, signoffRevision, signoffSha, threadLink, time, verdictOf } from "./evidence";
+import { activityOf, chatLink, deviceOf, endUnknown, exactRevision, lastEvent, publicationOf, reviewEvidence, signoffRevision, signoffSha, threadLink, time, verdictOf } from "./evidence";
 import { cycles } from "./graph";
 import type {
   Activity, Blocking, DecisionModel, Dependency, Hold, Issue, ModelInput, Observation, ProjectModel, Role, SeatModel, Stage,
@@ -45,15 +45,17 @@ interface Known {
   recordConflict: boolean;
 }
 
+/** No model means the account's default, which is another choice than any named one. */
+const sameModel = (a: { model: string | null }, b: { model: string | null }) => (a.model || null) === (b.model || null);
 const sameRunner = (a: Thread, b: Thread) =>
-  a.generation === b.generation && a.backend === b.backend && a.cloud === b.cloud && a.account_id === b.account_id;
+  a.generation === b.generation && a.backend === b.backend && a.cloud === b.cloud && a.account_id === b.account_id && sameModel(a, b);
 
 /**
  * The dashboard names no run. A later record with another provider, model or start is one, though
  * (`begin_local_registration`), and what the older run's process or stream showed ends with it.
  */
 const switched = (task: DashTask, t: Thread) => task.backend !== t.backend || task.cloud !== t.cloud ||
-  (!!task.model && !!t.model && task.model !== t.model) || (!!task.started_at && !!t.started_at && task.started_at !== t.started_at);
+  !sameModel(task, t) || (!!task.started_at && !!t.started_at && task.started_at !== t.started_at);
 
 /** A monitor write never moves `updated_at`, so monitors are ordered by what they saw themselves. */
 function monitorClock({ cloud_monitor: m }: Thread): number {
@@ -86,8 +88,20 @@ function newest(sources: Source[], now: number): Pick<Known, "thread" | "running
 // As `isReviewer` in reviewers.ts, which can't be used here: it reads the live store.
 const REVIEW_TITLE = /^re-?view\b/i;
 const RUNS_NEXT = ["queued", "starting", "working", "waiting_for_you", "cloud_pending"];
-/** Stages that `dashboard::stage` takes from the latest verdict. */
-const VERDICT_STAGES = ["correcting", "in_review", "awaiting_review", "review_failed", "verified", "unreviewed", "finished"];
+/** The reviewers that `dashboard::snapshot` counts as active. */
+const REVIEWING = ["queued", "starting", "working", "waiting_for_you"];
+
+/** Whether `dashboard::stage` can give this stage for this verdict and these reviewers. Null: not known. */
+function fitsReviews(stage: DashTask["stage"], status: string, verdict: Verdict["outcome"] | null, reviewing: boolean | null): boolean {
+  const web = status === "cloud_pending";
+  const failed = web ? ["correcting"] : ["correcting", "review_failed"];
+  const quiet = web ? ["running"] : verdict === "passed" ? ["verified"] : ["awaiting_review", "unreviewed", "finished"];
+  if (![...failed, ...quiet, "in_review", ...(web ? [] : ["verified", "awaiting_review", "unreviewed", "finished"])].includes(stage)) return true; // not about reviews
+  if (verdict === "unknown") return false;
+  // A failed verdict outranks an active reviewer.
+  if (verdict === "failed") return failed.includes(stage);
+  return reviewing !== null && (reviewing ? stage === "in_review" : quiet.includes(stage));
+}
 const byNumber = (a: { number: number | null; id: string }, b: { number: number | null; id: string }) =>
   (a.number ?? Infinity) - (b.number ?? Infinity) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) || 0;
 
@@ -165,11 +179,24 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
     }
   }
   const requests = new Map<string, Decision[]>();
-  const asked = new Set<string>();
-  for (const d of decided.values()) {
-    if (d.signoff_for) push(requests, d.signoff_for, d);
-    if (d.answer === null) asked.add(d.signoff_for ?? d.thread_id);
+  for (const d of decided.values()) if (d.signoff_for) push(requests, d.signoff_for, d);
+  // `resolve_signoff` writes the answer and the worker's entry together, so an entry closes an older copy of its request.
+  const signed = new Set<string>(), invalidated = new Set<string>();
+  for (const v of input.views ?? []) {
+    if (v.thread.project_id !== projectId) continue;
+    for (const i of loadedItems(v) ?? []) {
+      if (i.kind === "signoff" && typeof i.data?.decision === "string" && decided.get(i.data.decision)?.signoff_for === v.thread.id) signed.add(i.data.decision);
+      if (i.kind === "review" && (i.status === "stale" || i.data?.invalidated === true)) invalidated.add(i.id);
+    }
   }
+  const isOpen = (d: Decision) => d.answer === null && !signed.has(d.id);
+  // `latest`: only the newest request of a worker can still be approved.
+  const superseded = new Set([...requests.values()].flatMap(list => {
+    const newest = list.reduce((at, d) => Math.max(at, d.ts), 0);
+    return list.filter(d => d.ts < newest).map(d => d.id);
+  }));
+  const asked = new Set<string>();
+  for (const d of decided.values()) if (isOpen(d) && !superseded.has(d.id)) asked.add(d.signoff_for ?? d.thread_id);
   const visuals = new Map((input.visuals ?? []).filter(v => v.project_id === projectId).map(v => [v.id, v]));
   const holds = new Map<string, DispatchHold>();
   const unmatched = new Map<string, DispatchHold>();
@@ -219,16 +246,18 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
     if (recordConflict) issue("record_conflict", id, "Two records of the same time name different branches or pull requests.");
     const activity: Activity = conflict ? { state: "unconfirmed", reason: "sources_disagree" }
       : activityOf({
-        ...(laterRun ? {} : thread ?? {}), status, error: by > 0 || !thread ? task!.error : thread.error,
+        ...(laterRun ? {} : thread ?? {}),
+        // What the monitor showed before Council lost the task doesn't tell how it ended.
+        ...(by > 0 && endUnknown(task!.error) ? { cloud_monitor: null } : {}), status, error: by > 0 || !thread ? task!.error : thread.error,
         cloud: laterRun || !thread ? task!.cloud : thread.cloud, backend: laterRun || !thread ? task!.backend : thread.backend,
       } as Parameters<typeof activityOf>[0], running, now, connected);
     // The queue phase was read together with the dashboard's record, and counts only while nothing newer is known.
     const phaseKnown = !!task && !dashboardStale && !conflict && by >= 0 && task.status === status;
-    const hold = holdOf(holds.get(id), task, laterRun ? null : thread, status, !!input.holds?.complete, phaseKnown, activity.state === "running");
+    const hold = holdOf(holds.get(id), task, laterRun ? null : thread, conflict ? null : status, !!input.holds?.complete, phaseKnown, activity.state === "running");
     const phase = task?.queue_phase ?? null;
     // `completion::phase`: giving up a reservation removes its queue row and never settles the work. Only a cloud
-    // launch without a session can end that way, and the dashboard doesn't tell it from a direct launch.
-    const maybeRetired = phase === null && !!thread && !laterRun && thread.cloud && !thread.session_id;
+    // launch without a session, or with two, can end that way, and the dashboard doesn't tell it from a direct launch.
+    const maybeRetired = phase === null && !!thread && !laterRun && thread.cloud && (!thread.session_id || !!thread.error?.startsWith("Codex cloud session conflict."));
     const settled = conflict ? "unknown" : status !== "done" || hold.state === "held" ? "open"
       : phase === "done" ? "done" : phase === null ? (maybeRetired ? "unknown" : "done") : phaseKnown ? "open" : "unknown";
     // A mark of done with an unsettled launch behind it is a contradiction.
@@ -311,19 +340,24 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
         reviewerId: reviewer, reviewerLabel: null, at: time(v.at, now), source: "dashboard", link: threadLink(projectId, id),
       };
     }
-    const { evidence, orderConflict, verdictConflict } = reviewEvidence({
+    const { evidence, orderConflict, verdictConflict, droppedByDashboard } = reviewEvidence({
       projectId, workerId: id, visual: thread?.visual ?? null, recordConflict, branch, prUrl, items,
       laterRun: !!view && (laterRun || order(view.thread, thread!) < 0 || (task?.updated_at ?? 0) > (view.thread.updated_at ?? 0)), hasOlder: !!view?.has_older, dashboardVerdict,
+      dashboardAt: task ? dashboardAt : null, invalidated,
       requests: requests.get(id) ?? [], visuals, knownWorker: isKnown, now,
     });
     if (orderConflict) issue("review_order", id, "Its reviews are saved in another order than their times, so which one counts is unknown.");
     if (verdictConflict) issue("review_conflict", id, "The dashboard and the conversation give its latest review different contents.");
-    // The dashboard's stage follows the verdict it read. Beside a newer or different one it is history.
-    const latest = evidence.latest;
-    if (stage && VERDICT_STAGES.includes(stage.value) && (orderConflict || verdictConflict ||
-      (latest?.source === "conversation" && latest.outcome !== "stale" && !(stage.value === "in_review" && latest.outcome === "passed") &&
-        (latest.outcome !== dashboardVerdict?.outcome || latest.at !== dashboardVerdict.at)) ||
-      (latest?.source === "conversation" && latest.outcome === "stale" && latest.at !== null && latest.at === dashboardVerdict?.at))) stage.current = false;
+    // The dashboard's stage follows the verdict and the reviewers it read. Beside other ones it is history.
+    if (stage && role.reviewOf === null) {
+      const latest = evidence.latest, conversation = latest?.source === "conversation" ? latest : null;
+      const unsure = orderConflict || verdictConflict || droppedByDashboard || conversation?.outcome === "unknown" ||
+        (conversation?.outcome === "stale" && conversation.at !== null && conversation.at === dashboardVerdict?.at);
+      const verdict = conversation && conversation.outcome !== "stale" ? conversation : dashboardVerdict;
+      const states = (reviewers.get(id) ?? []).map(r => merged.get(r)!);
+      const active = states.some(m => !m.conflict && REVIEWING.includes(m.status)) ? true : states.some(m => m.conflict) ? null : false;
+      if (!fitsReviews(stage.value, status, unsure ? "unknown" : verdict?.outcome ?? null, active)) stage.current = false;
+    }
     const stageNow = stage?.current ? stage.value : null;
 
     const deps = dependencies.get(id) ?? null;
@@ -391,8 +425,7 @@ export function buildProjectModel(input: ModelInput): ProjectModel {
     const about = d.signoff_for ?? d.thread_id;
     return {
       id: d.id, kind: d.signoff_for ? (d.concept_only ? "concept" : "signoff") : "question", question: d.question, askedBy: d.asked_by,
-      open: d.answer === null,
-      superseded: !!d.signoff_for && requests.get(d.signoff_for)!.some(o => o.ts > d.ts), askedIn: d.thread_id, workerId: isKnown(about) ? about : null, revision: signoffSha(d.signoff_sha), at: time(d.ts, now),
+      open: isOpen(d), superseded: superseded.has(d.id), askedIn: d.thread_id, workerId: isKnown(about) ? about : null, revision: signoffSha(d.signoff_sha), at: time(d.ts, now),
       // Asked in a worker: there. Otherwise its card is in the project chat.
       link: isKnown(d.thread_id) ? threadLink(projectId, d.thread_id) : chatLink(projectId),
     };
@@ -509,27 +542,30 @@ const ENDED = ["failed", "stopped", "done"];
 /** Launches that created nothing, in the words of `cloud_launch_unconfirmed`. */
 const neverSent = (error: string | null) => !!error && (error.startsWith("Codex did not accept the cloud task") || error.includes("No prompt sent."));
 
-/** `HELD` in optimization/holds.rs. Every row of the holds list is the user's to clear, whatever its phase. */
-function holdOf(h: DispatchHold | undefined, task: DashTask | null, thread: Thread | null, status: string, complete: boolean, fresh: boolean, runs: boolean): Hold {
+/**
+ * `HELD` in optimization/holds.rs. Only its list says what the user can clear, whatever the phase. A session doesn't
+ * end a hold: a Codex launch that answered with two of them keeps one (`pin_codex_receipt`). `status` is null when unknown.
+ */
+function holdOf(h: DispatchHold | undefined, task: DashTask | null, thread: Thread | null, status: string | null, complete: boolean, fresh: boolean, runs: boolean): Hold {
   const generation = thread?.generation ?? null, phase = task && fresh ? task.queue_phase : null;
+  const ended = status === null || ENDED.includes(status);
   if (h && phase !== "done") {
     const g = h.hold.worker_generation;
     // A lower number is an older record of the worker, unless the launch went back to the queue as run 0.
     const older = g !== null && generation !== null && generation < g && !(generation === 0 && status === "queued");
-    // The list names ended launches without a session. A worker that went on since left its entry behind.
-    const current = g === null || older || ((generation === null || generation === g) && ENDED.includes(status) && !thread?.session_id);
-    if (current) {
+    // A worker that went on since left its entry behind.
+    if (g === null || older || ((generation === null || generation === g) && ended)) {
       return { state: "held", phase: h.hold.phase, ownerCanClear: true, record: h.hold, currentGeneration: g !== null && generation !== null ? g === generation : null, nextAction: h.next_action };
     }
     complete = false; // that list is older than this record
   }
   // Whether the list could name it, as far as the records tell.
-  const listable = (thread?.cloud ?? task?.cloud ?? false) && ENDED.includes(status) && !thread?.session_id && !neverSent(thread?.error ?? task?.error ?? null);
+  const listable = (thread?.cloud ?? task?.cloud ?? false) && ended && !neverSent(thread?.error ?? task?.error ?? null);
   if (phase === "launch_unknown" || phase === "worker_missing" || phase === "worker_died") {
     // A turn that runs is newer than a phase that says it is lost.
     if (runs) return { state: "unknown" };
-    // It stays reserved without an entry in the list, but then nobody can acknowledge it.
-    return { state: "held", phase, ownerCanClear: phase !== "worker_died" && !complete && listable, record: null, currentGeneration: null, nextAction: null };
+    // It is reserved, but only an entry in the list lets the user acknowledge it.
+    return { state: "held", phase, ownerCanClear: phase !== "worker_died" && !complete && listable ? null : false, record: null, currentGeneration: null, nextAction: null };
   }
   if (complete) return { state: "none" };
   if (!task || !fresh) return { state: "unknown" };
@@ -541,7 +577,7 @@ function blockingOf(
   settled: Dependency["state"], slotsFull: boolean,
 ): Blocking | null {
   const b = (kind: Blocking["kind"], reason: Blocking["reason"], workers: string[] = []): Blocking => ({ kind, reason, workers });
-  if (hold.state === "held") return hold.ownerCanClear ? b("you", "hold") : b("unassigned", "hold");
+  if (hold.state === "held") return hold.ownerCanClear ? b("you", "hold") : b(hold.ownerCanClear === null ? "unknown" : "unassigned", "hold");
   if (status === "done") return settled === "open" ? b("unassigned", "result_unverified") : null;
   if (status === "waiting_for_you" || asked) return b("you", "answer_needed");
   switch (status) {

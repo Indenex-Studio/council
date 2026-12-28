@@ -49,6 +49,8 @@ export type ActivityReason =
   | "busy_at_last_attempt" | "stream_unknown" | "sources_disagree" | "offline" | "unknown_status"
   /** Council stopped only its own monitor. The Codex task may still run. */
   | "recovery_timed_out"
+  /** Council was closed or stopped waiting. How the Codex task ended isn't known. */
+  | "monitor_stopped"
   | "queued" | "turn_finished" | "ended" | "saved_history";
 export interface Activity { state: ActivityState; reason: ActivityReason }
 
@@ -86,8 +88,11 @@ export type Hold =
   | {
       state: "held";
       phase: "uncertain" | "running" | "launch_unknown" | "worker_missing" | "worker_died";
-      /** Only the user can release it, in Settings. False: it stays reserved, and there is nothing to acknowledge. */
-      ownerCanClear: boolean;
+      /**
+       * True only with the `record` that the user can acknowledge in Settings. False: there is nothing to
+       * acknowledge. Null: the holds list isn't loaded, so nothing shows who can clear it.
+       */
+      ownerCanClear: boolean | null;
       /** The exact state from the holds list, needed to acknowledge it in Settings. */
       record: DispatchHold["hold"] | null;
       /** Whether the record names the worker's current run. */

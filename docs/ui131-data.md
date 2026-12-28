@@ -36,8 +36,9 @@ Each `link.view` can be assigned to `app.view`, and `link.itemId` to `app.focusI
 
 - **Running** needs current evidence: a live process of the same run, or a confirmed Codex stream. This follows
   `workerStatus`, and drops a stream after 45 quiet minutes, as Council does. Everything else that is saved as working is
-  `unconfirmed`, with a reason. Claude web sessions always are, and so is a Codex task whose recovery timed out: Council
-  stopped only its own monitor. A later record with another provider, model or start ends what the earlier run showed.
+  `unconfirmed`, with a reason. Claude web sessions always are, and so is a Codex task, cloud reviewers included, that
+  Council stopped watching: it was closed, gave up or timed out, and the task may still run. A later record with another
+  provider, model (the default counts as one) or start ends what the earlier run showed.
   When Remote is offline, nothing is running. Never add the two counts together.
 - **`lastConfirmedEvent`** is something the worker's CLI or provider did. It is null when neither the cloud monitor nor a
   loaded conversation shows one, which is normal for a local worker that isn't open. **`lastObservation`** is only when
@@ -46,12 +47,13 @@ Each `link.view` can be assigned to `app.view`, and `link.itemId` to `app.focusI
   known hold or queue phase contradicts it. Admission also checks the saved result and released reservations, which the
   app doesn't get, so don't say that a worker may start.
 - **`stage.current: false`** means the dashboard is older than 30 seconds or other records contradict it. A stage that
-  follows a review counts only while the dashboard read the same latest verdict as the conversation.
+  follows a review counts only while it fits the latest known verdict and the reviewers' current statuses.
 - **`blocking`** says who can move the worker on. Null means that nothing recorded holds it up.
   `waiting_for_slot` appears only for a local worker while a fresh dashboard shows no free slot. Council doesn't publish its
   other reasons (files, usage, provider limits), so a ready worker otherwise has `queue_reason_unknown`.
-- **`hold: unknown`** differs from `none`. Everything in the holds list has `ownerCanClear: true`. Acknowledging it
-  stays in Settings, with the exact `record`. With `false` the launch stays reserved and there is nothing to acknowledge.
+- **`hold: unknown`** differs from `none`. Only an entry of the holds list gives `ownerCanClear: true`, whatever its phase
+  and also when the worker has a session. Acknowledging it stays in Settings, with the exact `record`. With `false` the
+  launch stays reserved and there is nothing to acknowledge. `null` means that the list isn't loaded: don't offer it.
   An entry of another run of the worker doesn't count.
 - Times more than five seconds after `now` are dropped.
 
@@ -70,6 +72,7 @@ Nothing here authorizes anything. Council's own gate (`projects/publication.rs`)
 
 Load the worker's conversation (`views`) for full evidence. The dashboard gives only the latest verdict that wasn't
 invalidated, and not whether it names one exact commit, so its `revision` is null. Show `recordedCommit` as text.
+A review in a cached conversation becomes `stale` once a later dashboard no longer lists it, or another copy shows it so.
 
 A sign-off is `approved` only when its entry, the latest request and the images agree on one commit, as Council's gate
 requires. Its commit has 40 or 64 hex digits and isn't all zeros. Pass the answered request (`api.projectChat` without a limit) and `visuals`. Without them it is `unknown`.
@@ -77,6 +80,7 @@ requires. Its commit has 40 or 64 hex digits and isn't all zeros. Pass the answe
 `openApprovals` has only requests of the run that waits now, from workers, the coordinator and the chat's reviewer, and
 only from a copy of the conversation that no later record outdates. `attention` lists each request once: a question stands
 for the worker that waits for its answer, a hold for the failed launch behind it, and only the latest sign-off request counts.
+A replaced request, or one whose answer is already in the worker's conversation, no longer blocks the worker.
 
 ## Not available from the app today
 

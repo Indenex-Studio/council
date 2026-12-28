@@ -41,8 +41,18 @@ export function deviceOf(t: Pick<Thread, "cloud" | "backend" | "worktree_path">)
 /** `CloudMonitor::QUIET_MS`: a stream that showed nothing for this long is no evidence any more. */
 export const STREAM_QUIET_MS = 45 * 60_000;
 
-/** `expire_codex_recovery` stops only the local monitor and leaves this error. The task may still run. */
-const RECOVERY_EXPIRED = "Local monitor stopped after 30 seconds. Remote Codex state unknown.";
+/** What Council writes when it only stopped watching a Codex task (store/projects.rs). The task may still run. */
+export const RECOVERY_EXPIRED = "Local monitor stopped after 30 seconds. Remote Codex state unknown.";
+export const UNWATCHED = [
+  "Local monitoring stopped. Codex task status unknown.", // `CODEX_INTERRUPTED`: Council was closed
+  "Council stopped waiting for this Codex task. It may still be running.", // `release_lost_codex`
+  "Cloud launch interrupted. Check the provider manually.", // `mark_threads_interrupted`
+];
+/** Whether this error says that Council doesn't know how the Codex task ended. */
+export const endUnknown = (error: string | null | undefined): boolean => !!error && [RECOVERY_EXPIRED, ...UNWATCHED].some(e => error.startsWith(e));
+
+/** `codex_history_only` leaves these reviewers out: they are live workers, although they are read-only. */
+const LIVE_REVIEWERS = ["autopilot", "cloud-review"];
 
 type ActivityThread = Pick<Thread, "status" | "cloud" | "backend" | "generation" | "cloud_monitor" | "cloud_status"> & Partial<Thread>;
 
@@ -55,7 +65,7 @@ export function activityOf(t: ActivityThread, running: boolean | null, now: numb
 
 function observedActivity(t: ActivityThread, running: boolean | null, now: number): Activity {
   const unconfirmed = (reason: Activity["reason"]): Activity => ({ state: "unconfirmed", reason });
-  if (isSavedHistory(t as Thread)) return { state: "not_running", reason: "saved_history" };
+  if (!LIVE_REVIEWERS.includes(t.created_by ?? "") && isSavedHistory(t as Thread)) return { state: "not_running", reason: "saved_history" };
   const codexCloud = t.cloud && t.backend === "codex";
   const m = t.cloud_monitor, p = t.cloud_status;
   // `cloud_status` was worked out when it was read. Its limits are applied again at this moment.
@@ -67,8 +77,11 @@ function observedActivity(t: ActivityThread, running: boolean | null, now: numbe
   if (codexCloud && m?.passive && ["starting", "working", "idle"].includes(t.status)) {
     return unconfirmed(stale ? "stream_stale" : "monitor_only");
   }
-  if (codexCloud && t.status === "stopped" && m?.state !== "completed" && m?.state !== "failed" &&
-    (p?.recovery === "timed_out" || t.error?.startsWith(RECOVERY_EXPIRED))) return unconfirmed("recovery_timed_out");
+  // `codex_recovery_held`: whatever the local status says, until Codex itself reports an end or the worker is marked done.
+  if (codexCloud && !["done", "queued", "starting", "working"].includes(t.status) && m?.state !== "completed" && m?.state !== "failed") {
+    if (p?.recovery === "timed_out" || t.error?.startsWith(RECOVERY_EXPIRED)) return unconfirmed("recovery_timed_out");
+    if (p?.recovery === "pending" || p?.recovery === "unconfirmed" || endUnknown(t.error)) return unconfirmed("monitor_stopped");
+  }
   switch (t.status) {
     case "queued": return { state: "not_running", reason: "queued" };
     case "idle": return { state: "not_running", reason: "turn_finished" };
@@ -158,6 +171,10 @@ export interface EvidenceInput {
   hasOlder: boolean;
   /** The dashboard's latest verdict. It leaves out invalidated ones. */
   dashboardVerdict: Verdict | null;
+  /** When the dashboard read this worker's verdicts, or null. */
+  dashboardAt: number | null;
+  /** Reviews that some loaded copy shows as invalidated. That is final. */
+  invalidated: ReadonlySet<string>;
   /** This worker's visual sign-off requests. */
   requests: readonly Decision[];
   visuals: ReadonlyMap<string, Visual>;
@@ -165,7 +182,7 @@ export interface EvidenceInput {
   now: number;
 }
 
-export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; orderConflict: boolean; verdictConflict: boolean } {
+export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; orderConflict: boolean; verdictConflict: boolean; droppedByDashboard: boolean } {
   const items = e.items ?? [];
   const loaded = e.items !== null;
   const complete = loaded && !e.hasOlder;
@@ -173,7 +190,16 @@ export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; or
   const last = reviews.at(-1);
   // The conversation's order decides which verdict is the latest, as in the gate. Times that say otherwise make it unknown.
   const orderConflict = !!last && reviews.some(r => r.item.created_at > last.item.created_at);
-  const history = reviews.map(r => verdictOf(r.item, e.projectId, e.knownWorker, e.now)).reverse();
+  // The dashboard leaves out invalidated verdicts. One that it could see, and that would be its latest,
+  // was invalidated after this conversation was cached (`publication::invalidate` sends one event).
+  let droppedByDashboard = false;
+  const history = reviews.map(r => {
+    const v = verdictOf(r.item, e.projectId, e.knownWorker, e.now), d = e.dashboardVerdict;
+    if (v.outcome === "stale") return v;
+    const dropped = !orderConflict && v.at !== null && e.dashboardAt !== null && v.at < e.dashboardAt && (!d || (d.at !== null && v.at > d.at));
+    droppedByDashboard ||= dropped;
+    return dropped || e.invalidated.has(r.item.id) ? { ...v, outcome: "stale" as const } : v;
+  }).reverse();
   let latest = history[0] ?? null;
   // The dashboard was read after this conversation: its verdict is newer than anything loaded here.
   const ahead = !!e.dashboardVerdict && (!latest || (e.dashboardVerdict.at ?? 0) > (latest.at ?? Infinity));
@@ -205,7 +231,7 @@ export function reviewEvidence(e: EvidenceInput): { evidence: ReviewEvidence; or
   else binding = "unconfirmed";
 
   return {
-    orderConflict, verdictConflict,
+    orderConflict, verdictConflict, droppedByDashboard,
     evidence: {
       workerId: e.workerId, link: threadLink(e.projectId, e.workerId), binding, latest, history,
       complete: complete && !ahead, askedSince, publication: published,
@@ -233,7 +259,8 @@ function signoffEvidence(e: EvidenceInput, items: readonly Item[], complete: boo
 
   const decide = (): SignoffEvidence["state"] => {
     if (top.length > 1 || e.recordConflict) return "unknown";
-    if (request && request.answer === null) return "pending";
+    // The entry is written together with the answer, so this copy of the request is older. What the answer was isn't known.
+    if (request && request.answer === null) return items.some(i => i.kind === "signoff" && i.data?.decision === request.id) ? "unknown" : "pending";
     if (request?.answer?.startsWith(EXPIRED)) return "expired";
     if (!item) return !complete || e.visual === null || request ? "unknown" : e.visual ? "missing" : "not_required";
     // As `verify_approval`: the entry, the latest request and the images must all say the same.
