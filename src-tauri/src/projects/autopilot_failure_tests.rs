@@ -1715,42 +1715,29 @@ async fn a_queued_review_whose_account_is_left_out_never_starts_there() {
     // Council exits, and a fresh process opens the same database with a free slot.
     *r.st().status_tx.lock().unwrap() = None;
     let root = r._root.path().to_path_buf();
-    let h2 = host(&root, &root.join("council.db"), &root.join("claude"));
-    h2.st.settings.write().unwrap().max_workers = 1;
-    h2.st.store.set_thread_status(&busy, "done", None).unwrap();
-    r.ticks(&h2.st, 3).await;
+    r.h = host(&root, &root.join("council.db"), &root.join("claude"));
+    r.st().settings.write().unwrap().max_workers = 1;
+    r.st().store.set_thread_status(&busy, "done", None).unwrap();
+    r.ticks(r.st(), 3).await;
     let waiting = r.reviewers_of(&a);
     assert_eq!((waiting.len(), &waiting[0].id, waiting[0].status.as_str(), waiting[0].generation), (1, &first.id, "queued", 0));
-    let why = queue::waiting_for(&h2.st, &waiting[0]).unwrap()["reason"].as_str().unwrap().to_string();
+    let why = queue::waiting_for(r.st(), &waiting[0]).unwrap()["reason"].as_str().unwrap().to_string();
     assert!(why.contains(&r.reviewers[left_out].name) && why.contains("no longer among this project's worker accounts"), "{why}");
     assert_eq!(r.told("none of them is set up any more"), 1, "said once");
 
     // Another account is allowed: one review there, and the old one is gone.
-    r.allow(&h2.st, &[&r.reviewers[other]]);
-    r.ticks(&h2.st, 2).await;
+    r.allow(r.st(), &[&r.reviewers[other]]);
+    r.ticks(r.st(), 2).await;
     let now = r.reviewers_of(&a);
-    assert_eq!(now.len(), 1, "{:?} {:?} {:?}", r.summary(), autopilot::history(&h2.st, &a), h2.st.store.items(&a, None).unwrap().iter().map(|i| &i.text).collect::<Vec<_>>());
+    assert_eq!(now.len(), 1, "{:?} {:?} {:?}", r.summary(), autopilot::history(r.st(), &a), r.st().store.items(&a, None).unwrap().iter().map(|i| &i.text).collect::<Vec<_>>());
     assert_ne!(now[0].id, first.id);
     assert_eq!(now[0].account_id.as_deref(), Some(r.reviewers[other].id.as_str()));
     assert!(r.st().store.thread(&first.id).is_err());
 
     // Leaving its account out now changes nothing: it runs, and its verdict counts.
     until("the review to run", LIMIT, || (r.status(&now[0].id) == "working").then_some(())).await;
-    r.allow(&h2.st, &[&r.reviewers[left_out]]);
-    let deadline = Instant::now() + LIMIT;
-    while r.status(&a) != "done" {
-        for e in std::fs::read_dir(r.control()).unwrap().flatten() {
-            if let Some(pid) = e.file_name().to_string_lossy().strip_prefix("ready.") {
-                let head = current_head(&h2.st, &h2.st.store.thread(&a).unwrap()).await.unwrap();
-                let grant = Grant { owner: Owner::Worker, project_id: r.project.id.clone(), thread_id: now[0].id.clone() };
-                let _ = crate::mcp::tools::call(&h2.st, &grant, "record_review", &json!({"id":a,"passed":true,"summary":"ok","expected_sha":head})).await;
-                std::fs::write(r.control().join(format!("release.{pid}")), "").unwrap();
-            }
-        }
-        r.ticks(&h2.st, 1).await;
-        assert!(Instant::now() < deadline, "{:?}", r.summary());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    r.allow(r.st(), &[&r.reviewers[left_out]]);
+    r.drive("the review to count", true, &mut pass, &Mutex::new(vec![]), |r| r.status(&a) == "done").await;
     assert_eq!(r.reviewers_of(&a).len(), 1);
 }
 
