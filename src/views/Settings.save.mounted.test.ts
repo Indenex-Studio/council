@@ -359,3 +359,24 @@ it("keeps the second Save's own content when the first one fails", async () => {
   expect(await store()).toMatchObject({ max_workers: 5, auto_approve: "off" });
   expect(value("#aa")).toBe("all");
 });
+
+it.each(["during", "after"])("refuses to undo a change made elsewhere to what was typed during a save, with Save clicked %s it", async (when) => {
+  await reopen({ command_allowlist: ["cargo test", "rm"], max_workers: 3 });
+  const release = slow();
+  await type("#un", "Ada");
+  await click("Save");
+  await tab("Workers");
+  await type("#al", "cargo test\nrm\nnpm test");
+  await type("#mw", "5");
+  if (when === "during") await click("Save");
+  await elsewhere({ command_allowlist: ["cargo test"], max_workers: 1 });
+  await release();
+  expect([value("#mw"), value("#al")]).toEqual(["5", "cargo test\nrm\nnpm test"]);
+  if (when === "after") await click("Save");
+  await release();
+  await vi.waitFor(() => expect(text()).toContain("changed elsewhere meanwhile"));
+  expect(await store()).toMatchObject({ user_name: "Ada", command_allowlist: ["cargo test"], max_workers: 1 });
+  await vi.waitFor(() => expect(app.settings!.max_workers).toBe(1));
+  await click("Discard");
+  expect([value("#mw"), value("#al")]).toEqual(["1", "cargo test"]);
+});

@@ -42,10 +42,11 @@
     };
   });
 
-  function edit(settings: Settings) {
-    const base = edits.reset ? resetTypography(settings, scope) : settings;
-    const next = setPreferences(base, scope, edits.pending);
-    return edits.zoom === undefined ? next : setPreferences(next, "global", { ui_zoom: edits.zoom });
+  function edit(settings: Settings, e: AppearanceEdits = edits) {
+    const to: Scope = e.project ? { project: e.project } : "global";
+    const base = e.reset ? resetTypography(settings, to) : settings;
+    const next = setPreferences(base, to, e.pending);
+    return e.zoom === undefined ? next : setPreferences(next, "global", { ui_zoom: e.zoom });
   }
   const draft = $derived.by(() => {
     if (!app.settings || !dirty) return app.settings;
@@ -68,17 +69,25 @@
     error = status = "";
   }
 
+  /** Drops what was saved. This editor may have been closed and opened again meanwhile, and something else changed in it. */
+  function settle(sent: AppearanceEdits) {
+    edits.pending = Object.fromEntries(Object.entries(edits.pending).filter(([k, v]) => v !== sent.pending[k as keyof Type]));
+    if (sent.reset) edits.reset = false;
+    if (edits.zoom === sent.zoom) edits.zoom = undefined;
+  }
+
   async function persist(patch?: GlobalPatch | ProjectPatch) {
     if (busy || !draft) return;
     const control = document.activeElement;
+    const sent = $state.snapshot(edits) as AppearanceEdits;
     busy = true;
     error = status = "";
     // Controls stay disabled while the store rebases these edits on freshly read settings.
-    const result = patch ? await appearance.set(scope, patch) : await appearance.save(edit);
+    const result = patch ? await appearance.set(scope, patch) : await appearance.save(s => edit(s, sent));
     if (!result.ok) error = result.message;
     else {
       app.settings = result.settings;
-      if (!patch) discard();
+      if (!patch) settle(sent);
       status = patch ? "Colors saved." : "Changes saved.";
     }
     busy = false;

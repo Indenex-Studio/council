@@ -31,16 +31,16 @@
     if (!draft && app.settings) load();
   });
 
-  /** What the form held at one moment: its settings, and the two lists as they were typed. */
-  type Form = { form: Settings | null; allow: string; sites: string };
+  /** What the form held at one moment: its settings, the two lists as they were typed, and the settings it showed edits of. */
+  type Form = { form: Settings | null; allow: string; sites: string; base: Settings | null };
   let saving = false;
   /** The form as it was when Save was clicked during another save. What was typed after that click isn't submitted. */
   let next: Form | null = null;
   /** Discard was clicked while a save was under way. */
   let discarded = false;
   /** The form as it was last saved or discarded. What differs from it was typed since. */
-  let mark: Form = { form: null, allow: "", sites: "" };
-  const marked = (): Form => ({ form: edited(), allow: allowText, sites: sitesText });
+  let mark: Form = { form: null, allow: "", sites: "", base: null };
+  const marked = (): Form => ({ form: edited(), allow: allowText, sites: sitesText, base });
 
   async function save() {
     next = marked();
@@ -55,41 +55,46 @@
     saving = false;
   }
   async function saveNow(form: Form) {
-    const sent = form.form;
-    if (!sent || !base) return;
+    const { form: sent, base: from } = form;
+    if (!sent || !from) return;
     mark = form;
     discarded = false;
     saveErr = saveMsg = null;
     try {
-      // Only what differs from `base` is changed: the rest may be newer than this form.
-      await app.saveSettings(sent, base);
-      showCurrent();
+      // Only what differs from `from` is changed: the rest may be newer than this form.
+      await app.saveSettings(sent, from);
+      showCurrent(sent);
       saveMsg = "Saved.";
       void app.refreshStatus();
     } catch (e) {
       saveErr = String(e);
       // So that Discard shows the current settings when they were changed elsewhere.
       app.settings = await api.settingsGet().catch(() => app.settings);
-      if (discarded) showCurrent();
+      if (discarded) showCurrent(from);
     }
   }
-  /** Shows the settings as they are now, keeping only what was typed since `mark`. A waiting save keeps what was typed up to its click. */
-  function showCurrent() {
+  /** Shows the settings as they are now, keeping only what was typed since `mark`. A waiting save keeps what was typed up to its click.
+   *  `expected` is how they would be if nothing else had changed them. */
+  function showCurrent(expected: Settings) {
     const typed = marked();
     if (next) {
-      showSince(next);
+      showSince(next, expected);
       next = marked();
     }
-    showSince(typed);
+    showSince(typed, expected);
   }
-  function showSince(typed: Form) {
+  function showSince(typed: Form, expected: Settings) {
     load();
-    if (!typed.form || !draft) return;
+    if (!typed.form || !draft || !base) return;
+    // Typed without seeing a change made elsewhere meanwhile: the next save has to be refused, not undo that change.
+    const kept = (k: string) => Object.assign(base!, { [k]: expected[k as keyof Settings] });
     for (const [k, v] of Object.entries(typed.form)) {
-      if (k !== "command_allowlist" && k !== "allowed_sites" && JSON.stringify(v) !== JSON.stringify(mark.form?.[k as keyof Settings])) Object.assign(draft, { [k]: v });
+      if (k === "command_allowlist" || k === "allowed_sites" || JSON.stringify(v) === JSON.stringify(mark.form?.[k as keyof Settings])) continue;
+      Object.assign(draft, { [k]: v });
+      kept(k);
     }
-    if (typed.allow !== mark.allow) allowText = typed.allow;
-    if (typed.sites !== mark.sites) sitesText = typed.sites;
+    if (typed.allow !== mark.allow) { allowText = typed.allow; kept("command_allowlist"); }
+    if (typed.sites !== mark.sites) { sitesText = typed.sites; kept("allowed_sites"); }
   }
 
 

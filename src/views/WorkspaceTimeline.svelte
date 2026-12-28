@@ -42,11 +42,14 @@
   /** Something happened since this page was read. */
   let outdated = $state(false);
   let visit = 0;
+  /** Whether the worker list was there when this page was read. */
+  let listed = false;
 
   async function load(id: string) {
     const mine = ++visit;
     loading = true;
     outdated = false;
+    listed = !!projects.threads[id];
     const missing: string[] = [];
     async function read<T>(name: string, request: Promise<T>, use: (value: T) => void) {
       try {
@@ -98,6 +101,12 @@
       visit++;
       for (const s of subscriptions) void s.then(stop => stop(), () => {});
     };
+  });
+
+  // Opened before the worker list arrived: read again with the workers.
+  $effect(() => {
+    const id = projectId;
+    if (projects.threads[id] && !listed) untrack(() => void load(id));
   });
 
   // Open decisions come from the store alone. A chat read before one was closed still lists it.

@@ -202,3 +202,19 @@ it("keeps its place when the project list reloads", async () => {
   expect(ipc.mock.calls.length).toBe(calls);
   expect(titles()).toContain("p note");
 });
+
+it("reads the workers once their list arrives after the page was opened", async () => {
+  const threads = projects.threads;
+  projects.threads = {};
+  await start();
+  const reads = () => ipc.mock.calls.filter(([cmd]) => cmd === "thread_get").length;
+  const before = reads();
+  expect(titles()).not.toContain("Error");
+  projects.threads = threads;
+  await settle();
+  expect(titles()).toContain("Error");
+  expect(reads()).toBe(before + 1);
+  projects.threads = { ...threads };
+  await settle();
+  expect(reads()).toBe(before + 1);
+});

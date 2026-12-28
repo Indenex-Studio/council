@@ -208,3 +208,23 @@ it("remembers the saved global theme for the next start, never a project's", asy
   await click("Driftwood", "Colors saved");
   expect(remembered()).toBe("driftwood");
 });
+
+it("keeps what is changed in a reopened editor while an earlier save finishes", async () => {
+  await slide("Weight", "600");
+  let finish!: () => void;
+  const wait = new Promise<void>(done => (finish = done));
+  patch.mockImplementationOnce(async sent => { await wait; return api.preferencesPatch(sent); });
+  await click("Save changes");
+  button("General", ".settings").click();
+  await settle();
+  button("Appearance", ".settings").click();
+  await settle();
+  await slide("Text size", "20");
+  finish();
+  await vi.waitFor(async () => expect(resolvePreferences(await api.settingsGet()).typography.weight).toBe(600));
+  await settle();
+  expect(resolvePreferences(await api.settingsGet()).typography.text_size).toBe(22);
+  expect(look().size).toBe("20px");
+  await click("Save changes", "Changes saved");
+  expect(resolvePreferences(await api.settingsGet()).typography).toMatchObject({ weight: 600, text_size: 20 });
+});
