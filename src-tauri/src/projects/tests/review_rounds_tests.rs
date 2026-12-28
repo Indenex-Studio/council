@@ -145,7 +145,7 @@ async fn the_users_instructions_reach_every_reviewer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_that_is_not_complete_counts_for_nothing() {
     for route in ROUTES {
-        for case in ["omission", "fake", "contradiction", "evidence", "preflight", "not_applicable", "none"] {
+        for case in ["omission", "fake", "contradiction", "evidence", "preflight", "skipped", "same_finding", "not_applicable", "none"] {
             let name = format!("{route}, {case}");
             let v = start(route).await;
             let mut report = v.report("PASS", "").await;
@@ -155,6 +155,15 @@ async fn a_report_that_is_not_complete_counts_for_nothing() {
                 "contradiction" => "The report's verdict is",
                 "evidence" => { report["proof"] = json!({}); "The proof lists no run" }
                 "preflight" => { report["proof"]["runs"] = json!([{"command": "python3 scripts/proof.py --check", "result": "passed", "exit_code": 0, "summary": "All 9 tools are there"}]); "really ran" }
+                "skipped" => { report["proof"]["runs"][0]["summary"] = json!("0 passed, 12 skipped"); "No test passed" }
+                // Another spelling of a number is no second finding.
+                "same_finding" => {
+                    report = v.report("FAIL", "Old settings are lost").await;
+                    let mut again = report["findings"][0].clone();
+                    again["id"] = json!("R01");
+                    report["findings"].as_array_mut().unwrap().push(again);
+                    "Finding R01: write an earlier finding's number exactly"
+                }
                 // A problem with something that doesn't apply charges nobody.
                 "not_applicable" => {
                     report = v.report("FAIL", "Old settings are lost").await;
@@ -165,7 +174,7 @@ async fn a_report_that_is_not_complete_counts_for_nothing() {
                 }
                 _ => "report",
             });
-            if matches!(case, "contradiction" | "not_applicable") { word = "FAIL"; }
+            if matches!(case, "contradiction" | "not_applicable" | "same_finding") { word = "FAIL"; }
             let told = v.answer(word, &v.head, "All good.", (case != "none").then_some(&report)).await.unwrap_or_else(|| panic!("{name}: nobody told the reviewer"));
             assert!(told.contains(want) && told.contains("doesn't count"), "{name}: {told}");
             v.counts_for_nothing(&name).await;
@@ -276,6 +285,13 @@ async fn a_review_from_before_reports_still_counts() {
             assert_eq!(v.verdicts(), [if word == "PASS" { "passed" } else { "failed" }], "{route}");
             assert_eq!(review_gate(&v.st, &v.t).await.is_ok(), word == "PASS");
             assert!(fixture::saved(&v.st.store, &v.t.id).is_empty());
+            // That was its one verdict: the next needs a report, also for the same commit.
+            assert!(!crate::projects::review_rounds::is_legacy(&v.st.store, &v.r.id), "{route}");
+            if route == "local" {
+                let other = if word == "PASS" { "FAIL" } else { "PASS" };
+                assert!(v.answer(other, &v.head, "Read it again.", None).await.is_some());
+                assert_eq!(v.verdicts().len(), 1);
+            }
             v.end().await;
         }
     }
@@ -576,4 +592,22 @@ async fn nothing_private_is_sent_to_a_cloud_reviewer() {
     crate::mcp::tools::call(&st, &g, "message_worker", &json!({"id": r.id, "text": "Try it with password = demo-value"})).await.unwrap();
     let said = texts(&st, &r.id);
     assert!(said.iter().any(|x| x.contains("Try it with password = [withheld]")) && !said.iter().any(|x| x.contains("demo-value")), "{said:?}");
+}
+
+/// The same command in two folders is two proofs, on every route.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_in_one_folder_is_none_for_another() {
+    for route in ROUTES {
+        let v = start_on(route, "Review it", |d, _, _| fs::write(d.path().join("rules"), "```\ncd ui\nnpm test\ncd ../api\nnpm test\n```\n").unwrap()).await;
+        assert!(v.r.task.contains("[run:cd ui && npm test]") && v.r.task.contains("[run:cd api && npm test]"), "{route}: {}", v.r.task);
+        let whole = v.report("PASS", "").await;
+        let mut half = whole.clone();
+        half["proof"]["runs"].as_array_mut().unwrap().truncate(1);
+        let told = v.answer("PASS", &v.head, "All good.", Some(&half)).await.unwrap();
+        assert!(told.contains("run:cd api && npm test"), "{route}: {told}");
+        v.counts_for_nothing(route).await;
+        v.answer("PASS", &v.head, "All good.", Some(&whole)).await;
+        assert_eq!(v.verdicts(), ["passed"], "{route}");
+        v.end().await;
+    }
 }

@@ -56,7 +56,7 @@ The report is one JSON object:
  \"checks\": [{\"id\": \"REQ-1\", \"status\": \"checked\", \"evidence\": \"what you read or ran and what it showed\"},
             {\"id\": \"upgrades\", \"status\": \"not_applicable\", \"reason\": \"why it doesn't apply\"},
             {\"id\": \"proof\", \"status\": \"blocked\", \"reason\": \"exactly what is missing\"}],
- \"proof\": {\"tree\": \"<git rev-parse <commit>^{tree}, where you ran it>\", \"runs\": [{\"command\": \"exactly what you ran\", \"result\": \"passed\" | \"failed\", \"exit_code\": 0, \"summary\": \"e.g. 212 tests, 0 failed\"}]},
+ \"proof\": {\"tree\": \"<git rev-parse <commit>^{tree}, where you ran it>\", \"runs\": [{\"command\": \"exactly what you ran, as cd <folder> && <command> when it ran below the top folder\", \"result\": \"passed\" | \"failed\", \"exit_code\": 0, \"summary\": \"e.g. 212 passed, 0 failed, 3 skipped\"}]},
  \"findings\": [{\"id\": \"F1\", \"check\": \"REQ-1\", \"severity\": \"blocking\" | \"follow_up\", \"kind\": \"crash\", \"title\": \"...\", \"locations\": [\"src/a.rs:12\", \"src/b.rs:40\"],
                \"reproduction\": \"steps or input, what happens, what should happen\", \"acceptance\": \"what must be true for this to be fixed\"}]}
 Every id of the checklist appears in `checks` exactly once, with its own evidence, and no other id does. Changed files, the proof and the project's own proof command are checked or blocked, never not_applicable. Another command may be not_applicable when the rules say so or the project's own proof runs it too. A set-up or preflight command, a filter or a part of a command is no proof. `check` names the checklist item a finding belongs to, and that item is `checked`: you found it by looking. Council gives each finding of a complete report a lasting number (R1, R2 ...); to report an earlier one again, use its R number as `id`. Council checks the report against the checklist and the commit. An incomplete or contradictory one doesn't count, and Council tells you what is missing.
@@ -137,7 +137,7 @@ pub fn text(round: &str, t: &Thread, spec: &Spec, route: Route, back: &Backgroun
     match spec.commands.as_deref() {
         Some([]) => s.push_str("\nNeither the user's instructions nor the repository's rules name a build or test as a command. Find out what the project has, and run it for `proof`.\n"),
         Some(all) => {
-            s.push_str("\nBuilds and tests the project asks for. Each is an item: run it whole on this commit, as written here, and list it in the proof:\n");
+            s.push_str("\nBuilds and tests the project asks for. Each is an item: run it whole on this commit, as written here and in the folder it names (the top folder when it names none), and list it in the proof:\n");
             let rows: Vec<String> = all.iter().map(|r| format!("[run:{}] from {}{}", r.command, r.source, if r.dropped { ", before this commit changed it" } else if r.whole { ", the project's own proof: never not_applicable" } else { "" })).collect();
             s.push_str(&quote(round, "runs", &rows.join("\n")));
         }
@@ -151,7 +151,7 @@ pub fn text(round: &str, t: &Thread, spec: &Spec, route: Route, back: &Backgroun
     s.push_str(FORM);
     s.push('\n');
     s.push_str(&match route {
-        Route::Local => format!("When you are done, call record_review with id \"{0}\", expected_sha \"{1}\", a summary, the report, and passed true for PASS or false for FAIL and BLOCKED. Every run in the proof is one you started through `verify` with commit \"{1}\" and fresh true: Council compares them with its own records, and a result it reused from someone else is no proof of yours. If it says the report is incomplete, complete it and call it again.\n", t.id, spec.head),
+        Route::Local => format!("When you are done, call record_review with id \"{0}\", expected_sha \"{1}\", a summary, the report, and passed true for PASS or false for FAIL and BLOCKED. Every run in the proof is one you started through `verify` with commit \"{1}\" and fresh true (the folder goes in `dir` there, and in front of the command in the report): Council compares them with its own records, and a result it reused from someone else is no proof of yours. If it says the report is incomplete, complete it and call it again.\n", t.id, spec.head),
         Route::Codex => format!("End your final message with your summary, then the report in a block that starts with a line ```council-review and ends with a line ```, and then, as the very last line, `COUNCIL_VERDICT: PASS {0}`, `COUNCIL_VERDICT: FAIL {0}` or `COUNCIL_VERDICT: BLOCKED {0}`.\n", spec.head),
         Route::Web => format!("The commit message that hands in your review holds your summary, then the report in a block that starts with a line ```council-review and ends with a line ```, and then the closing lines you were told, the last of them `COUNCIL_VERDICT: PASS {0}`, `COUNCIL_VERDICT: FAIL {0}` or `COUNCIL_VERDICT: BLOCKED {0}`. Everyone who can see the repository can read it, so quote no secrets.\n", spec.head),
     });

@@ -126,8 +126,9 @@ The checklist holds:
 **Builds and tests.** `proof.rs` takes the commands these texts write as code. It leaves out set-up and preflight (`--check`, `--setup`, `npm ci`), examples with
 placeholders, and what a sentence advises against ("never run ..."). The repository's rules are read at the reviewed commit and where the work began. A
 command that the commit itself took out of the rules stays an item, so a commit can't drop its own proof unseen. A script such as `scripts/proof.py` is the project's own
-proof: it is run whole or `blocked`. Any other command may be not applicable with a reason, but a PASS needs at least one of the named ones. If the project names none,
-a PASS needs some build or test that really ran.
+proof: it is run whole or `blocked`. Any other command may be not applicable with a reason, but a PASS needs at least one of the named ones. The folder belongs to the command:
+`cd ui && npm test` is no proof for `cd api && npm test`, and a command without a folder is one for the top of the checkout. In a block of code a `cd` line holds for the lines
+below it. If the project names none, a PASS needs some build or test that really ran.
 
 **Decisions.** One belongs to the job when the worker asked it, when it is the worker's visual sign-off, or when the question names the worker (its id,
 `T12`, "thread 12", "worker 12"). Allow/Deny cards are permissions for one action, so they are left out. When the same question is answered
@@ -192,7 +193,7 @@ The report is one JSON object:
  "checks": [{"id": "REQ-1", "status": "checked", "evidence": "what you read or ran and what it showed"},
             {"id": "upgrades", "status": "not_applicable", "reason": "why it doesn't apply"},
             {"id": "proof", "status": "blocked", "reason": "exactly what is missing"}],
- "proof": {"tree": "<git rev-parse <commit>^{tree}, where you ran it>", "runs": [{"command": "exactly what you ran", "result": "passed" | "failed", "exit_code": 0, "summary": "e.g. 212 tests, 0 failed"}]},
+ "proof": {"tree": "<git rev-parse <commit>^{tree}, where you ran it>", "runs": [{"command": "exactly what you ran, as cd <folder> && <command> when it ran below the top folder", "result": "passed" | "failed", "exit_code": 0, "summary": "e.g. 212 passed, 0 failed, 3 skipped"}]},
  "findings": [{"id": "F1", "check": "REQ-1", "severity": "blocking" | "follow_up", "kind": "crash", "title": "...", "locations": ["src/a.rs:12", "src/b.rs:40"],
                "reproduction": "steps or input, what happens, what should happen", "acceptance": "what must be true for this to be fixed"}]}
 Every id of the checklist appears in `checks` exactly once, with its own evidence, and no other id does. Changed files, the proof and the project's own proof command are checked or blocked, never not_applicable. Another command may be not_applicable when the rules say so or the project's own proof runs it too. A set-up or preflight command, a filter or a part of a command is no proof. `check` names the checklist item a finding belongs to, and that item is `checked`: you found it by looking. Council gives each finding of a complete report a lasting number (R1, R2 ...); to report an earlier one again, use its R number as `id`. Council checks the report against the checklist and the commit. An incomplete or contradictory one doesn't count, and Council tells you what is missing.
@@ -202,7 +203,7 @@ The last part depends on the route:
 
 | Route | How the report is handed in |
 |---|---|
-| Local | "When you are done, call record_review with id "...", expected_sha "...", a summary, the report, and passed true for PASS or false for FAIL and BLOCKED. Every run in the proof is one you started through `verify` with commit "..." and fresh true: Council compares them with its own records, and a result it reused from someone else is no proof of yours. If it says the report is incomplete, complete it and call it again." |
+| Local | "When you are done, call record_review with id "...", expected_sha "...", a summary, the report, and passed true for PASS or false for FAIL and BLOCKED. Every run in the proof is one you started through `verify` with commit "..." and fresh true (the folder goes in `dir` there, and in front of the command in the report): Council compares them with its own records, and a result it reused from someone else is no proof of yours. If it says the report is incomplete, complete it and call it again." |
 | Codex cloud | "End your final message with your summary, then the report in a block that starts with a line \`\`\`council-review and ends with a line \`\`\`, and then, as the very last line, `COUNCIL_VERDICT: PASS <sha>`, `COUNCIL_VERDICT: FAIL <sha>` or `COUNCIL_VERDICT: BLOCKED <sha>`." |
 | Claude web | The same as a commit message on the reviewer's own branch, with the `Council-Done` line above the verdict line |
 
@@ -244,10 +245,11 @@ A report doesn't count when:
 - something is blocked or not applicable without a reason, or a changed file or the proof is called not applicable
 - the commit, the verdict line, the report's verdict, its findings and its runs contradict each other
 - the proof names another tree than the commit's, or a PASS lists no run or a failed one
-- a run has no exit code that fits its result, or a test run doesn't say how many tests passed
-- a `run:` item is called checked and the proof has no such run of the whole command, or a PASS has only set-up and preflight runs
+- a run has no exit code that fits its result, or a test run doesn't say that at least one test passed ("0 passed, 12 skipped" and "12 tests, 12 skipped" don't)
+- a `run:` item is called checked and the proof has no such run of the whole command in its folder, or a PASS has only set-up and preflight runs
 - a PASS comes from a local reviewer, and Council has no passing `verify` run of that command that this reviewer started on this tree, or the last one failed
 - a PASS comes from a review that was told to build nothing on this computer (see the limits)
+- two findings have the same id or are the same finding under two ids (`F1` and the `R1` it was given), or an earlier number is written another way (`R01`)
 - a finding belongs to an item, or repeats an earlier finding, that the report marks not applicable or blocked
 - a finding lacks its title, locations, reproduction or acceptance criteria, or plays down a kind that always blocks
 - Council can't read the commit's tree, changed files or rules. If GitHub was only out of reach, the verdict is read again later
@@ -279,7 +281,7 @@ report it. The coordinator reads all of it with `review_reports`. Follow-ups pas
 The first start with this version creates the tables. In the same step it marks each review that is under way as version 0, for the worker it was started on
 and, where that was recorded, for its commit. A review is under way when Council started it (`review:N`) or the coordinator did with `review_of` and it has no verdict yet, or when
 a read-only worker or the second seat is at work, the last thing it was told names a worker, and it has given no verdict on that worker since. Any other read-only worker gets no exception. Such a reviewer may
-finish without a report, once, on every route, and gets the old reminders. The exception ends when it is given a checklist, and, where the commit wasn't recorded, when
+finish without a report on every route, and gets the old reminders. The exception is good for one accepted verdict on that worker. It also ends when it is given a checklist, and, where the commit wasn't recorded, when
 the worker is told something new. Reviewers that start later need a report. Verdicts recorded earlier keep counting, and a Council that is downgraded ignores the new tables.
 
 ### Limits
@@ -290,6 +292,7 @@ the worker is told something new. Reviewers that start later need a report. Verd
 - Council can't see runs in a cloud environment. It checks the tree, the commands, the results, the exit codes and the contradictions, not that the commands ran.
 - A local reviewer proves its runs through `verify`, which runs only commands the user allows. If the project's proof isn't one of them, or must not run on this computer, the
   review ends with BLOCKED.
+- A folder that the rules mention only in words isn't known. If a command belongs in a folder, the rules should say `cd <folder> && <command>`. Until then the reviewer runs it as written, or explains why it doesn't apply.
 - Commands are found only where the rules write them as code. A proof described in words is left to the `proof` item.
 - Whether evidence is true can't be checked by rule. The rules catch missing, empty and copied evidence.
 - A decision that names no worker isn't found. The coordinator has to put it in the assignment, a message, or the review's task.

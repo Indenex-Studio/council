@@ -432,7 +432,8 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
     };
     let summary = accepted.as_ref().map_or(given.summary.as_str(), |a| a.text.as_str());
     if outcome == Outcome::Blocked {
-        projects::autopilot::blocked(st, reviewer, t, expected, accepted.as_ref().map(|a| a.id.as_str()), summary).await?;
+        projects::autopilot::blocked(st, reviewer, t, expected, accepted.as_ref().map(|a| a.id.as_str()), summary).await
+            .inspect_err(|_| if accepted.is_none() { review_rounds::not_recorded(st, &reviewer.id, &t.id, expected) })?;
         return Ok(format!("Recorded: blocked at {}. That is neither a pass nor a failure.", &expected[..8]));
     }
     let passed = outcome == Outcome::Pass;
@@ -440,7 +441,8 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
     if let Some(a) = &accepted {
         data["report"] = json!({"id": a.id, "version": review_rounds::VERSION, "follow_ups": a.follow_ups});
     }
-    let it = st.store.add_item(&t.id, "review", by, summary, Some(&data), Some(if passed { "passed" } else { "failed" }), None)?;
+    let it = st.store.add_item(&t.id, "review", by, summary, Some(&data), Some(if passed { "passed" } else { "failed" }), None)
+        .inspect_err(|_| if accepted.is_none() { review_rounds::not_recorded(st, &reviewer.id, &t.id, expected) })?;
     emit(&sink, &t.id, "item", json!({"item": it}));
     if !passed {
         projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;

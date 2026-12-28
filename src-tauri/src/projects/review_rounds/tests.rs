@@ -109,7 +109,7 @@ fn a_pass_needs_its_own_proof_of_this_tree() {
     refused(&v, Outcome::Pass, "always apply: proof");
     // Set-up, a preflight, an empty run and a result that contradicts itself prove nothing.
     for (command, code, summary, why) in [("python3 scripts/proof.py --check", 0, "All 9 tools are there", "really ran"), ("npm ci", 0, "Installed 300 packages", "really ran"),
-        ("cargo test", 0, "ok, 0 passed", "How many tests"), ("cargo test", 0, "It works fine", "How many tests"), ("cargo test", 101, "12 tests", "exit_code")] {
+        ("cargo test", 0, "ok, 0 passed", "No test passed"), ("cargo test", 0, "0 passed, 12 skipped", "No test passed"), ("cargo test", 0, "It works fine", "No test passed"), ("cargo test", 101, "12 tests", "exit_code")] {
         refused(&with(json!({"tree": TREE, "runs": [{"command": command, "result": "passed", "exit_code": code, "summary": summary}]})), Outcome::Pass, why);
     }
     refused(&with(json!({"tree": TREE, "runs": [{"command": "cargo test", "result": "passed", "summary": "12 tests"}]})), Outcome::Pass, "exit_code");
@@ -117,6 +117,18 @@ fn a_pass_needs_its_own_proof_of_this_tree() {
     for unknown in [Spec { commands: None, ..spec() }, Spec { files: None, ..spec() }, Spec { tree: None, ..spec() }] {
         assert!(!check(&unknown, &base, Outcome::Pass).is_empty());
     }
+}
+
+/// Two parts of a project with the same command: one run can't stand for both.
+#[test]
+fn a_run_counts_for_its_own_folder() {
+    let mut s = spec();
+    s.commands = Some(proof::commands("- UI: `cd ui && npm test`\n- API: `cd api && npm test`", "AGENTS.md"));
+    let mut v = complete(&s, "PASS", "");
+    assert!(check(&s, &v, Outcome::Pass).is_empty());
+    v["proof"]["runs"].as_array_mut().unwrap().truncate(1);
+    let p = check(&s, &v, Outcome::Pass).join("\n");
+    assert!(p.contains("run:cd api && npm test") && !p.contains("run:cd ui && npm test"), "{p}");
 }
 
 /// What the project asks for has to be run whole: a preflight, a part or another command isn't it.
@@ -205,7 +217,7 @@ fn findings_need_everything_the_worker_needs() {
     for (field, value, why) in [
         ("title", json!(""), "lacks: title"), ("locations", json!([]), "lacks: locations"), ("reproduction", json!("see above"), "lacks: reproduction"),
         ("acceptance", json!("fixed"), "lacks: acceptance"), ("severity", json!("minor"), "severity must be"), ("kind", json!("style"), "its kind must be one of"),
-        ("check", json!("REQ-77"), "names no item"), ("id", json!(""), "needs an id"), ("id", json!("R4"), "gave no finding of this job that number"),
+        ("check", json!("REQ-77"), "names no item"), ("id", json!(""), "needs an id"), ("id", json!("R4"), "gave no finding of this job that number"), ("id", json!("R01"), "exactly as Council gave it"), ("id", json!("R+1"), "exactly as"), ("id", json!("r1"), "exactly as"),
     ] {
         let mut v = fail.clone();
         v["findings"][0][field] = value;
@@ -423,6 +435,14 @@ fn findings_keep_their_number() {
         let all = store::findings(&s, &t.id).unwrap();
         assert!(all.len() == 3 && all.iter().all(|k| k.open && k.finding.blocking()) && all[0].finding.title == "Panics on empty input", "{all:?}");
     }
+    // Its own id for a finding and that finding's number are one finding.
+    let mut twice = v.clone();
+    twice["findings"][1]["id"] = json!("R1");
+    let r = report::parse(&twice.to_string()).unwrap();
+    assert!(store::doubled(&s, "r1", &t.id, HEAD, &r).unwrap()[0].contains("F1 and R1 are the same finding, R1"));
+    assert!(store::doubled(&s, "r2", &t.id, HEAD, &report::parse(&v.to_string()).unwrap()).unwrap().is_empty());
+    let new = store::New { round: None, reviewer: "r1", target: &t.id, head: HEAD, state: "complete", verdict: "FAIL", source: None, body: "raw", report: Some(&r), problems: &[] };
+    assert!(store::save(&s, &new).is_err() && store::reports(&s, &t.id).unwrap().len() == 5, "nothing of it is saved");
     // The next commit: one is fixed, one comes back under its number, one is new.
     let next = "d".repeat(40);
     let mut v = complete(&base, "FAIL", "Still drops the last line");
@@ -499,7 +519,10 @@ fn only_reviews_under_way_at_the_update_are_legacy() {
         }
     }
     assert!(!store::legacy(&s, &pinned, &t.id, &next).unwrap() && !store::legacy(&s, &own, &t.id, &next).unwrap(), "only the commit it was started on");
-    store::use_legacy(&s, &asked, &t.id, HEAD).unwrap();
+    // One verdict, whatever the commit. One that couldn't be recorded can be given again.
+    assert!(store::use_legacy(&s, &asked, &t.id, HEAD).unwrap() && !store::use_legacy(&s, &asked, &t.id, HEAD).unwrap());
+    assert!(!store::legacy(&s, &asked, &t.id, HEAD).unwrap() && !store::is_legacy(&s, &asked));
+    store::return_legacy(&s, &asked, &t.id, HEAD).unwrap();
     assert!(store::legacy(&s, &asked, &t.id, HEAD).unwrap() && !store::legacy(&s, &asked, &t.id, &next).unwrap(), "one commit only");
     // A checklist ends the exception for good.
     store::add_round(&s, "new", Some(&pinned), &t.id, &spec()).unwrap();

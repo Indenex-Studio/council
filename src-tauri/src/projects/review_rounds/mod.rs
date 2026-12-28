@@ -304,6 +304,7 @@ pub(crate) async fn check(st: &AppState, reviewer: &Thread, t: &Thread, head: &s
     };
     if let Some(r) = &report {
         problems.extend(report::problems(spec, r, given.outcome, head));
+        problems.extend(store::doubled(&st.store, &reviewer.id, &t.id, head, r)?);
         let answered: BTreeSet<&str> = r.checks.iter().map(|e| e.id.trim()).collect();
         for c in spec.checks.iter().filter(|c| c.kind == Kind::Decision && !answered.contains(c.id.as_str())) {
             problems.push(format!("{}{} {}", c.id, if before.contains(&c.id) { ":" } else { " is new, decided while you reviewed:" }, c.text));
@@ -322,7 +323,7 @@ pub(crate) async fn check(st: &AppState, reviewer: &Thread, t: &Thread, head: &s
 /// existed. An `Incomplete` error is the reviewer's to fix.
 pub(crate) fn accept(st: &AppState, reviewer: &Thread, t: &Thread, head: &str, given: &Given<'_>, checked: Checked) -> Result<Option<Accepted>> {
     let Checked::Report { round, report, problems } = checked else {
-        store::use_legacy(&st.store, &reviewer.id, &t.id, head)?;
+        ensure!(store::use_legacy(&st.store, &reviewer.id, &t.id, head)?, "This review already gave its verdict. Call review_checklist for a new one");
         return Ok(None);
     };
     let state = if problems.is_empty() && report.is_some() { "complete" } else { "incomplete" };
@@ -333,6 +334,13 @@ pub(crate) fn accept(st: &AppState, reviewer: &Thread, t: &Thread, head: &str, g
     match report {
         Some(r) if problems.is_empty() => Ok(Some(Accepted { text: shown(&id, &given.summary, &r, &numbers, head), follow_ups: r.findings.iter().filter(|f| !f.blocking()).count(), id })),
         _ => Err(Incomplete { problems, cloud: reviewer.cloud }.into()),
+    }
+}
+
+/// An accepted verdict couldn't be recorded: a review from before reports may give it again.
+pub(crate) fn not_recorded(st: &AppState, reviewer: &str, target: &str, head: &str) {
+    if let Err(e) = store::return_legacy(&st.store, reviewer, target, head) {
+        eprintln!("council: a review from before reports can't be repeated: {e:#}");
     }
 }
 

@@ -4,7 +4,7 @@
 //! in a fenced `council-review` block above its `COUNCIL_VERDICT` line.
 
 use super::checklist::{Kind, Spec};
-use super::proof::{runs, shows, Shows};
+use super::proof::{runs, shows, tests_passed, Shows};
 use crate::projects::cloud::{Outcome, VERDICT_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,7 +110,9 @@ impl Finding {
 }
 
 pub fn r_number(id: &str) -> Option<i64> {
-    id.trim().strip_prefix('R')?.parse().ok().filter(|n| *n > 0)
+    let id = id.trim();
+    // Only as Council writes it: `R01` is no other name for `R1`.
+    id.strip_prefix('R')?.parse().ok().filter(|n| *n > 0 && id == format!("R{n}"))
 }
 
 /// A cloud reviewer's message, taken apart.
@@ -349,10 +351,9 @@ fn proof(spec: &Spec, r: &Report, tree: &str, verdict: Outcome, out: &mut Vec<St
     if runs.iter().any(|x| x.command.trim().is_empty() || !matches!((x.result.as_str(), x.exit_code), ("passed", Some(0)) | ("failed", Some(1..) | Some(..=-1))) || x.summary.trim().is_empty()) {
         out.push("Every run in the proof needs its command, a result (passed or failed), the exit_code that goes with it (0 only for passed) and a summary such as the number of tests.".into());
     }
-    let counted = |s: &str| s.split(|c: char| !c.is_ascii_digit()).any(|n| n.bytes().any(|b| b != b'0'));
-    let uncounted: Vec<String> = runs.iter().filter(|x| x.passed() && shows(&x.command) >= Shows::Tests && !counted(&x.summary)).map(|x| format!("`{}`", x.command.trim())).collect();
+    let uncounted: Vec<String> = runs.iter().filter(|x| x.passed() && shows(&x.command) >= Shows::Tests && !tests_passed(&x.summary)).map(|x| format!("`{}`", x.command.trim())).collect();
     if !uncounted.is_empty() {
-        out.push(format!("How many tests passed in {}? A run that tested nothing proves nothing.", list(&uncounted)));
+        out.push(format!("No test passed in {}, or the summary doesn't say how many did (for example \"212 passed, 0 failed, 3 skipped\"). A run that tested nothing proves nothing.", list(&uncounted)));
     }
     let failed: Vec<String> = runs.iter().filter(|x| x.result == "failed").map(|x| format!("`{}`", x.command.trim())).collect();
     if !failed.is_empty() && verdict == Outcome::Pass {
@@ -376,7 +377,7 @@ fn required(spec: &Spec, r: &Report, verdict: Outcome, out: &mut Vec<String>) {
         }
     }
     if !unrun.is_empty() {
-        out.push(format!("Marked checked, but the proof has no such run of the whole command: {}. A part of it, a filter or a preflight doesn't count.", list(&unrun)));
+        out.push(format!("Marked checked, but the proof has no such run of the whole command: {}. A part of it, a filter, a preflight or the same command in another folder doesn't count.", list(&unrun)));
     }
     if !skipped.is_empty() {
         out.push(format!("The project's own proof always applies: {}. Run it, or mark it blocked with what is missing.", list(&skipped)));
@@ -396,6 +397,10 @@ fn findings(spec: &Spec, r: &Report, out: &mut Vec<String>) {
         let name = if f.id.trim().is_empty() { format!("Finding {}", i + 1) } else { format!("Finding {}", f.id.trim()) };
         if f.id.trim().is_empty() || !names.insert(f.id.trim()) {
             out.push(format!("{name} needs an id of its own, such as F1."));
+        }
+        let digits = f.id.trim().strip_prefix(['R', 'r']).map(|n| n.trim_start_matches(['+', ' ', '-']));
+        if f.known().is_none() && digits.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+            out.push(format!("{name}: write an earlier finding's number exactly as Council gave it, such as R1, and use an id such as F1 for a new one."));
         }
         if let Some(n) = f.known() {
             if !spec.known_findings.contains(&n) {

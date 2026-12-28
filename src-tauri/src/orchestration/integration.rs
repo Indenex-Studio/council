@@ -22,6 +22,11 @@ fn fake_proof(st: &AppState, a: &Account, id: &str) {
 }
 
 fn fixture() -> (Arc<AppState>, ProjectInput, String, Account, Account) {
+    fixture_in(Path::new("/run/media/system/NVME2TB/WAR/council-test"))
+}
+
+/// A fixture for a test that writes to Council's folders: each has its own.
+fn fixture_in(root: &Path) -> (Arc<AppState>, ProjectInput, String, Account, Account) {
     let store = Store::in_memory().unwrap();
     let a = store
         .add_account(BackendKind::Codex, "fake-a", None)
@@ -44,7 +49,7 @@ fn fixture() -> (Arc<AppState>, ProjectInput, String, Account, Account) {
         ..Default::default()
     };
     let state = Arc::new(AppState::new(
-        Paths::under(Path::new("/run/media/system/NVME2TB/WAR/council-test")),
+        Paths::under(root),
         store,
         settings,
     ));
@@ -1163,7 +1168,9 @@ fn t197_complexity_or_context_alone_requires_routing() {
 #[tokio::test]
 async fn t197_critical_publication_requires_current_independent_verdicts() {
     use crate::mcp::{tools, Grant, Owner};
-    let (st, _, p, a, b) = fixture();
+    // Verification records are written there.
+    let own = tempfile::tempdir().unwrap();
+    let (st, _, p, a, b) = fixture_in(own.path());
     let c = st
         .store
         .add_account(

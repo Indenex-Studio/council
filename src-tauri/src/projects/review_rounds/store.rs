@@ -16,6 +16,8 @@ CREATE TABLE review_rounds(
     version INTEGER NOT NULL,
     scope TEXT NOT NULL DEFAULT 'full',
     spec TEXT NOT NULL DEFAULT '{}',
+    -- version 0 only: when its one verdict without a report was accepted
+    used_at INTEGER,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX review_rounds_reviewer ON review_rounds(reviewer);
@@ -132,8 +134,8 @@ fn under_way(tx: &Connection) -> Result<()> {
 }
 
 /// The part of a query that finds this reviewer's exception, if it still has one: it ends when the
-/// reviewer is given a checklist.
-const LEGACY: &str = "l.reviewer=?1 AND l.version=0 AND NOT EXISTS(SELECT 1 FROM review_rounds v WHERE v.reviewer=?1 AND v.version>0)";
+/// reviewer is given a checklist, and with its first verdict that counts.
+const LEGACY: &str = "l.reviewer=?1 AND l.version=0 AND l.used_at IS NULL AND NOT EXISTS(SELECT 1 FROM review_rounds v WHERE v.reviewer=?1 AND v.version>0)";
 
 /// Whether this review began before reports existed, and may still end without one: only on its own
 /// worker, and only for its commit. If that wasn't recorded, it is the first one it judges, as long
@@ -151,8 +153,17 @@ pub fn is_legacy(store: &Store, reviewer: &str) -> bool {
     store.conn().query_row(&format!("SELECT EXISTS(SELECT 1 FROM review_rounds l WHERE {LEGACY})"), [reviewer], |r| r.get(0)).unwrap_or(false)
 }
 
-pub fn use_legacy(store: &Store, reviewer: &str, target: &str, head: &str) -> Result<()> {
-    store.conn().execute("UPDATE review_rounds SET head=?3 WHERE reviewer=?1 AND target=?2 AND version=0 AND head IS NULL", params![reviewer, target, head])?;
+/// Take the exception for this verdict. False when it is gone: it is good for one.
+pub fn use_legacy(store: &Store, reviewer: &str, target: &str, head: &str) -> Result<bool> {
+    if !legacy(store, reviewer, target, head)? {
+        return Ok(false);
+    }
+    Ok(store.conn().execute("UPDATE review_rounds SET head=?3, used_at=?4 WHERE reviewer=?1 AND target=?2 AND version=0 AND used_at IS NULL", params![reviewer, target, head, now_ms()])? > 0)
+}
+
+/// The verdict couldn't be recorded after all.
+pub fn return_legacy(store: &Store, reviewer: &str, target: &str, head: &str) -> Result<()> {
+    store.conn().execute("UPDATE review_rounds SET used_at=NULL WHERE reviewer=?1 AND target=?2 AND head=?3 AND version=0", params![reviewer, target, head])?;
     Ok(())
 }
 
@@ -236,7 +247,9 @@ pub fn save(store: &Store, n: &New) -> Result<(String, Vec<i64>)> {
     // that report.
     if let Some(r) = n.report.filter(|_| n.state == "complete") {
         for f in &r.findings {
-            numbers.push(number(&tx, n, f, &id, now)?);
+            let k = number(&tx, n, f, &id, now)?;
+            anyhow::ensure!(!numbers.contains(&k), "Two findings of one report are R{k}");
+            numbers.push(k);
         }
         // An earlier finding that was looked at and not reported again is dealt with.
         for e in r.checks.iter().filter(|e| e.status != "blocked") {
@@ -257,12 +270,29 @@ pub fn save(store: &Store, n: &New) -> Result<(String, Vec<i64>)> {
     Ok((id, numbers))
 }
 
+/// The number a finding already has, by its `R` number or as this reviewer's own at this commit.
+fn has_number(c: &Connection, reviewer: &str, target: &str, head: &str, f: &Finding) -> Result<Option<i64>> {
+    Ok(match f.known() {
+        Some(k) => c.query_row("SELECT n FROM review_findings WHERE target=?1 AND n=?2", params![target, k], |r| r.get(0)).optional()?,
+        None => c.query_row("SELECT n FROM review_findings WHERE target=?1 AND reviewer=?2 AND first_head=?3 AND key=?4", params![target, reviewer, head, f.id.trim()], |r| r.get(0)).optional()?,
+    })
+}
+
+/// Findings of one report that are the same finding of the job under two ids.
+pub fn doubled(store: &Store, reviewer: &str, target: &str, head: &str, r: &Report) -> Result<Vec<String>> {
+    let c = store.conn();
+    let mut seen: std::collections::BTreeMap<i64, Vec<&str>> = Default::default();
+    for f in &r.findings {
+        if let Some(n) = has_number(&c, reviewer, target, head, f)? {
+            seen.entry(n).or_default().push(f.id.trim());
+        }
+    }
+    Ok(seen.into_iter().filter(|(_, ids)| ids.len() > 1).map(|(n, ids)| format!("{} are the same finding, R{n}. Report it once, and give another problem an id you haven't used on this commit.", ids.join(" and "))).collect())
+}
+
 fn number(tx: &Connection, n: &New, f: &Finding, report: &str, now: i64) -> Result<i64> {
     let body = serde_json::to_string(f)?;
-    let known: Option<i64> = match f.known() {
-        Some(k) => tx.query_row("SELECT n FROM review_findings WHERE target=?1 AND n=?2", params![n.target, k], |r| r.get(0)).optional()?,
-        None => tx.query_row("SELECT n FROM review_findings WHERE target=?1 AND reviewer=?2 AND first_head=?3 AND key=?4", params![n.target, n.reviewer, n.head, f.id.trim()], |r| r.get(0)).optional()?,
-    };
+    let known = has_number(tx, n.reviewer, n.target, n.head, f)?;
     if let Some(k) = known {
         tx.execute("UPDATE review_findings SET head=?3, severity=?4, state='open', body=?5, report=?6, updated_at=?7 WHERE target=?1 AND n=?2",
             params![n.target, k, n.head, f.severity, body, report, now])?;
