@@ -884,6 +884,35 @@ describe("the way back", () => {
     expect(lastIn("B")).toEqual(chatPlace("g", "B"));
   });
 
+  it.each<[string, string | null, string | null]>([
+    ["from Ask into a project", null, "A"],
+    ["out of its project", "A", null],
+  ])("forgets a chat that moved %s", async (_, from, to) => {
+    await chats.init();
+    const place = chatPlace("c", from);
+    const first = open(place, range(0, 10));
+    await layout();
+    first.pane.scrollTo(250);
+    jumpTo(place, "m1");
+    const late = vi.fn();
+    const reply = first.visit.guard(late);
+    const relink = (project_id: string | null, association_generation: number) =>
+      emit("chat-relinked", { chat_id: "c", previous_project_id: from, project_id, association_generation });
+    relink(from, 1);
+    expect(first.visit.current).toBe(true);
+    expect(lastIn(from)).toEqual(place);
+    relink(to, 2);
+    expect(first.visit.current).toBe(false);
+    reply();
+    expect(late).not.toHaveBeenCalled();
+    expect(lastIn(from)).toBeUndefined();
+    first.close();
+    const moved = open(chatPlace("c", to), range(0, 10));
+    await layout();
+    expect(moved.pane.atBottom).toBe(true);
+    expect(lastIn(to)).toEqual(chatPlace("c", to));
+  });
+
   it("learns of a missed move when the chat is read, and skips places the caller rules out", async () => {
     await chats.init();
     enter(A).leave();

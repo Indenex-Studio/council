@@ -67,8 +67,10 @@ onForget(removal => {
 });
 onMove((id, projectId) => {
   const key = keyOf({ kind: "chat", id, projectId });
-  if ((memories.get(key)?.place.projectId ?? projectId) !== projectId) memories.delete(key);
-  if ((owners.get(key)?.place.projectId ?? projectId) !== projectId) owners.delete(key);
+  // null is a place of its own: outside any project.
+  const left = (at?: { place: Place }) => !!at && at.place.projectId !== projectId;
+  if (left(memories.get(key))) memories.delete(key);
+  if (left(owners.get(key))) owners.delete(key);
 });
 
 /** Call when a conversation mounts, and `leave()` when it unmounts. Reads and writes nothing else. */
