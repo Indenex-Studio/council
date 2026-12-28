@@ -1,0 +1,1350 @@
+diff --git a/docs/ui131-settings-patch.md b/docs/ui131-settings-patch.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f0d6a9ec9af45d4cd3d6f16d83d8822bd9a487b
+--- /dev/null
++++ b/docs/ui131-settings-patch.md
+@@ -0,0 +1,47 @@
++# Saving settings without undoing newer ones
++
++How Council changes its settings while it runs. The code is `src-tauri/src/settings_patch.rs`. It implements the
++backend part of [ui131-preferences.md](ui131-preferences.md), whose statements that nothing can be saved yet are out of date.
++
++## The rule
++
++Every save goes through `settings_patch::update`. It holds the settings' write lock while it reads the current settings, changes
++them, validates them, writes the file and only then replaces the ones in memory. After an error both are as they were. Don't
++write `st.settings` or call `Settings::save` anywhere else while Council runs. `worker.rs` does the same by itself for
++"Always allow" websites.
++
++`remote_set`, `backup_configure`, `devices_set`, `devices_default` and `runners_patterns` change their own fields this way.
++
++## `preferences_patch(expected, changes)`
++
++Answers `{ applied, settings }`, where `settings` are the current ones either way.
++
++- Only `theme`, `theme_light`, `theme_dark`, `font`, `text_size`, `ui_zoom` and `ui_preferences`. Any other key is an error, and
++  so are no keys, or other keys in `expected` than in `changes`.
++- When a current value differs from `expected`, nothing changes and `applied` is false. Values are compared as JSON:
++  the order of keys doesn't matter, and 1.0 is 1.
++- It approves no requests, starts no work and sends no event.
++- Paired devices may call it, as they may call `settings_set`. The desktop-only commands stay so.
++
++`appearancePort.patch` in `state.svelte.ts` calls it. Appearance is never saved through `settings_set`, not even when this fails.
++
++## `settings_set(settings, base)`
++
++`base` is the copy the form was opened with. Only what differs between the two counts as edited.
++
++- What wasn't edited stays as it is now, even where the form still shows an old value.
++- When an edited setting was changed elsewhere meanwhile, nothing is saved and the error names it. Discard then shows the
++  current settings.
++- Remote, backup, sync and device settings, `ui_preferences` and `settings_version` are never taken from the form.
++- Waiting requests are approved only when this save itself switches "Approve by itself" to Everything.
++
++**Without `base`** (a page from before this change, such as one still open on a phone) Council can't tell an old value from a
++choice. Such a page can still change the name, notifications, short replies, theme, font, text size and zoom. If any
++other value it sends differs from the current one, nothing is saved and it is asked to reload. Settings it doesn't
++send stay as they are; they used to go back to their defaults.
++
++## `change_settings` (the coordinator)
++
++After the user allows the card, the change is worked out again on the settings as they are then. If that gives
++another change than the card showed ("3 → 8" when it is 1 by now), nothing is saved and the coordinator has to ask again.
++Everything else that changed while the card waited is kept.
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+index 4bd872ee90489667564279081c09fd0b9ef2e539..e02b35cb74db3e1033b37814a8aac030241f8a18 100644
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -3,6 +3,7 @@
+ use crate::backends::{Account, BackendKind};
+ use crate::paths;
+ use crate::settings::Settings;
++use crate::settings_patch;
+ use crate::setup;
+ use crate::chats;
+ use crate::state::Shared;
+@@ -43,37 +44,33 @@ pub async fn optimization_snapshot(window: tauri::WebviewWindow, st: State<'_, S
+     tauri::async_runtime::spawn_blocking(move || crate::orchestration::overview::read(&st)).await.map_err(err)?.map_err(err)
+ }
+ 
++/// Save the Settings form. `base` is the copy it was opened with: only what differs from it is changed
++/// (see settings_patch::save_edits). Remote, backups, devices and the appearance record have their own commands.
+ #[tauri::command]
+-pub fn settings_set(st: State<'_, Shared>, settings: Settings) -> R<Settings> {
+-    let mut s = settings;
+-    // Council Remote is switched only through remote_set.
+-    let cur = st.settings();
+-    (s.remote_enabled, s.remote_port, s.remote_public_host) = (cur.remote_enabled, cur.remote_port, cur.remote_public_host);
+-    // Backups are set only through backup_configure (desktop only).
+-    (s.backup_repo, s.backup_hours, s.backup_media, s.sync, s.device_name) = (cur.backup_repo, cur.backup_hours, cur.backup_media, cur.sync, cur.device_name);
+-    // Devices are set only through devices_set (desktop only): they decide where commands run.
+-    s.devices = cur.devices;
+-    s.validate().map_err(err)?;
+-    s.command_allowlist = s.command_allowlist.iter().map(|c| c.trim().to_string()).collect();
+-    for p in [&s.claude_path, &s.codex_path] {
+-        if !p.trim().is_empty() {
+-            paths::validate_executable(p, &st.paths.home).map_err(err)?;
+-        }
+-    }
+-    s.save(&st.paths.settings_file()).map_err(err)?;
+-    crate::optimization::notices::configure(&st.store, s.heartbeat_minutes > 0).map_err(err)?;
+-    let now_all = s.auto_approve == "all" && cur.auto_approve != "all";
+-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s.clone();
++pub fn settings_set(st: State<'_, Shared>, settings: settings_patch::Json, base: Option<settings_patch::Json>) -> R<Settings> {
++    let (cur, s) = settings_patch::save_edits(&st, settings, base.as_ref()).map_err(err)?;
++    let notices = crate::optimization::notices::configure(&st.store, st.settings().heartbeat_minutes > 0);
+     // Handoffs apply only to workers started from now on (or since they were last turned on).
+     projects::autopilot::sync_enabled(&st);
+-    // Just switched to "Everything": answer the requests already waiting too.
+-    if now_all {
++    // Just switched to "Everything": answer the requests already waiting too, unless it was turned off again.
++    if s.auto_approve == "all" && cur.auto_approve != "all" {
+         let st2 = st.inner().clone();
+-        tauri::async_runtime::spawn(async move { projects::approve_waiting(&st2).await });
++        tauri::async_runtime::spawn(async move {
++            if st2.settings().auto_approve == "all" {
++                projects::approve_waiting(&st2).await
++            }
++        });
+     }
++    notices.map_err(|e| format!("Your settings were saved, but worker notices couldn't be set up: {e:#}"))?;
+     Ok(s)
+ }
+ 
++/// Change only appearance settings, and only if they still are as `expected` (see settings_patch::patch).
++#[tauri::command]
++pub fn preferences_patch(st: State<'_, Shared>, expected: settings_patch::Json, changes: settings_patch::Json) -> R<settings_patch::PatchAnswer> {
++    settings_patch::patch(&st, &expected, &changes).map_err(err)
++}
++
+ #[tauri::command]
+ pub fn accounts_list(st: State<'_, Shared>) -> R<Vec<Account>> {
+     st.store.accounts().map_err(err)
+@@ -1358,12 +1355,12 @@ pub async fn remote_status(st: State<'_, Shared>) -> R<RemoteStatus> {
+ 
+ #[tauri::command]
+ pub fn remote_set(st: State<'_, Shared>, app: AppHandle, enabled: bool, port: u16, public_host: String) -> R<()> {
+-    let mut s = st.settings();
+     let host = public_host.trim().trim_start_matches("https://").trim_end_matches('/').to_ascii_lowercase();
+-    (s.remote_enabled, s.remote_port, s.remote_public_host) = (enabled, port, host);
+-    s.validate().map_err(err)?;
+-    s.save(&st.paths.settings_file()).map_err(err)?;
+-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
++    settings_patch::update(&st, |s| {
++        (s.remote_enabled, s.remote_port, s.remote_public_host) = (enabled, port, host);
++        Ok(())
++    })
++    .map_err(err)?;
+     crate::remote::apply(&app, st.inner());
+     Ok(())
+ }
+@@ -1447,17 +1444,17 @@ pub fn backup_status(st: State<'_, Shared>) -> R<BackupStatus> {
+ 
+ #[tauri::command]
+ pub fn backup_configure(st: State<'_, Shared>, repo: String, hours: u32, media: bool, sync: Option<bool>, device_name: Option<String>) -> R<()> {
+-    let mut s = st.settings();
+-    (s.backup_repo, s.backup_hours, s.backup_media) = (repo.trim().to_string(), hours, media);
+-    if let Some(v) = sync {
+-        s.sync = v;
+-    }
+-    if let Some(n) = device_name {
+-        s.device_name = n.trim().chars().take(40).collect();
+-    }
+-    s.validate().map_err(err)?;
+-    s.save(&st.paths.settings_file()).map_err(err)?;
+-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
++    settings_patch::update(&st, |s| {
++        (s.backup_repo, s.backup_hours, s.backup_media) = (repo.trim().to_string(), hours, media);
++        if let Some(v) = sync {
++            s.sync = v;
++        }
++        if let Some(n) = device_name {
++            s.device_name = n.trim().chars().take(40).collect();
++        }
++        Ok(())
++    })
++    .map_err(err)?;
+     Ok(())
+ }
+ 
+@@ -1657,16 +1654,20 @@ pub async fn sync_resolve(app: AppHandle, st: State<'_, Shared>, keep_mine: bool
+ /// Save the device list and where new local workers run. Desktop only.
+ #[tauri::command]
+ pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceConfig>, default_device: String, visual_device: Option<String>) -> R<()> {
+-    let mut s = st.settings();
+-    s.devices = devices;
+-    s.default_device = default_device;
+-    if let Some(v) = visual_device {
+-        s.visual_device = v;
++    settings_patch::update(&st, |s| {
++        s.devices = devices;
++        s.default_device = default_device;
++        if let Some(v) = visual_device {
++            s.visual_device = v;
++        }
++        Ok(())
++    })
++    .map_err(err)?;
++    {
++        // Under the lock, so that two saves at once leave the list that was saved last.
++        let now = st.settings.read().unwrap_or_else(|p| p.into_inner());
++        crate::devices::set(&now.devices, &st.paths.runtime);
+     }
+-    s.validate().map_err(err)?;
+-    s.save(&st.paths.settings_file()).map_err(err)?;
+-    crate::devices::set(&s.devices, &st.paths.runtime);
+-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
+     crate::chats::emit_raw(&st, "settings-changed", serde_json::json!({}));
+     Ok(())
+ }
+@@ -1674,11 +1675,11 @@ pub fn devices_set(st: State<'_, Shared>, devices: Vec<crate::devices::DeviceCon
+ /// Where new local workers run ("" = this computer): the quick "Move local work to …" switch.
+ #[tauri::command]
+ pub fn devices_default(st: State<'_, Shared>, device: String) -> R<()> {
+-    let mut s = st.settings();
+-    s.default_device = device;
+-    s.validate().map_err(err)?;
+-    s.save(&st.paths.settings_file()).map_err(err)?;
+-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
++    settings_patch::update(&st, |s| {
++        s.default_device = device;
++        Ok(())
++    })
++    .map_err(err)?;
+     crate::chats::emit_raw(&st, "settings-changed", serde_json::json!({}));
+     Ok(())
+ }
+@@ -1739,11 +1740,11 @@ pub fn runners_rule(st: State<'_, Shared>) -> R<serde_json::Value> {
+ /// The runner service patterns (Settings → Devices → Runners).
+ #[tauri::command]
+ pub fn runners_patterns(st: State<'_, Shared>, patterns: Vec<String>) -> R<()> {
+-    let mut s = st.settings();
+-    s.runner_units = patterns.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+-    s.validate().map_err(err)?;
+-    s.save(&st.paths.settings_file()).map_err(err)?;
+-    *st.settings.write().unwrap_or_else(|p| p.into_inner()) = s;
++    settings_patch::update(&st, |s| {
++        s.runner_units = patterns.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
++        Ok(())
++    })
++    .map_err(err)?;
+     Ok(())
+ }
+ 
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 378c3abf016476fa1b92f6e61abe47581eab8f97..16dd65b4827e57eb13c67ea092d97624af11c6c6 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -26,6 +26,7 @@ pub mod projects;
+ pub mod remote;
+ pub mod paths;
+ pub mod settings;
++mod settings_patch;
+ mod selftest;
+ pub mod setup;
+ pub mod state;
+@@ -149,6 +150,7 @@ pub fn run() {
+             commands::orchestration_subscription, commands::orchestration_get, commands::orchestration_set, commands::orchestration_preview, commands::orchestration_migration_preview,
+             commands::orchestration_holds, commands::orchestration_hold_acknowledge, commands::orchestration_throughput, commands::orchestration_dashboard, commands::orchestration_stale, commands::orchestration_archive, commands::orchestration_restore,
+             commands::settings_set,
++            commands::preferences_patch,
+             commands::accounts_list,
+             commands::account_add,
+             commands::account_rename,
+diff --git a/src-tauri/src/mcp/tools.rs b/src-tauri/src/mcp/tools.rs
+index be2055135df2acea0adf14b7cb1475de7a16cefa..9b0e016fc4de618ceb2166b9dee476e14b07d1fe 100644
+--- a/src-tauri/src/mcp/tools.rs
++++ b/src-tauri/src/mcp/tools.rs
+@@ -905,15 +905,23 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
+         "ask_user" => ask_user(st, g, args).await,
+         "council_setup" => Ok(super::setup::overview(st, &st.store.project(&g.project_id)?).to_string()),
+         "change_settings" => {
+-            let (new, diff) = super::setup::settings_change(&st.settings(), args)?;
++            let (_, diff) = super::setup::settings_change(&st.settings(), args)?;
+             if diff.is_empty() {
+                 bail!("Nothing would change");
+             }
+             if !ask_allow(st, g, &format!("Change Council's Settings?\n- {}", diff.join("\n- "))).await? {
+                 bail!("The user declined these changes");
+             }
+-            new.save(&st.paths.settings_file())?;
+-            *st.settings.write().unwrap_or_else(|p| p.into_inner()) = new;
++            // The answer can take hours. Apply what was allowed to the settings as they are now, and only
++            // if that still is the change the user read.
++            crate::settings_patch::update(st, |s| {
++                let (new, now) = super::setup::settings_change(s, args)?;
++                if now != diff {
++                    bail!("Nothing was saved: these settings changed while the user was deciding. Call change_settings again so they can confirm the change as it is now");
++                }
++                *s = new;
++                Ok(())
++            })?;
+             sink("settings-changed", json!({}));
+             Ok(format!("Saved: {}", diff.join("; ")))
+         }
+diff --git a/src-tauri/src/remote/dispatch.rs b/src-tauri/src/remote/dispatch.rs
+index a1c72c6674f3423fd8e4bf68cfc6e1c5ca53086c..6b6d6b6828358bdcdd2773d7df05204b674270a6 100644
+--- a/src-tauri/src/remote/dispatch.rs
++++ b/src-tauri/src/remote/dispatch.rs
+@@ -6,13 +6,14 @@ use serde_json::Value;
+ use tauri::{AppHandle, Manager};
+ 
+ /// Commands a paired device may call.
+-pub const REMOTE_COMMANDS: &[&str] = &["app_info", "settings_get", "settings_set", "accounts_list", "account_rename", "setup_status", "setup_test_prompt", "chats_recent", "chat_info", "chat_get", "chat_rename", "chat_delete", "ask_send", "reply_stop", "reply_retry", "group_start", "group_post", "group_run", "group_stop", "group_summarize", "account_limits", "artifacts_list", "artifact_get", "artifact_read", "artifact_create", "artifact_save", "artifact_rename", "artifact_diff", "artifact_preview_url", "projects_list", "project_get", "project_create", "project_update", "project_delete", "files_list", "file_upload", "file_read", "file_delete", "thread_create", "threads_list", "thread_get", "thread_send", "thread_cloud_recover", "thread_answer", "thread_allow_site", "thread_interrupt", "thread_stop", "thread_resume", "thread_switch", "thread_mark_done", "thread_rerun_denied", "thread_remove", "thread_changes", "thread_running", "workers_list", "repo_check", "mcp_import_candidates", "project_chat", "project_chat_send", "chat_image_add", "decision_answer", "decisions_open", "seat_stop", "seat_interrupt", "github_issues", "github_issue", "github_issue_update", "github_issue_create", "board_get", "board_set_status", "github_boards", "thread_open_pr", "thread_release", "thread_pr_state", "from_issue", "update_status", "project_group_start", "project_group_chats", "project_group_to_coordinator", "visuals_list", "visual_delete", "visual_get", "thread_instructions", "knowledge_overview", "knowledge_list", "knowledge_search", "knowledge_get", "knowledge_save", "knowledge_update", "knowledge_delete", "knowledge_ask", "chat_set_project", "backup_status", "backup_now", "backup_list", "voice_status", "voice_arm", "parked_list", "parked_add", "parked_update", "parked_delete", "parked_scan", "index_list", "index_update", "index_delete", "index_backfill", "devices_default", "runners_overview", "runners_set", "runners_move"];
++pub const REMOTE_COMMANDS: &[&str] = &["app_info", "settings_get", "settings_set", "preferences_patch", "accounts_list", "account_rename", "setup_status", "setup_test_prompt", "chats_recent", "chat_info", "chat_get", "chat_rename", "chat_delete", "ask_send", "reply_stop", "reply_retry", "group_start", "group_post", "group_run", "group_stop", "group_summarize", "account_limits", "artifacts_list", "artifact_get", "artifact_read", "artifact_create", "artifact_save", "artifact_rename", "artifact_diff", "artifact_preview_url", "projects_list", "project_get", "project_create", "project_update", "project_delete", "files_list", "file_upload", "file_read", "file_delete", "thread_create", "threads_list", "thread_get", "thread_send", "thread_cloud_recover", "thread_answer", "thread_allow_site", "thread_interrupt", "thread_stop", "thread_resume", "thread_switch", "thread_mark_done", "thread_rerun_denied", "thread_remove", "thread_changes", "thread_running", "workers_list", "repo_check", "mcp_import_candidates", "project_chat", "project_chat_send", "chat_image_add", "decision_answer", "decisions_open", "seat_stop", "seat_interrupt", "github_issues", "github_issue", "github_issue_update", "github_issue_create", "board_get", "board_set_status", "github_boards", "thread_open_pr", "thread_release", "thread_pr_state", "from_issue", "update_status", "project_group_start", "project_group_chats", "project_group_to_coordinator", "visuals_list", "visual_delete", "visual_get", "thread_instructions", "knowledge_overview", "knowledge_list", "knowledge_search", "knowledge_get", "knowledge_save", "knowledge_update", "knowledge_delete", "knowledge_ask", "chat_set_project", "backup_status", "backup_now", "backup_list", "voice_status", "voice_arm", "parked_list", "parked_add", "parked_update", "parked_delete", "parked_scan", "index_list", "index_update", "index_delete", "index_backfill", "devices_default", "runners_overview", "runners_set", "runners_move"];
+ 
+ pub async fn call(app: &AppHandle, cmd: &str, a: Value) -> Result<Value, String> {
+     match cmd {
+         "app_info" => ok(commands::app_info(app.state())),
+         "settings_get" => ok(commands::settings_get(app.state())),
+-        "settings_set" => res(commands::settings_set(app.state(), arg(&a, "settings")?)),
++        "settings_set" => res(commands::settings_set(app.state(), arg(&a, "settings")?, arg(&a, "base")?)),
++        "preferences_patch" => res(commands::preferences_patch(app.state(), arg(&a, "expected")?, arg(&a, "changes")?)),
+         "accounts_list" => res(commands::accounts_list(app.state())),
+         "account_rename" => res(commands::account_rename(app.state(), arg(&a, "id")?, arg(&a, "name")?)),
+         "setup_status" => res(commands::setup_status(app.state()).await),
+diff --git a/src-tauri/src/settings_patch.rs b/src-tauri/src/settings_patch.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef851241502c0420de2d950b34fddf1d6aeeff0b
+--- /dev/null
++++ b/src-tauri/src/settings_patch.rs
+@@ -0,0 +1,150 @@
++//! Every change to the saved settings while Council runs. Each one holds the settings' write lock from
++//! reading them until the file and then memory are replaced, so none can undo what another just changed.
++//! What a window sends may be based on an old copy: see `patch` and `save_edits`.
++//! docs/ui131-settings-patch.md describes both.
++
++use crate::settings::Settings;
++use crate::state::AppState;
++use anyhow::{bail, Context, Result};
++use serde::Serialize;
++use serde_json::Value;
++
++pub type Json = serde_json::Map<String, Value>;
++
++/// All that `patch` can change. Approvals, limits and the rest can't be sent through it.
++pub const APPEARANCE: [&str; 7] = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "ui_preferences"];
++
++/// Never taken from `save_edits`, whatever it is sent: these have commands of their own (`remote_set`,
++/// `backup_configure`, `devices_set`, `preferences_patch`), some of them desktop only.
++const KEPT: [&str; 11] = [
++    "remote_enabled", "remote_port", "remote_public_host", "backup_repo", "backup_hours", "backup_media", "sync", "device_name", "devices",
++    "ui_preferences", "settings_version",
++];
++
++/// What a window from before `base` existed may still change. Everything else decides what may run, where
++/// or how much, and such a window can't show that its copy isn't an old one.
++const WITHOUT_BASE: [&str; 9] = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "user_name", "notifications", "chunked_replies"];
++
++/// `settings` are the current ones, whether or not the patch was applied.
++#[derive(Debug, Serialize)]
++pub struct PatchAnswer {
++    pub applied: bool,
++    pub settings: Settings,
++}
++
++/// Change the current settings in one step: validated, then saved, and only then used. After an error the
++/// settings in memory are as they were. Returns the settings before and after. `change` runs under the
++/// lock, so it must not read `st.settings` itself.
++pub fn update(st: &AppState, change: impl FnOnce(&mut Settings) -> Result<()>) -> Result<(Settings, Settings)> {
++    let mut current = st.settings.write().unwrap_or_else(|p| p.into_inner());
++    let mut next = current.clone();
++    change(&mut next)?;
++    next.validate()?;
++    next.save(&st.paths.settings_file())?;
++    let before = std::mem::replace(&mut *current, next.clone());
++    Ok((before, next))
++}
++
++/// Change only appearance, and only while every value is still the one the caller last read. It approves
++/// nothing and starts nothing.
++pub fn patch(st: &AppState, expected: &Json, changes: &Json) -> Result<PatchAnswer> {
++    if let Some(key) = changes.keys().chain(expected.keys()).find(|k| !APPEARANCE.contains(&k.as_str())) {
++        bail!("{key:?} isn't an appearance setting");
++    }
++    if changes.is_empty() || changes.len() != expected.len() || !changes.keys().all(|k| expected.contains_key(k)) {
++        bail!("An appearance change needs the last known value of exactly the settings it changes");
++    }
++    let mut stale = false;
++    let done = update(st, |s| {
++        let now = to_json(s)?;
++        for (key, value) in expected {
++            if !same(&as_received(&now[key])?, value) {
++                stale = true;
++                bail!("changed meanwhile");
++            }
++        }
++        let wanted = from_json(now, changes.clone())?;
++        (s.theme, s.theme_light, s.theme_dark) = (wanted.theme, wanted.theme_light, wanted.theme_dark);
++        (s.font, s.text_size, s.ui_zoom, s.ui_preferences) = (wanted.font, wanted.text_size, wanted.ui_zoom, wanted.ui_preferences);
++        Ok(())
++    });
++    match done {
++        Ok((_, settings)) => Ok(PatchAnswer { applied: true, settings }),
++        Err(_) if stale => Ok(PatchAnswer { applied: false, settings: st.settings() }),
++        Err(e) => Err(e),
++    }
++}
++
++/// Save a whole Settings form. Only what differs from `base`, the copy the form was opened with, counts as
++/// edited; the rest stays as it is now, even where the form still shows an old value. When an edited value
++/// was changed elsewhere meanwhile, nothing is saved. Returns the settings before and after.
++pub fn save_edits(st: &AppState, sent: Json, base: Option<&Json>) -> Result<(Settings, Settings)> {
++    update(st, |s| {
++        let now = to_json(s)?;
++        let mut edits = Json::new();
++        let mut refused = vec![];
++        for (key, value) in sent {
++            // A key this version doesn't know is ignored, and one that is missing stays as it is.
++            let Some(current) = now.get(&key) else { continue };
++            if KEPT.contains(&key.as_str()) || same(&value, current) {
++                continue;
++            }
++            let allowed = match base.map(|b| b.get(&key)) {
++                Some(Some(was)) if same(was, &value) => continue,
++                Some(was) => was.is_some_and(|was| same(was, current)),
++                None => WITHOUT_BASE.contains(&key.as_str()),
++            };
++            if allowed {
++                edits.insert(key, value);
++            } else {
++                refused.push(key.replace('_', " "));
++            }
++        }
++        if !refused.is_empty() {
++            let names = refused.join(", ");
++            if base.is_some() {
++                bail!("Nothing was saved, because these settings were changed elsewhere meanwhile: {names}. Discard your changes to see the current settings, then change them again");
++            }
++            bail!("Nothing was saved. This page is from an older Council and may show old values of: {names}. Reload it, then change them again");
++        }
++        *s = from_json(now, edits)?;
++        s.command_allowlist = s.command_allowlist.iter().map(|c| c.trim().to_string()).collect();
++        for p in [&s.claude_path, &s.codex_path] {
++            if !p.trim().is_empty() {
++                crate::paths::validate_executable(p, &st.paths.home)?;
++            }
++        }
++        Ok(())
++    })
++}
++
++fn to_json(s: &Settings) -> Result<Json> {
++    match serde_json::to_value(s)? {
++        Value::Object(o) => Ok(o),
++        _ => bail!("Council's settings could not be read"),
++    }
++}
++
++fn from_json(mut now: Json, changes: Json) -> Result<Settings> {
++    now.extend(changes);
++    serde_json::from_value(Value::Object(now)).context("These settings can't be saved")
++}
++
++/// A value as it looks after a trip to the front end: reading a long fraction can change its last digit.
++fn as_received(v: &Value) -> Result<Value> {
++    Ok(serde_json::from_str(&v.to_string())?)
++}
++
++/// Equal as JavaScript sees it: the order of keys doesn't matter, and 1.0 is 1.
++fn same(a: &Value, b: &Value) -> bool {
++    match (a, b) {
++        (Value::Number(a), Value::Number(b)) => a == b || (a.is_f64() || b.is_f64()) && a.as_f64() == b.as_f64(),
++        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
++        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same(v, w))),
++        _ => a == b,
++    }
++}
++
++#[cfg(test)]
++#[path = "settings_patch_tests.rs"]
++mod tests;
+diff --git a/src-tauri/src/settings_patch_tests.rs b/src-tauri/src/settings_patch_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f042f33059ac1d41a43e067125ad5f709fcc2f85
+--- /dev/null
++++ b/src-tauri/src/settings_patch_tests.rs
+@@ -0,0 +1,364 @@
++use super::*;
++use crate::mcp::{tools, Grant, Owner};
++use crate::store::{ProjectInput, Store};
++use serde_json::json;
++use std::sync::{mpsc, Arc};
++use std::time::Duration;
++
++struct Home {
++    st: Arc<AppState>,
++    _dir: tempfile::TempDir,
++}
++
++impl Home {
++    fn new() -> Self {
++        let dir = tempfile::tempdir().unwrap();
++        let paths = crate::paths::Paths::under(dir.path());
++        paths.ensure().unwrap();
++        let settings = Settings { auto_approve: "all".into(), max_workers: 3, ..Default::default() };
++        settings.save(&paths.settings_file()).unwrap();
++        Home { st: Arc::new(AppState::new(paths, Store::in_memory().unwrap(), settings)), _dir: dir }
++    }
++    /// The settings, which must be the same in memory and in the file.
++    fn now(&self) -> Settings {
++        let memory = self.st.settings();
++        assert_eq!(Settings::load(&self.st.paths.settings_file()).unwrap(), memory);
++        memory
++    }
++    fn json(&self) -> Json {
++        to_json(&self.now()).unwrap()
++    }
++    fn set(&self, change: impl FnOnce(&mut Settings)) {
++        update(&self.st, |s| { change(s); Ok(()) }).unwrap();
++    }
++    fn patch(&self, expected: Value, changes: Value) -> Result<PatchAnswer> {
++        patch(&self.st, &obj(expected), &obj(changes))
++    }
++    /// No file can be written from here on.
++    fn break_saving(&self) {
++        std::fs::create_dir(self.st.paths.settings_file().with_extension("toml.tmp")).unwrap();
++    }
++    fn coordinator(&self) -> Grant {
++        let p = self.st.store.create_project(&ProjectInput { name: "P".into(), short: "p".into(), instructions: String::new(), repo_path: None, base_branch: None, github_repo: None, coordinator_backend: None, coordinator_account_id: None, default_worker_accounts: vec![], worker_tools: Default::default(), coordinator_prompt: String::new(), coordinator_rules: String::new(), reviewer_account_id: None, both_reply: false, board: None }).unwrap();
++        let c = self.st.store.create_thread_kind(&p.id, "Coordinator", "-", "claude", "a", None, "read_only", "user", "coordinator").unwrap();
++        Grant { owner: Owner::Coordinator, project_id: p.id, thread_id: c.id }
++    }
++    /// `change_settings` with `args`; `meanwhile` happens while its card waits, then the user answers.
++    async fn draft(&self, args: Value, answer: &str, meanwhile: impl FnOnce(&Home)) -> Result<String> {
++        let g = self.coordinator();
++        let (st, grant) = (self.st.clone(), g.clone());
++        let call = tokio::spawn(async move { tools::call(&st, &grant, "change_settings", &args).await });
++        let mut card = None;
++        for _ in 0..500 {
++            card = self.st.store.decisions(&g.project_id).unwrap().into_iter().find(|d| d.answer.is_none());
++            if card.is_some() { break }
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++        meanwhile(self);
++        crate::projects::coordinator::answer_decision(self.st.clone(), self.st.sink(), &card.expect("no card").id, answer).await.unwrap();
++        call.await.unwrap()
++    }
++}
++
++fn obj(v: Value) -> Json {
++    serde_json::from_value(v).unwrap()
++}
++
++fn with(form: &Json, changes: Value) -> Json {
++    let mut form = form.clone();
++    form.extend(obj(changes));
++    form
++}
++
++#[test]
++fn a_patch_changes_only_the_appearance_it_names() {
++    let h = Home::new();
++    let before = h.now();
++    let record = json!({"version": 1, "preset": "open", "projects": {"p1": {"theme": "navy"}}});
++    let changes = json!({"theme": "driftwood", "theme_light": "linen-cream", "theme_dark": "ink", "font": "lexend", "text_size": 17, "ui_zoom": 110, "ui_preferences": record});
++    let expected = json!({"theme": "system", "theme_light": "paper", "theme_dark": "navy", "font": "inter", "text_size": 15, "ui_zoom": 100, "ui_preferences": {}});
++    let answer = h.patch(expected, changes.clone()).unwrap();
++    assert!(answer.applied);
++    assert_eq!(answer.settings, h.now());
++    let mut wanted = to_json(&before).unwrap();
++    wanted.extend(obj(changes));
++    assert_eq!(h.json(), wanted);
++    // What the front end gets.
++    let sent = serde_json::to_value(&answer).unwrap();
++    assert_eq!(sent.as_object().unwrap().keys().collect::<Vec<_>>(), ["applied", "settings"]);
++}
++
++#[test]
++fn a_patch_refuses_other_settings_and_uneven_keys() {
++    let h = Home::new();
++    let before = h.json();
++    for (expected, changes) in [
++        (json!({}), json!({})),
++        (json!({}), json!({"theme": "navy"})),
++        (json!({"theme": "system"}), json!({})),
++        (json!({"theme": "system"}), json!({"theme_dark": "ink"})),
++        (json!({"theme": "system", "font": "inter"}), json!({"theme": "navy"})),
++        (json!({"theme": "system"}), json!({"theme": "navy", "font": "lexend"})),
++        (json!({"theme": "system", "auto_approve": "all"}), json!({"theme": "navy"})),
++        (json!({"accent": null}), json!({"accent": "pine"})),
++    ] {
++        assert!(h.patch(expected.clone(), changes.clone()).is_err(), "{expected} {changes}");
++    }
++    // Every setting that isn't appearance, also beside one that is.
++    let mut others = 0;
++    for (key, value) in before.iter().filter(|(k, _)| !APPEARANCE.contains(&k.as_str())) {
++        for extra in [json!({}), json!({"theme": "system"})] {
++            let sent = Value::Object(with(&obj(extra), json!({key.as_str(): value})));
++            assert!(h.patch(sent.clone(), sent).unwrap_err().to_string().contains("isn't an appearance setting"), "{key}");
++        }
++        others += 1;
++    }
++    assert!(others > 40, "{others}");
++    // Values that can't be kept.
++    for (key, old, new) in [
++        ("theme", json!("system"), json!(null)), ("theme", json!("system"), json!("../x")), ("text_size", json!(15), json!(99)), ("text_size", json!(15), json!("16")),
++        ("ui_zoom", json!(100), json!(5)), ("ui_preferences", json!({}), json!({"a": null})), ("ui_preferences", json!({}), json!([])), ("ui_preferences", json!({}), json!({"n": 1e300})),
++    ] {
++        assert!(h.patch(json!({key: old}), json!({key: new})).is_err(), "{key} {new}");
++    }
++    assert_eq!(h.json(), before);
++}
++
++#[test]
++fn an_outdated_patch_changes_nothing_and_answers_with_the_current_settings() {
++    let h = Home::new();
++    h.set(|s| { s.theme = "ink".into(); s.auto_approve = "off".into(); s.max_workers = 1 });
++    let before = h.json();
++    // One outdated value is enough.
++    let answer = h.patch(json!({"theme": "system", "font": "inter"}), json!({"theme": "navy", "font": "lexend"})).unwrap();
++    assert!(!answer.applied);
++    assert_eq!((to_json(&answer.settings).unwrap(), h.json()), (before.clone(), before));
++}
++
++#[test]
++fn values_are_compared_as_json() {
++    let h = Home::new();
++    let record: toml::Table = toml::from_str("version = 1\nwhole = 2.0\nlist = [1, 2.5]\n[projects.a]\ntheme = \"ink\"\nweight = 500\n").unwrap();
++    h.set(|s| s.ui_preferences = record);
++    // Other key order, and 2 for 2.0, as JavaScript sends it.
++    let expected: Value = serde_json::from_str(r#"{"ui_preferences": {"projects": {"a": {"weight": 500, "theme": "ink"}}, "list": [1, 2.5], "whole": 2, "version": 1}}"#).unwrap();
++    for wrong in [json!({"version": 1}), json!(null), json!("x")] {
++        assert!(!h.patch(json!({"ui_preferences": wrong}), json!({"ui_preferences": {}})).unwrap().applied);
++    }
++    assert!(h.patch(expected, json!({"ui_preferences": {"version": 1}})).unwrap().applied);
++    assert_eq!(h.json()["ui_preferences"], json!({"version": 1}));
++    // Fractions as JavaScript prints them. Reading them here can change the last digit.
++    let fractions: Vec<f64> = (1..500).map(|i| f64::from(i) / 7e3).collect();
++    let text = format!("[{}]", fractions.iter().map(f64::to_string).collect::<Vec<_>>().join(","));
++    h.set(|s| { s.ui_preferences.insert("f".into(), fractions.into()); });
++    let expected = json!({"ui_preferences": {"version": 1, "f": serde_json::from_str::<Value>(&text).unwrap()}});
++    assert!(h.patch(expected, json!({"ui_preferences": {}})).unwrap().applied);
++    assert!(!same(&json!([1, 2]), &json!([2, 1])) && !same(&json!(1), &json!("1")) && !same(&json!({"a": 1}), &json!({"b": 1})));
++}
++
++/// Another save is between reading and writing when the patch arrives, and the reverse.
++#[test]
++fn saves_wait_for_each_other_instead_of_undoing_each_other() {
++    type Job = fn(&AppState) -> Result<()>;
++    let limits: Job = |st| update(st, |s| { s.auto_approve = "off".into(); s.max_workers = 1; Ok(()) }).map(|_| ());
++    let theme: Job = |st| {
++        anyhow::ensure!(patch(st, &obj(json!({"theme": "system"})), &obj(json!({"theme": "ink"})))?.applied);
++        Ok(())
++    };
++    let form: Job = |st| {
++        let base = to_json(&Settings { auto_approve: "all".into(), ..Default::default() })?;
++        save_edits(st, with(&base, json!({"user_name": "Ada"})), Some(&base)).map(|_| ())
++    };
++    for later in [limits, theme, form] {
++        let h = Home::new();
++        let (inside, started) = mpsc::channel();
++        let (finish, wait) = mpsc::channel::<()>();
++        std::thread::scope(|scope| {
++            let first = scope.spawn(|| {
++                update(&h.st, move |s| {
++                    inside.send(()).unwrap();
++                    wait.recv().unwrap();
++                    s.github_confirm_writes = true;
++                    Ok(())
++                })
++                .unwrap();
++            });
++            started.recv().unwrap();
++            let second = scope.spawn(|| later(&h.st).unwrap());
++            std::thread::sleep(Duration::from_millis(50));
++            assert!(!second.is_finished(), "it didn't wait");
++            finish.send(()).unwrap();
++            first.join().unwrap();
++            second.join().unwrap();
++        });
++        let s = h.now();
++        assert!(s.github_confirm_writes);
++        assert!(s.max_workers == 1 || s.theme == "ink" || s.user_name == "Ada");
++    }
++}
++
++#[test]
++fn many_writers_at_once_lose_nothing() {
++    let h = Home::new();
++    let opened = h.json();
++    std::thread::scope(|scope| {
++        scope.spawn(|| {
++            for i in 0..60 {
++                // As the front end does: again on the current settings when outdated.
++                let mut now = h.st.settings();
++                while { let a = h.patch(json!({"text_size": now.text_size}), json!({"text_size": 12 + i % 11})).unwrap(); now = a.settings; !a.applied } {}
++            }
++        });
++        scope.spawn(|| for n in 1..=60 { h.set(|s| { s.max_workers = n; s.auto_approve = if n == 60 { "off" } else { "reads" }.into() }) });
++        // A form that has been open since before all of that.
++        scope.spawn(|| for i in 0..60 {
++            let base = with(&opened, json!({"user_name": h.st.settings().user_name}));
++            save_edits(&h.st, with(&base, json!({"user_name": format!("n{i}")})), Some(&base)).unwrap();
++        });
++        scope.spawn(|| for i in 0..60 { h.set(|s| s.allowed_sites.push(format!("s{i}.example.com"))) });
++    });
++    let s = h.now();
++    assert_eq!((s.max_workers, s.auto_approve.as_str(), s.text_size, s.user_name.as_str(), s.allowed_sites.len()), (60, "off", 12 + 59 % 11, "n59", 60));
++}
++
++#[test]
++fn an_old_form_doesnt_bring_back_approvals_or_limits() {
++    let h = Home::new();
++    let base = h.json();
++    h.set(|s| { s.auto_approve = "off".into(); s.max_workers = 1; s.allowed_sites = vec!["example.com".into()]; s.theme = "ink".into() });
++    let (before, after) = save_edits(&h.st, with(&base, json!({"user_name": "Ada", "worker_rules": "Test."})), Some(&base)).unwrap();
++    assert_eq!(after, Settings { user_name: "Ada".into(), worker_rules: "Test.".into(), ..before.clone() });
++    assert_eq!(h.now(), after);
++    // Not a switch to Everything, so nothing waiting gets approved (see commands::settings_set).
++    assert_eq!((before.auto_approve.as_str(), after.auto_approve.as_str()), ("off", "off"));
++
++    // Edited here and changed there: nothing is saved, not even the other edit.
++    let e = save_edits(&h.st, with(&base, json!({"reviewer_rules": "Read.", "max_workers": 9})), Some(&base)).unwrap_err().to_string();
++    assert!(e.contains("max workers") && !e.contains("reviewer rules"), "{e}");
++    assert_eq!(h.now(), after);
++    // Edited to what it already is.
++    save_edits(&h.st, with(&base, json!({"max_workers": 1})), Some(&base)).unwrap();
++    assert_eq!(h.now(), after);
++    // On the current settings every choice can be made again.
++    let base = h.json();
++    let (_, s) = save_edits(&h.st, with(&base, json!({"max_workers": 9, "auto_approve": "all", "allowed_sites": []})), Some(&base)).unwrap();
++    assert_eq!((s.max_workers, s.auto_approve.as_str(), s.allowed_sites.len()), (9, "all", 0));
++    // A base without the key can't vouch for it.
++    let mut partial = base.clone();
++    partial.remove("max_workers");
++    assert!(save_edits(&h.st, with(&base, json!({"max_workers": 2})), Some(&partial)).is_err());
++}
++
++#[test]
++fn a_window_without_a_base_keeps_working_but_cant_change_permissions_or_limits() {
++    let h = Home::new();
++    let old = h.json();
++    save_edits(&h.st, with(&old, json!({"user_name": "Ada", "theme": "navy"})), None).unwrap();
++    assert_eq!((h.now().user_name.as_str(), h.now().theme.as_str()), ("Ada", "navy"));
++    h.set(|s| { s.auto_approve = "off".into(); s.max_workers = 1 });
++    let before = h.now();
++    let e = save_edits(&h.st, with(&old, json!({"user_name": "Eve"})), None).unwrap_err().to_string();
++    assert!(e.contains("auto approve") && e.contains("max workers") && e.contains("Reload"), "{e}");
++    assert_eq!(h.now(), before);
++    // From before a setting existed, or with one this version doesn't know: both keep what is there.
++    h.set(|s| s.cloud_task_limit = 5);
++    save_edits(&h.st, obj(json!({"user_name": "Eve", "from_the_future": 1})), None).unwrap();
++    assert_eq!(h.now(), Settings { user_name: "Eve".into(), cloud_task_limit: 5, ..before });
++}
++
++#[test]
++fn a_form_cant_change_what_has_its_own_command() {
++    let h = Home::new();
++    let record: toml::Table = toml::from_str("version = 99\n[projects.p]\ntheme = \"ink\"\n").unwrap();
++    h.set(|s| { s.ui_preferences = record; s.device_name = "desk".into() });
++    let base = h.json();
++    let sent = json!({"remote_enabled": true, "remote_port": 1, "remote_public_host": "x.example.com", "backup_repo": "a/b", "backup_hours": 1, "backup_media": false, "sync": true,
++        "device_name": "x", "devices": [{"name": "x", "host": "x"}], "ui_preferences": {}, "settings_version": 0});
++    assert_eq!(sent.as_object().unwrap().keys().map(String::as_str).collect::<std::collections::BTreeSet<_>>(), KEPT.into());
++    for base in [Some(&base), None] {
++        save_edits(&h.st, with(&h.json(), sent.clone()), base).unwrap();
++        assert_eq!(h.json(), *base.unwrap_or(&h.json()));
++    }
++    assert_eq!(h.now().device_name, "desk");
++    // Checks of the whole form stay.
++    for bad in [json!({"command_allowlist": ["git push"]}), json!({"max_workers": 0}), json!({"max_workers": null}), json!({"claude_path": "/nonexistent/claude"})] {
++        assert!(save_edits(&h.st, with(&base, bad.clone()), Some(&base)).is_err(), "{bad}");
++    }
++    let (_, s) = save_edits(&h.st, with(&base, json!({"command_allowlist": [" make test "]})), Some(&base)).unwrap();
++    assert_eq!(s.command_allowlist, ["make test"]);
++}
++
++#[test]
++fn a_failed_write_changes_nothing() {
++    let h = Home::new();
++    let before = h.json();
++    h.break_saving();
++    assert!(h.patch(json!({"theme": "system"}), json!({"theme": "ink"})).is_err());
++    assert!(save_edits(&h.st, with(&before, json!({"max_workers": 5})), Some(&before)).is_err());
++    assert!(update(&h.st, |s| { s.auto_approve = "off".into(); Ok(()) }).is_err());
++    assert_eq!(h.json(), before);
++    // It works again as soon as the disk does.
++    std::fs::remove_dir(h.st.paths.settings_file().with_extension("toml.tmp")).unwrap();
++    assert!(h.patch(json!({"theme": "system"}), json!({"theme": "ink"})).unwrap().applied);
++    assert_eq!(h.now().theme, "ink");
++}
++
++#[test]
++fn a_patch_has_no_side_effects() {
++    let h = Home::new();
++    let events = Arc::new(std::sync::Mutex::new(vec![]));
++    let seen = events.clone();
++    assert!(h.st.sink_cell.set(Arc::new(move |name: &str, _| seen.lock().unwrap().push(name.to_string()))).is_ok());
++    h.set(|s| s.heartbeat_minutes = 0);
++    let tables = || -> i64 { h.st.store.conn().query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0)).unwrap() };
++    let handoffs = || h.st.store.handoffs.load(std::sync::atomic::Ordering::Acquire);
++    let before = (tables(), handoffs());
++    assert!(h.patch(json!({"theme": "system"}), json!({"theme": "ink"})).unwrap().applied);
++    assert!(events.lock().unwrap().is_empty());
++    assert_eq!((tables(), handoffs()), before);
++}
++
++#[test]
++fn paired_devices_can_patch_but_get_nothing_new_besides() {
++    let remote = crate::remote::REMOTE_COMMANDS;
++    assert!(remote.contains(&"preferences_patch") && remote.contains(&"settings_set"));
++    for desktop in ["remote_set", "backup_configure", "devices_set", "runners_patterns", "account_add"] {
++        assert!(!remote.contains(&desktop), "{desktop}");
++    }
++    // The arguments as a device sends them.
++    let dispatch = include_str!("remote/dispatch.rs");
++    assert!(dispatch.contains(r#"commands::preferences_patch(app.state(), arg(&a, "expected")?, arg(&a, "changes")?)"#));
++    assert!(dispatch.contains(r#"commands::settings_set(app.state(), arg(&a, "settings")?, arg(&a, "base")?)"#));
++}
++
++#[tokio::test]
++async fn an_approved_draft_keeps_what_changed_while_it_waited() {
++    let h = Home::new();
++    let out = h.draft(json!({"add_allowed_sites": ["example.com"], "claude_model": "opus"}), "Allow", |h| {
++        h.set(|s| { s.auto_approve = "off".into(); s.max_workers = 1; s.allowed_sites = vec!["kept.example.org".into()] });
++        assert!(h.patch(json!({"theme": "system"}), json!({"theme": "ink"})).unwrap().applied);
++    }).await.unwrap();
++    assert!(out.starts_with("Saved: "), "{out}");
++    let s = h.now();
++    assert_eq!((s.auto_approve.as_str(), s.max_workers, s.theme.as_str(), s.claude_model.as_str()), ("off", 1, "ink", "opus"));
++    assert_eq!(s.allowed_sites, ["kept.example.org", "example.com"]);
++}
++
++#[tokio::test]
++async fn an_approved_draft_isnt_applied_to_other_values_than_the_user_read() {
++    let h = Home::new();
++    // The card said 3 → 8. The user has lowered it to 1 since.
++    let e = h.draft(json!({"max_workers": 8, "claude_model": "opus"}), "Allow", |h| h.set(|s| s.max_workers = 1)).await.unwrap_err();
++    assert!(e.to_string().contains("changed while the user was deciding"), "{e}");
++    assert_eq!((h.now().max_workers, h.now().claude_model.as_str()), (1, ""));
++}
++
++#[tokio::test]
++async fn a_declined_or_unsaved_draft_changes_nothing() {
++    let h = Home::new();
++    let before = h.json();
++    assert!(h.draft(json!({"max_workers": 8}), "Deny", |_| {}).await.unwrap_err().to_string().contains("declined"));
++    assert_eq!(h.json(), before);
++    assert!(h.draft(json!({"max_workers": 8}), "Allow", Home::break_saving).await.is_err());
++    assert_eq!(h.json(), before);
++}
+diff --git a/src/App.appearance.mounted.test.ts b/src/App.appearance.mounted.test.ts
+index 48f2e3c3b2f2232f19af6e4dab0a16276aa34b22..27b99c846e0716860234ec09b6b5b5501d8496f6 100644
+--- a/src/App.appearance.mounted.test.ts
++++ b/src/App.appearance.mounted.test.ts
+@@ -5,8 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
+ import { mount, tick, unmount } from "svelte";
+ import App from "./App.svelte";
+ import { api, type Settings } from "./lib/api.svelte";
+-import { app, appearancePort } from "./lib/state.svelte";
+-import { installTestPatch } from "./lib/ui131/preferences/testPatch";
++import { app } from "./lib/state.svelte";
++import { startWith, watchPatch } from "./lib/ui131/preferences/testPatch";
+ import { resolvePreferences } from "./lib/ui131/preferences";
+ 
+ const PROJECT = "p1";
+@@ -15,7 +15,7 @@ const DRIFTWOOD = { theme: "driftwood", bg: "#241f20", accent: "#ffc29d", size:
+ const PINE = { ...DRIFTWOOD, accent: "#9ddccb" };
+ 
+ let view: ReturnType<typeof mount>;
+-let patch: ReturnType<typeof installTestPatch>;
++let patch: ReturnType<typeof watchPatch>;
+ const root = document.documentElement;
+ const token = (key: string) => root.style.getPropertyValue("--" + key);
+ const look = () => ({ theme: root.dataset.themeId, bg: token("bg"), accent: token("accent"), size: token("text-size") });
+@@ -43,6 +43,10 @@ async function click(name: string, done?: string) {
+   if (done) await vi.waitFor(() => expect(text()).toContain(done));
+   await settle();
+ }
++async function saveWorkers(max_workers: number) {
++  const now = await api.settingsGet();
++  await app.saveSettings({ ...now, max_workers }, now);
++}
+ async function go(next: typeof app.view) {
+   app.view = next;
+   await settle();
+@@ -55,11 +59,11 @@ beforeEach(async () => {
+   localStorage.clear();
+   localStorage.setItem("council.settingsTab", "appearance");
+   root.removeAttribute("style");
+-  await api.settingsSet({
++  await startWith({
+     ...await api.settingsGet(), theme: "linen-cream", font: "lexend", text_size: 22, ui_zoom: 100, max_workers: 3,
+     ui_preferences: { version: 1, preset: "open", projects: { [PROJECT]: { theme: "driftwood", text_size: 17 } } },
+   } as Settings);
+-  patch = installTestPatch();
++  patch = watchPatch();
+   app.settings = null;
+   app.view = { kind: "settings" };
+   view = mount(App, { target: document.body });
+@@ -71,7 +75,7 @@ beforeEach(async () => {
+ 
+ afterEach(async () => {
+   await unmount(view);
+-  delete appearancePort.patch;
++  patch.mockRestore();
+   vi.unstubAllGlobals();
+ });
+ 
+@@ -133,12 +137,12 @@ it("keeps a global type and zoom draft through a color save", async () => {
+ 
+ it("keeps the preview when an unrelated setting is saved or settings are loaded again", async () => {
+   await change(scope(), PROJECT);
+-  await app.saveSettings({ ...await api.settingsGet(), max_workers: 7 });
++  await saveWorkers(7);
+   await settle();
+   expect(look()).toEqual(DRIFTWOOD);
+ 
+   await slide("Text size", "21");
+-  await app.saveSettings({ ...await api.settingsGet(), max_workers: 8 });
++  await saveWorkers(8);
+   await settle();
+   expect(look()).toEqual({ ...DRIFTWOOD, size: "21px" });
+   await app.load();
+@@ -166,7 +170,7 @@ it("drops an unsaved draft and the project's look when leaving for another secti
+   expect(document.querySelector(".appearance")).toBeNull();
+   expect(look()).toEqual(LINEN);
+   // Nothing of the preview is left for a later save to bring back.
+-  await app.saveSettings({ ...await api.settingsGet(), max_workers: 5 });
++  await saveWorkers(5);
+   await settle();
+   expect(look()).toEqual(LINEN);
+ 
+diff --git a/src/lib/api.svelte.ts b/src/lib/api.svelte.ts
+index 18962f6bd0fd388bd504b073a154457ce50799fa..00246e1920dfd1f373a0b23ef1be6f0f1e723e9f 100644
+--- a/src/lib/api.svelte.ts
++++ b/src/lib/api.svelte.ts
+@@ -1,4 +1,5 @@
+ // Typed wrappers over the Rust commands. The front end talks to nothing else.
++import type { PatchAnswer, PreferencePatch } from "./ui131/preferences";
+ import { forgetHistory } from "./historyCache";
+ import { readGroupList } from "./groupLists";
+ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+@@ -931,7 +932,10 @@ export const api = {
+   orchestrationPreview: (input: OrchestrationInput) => invoke<OrchestrationPreview>("orchestration_preview", { input }),
+   appInfo: () => invoke<AppInfo>("app_info"),
+   settingsGet: () => invoke<Settings>("settings_get"),
+-  settingsSet: (settings: Settings) => invoke<Settings>("settings_set", { settings }),
++  /** Changes only what differs from `base`, the copy the form was opened with. Fails, and saves nothing, when one of those was changed elsewhere meanwhile. */
++  settingsSet: (settings: Settings, base: Settings) => invoke<Settings>("settings_set", { settings, base }),
++  /** Changes only appearance settings, and only while they still are as `expected`. */
++  preferencesPatch: ({ expected, changes }: PreferencePatch) => invoke<PatchAnswer>("preferences_patch", { expected, changes }),
+   accountsList: () => invoke<Account[]>("accounts_list"),
+   accountAdd: (kind: BackendKind, name: string, folder: string) =>
+     invoke<Account>("account_add", { account: { kind, name, folder } }),
+diff --git a/src/lib/devmock.ts b/src/lib/devmock.ts
+index c37711e3ff83042c5c93ab9aa7a2bd73576c0f78..abefc67c25696d4f9b4d0ef71075dc3f0a19f997 100644
+--- a/src/lib/devmock.ts
++++ b/src/lib/devmock.ts
+@@ -163,6 +163,31 @@ const indexMock: IndexTopic[] = [
+ ];
+ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+ 
++type Values = Record<string, unknown>;
++const APPEARANCE = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "ui_preferences"];
++const KEPT = ["remote_enabled", "remote_port", "remote_public_host", "backup_repo", "backup_hours", "backup_media", "sync", "device_name", "devices", "ui_preferences", "settings_version"];
++const WITHOUT_BASE = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "user_name", "notifications", "chunked_replies"];
++const sorted = (v: unknown) => JSON.stringify(v, (_, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x));
++const sameJson = (a: unknown, b: unknown) => sorted(a) === sorted(b);
++function patchPreferences(args: Values) {
++  const [expected, changes, now] = [args.expected as Values, args.changes as Values, settings as unknown as Values];
++  const keys = Object.keys(changes);
++  const other = [...keys, ...Object.keys(expected)].find((k) => !APPEARANCE.includes(k));
++  if (other) throw `"${other}" isn't an appearance setting`;
++  if (!keys.length || !sameJson(keys.sort(), Object.keys(expected).sort())) throw "An appearance change needs the last known value of exactly the settings it changes";
++  const applied = keys.every((k) => sameJson(expected[k], now[k]));
++  if (applied) settings = { ...settings, ...JSON.parse(JSON.stringify(changes)) };
++  return { applied, settings };
++}
++function saveEdits(args: Values) {
++  const [sent, base, now] = [args.settings as Values, args.base as Values | undefined, settings as unknown as Values];
++  const edits = Object.keys(sent).filter((k) => k in now && !KEPT.includes(k) && !sameJson(sent[k], now[k]) && !(base && k in base && sameJson(sent[k], base[k])));
++  const refused = edits.filter((k) => (base ? !sameJson(base[k], now[k]) : !WITHOUT_BASE.includes(k))).map((k) => k.replaceAll("_", " ")).join(", ");
++  if (refused) throw base ? `Nothing was saved, because these settings were changed elsewhere meanwhile: ${refused}. Discard your changes to see the current settings, then change them again` : `Nothing was saved. This page is from an older Council and may show old values of: ${refused}. Reload it, then change them again`;
++  settings = { ...settings, ...JSON.parse(JSON.stringify(Object.fromEntries(edits.map((k) => [k, sent[k]])))) };
++  return settings;
++}
++
+ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+   await wait(150);
+   function timeline(items: Item[]) {
+@@ -217,9 +242,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
+         if (cmd === "orchestration_set") policies.set(key, policy);
+         return { policy, models: [], usage: [], agents: [] };
+       }
+-      // Copies, as over the real IPC; a save without the record leaves it empty, as in settings.rs.
++      // Copies, as over the real IPC. Both saves follow settings_patch.rs.
+       case "settings_get": return JSON.parse(JSON.stringify(settings));
+-      case "settings_set": settings = { ui_preferences: {}, ...JSON.parse(JSON.stringify(args.settings)) }; return JSON.parse(JSON.stringify(settings));
++      case "settings_set": case "preferences_patch": return JSON.parse(JSON.stringify(cmd === "settings_set" ? saveEdits(args) : patchPreferences(args)));
+       case "accounts_list": return accounts;
+       case "account_add": {
+         const a = args.account as { kind: Account["kind"]; name: string; folder: string };
+diff --git a/src/lib/state.svelte.ts b/src/lib/state.svelte.ts
+index 2905d86ab8f73cfdd3110d06951e39472f6a3440..01ff1e97756e576911ef286acff390b0d00be3e2 100644
+--- a/src/lib/state.svelte.ts
++++ b/src/lib/state.svelte.ts
+@@ -81,8 +81,9 @@ class AppState {
+     }
+   }
+ 
+-  async saveSettings(s: Settings) {
+-    this.settings = await api.settingsSet(s);
++  /** `base` is the copy that was edited into `s`: only what differs is changed. */
++  async saveSettings(s: Settings, base: Settings) {
++    this.settings = await api.settingsSet(s, base);
+   }
+ 
+   /** "limited" wins over "ok" when a test said so; "unknown" until checked. */
+@@ -98,11 +99,8 @@ class AppState {
+ 
+ export const app = new AppState();
+ 
+-/**
+- * The backend has no command that changes only preferences, so `patch` is left out and every appearance save
+- * is refused. Never build it from settingsSet or saveSettings (docs/ui131-preferences.md).
+- */
+-export const appearancePort: PreferencePort = { read: api.settingsGet };
++/** Never build `patch` from settingsSet or saveSettings (docs/ui131-preferences.md). */
++export const appearancePort: PreferencePort = { read: api.settingsGet, patch: api.preferencesPatch };
+ export const appearance = createPreferenceStore(appearancePort);
+ 
+ export function applyAppearance(settings: Settings, projectId?: string | null, preview = false) {
+diff --git a/src/lib/ui131/preferences/testPatch.ts b/src/lib/ui131/preferences/testPatch.ts
+index 5d674fa81991a4cef11bfe5afc99d7d227aaf254..1405f02d8bd519daf05a484e5da31c84888adee2 100644
+--- a/src/lib/ui131/preferences/testPatch.ts
++++ b/src/lib/ui131/preferences/testPatch.ts
+@@ -1,20 +1,18 @@
+-// For tests only: stands in for the backend command that docs/ui131-preferences.md asks for and Council doesn't have yet.
++// For tests only. Appearance is saved through the app's own port, to the preview's copy of the backend (devmock.ts).
+ import { vi } from "vitest";
+ import { api, type Settings } from "../../api.svelte";
+ import { appearancePort } from "../../state.svelte";
+-import type { PatchAnswer, PreferencePatch } from "./index";
++import type { StoredPreferences } from "./index";
+ 
+-const ALLOWED = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "ui_preferences"];
++const APPEARANCE = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "ui_preferences"] as const;
+ 
+-/** Makes appearance saves work until `delete appearancePort.patch`. */
+-export function installTestPatch() {
+-  const settingsSet = api.settingsSet;
+-  const patch = vi.fn(async ({ expected, changes }: PreferencePatch): Promise<PatchAnswer> => {
+-    const now = await api.settingsGet() as unknown as Record<string, unknown>;
+-    if (Object.keys(changes).some(k => !ALLOWED.includes(k) || !(k in expected))) throw new Error("Not a preference");
+-    if (Object.entries(expected).some(([k, v]) => JSON.stringify(now[k]) !== JSON.stringify(v))) return { applied: false, settings: now as unknown as Settings };
+-    return { applied: true, settings: await settingsSet({ ...now, ...changes } as unknown as Settings) };
+-  });
+-  appearancePort.patch = patch;
+-  return patch;
++/** Puts `wanted` in the backend, each part through the command that may change it. */
++export async function startWith(wanted: Settings) {
++  const now = await api.settingsGet();
++  const pick = (s: Settings) => Object.fromEntries(APPEARANCE.map(k => [k, s[k]])) as StoredPreferences;
++  const { settings } = await api.preferencesPatch({ expected: pick(now), changes: pick(wanted) });
++  return api.settingsSet(wanted, settings as Settings);
+ }
++
++/** Watches the real `appearancePort.patch`. */
++export const watchPatch = () => vi.spyOn(appearancePort as Required<typeof appearancePort>, "patch");
+diff --git a/src/lib/uiPreferences.test.ts b/src/lib/uiPreferences.test.ts
+index a5203c1d7aff57e32d2fdcc07582d74ba5391ca3..cc7583bb0dec430588bd342122cc3087cc8c15c6 100644
+--- a/src/lib/uiPreferences.test.ts
++++ b/src/lib/uiPreferences.test.ts
+@@ -1,27 +1,49 @@
+ import { expect, it } from "vitest";
+-import { api } from "./api.svelte";
++import { api, type Settings } from "./api.svelte";
++import { mockInvoke } from "./devmock";
++import { appearance } from "./state.svelte";
+ 
+ it("starts with an empty appearance record and keeps the look as it was", async () => {
+   expect(await api.settingsGet()).toMatchObject({ ui_preferences: {}, theme: "system", theme_light: "paper", theme_dark: "navy", font: "inter", text_size: 15, ui_zoom: 100 });
+ });
+ 
+ it("gives back the appearance record as it was saved, and nothing else changes", async () => {
+-  const before = await api.settingsGet();
+   for (const ui_preferences of [
+     { version: 1, preset: "open", typography: { weight: 550, line_height: 175, letter_spacing: 20, word_spacing: 100 }, projects: { p1: { theme: "navy", weight: 500 } } },
+     { version: 99, motion: { level: 0.5 }, stops: [1, [2]] },
+   ]) {
+-    const sent = { ...before, ui_preferences };
+-    expect(await api.settingsSet(sent)).toEqual(sent);
++    const before = await api.settingsGet();
++    const wanted = { ...before, ui_preferences };
++    expect(await api.preferencesPatch({ expected: { ui_preferences: before.ui_preferences }, changes: { ui_preferences } })).toEqual({ applied: true, settings: wanted });
+     const got = await api.settingsGet();
+-    expect(got).toEqual(sent);
++    expect(got).toEqual(wanted);
+     // What a caller does with its copy isn't saved until it says so.
+     got.ui_preferences!.version = 2;
+-    expect(await api.settingsGet()).toEqual(sent);
+-    // Saving another setting keeps the record.
+-    await api.settingsSet({ ...sent, max_workers: 7 });
+-    expect(await api.settingsGet()).toEqual({ ...sent, max_workers: 7 });
++    expect(await api.settingsGet()).toEqual(wanted);
++    // Saving another setting keeps the record, also when it comes without one.
++    const { ui_preferences: _, ...older } = wanted;
++    const workers = before.max_workers + 1;
++    await api.settingsSet({ ...older, max_workers: workers } as Settings, wanted);
++    expect(await api.settingsGet()).toEqual({ ...wanted, max_workers: workers });
+   }
+-  const { ui_preferences: _, ...older } = before;
+-  expect((await api.settingsSet(older)).ui_preferences).toEqual({});
++});
++
++it("has the app's own store save through preferences_patch", async () => {
++  const before = await api.settingsGet();
++  const r = await appearance.set("global", { theme: "navy", text_size: 18 });
++  expect(r).toMatchObject({ ok: true, written: true });
++  expect(await api.settingsGet()).toEqual({ ...before, theme: "navy", text_size: 18 });
++});
++
++// The preview has to refuse what settings_patch.rs refuses, or tests against it would prove nothing.
++it("refuses other keys, outdated values and stale forms in the preview too", async () => {
++  const now = await api.settingsGet();
++  const patch = (expected: object, changes: object) => mockInvoke("preferences_patch", { expected, changes });
++  await expect(patch({ auto_approve: now.auto_approve }, { auto_approve: "all" })).rejects.toContain("isn't an appearance setting");
++  await expect(patch({}, { theme: "ink" })).rejects.toContain("exactly");
++  expect(await patch({ theme: "other" }, { theme: "ink" })).toEqual({ applied: false, settings: now });
++  await api.settingsSet({ ...now, auto_approve: "off" }, now);
++  expect((await api.settingsSet({ ...now, user_name: "Ada" }, now)).auto_approve).toBe("off");
++  await expect(api.settingsSet({ ...now, auto_approve: "all" }, now)).rejects.toContain("auto approve");
++  await expect(mockInvoke("settings_set", { settings: now })).rejects.toContain("Reload");
+ });
+diff --git a/src/views/Appearance.mounted.test.ts b/src/views/Appearance.mounted.test.ts
+index 23646170ba4b211e53ee3b5c8566c9c25d1e6cef..364c3e39e4257f0f96136324e8f3c464dac65deb 100644
+--- a/src/views/Appearance.mounted.test.ts
++++ b/src/views/Appearance.mounted.test.ts
+@@ -6,11 +6,11 @@ import { app, appearancePort, applyCurrentAppearance } from "../lib/state.svelte
+ import { api, type Settings } from "../lib/api.svelte";
+ import { projects } from "../lib/projects.svelte";
+ import { resolvePreferences } from "../lib/ui131/preferences";
+-import { installTestPatch } from "../lib/ui131/preferences/testPatch";
++import { startWith, watchPatch } from "../lib/ui131/preferences/testPatch";
+ 
+ let view: ReturnType<typeof mount>;
+ let saved: Settings;
+-let patch: ReturnType<typeof installTestPatch>;
++let patch: ReturnType<typeof watchPatch>;
+ const root = document.documentElement;
+ const token = (key: string) => root.style.getPropertyValue("--" + key);
+ function button(name: string) {
+@@ -30,15 +30,15 @@ beforeEach(async () => {
+   app.settings = saved;
+   app.view = { kind: "settings" };
+   projects.list = [{ id: "p1", name: "Print" }] as typeof projects.list;
+-  await api.settingsSet(saved);
+-  patch = installTestPatch();
++  await startWith(saved);
++  patch = watchPatch();
+   view = mount(Appearance, { target: document.body });
+   await tick();
+ });
+ 
+ afterEach(async () => {
+   await unmount(view);
+-  delete appearancePort.patch;
++  patch.mockRestore();
+   vi.unstubAllGlobals();
+ });
+ 
+@@ -93,7 +93,7 @@ it("applies project overrides in chat and worker threads and returns to the glob
+   expect(token("letter-spacing")).toBe("0.02em");
+ });
+ 
+-it("previews but saves nothing while the backend can't change preferences alone", async () => {
++it("previews but saves nothing when a backend can't change preferences alone", async () => {
+   await unmount(view);
+   delete appearancePort.patch;
+   const write = vi.spyOn(api, "settingsSet");
+@@ -112,4 +112,23 @@ it("previews but saves nothing while the backend can't change preferences alone"
+   expect(write).not.toHaveBeenCalled();
+   expect(await api.settingsGet()).toEqual(saved);
+   write.mockRestore();
++  appearancePort.patch = patch;
++});
++
++it("saves on newer settings without touching approvals or limits, and never through settings_set", async () => {
++  const write = vi.spyOn(api, "settingsSet");
++  const opened = await api.settingsGet();
++  // Another window turns approvals off, lowers the limit and picks a font while this editor is open.
++  await api.settingsSet({ ...opened, auto_approve: "off", max_workers: 1 }, opened);
++  await api.preferencesPatch({ expected: { font: "lexend" }, changes: { font: "plex" } });
++  write.mockClear();
++  button("Driftwood").click();
++  await vi.waitFor(() => expect(document.body.textContent).toContain("Colors saved"));
++  expect(await api.settingsGet()).toEqual({ ...opened, auto_approve: "off", max_workers: 1, font: "plex", theme: "driftwood" });
++  expect(app.settings).toEqual(await api.settingsGet());
++  expect(patch).toHaveBeenCalledExactlyOnceWith({ expected: { theme: "linen-cream" }, changes: { theme: "driftwood" } });
++  expect(write).not.toHaveBeenCalled();
++  write.mockRestore();
++  const now = await api.settingsGet();
++  await api.settingsSet({ ...now, auto_approve: opened.auto_approve, max_workers: opened.max_workers }, now);
+ });
+diff --git a/src/views/Settings.save.mounted.test.ts b/src/views/Settings.save.mounted.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..45894f020b633fb54354cf0477ba559777f803cd
+--- /dev/null
++++ b/src/views/Settings.save.mounted.test.ts
+@@ -0,0 +1,88 @@
++// @vitest-environment jsdom
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import { mount, tick, unmount } from "svelte";
++import Settings from "./Settings.svelte";
++import { app } from "../lib/state.svelte";
++import { api, type Settings as Saved } from "../lib/api.svelte";
++
++let view: ReturnType<typeof mount>;
++let opened: Saved;
++const $ = <T extends HTMLElement>(css: string) => document.querySelector<T>(css)!;
++const button = (name: string) => [...document.querySelectorAll("button")].find(b => b.textContent.trim() === name);
++const text = () => document.body.textContent;
++async function type(css: string, value: string) {
++  const input = $<HTMLInputElement>(css);
++  input.value = value;
++  input.dispatchEvent(new Event(input.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
++  await tick();
++}
++async function tab(label: string) {
++  [...document.querySelectorAll("button")].find(b => b.textContent.includes(label))!.click();
++  await tick();
++}
++async function elsewhere(changes: Partial<Saved>) {
++  const now = await api.settingsGet();
++  await api.settingsSet({ ...now, ...changes }, now);
++}
++
++beforeEach(async () => {
++  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
++  localStorage.setItem("council.settingsTab", "general");
++  await elsewhere({ auto_approve: "all", max_workers: 3, user_name: "You", allowed_sites: ["example.com"] });
++  opened = await api.settingsGet();
++  app.settings = opened;
++  app.view = { kind: "settings" };
++  view = mount(Settings, { target: document.body });
++  await tick();
++});
++afterEach(async () => {
++  await unmount(view);
++  vi.restoreAllMocks();
++  vi.unstubAllGlobals();
++  localStorage.clear();
++});
++
++it("saves only what was edited, and then shows the current settings", async () => {
++  await type("#un", "Ada");
++  await elsewhere({ auto_approve: "off", max_workers: 1 });
++  await api.preferencesPatch({ expected: { theme: opened.theme }, changes: { theme: "ink" } });
++  button("Save")!.click();
++  await vi.waitFor(() => expect(text()).toContain("Saved."));
++  expect(await api.settingsGet()).toEqual({ ...opened, theme: "ink", user_name: "Ada", auto_approve: "off", max_workers: 1 });
++  await tab("Workers");
++  expect($<HTMLInputElement>("#mw").value).toBe("1");
++  expect($<HTMLSelectElement>("#aa").value).toBe("off");
++  // The next save is based on those.
++  await type("#mw", "2");
++  button("Save")!.click();
++  await vi.waitFor(async () => expect(await api.settingsGet()).toMatchObject({ max_workers: 2, auto_approve: "off", user_name: "Ada" }));
++});
++
++it("saves nothing when an edited setting was changed elsewhere, and Discard shows the current one", async () => {
++  await type("#un", "Ada");
++  await tab("Workers");
++  await type("#mw", "8");
++  await elsewhere({ max_workers: 1 });
++  button("Save")!.click();
++  await vi.waitFor(() => expect(text()).toContain("changed elsewhere meanwhile: max workers"));
++  expect(await api.settingsGet()).toEqual({ ...opened, max_workers: 1 });
++  expect($<HTMLInputElement>("#mw").value).toBe("8");
++  await vi.waitFor(() => expect(app.settings!.max_workers).toBe(1));
++  button("Discard")!.click();
++  await tick();
++  expect($<HTMLInputElement>("#mw").value).toBe("1");
++});
++
++it("keeps what is typed while a save is under way", async () => {
++  await tab("Workers");
++  await type("#mw", "4");
++  button("Save")!.click();
++  await type("#mw", "5");
++  await type("#ws", "example.com\nexample.org");
++  await vi.waitFor(async () => expect((await api.settingsGet()).max_workers).toBe(4));
++  await vi.waitFor(() => expect(app.settings!.max_workers).toBe(4));
++  await tick();
++  expect($<HTMLInputElement>("#mw").value).toBe("5");
++  button("Save")!.click();
++  await vi.waitFor(async () => expect(await api.settingsGet()).toMatchObject({ max_workers: 5, allowed_sites: ["example.com", "example.org"] }));
++});
+diff --git a/src/views/Settings.svelte b/src/views/Settings.svelte
+index 98214bf4fe1bcf2a299b9ec7854c85ffaca5b60a..64a353105dbb8b7710462c112d7992797578e28d 100644
+--- a/src/views/Settings.svelte
++++ b/src/views/Settings.svelte
+@@ -24,30 +24,33 @@
+   let saveErr = $state<string | null>(null);
+ 
+   $effect(() => {
+-    if (!draft && app.settings) {
+-      draft = structuredClone($state.snapshot(app.settings));
+-      allowText = draft.command_allowlist.join("\n");
+-      sitesText = (draft.allowed_sites ?? []).join("\n");
+-      baseline = current();
+-    }
++    if (!draft && app.settings) discard();
+   });
+ 
+   async function save() {
+-    if (!draft) return;
++    const sent = edited();
++    if (!sent || !base) return;
++    const [allow, sites] = [allowText, sitesText];
+     saveErr = saveMsg = null;
+-    const s: Settings = { ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] };
+     try {
+-      // The appearance editor saves independently, including while this form has other edits.
+-      if (app.settings) {
+-        const { theme, theme_light, theme_dark, font, text_size, ui_zoom, ui_preferences } = $state.snapshot(app.settings);
+-        Object.assign(s, { theme, theme_light, theme_dark, font, text_size, ui_zoom, ui_preferences });
++      // Only what differs from `base` is changed: the rest may be newer than this form.
++      await app.saveSettings(sent, base);
++      const typed = edited();
++      const [allowNow, sitesNow] = [allowText, sitesText];
++      discard();
++      // Keep what was typed while it was saving.
++      if (typed && draft) {
++        const later = Object.entries(typed).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(sent[k as keyof Settings]));
++        Object.assign(draft, Object.fromEntries(later));
++        if (allowNow !== allow) allowText = allowNow;
++        if (sitesNow !== sites) sitesText = sitesNow;
+       }
+-      await app.saveSettings(s);
+       saveMsg = "Saved.";
+-      baseline = current();
+       void app.refreshStatus();
+     } catch (e) {
+       saveErr = String(e);
++      // So that Discard shows the current settings when they were changed elsewhere.
++      app.settings = await api.settingsGet().catch(() => app.settings);
+     }
+   }
+ 
+@@ -100,12 +103,16 @@
+       /* private window */
+     }
+   }
+-  const current = () => (draft ? JSON.stringify({ ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] }) : "");
++  const edited = (): Settings | null => (draft ? { ...$state.snapshot(draft), command_allowlist: allowText.split("\n").map((l) => l.trim()).filter(Boolean), allowed_sites: [...new Set(sitesText.split("\n").map(site).filter(Boolean))] } : null);
++  const current = () => (draft ? JSON.stringify(edited()) : "");
++  /** The settings this form shows edits of. */
++  let base: Settings | null = null;
+   let baseline = $state("");
+   const dirty = $derived(!!draft && baseline !== "" && current() !== baseline);
+   function discard() {
+     if (!app.settings) return;
+-    draft = structuredClone($state.snapshot(app.settings));
++    base = structuredClone($state.snapshot(app.settings));
++    draft = structuredClone(base);
+     allowText = draft.command_allowlist.join("\n");
+     sitesText = (draft.allowed_sites ?? []).join("\n");
+     baseline = current();
