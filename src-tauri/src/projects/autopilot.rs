@@ -52,12 +52,14 @@
 //! the session has since replaced.
 //!
 //! A cloud reviewer whose stream was lost has an unknown outcome: its remote turn may still run, and
-//! Council can't look passively. While Council still monitors the task it asks for the verdict a few
-//! times (`ask_lost_review`). When that brings nothing, Council starts one other review of that head
-//! with another provider, or wherever one can run after `LOST_REVIEW_MS` without a sign
-//! (`replace_lost`): a review only reads, so a second one can't do harm. When that one is lost too,
+//! Council can't look passively. A verdict it had sent before that is recorded as it is
+//! (`recover_verdict`). Nothing else is sent to it: any message could start a second turn on top of
+//! one that still runs. When it stays lost for `LOST_REVIEW_MS`, and no other review of that head is
+//! under way (`live_reviews`), Council starts another one with another provider, or wherever one can
+//! run (`replace_lost`): a review only reads, so a second one can't do harm. When that one is lost too,
 //! or a launch never returned a task ID, Council tells the coordinator and the user once
-//! (`escalate_lost_reviews`). A verdict that arrives later counts.
+//! (`escalate_lost_reviews`). A verdict that arrives later counts, and takes back a replacement that
+//! still waits in the queue unless critical work needs it too (`cancel_obsolete_review`).
 use super::cloud::Outcome;
 use super::{coordinator, git, Sink};
 use crate::state::AppState;
@@ -80,20 +82,15 @@ const STALE_CLAIM_MS: i64 = 5 * 60_000;
 const STUCK_REVIEWER_MS: i64 = 30 * 60_000;
 /// A cloud reviewer without a live stream or a known outcome is reported this long after its last sign.
 const LOST_REVIEW_MS: i64 = CloudMonitor::QUIET_MS;
-/// How long after the last sign of a cloud review whose stream was lost Council asks for its verdict,
-/// and how often. The Codex launcher gives up on a turn that says nothing for a few minutes (a long
-/// build, say) while the turn goes on in the cloud. Codex refuses a message while a turn runs, so
-/// asking can't disturb the review, and a refusal says that it is still at work.
-const ASK_LOST_MS: i64 = 5 * 60_000;
-const ASKS: usize = 8;
-/// Answers to that question lost in a row before Council starts another review elsewhere.
-const LOST_QUESTIONS: usize = 2;
+/// How long a review whose stream was lost has to be quiet before its last message counts as its last.
+const ANSWER_QUIET_MS: i64 = 5 * 60_000;
 /// How long after its turn a review that the coordinator started may still get its verdict recorded,
 /// or be written to, before it counts as one without a verdict.
 const NO_VERDICT_MS: i64 = 10 * 60_000;
 /// Reviews of finished workers, and ones that ended without a verdict, are only replaced this long.
 const ASKED_RECENTLY_MS: i64 = 2 * 24 * 60 * 60_000;
-const ASK_VERDICT: &str = "Council lost the connection to this task before your review ended. If you have finished the review, don't repeat it: reply with your summary and end with the same COUNCIL_VERDICT line as before. If you haven't, finish it first and then reply that way.";
+/// What earlier versions asked a lost review. Never sent any more, only taken back where it still waits.
+pub(super) const ASK_VERDICT: &str = "Council lost the connection to this task before your review ended. If you have finished the review, don't repeat it: reply with your summary and end with the same COUNCIL_VERDICT line as before. If you haven't, finish it first and then reply that way.";
 /// Times Council resumes a crashed worker by itself at one commit before it escalates. A new commit
 /// is progress, so it starts a new budget, up to `CRASH_RESUMES_TOTAL` for the worker's lifetime.
 pub const CRASH_RESUMES: u32 = 2;
@@ -349,6 +346,9 @@ pub(crate) async fn passed(st: &AppState, t: &Thread) -> Result<bool> {
     let items = st.store.items(&t.id, None)?;
     let last = items.iter().rev().find_map(|i| verdicts(std::slice::from_ref(i)).pop().filter(|v| v.sha == head).map(|v| (i.created_at, v.passed)));
     let Some((at, true)) = last else { return Ok(false) };
+    if outstanding_failure(&items, &head).is_some() {
+        return Ok(false);
+    }
     Ok(!web || super::web_turns::finished(&st.store, t)? || last_message(&st.store, &t.id)?.is_none_or(|m| m <= at))
 }
 
@@ -362,6 +362,22 @@ fn last_seen(store: &Store, thread: &str) -> Result<Option<String>> {
 /// Whether this review entry is a verdict that turned `head` down.
 pub(super) fn failed_at(item: &Item, head: &str) -> bool {
     verdicts(std::slice::from_ref(item)).iter().any(|v| !v.passed && v.sha == head)
+}
+
+/// The latest verdict of each reviewer on this commit.
+fn latest_at<'a>(all: &'a [Verdict], sha: &str) -> Vec<&'a Verdict> {
+    let mut latest: Vec<&Verdict> = vec![];
+    for v in all.iter().filter(|v| v.sha == sha) {
+        latest.retain(|l| l.by_thread != v.by_thread);
+        latest.push(v);
+    }
+    latest
+}
+
+/// What a reviewer that turned this commit down said, unless that reviewer took it back. No pass by
+/// anyone else, on whatever account and whenever it arrived, settles it: only a new commit does.
+pub(super) fn outstanding_failure(items: &[Item], sha: &str) -> Option<String> {
+    latest_at(&verdicts(items), sha).into_iter().find(|v| !v.passed).map(|v| v.summary.clone())
 }
 
 fn verdicts(items: &[Item]) -> Vec<Verdict> {
@@ -424,6 +440,8 @@ pub(crate) struct Facts {
     /// Reviewers started for this head whose environment couldn't run the required checks, by what
     /// they said. Neither a verdict nor silence: another reviewer would miss the same tools.
     pub blocked_reviewers: Vec<String>,
+    /// Accounts of every review of this head that may still give its verdict, whoever started it.
+    pub live_accounts: Vec<String>,
     /// Correction requests already sent, for any head.
     pub corrections: u32,
     /// One of them was for this head: it may still be on its way or being answered.
@@ -457,11 +475,7 @@ pub(crate) fn decide(f: &Facts) -> Step {
         return Step::Wait;
     }
     // The latest verdict per reviewer at this exact head. Earlier heads never count.
-    let mut latest: Vec<&Verdict> = vec![];
-    for v in f.verdicts.iter().filter(|v| v.sha == f.head) {
-        latest.retain(|l| l.by_thread != v.by_thread);
-        latest.push(v);
-    }
+    let latest = latest_at(&f.verdicts, &f.head);
     let failed: Vec<String> = latest.iter().filter(|v| !v.passed).map(|v| v.summary.clone()).collect();
     if !failed.is_empty() {
         // The last correction uses up the limit before its turn starts, while this head still stands.
@@ -482,6 +496,13 @@ pub(crate) fn decide(f: &Facts) -> Step {
     // Someone else's verdict never stands in for a review that may still be running.
     let outstanding = f.reviewers.saturating_sub(latest.len() + f.silent_reviewers + f.blocked_reviewers.len()).max(f.unknown_reviewers);
     if outstanding > 0 {
+        return Step::Wait;
+    }
+    // Reviews that the coordinator started count too, each account once.
+    accounts.extend(f.live_accounts.iter().map(String::as_str));
+    accounts.sort();
+    accounts.dedup();
+    if accounts.len() >= f.required {
         return Step::Wait;
     }
     if let Some(why) = f.blocked_reviewers.first() {
@@ -1042,6 +1063,7 @@ fn facts_at(st: &AppState, t: &Thread, idle: bool, head: String, ahead: bool, di
         reviewers: reviews.len(),
         silent_reviewers,
         unknown_reviewers,
+        live_accounts: if head.is_empty() { vec![] } else { live_reviews(st, t, &head, None, head_since(st, t, &head), now)? },
         // Only this module's own reviewers hold a slot that `reviewers` counts.
         blocked_reviewers: blocked.into_iter().filter(|(id, _)| reviews.iter().any(|c| c.detail.as_deref() == Some(id))).map(|(_, why)| why).collect(),
         corrections: done.iter().filter(|c| c.action == "correct").count() as u32,
@@ -1273,7 +1295,12 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
     if t.cloud && f.idle && head.is_empty() && !f.failed {
         return publish_cloud(st, sink, t).await;
     }
-    match decide(&f) {
+    let next = decide(&f);
+    // Before a finished worker's slot lets the queue start them.
+    if matches!(next, Step::Correct { .. } | Step::Done) {
+        cancel_obsolete_reviews(st, sink, t).await;
+    }
+    match next {
         Step::Wait if f.idle && f.ahead => escalate_lost_reviews(st, sink, t, &f).await?,
         Step::Wait => {}
         Step::Commit => {
@@ -1390,16 +1417,42 @@ async fn advance_worker_now(st: &Arc<AppState>, sink: &Sink, t: &Thread) -> Resu
 /// coordinator already sent this commit for review, so the worker's own finish isn't waited for.
 async fn start_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, count: usize, live: usize, asked: bool) -> Result<()> {
     let project = st.store.project(&t.project_id)?;
-    let used: Vec<String> = history(st, &t.id)?
+    // Whoever reviews this commit already, for the coordinator or for Council, takes a place and its
+    // account. Read again here: one may have started since the facts were read.
+    let mut taken_accounts = live_reviews(st, t, head, None, head_since(st, t, head), now_ms())?;
+    let critical = crate::orchestration::dispatch::critical(&st.store, t)?;
+    let passed: Vec<String> = verdicts(&st.store.items(&t.id, None)?).into_iter().filter(|v| v.sha == head && v.passed).filter_map(|v| v.by_account).collect();
+    taken_accounts.extend(passed);
+    taken_accounts.sort();
+    taken_accounts.dedup();
+    let count = count.min((if critical { 2usize } else { 1 }).saturating_sub(taken_accounts.len()));
+    if count == 0 {
+        return Ok(());
+    }
+    let mut used: Vec<String> = history(st, &t.id)?
         .into_iter()
         .filter(|c| c.sha == head && c.action.starts_with("review:"))
         .filter_map(|c| c.detail)
         .filter_map(|id| st.store.thread(&id).ok().and_then(|r| r.account_id))
         .collect();
+    used.extend(taken_accounts.iter().cloned());
     // Whatever cut one review off from Codex may do it to the next one too.
     let found = match lost_at(st, &t.id, head)?.then(|| other_provider(st, &project, t, count, &used)).flatten() {
         Some(accounts) => Ok(accounts),
         None => cloud_reviewer_accounts(st, &project, t, count, &used),
+    };
+    // Critical work needs its second pass from another account. Without a spare one, the account of a
+    // lost review may be used again, never one that has passed this commit already or reviews it now.
+    let found = if critical {
+        let again = |a: &Vec<Account>| a.iter().any(|a| taken_accounts.contains(&a.id));
+        match found {
+            Ok(a) if again(&a) => cloud_reviewer_accounts(st, &project, t, count, &taken_accounts).and_then(|a| {
+                if again(&a) { Err("no other independent account can review it in the cloud".into()) } else { Ok(a) }
+            }),
+            other => other,
+        }
+    } else {
+        found
     };
     // Local work is pushed to its branch on GitHub first, so a cloud reviewer can fetch it.
     let cloud_accounts = match found {
@@ -1504,26 +1557,128 @@ fn other_provider(st: &AppState, project: &crate::store::Project, t: &Thread, co
     web_reviewer_accounts(st, project, t, count, used).ok().filter(|picked| !picked.iter().any(|a| Some(a.id.as_str()) == t.account_id.as_deref()))
 }
 
-/// Codex isn't going to deliver this review: nothing was heard for [`LOST_REVIEW_MS`], or Council
-/// asked for the verdict and lost the answer as well, [`LOST_QUESTIONS`] times. A refused question is
-/// a sign that the review still runs.
+/// Codex isn't going to deliver this review: nothing was heard for [`LOST_REVIEW_MS`], or its verdict
+/// was read and refused. Not while a saved verdict still waits to be checked ([`awaits_recording`]).
 fn given_up(st: &AppState, r: &Thread, started: i64, now: i64) -> Result<bool> {
-    let lost = |m: &crate::store::Item| m.label == "Council" && m.text == ASK_VERDICT && m.status.as_deref() == Some("cloud_uncertain");
-    let asked = st.store.items(&r.id, None)?.iter().filter(|m| lost(m)).count()
-        + history(st, &r.id)?.iter().filter(|c| c.action.starts_with("lost-answer:")).count();
-    Ok(lost_review(r, started, now) || (outcome_unknown(r) && asked >= LOST_QUESTIONS))
+    if !outcome_unknown(r) || awaits_recording(st, r)? {
+        return Ok(false);
+    }
+    let refused = || -> Result<bool> {
+        let Some((_, head)) = assignment(st, r)? else { return Ok(false) };
+        Ok(history(st, &r.id)?.iter().any(|c| c.action == "cloud-verdict" && c.completed && c.sha == head))
+    };
+    Ok(lost_review(r, started, now) || refused()?)
+}
+
+/// The worker that this cloud reviewer reviews, and the commit it was started on.
+fn assignment(st: &AppState, r: &Thread) -> Result<Option<(String, String)>> {
+    let Some(target) = review_target(st, r).or_else(|| cloud_reviewer_target(st, r)) else { return Ok(None) };
+    let head = review_head(st, r, &target)?;
+    Ok(head.map(|head| (target, head)))
+}
+
+/// The one commit that a reviewer of `target` was started on. A coordinator's reviewer keeps it in
+/// its own history.
+fn review_head(st: &AppState, r: &Thread, target: &str) -> Result<Option<String>> {
+    Ok(if r.created_by == ORIGIN {
+        history(st, target)?.into_iter().find(|c| c.detail.as_deref() == Some(r.id.as_str()))
+    } else {
+        history(st, &r.id)?.into_iter().find(|c| c.action == "review-head")
+    }.map(|c| c.sha))
+}
+
+/// This reviewer's saved final answer has a verdict on its commit that isn't recorded yet, because
+/// GitHub couldn't be read, say. It only has to be checked again: nobody is asked for it a second time
+/// and nothing takes the review's place.
+fn awaits_recording(st: &AppState, r: &Thread) -> Result<bool> {
+    let Some(last) = final_answer(st, r)? else { return Ok(false) };
+    let Some((outcome, sha)) = super::cloud::parse_verdict(&last.text) else { return Ok(false) };
+    let Some((target, _)) = assignment(st, r)?.filter(|(_, head)| *head == sha) else { return Ok(false) };
+    let earlier = verdicts(&st.store.items(&target, None)?).into_iter().rev().find(|v| v.by_thread == r.id && v.sha == sha).map(|v| v.passed);
+    let step = verdict_step(outcome, earlier);
+    Ok(step.is_some_and(|step| completed_at(st, &r.id, &sha, step).is_none()))
+}
+
+/// The reviews of this commit decide it: one failed it, or it has every pass it needs. Critical work
+/// is asked the same way as its publication gate asks.
+fn satisfied(st: &AppState, t: &Thread, head: &str) -> Result<bool> {
+    let all = verdicts(&st.store.items(&t.id, None)?);
+    let latest = latest_at(&all, head);
+    if latest.iter().any(|v| !v.passed) {
+        return Ok(true);
+    }
+    Ok(!latest.is_empty() && (!crate::orchestration::dispatch::critical(&st.store, t)? || crate::orchestration::dispatch::critical_verdicts(&st.store, t, head).is_ok()))
+}
+
+/// The commit is decided, or enough other reviews of it are under way: nothing has to take the place
+/// of `lost`. Critical work needs two accounts, so there one other review is not enough. `since`: when
+/// `lost` was started.
+fn covered(st: &AppState, t: &Thread, head: &str, lost: &Thread, since: i64, now: i64) -> Result<bool> {
+    if satisfied(st, t, head)? {
+        return Ok(true);
+    }
+    let critical = crate::orchestration::dispatch::critical(&st.store, t)?;
+    let mut accounts = live_reviews(st, t, head, Some(&lost.id), since, now)?;
+    accounts.extend(verdicts(&st.store.items(&t.id, None)?).into_iter().filter(|v| v.sha == head).map(|v| v.by_account.unwrap_or(v.by_thread)));
+    accounts.sort();
+    accounts.dedup();
+    Ok(accounts.len() >= if critical { 2 } else { 1 })
+}
+
+/// The accounts of all reviews of this commit that may still give their verdict, each once, whoever
+/// started them: under way, or with a saved verdict that only has to be recorded. For critical work
+/// only of reviewers that its gate accepts. A local review names no commit in advance, but one that
+/// started after `since`, with the worker still at this head, is looking at this head.
+fn live_reviews(st: &AppState, t: &Thread, head: &str, except: Option<&str>, since: i64, now: i64) -> Result<Vec<String>> {
+    let critical = crate::orchestration::dispatch::critical(&st.store, t)?;
+    let given: Vec<Verdict> = verdicts(&st.store.items(&t.id, None)?).into_iter().filter(|v| v.sha == head).collect();
+    let steps = history(st, &t.id)?;
+    let own = |id: &str| steps.iter().any(|c| c.sha == head && c.action.starts_with("review:") && c.detail.as_deref() == Some(id));
+    let mut accounts = vec![];
+    for o in st.store.threads(Some(&t.project_id))? {
+        if except == Some(o.id.as_str()) || o.id == t.id || o.kind != "worker" || o.profile != "read_only" || o.status == "done"
+            || crate::orchestration::archive::is_archived(&st.store.conn(), &o.id)
+        {
+            continue;
+        }
+        let here = own(&o.id) || (o.created_by != ORIGIN && crate::orchestration::dispatch::facts(&st.store, &o.id).is_ok_and(|f| f["review_of"] == t.id.as_str())
+            && if is_cloud_reviewer(&o) { review_head(st, &o, &t.id)?.as_deref() == Some(head) } else { o.started_at.is_none_or(|at| at >= since) || o.task.contains(head) });
+        if !here || critical && crate::orchestration::dispatch::eligible_reviewer(&st.store, t, &o).is_err() {
+            continue;
+        }
+        let viable = under_way(&o, now) && !given.iter().any(|v| v.by_thread == o.id) && !is_blocked(st, &t.id, &o.id)
+            && !(o.status == "waiting_for_you" && o.updated_at.is_some_and(|at| at < now - STUCK_REVIEWER_MS))
+            // Newer work overtook it: it only starts if the coordinator says so.
+            && !(o.status == "queued" && super::overtaken::held(st, &o.id).unwrap_or(false));
+        if viable || awaits_recording(st, &o)? {
+            accounts.push(o.account_id.unwrap_or(o.id));
+        }
+    }
+    accounts.sort();
+    accounts.dedup();
+    Ok(accounts)
+}
+
+/// Since when this commit has been the worker's head, as far as Council can tell.
+fn head_since(st: &AppState, t: &Thread, head: &str) -> i64 {
+    let known = if super::claude_cloud::applies(t) {
+        completed_at(st, &t.id, head, "seen")
+    } else if t.cloud {
+        t.cloud_monitor.as_ref().and_then(|m| m.last_event)
+    } else {
+        t.worktree_path.as_deref().and_then(|w| git::git(Path::new(w), &["show", "-s", "--format=%ct", head]).ok())
+            .and_then(|s| s.trim().parse::<i64>().ok()).map(|s| s * 1000)
+    };
+    known.or(t.updated_at).unwrap_or(i64::MAX)
 }
 
 /// Give up on a lost review, so that one other takes its place: with another provider, or wherever
-/// a review can run once the lost one had its full [`LOST_REVIEW_MS`]. It only reads, so the worst a
+/// a review can run. It only reads, so the worst a
 /// second one costs is usage, and the lost one's verdict still counts if it arrives. False when it
 /// is too early for that, or a review of this head was replaced before.
 async fn replace_lost(st: &Arc<AppState>, sink: &Sink, t: &Thread, head: &str, r: &Thread, started: i64) -> Result<bool> {
     let over = ended(r, now_ms());
-    let project = st.store.project(&t.project_id)?;
-    if !enabled(st) || lost_at(st, &t.id, head)?
-        || (!over && other_provider(st, &project, t, 1, &[]).is_none() && !lost_review(r, started, now_ms()))
-    {
+    if !enabled(st) || lost_at(st, &t.id, head)? || awaits_recording(st, r)? || !(over || given_up(st, r, started, now_ms())?) {
         return Ok(false);
     }
     let text = if over { format!(
@@ -1545,7 +1700,166 @@ fn over(st: &AppState, t: &Thread, sha: &str) -> Result<bool> {
         return Ok(false);
     }
     Ok(super::auto_publish::held(st, &t.id).is_some() || !asked_reviews(st, t, sha)?.iter().any(|r| r.created_by != ORIGIN)
-        || verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.sha == sha))
+        || satisfied(st, t, sha)?)
+}
+
+/// Take back Council's own reviews of this worker that still wait in the queue and no longer matter.
+async fn cancel_obsolete_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread) {
+    let Ok(steps) = history(st, &t.id) else { return };
+    for r in steps.iter().filter(|c| c.action.starts_with("review:")).filter_map(|c| st.store.thread(c.detail.as_deref()?).ok()) {
+        if let Err(e) = cancel_obsolete_review(st, sink, &r).await {
+            eprintln!("council: queued review thread {} stays: {e:#}", r.number);
+        }
+    }
+}
+
+/// Take back a review that Council queued itself and that nothing was sent for yet, once its commit
+/// is decided without it (the verdict of a lost review came in after all, say) or replaced. One that
+/// critical work still needs for its second account stays, and so does anything that anyone else
+/// started, wrote to, waits for or put away. Its slot is freed too, so a later pass can start a review again.
+async fn cancel_obsolete_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<bool> {
+    let Some((t, step)) = own_queued_review(st, r)? else { return Ok(false) };
+    // A head that can't be read replaces nothing.
+    if !decided(st, &t, &step.sha)? && super::current_head(st, &t).await? == step.sha {
+        return Ok(false);
+    }
+    take_back_review(st, sink, r, &t, &step).await
+}
+
+/// The worker and the step of a review that Council queued itself, while handoffs are on and nobody
+/// put either of them away.
+fn own_queued_review(st: &AppState, r: &Thread) -> Result<Option<(Thread, Claimed)>> {
+    let archived = |id: &str| crate::orchestration::archive::is_archived(&st.store.conn(), id);
+    if !enabled(st) || r.created_by != ORIGIN || r.status != "queued" || archived(&r.id) {
+        return Ok(None);
+    }
+    let Some(target) = review_target(st, r).filter(|t| !archived(t)) else { return Ok(None) };
+    let step = history(st, &target)?.into_iter().find(|c| c.action.starts_with("review:") && c.detail.as_deref() == Some(r.id.as_str()));
+    step.map(|step| Ok((st.store.thread(&target)?, step))).transpose()
+}
+
+/// Other work waits for this review itself, the same guard as `remove_unstarted`: without it that would
+/// wait forever.
+fn depended_on(st: &AppState, r: &Thread) -> Result<bool> {
+    for o in st.store.threads(Some(&r.project_id))? {
+        if o.kind == "worker" && o.id != r.id && o.status != "done"
+            && crate::orchestration::dispatch::facts(&st.store, &o.id)?["dependencies"].as_array().is_some_and(|d| d.iter().any(|d| d == &r.id))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// This commit needs no further review. Critical work without its second account still does.
+fn decided(st: &AppState, t: &Thread, sha: &str) -> Result<bool> {
+    Ok(satisfied(st, t, sha)? || over(st, t, sha)?)
+}
+
+/// Somebody gave this queued review more to do than Council did.
+fn written_to(st: &AppState, r: &Thread) -> Result<bool> {
+    Ok(st.store.items(&r.id, None)?.iter().any(|i| i.kind == "user" && i.text != r.task))
+}
+
+/// This waiting review is one that Council queued itself, and saved verdicts already decide its
+/// commit. It must not start, unless other work waits for it. Reads the database only, so the queue
+/// asks under its lock right before a claim.
+pub(crate) fn review_not_needed(st: &AppState, r: &Thread) -> Result<bool> {
+    let Some((t, step)) = own_queued_review(st, r)? else { return Ok(false) };
+    Ok(decided(st, &t, &step.sha)? && !written_to(st, r)? && !depended_on(st, r)?)
+}
+
+/// Waiting reviews whose commit was the worker's head at this time, by the review's thread.
+static HEADS: std::sync::Mutex<Vec<(String, String, i64)>> = std::sync::Mutex::new(Vec::new());
+/// A head read longer ago than this is read again before a review of it starts.
+const HEAD_FRESH_MS: i64 = 60_000;
+
+/// Before the queue takes its lock: look whether the commit of each review that Council queued, and
+/// that could start now, is still its worker's head. That takes a request to GitHub for cloud work, so
+/// the queue only asks for the answer under its lock ([`head_confirmed`]). A review of a replaced
+/// commit is taken back, or stays where it is when other work waits for it.
+pub(crate) async fn confirm_waiting_heads(st: &Arc<AppState>, sink: &Sink) {
+    // Read together, so a slow GitHub holds up the rest of the queue once and not once per review.
+    let mut reads = tokio::task::JoinSet::new();
+    for r in st.store.threads(None).unwrap_or_default().into_iter().filter(|r| r.created_by == ORIGIN && r.status == "queued") {
+        if !super::queue::eligible(st, &r) {
+            continue;
+        }
+        let Ok(Some((t, step))) = own_queued_review(st, &r) else { continue };
+        let st = st.clone();
+        reads.spawn(async move {
+            let head = tokio::time::timeout(std::time::Duration::from_secs(20), super::current_head(&st, &t)).await;
+            (r, t, step, head)
+        });
+    }
+    while let Some(read) = reads.join_next().await {
+        // One that can't be read is not confirmed: the review waits for a later pass.
+        let Ok((r, t, step, Ok(Ok(head)))) = read else { continue };
+        if head == step.sha {
+            let mut heads = HEADS.lock().unwrap_or_else(|p| p.into_inner());
+            let now = now_ms();
+            heads.retain(|(id, _, at)| *id != r.id && now - at < HEAD_FRESH_MS);
+            heads.push((r.id.clone(), head, now));
+        } else if let Err(e) = drop_replaced(st, sink, &r, &t, &step).await {
+            eprintln!("council: queued review thread {} stays: {e:#}", r.number);
+        }
+    }
+}
+
+async fn drop_replaced(st: &Arc<AppState>, sink: &Sink, r: &Thread, t: &Thread, step: &Claimed) -> Result<()> {
+    if !take_back_review(st, sink, r, t, step).await? && depended_on(st, r)? {
+        let text = format!(
+            "The queued review of {} (thread {}) won't start: thread {} \"{}\" has moved on from that commit. Council didn't remove it, because other work depends on it and waits. Start that work again without this dependency.",
+            &step.sha[..8.min(step.sha.len())], r.number, t.number, t.title,
+        );
+        report_once(st, sink, t, &step.sha, &format!("replaced-review:{}", r.id), &text)?;
+    }
+    Ok(())
+}
+
+/// Whether the queue may start this worker as far as its commit goes: anything but a review that
+/// Council queued itself, or one whose commit was just seen to be its worker's head. Each look counts
+/// for one start. Reads no more than the database.
+pub(crate) fn head_confirmed(st: &AppState, r: &Thread) -> Result<bool> {
+    let Some((_, step)) = own_queued_review(st, r)? else { return Ok(true) };
+    let now = now_ms();
+    let mut heads = HEADS.lock().unwrap_or_else(|p| p.into_inner());
+    let seen = heads.iter().position(|(id, sha, at)| *id == r.id && *sha == step.sha && now - at < HEAD_FRESH_MS);
+    Ok(seen.map(|i| heads.remove(i)).is_some())
+}
+
+/// Before the queue starts anything: a verdict may have come in since the last heartbeat.
+async fn take_back_decided_reviews(st: &Arc<AppState>, sink: &Sink) {
+    for r in st.store.threads(None).unwrap_or_default().into_iter().filter(|r| r.created_by == ORIGIN && r.status == "queued") {
+        let taken = async {
+            if !review_not_needed(st, &r)? {
+                return Ok(false);
+            }
+            let Some((t, step)) = own_queued_review(st, &r)? else { return Ok(false) };
+            take_back_review(st, sink, &r, &t, &step).await
+        };
+        if let Err(e) = taken.await as Result<bool> {
+            eprintln!("council: queued review thread {} stays: {e:#}", r.number);
+        }
+    }
+}
+
+/// See [`cancel_obsolete_review`].
+async fn take_back_review(st: &Arc<AppState>, sink: &Sink, r: &Thread, t: &Thread, step: &Claimed) -> Result<bool> {
+    // Every start from the queue holds this lock from its check to its claim. Never waited for long:
+    // the next heartbeat looks again.
+    let Ok(_queue) = tokio::time::timeout(std::time::Duration::from_secs(5), st.queue_lock.lock()).await else { return Ok(false) };
+    let _removal = super::worker::claim_removal(st, &r.id).await?;
+    let now = st.store.thread(&r.id)?;
+    let unsent = now.status == "queued" && now.generation == 0 && now.session_id.is_none()
+        && !st.workers.lock().await.contains_key(&r.id) && !crate::optimization::holds::outlives_removal(&st.store.conn(), &r.id)?;
+    if !unsent || written_to(st, &now)? || depended_on(st, &now)? {
+        return Ok(false);
+    }
+    super::remove_claimed(st, &r.id, true, false, super::STOP_CONFIRM).await?;
+    release(st, &t.id, &step.sha, &step.action);
+    super::note(st, sink, &t.id, &format!("Council took back the queued review of {} (thread {}): it isn't needed any more.", &step.sha[..8.min(step.sha.len())], r.number));
+    Ok(true)
 }
 
 /// The cloud reviews that the coordinator started of this commit.
@@ -1596,7 +1910,7 @@ fn say_unreviewed(st: &AppState, sink: &Sink, r: &Thread, t: &Thread, sha: &str)
 /// Whether this review may still give a verdict.
 fn under_way(r: &Thread, now: i64) -> bool {
     if codex_cloud(r) {
-        return r.status != "done" && !outcome_unknown(r) && !ended(r, now);
+        return !matches!(r.status.as_str(), "done" | "failed" | "usage_limit") && !outcome_unknown(r) && !ended(r, now);
     }
     r.status == "queued" || super::status::RUNNING.contains(&r.status.as_str()) || r.cloud && r.status == "cloud_pending"
 }
@@ -1615,6 +1929,35 @@ fn report_lost_again(st: &AppState, sink: &Sink, r: &Thread) -> Result<()> {
     report_unreviewed(st, sink, r, &target)
 }
 
+/// With handoffs off Council starts no review by itself, so a lost one that the coordinator started
+/// is only reported, once.
+async fn report_asked_lost(st: &AppState, sink: &Sink, reviewer: &str) -> Result<()> {
+    let r = st.store.thread(reviewer)?;
+    let archived = |id: &str| crate::orchestration::archive::is_archived(&st.store.conn(), id);
+    if r.status == "done" || !outcome_unknown(&r) || archived(&r.id) || awaits_recording(st, &r)? {
+        return Ok(());
+    }
+    let Some(target) = cloud_reviewer_target(st, &r).filter(|t| !archived(t)) else { return Ok(()) };
+    let Some(pinned) = history(st, &r.id)?.into_iter().find(|c| c.action == "review-head") else { return Ok(()) };
+    let (t, now) = (st.store.thread(&target)?, now_ms());
+    let step = format!("lost-review:{}:", r.id);
+    if !lost_review(&r, pinned.created_at, now) || now - pinned.created_at > ASKED_RECENTLY_MS || is_blocked(st, &t.id, &r.id)
+        || completed_at(st, &t.id, &pinned.sha, &step).is_some() || verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.by_thread == r.id)
+        || over(st, &t, &pinned.sha)? || covered(st, &t, &pinned.sha, &r, pinned.created_at, now)?
+        || super::current_head(st, &t).await? != pinned.sha
+    {
+        return Ok(());
+    }
+    let text = format!(
+        "The cloud review of thread {} \"{}\" at {} by thread {} was lost, and Council got no verdict from it. Its outcome is unknown: this is neither a pass nor a fail. Council asks it nothing more and starts no other review while handoffs are off. A review changes nothing, so a second one does no harm: mark thread {} done and start another review of this commit.",
+        t.number, t.title, &pinned.sha[..8.min(pinned.sha.len())], r.number, r.number,
+    );
+    if report_once(st, sink, &t, &pinned.sha, &step, &text)? {
+        coordinator::notify_desktop(st, "A cloud review needs a decision", &text);
+    }
+    Ok(())
+}
+
 /// A review the coordinator started was lost (see [`given_up`]): start another one of that commit.
 /// Council's own lost reviews are replaced when their worker is looked at (`escalate_lost_reviews`).
 async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<()> {
@@ -1625,7 +1968,7 @@ async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Re
     }
     let Some(target) = cloud_reviewer_target(st, r) else { return Ok(()) };
     let Some(pinned) = history(st, &r.id)?.into_iter().find(|c| c.action == "review-head") else { return Ok(()) };
-    if !(over_now && st.store.cloud_open(&r.id)?.is_empty() || given_up(st, r, pinned.created_at, now)?) {
+    if awaits_recording(st, r)? || !(over_now && st.store.cloud_open(&r.id)?.is_empty() || given_up(st, r, pinned.created_at, now)?) {
         return Ok(());
     }
     let (t, head) = (st.store.thread(&target)?, pinned.sha);
@@ -1633,18 +1976,17 @@ async fn replace_asked_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Re
     if (over_now || t.status == "done") && now - pinned.created_at > ASKED_RECENTLY_MS {
         return Ok(());
     }
-    // The coordinator may have started another one itself.
-    if asked_reviews(st, &t, &head)?.iter().any(|o| o.id != r.id && under_way(o, now)) {
-        return Ok(());
-    }
     let done: Vec<_> = history(st, &t.id)?.into_iter().filter(|c| c.sha == head).collect();
     let gave_up = done.iter().find(|c| c.action == lost_step(&r.id)).map(|c| c.created_at);
     // Council then said that it can't start another one. Not over and over.
     let refused = gave_up.is_some_and(|at| done.iter().any(|c| c.action == "escalate" && c.created_at >= at));
-    if refused || verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.sha == head) || is_blocked(st, &t.id, &r.id)
-        || over(st, &t, &head)? || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
+    if refused || is_blocked(st, &t.id, &r.id) || over(st, &t, &head)? || crate::orchestration::archive::is_archived(&st.store.conn(), &t.id)
         || super::current_head(st, &t).await? != head
     {
+        return Ok(());
+    }
+    // It has its verdict from this review or another. Or the coordinator started another one itself.
+    if verdicts(&st.store.items(&t.id, None)?).iter().any(|v| v.sha == head && v.by_thread == r.id) || covered(st, &t, &head, r, pinned.created_at, now)? {
         return Ok(());
     }
     // Council's own reviews of this commit: the replacement, or one from before the coordinator's.
@@ -2023,6 +2365,10 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
         if crate::orchestration::archive::is_archived(&st.store.conn(), &r.id) {
             continue;
         }
+        // Another review of this head can still settle it.
+        if covered(st, t, &f.head, &r, review.created_at, now)? {
+            continue;
+        }
         // A restored monitor has a new generation but follows the same lost turn: that was already
         // reported unless something happened with the task since.
         let reviewer = format!("lost-review:{}:", r.id);
@@ -2041,7 +2387,6 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
         if history(st, &t.id)?.iter().any(|c| c.sha == f.head && c.action == lost_step(&r.id)) {
             continue;
         }
-        // Asking goes on until then.
         if !(unlaunched || lost_review(&r, review.created_at, now)) {
             continue;
         }
@@ -2061,9 +2406,14 @@ async fn escalate_lost_reviews(st: &Arc<AppState>, sink: &Sink, t: &Thread, f: &
     Ok(())
 }
 
-/// Council's question to a lost review, if it is the oldest open message.
-fn own_question(open: &[crate::store::Item]) -> Option<&crate::store::Item> {
-    open.first().filter(|m| m.label == "Council" && m.text == ASK_VERDICT)
+/// The question that earlier versions put to a lost review.
+fn is_question(m: &Item) -> bool {
+    m.kind == "user" && m.label == "Council" && m.text == ASK_VERDICT
+}
+
+/// The same, if it is the oldest open message.
+fn own_question(open: &[Item]) -> Option<&Item> {
+    open.first().filter(|m| is_question(m))
 }
 
 /// Refused, held or uncertain: nothing sends it unless someone acts on it.
@@ -2104,74 +2454,31 @@ pub(crate) fn take_back(st: &AppState, sink: &Sink, id: &str, generation: i64, r
     Ok(())
 }
 
-/// Ask a cloud reviewer whose stream was lost for its verdict (see [`ASK_LOST_MS`]). Only while this
-/// process monitors the task and nobody else has a message waiting for it. At most [`ASKS`] times;
-/// then the question is withdrawn and [`escalate_lost_reviews`] reports the review.
-async fn ask_lost_review(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<()> {
-    if r.status == "done" {
+/// A verdict that Council already has: a lost review had sent its report before its stream ended, or
+/// a completed one was stopped before its verdict was recorded. Recorded through the same checks as
+/// any other, without another turn in Codex, and the review is then finished.
+async fn recover_verdict(st: &Arc<AppState>, sink: &Sink, r: &Thread) -> Result<()> {
+    let archived = |id: &str| crate::orchestration::archive::is_archived(&st.store.conn(), id);
+    // The end of an idle reviewer's turn is handled where it is looked at (`advance`).
+    if matches!(r.status.as_str(), "done" | "idle") || final_answer(st, r)?.is_none() {
+        return Ok(());
+    }
+    let Some((target, _)) = assignment(st, r)?.filter(|(t, _)| !archived(t)) else { return Ok(()) };
+    // Read even if it has a verdict already: a failure after its own pass still counts.
+    cloud_verdict(st, r, &target).await?;
+    let answered = || -> Result<bool> { Ok(verdicts(&st.store.items(&target, None)?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, &target, &r.id)) };
+    let now = st.store.thread(&r.id)?;
+    if !answered()? || now.status == "done" || !super::same_run(st, r)? {
         return Ok(());
     }
     let open = st.store.cloud_open(&r.id)?;
-    let own = own_question(&open);
-    // A recorded loss, or a refusal since: a launcher that has only just named its task is neither.
-    let lost = active(r) && super::is_running(st, &r.id).await && r.status == "working" && outcome_unknown(r)
-        && r.cloud_monitor.as_ref().is_some_and(|m| m.disconnect.is_some() || m.state == "busy");
-    if own.is_none() && (!lost || !open.is_empty()) {
-        return Ok(());
+    let others = open.len() > usize::from(own_question(&open).is_some());
+    withdraw_question(st, sink, r).await?;
+    // Somebody else's message still waits for this task.
+    if !others && super::mark_done_if(st, sink, &now).await? && r.created_by == ORIGIN {
+        Box::pin(advance(st, sink, &target)).await;
     }
-    if own.is_some_and(|m| !resting(m)) {
-        return Ok(()); // on its way
-    }
-    let steps: Vec<_> = history(st, &r.id)?.into_iter().filter(|c| c.action.starts_with("ask-verdict:")).collect();
-    let now = now_ms();
-    let last = steps.iter().map(|c| c.created_at).max().unwrap_or(0).max(last_sign(r, now));
-    let due = now - last >= ASK_LOST_MS;
-    if !lost || open.len() > 1 || (due && steps.len() >= ASKS) {
-        return withdraw_question(st, sink, r).await;
-    }
-    if !due || crate::orchestration::archive::is_archived(&st.store.conn(), &r.id)
-        || r.account_id.as_deref().is_none_or(|a| crate::chats::exhausted(st, a))
-    {
-        return Ok(());
-    }
-    let Some(target) = review_target(st, r).or_else(|| cloud_reviewer_target(st, r)) else { return Ok(()) };
-    let answered = verdicts(&st.store.items(&target, None)?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, &target, &r.id);
-    let t = st.store.thread(&target)?;
-    let started = history(st, &r.id)?.into_iter().find(|c| c.action == "review-head").map(|c| c.sha).unwrap_or_default();
-    if answered || over(st, &t, &started)? || superseded(st, r, &target).await? {
-        return Ok(());
-    }
-    // A coordinator's reviewer keeps the commit it was started on in its own history.
-    if let Some(started) = history(st, &r.id)?.into_iter().find(|c| c.action == "review-head") {
-        if super::current_head(st, &t).await? != started.sha {
-            return Ok(());
-        }
-    }
-    let step = format!("ask-verdict:{}", steps.len() + 1);
-    // Someone may have written to it during the requests to GitHub: their message goes first.
-    let ids = |rows: &[crate::store::Item]| rows.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
-    if !super::same_run(st, r)? || ids(&st.store.cloud_open(&r.id)?) != ids(&open) || !claim(st, &r.id, "", &step, None)? {
-        return Ok(());
-    }
-    let sent = async {
-        match own.and_then(|m| m.status.as_deref().map(|s| (m, s))) {
-            // The stream was lost again on the question, which is safe to ask twice.
-            Some((m, s @ "cloud_uncertain")) => {
-                super::recover_cloud(st, sink, &r.id, r.generation, &m.id, s).await?;
-                let answer = format!("lost-answer:{}", steps.len());
-                if claim(st, &r.id, "", &answer, None)? {
-                    complete(st, &r.id, "", &answer);
-                }
-                super::send(st.clone(), sink.clone(), &r.id, ASK_VERDICT, "Council").await
-            }
-            // Refused as busy, or held for want of a slot: the same message again.
-            Some((m, s)) => super::recover_cloud(st, sink, &r.id, r.generation, &m.id, s).await,
-            None => super::send(st.clone(), sink.clone(), &r.id, ASK_VERDICT, "Council").await,
-        }
-    }
-    .await;
-    complete(st, &r.id, "", &step);
-    sent
+    Ok(())
 }
 
 /// Record a step together with its notes for the thread and the coordinator, in one transaction: an
@@ -2254,6 +2561,10 @@ pub(super) async fn reviewer_finished(st: &Arc<AppState>, sink: &Sink, r: &Threa
         }
         if let Err(e) = cloud_verdict(st, r, target).await {
             eprintln!("council: cloud review by thread {} not recorded: {e:#}", r.number);
+        }
+        // Its answer is here and only has to be checked: no reminder, and nothing takes its place.
+        if awaits_recording(st, r).unwrap_or(true) {
+            return;
         }
     }
     // Reading the branch and the verdict takes GitHub requests. If someone gave the reviewer another
@@ -2805,38 +3116,156 @@ fn cloud_reviewer_target(st: &AppState, t: &Thread) -> Option<String> {
     crate::orchestration::dispatch::facts(&st.store, &t.id).ok()?["review_of"].as_str().map(String::from)
 }
 
-/// Record a cloud reviewer's verdict from the end of its last completed turn, once. The verdict
+/// This Codex session is still the one that Council started, with the same account, environment and
+/// run. A stream that named another task puts it in quarantine (`pin_codex_receipt`): nothing it said
+/// can be trusted then. Read from the database, not from the reviewer at hand, which may be older.
+const CONFIRMED: &str = "EXISTS(SELECT 1 FROM threads WHERE id=?1 AND cloud=1 AND backend='codex' AND cloud_phase='sent'
+    AND length(trim(session_id))>0 AND session_id=?2 AND account_id=?3 AND cloud_env IS ?4 AND generation=?5)";
+
+fn confirmed_in(c: &rusqlite::Connection, r: &Thread) -> Result<bool> {
+    Ok(c.query_row(&format!("SELECT {CONFIRMED}"),
+        params![r.id, r.session_id, r.account_id, r.cloud_env, r.generation], |x| x.get(0))?)
+}
+
+/// Save a verdict of reviewer `r` on worker `target`. A cloud reviewer's is read from `answer`, one of
+/// its saved messages: that must still be its [`final_answer`], decided in the transaction that saves
+/// the verdict, so nothing can change in between. Nothing is recorded for work that was put away.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_verdict(st: &AppState, r: &Thread, target: &str, by: &str, summary: &str, data: &Value, status: &str, answer: Option<&str>) -> Result<Item> {
+    let id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut c = st.store.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let archived = |id: &str| crate::orchestration::archive::is_archived(&tx, id);
+        anyhow::ensure!(!archived(&r.id) && !archived(target), "The review or the reviewed work is archived, so its verdict isn't recorded");
+        if r.cloud {
+            let last = answer_in(&tx, r, now_ms())?;
+            anyhow::ensure!(answer.is_some() && last.as_ref().map(|i| i.id.as_str()) == answer,
+                "The reviewer's session, turn or last message changed or is in conflict, so its verdict isn't recorded");
+        }
+        tx.execute("INSERT INTO thread_items(id,thread_id,kind,label,text,data,status,created_at) VALUES(?1,?2,'review',?3,?4,?5,?6,?7)",
+            params![id, target, by, summary, data.to_string(), status, now_ms()])?;
+        tx.commit()?;
+    }
+    st.store.item(&id)
+}
+
+/// The message that a cloud reviewer's verdict is read from, or None while there is none to trust.
+fn final_answer(st: &AppState, r: &Thread) -> Result<Option<Item>> {
+    answer_in(&st.store.conn(), r, now_ms())
+}
+
+/// See [`final_answer`]. `seen` is the reviewer as the caller knows it: another run, session or account
+/// since then answers nothing for it. The message must be the last thing in its timeline: nobody wrote
+/// to the task after it, and no message waits for it. For Codex, also:
+/// - the session is [`CONFIRMED`], and nothing saved about it (its stream events, receipts and
+///   follow-ups) belongs to another task or account
+/// - the task did nothing after it, so a progress message or an answer from an earlier turn is not the
+///   answer of the turn that ended
+/// - after a completed turn it is that turn's last message, also when only its monitor was stopped
+///   since. After a lost stream Codex itself must have marked it as the final answer, and the task
+///   must have been quiet for [`ANSWER_QUIET_MS`].
+fn answer_in(c: &rusqlite::Connection, seen: &Thread, now: i64) -> Result<Option<Item>> {
+    let r = Store::thread_with_history_in(c, &seen.id)?;
+    let same = r.generation == seen.generation && r.session_id == seen.session_id && r.account_id == seen.account_id && r.cloud_env == seen.cloud_env;
+    if !same || crate::orchestration::archive::is_archived(c, &r.id) {
+        return Ok(None);
+    }
+    let mut items = timeline(c, &r.id)?;
+    if super::claude_cloud::applies(&r) {
+        // Signed with the number of the session's latest message (`claude_cloud::report`).
+        let last = items.into_iter().rev().find(|i| matches!(i.kind.as_str(), "assistant" | "user"));
+        return Ok(last.filter(|i| i.kind == "assistant"));
+    }
+    let completed = matches!(r.status.as_str(), "idle" | "stopped") && cloud_turn_completed(&r);
+    // Without a monitor its saved stream events name another task, or it is in quarantine.
+    let Some(m) = r.cloud_monitor.as_ref().filter(|_| completed || outcome_unknown(&r)) else { return Ok(None) };
+    if !confirmed_in(c, &r)? || m.receipt_binding.as_ref().is_some_and(|b| !b.matches(&r)) || items.iter().any(|i| of_another_task(i, &r)) {
+        return Ok(None);
+    }
+    let waits = |i: &Item| i.kind == "user" && matches!(i.status.as_deref(), Some("cloud_queued" | "cloud_pending" | "cloud_sending" | "cloud_retry" | "cloud_rejected"));
+    items.retain(|i| i.kind != "system" && !is_question(i));
+    if items.iter().any(waits) {
+        return Ok(None);
+    }
+    let marked = |i: &Item| i.data.as_ref().is_some_and(|d| d["final"] == true);
+    let marks = items.iter().any(marked);
+    let Some(last) = items.pop().filter(|i| i.kind == "assistant" && m.last_activity.is_none_or(|at| at <= i.created_at)) else { return Ok(None) };
+    // Older launchers mark nothing. One that marks its final answers says that this isn't one.
+    let counts = if completed { marked(&last) || !marks } else { marked(&last) && now - last.created_at.max(last_sign(&r, now)) >= ANSWER_QUIET_MS };
+    Ok(Some(last).filter(|_| counts))
+}
+
+/// This entry was saved for another Codex task, account or environment than the reviewer has: a
+/// follow-up, or the receipt of a turn whose result nobody saw.
+fn of_another_task(i: &Item, r: &Thread) -> bool {
+    let differs = |d: &Value| d["session"].as_str() != r.session_id.as_deref() || d["account"].as_str() != r.account_id.as_deref() || d["env"].as_str() != r.cloud_env.as_deref();
+    let Some(d) = i.data.as_ref() else { return false };
+    match i.kind.as_str() {
+        "user" => d.get("session").is_some() && differs(d),
+        "system" => d.get("codex_receipt").is_some_and(differs),
+        _ => false,
+    }
+}
+
+/// A thread's timeline in insertion order, read on a connection that may be in a transaction.
+fn timeline(c: &rusqlite::Connection, id: &str) -> Result<Vec<Item>> {
+    let mut q = c.prepare("SELECT id,thread_id,kind,label,text,data,status,ref,created_at FROM thread_items WHERE thread_id=?1 ORDER BY rowid")?;
+    let rows = q.query_map([id], |r| Ok(Item {
+        id: r.get(0)?, thread_id: r.get(1)?, kind: r.get(2)?, label: r.get(3)?, text: r.get(4)?,
+        data: r.get::<_, Option<String>>(5)?.and_then(|d| serde_json::from_str(&d).ok()),
+        status: r.get(6)?, ref_: r.get(7)?, created_at: r.get(8)?,
+    }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The step that handles this verdict once, or None when it changes nothing: a failure can follow the
+/// reviewer's own pass, and then counts, but nothing takes its failure back except a new commit. One
+/// that was blocked may still give its verdict on the same commit later. `earlier`: what it said last.
+fn verdict_step(outcome: Outcome, earlier: Option<bool>) -> Option<&'static str> {
+    match (outcome, earlier) {
+        (Outcome::Fail, Some(true)) => Some("cloud-verdict-reversed"),
+        (_, Some(_)) => None,
+        (Outcome::Blocked, None) => Some("cloud-blocked"),
+        (_, None) => Some("cloud-verdict"),
+    }
+}
+
+/// Record a cloud reviewer's verdict from the end of its turn ([`final_answer`]), once. The verdict
 /// names the commit it inspected; `record_verdict` checks that it is still the worker's head
 /// (on GitHub for a cloud worker), so a push after the review makes it count for nothing.
 async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<()> {
+    // Put away by the user: left exactly as it is.
+    let archived = |id: &str| crate::orchestration::archive::is_archived(&st.store.conn(), id);
+    if archived(&r.id) || archived(target) {
+        return Ok(());
+    }
     if super::claude_cloud::applies(r) {
         if !read_web_report(st, r).await? {
             return Ok(());
         }
-    } else if !(r.cloud && r.status == "idle" && cloud_turn_completed(r)) {
-        return Ok(());
     }
-    // The reviewer's newest message. An older verdict read again is harmless: each verdict for a
-    // commit is recorded once.
-    let Some(last) = st.store.items(&r.id, None)?.into_iter().rev().find(|i| i.kind == "assistant") else { return Ok(()) };
+    // An older verdict read again is harmless: each verdict for a commit is recorded once.
+    let Some(last) = final_answer(st, r)? else { return Ok(()) };
     let Some((outcome, sha)) = super::cloud::parse_verdict(&last.text) else { return Ok(()) };
-    let items = st.store.items(target, None)?;
-    if verdicts(&items).iter().any(|v| v.by_thread == r.id && v.sha == sha) {
+    // A cloud reviewer was started for one exact commit, and can push: its verdict counts only for
+    // that commit (a commit it pushed itself never counts). No recorded start commit: no verdict.
+    let started = review_head(st, r, target)?;
+    // What a cut-off turn says of another commit is no answer yet.
+    if started.as_deref() != Some(sha.as_str()) && outcome_unknown(r) {
         return Ok(());
     }
-    // Each answer is handled once, whatever its outcome. A reviewer that was blocked may still give
-    // its verdict on the same commit later, so that is a step of its own.
-    let step = if outcome == Outcome::Blocked { "cloud-blocked" } else { "cloud-verdict" };
+    let items = st.store.items(target, None)?;
+    let earlier = verdicts(&items).into_iter().rev().find(|v| v.by_thread == r.id && v.sha == sha).map(|v| v.passed);
+    let Some(step) = verdict_step(outcome, earlier) else { return Ok(()) };
+    let retries = || -> Result<Vec<i64>> { Ok(history(st, &r.id)?.into_iter().filter(|c| c.sha == sha && c.action.starts_with("cloud-verdict-retry:")).map(|c| c.created_at).collect()) };
+    let tried = retries()?;
+    if tried.len() > VERDICT_RETRIES && now_ms() < tried.iter().max().copied().unwrap_or(0) + (VERDICT_RETRY_MS << (tried.len() - VERDICT_RETRIES - 1).min(5)) {
+        return Ok(());
+    }
     if !claim(st, &r.id, &sha, step, None)? {
         return Ok(());
     }
-    // A cloud reviewer was started for one exact commit, and can push: its verdict counts only for
-    // that commit (a commit it pushed itself never counts). No recorded start commit: no verdict.
-    let started = if r.created_by == ORIGIN {
-        history(st, target)?.into_iter().find(|c| c.detail.as_deref() == Some(r.id.as_str())).map(|c| c.sha)
-    } else {
-        history(st, &r.id)?.into_iter().find(|c| c.action == "review-head").map(|c| c.sha)
-    };
     if started.as_deref() != Some(sha.as_str()) {
         complete(st, &r.id, &sha, step);
         let why = "its verdict names another commit than the one it was started on";
@@ -2849,28 +3278,41 @@ async fn cloud_verdict(st: &Arc<AppState>, r: &Thread, target: &str) -> Result<(
         return blocked(st, r, &t, &sha, &last.text).await;
     }
     let by = format!("Thread {}: {}", r.number, r.title);
-    match crate::mcp::tools::record_verdict(st, r, &mut t, outcome == Outcome::Pass, &summary, &sha, &r.backend, &by).await {
+    match crate::mcp::tools::record_verdict(st, r, &mut t, outcome == Outcome::Pass, &summary, &sha, &r.backend, &by, Some(&last.id)).await {
         Ok(_) => {
-            complete(st, &r.id, &sha, "cloud-verdict");
+            complete(st, &r.id, &sha, step);
             // Autopilot's reviewers are finished by `reviewer_finished`; the coordinator's here.
             if r.created_by != ORIGIN {
                 let _ = super::mark_done_if(st, &st.sink(), r).await;
             }
             Ok(())
         }
+        // Its session, turn or last message changed meanwhile, or it was put away. Nothing it said
+        // before counts, but a new answer may.
+        Err(e) if final_answer(st, r)?.map(|i| i.id).as_ref() != Some(&last.id) || archived(target) => {
+            release(st, &r.id, &sha, step);
+            Err(e)
+        }
         Err(e) => {
-            // A network failure may pass later: retried on the next passes, a few times. Anything
+            // A network failure may pass later: the saved answer is checked again on the next passes,
+            // and less and less often after [`VERDICT_RETRIES`]. Nobody is asked for it again. Anything
             // else (a moved head, independence, GitHub off) is a refusal and final.
-            let transient = may_pass(&e);
-            let retries = history(st, &r.id)?.into_iter().filter(|c| c.sha == sha && c.action.starts_with("cloud-verdict-retry:")).count();
-            if transient && retries < VERDICT_RETRIES {
-                let n = format!("cloud-verdict-retry:{}", retries + 1);
-                if claim(st, &r.id, &sha, &n, None)? {
-                    complete(st, &r.id, &sha, &n);
+            if may_pass(&e) {
+                let n = tried.len() + 1;
+                let retry = format!("cloud-verdict-retry:{n}");
+                if claim(st, &r.id, &sha, &retry, None)? {
+                    complete(st, &r.id, &sha, &retry);
                 }
-                release(st, &r.id, &sha, "cloud-verdict");
+                release(st, &r.id, &sha, step);
+                if n > VERDICT_RETRIES {
+                    let text = format!(
+                        "The cloud review of thread {} \"{}\" at {} by thread {} has ended with a verdict, but Council couldn't check that commit on GitHub ({e:#}), so it isn't recorded yet. Council keeps trying by itself and starts no other review meanwhile. Check the connection to GitHub.",
+                        t.number, t.title, &sha[..8.min(sha.len())], r.number,
+                    );
+                    report_once(st, &st.sink(), &t, &sha, &format!("unchecked-verdict:{}", r.id), &text)?;
+                }
             } else {
-                complete(st, &r.id, &sha, "cloud-verdict");
+                complete(st, &r.id, &sha, step);
                 refused(st, r, target, &format!("{e:#}")).await;
             }
             Err(e)
@@ -2912,7 +3354,7 @@ async fn web_reviewer_step(st: &Arc<AppState>, sink: &Sink, r: &Thread, target: 
     if let Err(e) = cloud_verdict(st, r, target).await {
         eprintln!("council: cloud review by thread {} not recorded: {e:#}", r.number);
     }
-    if !super::same_turn(st, r)? {
+    if !super::same_turn(st, r)? || awaits_recording(st, r)? {
         return Ok(());
     }
     let answered = verdicts(&st.store.items(target, None)?).iter().any(|v| v.by_thread == r.id) || is_blocked(st, target, &r.id);
@@ -2986,8 +3428,10 @@ pub(super) fn may_pass(e: &anyhow::Error) -> bool {
             "could not resolve", "error connecting", "unreachable", "early eof"].iter().any(|w| text.contains(w))
 }
 
-/// Network failures a cloud verdict is retried through before it counts as refused.
+/// Network failures through which a cloud verdict is retried on every pass, and the first wait after
+/// that. It doubles up to 32 times.
 const VERDICT_RETRIES: usize = 3;
+const VERDICT_RETRY_MS: i64 = 10 * 60_000;
 
 /// Tell the coordinator once that a cloud reviewer's verdict wasn't recorded, so it doesn't read the
 /// verdict line and assume the review counts. Autopilot's own reviewers get the reminder path.
@@ -3021,11 +3465,23 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
         // Autopilot's own reviewers only while it is on; the coordinator's always.
         if is_cloud_reviewer(&r) && codex_cloud(&r) && (r.created_by != ORIGIN || enabled(st)) {
             super::steps::run(st, sink, format!("ask:{}", r.id), STEP, |st, sink| Box::pin(async move {
-                if let Err(e) = ask_lost_review(&st, &sink, &r).await {
-                    eprintln!("council: couldn't ask reviewer thread {} for its verdict: {e:#}", r.number);
+                if let Err(e) = recover_verdict(&st, &sink, &r).await {
+                    eprintln!("council: couldn't record the saved verdict of reviewer thread {}: {e:#}", r.number);
+                }
+                let r = st.store.thread(&r.id).unwrap_or(r);
+                // A lost review is never written to. A question from an earlier version is taken back.
+                if r.status != "done" {
+                    if let Err(e) = withdraw_question(&st, &sink, &r).await {
+                        eprintln!("council: the question to reviewer thread {} stays: {e:#}", r.number);
+                    }
                 }
                 if r.created_by == ORIGIN {
                     if let Err(e) = st.store.thread(&r.id).and_then(|r| report_lost_again(&st, &sink, &r)) {
+                        eprintln!("council: couldn't report the lost review by thread {}: {e:#}", r.number);
+                    }
+                }
+                if r.created_by != ORIGIN && !enabled(&st) {
+                    if let Err(e) = report_asked_lost(&st, &sink, &r.id).await {
                         eprintln!("council: couldn't report the lost review by thread {}: {e:#}", r.number);
                     }
                 }
@@ -3037,6 +3493,12 @@ pub async fn reconcile(st: &Arc<AppState>, sink: &Sink) {
                     if let Err(e) = replaced {
                         eprintln!("council: couldn't replace the lost review by thread {}: {e:#}", r.number);
                     }
+                }
+            })).await;
+        } else if r.created_by == ORIGIN && r.status == "queued" && enabled(st) {
+            super::steps::run(st, sink, format!("cancel:{}", r.id), STEP, |st, sink| Box::pin(async move {
+                if let Err(e) = cancel_obsolete_review(&st, &sink, &r).await {
+                    eprintln!("council: queued review thread {} stays: {e:#}", r.number);
                 }
             })).await;
         }
@@ -3081,7 +3543,7 @@ mod tests {
     }
 
     fn facts() -> Facts {
-        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], corrections: 0, corrected: false, correction_limit: 2, required: 1 }
+        Facts { idle: true, failed: false, resumes: 0, resumes_total: 0, head: "h1".into(), ahead: true, dirty: false, verdicts: vec![], reviewers: 0, silent_reviewers: 0, unknown_reviewers: 0, blocked_reviewers: vec![], live_accounts: vec![], corrections: 0, corrected: false, correction_limit: 2, required: 1 }
     }
 
     #[test]
@@ -3521,8 +3983,12 @@ pub(crate) fn reserved_slots(st: &AppState) -> usize {
 }
 
 /// Run waiting Council turns, oldest first, while local slots are free. Called on every slot
-/// release and heartbeat pass, before the queue starts new work.
+/// release and heartbeat pass, before the queue starts new work. Reviews in the queue that a verdict
+/// has made unnecessary go first.
 pub(crate) async fn run_waiting(st: &Arc<AppState>, sink: &Sink) {
+    if enabled(st) {
+        take_back_decided_reviews(st, sink).await;
+    }
     let mut tried = std::collections::HashSet::new();
     loop {
         let max = st.settings().max_workers as usize;

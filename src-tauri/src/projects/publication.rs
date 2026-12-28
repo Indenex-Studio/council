@@ -144,6 +144,11 @@ fn evidence_at(st: &AppState, stale: Option<&Sink>, t: &Thread, commit: &str) ->
     let latest = |kind: &str| items.iter().rev().find(|i| i.kind == kind);
     let review =
         latest("review").context("No review yet: start a read-only reviewer on this branch")?;
+    // Whoever passed it before or since, on whatever account: a failure stands until a new commit
+    // corrects it. A later one makes the newest review another item, which every check compares.
+    if let Some(finding) = super::autopilot::outstanding_failure(&items, commit) {
+        bail!("The latest review failed, or another reviewer's failure of this commit still stands: {finding}");
+    }
     enforce(st,t,commit,review)?;
     let d = review.data.as_ref().context("Missing review data")?;
     ensure!(

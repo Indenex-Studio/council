@@ -143,6 +143,7 @@ pub(crate) async fn probe(
 /// again, because the next cloud worker waited for it.
 async fn drain(st: &Arc<AppState>, sink: &Sink, heartbeat: bool) -> Option<Pass> {
     let mut launch = None;
+    super::autopilot::confirm_waiting_heads(st, sink).await;
     let pass = start_ready(st, sink, heartbeat, &mut launch).await;
     if heartbeat {
         if let Some(first) = launch {
@@ -162,6 +163,7 @@ async fn launch_waiting(st: &Arc<AppState>, sink: &Sink, first: CloudStart) {
     while let Some((claimed, one)) = launch.take() {
         let _ = super::run_cloud_launch(st, sink, claimed).await;
         drop(one);
+        super::autopilot::confirm_waiting_heads(st, sink).await;
         start_ready(st, sink, false, &mut launch).await;
     }
 }
@@ -274,6 +276,17 @@ async fn start_ready(st: &Arc<AppState>, sink: &Sink, heartbeat: bool, launch: &
                 let intent = {
                     let registry = st.workers.lock().await;
                     if registry.contains_key(&t.id) {
+                        continue;
+                    }
+                    // Saved verdicts already decide this review's commit. Unreadable: don't start
+                    // what may be a duplicate. The autopilot takes it back.
+                    if super::autopilot::review_not_needed(st, &t).unwrap_or(true) {
+                        record(Some(false));
+                        continue;
+                    }
+                    // Nor a review of a commit that the worker may have replaced while it waited.
+                    if !super::autopilot::head_confirmed(st, &t).unwrap_or(false) {
+                        record(None);
                         continue;
                     }
                     let intent = if review {

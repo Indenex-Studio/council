@@ -356,9 +356,10 @@ fn author(st: &AppState, g: &Grant) -> (String, String) {
 
 /// Record one reviewer's verdict on worker `t` at `expected`, with every check `record_review`
 /// makes on the reviewer and the worker's current head. Also used for a cloud reviewer's verdict,
-/// which Council reads from the end of its finished turn (projects::autopilot).
+/// which Council reads from the end of its finished turn (projects::autopilot): `answer` is the saved
+/// message it was read from.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mut Thread, passed: bool, summary: &str, expected: &str, backend: &str, by: &str) -> Result<String> {
+pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mut Thread, passed: bool, summary: &str, expected: &str, backend: &str, by: &str, answer: Option<&str>) -> Result<String> {
     let sink = st.sink();
     if reviewer.id == t.id {
         bail!("A worker can't review its own branch");
@@ -392,7 +393,8 @@ pub(crate) async fn record_verdict(st: &Arc<AppState>, reviewer: &Thread, t: &mu
         }
         return Err(e);
     }
-    let it = st.store.add_item(&t.id, "review", by, summary, Some(&json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch})), Some(if passed { "passed" } else { "failed" }), None)?;
+    // Reading GitHub took a while: a cloud reviewer's answer is checked again as this is saved.
+    let it = projects::autopilot::add_verdict(st, reviewer, &t.id, by, summary, &json!({"passed": passed, "commit": expected, "expected_sha": expected, "by_thread": reviewer.id, "by_account":reviewer.account_id,"by_backend": backend, "branch": t.branch}), if passed { "passed" } else { "failed" }, answer)?;
     emit(&sink, &t.id, "item", json!({"item": it}));
     if !passed {
         projects::withdraw_clearance(st, &sink, t, expected, projects::Withdrawn::FailedReview).await;
@@ -1038,7 +1040,7 @@ async fn call_now(st: &Arc<AppState>, g: &Grant, name: &str, args: &Value) -> Re
             let summary = s(args, "summary")?;
             let expected = s(args, "expected_sha")?;
             let (backend, by) = author(st, g);
-            record_verdict(st, &reviewer, &mut t, passed, summary, expected, &backend, &by).await
+            record_verdict(st, &reviewer, &mut t, passed, summary, expected, &backend, &by, None).await
         }
         "open_pr" => {
             let mut t = match (g.owner, args["id"].as_str().filter(|x| !x.trim().is_empty())) {
