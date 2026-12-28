@@ -1599,12 +1599,20 @@ class Telling(unittest.TestCase):
                 self.assertIsNone(proof.identity(self.NAMED))
 
     def test_surroundings_take_in_tools_packages_settings_and_the_script(self):
+        # Folders of its own: this machine's hold a thousand programs, and all of them would be looked at each time.
+        tools_folder = tempfile.TemporaryDirectory()
+        self.addCleanup(tools_folder.cleanup)
+        few, more = Path(tools_folder.name) / "few/bin", Path(tools_folder.name) / "more/bin"
+        for place, names in ((few, ["x"]), (more, ["x", "y"])):
+            place.mkdir(parents=True)
+            for name in names:
+                (place / name).write_text("#!/bin/sh\n")
         def around(environ=None, **tools):
             def answers(command, timeout=60):
                 return tools.get(command[0], command[0] + " 1")
-            with mock.patch.object(proof, "answers", answers), mock.patch.object(proof.shutil, "which", return_value="/bin/x"), \
+            with mock.patch.object(proof, "answers", answers), mock.patch.object(proof.shutil, "which", return_value=str(few / "x")), \
                     mock.patch.object(proof, "tool_folders", return_value=[]):
-                return proof.surroundings(environ or {"PATH": "/bin"})
+                return proof.surroundings(environ or {"PATH": str(few)})
         same = around()
         self.assertRegex(same, "^[0-9a-f]{64}$")
         self.assertEqual(around(), same)
@@ -1615,12 +1623,12 @@ class Telling(unittest.TestCase):
         for name in ("TAURI_CONFIG", "VITE_X", "VITEST", "PYTHONPATH", "CMAKE_GENERATOR", "LIBCLANG_PATH", "BINDGEN_EXTRA_CLANG_ARGS", "OPENSSL_DIR", "CPATH",
                      "LIBRARY_PATH", "LD_LIBRARY_PATH", "AR", "CC", "CC_x86_64_unknown_linux_gnu", "MAKEFLAGS", "GIT_CONFIG_GLOBAL", "SHELL", "TZ", "LANG",
                      "CI", "HOME", "RUSTFLAGS", "CARGO_BUILD_JOBS", "CARGO_PROFILE_DEV_DEBUG", "npm_config_registry", "TERM", "UNHEARD_OF"):
-            one, two = around({"PATH": "/bin", name: "/one"}), around({"PATH": "/bin", name: "/two"})
+            one, two = around({"PATH": str(few), name: "/one"}), around({"PATH": str(few), name: "/two"})
             self.assertEqual(len({same, one, two}), 3, name)
-        one, two = (around({"PATH": "/bin", "NODE_OPTIONS": f"--max-old-space-size={size}"}) for size in (1000, 2000))
+        one, two = (around({"PATH": str(few), "NODE_OPTIONS": f"--max-old-space-size={size}"}) for size in (1000, 2000))
         self.assertEqual(len({same, one, two, None}), 4)
-        self.assertNotEqual(around({"PATH": "/usr/sbin"}), same)
-        self.assertEqual(around({"PATH": "/bin", "OLDPWD": "/x", "SHLVL": "7", "_": "/bin/x", "TRACEPARENT": "0"}), same)
+        self.assertNotEqual(around({"PATH": str(more)}), same)
+        self.assertEqual(around({"PATH": str(few), "OLDPWD": "/x", "SHLVL": "7", "_": "/bin/x", "TRACEPARENT": "0"}), same)
         self.assertEqual(proof.HARMLESS, ("_", "SHLVL", "OLDPWD", "TRACEPARENT"))
         with tempfile.TemporaryDirectory() as folder:
             script = Path(folder) / "proof.py"
@@ -1656,10 +1664,15 @@ class Telling(unittest.TestCase):
             named, tools = Path(folder) / "named", Path(folder) / "tools"
             named.write_text("one")
             tools.mkdir()
+            few = Path(folder) / "few/bin"  # not all of this machine's programs, which would be looked at each time
+            few.mkdir(parents=True)
+            for tool in ("rustc", "cargo", "node", "npm", "cc", "pkg-config", "dpkg-query", "git", "env", "sh"):
+                if shutil.which(tool):
+                    (few / tool).symlink_to(shutil.which(tool))
 
             def around():
                 with mock.patch.multiple(proof, ROOT=root, tool_folders=lambda environ: []):
-                    return proof.surroundings({**{k: v for k, v in os.environ.items() if k in ("PATH", "HOME")}, "SOME_SETTINGS": str(named), "NODE_PATH": str(tools)})
+                    return proof.surroundings({"PATH": str(few), "HOME": os.environ["HOME"], "SOME_SETTINGS": str(named), "NODE_PATH": str(tools)})
             seen = [around()]
             self.assertIsNotNone(seen[0])
             self.assertEqual(around(), seen[0])
