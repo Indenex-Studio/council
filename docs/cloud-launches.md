@@ -5,8 +5,8 @@ Cloud work stays in the cloud. Local is a last resort for work that has no cloud
 
 ## Running-task cap and cooldown (`projects/cloud_capacity.rs`)
 
-- A new Codex cloud task starts only while its account runs fewer than `cloud_task_limit`
-  (Settings → Workers, default 12) Codex cloud tasks. Idle tasks have finished their turn and
+- A new Codex cloud task starts only while its project runs fewer than `cloud_task_limit`
+  (Settings → Workers, default 12) Codex cloud tasks on its account. Other projects don't count. Idle tasks have finished their turn and
   don't count, nor do tasks whose stream was lost at least 45 silent minutes ago. The rest wait in the
   queue.
 - Codex reports its own concurrent-task limit only on stderr, with nothing on stdout. A launch
@@ -17,7 +17,7 @@ Cloud work stays in the cloud. Local is a last resort for work that has no cloud
   refusal puts the account in a cooldown (1, 2, 4 … 30 min, doubling per refusal in a row) and remembers
   the number of tasks that were running for 30 minutes, so the queue stops just under it. An
   accepted launch ends the cooldown. The remembered limit lapses 30 minutes after the last
-  refusal, and the `cloud_task_limit` setting applies again.
+  refusal. Both are Codex's own and hold every project on that account.
 - Nothing the CLI printed is kept: a prompt, a path or a credential can stand anywhere in it. The
   worker's error, the log and the notice about a lost stream use Council's own fixed words. They name a
   limit, a sign-in problem or a lost stream only when a line begins exactly as the CLI words one and the

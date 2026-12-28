@@ -4,7 +4,7 @@
 //! task facts, review verdicts, the work queue and (when installed) the
 //! autopilot's action log. It never writes, wakes or starts anything, so it is
 //! safe to poll. Tables that a store may not have yet are optional.
-use crate::projects::status::RUNNING;
+use crate::projects::{computers::{place, Place}, status::RUNNING};
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -90,10 +90,10 @@ pub struct Summary {
     pub stages: BTreeMap<&'static str, usize>,
     /// This project's workers that are running now (local and cloud).
     pub running: usize,
-    /// Local workers running across every project. They share `max_workers`.
+    /// Workers running on this computer across every project. They share its `max_workers`.
     pub local_running_all: usize,
     pub max_workers: u32,
-    /// Local slots free right now, across every project.
+    /// This computer's slots free right now, across every project.
     pub free_slots: usize,
     /// Ready tasks that could use a free slot but are not running.
     pub idle_ready: usize,
@@ -160,6 +160,11 @@ fn has_table(db: &Connection, name: &str) -> Result<bool> {
     )?)
 }
 
+/// A worker's computer from its saved address, or else its folder, as the database has them.
+fn place_of(cloud: bool, host: Option<String>, folder: Option<String>) -> Place {
+    if cloud { Place::Cloud } else { place(host.as_deref(), folder.as_deref(), &[]) }
+}
+
 /// `max_workers` and `auto_approve` come from settings, which the database does not hold.
 /// `untracked` maps finished workers that automatic handoffs won't review to why (see
 /// `autopilot::untracked`); a worker missing from it is tracked.
@@ -174,6 +179,7 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
         cloud: bool,
         kind: String,
         profile: String,
+        place: Place,
         started_at: Option<i64>,
         updated_at: Option<i64>,
         last_activity: Option<String>,
@@ -186,8 +192,9 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
     let rows = db
         .prepare(
             "SELECT t.id,t.number,t.title,t.status,t.backend,t.model,t.cloud,t.kind,t.started_at,
-                    t.updated_at,t.last_activity,t.error,t.branch,t.pr_url,f.body,COALESCE(f.attempts,0),t.profile
+                    t.updated_at,t.last_activity,t.error,t.branch,t.pr_url,f.body,COALESCE(f.attempts,0),t.profile,t.worktree_path,d.host
              FROM threads t LEFT JOIN orchestration_tasks f ON f.id=t.id
+             LEFT JOIN worker_devices d ON d.thread_id=t.id
              WHERE t.project_id=? ORDER BY t.number, t.rowid",
         )?
         .query_map([project], |r| {
@@ -211,18 +218,25 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
                 facts: body.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or(Value::Null),
                 attempts: r.get(15)?,
                 profile: r.get(16)?,
+                place: place_of(r.get(6)?, r.get(18)?, r.get(17)?),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let local_running_all: usize = db.query_row(
-        &format!(
-            "SELECT count(*) FROM threads WHERE kind='worker' AND cloud=0 AND status IN ({})",
+    // Each computer has its own slots, shared by every project that uses it.
+    let mut busy: HashMap<Place, usize> = HashMap::new();
+    let local = db
+        .prepare(&format!(
+            "SELECT d.host,t.worktree_path FROM threads t LEFT JOIN worker_devices d ON d.thread_id=t.id
+             WHERE t.kind='worker' AND t.cloud=0 AND t.status IN ({})",
             RUNNING.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(",")
-        ),
-        [],
-        |r| r.get::<_, i64>(0),
-    )? as usize;
+        ))?
+        .query_map([], |r| Ok(place_of(false, r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for place in local {
+        *busy.entry(place).or_default() += 1;
+    }
+    let local_running_all = busy.get(&Place::Here).copied().unwrap_or(0);
 
     let phases: HashMap<String, String> = if has_table(db, "optimization_work_queue")? {
         db.prepare("SELECT id,phase FROM optimization_work_queue WHERE project=?")?
@@ -370,9 +384,17 @@ pub fn snapshot(db: &Connection, project: &str, max_workers: u32, auto_approve: 
         });
     }
     summary.free_slots = (max_workers as usize).saturating_sub(local_running_all);
-    let ready_local = tasks.iter().filter(|t| t.stage == "ready" && !t.cloud).count();
-    let ready_cloud = tasks.iter().filter(|t| t.stage == "ready" && t.cloud).count();
-    summary.idle_ready = ready_local.min(summary.free_slots) + ready_cloud;
+    let mut ready: HashMap<&Place, usize> = HashMap::new();
+    for t in tasks.iter().filter(|t| t.stage == "ready") {
+        *ready.entry(&by_id[t.id.as_str()].place).or_default() += 1;
+    }
+    summary.idle_ready = ready
+        .into_iter()
+        .map(|(place, n)| match place {
+            Place::Cloud => n,
+            _ => n.min((max_workers as usize).saturating_sub(busy.get(place).copied().unwrap_or(0))),
+        })
+        .sum();
 
     let actions = if has_table(db, "autopilot_actions")? {
         let known: HashSet<&str> = by_id.keys().copied().collect();
@@ -474,6 +496,15 @@ mod tests {
         assert_eq!(s.summary.running, 1);
         assert_eq!(s.summary.local_running_all, 2, "slots are shared across projects");
         assert_eq!((s.summary.free_slots, s.summary.idle_ready), (1, 1));
+        // The other project's worker is on another computer, which has slots of its own.
+        let folder = |id: &str, f: &str| store.conn().execute("UPDATE threads SET worktree_path=? WHERE id=?", params![f, id]).unwrap();
+        folder(&elsewhere, "@laptop:~/x");
+        let read = |max| snapshot(&store.conn(), &p.id, max, "all", &HashMap::new(), 1_000).unwrap().summary;
+        assert_eq!((read(1).local_running_all, read(1).free_slots, read(1).idle_ready), (1, 0, 0));
+        folder(&free, "@studio:~/x");
+        assert_eq!((read(1).free_slots, read(1).idle_ready), (0, 1), "ready work can use the studio's free slot");
+        folder(&free, "/work");
+        folder(&elsewhere, "/work");
         assert_eq!(s.summary.awaiting_correction, 1);
 
         // Correction passes review, the base is marked done, and its dependent is released.

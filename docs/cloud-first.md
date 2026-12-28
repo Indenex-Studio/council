@@ -53,7 +53,7 @@ and local hardware.
    - **A local base with commits GitHub doesn't have:** the task starts from the base on GitHub,
      and the placement says the unpushed commits aren't included. Council never pushes your base
      branch for you.
-   - **Every Codex account busy** (at `cloud_overflow_limit` cloud tasks, or at a usage limit):
+   - **Every Codex account busy** (at `cloud_overflow_limit` cloud tasks of this project, or at a usage limit):
      the work waits in the cloud queue for an account instead of running here. Accounts with room
      come first, then the least busy.
 

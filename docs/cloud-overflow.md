@@ -4,7 +4,7 @@ Off by default. Settings → Workers → Cloud overflow (`cloud_overflow`, `clou
 New coordinator work already goes to the cloud first when it can ([cloud-first.md](cloud-first.md));
 overflow handles work that started out local.
 
-When every local worker slot (`max_workers`) is busy, the queue moves waiting work to a Codex
+When every worker slot on this computer (`max_workers`) is busy, the queue moves waiting work to a Codex
 cloud task instead of letting it wait. The move happens in the ordinary queue pass (spawn, slot
 release, heartbeat, startup), under the queue lock, and the moved worker then takes the existing
 cloud launch path (`dispatch_cloud_queue`).
@@ -32,8 +32,8 @@ stays in the cloud.
 
 A Codex account takes overflow only while:
 
-- it has fewer than `cloud_overflow_limit` (default 2) Codex cloud tasks starting, running or
-  waiting;
+- it has fewer than `cloud_overflow_limit` (default 2) Codex cloud tasks of the same project
+  starting, running or waiting ([limits](limits.md));
 - it isn't at a usage limit and has no exhausted usage window;
 - it isn't in a launch cooldown after Codex refused a new task, and is under its running-task
   limit (`cloud_task_limit`, see [cloud-launches.md](cloud-launches.md)); until then the work

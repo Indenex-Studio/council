@@ -4,14 +4,14 @@
 //! stderr, with no task ID on stdout. Before this module Council launched every waiting cloud
 //! worker at once, so past that limit each launch failed for good ("No cloud task ID received").
 //!
-//! * A new cloud task starts only while its account runs fewer than `cloud_task_limit` Codex
+//! * A new cloud task starts only while its account runs fewer than `cloud_task_limit` of its project's Codex
 //!   cloud tasks (Settings → Workers). A task whose stream was lost stops counting after 45 silent
 //!   minutes, because nothing would ever report its end. The rest wait in the queue, as local work does for a slot.
 //! * A launch that Codex refused outright (no output on stdout and an explicit concurrency or
 //!   rate-limit error, so nothing was created) puts its account in a cooldown that doubles with
 //!   each further refusal (1, 2, 4 … 30 min). New launches on that account wait until it ends.
-//!   The limit it hit is remembered for half an hour after the last refusal, then the setting
-//!   applies again.
+//!   The limit it hit is remembered for half an hour after the last refusal. Both are the
+//!   provider's, so they hold every project on that account. The setting is the user's, for each project.
 //! * The refused worker goes back into the cloud queue as the same worker (`cloud_rescue`) and
 //!   launches again after the cooldown, as often as it takes. It never falls back to this
 //!   computer: local is a last resort, for work that has no cloud path at all.
@@ -22,7 +22,7 @@ use crate::store::{now_ms, CloudMonitor, Store};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Default for `cloud_task_limit`: running Codex cloud tasks per account.
+/// Default for `cloud_task_limit`: running Codex cloud tasks of one project per account.
 pub const DEFAULT_LIMIT: u32 = 12;
 /// Starts every error a refused launch leaves on its worker, so the autopilot can recognize it.
 pub const REFUSED: &str = "Codex did not accept the cloud task";
@@ -66,8 +66,13 @@ pub fn backoff(strikes: u32) -> i64 {
 /// their turn in Codex, and queued ones haven't started. A task whose stream was lost counts only
 /// until it is `lost`: Codex refuses a launch past its own limit, and that is handled.
 pub fn running(st: &AppState, account: &str) -> usize {
+    running_in(st, None, account)
+}
+
+/// [`running`], for one project's tasks only.
+fn running_in(st: &AppState, project: Option<&str>, account: &str) -> usize {
     let now = now_ms();
-    st.store.threads(None).unwrap_or_default().iter()
+    st.store.threads(project).unwrap_or_default().iter()
         .filter(|t| t.kind == "worker" && t.cloud && t.backend == "codex" && t.account_id.as_deref() == Some(account)
             && status::RUNNING.contains(&t.status.as_str()) && !lost(&st.store, t, now).unwrap_or(false))
         .count()
@@ -90,15 +95,11 @@ pub(crate) fn lost(store: &Store, t: &Thread, now: i64) -> anyhow::Result<bool> 
     })
 }
 
-/// The running-task limit for an account now: the setting, or one below the count Codex last
-/// refused at, while that is recent.
-pub fn limit(st: &AppState, account: &str) -> usize {
-    let configured = st.settings().cloud_task_limit.max(1) as usize;
+/// How many tasks this account runs at most, in all projects together, as learned from Codex's last
+/// refusal while that is recent.
+pub fn learned(st: &AppState, account: &str) -> Option<usize> {
     let now = now_ms();
-    match book(st).accounts.get(account).and_then(|a| a.learned) {
-        Some((learned, at)) if now - at < LEARNED_MS => configured.min(learned.max(1)),
-        _ => configured,
-    }
+    book(st).accounts.get(account).and_then(|a| a.learned).filter(|(_, at)| now - at < LEARNED_MS).map(|(n, _)| n.max(1))
 }
 
 /// A worker that would create a new Codex cloud task (rather than follow up on one).
@@ -111,7 +112,7 @@ pub fn hold(st: &AppState, t: &Thread) -> Option<String> {
     if !creates(t) {
         return None;
     }
-    account_hold(st, t.account_id.as_deref()?)
+    account_hold(st, &t.project_id, t.account_id.as_deref()?)
 }
 
 /// Launches of one worker that may fail before the provider is asked, over about five hours.
@@ -177,17 +178,22 @@ pub(super) async fn try_later(st: &Arc<AppState>, sink: &Sink, t: &Thread, e: &a
     true
 }
 
-/// Why this account can't take a new Codex cloud task now (a cooldown after a refusal, or its
-/// running-task limit), or None when it can.
-pub fn account_hold(st: &AppState, account: &str) -> Option<String> {
+/// Why this account can't take a new Codex cloud task of this project now, or None when it can. A
+/// refusal by Codex (the cooldown, and the count it refused at) holds every project. The
+/// `cloud_task_limit` setting holds only the project that reached it.
+pub fn account_hold(st: &AppState, project: &str, account: &str) -> Option<String> {
     let until = book(st).accounts.get(account).map_or(0, |a| a.until);
     let now = now_ms();
     if until > now {
         let mins = ((until - now) + 59_999) / 60_000;
         return Some(format!("Codex refused a new cloud task on this account; waiting {mins} min before starting more"));
     }
-    let (running, limit) = (running(st, account), limit(st, account));
-    (running >= limit).then(|| format!("{running} Codex cloud tasks are running on this account (limit {limit})"))
+    let (own, limit) = (running_in(st, Some(project), account), st.settings().cloud_task_limit.max(1) as usize);
+    if own >= limit {
+        return Some(format!("{own} of this project's Codex cloud tasks are running on this account (limit {limit})"));
+    }
+    let (running, limit) = (running(st, account), learned(st, account)?);
+    (running >= limit).then(|| format!("{running} Codex cloud tasks are running on this account, and Codex refused more a while ago (limit {limit})"))
 }
 
 /// Codex refused a new task on this account while `running` others ran. Returns the wait before

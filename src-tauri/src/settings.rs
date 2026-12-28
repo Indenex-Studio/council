@@ -62,7 +62,8 @@ pub struct Settings {
     pub codex_path: String,
     /// Full path to `gh`; empty = find on PATH.
     pub gh_path: String,
-    /// Workers allowed to run at once; extra spawns queue.
+    /// Workers of all projects allowed to run at once on each computer; extra spawns queue
+    /// (see projects::computers). Cloud workers don't count.
     pub max_workers: u32,
     /// Shell command prefixes a Claude worker that can edit may run without asking (`Bash(<x>:*)` rules).
     /// Only the prefix is matched; what an allowed script or build does isn't checked.
@@ -180,11 +181,12 @@ pub struct Settings {
     /// When every local worker slot is busy, move waiting work that has never run to a Codex cloud
     /// task instead (see projects::overflow). Off by default.
     pub cloud_overflow: bool,
-    /// Codex cloud tasks at once per account, counting the ones already starting, running or
-    /// waiting, before cloud first and overflow stop sending work to that account.
+    /// Codex cloud tasks at once of one project per account, counting the ones already starting,
+    /// running or waiting, before cloud first and overflow stop sending work to that account.
     pub cloud_overflow_limit: u32,
-    /// New Codex cloud tasks start only while fewer than this many run on their account; the rest
-    /// wait in the queue (see projects::cloud_capacity). Lowered for a while when Codex refuses one.
+    /// New Codex cloud tasks start only while fewer than this many of their project run on their account; the rest
+    /// wait in the queue (see projects::cloud_capacity). When Codex refuses
+    /// one, what it refused holds every project on that account for a while.
     pub cloud_task_limit: u32,
     /// Which one-time default changes (`migrate`) this file has had. Missing in files written
     /// before the first one, so it reads as 0 there; new settings start at the current version.

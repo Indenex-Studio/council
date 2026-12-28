@@ -158,7 +158,8 @@ fn gates(st: &AppState, r: &Thread, p: &Proposal) -> Result<Gates> {
         && facts["dependencies"] == json!([s.task]), "Review target changed");
     let mode = dispatch::review_mode(store, &parent)?;
     let settings = st.settings();
-    let slots = (settings.max_workers as usize).saturating_sub(projects::coordinator::running_workers(st, None));
+    let places = projects::computers::Places::read(st);
+    let slots = (settings.max_workers as usize).saturating_sub(places.running(st, &places.of(r), None));
     ensure!(slots > 0 && projects::queue::eligible(st, r), "Review capacity or billing held");
     let route = super::launch(store, &settings, &reviewer, Some(&s.project), Some(&r.id), r.model.as_deref(), None)?;
     // Compare T191's proposed role route to the user's actual, possibly
@@ -290,7 +291,8 @@ pub(crate) fn receipt(st: &AppState, r: &Thread) -> Result<Proposal> {
     drop(db);
     ensure!(notices::enabled(st) && completion::satisfied(&st.store, &parent)?, "Review disabled or stale");
     dispatch::eligible_reviewer(&st.store, &parent, r)?;
-    ensure!(projects::coordinator::running_workers(st, Some(&r.id)) < st.settings().max_workers as usize
+    let places = projects::computers::Places::read(st);
+    ensure!(places.running(st, &places.of(r), Some(&r.id)) < st.settings().max_workers as usize
         && !super::has_exhausted_window(&st.store, &p.account)?
         && !crate::chats::limits(st).iter().any(|l| l.account_id == p.account && l.limited),
         "Review capacity or billing changed before delivery");

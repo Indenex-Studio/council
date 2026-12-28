@@ -34,6 +34,7 @@ pub(crate) mod queue_health;
 mod publication;
 pub use publication::{open_pr, review_gate};
 pub(crate) use publication::{local_completion_gate, publish_reviewed, withdraw_clearance, Withdrawn};
+pub(crate) mod computers;
 pub mod routine;
 pub mod status;
 mod steps;
@@ -876,7 +877,7 @@ async fn start_configured_now(st: Arc<AppState>, sink: Sink, mut n: NewThread, m
     // The cap: extra workers wait in the queue and start when a slot frees.
     let _guard = st.queue_lock.lock().await;
     let hold = dispatch::hold(&st, &thread)?;
-    if crate::orchestration::review_host::assigned(&thread) || hold.is_some() || coordinator::running_workers(&st, Some(&thread.id)) + autopilot::reserved_slots(&st) >= st.settings().max_workers as usize {
+    if crate::orchestration::review_host::assigned(&thread) || hold.is_some() || computers::full(&st, &thread) {
         st.store.set_thread_kind_status_queued(&thread.id)?;
         if !queue::stage(&st, &sink, &thread)? { return st.store.thread(&thread.id); }
         let reason = if crate::orchestration::review_host::assigned(&thread) {
@@ -2094,6 +2095,7 @@ mod tests {
     mod cloud_launch_tests;
     mod dispatch_tests;
     mod overflow_tests;
+    mod worker_limits_tests;
     #[path = "player_reports_tests.rs"]
     mod player_reports_tests;
     use super::*;

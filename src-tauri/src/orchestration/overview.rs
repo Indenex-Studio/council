@@ -5,7 +5,7 @@
 //! anything, so it is safe to poll. Something Council can't measure is None, and the page says why.
 //! It names projects and accounts, so it stays on the desktop: the command
 //! refuses other windows, and DESKTOP_ONLY in scripts/gen-remote-dispatch.py keeps it off Council Remote.
-use crate::projects::{self, status::RUNNING, throughput};
+use crate::projects::{self, throughput};
 use crate::state::AppState;
 use crate::store::{now_ms, Thread};
 use anyhow::Result;
@@ -200,7 +200,7 @@ pub fn read(st: &AppState) -> Result<Overview> {
         cpu_used_pct: load["cpu_percent"].as_f64(),
         memory_used_pct: memory_used(&load),
         memory_total_bytes: load["memory_total_bytes"].as_u64(),
-        slots_used: threads.iter().filter(|t| t.kind == "worker" && !t.cloud && RUNNING.contains(&t.status.as_str())).count(),
+        slots_used: projects::computers::Places::read(st).running(st, &projects::computers::Place::Here, None),
         slots: settings.max_workers,
         slot_use: slots.utilization,
         idle_while_ready_ms: slots.idle_slot_ms_while_ready,
@@ -336,7 +336,7 @@ fn explain(block: &Value, numbers: &HashMap<&str, i64>) -> String {
         (_, Some("project_cap")) => format!("The project is at its limit of {} parallel workers", capacity["max_parallel"]),
         (_, Some("provider_paused")) => format!("This project gives {provider} no workers"),
         (_, Some("provider_cap")) => format!("The project is at its limit of {} {provider} workers", capacity["provider_cap"]),
-        (_, Some("local_workers")) => "Every local worker slot on this computer is in use".into(),
+        (_, Some("local_workers")) => "Every local worker slot on its computer is in use".into(),
         ("file_conflict", _) => {
             let owner = named(std::slice::from_ref(&block["owner"]), numbers);
             match block["path"].as_str() {
