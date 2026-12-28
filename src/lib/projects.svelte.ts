@@ -10,7 +10,9 @@ import { isCodexHistory, isSavedHistory } from "./codexHistory";
 import { matchesRun } from "./historyCache";
 
 
-type Activity = Extract<ThreadEvent, { kind: "delta" | "activity" }>;
+/** What an event says about a worker's activity: a new one, or none because the turn ended. `request` is the last
+    read begun when it came in. */
+type Activity = { event: ThreadEvent; text: string | null; request: number; shown: boolean };
 
 /** How often worker events may refresh the list. */
 const REFRESH_MS = 300;
@@ -102,9 +104,7 @@ class ProjectStore {
     this.started = true;
     observeThreads((e, prior) => this.onEvent(e, prior));
     await onEvent("remote-reconnected", () => {
-      // The connection is back: don't sit out the wait after a failed read.
-      this.retryAt = this.readFailures = 0;
-      this.planRefresh();
+      this.workersReconnected();
       // Bind the gap to the visit and the message visible at reconnect.
       // A later delta may already belong to a different reply.
       const view = this.view;
@@ -166,8 +166,8 @@ class ProjectStore {
   private retryAt = 0;
   private readFailures = 0;
   // The latest activity per thread, oldest first, until a read that began
-  // after it arrives. `request` is the last read begun when it came in.
-  private activity = new Map<string, { event: Activity; request: number; shown: boolean }>();
+  // after it arrives. Until then an older reply may still come in.
+  private activity = new Map<string, Activity>();
   private refreshTimer: number | null = null;
   private refreshAt = Infinity;
 
@@ -202,14 +202,30 @@ class ProjectStore {
         this.retryAt = now + Math.min(RETRY_MS * 2 ** this.readFailures++, RETRY_MAX_MS);
         this.readDue = now;
       }
+      // This device is no longer paired, and asking again can't change that.
+      // Only a read that works after all, or a reconnect, ends this wait.
+      if (/isn.t paired/.test(String(e))) this.retryAt = Infinity;
       throw e;
     } finally {
       this.workerReads.delete(request);
-      const start = this.startQueuedRead;
-      this.queuedRead = this.startQueuedRead = null;
-      start?.();
-      this.planRefresh();
+      this.nextWorkerRead();
     }
+  }
+
+  private nextWorkerRead() {
+    const start = this.startQueuedRead;
+    this.queuedRead = this.startQueuedRead = null;
+    start?.();
+    this.planRefresh();
+  }
+
+  /** Remote is connected again. Replies from before may be lost for good, so those reads no longer count as
+      under way, and what they were to show is read now. One that does arrive is still used if nothing newer has. */
+  private workersReconnected() {
+    this.retryAt = this.readFailures = 0;
+    if ([...this.workerReads.keys()].some((request) => request > this.workersApplied)) this.readDue = 0;
+    this.workerReads.clear();
+    this.nextWorkerRead();
   }
 
   private showWorkers(workers: WorkerRow[]) {
@@ -666,17 +682,11 @@ class ProjectStore {
   }
 
   private workerEvent(e: ThreadEvent) {
-    const now = performance.now();
-    if (e.kind !== "activity") {
-      this.readDue = Math.min(this.readDue, now + REFRESH_MS);
-      // The end of a turn clears its activity.
-      if (e.kind === "status" && e.status !== "working" && e.status !== "waiting_for_you") this.activity.delete(e.thread_id);
-    } else {
-      this.readDue = Math.min(this.readDue, now + REFRESH_MS + CONFIRM_MS);
-      if (!e.thread_kind || e.thread_kind === "worker") {
-        this.activity.delete(e.thread_id);
-        this.activity.set(e.thread_id, { event: e, request: this.workerRequest, shown: false });
-      }
+    this.readDue = Math.min(this.readDue, performance.now() + REFRESH_MS + (e.kind === "activity" ? CONFIRM_MS : 0));
+    const ended = e.kind === "status" && e.status !== "working" && e.status !== "waiting_for_you";
+    if ((e.kind === "activity" || ended) && (!e.thread_kind || e.thread_kind === "worker")) {
+      this.activity.delete(e.thread_id);
+      this.activity.set(e.thread_id, { event: e, text: e.kind === "activity" ? e.text : null, request: this.workerRequest, shown: false });
     }
     this.refreshWithin(REFRESH_MS);
   }
@@ -716,7 +726,7 @@ class ProjectStore {
   }
 
   /** Workers report activity on every step, and it changes only these two fields. */
-  private withActivity(workers: WorkerRow[], activity: { event: Activity; request: number; shown: boolean }[]): WorkerRow[] {
+  private withActivity(workers: WorkerRow[], activity: Activity[]): WorkerRow[] {
     if (!activity.length) return workers;
     const rows = new Map(workers.map((w, i) => [w.thread.id, i]));
     const next = workers.slice();
@@ -725,10 +735,12 @@ class ProjectStore {
     let newest = Math.max(0, ...workers.map((w) => w.thread.updated_at ?? 0));
     for (const a of activity) {
       a.shown = true;
-      const i = rows.get(a.event.thread_id);
-      if (i !== undefined && matchesRun(next[i].thread, a.event)) {
-        next[i] = { ...next[i], thread: { ...next[i].thread, last_activity: a.event.text, updated_at: ++newest } };
-      } else if (a.request === this.workerRequest) {
+      const i = rows.get(a.event.thread_id), t = i === undefined ? undefined : next[i].thread;
+      // The end of a turn also ends what an earlier run was doing.
+      const fits = t && (matchesRun(t, a.event) || (a.text === null && (t.generation ?? -1) <= (a.event.generation ?? Infinity)));
+      if (fits) {
+        next[i!] = { ...next[i!], thread: { ...t, last_activity: a.text, updated_at: ++newest } };
+      } else if (a.text !== null && a.request === this.workerRequest) {
         // A worker or run this list doesn't have yet, and no read has begun since.
         this.readDue = 0;
       }

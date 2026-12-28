@@ -4,7 +4,7 @@
 //
 //   npx vite build --outDir /some/base     # on the base commit
 //   npx vite build --outDir /some/head     # on this one
-//   node scripts/bench-refresh.mjs /some/base /some/head [--trials 7] [--link fast,slow] [--http2] [--json out.json]
+//   node scripts/bench-refresh.mjs /some/base /some/head [--trials 7] [--link fast,slow] [--http2] [--cpu] [--json out.json]
 //
 // Needs Playwright with Chromium (preinstalled in the cloud container). Trials alternate which build goes
 // first; the first pair of every link is warmup and thrown away. See docs/bench-refresh.md.
@@ -20,7 +20,7 @@ import { parseArgs } from "node:util";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const { values: opt, positionals: builds } = parseArgs({ allowPositionals: true, options: {
   trials: { type: "string", default: "7" }, link: { type: "string", default: "fast,slow" },
-  http2: { type: "boolean", default: false }, json: { type: "string" },
+  http2: { type: "boolean", default: false }, cpu: { type: "boolean", default: false }, json: { type: "string" },
 } });
 if (builds.length !== 2) throw new Error("usage: node scripts/bench-refresh.mjs <base dist> <head dist>");
 
@@ -159,8 +159,10 @@ async function trial(browser, dist, link) {
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", e => errors.push(String(e)));
+  // Looking at every frame for what is on screen costs time itself, and more for a build that shows it later. So
+  // --cpu measures processor time in trials of their own, with the same schedule and nothing added to the page.
   // Requests waiting in the browser never show up at the server, so count them where they start.
-  await page.addInitScript(() => {
+  if (!opt.cpu) await page.addInitScript(() => {
     const real = window.fetch;
     window.__reads = { live: 0, peak: 0 };
     window.fetch = async (...args) => {
@@ -185,8 +187,6 @@ async function trial(browser, dist, link) {
       await cdp.send("Network.emulateNetworkConditions", LINKS[link]);
     }
     await page.evaluate(() => {
-      window.__long = 0;
-      new PerformanceObserver(l => { for (const e of l.getEntries()) window.__long += e.duration; }).observe({ entryTypes: ["longtask"] });
       // On screen: laid out, inside the window and not clipped or covered. Text that is only in the page doesn't count.
       window.__visible = el => {
         if (!el) return false;
@@ -208,10 +208,6 @@ async function trial(browser, dist, link) {
     });
 
     const metrics = async () => Object.fromEntries((await cdp.send("Performance.getMetrics")).metrics.map(m => [m.name, m.value]));
-    const before = await metrics();
-    const start = { count: { ...server.stats.count }, bytes: { ...server.stats.bytes } };
-    await page.evaluate(() => { window.__reads.peak = window.__reads.live; });
-
     // SQLite is written before the event goes out, as in Rust.
     const sent = [];
     const send = (t, at, event) => {
@@ -238,7 +234,7 @@ async function trial(browser, dist, link) {
         send(seat, at, { kind: "item", item });
       },
       // The click. It ends when this project's newest message is on screen, or when the next click takes the page away.
-      visit: ({ i, p }) => visits.push(page.evaluate(([p, text, limit]) => window.__until(
+      visit: ({ i, p }) => visits.push(opt.cpu ? page.evaluate(p => document.querySelectorAll(".switcher .project")[p].click(), p) : page.evaluate(([p, text, limit]) => window.__until(
         () => document.querySelector(".switcher .project.active .t")?.textContent === `Project ${p}` &&
           window.__visible([...document.querySelectorAll("main.centre p")].findLast(e => e.textContent === text)),
         limit, () => document.querySelectorAll(".switcher .project")[p].click()), [p, newest(i, p), VISIT_MS - 50])),
@@ -247,6 +243,10 @@ async function trial(browser, dist, link) {
     const visits = [];
     if (Date.now() > state.start) throw new Error("the page opened too slowly for the schedule");
     await sleep(state.start - Date.now());
+    // The window opens here: after the page has loaded and waited, right before the first event.
+    const before = opt.cpu ? await metrics() : null;
+    const start = { count: { ...server.stats.count }, bytes: { ...server.stats.bytes } };
+    if (!opt.cpu) await page.evaluate(() => { window.__reads.peak = window.__reads.live; });
     const began = performance.now();
     const until = ms => sleep(Math.max(0, ms - (performance.now() - began)));
     let late = 0;
@@ -258,10 +258,23 @@ async function trial(browser, dist, link) {
     }
     const times = await Promise.all(visits);
     await until(LOAD_MS);
-    const seconds = (performance.now() - began) / 1000;
-    const after = await metrics();
+    if (opt.cpu) {
+      // Chromium's own clock, read together with the counters. The first window is the load. The second is as long
+      // for both builds and holds the reads that a slow link still owes when the load ends.
+      const used = (a, k) => 1000 * (a[k] - before[k]);
+      const loaded = await metrics();
+      await until(LOAD_MS + QUIET_MS);
+      const settled = await metrics();
+      if (used(loaded, "Timestamp") > LOAD_MS + 250 || used(settled, "Timestamp") > LOAD_MS + QUIET_MS + 250) throw new Error("the measured window is too long");
+      if (server.stats.unknown.size || errors.length) throw new Error([...server.stats.unknown, ...errors].join("; "));
+      return {
+        sent: JSON.stringify(sent), late,
+        "main thread during the load, ms": [used(loaded, "TaskDuration")], "script during the load, ms": [used(loaded, "ScriptDuration")],
+        "main thread until settled, ms": [used(settled, "TaskDuration")], "script until settled, ms": [used(settled, "ScriptDuration")],
+      };
+    }
     const count = structuredClone(server.stats.count), bytes = structuredClone(server.stats.bytes);
-    const { long, peak } = await page.evaluate(() => ({ long: window.__long, peak: window.__reads.peak }));
+    const peak = await page.evaluate(() => window.__reads.peak);
 
     // The last update of the burst, then single updates once it is quiet: from sending each one until every row
     // has the server's status and activity, and the changed row is on screen.
@@ -303,9 +316,6 @@ async function trial(browser, dist, link) {
       "workers_list at once": [peak],
       "workers_list MB": [delta(bytes, start.bytes, "workers_list") / 1e6],
       "project_chat reads": [delta(count, start.count, "project_chat")],
-      "main thread busy %": [100 * (after.TaskDuration - before.TaskDuration) / seconds],
-      "script ms": [1000 * (after.ScriptDuration - before.ScriptDuration)],
-      "long tasks ms": [long],
     };
   } finally {
     await context.close();

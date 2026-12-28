@@ -376,3 +376,125 @@ it("doesn't carry activity over a turn's end or into a new run", async () => {
   expect(shown("w6")).toEqual(row("w6"));
   for (const read of reads) read.arrive();
 });
+
+it("a late reply doesn't bring back the activity of a turn that has ended", async () => {
+  const reads = slowly();
+  activity("w5", "last step");
+  status("w0", "waiting_for_you");
+  await settle(300);
+  status("w5", "idle");
+  // Asked for before the turn ended, so it still has the activity.
+  reads[0].arrive();
+  await settle(0);
+  expect(shown("w0")?.status).toBe("waiting_for_you");
+  expect(shown("w5")?.last_activity).toBeNull();
+  // The read that covers the end fails. The next one settles it.
+  await settle(300);
+  reads[1].fail();
+  await settle(0);
+  expect(shown("w5")?.last_activity).toBeNull();
+  await settle(1000);
+  reads[2].arrive();
+  await settle(0);
+  expect(projects.workers).toEqual(saved);
+  // Later activity shows again.
+  status("w5", "working");
+  activity("w5", "next turn");
+  await settle(300);
+  expect(shown("w5")?.last_activity).toBe("next turn");
+  reads[3].arrive();
+  await settle(0);
+  expect(projects.workers).toEqual(saved);
+});
+
+it("a late reply doesn't bring back the activity of a run that was replaced", async () => {
+  const reads = slowly();
+  activity("w5", "of the first run");
+  status("w0", "waiting_for_you");
+  await settle(300);
+  row("w5").generation = 2;
+  status("w5", "starting");
+  reads[0].arrive();
+  await settle(0);
+  expect(shown("w5")?.last_activity).toBeNull();
+  await settle(300);
+  reads[1].arrive();
+  await settle(0);
+  expect(projects.workers).toEqual(saved);
+});
+
+it("reads again after Remote reconnects when no earlier read was ever answered", async () => {
+  const reads = slowly();
+  status("w0", "failed");
+  await settle(60_000);
+  expect(reads).toHaveLength(3);
+  const asked = [projects.loadWorkers(), projects.loadWorkers()];
+  expect(reads).toHaveLength(4);
+  reconnect();
+  await settle(0);
+  // One read at once, for the last update and for whoever was still waiting.
+  expect(reads).toHaveLength(5);
+  reads[4].arrive();
+  await asked[1];
+  expect(projects.workers).toEqual(saved);
+  // Later events read as usual, and the lost replies change nothing.
+  status("w1", "failed");
+  await settle(300);
+  expect(reads).toHaveLength(6);
+  reads[5].arrive();
+  await settle(0);
+  for (const read of reads) read.arrive();
+  await settle(0);
+  expect(projects.workers).toEqual(saved);
+  await asked[0];
+});
+
+it("keeps the limit after a reconnect too, and a reconnect with nothing to read causes no read", async () => {
+  reconnect();
+  await settle(60_000);
+  expect(list).not.toHaveBeenCalled();
+  const reads = slowly();
+  status("w0", "failed");
+  await settle(60_000);
+  reconnect();
+  await settle(120_000);
+  expect(reads).toHaveLength(6);
+  for (const read of reads) read.arrive();
+  await settle(0);
+  expect(projects.workers).toEqual(saved);
+});
+
+it("stops reading once this device isn't paired any more", async () => {
+  list.mockImplementation(async () => { throw "This device isn't paired with Council."; });
+  status("w0", "failed");
+  await settle(300);
+  expect(list).toHaveBeenCalledTimes(1);
+  await settle(600_000);
+  // The event stream can outlive the pairing for a while.
+  for (let i = 0; i < 100; i++) {
+    status(`w${i % 30}`, "waiting_for_you");
+    activity(`w${(i + 7) % 30}`, "still sent");
+    await settle(300);
+  }
+  expect(list).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBe(0);
+  // Whoever asks still gets the answer, and a read that works starts it again.
+  await expect(projects.loadWorkers()).rejects.toContain("isn't paired");
+  list.mockReset().mockImplementation(async () => snapshot());
+  await projects.loadWorkers();
+  status("w0", "stopped");
+  await settle(300);
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(projects.workers).toEqual(saved);
+});
+
+it("shows what was missed when a device is paired and connected again", async () => {
+  list.mockRejectedValueOnce("This device isn't paired with Council.");
+  status("w0", "failed");
+  await settle(60_000);
+  expect(list).toHaveBeenCalledTimes(1);
+  reconnect();
+  await settle(0);
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(projects.workers).toEqual(saved);
+});
