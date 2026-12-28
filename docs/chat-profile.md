@@ -26,8 +26,8 @@ node scripts/chat-profile.mjs --build base=/tmp/base --build head=/tmp/head --ph
   event to its handler, and input to paint is to the frame after it.
 - `desktop` is 1440 × 900 through the desktop's IPC code. `phone` is 390 × 844 through Council Remote's code.
 - Each chat has 1,200 items of its own. A reply arrives as 40 characters every 16 ms while real key presses go to the message box.
-- The run stops with an error if the finished reply differs from the streamed text, a draft loses a character,
-  older messages move the row being read, or the page throws.
+- The run stops with an error if any finished reply, also in expanded history or after switching, differs from what
+  was streamed in its text or its HTML, a draft loses a character, a jump does not reach the newest message, older messages move the row being read, or the page throws.
 - `--reply code` and `--reply list` stream one single growing block. `--cpuprofile file` lists the functions that take
   the time (build with `--minify false` for names). `--json file` keeps every sample.
 - To tell a small difference from noise, pass a copy of the base as a third build.
@@ -101,28 +101,99 @@ page) and 8 warm ones per build, so the second figure is the slowest.
 The warm desktop medians looked 13–15 ms slower. With 24 visits each and a second copy of the base they were
 35.7 (base), 38.0 (its copy) and 36.0 ms (head) for the project, and 35.1, 35.9 and 33.5 ms for the worker: noise.
 
-**Everything else**, main thread busy in ms, 3 warm runs:
+### The other workloads
 
-| | Tool runs | Notifications | Loading older history | Reply in expanded history | Switching mid-reply |
-|---|---|---|---|---|---|
-| Desktop, project | 460 → 459 | 191 → 210 | 247 → 241 | 614 → 376 | 2,397 → 1,070 |
-| Desktop, worker | 430 → 436 | 300 → 297 | 388 → 453 | 707 → 418 | 2,708 → 1,025 |
-| Phone, project | 426 → 390 | 178 → 191 | 240 → 223 | 580 → 342 | 1,933 → 1,032 |
-| Phone, worker | 330 → 362 | 238 → 260 | 374 → 399 | 640 → 430 | 1,907 → 983 |
+Measured later in a warm page, with the same two builds on the same kind of container but 2.60 GHz processors, so these
+do not compare with the tables above. 4 runs per build. Busy time is median / slowest run. The other figures are
+median / 95th percentile / slowest over all events, and long tasks are the total of the 4 runs.
 
-- Loading older history in a worker chat looked slower, so it was repeated with a second copy of the base. The first 10
-  runs gave 377 and 398 (the two copies) and 425 ms (head). 12 more gave 339, 334 and 353 ms, with means of 349, 344
-  and 351. All 22 together leave 209 against 206 ms on average from click to shown. If there is a cost, it is a few
-  milliseconds per page of history.
-- Notifications were 7–10% higher in three of the four rows and 1% lower in the other. With 3 runs, that is within
-  the spread of either build.
+**Tool runs** (60 tool runs). 720 events, 485–496 frames per build and row.
+
+| | Main thread busy, ms | One event, ms | Frame gap, ms | Long tasks |
+|---|---|---|---|---|
+| Desktop, project | 597 / 636 → 554 / 585 | 0.6 / 1.3 / 3.0 → 0.6 / 1.2 / 2.3 | 16.7 / 16.7 / 16.8 → 16.7 / 16.8 / 16.8 | 0 → 0 |
+| Desktop, worker | 526 / 654 → 505 / 572 | 0.7 / 1.2 / 3.4 → 0.7 / 1.1 / 1.6 | 16.7 / 16.8 / 16.8 → 16.7 / 16.8 / 16.8 | 0 → 0 |
+| Phone, project | 386 / 395 → 385 / 411 | 0.5 / 1.0 / 2.1 → 0.5 / 1.1 / 2.4 | 16.7 / 16.7 / 16.8 → 16.7 / 16.7 / 16.8 | 0 → 0 |
+| Phone, worker | 345 / 357 → 346 / 356 | 0.6 / 0.8 / 1.8 → 0.6 / 0.9 / 1.5 | 16.7 / 16.7 / 16.8 → 16.7 / 16.8 / 16.8 | 0 → 0 |
+
+**Notifications** (60 notifications). 480 events, 245–256 frames per build and row.
+
+| | Main thread busy, ms | One event, ms | Frame gap, ms | Long tasks |
+|---|---|---|---|---|
+| Desktop, project | 246 / 263 → 277 / 294 | 0.5 / 1.3 / 2.1 → 0.6 / 1.3 / 3.4 | 16.7 / 16.7 / 16.8 → 16.7 / 16.7 / 16.8 | 0 → 0 |
+| Desktop, worker | 346 / 423 → 356 / 374 | 0.8 / 1.5 / 2.8 → 0.8 / 1.6 / 4.6 | 16.7 / 16.7 / 16.8 → 16.7 / 16.8 / 16.8 | 0 → 0 |
+| Phone, project | 183 / 211 → 203 / 215 | 0.5 / 1.1 / 1.7 → 0.5 / 1.0 / 3.7 | 16.7 / 16.8 / 16.8 → 16.7 / 16.7 / 16.8 | 0 → 0 |
+| Phone, worker | 245 / 257 → 230 / 241 | 0.7 / 1.1 / 1.9 → 0.6 / 1.2 / 2.1 | 16.7 / 16.7 / 16.8 → 16.7 / 16.8 / 16.8 | 0 → 0 |
+
+**Loading older history** (five pages). 20 clicks, 237–252 frames per build and row.
+
+| | Main thread busy, ms | Click to shown, ms | Frame gap, ms | Long tasks |
+|---|---|---|---|---|
+| Desktop, project | 276 / 320 → 253 / 264 | 195.4 / 227.8 / 244.2 → 193.6 / 221.3 / 221.9 | 16.7 / 16.8 / 66.7 → 16.7 / 16.8 / 50.0 | 8 → 8 |
+| Desktop, worker | 451 / 520 → 446 / 542 | 215.6 / 239.7 / 245.5 → 214.7 / 238.3 / 245.0 | 16.7 / 33.4 / 66.7 → 16.7 / 33.4 / 66.7 | 10 → 14 |
+| Phone, project | 221 / 236 → 236 / 277 | 183.9 / 215.9 / 222.6 → 185.4 / 226.2 / 228.5 | 16.7 / 16.8 / 50.0 → 16.7 / 16.8 / 50.0 | 7 → 7 |
+| Phone, worker | 360 / 381 → 386 / 402 | 203.8 / 214.3 / 215.0 → 204.8 / 214.3 / 230.9 | 16.7 / 33.3 / 50.0 → 16.7 / 33.3 / 50.1 | 0 → 1 |
+
+**Scrolling back in expanded history** (60 wheel notches). 240 wheel events, 366–381 frames per build and row.
+
+| | Main thread busy, ms | Input delay, ms | Input to paint, ms | Frame gap, ms |
+|---|---|---|---|---|
+| Desktop, project | 237 / 262 → 220 / 223 | 21.6 / 38.1 / 38.9 → 21.9 / 38.2 / 39.5 | 25.2 / 41.8 / 44.3 → 25.3 / 41.8 / 43.8 | 16.7 / 16.8 / 16.8 → 16.7 / 16.7 / 16.8 |
+| Desktop, worker | 281 / 344 → 278 / 314 | 25.3 / 38.5 / 39.4 → 24.4 / 38.4 / 39.6 | 28.9 / 43.2 / 48.0 → 28.4 / 43.0 / 45.4 | 16.7 / 16.7 / 16.8 → 16.7 / 16.7 / 16.8 |
+| Phone, project | 166 / 188 → 184 / 217 | 22.0 / 38.6 / 39.2 → 22.0 / 38.4 / 39.5 | 24.3 / 41.1 / 42.9 → 24.5 / 41.1 / 43.1 | 16.7 / 16.7 / 16.8 → 16.7 / 16.7 / 16.8 |
+| Phone, worker | 202 / 204 → 201 / 204 | 22.2 / 38.7 / 39.8 → 22.2 / 38.6 / 39.9 | 25.3 / 42.0 / 43.5 → 25.2 / 41.8 / 42.8 | 16.7 / 16.7 / 16.8 → 16.7 / 16.8 / 16.8 |
+
+**A reply in expanded history** (3,000 characters). 312 events, 290–293 frames per build and row.
+
+| | Main thread busy, ms | One event, ms | Frame gap, ms | Long tasks |
+|---|---|---|---|---|
+| Desktop, project | 744 / 820 → 438 / 475 | 3.0 / 6.6 / 12.1 → 1.1 / 2.0 / 12.4 | 16.7 / 16.7 / 16.8 → 16.7 / 16.7 / 16.8 | 0 → 0 |
+| Desktop, worker | 780 / 988 → 520 / 592 | 3.0 / 6.4 / 10.2 → 1.1 / 2.2 / 10.9 | 16.7 / 16.7 / 16.8 → 16.7 / 16.8 / 16.8 | 0 → 0 |
+| Phone, project | 584 / 633 → 335 / 351 | 2.7 / 3.9 / 9.9 → 1.0 / 1.5 / 7.7 | 16.7 / 16.7 / 16.8 → 16.7 / 16.8 / 16.8 | 0 → 0 |
+| Phone, worker | 648 / 660 → 395 / 406 | 2.6 / 3.9 / 6.9 → 0.9 / 1.5 / 7.0 | 16.7 / 16.7 / 16.8 → 16.7 / 16.7 / 16.8 | 0 → 0 |
+
+**Returning to the newest message** (ten jumps from the oldest loaded message). 40 jumps, 276–277 frames per build and row.
+
+| | Main thread busy, ms | Jump to shown, ms | Frame gap, ms | Long tasks |
+|---|---|---|---|---|
+| Desktop, project | 227 / 239 → 203 / 223 | 20.8 / 22.6 / 23.0 → 20.5 / 22.0 / 22.2 | 16.7 / 16.7 / 16.8 → 16.7 / 16.7 / 16.8 | 0 → 0 |
+| Desktop, worker | 244 / 282 → 250 / 295 | 21.3 / 22.9 / 24.0 → 21.2 / 24.0 / 25.3 | 16.7 / 16.7 / 16.8 → 16.7 / 16.8 / 16.8 | 0 → 0 |
+| Phone, project | 139 / 156 → 142 / 157 | 19.5 / 20.7 / 21.6 → 19.5 / 19.9 / 20.5 | 16.7 / 16.8 / 16.8 → 16.7 / 16.7 / 16.8 | 0 → 0 |
+| Phone, worker | 177 / 180 → 176 / 181 | 20.3 / 20.9 / 21.1 → 20.3 / 21.0 / 21.3 | 16.7 / 16.7 / 16.8 → 16.7 / 16.7 / 16.8 | 0 → 0 |
+
+**Switching mid-reply** (leaving and returning three times during 9,000 characters). 912 events, 754–867 frames per build and row.
+
+| | Main thread busy, ms | One event, ms | Frame gap, ms | Long tasks |
+|---|---|---|---|---|
+| Desktop, project | 2,856 / 2,963 → 1,142 / 1,264 | 6.7 / 11.8 / 22.1 → 1.2 / 2.5 / 20.9 | 16.7 / 33.4 / 83.4 → 16.7 / 16.8 / 33.4 | 5 → 0 |
+| Desktop, worker | 2,742 / 2,909 → 1,159 / 1,337 | 5.9 / 11.4 / 20.2 → 1.2 / 2.3 / 19.3 | 16.7 / 33.3 / 83.3 → 16.7 / 16.8 / 50.0 | 3 → 0 |
+| Phone, project | 1,916 / 2,066 → 920 / 933 | 3.0 / 8.9 / 17.4 → 0.9 / 1.7 / 11.7 | 16.7 / 16.8 / 50.0 → 16.7 / 16.7 / 33.2 | 0 → 0 |
+| Phone, worker | 1,937 / 1,964 → 937 / 1,014 | 1.7 / 8.5 / 13.8 → 0.9 / 1.6 / 11.0 | 16.7 / 16.8 / 50.1 → 16.7 / 16.8 / 50.0 | 0 → 0 |
+
+Only the parts in which a reply arrives changed. For the rest:
+
+- Loading older history in a worker chat has looked slower on some runs, so it was repeated with a second copy of the
+  base (on the first container). The first 10 runs gave 377 and 398 (the two copies) and 425 ms (head). 12 more gave 339,
+  334 and 353 ms, with means of 349, 344 and 351. All 22 together leave 209 against 206 ms on average from click to shown.
+  If there is a cost, it is a few milliseconds per page of history.
+- Desktop notifications looked slower too. 14 runs with a second copy of the base gave 282 and 280 (the two copies) and
+  283 ms (head) for the project, and 259, 258 and 260 ms for the worker: noise.
 - Retained memory (8.3–9.4 MB of JavaScript heap) and DOM nodes did not change.
 
-Not improved: a reply that is one single block. It still redraws whole, because the block is the unit. 4 runs gave
-about 1,530 → 1,560 ms for a code block and 3,300 → 3,510 ms for a list, too few to tell apart from noise.
-The whole text is also still parsed each time, since later text can change earlier blocks.
+Not improved: a reply that is one single block. It still redraws whole, because the block is the unit. 4 desktop runs
+gave a median of 1,675 → 1,688 ms for a code block (one event 0.9 → 0.9 ms at the 95th percentile) and 3,873 → 3,870 ms for a
+list (6.6 → 6.7 ms). The whole text is also still parsed each time, since later text can change earlier blocks.
 
-When the reply is finished, the same elements stay on the page in Ask and group chats, so a selection, the focused Copy
-button and a code block's sideways scroll survive. `src/lib/markdownStreaming.mounted.svelte.test.ts` and
-`scripts/chat-layout.py` check this. Project and worker chats draw the finished reply as a new row in the history, in the
-base too, so there these are lost at that moment as before.
+### When the reply is finished
+
+A selection, the focused Copy button and a code block's sideways scroll do not always survive the end of a reply:
+
+- **Ask and group chats:** the `finished` event drops the live text at once, and the reply shows "Thinking…" until the
+  snapshot with the saved text has been read. Its elements are then new, so all three are lost. This is the usual order.
+  They stay only if a snapshot that already has the saved reply is read before the event, for example because something
+  else in the chat changed in between. The base keeps them in that case only if the saved text equals the streamed text.
+- **Project and worker chats:** the finished reply is a new row in the history, so all three are lost.
+
+While the reply is still arriving, they stay in every chat as long as their own block does not change.
+`src/lib/chatNavigation.mounted.test.ts` covers both orders with the real events and a delayed snapshot, and
+`scripts/chat-layout.py` does the same in Chromium.
