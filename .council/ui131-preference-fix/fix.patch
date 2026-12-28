@@ -232,14 +232,14 @@ index 4bd872ee90489667564279081c09fd0b9ef2e539..e02b35cb74db3e1033b37814a8aac030
  }
  
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index 378c3abf016476fa1b92f6e61abe47581eab8f97..16dd65b4827e57eb13c67ea092d97624af11c6c6 100644
+index 378c3abf016476fa1b92f6e61abe47581eab8f97..32feb725057be3d020131e25f96f1db7a988c711 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
 @@ -26,6 +26,7 @@ pub mod projects;
  pub mod remote;
  pub mod paths;
  pub mod settings;
-+mod settings_patch;
++pub mod settings_patch;
  mod selftest;
  pub mod setup;
  pub mod state;
@@ -461,10 +461,10 @@ index 0000000000000000000000000000000000000000..ef851241502c0420de2d950b34fddf1d
 +mod tests;
 diff --git a/src-tauri/src/settings_patch_tests.rs b/src-tauri/src/settings_patch_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f042f33059ac1d41a43e067125ad5f709fcc2f85
+index 0000000000000000000000000000000000000000..d401ea8b9d95348e0281cba1859820bc9e454923
 --- /dev/null
 +++ b/src-tauri/src/settings_patch_tests.rs
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,365 @@
 +use super::*;
 +use crate::mcp::{tools, Grant, Owner};
 +use crate::store::{ProjectInput, Store};
@@ -787,13 +787,14 @@ index 0000000000000000000000000000000000000000..f042f33059ac1d41a43e067125ad5f70
 +
 +#[test]
 +fn paired_devices_can_patch_but_get_nothing_new_besides() {
-+    let remote = crate::remote::REMOTE_COMMANDS;
-+    assert!(remote.contains(&"preferences_patch") && remote.contains(&"settings_set"));
++    // The generated file itself: the offline harness builds these tests without the remote module.
++    let dispatch = include_str!("remote/dispatch.rs");
++    let callable = |name: &str| dispatch.contains(&format!("\n        \"{name}\" => "));
++    assert!(callable("preferences_patch") && callable("settings_set"));
 +    for desktop in ["remote_set", "backup_configure", "devices_set", "runners_patterns", "account_add"] {
-+        assert!(!remote.contains(&desktop), "{desktop}");
++        assert!(!callable(desktop), "{desktop}");
 +    }
 +    // The arguments as a device sends them.
-+    let dispatch = include_str!("remote/dispatch.rs");
 +    assert!(dispatch.contains(r#"commands::preferences_patch(app.state(), arg(&a, "expected")?, arg(&a, "changes")?)"#));
 +    assert!(dispatch.contains(r#"commands::settings_set(app.state(), arg(&a, "settings")?, arg(&a, "base")?)"#));
 +}
