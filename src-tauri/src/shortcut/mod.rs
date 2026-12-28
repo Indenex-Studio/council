@@ -36,7 +36,8 @@ const DIALOG: &str = "council-startup-dialog.py";
 
 /// Where things are. Tests use their own folders.
 struct Places {
-    /// Spellings of the installed executable that an entry may hold. New entries use the first.
+    /// Spellings of the installed executable that an entry may hold. New entries use the first, and so
+    /// does everything that is read or written here: the others may exist on the host alone.
     apps: Vec<PathBuf>,
     entry: PathBuf,
     /// The host's root folder as this process sees it.
@@ -303,8 +304,11 @@ fn refresh_at(at: &Places, scripts: Option<Scripts>) -> Result<Done> {
         }
     };
     // First, so that the entry never names a launcher that isn't there.
-    put_scripts(&app, scripts)?;
-    write_entry(at, &app, &Starts::Launcher { bx }, Some(&text))
+    let here = at.apps.first().context("no installed app")?;
+    put_scripts(here, scripts)?;
+    // It keeps its spelling, unless that leads nowhere in this box, where the app has to start.
+    let app = if app.exists() { &app } else { here };
+    write_entry(at, app, &Starts::Launcher { bx }, Some(&text))
 }
 
 /// For the installer: an entry that starts the app in `bx`.
@@ -333,6 +337,31 @@ fn install_at(at: &Places, scripts: Option<Scripts>, bx: &str) -> Result<Done> {
     write_entry(at, app, &starts, was.as_deref())
 }
 
+/// On Bazzite `/home` is a link to `/var/home`, and the home folder is given as either one. The other one
+/// counts when it is the same file here, or isn't in this box at all.
+fn spellings(app: PathBuf, real: PathBuf) -> Vec<PathBuf> {
+    let mut all = vec![app, real];
+    for n in 0..2 {
+        let Some(path) = all[n].to_str() else { continue };
+        let other = PathBuf::from(if path.contains("/var/home/") {
+            path.replacen("/var/home/", "/home/", 1)
+        } else {
+            path.replacen("/home/", "/var/home/", 1)
+        });
+        let known = match other.canonicalize() {
+            Ok(there) => there == all[1],
+            Err(e) => e.kind() == ErrorKind::NotFound && (other.starts_with("/home") || other.starts_with("/var/home"))
+                && home_of(&other).is_some_and(|h| fs::symlink_metadata(h).is_err()),
+        };
+        if known {
+            all.push(other);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|p| seen.insert(p.clone()));
+    all
+}
+
 /// None when this isn't the installed copy (a build run from source has no menu entry).
 fn places() -> Option<Places> {
     let home = dirs::home_dir()?;
@@ -342,10 +371,7 @@ fn places() -> Option<Places> {
     if std::env::current_exe().ok()?.canonicalize().ok()? != real {
         return None;
     }
-    let mut apps = vec![app];
-    if apps[0] != real {
-        apps.push(real); // `/home` is a link to `/var/home` on Bazzite
-    }
+    let apps = spellings(app, real);
     let host = if Path::new("/run/host/usr").is_dir() { "/run/host" } else { "/" };
     Some(Places { apps, entry: share.join("applications/council.desktop"), host: host.into() })
 }

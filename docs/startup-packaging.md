@@ -27,9 +27,10 @@ change is accepted, because that is Fedora's default.
 |---|---|
 | v0.1.69 updates itself | v0.1.69 only swaps the executable. The new version moves the entry when it first opens, and keeps its box |
 | First install, or reinstall with `scripts/install.sh` | The new executable writes it (`council shortcut --box NAME`) |
-| Install of a chosen version up to v0.1.69 | Such a version would open its window on that command, so `install.sh` looks for `council-shortcut-v1` in the file first and writes the direct entry itself. An existing launcher entry stays, for the box it is installed from: it starts older versions too |
-| Any step of `install.sh` fails | The Council that was there comes back, and the entry is as it was |
-| Entry of the AppImage (v0.1.0 to v0.1.2) | `install.sh` replaces it and removes the AppImage. While a changed entry, or one on the desktop or in autostart, names the AppImage, that file stays |
+| Install of a chosen version up to v0.1.69 | Such a version would open its window on that command, so `install.sh` looks for `council-shortcut-v1` in the file first and writes the direct entry itself. That also replaces a launcher entry, because such a version doesn't look after the launcher's files. A later version moves it back at its first start |
+| Any step of `install.sh` fails | The Council that was there comes back, together with its launcher files and its entry. What wasn't there before is removed |
+| Entry of the AppImage (v0.1.0 to v0.1.2) | `install.sh` replaces it. The AppImage itself stays, because something of the user's may still start it, and the script says so |
+| Entry with the home folder's other name (`/home` and `/var/home` on Bazzite) | Recognised as the same. An update keeps the name it had, unless the box doesn't have it |
 | An old `install.sh` writes the direct entry again | Moved at the next start |
 | Changed by hand in any way, a link, a file with a second (hard) link, or write-protected | Never touched. `install.sh` says that it kept it |
 | Deleted | Not made again by an update; `install.sh` makes it |

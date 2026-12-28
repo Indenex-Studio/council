@@ -200,7 +200,7 @@ class Installers(unittest.TestCase):
             self.assertIn("is back", done.stderr)
             self.assertEqual(self.started(), ["council shortcut --box claude"])
             now = self.app.stat()
-            self.assertEqual((now.st_ino, now.st_mode, now.st_nlink), (app.st_ino, app.st_mode, 1))
+            self.assertEqual((now.st_mode, now.st_nlink), (app.st_mode, 1))
             self.assertEqual(self.app.read_text(), APP)
             self.assertEqual([p.name for p in self.app.parent.iterdir()], ["council"])
             self.assertEqual(list(self.desktop.parent.glob(".council*")), [])
@@ -226,33 +226,26 @@ class Installers(unittest.TestCase):
         there.write_text("appimage")
         return there
 
-    def test_an_appimage_goes_with_its_own_entry(self):
+    def test_an_appimage_s_entry_is_replaced_and_the_file_stays(self):
         self.home = self.root / "a b"  # the entry had no quotes
         self.home.mkdir()
         appimage = self.appimage()
         self.publish(APP)
         self.desktop.parent.mkdir(parents=True)
         self.desktop.write_text(entry(appimage))
-        self.assertInstalled(self.install())
+        # Something of the user's may start it in a way no search finds.
+        (self.home / "bin").mkdir()
+        (self.home / "bin/council-old").symlink_to(appimage)
+        done = self.install()
+        self.assertInstalled(done)
         self.assertEqual(self.desktop.read_text(), entry(f'distrobox enter claude -- "{self.app}"'))
-        self.assertFalse(appimage.exists())
-
-    def test_an_appimage_stays_while_a_shortcut_starts_it(self):
-        self.publish(APP)
-        appimage = self.appimage()
-        mine = entry(appimage) + "X-Mine=1\n"
-        for where in (".local/share/applications/council.desktop", ".local/share/applications/mine.desktop",
-                      "Desktop/council.desktop", ".config/autostart/council.desktop"):
-            shortcut = self.home / where
-            shortcut.parent.mkdir(parents=True, exist_ok=True)
-            shortcut.write_text(mine)
-            done = self.install()
-            self.assertInstalled(done)
-            self.assertIn("a shortcut may still start it", done.stdout, where)
-            self.assertEqual((shortcut.read_text(), appimage.read_text()), (mine, "appimage"))
-            shortcut.unlink()
+        self.assertEqual((self.home / "bin/council-old").read_text(), "appimage")
+        self.assertIn("is still there", done.stdout)
+        mine = entry(appimage).replace("AppImage", "App*") + "X-Mine=1\n"
+        self.desktop.write_text(mine)
         self.assertInstalled(self.install())
-        self.assertFalse(appimage.exists())
+        self.assertEqual(self.desktop.read_text(), mine)
+        self.assertTrue(appimage.exists())
 
     def test_every_stock_entry_is_recognised_by_an_older_version(self):
         self.publish(APP)
@@ -266,22 +259,89 @@ class Installers(unittest.TestCase):
             self.assertInstalled(self.install("v0.1.69", box="dev.box"))
             self.assertEqual(self.desktop.read_text(), new, old)
 
-    def test_an_older_version_keeps_the_launcher_and_follows_the_box(self):
-        self.publish(APP)
-        launcher = Path(f"{self.app}-launcher.py")
+    def launcher_entry(self, box="claude"):
         # The same text as in src-tauri/src/shortcut/tests.rs.
-        text = entry(f"/usr/bin/python3 {launcher} --box claude --app {self.app}") + "Actions=direct;\n\n" \
-            f"[Desktop Action direct]\nName=Open without startup checks\nExec=distrobox enter claude -- {self.app}\n"
+        return entry(f"/usr/bin/python3 {self.app}-launcher.py --box {box} --app {self.app}") + "Actions=direct;\n\n" \
+            f"[Desktop Action direct]\nName=Open without startup checks\nExec=distrobox enter {box} -- {self.app}\n"
+
+    def test_an_older_version_goes_back_to_the_direct_entry(self):
+        """Whatever state the launcher is in: nothing looks after it any more."""
+        self.publish(APP)
         self.desktop.parent.mkdir(parents=True)
-        launcher.parent.mkdir(parents=True)
-        launcher.write_text("")
-        self.desktop.write_text(text)
-        for box in ("claude", "other"):
-            self.assertEqual(self.install("v0.1.69", box=box).returncode, 0)
-            self.assertEqual(self.desktop.read_text(), text.replace("claude ", f"{box} "))
-        launcher.unlink()
-        self.install("v0.1.69")
-        self.assertEqual(self.desktop.read_text(), entry(f"distrobox enter claude -- {self.app}"))
+        self.app.parent.mkdir(parents=True)
+        launcher = Path(f"{self.app}-launcher.py")
+        for content in ("", "#!/usr/bin/env python3\n", None):
+            launcher.unlink(missing_ok=True)
+            if content is not None:
+                launcher.write_text(content)
+            self.desktop.write_text(self.launcher_entry())
+            self.assertEqual(self.install("v0.1.69", box="other").returncode, 0)
+            self.assertEqual(self.desktop.read_text(), entry(f"distrobox enter other -- {self.app}"))
+
+    def test_a_failure_after_the_entry_was_written_brings_everything_back(self):
+        """A new version that writes its scripts and entry and then fails."""
+        (self.root / "new").write_text(self.launcher_entry("new"))
+        writes = f'''cd "${{0%/*}}"; echo new > council-launcher.py; echo new > council-startup-dialog.py
+cp "{self.root}/new" "{self.desktop}.tmp"; mv "{self.desktop}.tmp" "{self.desktop}"
+'''
+        bad = APP + f"# {KNOWS}\n{writes}exit 1\n"
+        pair = [self.app.with_name(n) for n in ("council-launcher.py", "council-startup-dialog.py")]
+        # Nothing there before: nothing after.
+        self.publish(bad)
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(list(self.app.parent.iterdir()) + list(self.desktop.parent.glob("*council*")), [])
+        # v0.1.69, then a version with the launcher.
+        self.publish(APP)
+        self.assertInstalled(self.install())
+        for step in range(2):
+            if step:
+                for p in pair:
+                    p.write_text("old")
+                    p.chmod(0o755)
+                self.desktop.write_text(self.launcher_entry())
+            for ending in ("exit 1", "kill -9 $$", "kill -TERM $PPID; sleep 1"):
+                self.publish(APP + f"# {KNOWS}\n{writes}{ending}\n")
+                files = [self.app, self.desktop, *(pair if step else [])]
+                before = [(p.read_text(), p.stat().st_mode, p.stat().st_nlink) for p in files]
+                done = self.install()
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("is back", done.stderr)
+                self.assertEqual([(p.read_text(), p.stat().st_mode, p.stat().st_nlink) for p in files], before)
+                self.assertEqual(sorted(p.name for p in self.app.parent.iterdir()), sorted(p.name for p in files if p != self.desktop))
+                self.assertEqual(list(self.desktop.parent.glob(".council*")), [])
+        # A link of the user's comes back as a link.
+        kept = self.root / "dotfile"
+        self.desktop.rename(kept)
+        self.desktop.symlink_to(kept)
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(self.desktop.readlink(), kept)
+
+    def test_the_other_name_of_the_home_folder_is_known(self):
+        """/home is a link to /var/home on Bazzite."""
+        self.publish(APP)
+        names = [self.root / "home/user", self.root / "var/home/user"]
+        self.home.rmdir()
+        names[1].mkdir(parents=True)
+        (self.root / "home").symlink_to("var/home")
+        for self.home in names:
+            self.desktop.parent.mkdir(parents=True, exist_ok=True)
+            for other in names:
+                app = other / ".local/share/council/app/council"
+                for old in (f"distrobox enter claude -- {app}", app, other / "Applications/Council.AppImage"):
+                    self.desktop.write_text(entry(old))
+                    self.assertInstalled(self.install(box="new"))
+                    self.assertEqual(self.desktop.read_text(), entry(f"distrobox enter new -- {self.app}"))
+
+    def test_another_folder_with_that_name_is_not_this_one(self):
+        self.publish(APP)
+        self.home.rmdir()
+        self.home = self.root / "home/user"
+        (self.root / "var/home/user").mkdir(parents=True)
+        self.desktop.parent.mkdir(parents=True)
+        other = entry(f"distrobox enter claude -- {self.root}/var/home/user/.local/share/council/app/council")
+        self.desktop.write_text(other)
+        self.assertInstalled(self.install())
+        self.assertEqual(self.desktop.read_text(), other)
 
     def test_a_hard_linked_or_locked_entry_stays(self):
         self.publish(APP)

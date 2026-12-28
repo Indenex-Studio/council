@@ -363,13 +363,46 @@ fn odd_paths_are_quoted_for_the_menu() {
 /// `/home` is a link to `/var/home` on Bazzite: the entry may hold either path, and keeps it.
 #[test]
 fn the_other_spelling_of_the_home_folder_is_known() {
+    const APP: &str = ".local/share/council/app/council";
+    let launcher = |app: &Path| render(app, &Starts::Launcher { bx: "claude".into() }).unwrap();
+    // `link` is a link to `real`, as on Bazzite; $HOME may be either.
+    for (link, real) in [("home", "var/home"), ("link", "real")] {
+        for by_link in [true, false] {
+            let mut h = home(&format!("{real}/user"));
+            let root = h.app().ancestors().nth(5 + real.split('/').count() + 1).unwrap().to_path_buf();
+            symlink(real, root.join(link)).unwrap();
+            let (a, b) = (root.join(link).join("user").join(APP), root.join(real).join("user").join(APP));
+            h.at.apps = spellings(if by_link { a.clone() } else { b.clone() }, b.clone());
+            assert_eq!(h.at.apps.len(), if by_link || link == "home" { 2 } else { 1 });
+            for app in h.at.apps.clone() {
+                h.set(&v0_1_69("claude", &app));
+                assert_eq!(h.refresh(), Done::Written);
+                assert_eq!(h.entry(), launcher(&app));
+                assert_eq!(h.refresh(), Done::Unchanged);
+                assert_eq!(install_at(&h.at, Some(FAKE), "other").unwrap(), Done::Written);
+            }
+        }
+    }
+    // Each one's other name, when the box only has one of them.
+    let at = |home: &str| Path::new(home).join(APP);
+    let (short, long) = (at("/home/nobody-here"), at("/var/home/nobody-here"));
+    assert_eq!(spellings(short.clone(), short.clone()), [short.clone(), long.clone()]);
+    assert_eq!(spellings(long.clone(), long.clone()), [long.clone(), short]);
+    assert_eq!(spellings(at("/root"), at("/root")), [at("/root")]);
     let mut h = home("user");
-    let other = PathBuf::from("/var/home/user/.local/share/council/app/council");
-    h.at.apps.insert(0, other);
-    let real = h.at.apps[1].clone();
-    h.set(&v0_1_69("claude", &real));
+    let here = h.app().to_path_buf();
+    h.at.apps.push(long.clone());
+    h.set(&v0_1_69("claude", &long));
     assert_eq!(h.refresh(), Done::Written);
-    assert_eq!(h.entry(), render(&real, &Starts::Launcher { bx: "claude".into() }).unwrap());
+    assert_eq!(h.entry(), launcher(&here));
+    // The same name for another folder isn't this Council.
+    let h = home("home/user");
+    let root = h.app().ancestors().nth(7).unwrap().to_path_buf();
+    let app = root.join("var/home/user").join(APP);
+    fs::create_dir_all(app.parent().unwrap()).unwrap();
+    fs::write(&app, "another").unwrap();
+    let real = h.app().canonicalize().unwrap();
+    assert!(!spellings(h.app().to_path_buf(), real).contains(&app));
 }
 
 /// Once the real scripts are built in they must be programs, not stand-ins or empty files.

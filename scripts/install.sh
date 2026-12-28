@@ -5,7 +5,7 @@
 #   scripts/install.sh v0.1.3     # a specific one
 # Only signed releases: the "edge" builds of main have no signature and are refused.
 # It installs ~/.local/share/council/app/council and an app-menu entry that starts it in this box.
-# If any step fails, the Council that was there stays.
+# If any step fails, the Council that was there stays, with its menu entry.
 # After this, Council updates itself; you don't need to run this again.
 set -euo pipefail
 umask 022
@@ -50,14 +50,30 @@ page() {  # page <Exec line> [<more lines>]: the menu entry as Council writes it
 # An ordinary file of yours that isn't locked and has no second name somewhere else.
 replaceable() { [ -O "$1" ] && [ -n "$(find "$1" -maxdepth 0 -type f -links 1 -perm -200 2>/dev/null)" ]; }
 
+# The spellings of the home folder that an entry may hold. On Bazzite /home is a link to /var/home, and $HOME is
+# either one. The other one counts when it is the same folder here, or isn't in this box at all.
+homes() {
+  local real other; real="$(cd "$HOME" && pwd -P)"
+  printf '%s\0' "$HOME" "$real"
+  for other in "$HOME" "$real"; do
+    case "$other" in
+      */var/home/*) other="${other/"/var/home/"//home/}" ;;
+      */home/*) other="${other/"/home/"//var/home/}" ;;
+      *) continue ;;
+    esac
+    if [ "$other" -ef "$HOME" ]; then printf '%s\0' "$other"
+    elif [ ! -e "$other" ] && [ ! -L "$other" ]; then case "$other" in /home/*|/var/home/*) printf '%s\0' "$other" ;; esac; fi
+  done
+}
 # Whether the menu entry is, to the letter, one that Council wrote for this home folder, in any version and
 # for any box.
 stock() {
-  local entry="$1" bx home app exec
+  local entry="$1" bx home app exec homes
+  mapfile -d '' homes < <(homes)
   replaceable "$entry" || return 1
   bx="$(sed -n -e 's/^Exec=distrobox enter \([A-Za-z0-9][A-Za-z0-9_.-]*\) -- .*/\1/p' \
     -e 's/^Exec=.* --box \([A-Za-z0-9][A-Za-z0-9_.-]*\) --app .*/\1/p' "$entry" | head -n 1)"
-  for home in "$HOME" "$(cd "$HOME" && pwd -P)"; do  # /home is a link to /var/home on Bazzite
+  for home in "${homes[@]}"; do
     app="$home/.local/share/council/app/council"
     # An AppImage (v0.1.0 to v0.1.2), and the app without a distrobox (setup-device.sh). Up to v0.1.69 paths had no quotes.
     for exec in "$home/Applications/Council.AppImage" "$app" "$(exec_arg "$app")"; do
@@ -83,13 +99,36 @@ app="$dir/council"
 entry="$apps/council.desktop"
 appimage="$HOME/Applications/Council.AppImage"
 
+# What an installation changes together: the app, its launcher pair and the menu entry.
+parts=("$app" "$dir/council-launcher.py" "$dir/council-startup-dialog.py" "$entry")
+
+there() { [ -e "$1" ] || [ -L "$1" ]; }
+same() {  # same <file> <its copy>
+  if [ -d "$1" ] && [ -d "$2" ]; then return 0  # nothing here replaces a folder
+  elif [ -L "$1" ] || [ -L "$2" ]; then [ -L "$1" ] && [ -L "$2" ] && [ "$(readlink "$1")" = "$(readlink "$2")" ]
+  else [ "$(stat -c %a "$1" 2>/dev/null)" = "$(stat -c %a "$2" 2>/dev/null)" ] && cmp -s "$1" "$2"; fi
+}
+# Put every part back that isn't as it was. A part that was missing goes again.
+restore() {
+  local n part copy next ok=0
+  for n in "${!parts[@]}"; do
+    part="${parts[n]}" copy="$tmp/previous/$n"
+    if ! there "$copy"; then rm -f "$part" || ok=1; continue; fi
+    ! same "$part" "$copy" || continue
+    # In one step here too, from a copy in the same folder.
+    next="$(mktemp "$(dirname "$part")/.council.XXXXXX")" && cp -aT --remove-destination "$copy" "$next" && mv -fT "$next" "$part" ||
+      { rm -f "$next"; ok=1; }
+  done
+  return $ok
+}
 tmp="" new_entry="" state=before
 finish() {
   local code=$?
+  trap '' INT TERM HUP
   if [ $state = replaced ]; then
-    if [ ! -e "$tmp/previous" ] && [ ! -L "$tmp/previous" ]; then rm -f "$app"; echo "The installation failed, so Council wasn't installed." >&2
-    elif mv -fT "$tmp/previous" "$app"; then echo "The installation failed. The Council that was there is back." >&2
-    else echo "The installation failed. The Council that was there is $tmp/previous" >&2; exit "$code"; fi
+    if ! restore; then echo "The installation failed, and so did putting everything back. What was there is in $tmp/previous" >&2; exit "$code"
+    elif there "$app"; then echo "The installation failed. The Council that was there is back." >&2
+    else echo "The installation failed, so Council wasn't installed." >&2; fi
   fi
   rm -rf "$tmp" "$new_entry"
   exit "$code"
@@ -103,7 +142,10 @@ new_entry="$(mktemp "$apps/.council.XXXXXX")"
 gh release download ${tag:+"$tag"} --repo "$repo" --pattern 'council-linux-x86_64' --pattern 'council-linux-x86_64.sig' --pattern 'council.png' --dir "$tmp"
 verify "$tmp/council-linux-x86_64" "$tmp/council-linux-x86_64.sig"
 chmod 755 "$tmp/council-linux-x86_64"
-if [ -e "$app" ] || [ -L "$app" ]; then ln -T "$app" "$tmp/previous" 2>/dev/null || cp -aT "$app" "$tmp/previous"; fi
+mkdir "$tmp/previous"
+for n in "${!parts[@]}"; do
+  ! there "${parts[n]}" || cp -aT "${parts[n]}" "$tmp/previous/$n"
+done
 state=replaced
 mv -fT "$tmp/council-linux-x86_64" "$app"
 
@@ -112,9 +154,9 @@ mv -fT "$tmp/council-linux-x86_64" "$app"
 if grep -qaF council-shortcut-v1 "$app"; then
   "$app" shortcut --box "$box"
 elif { [ ! -e "$entry" ] && [ ! -L "$entry" ]; } || stock "$entry"; then
-  # The launcher starts older versions too, so an entry that uses it goes on using it.
-  if [ -f "$app-launcher.py" ] && grep -qs '^Actions=direct;$' "$entry"; then launched "$app" "$box"
-  else page "distrobox enter $box -- $(exec_arg "$app")"; fi > "$new_entry"
+  # Also in place of an entry that uses the launcher: such a version doesn't look after the launcher's files. A
+  # later version moves the entry back when it opens.
+  page "distrobox enter $box -- $(exec_arg "$app")" > "$new_entry"
   chmod 644 "$new_entry"
   mv -fT "$new_entry" "$entry"
 else
@@ -124,14 +166,8 @@ state=done
 
 if [ -f "$tmp/council.png" ]; then chmod 644 "$tmp/council.png"; mv -fT "$tmp/council.png" "$icons/council.png" || true; fi
 
-# The first releases were AppImages. Remove that copy, unless an entry that was kept still starts it.
-if [ -e "$appimage" ]; then
-  shopt -s nullglob
-  code=0
-  grep -qsF Council.AppImage /dev/null "$apps"/*.desktop "$HOME/Desktop"/*.desktop "${XDG_CONFIG_HOME:-$HOME/.config}/autostart"/*.desktop || code=$?
-  # 1 means that every entry could be read and none names it.
-  if [ $code = 1 ]; then rm -f "$appimage" || true
-  else echo "Kept $appimage: a shortcut may still start it."; fi
-fi
+# The first releases were AppImages. Yours or a script's shortcut may still start that copy, in ways that can't be
+# seen from here, so it stays.
+[ ! -e "$appimage" ] || echo "The old $appimage is still there. Delete it if nothing of yours starts it."
 command -v update-desktop-database >/dev/null && update-desktop-database "$apps" 2>/dev/null || true
 echo "Installed $app (runs in distrobox \"$box\"). Open Council from your app menu."
