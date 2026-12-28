@@ -29,9 +29,10 @@
     display: flex;
     flex-direction: column;
     max-height: 38%;
-    min-height: 0;
-    flex: none;
+    min-height: 34px;
+    flex: 0 1 auto;
   }
+  section:has(.cards:not([hidden])) { min-height: min(94px, 25cqh); }
   .toggle {
     display: flex;
     align-items: center;
@@ -78,11 +79,17 @@
     .cards :global(.opts button) { flex: 1 1 auto; }
     .visual :global(.decision.open) {
       display: grid;
-      grid-template-columns: 1fr 40%;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+      gap: 7px;
       align-items: center;
     }
     .visual :global(.decision > .imgs) { grid-column: 2; grid-row: 1 / 3; }
     .visual :global(.thumb) { height: auto; aspect-ratio: 5/3; }
-    .visual :global(.decision > :is(.opts, .row, .small:not(:first-child))) { grid-column: 1 / -1; }
+    .visual :global(.decision > .small:not(:first-child)) { grid-column: 1 / -1; }
+    .visual :global(.decision > .row) { display: contents; }
+    .visual :global(.decision > .row input) { grid-column: 1 / -1; grid-row: 4; }
+    .visual :global(.decision > .opts), .visual :global(.decision > .row button) { grid-row: 5; }
+    .visual :global(.decision button:not(.thumb)) { padding-inline: 6px; font-size: .94em; }
+    .visual :global(.decision > .q) { font-size: 1em; }
   }
 </style>

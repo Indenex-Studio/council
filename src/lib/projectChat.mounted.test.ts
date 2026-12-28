@@ -52,6 +52,7 @@ beforeEach(() => {
 afterEach(async () => {
   await unmount(chat);
   target.remove();
+  target.removeAttribute("style");
   forgetHistory(null);
   app.view = { kind: "ask" };
   app.accounts = [];
@@ -159,4 +160,76 @@ it("keeps the visible question anchored when older history is prepended", async 
   expect(scroll.textContent).toContain(earlier.text);
   expect(scroll.scrollTop).toBe(120);
   expect(row.getBoundingClientRect().top).toBe(0);
+});
+
+it("folds long decisions without clearing feedback or permitting a revisionless approval", async () => {
+  const view = snapshot();
+  view.decisions.push({
+    id: "missing", project_id: project.id, thread_id: "coord", asked_by: "Layout",
+    question: "Proof for page eight ".repeat(200), options: [], recommended: null, answer: null,
+    ts: 42, images: [], signoff_for: "layout", signoff_sha: null, concept_only: false,
+  });
+  view.decisions.push({ ...view.decisions[0], id: "concept", concept_only: true });
+  view.decisions.push({ ...view.decisions[0], id: "other", project_id: "another", signoff_sha: "unrelated" });
+  vi.spyOn(api, "projectChat").mockResolvedValue(view);
+  const answer = vi.spyOn(api, "decisionAnswer").mockResolvedValue(undefined);
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  const decisions = target.querySelectorAll(".decision");
+  expect(decisions).toHaveLength(2);
+  const approve = decisions[0].querySelector<HTMLButtonElement>("button.primary")!;
+  expect(approve.disabled).toBe(true);
+  approve.click();
+  const feedback = decisions[0].querySelector("input")!;
+  feedback.value = "Check the credits too";
+  feedback.dispatchEvent(new Event("input", { bubbles: true }));
+  const fold = target.querySelector<HTMLButtonElement>('[aria-label="Pending decisions"] > button')!;
+  fold.click();
+  await tick();
+  expect(fold.getAttribute("aria-expanded")).toBe("false");
+  fold.click();
+  await tick();
+  expect(decisions[0].querySelector("input")!.value).toBe("Check the credits too");
+  expect(answer).not.toHaveBeenCalled();
+  expect(button("Approve concept")?.disabled).toBe(false);
+  expect(decisions[1].textContent).toContain("Publication requires separate approval");
+  button("Request changes")!.click();
+  await settle();
+  expect(answer).toHaveBeenCalledExactlyOnceWith("missing", "Check the credits too");
+});
+
+it("limits an in-flight permission to the first explicit answer", async () => {
+  vi.spyOn(api, "projectChat").mockResolvedValue(snapshot());
+  let finish!: () => void;
+  const answer = vi.spyOn(api, "threadAnswer").mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  const approve = button("Approve")!;
+  approve.click();
+  button("Deny")!.click();
+  await tick();
+  expect(approve.disabled).toBe(true);
+  expect(answer).toHaveBeenCalledExactlyOnceWith("coord", "request", true);
+  finish();
+  await settle();
+});
+
+it("reserves the keyboard inset only when the visual viewport shrinks without layout resize", async () => {
+  const viewport = Object.assign(new EventTarget(), { height: window.innerHeight, offsetTop: 0, scale: 1 });
+  vi.stubGlobal("visualViewport", viewport);
+  vi.spyOn(api, "projectChat").mockResolvedValue(snapshot());
+  chat = mount(ProjectChat, { target, props: { project } });
+  await settle();
+  const root = target.querySelector<HTMLElement>(".chat")!;
+  field().focus();
+  viewport.height -= 260;
+  viewport.dispatchEvent(new Event("resize"));
+  expect(root.style.marginBottom).toBe("260px");
+  viewport.offsetTop = 40;
+  viewport.dispatchEvent(new Event("scroll"));
+  expect(root.style.marginBottom).toBe("220px");
+  viewport.scale = 1.5;
+  viewport.dispatchEvent(new Event("resize"));
+  expect(root.style.marginBottom).toBe("0px");
+  expect(document.activeElement).toBe(field());
 });

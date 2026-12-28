@@ -107,6 +107,7 @@
   }
 
   function onWinKey(e: KeyboardEvent) {
+    if (e.target instanceof Element && e.target.closest("dialog")) return;
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "f") {
       e.preventDefault();
       openIndex();
@@ -115,7 +116,7 @@
         menuOpen = picking = false;
         moreButton.focus();
       } else if (showIndex) closeIndex();
-      else if (showSeats && !(e.target instanceof Element && e.target.closest("dialog, select"))) {
+      else if (showSeats && !(e.target instanceof Element && e.target.closest("select"))) {
         showSeats = false;
         seatsButton.focus();
       }
@@ -273,7 +274,7 @@
   const scope = $derived(JSON.stringify([project.coordinator_account_id, project.reviewer_account_id, project.both_reply]));
 </script>
 
-<svelte:window onkeydown={onWinKey} onpointerdown={dismissMenu} onfocusin={dismissMenu} />
+<svelte:window onkeydown={onWinKey} onfocusin={dismissMenu} />
 
 {#snippet replyHeader(thread_id: string, item?: Item)}
   {@const seat = seatOf({ thread_id })}
@@ -319,6 +320,7 @@
         <ChatIcon name="more" size={20} />
       </button>
       {#if menuOpen}
+        <button class="ghost scrim" tabindex="-1" aria-label="Close menu" onclick={() => { menuOpen = false; moreButton.focus(); }}></button>
         <div class="menu card">
           <strong>{project.name}</strong>
           <button class="ghost narrow-new" onclick={() => (app.view = { kind: "project", id: project.id, section: "new_thread" })}>New thread</button>
@@ -340,21 +342,21 @@
       <b>Coordinator</b>
       <select disabled={!timeline.canAct || changingSeat} value={project.coordinator_account_id ?? ""} onchange={(e) => saveSeat({ coordinator_account_id: e.currentTarget.value || null })} aria-label="Coordinator account">
         <option value="">pick an account…</option>
-        {#each app.accounts as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
+        {#each app.accounts as a (a.id)}<option value={a.id}>{a.name}{#if a.name.toLowerCase() !== a.kind} ({a.kind === "claude" ? "Claude" : "Codex"}){/if}</option>{/each}
       </select>
       {#if coordinator}<span class="status row"><span class="dot {statusInfo[coordinator.status]?.dot}"></span>{statusInfo[coordinator.status]?.label ?? coordinator.status}</span>{/if}
-      {#if coordinator}<button class="ghost" disabled={!timeline.canAct || !busy(coordinator.status)} onclick={() => timeline.mutate(() => api.seatInterrupt(project.id, "coordinator", coordinator!))}>Interrupt</button>{/if}
-      {#if coordinator}<button class="ghost" disabled={!timeline.canAct || !c?.coordinator_running} onclick={() => timeline.mutate(() => api.seatStop(project.id, "coordinator", coordinator!))}>Stop</button>{/if}
+      {#if coordinator}<button class="interrupt" disabled={!timeline.canAct || !busy(coordinator.status)} onclick={() => timeline.mutate(() => api.seatInterrupt(project.id, "coordinator", coordinator!))}>Interrupt</button>{/if}
+      {#if coordinator}<button disabled={!timeline.canAct || !c?.coordinator_running} onclick={() => timeline.mutate(() => api.seatStop(project.id, "coordinator", coordinator!))}>Stop</button>{/if}
     </span>
     <span class="seat row">
       <b>Second seat</b>
       <select disabled={!timeline.canAct || changingSeat} value={project.reviewer_account_id ?? ""} onchange={(e) => saveSeat({ reviewer_account_id: e.currentTarget.value || null })} aria-label="Second seat account">
         <option value="">none</option>
-        {#each app.accounts.filter((a) => a.id !== project.coordinator_account_id) as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
+        {#each app.accounts.filter((a) => a.id !== project.coordinator_account_id) as a (a.id)}<option value={a.id}>{a.name}{#if a.name.toLowerCase() !== a.kind} ({a.kind === "claude" ? "Claude" : "Codex"}){/if}</option>{/each}
       </select>
       {#if project.reviewer_account_id}
-        <label class="row"><input disabled={!timeline.canAct} type="checkbox" checked={project.both_reply} onchange={(e) => saveSeat({ both_reply: e.currentTarget.checked })} /> both reply</label>
-        {#if reviewer}<button class="ghost" disabled={!timeline.canAct || !c?.reviewer_running} onclick={() => timeline.mutate(() => api.seatStop(project.id, "reviewer", reviewer!))}>Stop</button>{/if}
+        {#if reviewer}<span class="status row"><span class="dot {statusInfo[reviewer.status]?.dot}"></span>{statusInfo[reviewer.status]?.label ?? reviewer.status}</span>{/if}
+        {#if reviewer}<button disabled={!timeline.canAct || !c?.reviewer_running} onclick={() => timeline.mutate(() => api.seatStop(project.id, "reviewer", reviewer!))}>Stop</button>{/if}
       {/if}
     </span>
     <div class="seat-options row">
@@ -396,7 +398,7 @@
     </div>
   {/if}
 
-  <div class="scroll" bind:this={scroller}>
+  <div class="scroll" role="region" aria-label="Conversation" bind:this={scroller}>
     {#if timeline.canAct && !setupDone && project.coordinator_account_id && (c?.items.length ?? 0) > 0}
       <div class="setup-tip row small">
         <span class="grow">New project? The coordinator can check your accounts, GitHub, tools and project switches and walk you through them (you approve every change).</span>
@@ -404,11 +406,17 @@
         <button class="ghost" onclick={dismissSetup} aria-label="Dismiss" title="Don't show again">×</button>
       </div>
     {/if}
-    {#if timeline.error}<div class="error-box small">{timeline.error} <button disabled={timeline.loading} onclick={() => timeline.refresh()}>Retry</button></div>{/if}
+    {#if timeline.error}
+      <div class="error-box load-error" role="alert">
+        <div>{timeline.error}</div>
+        <button disabled={timeline.loading} onclick={() => timeline.refresh()}>Retry</button>
+      </div>
+    {/if}
     {#if c?.has_older}
       <button class="ghost small" disabled={timeline.loading} onclick={() => timeline.older()}>Load older messages</button>
     {/if}
-    {#if !c}<div class="muted">Loading…</div>
+    {#if !c}
+      {#if !timeline.error}<div class="muted">Loading…</div>{/if}
     {:else if c.items.length === 0}
       <div class="empty muted">
         {#if !project.coordinator_account_id}Pick the coordinator's account in Seats, then tell it what you want done.{:else}Tell the coordinator what you want done. It will split the work into threads and start workers.
@@ -500,7 +508,7 @@
       <MicButton onText={onDictation} disabled={!project.coordinator_account_id} />
       {#if project.reviewer_account_id}<span class="mention muted" title="Mention @reviewer to ask the second seat">@reviewer</span>{/if}
       <span class="grow small muted hint">Enter to send · Shift+Enter for a new line</span>
-      <button class="primary" onclick={send} disabled={!timeline.canAct || (!draft.text.trim() && !draft.pending.length) || draft.sending || draft.blocked || !project.coordinator_account_id}>Send <ChatIcon name="send" /></button>
+      <button class="primary" aria-label="Send" onclick={send} disabled={!timeline.canAct || (!draft.text.trim() && !draft.pending.length) || draft.sending || draft.blocked || !project.coordinator_account_id}><span>Send</span> <ChatIcon name="send" /></button>
     </div>
   </div>
 </div>
@@ -521,7 +529,7 @@
     overflow-wrap: anywhere;
     overflow: auto;
   }
-  .chat :is(button, select, input) { min-width: 0; border-radius: 9px; }
+  .chat :where(button, select, input) { min-width: 0; border-radius: 9px; }
   .chat button { display: inline-flex; justify-content: center; align-items: center; gap: 6px; min-height: 36px; }
   .chat button :global(svg) { flex: none; }
   .chat :global(:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -542,11 +550,12 @@
   header button[aria-expanded="true"] { color: var(--accent); background: var(--selected); }
   .new { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 26%, var(--border)); }
   .menu-wrap { position: relative; }
+  .chat .scrim { position: fixed; inset: 0; padding: 0; background: transparent; border: 0; z-index: 3; }
   .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 4; display: grid; gap: 3px; padding: 6px; width: min(265px, 85cqw); max-height: 75cqh; overflow: auto; box-shadow: 0 6px 18px #0002; }
   .menu strong { padding: 6px 10px; }
   .menu button { justify-content: start; white-space: normal; text-align: left; }
   .menu .narrow-new { display: none; }
-  .seats, .search, .picker, .failure { flex: none; width: var(--measure); margin-top: 10px; overflow: auto; max-height: 38%; }
+  .seats, .search, .picker, .failure { flex: 0 1 auto; min-height: min(60px, 15cqh); width: var(--measure); margin-top: 10px; overflow: auto; max-height: 38%; }
   .seat, .seat-options { gap: 10px; flex-wrap: wrap; font-size: .95em; }
   .seat + .seat { margin-top: 8px; }
   .seat b { width: 8em; }
@@ -555,6 +564,9 @@
   .seat-options:not(:empty) { border-top: 1px solid var(--border); padding-top: 8px; margin-top: 10px; justify-content: space-between; }
   .seat-options input { accent-color: var(--accent); }
   .seat button:disabled { visibility: hidden; }
+  .seat .interrupt { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 42%, var(--border)); }
+  .load-error { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 16px; }
+  .load-error > div { flex: 1 1 14em; }
   .search :global(.cindex) { max-height: 37cqh; }
   .search :global(.line) { flex: none; }
   .search :global(.who), .search :global(.cat) { max-width: 32%; overflow: hidden; text-overflow: ellipsis; }
@@ -566,14 +578,14 @@
   .scroll {
     flex: 1 1 0;
     width: 100%;
-    min-height: 54px;
+    min-height: min(56px, 12cqh);
     display: flex;
     flex-direction: column;
     gap: 18px;
     overflow: auto;
     padding: 18px max(10px, (100% - var(--measure)) / 2) 8px;
     scroll-padding-block: 12px 52px;
-    scrollbar-gutter: stable both-edges;
+    scrollbar-gutter: auto;
   }
   .day { display: flex; gap: 16px; align-items: center; }
   .day::before, .day::after { content: ""; height: 1px; background: var(--border); flex: 1; }
@@ -596,12 +608,13 @@
   .live .actions { visibility: hidden; }
   .scroll :global(.md), textarea {
     font-size: var(--text-size, 16px);
-    line-height: var(--line-height, 1.75);
+    line-height: var(--text-leading, 1.75);
     font-weight: var(--text-weight, 550);
     letter-spacing: var(--letter-spacing, .02em);
     word-spacing: var(--word-spacing, .1em);
   }
   .scroll :global(.md) { max-width: none; }
+  .scroll :global(.md p) { text-wrap: pretty; }
   .scroll :global(.md table) { display: block; overflow: auto; }
   .scroll :global(.md a) { text-underline-offset: 3px; }
   .chat :global(code), .chat :global(pre), .chat :global(.mono) {
@@ -624,16 +637,16 @@
   .picks { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
   .pick { border: 1px solid var(--accent); padding: 5px 12px; text-align: left; }
   /* A horizontal strip leaves the last actions unobstructed, even on a phone. */
-  .scroll :global(.slot:has(.jump)) { height: 38px; }
+  .scroll :global(.slot) { height: 38px; }
   .scroll :global(.slot .jump) { flex-direction: row; }
-  .failure { max-height: 15%; }
+  .failure { min-height: 30px; max-height: 15%; }
   .composer {
     width: var(--measure);
     flex: none;
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding: 12px 14px;
+    padding: 10px 14px;
     margin: 12px 0 6px;
     border-radius: 16px;
     border-color: color-mix(in srgb, var(--text) 18%, var(--border));
@@ -650,6 +663,9 @@
   }
   .composer :global(.pending) { max-height: min(88px, 17cqh); overflow: auto; padding: 7px; }
   .composer :global(.mic-wrap .err) { right: auto; left: -44px; max-width: min(18rem, 78cqw); }
+  .composer textarea:focus-visible { outline: none; }
+  .controls :global(.attach) { font-size: 18px; font-variant-emoji: text; }
+  .controls :global(.mic svg) { width: 20px; height: 20px; }
   .controls { gap: 8px; flex-wrap: wrap; }
   .controls button { margin-left: auto; font-weight: 620; min-height: 40px; padding-inline: 15px; }
   .hint { text-align: right; margin-right: 8px; }
@@ -658,7 +674,7 @@
     .head { flex-direction: column; align-items: flex-start; gap: 0; }
     .sub { padding-left: 0; border: 0; }
     h1 { font-size: 18px; max-width: 100%; }
-    .hint, .new, .index span, .chevron { display: none; }
+    .hint, .chat .new, .index span, .chevron { display: none; }
     .menu .narrow-new { display: flex; }
     header { gap: 2px; min-height: 60px; padding-block: 6px; }
     header button { min-width: 44px; padding-inline: 6px; }
@@ -671,14 +687,20 @@
     .scroll { gap: 12px; padding-top: 12px; }
     .user { max-width: 94%; padding: 6px 12px 10px; }
     .who { gap: 5px; margin-bottom: 4px; }
-    .who .account { max-width: 24%; }
+    .who .actions { gap: 0; }
+    .assistant .who b { font-size: .95em; }
+    .assistant .who time { font-size: 12px; }
+    .assistant .who .account { flex: 1; min-width: 0; max-width: none; }
+    .composer textarea { height: 2.15em; resize: vertical; }
     .who :global(.copy), .actions button { padding-inline: 5px; min-height: 36px; }
+    .appr { padding: 12px; gap: 8px; }
+    .appr pre { font-size: 13px; }
     .appr button { flex: 1; }
     .composer { margin: 8px 0 0; padding: 8px 10px; gap: 4px; }
     .controls { gap: 4px; }
     .controls :global(button) { min-width: 44px; }
   }
-  @container project-chat (max-width: 390px) {
+  @container project-chat (max-width: 365px) {
     .seats-toggle span, .mention { display: none; }
   }
   @container project-chat (max-height: 620px) {
@@ -686,6 +708,22 @@
     .sub { display: none; }
     .composer { padding-block: 5px; gap: 2px; margin: 5px 0 0; }
     .composer textarea { height: 2.1em; }
+    .composer :global(.pending) { max-height: 12cqh; }
     .scroll { padding-block: 6px; gap: 8px; }
+  }
+  /* With a banner and both rails present the centre can be smaller than a phone. */
+  @container project-chat (max-width: 240px) {
+    .controls { gap: 0; justify-content: space-between; }
+    .controls :global(button), .controls .primary { min-width: 36px; padding-inline: 4px; }
+    .controls .primary span { display: none; }
+    .appr .row { flex-wrap: wrap; }
+  }
+  @container project-chat (max-height: 340px) {
+    header { min-height: 40px; }
+    .chat button, .controls :global(button) { min-height: 36px; }
+    .composer { padding-block: 2px; }
+  }
+  @container project-chat (max-height: 480px) {
+    .scroll :global(.slot) { position: relative; bottom: auto; }
   }
 </style>
