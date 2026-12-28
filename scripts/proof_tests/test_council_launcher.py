@@ -43,7 +43,7 @@ sys.exit(m.main(sys.argv[4:]))
 """
 # Generous where a slow computer could decide the result. Tests that wait for a limit set it shorter.
 FAST = dict(ready=20, launch=8, stable=0.3, open=8, late=0.6, stall=10, query=4, start=4, poll=0.05,
-            poll_max=0.2, settle=0.2, term=0.5, kill=0.5, write=0.5)
+            poll_max=0.2, settle=0.2, term=0.5, kill=0.5, write=0.5, watch=0.1, linger=1)
 
 # The box's main process: resting in Distrobox's loop, or under the name of an init system of its own.
 BOX = """
@@ -129,7 +129,26 @@ if p["enter"] in ("lost", "stuck"):  # the start goes on in the box without its 
     time.sleep(60)
 if p["enter"] == "refuse": sys.exit(126)
 if p["enter"] == "slow": time.sleep(1)
-sys.exit(subprocess.Popen([app, root + "/app.py"], executable=sys.executable, start_new_session=True).wait())
+if p["enter"].startswith("wrapped"):
+    # Something else starts Council later. It names Council nowhere, and may drop the environment and its parent.
+    if os.fork() == 0:
+        os.setsid()
+        if os.fork(): os._exit(0)
+        keep = {{}} if "bare" in p["enter"] else os.environ
+        os.execve(sys.executable, [sys.executable, root + "/wrapper.py"],
+                  {{**keep, "XDG_RUNTIME_DIR": os.environ["XDG_RUNTIME_DIR"]}})
+    os.wait()
+    if "hang" in p["enter"]: time.sleep(60)
+    sys.exit(0 if "fine" in p["enter"] else 125)
+code = subprocess.Popen([app, root + "/app.py"], executable=sys.executable, start_new_session=True).wait()
+if p["enter"] == "outlives": hang()
+sys.exit(code)
+"""
+
+WRAPPER = """
+import os, subprocess, sys, time
+while not os.path.exists({root!r} + "/go"): time.sleep(0.02)
+subprocess.run([{app!r}, {root!r} + "/app.py"], executable=sys.executable)
 """
 
 # In the box, on its way to becoming Council.
@@ -147,6 +166,9 @@ with open(root + "/apps", "a") as f: f.write(str(os.getpid()) + "\\n")
 if p["app"] == "crash": time.sleep(0.25); raise SystemExit(1)
 if p["app"] == "no_socket": time.sleep(60)
 while p["app"] == "late_socket" and not os.path.exists(root + "/go"): time.sleep(0.05)
+if p.get("leave"):
+    import subprocess
+    subprocess.Popen([os.readlink("/proc/self/exe"), root + "/rest.py", "61"], start_new_session=True)
 path = os.environ["XDG_RUNTIME_DIR"] + "/council/mcp.sock"
 os.makedirs(os.path.dirname(path), exist_ok=True)
 if os.path.exists(path): os.unlink(path)
@@ -180,7 +202,7 @@ class Fixture(unittest.TestCase):
             (self.root / d).mkdir()
         Path(self.app).write_text("the real one is a program\n")
         fields = dict(python=sys.executable, root=str(self.root), app=self.app, secret=SECRET)
-        for name, text in (("app.py", APP), ("inside.py", INSIDE)):
+        for name, text in (("app.py", APP), ("inside.py", INSIDE), ("wrapper.py", WRAPPER)):
             (self.root / name).write_text(text.format(**fields))
         (self.root / "driver.py").write_text(DRIVER)
         (self.root / "box.py").write_text(BOX)
@@ -300,7 +322,7 @@ class Fixture(unittest.TestCase):
 
     def left_over(self):
         """Stand-ins for Podman and Distrobox that still run, and anything on its way to Council."""
-        names = [str(self.root / n) for n in ("bin/podman", "bin/distrobox", "inside.py")]
+        names = [str(self.root / n) for n in ("bin/podman", "bin/distrobox", "inside.py", "wrapper.py")]
         return [pid for pid in launcher.processes() if set(names) & set(launcher.arguments(pid))]
 
     def never_touched_the_box(self):
@@ -568,6 +590,96 @@ class HandingOver(Fixture):
         self.assertEqual(child.wait(30), 0)
         self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
 
+    def test_a_wrapper_that_opens_council_later_is_still_the_same_launch(self):
+        # Found by the mark, by descent when the environment is gone, and with the helper there or not.
+        for enter in ("wrapped bare hang", "wrapped bare", "wrapped fine"):
+            with self.subTest(enter):
+                for name in ("calls", "apps", "go", "quit"):
+                    (self.root / name).unlink(missing_ok=True)
+                self.plan(enter=enter)
+                first = self.launch(launch=1.5)
+                self.assertEqual(first.wait(30), 1)
+                self.assertEqual(self.entries()[-2]["reason"], "handoff_uncertain")
+                self.assertEqual(len(self.left_over()), 1)
+                # A second click while it is under way, and a third that sees it come up.
+                self.assertEqual(self.launch(launch=1).wait(30), 1)
+                self.assertEqual(self.entries()[-2]["reason"], "handoff_uncertain")
+                third = self.launch()
+                time.sleep(0.5)
+                (self.root / "go").touch()
+                self.assertEqual(third.wait(30), 0)
+                self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
+                (self.root / "quit").touch()
+                self.wait_for(lambda: not self.left_over())
+
+    def test_a_wrapper_that_is_slow_but_in_time_opens_council_once(self):
+        self.plan(enter="wrapped bare")
+        clicks = [self.launch()]
+        self.wait_for(lambda: self.calls("distrobox"))
+        clicks.append(self.launch())
+        time.sleep(1)
+        (self.root / "go").touch()
+        self.wait_for(self.reached("opened"))
+        self.assertEqual((len(self.apps()), len(self.calls("distrobox"))), (1, 1))
+        self.assertEqual(clicks[1].wait(30), 0)
+
+    def test_a_helper_that_outlives_council_is_ended(self):
+        self.plan(enter="outlives")
+        child = self.opens()
+        (self.root / "quit").touch()
+        self.assertEqual(child.wait(30), 0)
+        self.assertEqual(self.left_over(), [])
+
+    def test_a_helper_that_outlives_council_and_its_launcher_is_ended_by_the_next(self):
+        self.plan(enter="outlives")
+        child = self.opens()
+        child.kill()
+        child.wait()
+        (self.root / "quit").touch()
+        self.wait_for(lambda: not launcher.app_processes(self.app))
+        self.assertEqual(len(self.left_over()), 1)
+        (self.root / "quit").unlink()
+        self.plan(enter="ok")
+        second = self.launch()
+        self.wait_for(lambda: len(self.apps()) == 2 and len(self.reached("opened")()) == 2)
+        self.assertEqual(len(self.left_over()), 1)
+        self.quit_app(second)
+
+    def test_a_council_that_restarts_itself_keeps_its_launcher(self):
+        self.plan(enter="outlives")
+        child = self.opens(linger=2)
+        self.kill(self.apps()[0])
+        time.sleep(0.5)
+        again = subprocess.Popen([self.app, str(self.root / "rest.py"), "60"], executable=sys.executable)
+        self.children.append(again)
+        time.sleep(3)
+        self.assertIsNone(child.poll())
+        self.assertIsNone(again.poll())
+        again.kill()
+        again.wait()
+        self.assertEqual(child.wait(30), 0)
+        self.assertEqual(self.left_over(), [])
+
+    def test_what_council_leaves_running_does_not_stop_a_new_launch(self):
+        # A worker's CLI outlives Council. It carries the mark, but Council was seen.
+        self.plan(leave=True)
+        self.quit_app(self.opens())
+        (self.root / "quit").unlink()
+        self.assertEqual(len(self.workers()), 1)
+        second = self.launch()
+        self.wait_for(lambda: len(self.reached("opened")()) == 2)
+        self.quit_app(second)
+        self.assertGreaterEqual(len(self.workers()), 1)
+
+    def workers(self):
+        return [pid for pid in launcher.processes() if launcher.arguments(pid)[1:] == [str(self.root / "rest.py"), "61"]]
+
+    def test_podmans_own_keepers_are_not_part_of_a_launch(self):
+        self.assertTrue(launcher.keeps_box(["/usr/bin/conmon", "-c", "abc", "--exit-command", "podman"]))
+        self.assertTrue(launcher.keeps_box(["catatonit", "-P"]))
+        self.assertFalse(launcher.keeps_box(["/usr/bin/conmon", "-c", "abc", "--exec-attach"]))
+        self.assertFalse(launcher.keeps_box([]))
+
     def test_a_new_click_never_adds_a_launch_to_one_that_may_still_open(self):
         self.plan(enter="stuck")
         self.assertEqual(self.launch(launch=1.5).wait(30), 1)
@@ -652,18 +764,39 @@ class HandingOver(Fixture):
     def test_a_note_about_another_process_is_ignored(self):
         folder = self.root / "state/council/startup"
         folder.mkdir(parents=True)
-        note = {"pid": self.box.pid, "mark": "0" * 32}
-        (folder / "launcher.lock").write_text(json.dumps(note))
+        # The right pid, but another start: the number was used again.
+        note = {"pid": self.box.pid, "mark": "0" * 32, "known": [[self.box.pid, 1]], "seen": False}
+        (folder / "launcher.lock").write_text(json.dumps(note) + "\n")
         self.quit_app(self.opens())
         self.assertIsNone(self.box.poll())
 
     def test_being_ended_during_the_start_leaves_nothing_behind(self):
-        self.plan(enter="hang")
-        child = self.launch(launch=20)
-        self.wait_for(lambda: self.calls("distrobox"))
-        child.terminate()
-        self.assertEqual(child.wait(30), 128 + signal.SIGTERM)
-        self.assertEqual(self.left_over(), [])
+        for enter, signals in (("hang", [signal.SIGTERM]), ("stubborn", [signal.SIGTERM]),
+                               ("hang", [signal.SIGHUP, signal.SIGTERM, signal.SIGTERM])):
+            with self.subTest(enter=enter, signals=signals):
+                (self.root / "calls").unlink(missing_ok=True)
+                self.plan(enter=enter)
+                child = self.launch(launch=20)
+                self.wait_for(lambda: self.calls("distrobox"))
+                time.sleep(0.2)
+                for sig in signals:
+                    child.send_signal(sig)
+                    time.sleep(0.1)
+                self.assertEqual(child.wait(30), 128 + signals[0])
+                self.assertEqual(self.left_over(), [])
+
+    def test_being_ended_during_a_question_to_podman_leaves_nothing_behind(self):
+        for change in (dict(inspect="hang"), dict(states=["exited"], start=["hang_with_child"])):
+            with self.subTest(change):
+                (self.root / "calls").unlink(missing_ok=True)
+                self.plan(**change)
+                child = self.launch(query=20, start=20)
+                self.wait_for(lambda: self.calls("podman", "start" if "start" in change else "container"))
+                time.sleep(0.2)
+                child.terminate()
+                self.assertEqual(child.wait(30), 128 + signal.SIGTERM)
+                self.assertEqual(self.left_over(), [])
+                self.plan(inspect="ok")
 
     def test_ending_the_launcher_later_does_not_end_council(self):
         child = self.opens()

@@ -101,13 +101,21 @@ After that, only the user's Retry or a new click tries again.
 
 ## A launch that doesn't come to an end
 
-Every launch puts a random mark in the environment, which `distrobox enter` passes into the box, and notes it in
-the lock file. So the launcher, its Retry and a later launcher can all tell what still belongs to it.
+Every launch puts a random mark in the environment, which `distrobox enter` passes into the box. While it launches,
+the launcher also adopts whatever loses its parent (Linux's "child subreaper"). So it finds everything that carries
+the mark or descends from the launch, whatever it is called and even without its environment. The lock file notes
+these processes by pid and start time, for Retry and for a later launcher.
 
-- While no Council process exists, everything of it on the host is ended, also what outlives its parent.
-- A process that is already in the box on its way to Council isn't ended, as it may become Council at any moment. The
-  reason is then `handoff_uncertain`, and neither Retry nor a new click launches again while it is there. They wait
-  for it, and use the Council it brings.
+- While no Council process exists, everything of it on the host is ended, also what outlives its parent. The same
+  happens when the launcher itself is ended during the start, as at logout.
+- A process that is already in the box, or that left the helper's process group, isn't ended, as it may become Council
+  at any moment. The reason is then `handoff_uncertain`, and neither Retry nor a new click launches again while it is
+  there. They wait for it, and use the Council it brings.
+- If the helper ends with code 0 and Council never showed, the launcher still waits for the full time limit.
+
+After Council opened, the launcher looks once a second whether it is still there. A helper that outlives it by 10
+seconds is ended. If the launcher was killed meanwhile, the next one does that. What Council itself leaves running, such
+as a worker's CLI, is never ended and doesn't stop a new launch.
 
 ## The log
 
@@ -128,10 +136,11 @@ paths. A thread of its own writes it, so a disk that doesn't answer delays neith
   with `container_init_timeout` every time, so check the installed one before switching the menu entry.
 - So would a Distrobox that waits for its log line even when the box **already runs** (`handoff_timeout`). Versions
   1.8.1.2 and 1.8.2.5 don't, according to T584's findings.
-- For a moment, between Podman's own helpers and the box, a launch carries no mark. In a box made with unshared
-  groups it can't be read at all. The launcher looks on for 3 seconds after ending a launch, and Council's own
-  database lock keeps two from running on the same data.
+- A launch that hands Council to a service outside its own process tree, and drops the environment too, can't be
+  followed. In a box made with unshared groups the mark can't be read, so there only descent counts, which a killed
+  launcher can't note any more. Council's own database lock still keeps two from running on the same data.
 - A launcher frozen in the system itself keeps the lock, so further clicks only say that Council is opening.
 - The failure window has no time limit. If it hangs without showing, only the log tells.
 
-Tests: `python3 -B -m unittest test_council_launcher` in `scripts/proof_tests`, part of the proof's script tests.
+Tests: `python3 -B -m unittest test_council_launcher` in `scripts/proof_tests`, part of the proof's script tests. They
+have to pass on Python 3.12 too: a signal during `Thread.join` behaves differently there.

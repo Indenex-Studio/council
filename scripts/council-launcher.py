@@ -11,6 +11,7 @@ Interface, reasons and limits: docs/startup-launcher.md.
 """
 
 import argparse
+import ctypes
 import datetime
 import fcntl
 import json
@@ -43,6 +44,7 @@ T = SimpleNamespace(
     poll=0.25, poll_max=3,
     settle=2,         # a Council that is just closing isn't "already open"
     term=3, kill=1,
+    watch=1, linger=10,  # how often to look whether Council is still there, and how long its helper may outlive it
     write=2,          # for the log and this program's own output, which must never hold anything up
 )
 MAX_STARTS = 3        # of the box, and only for the one storage failure known to pass
@@ -252,10 +254,11 @@ def processes():
 
 
 def status(pid):
-    """(state, parent, group, session) of a process that still runs, or None."""
+    """(parent, group, session, start) of a process that still runs, or None. The start is in ticks since boot:
+    with its pid, it names one process."""
     try:
         f = read(f"{PROC}/{pid}/stat").rpartition(b")")[2].split()
-        return None if f[0] in (b"Z", b"X") else (f[0].decode(), int(f[1]), int(f[2]), int(f[3]))
+        return None if f[0] in (b"Z", b"X") else (int(f[1]), int(f[2]), int(f[3]), int(f[19]))
     except (OSError, IndexError, ValueError):
         return None
 
@@ -268,13 +271,13 @@ def arguments(pid):
 
 
 def children(pid):
-    return [other for other in processes() if (status(other) or (0, 0))[1] == pid]
+    return [other for other in processes() if (status(other) or (0,))[0] == pid]
 
 
 def group(leader):
     """What still runs of a program that this launcher started as the leader of its own session. The leader
     itself can be long gone."""
-    return [pid for pid in processes() if (status(pid) or (0,) * 4)[2:] == (leader, leader)]
+    return [pid for pid in processes() if (status(pid) or (0,) * 4)[1:3] == (leader, leader)]
 
 
 def end(child, only=None):
@@ -298,6 +301,33 @@ def end(child, only=None):
         else:
             return True
     return not left()
+
+
+def adopt(on):
+    """While on, a process whose parent ends becomes this one's child and not the system's (Linux's "child
+    subreaper"). So nothing that a launch starts can leave this program's family tree unseen."""
+    try:
+        ctypes.CDLL(None).prctl(36, int(on), 0, 0, 0)
+    except (OSError, AttributeError):
+        pass  # Then the mark in the environment has to do.
+
+
+def reap(helper):
+    """Clear away adopted processes that have ended. `helper` keeps its exit code for its own wait."""
+    try:
+        while True:
+            ended = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if ended is None or ended.si_pid == helper.pid:
+                return
+            os.waitpid(ended.si_pid, 0)
+    except OSError:
+        pass
+
+
+def keeps_box(args):
+    """Podman's own keepers belong to the box or to all of Podman, not to a launch, and stay when it ends."""
+    name = os.path.basename(args[0]) if args else ""
+    return name == "catatonit" or name == "conmon" and not any(a.startswith("--exec") for a in args)
 
 
 def app_processes(app):
@@ -342,6 +372,29 @@ def storage_hiccup(error):
     return False
 
 
+class Launch:
+    """One `distrobox enter`, as noted in the lock file: the helper's pid, the mark that its environment
+    carries, every process found to belong to it, and whether Council was seen."""
+
+    def __init__(self, pid, mark, known=(), seen=False):
+        self.pid, self.mark, self.known, self.seen = pid, mark, dict(known), seen
+
+    @classmethod
+    def load(cls, text):
+        try:
+            note = json.loads(text.split(b"\n")[0])
+            known = [(int(pid), int(start)) for pid, start in note["known"]]
+            if note["pid"] > 1 and re.fullmatch(r"[0-9a-f]{32}", note["mark"]):
+                return cls(note["pid"], note["mark"], known, note["seen"] is True)
+        except (ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def text(self):
+        return json.dumps({"pid": self.pid, "mark": self.mark, "known": list(self.known.items()),
+                           "seen": self.seen}).encode() + b"\n"
+
+
 class Attempt:
     """One try, from the click or a Retry. `run` returns ("opened", helper), ("already_open", None) or
     ("already_opening", None), or raises Failed. `kept` lives on from one try to the next: the helper of a
@@ -349,10 +402,11 @@ class Attempt:
 
     def __init__(self, box, app, folder, log, kept=None):
         self.box, self.app, self.folder, self.log = box, app, folder, log
-        self.kept = kept or SimpleNamespace(helper=None, start=None)
+        self.kept = kept or SimpleNamespace(helper=None, start=None, own=set())
         self.user = pwd.getpwuid(os.getuid()).pw_name
         self.cancel = threading.Event()
         self.lock = None
+        self.adopting = False
 
     # -- Bounded building blocks
 
@@ -377,6 +431,7 @@ class Attempt:
             except OSError:
                 code = 127
             else:
+                self.kept.own.add(child.pid)
                 try:
                     while code is None and time.monotonic() - begin < timeout:
                         if self.cancel.is_set():
@@ -421,83 +476,96 @@ class Attempt:
         self.lock = fd
         return True
 
-    def remember(self, pid=None, mark=None):
+    def remember(self, launch=None):
         """Note the launch under way in the lock file, for this launcher's next try and for one that comes after
-        this one was killed. Without a pid: that launch is over."""
+        this one ended. Without a launch: nothing of the last one is left."""
         try:
-            os.ftruncate(self.lock, 0)
-            if pid is not None:
-                os.pwrite(self.lock, json.dumps({"pid": pid, "mark": mark}).encode(), 0)
+            # In this order, being killed in between leaves a first line that can be read.
+            text = launch.text() if launch else b"\n"
+            os.pwrite(self.lock, text, 0)
+            os.ftruncate(self.lock, len(text))
         except OSError:
             self.log("note", result="not_written")
 
-    def noted(self):
-        try:
-            note = json.loads(os.pread(self.lock, 4096, 0))
-            pid, mark = int(note["pid"]), str(note["mark"])
-            return (pid, mark) if pid > 1 and re.fullmatch(r"[0-9a-f]{32}", mark) else None
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
+    def under_way(self, launch):
+        """The processes of a launch that can still turn into Council: (in the helper's own group on the host,
+        and anywhere else). What belongs to it carries its mark, which `distrobox enter` passes into the box, or
+        descends from it, whatever it looks like and whatever became of its environment."""
+        council = set(app_processes(self.app))
+        table = {pid: state for pid in processes() if (state := status(pid))}
+        wanted = f"{MARK}={launch.mark}".encode()
 
-    def under_way(self, pid, mark):
-        """The processes of one launch that can still turn into Council: (on the host, and in the box). Each
-        carries the launch's mark in its environment, which `distrobox enter` passes into the box."""
-        host, box = [], []
-        wanted = f"{MARK}={mark}".encode()
-        council = app_processes(self.app)
-        for other in processes():
-            if other in council:
-                continue
+        def marked(pid):
             try:
-                if wanted not in read(f"{PROC}/{other}/environ").split(b"\0"):
-                    continue
+                return wanted in read(f"{PROC}/{pid}/environ").split(b"\0")
             except OSError:
+                return False
+
+        found, below = set(), {}
+        for pid, state in table.items():
+            below.setdefault(state[0], []).append(pid)
+        todo = [pid for pid, state in table.items() if launch.known.get(pid) == state[3] or marked(pid)
+                or self.adopting and state[0] == os.getpid() and pid not in self.kept.own]
+        while todo:
+            pid = todo.pop()
+            if pid in found or pid in council or keeps_box(arguments(pid)):
                 continue
-            state = status(other)
-            if state is None:
-                continue
-            if state[2] == pid:
-                host.append(other)
-            # Not what a Council of that launch started and left: its helpers and the CLIs.
-            elif any(a.strip("'\" ") == self.app for a in arguments(other)[1:]):
-                box.append(other)
-        return host, box
+            found.add(pid)
+            todo += below.get(pid, [])
+
+        if not council and not launch.seen:
+            now = {pid: table[pid][3] for pid in found}
+            if not now.items() <= launch.known.items():
+                launch.known.update(now)
+                self.remember(launch)
+        host = [pid for pid in found if table[pid][1] == launch.pid]
+        box = found.difference(host)
+        if launch.seen:
+            # Council was there, so most of the rest is what it started and left: its helpers and the CLIs.
+            box = [pid for pid in box if any(a.strip("'\" ") == self.app for a in arguments(pid)[1:])]
+        return host, list(box)
 
     def settle_earlier(self):
         """Deal with a launch that didn't come to an end. True if it opened Council after all. Returns only
         when nothing of it is left, so that a new launch can't make a second Council."""
-        note = self.noted()
-        if note is None or not any(self.under_way(*note)):
+        try:
+            launch = Launch.load(os.pread(self.lock, 1024 * 1024, 0))
+        except OSError:
+            launch = None
+        if launch is None or not any(self.under_way(launch)):
             return False
         self.log("earlier_launch", result="found")
         until = time.monotonic() + T.launch
-        while any(self.under_way(*note)):
-            if app_processes(self.app):
-                return self.already_open()
+        while any(self.under_way(launch)) and not app_processes(self.app):
+            if launch.seen:
+                self.give_up(launch)  # Its Council has come and gone: only a stuck helper is left.
+                break
             if time.monotonic() > until:
-                self.give_up(*note)
-                if app_processes(self.app):
-                    return self.already_open()
-                raise Failed("previous_launch_stuck")
+                self.give_up(launch)
+                if not app_processes(self.app):
+                    raise Failed("previous_launch_stuck")
             self.sleep(T.poll)
         return self.already_open()
 
-    def give_up(self, pid, mark):
+    def give_up(self, launch):
         """End a launch on the host's side while Council isn't there. What already runs in the box can't be
         ended safely, as it may be turning into Council, so then nothing else may be launched."""
         for sig, wait in ((signal.SIGTERM, T.term), (signal.SIGKILL, T.kill), (None, T.late)):
             until = time.monotonic() + wait
-            for other in self.under_way(pid, mark)[0] if sig else []:
+            for pid in self.under_way(launch)[0] if sig else []:
                 try:
-                    os.kill(other, sig)
+                    os.kill(pid, sig)
                 except OSError:
                     pass
             while time.monotonic() < until:
                 # Even with nothing left to see, look on for a moment in the last round.
-                if app_processes(self.app) or sig and not self.under_way(pid, mark)[0]:
+                if app_processes(self.app) or sig and not self.under_way(launch)[0]:
                     break
                 time.sleep(0.05)
-        if not app_processes(self.app) and any(self.under_way(pid, mark)):
+        left = any(self.under_way(launch))
+        if app_processes(self.app):
+            return
+        if left:
             raise Failed("handoff_uncertain")
         self.remember()
 
@@ -716,16 +784,22 @@ class Attempt:
                # If the box vanished this instant, distrobox must not make a new one: it asks, and gets no answer.
                "DBX_NON_INTERACTIVE": "0"}
         self.sleep(0)  # Not after all, if this program was told to end or gave up on this try.
+        self.adopting = True
+        adopt(True)
         try:
             # Council's own output goes where the menu entry's always went.
             helper = subprocess.Popen([self.distrobox, "enter", self.box, "--", self.app], env=env,
                                       stdin=subprocess.DEVNULL, start_new_session=True)
         except OSError:
+            self.adopting = False
+            adopt(False)
             raise Failed("launch_failed")
-        self.remember(helper.pid, mark)
+        launch = Launch(helper.pid, mark)
+        launch.known[helper.pid] = (status(helper.pid) or (0,) * 4)[3]
+        self.remember(launch)
         self.log("launch")
         try:
-            self.see_process(helper, mark)
+            self.see_process(helper, launch)
             self.log("handed_over")
             self.see_open(helper)
         except BaseException:
@@ -733,9 +807,12 @@ class Attempt:
             if app_processes(self.app):
                 self.kept.helper = helper  # Council is there, so nothing here may end anything any more.
             else:
-                self.give_up(helper.pid, mark)
+                self.give_up(launch)
             raise
-        self.remember()
+        finally:
+            self.adopting = False
+            adopt(False)
+        # The note stays: should this launcher be killed, the next one ends a helper that outlives Council.
         self.log("opened")
         return helper
 
@@ -748,26 +825,31 @@ class Attempt:
                 return True
         return False
 
-    def see_process(self, helper, mark):
+    def see_process(self, helper, launch):
         until = time.monotonic() + T.launch
         since, was_there = None, False
         while True:
             now = time.monotonic()
             if app_processes(self.app):
                 since, was_there = since or now, True
+                if not launch.seen:
+                    launch.seen = True
+                    self.remember(launch)
                 if now - since >= T.stable:
                     return
             else:
                 since = None
                 code = helper.poll()
-                # The helper can fail while what it started in the box goes on.
-                if code is not None and not any(self.under_way(helper.pid, mark)) and not self.back_again():
+                # The helper can end while what it started goes on. If it says that all went well, Council may
+                # also be on its way where this can't see it, so then only the time limit decides.
+                left = any(self.under_way(launch))
+                if code is not None and not left and (code or was_there) and not self.back_again():
                     self.log("helper_ended", exit_code=code)
                     raise Failed("app_exited_early" if was_there else "launch_failed")
                 if now >= until:
                     self.log("launch_timed_out")
                     # Council may have started at the last moment. Then it counts.
-                    self.give_up(helper.pid, mark)
+                    self.give_up(launch)
                     if not app_processes(self.app):
                         raise Failed("app_exited_early" if was_there else "handoff_timeout")
             self.sleep(0.1)
@@ -898,7 +980,7 @@ def supervise(attempt):
     """Run an attempt with a time limit of its own, for a system call in this program that never returns."""
     box = {}
 
-    def work():
+    def work(done):
         try:
             box["result"] = attempt.run()
         except (Failed, Cancelled) as e:
@@ -906,27 +988,47 @@ def supervise(attempt):
         except Exception as e:  # noqa: BLE001 - the user has to see something
             attempt.log("error", kind=re.sub(r"[^a-z]", "", type(e).__name__.lower()))
             box["error"] = Failed("launcher_error")
+        finally:
+            done.set()
 
-    before = getattr(attempt.kept, "thread", None)
-    if before is not None and before.is_alive():
-        # Still stuck since the last try, with the lock. Nothing can be tried beside it.
-        before.join(T.term)
-        if before.is_alive():
-            raise Failed("launcher_stalled")
-    attempt.kept.thread = thread = threading.Thread(target=work, daemon=True)
-    thread.start()
+    before = getattr(attempt.kept, "done", None)
+    # Still stuck since the last try, with the lock? Nothing can be tried beside it.
+    if before is not None and not before.wait(T.term):
+        raise Failed("launcher_stalled")
+    attempt.kept.done = done = threading.Event()
+    threading.Thread(target=work, args=(done,), daemon=True).start()
     try:
-        thread.join(T.ready + 2 * T.open + T.launch + T.stable + T.late + T.stall)
+        # Not the thread's own join: before Python 3.13, a signal during it makes the thread count as ended.
+        in_time = done.wait(T.ready + 2 * T.open + T.launch + T.stable + T.late + T.stall)
     except BaseException:
         attempt.cancel.set()
-        thread.join(2 * (T.term + T.kill))
+        done.wait(2 * (T.term + T.kill) + T.late + T.write)
         raise
-    if thread.is_alive():
+    if not in_time:
         attempt.cancel.set()
         raise Failed("launcher_stalled")
     if "error" in box:
         raise box["error"]
     return box["result"]
+
+
+def stay(helper, app):
+    """Wait for the end of Council, and then of its helper. One that hangs on without Council is ended. A
+    Council that restarts itself for an update is still Council."""
+    council, gone = None, None
+    while helper.poll() is None:
+        reap(helper)
+        if council is None or (status(council[0]) or (0,) * 4)[3] != council[1]:
+            pid = next(iter(app_processes(app)), None)
+            council = pid and (pid, (status(pid) or (0,) * 4)[3])
+            gone = None if council else gone or time.monotonic()
+            if gone and time.monotonic() - gone >= T.linger:
+                break
+        time.sleep(T.watch)
+    code = helper.poll()
+    if not app_processes(app):
+        end(helper)
+    return code
 
 
 class Arguments(argparse.ArgumentParser):
@@ -948,6 +1050,9 @@ def parse(argv):
 
 
 def stop(signum, _frame):
+    # Once is enough. A second signal, as at logout, must not cut the cleaning up short.
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
     raise SystemExit(128 + signum)
 
 
@@ -965,7 +1070,7 @@ def main(argv=None):
         report("invalid_arguments", log)
         log.flush()
         return 2
-    kept = SimpleNamespace(helper=None, start=None, thread=None)
+    kept = SimpleNamespace(helper=None, start=None, done=None, own=set())
     tries = 0
     while True:
         tries += 1
@@ -988,7 +1093,7 @@ def main(argv=None):
         if helper is not None:
             # Stay as long as Council does, as `distrobox enter` did: the desktop may end what is left of a
             # menu entry when its first process ends.
-            log("ended", exit_code=helper.wait())
+            log("ended", exit_code=stay(helper, args.app))
         log.flush()
         return code
 
