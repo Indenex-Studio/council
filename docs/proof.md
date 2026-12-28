@@ -140,8 +140,10 @@ some checks:
 
 | A change only to | Does not reach |
 |---|---|
-| Rust files (`.rs`) under `src-tauri/src/` and `src-tauri/tests/` | Front-end tests, front-end types |
+| Rust files (`.rs`) under `src-tauri/src/` and `src-tauri/tests/` | Front-end types |
 | `.ts`, `.svelte` and `.css` files under `src/` | Orchestration without the desktop |
+
+Some front-end tests read Rust files, to compare both sides, so they run after a Rust fix.
 
 A change to anything else reaches every check. That is decided before the table is looked at, wherever the
 file lies, for manifests, lock files, build scripts (`build.rs`), settings for tools (a name with `config`, `setup`
@@ -160,9 +162,9 @@ What that saves, measured in one Claude cloud container in December 2026 with ev
 
 | Run | Time | Taken from earlier passes |
 |---|---|---|
-| Whole proof | 9½ to 12½ min | nothing |
+| Whole proof | 9½ to 13½ min | nothing |
 | `--retry` after a change in `src/` | about 9 min | Orchestration without the desktop |
-| `--retry` after a change in `src-tauri/src/` | about 9½ min | Front-end tests, front-end types |
+| `--retry` after a change in `src-tauri/src/` | as long as the whole | Front-end types |
 | `--retry` on a commit that passed | 30 s | all 8 |
 
 So a retry saves about a minute after a front-end fix, and nothing after a Rust fix. In a new container there is nothing to

@@ -246,12 +246,13 @@ NEEDS = {"rust": ["build"], "sandbox": ["build"], "restart": ["build"]}
 # plain source files that match a line of SOURCES in full and nothing in GLOBAL, which is looked at first.
 # GLOBAL: what decides how anything is built or run, wherever it lies: manifests, lock files, build scripts,
 # settings for tools, hidden files and folders, and folders of installed or built things.
-# SOURCES: the front-end checks read src/ and the root's settings, never Rust files. The headless build has no
-# Tauri and so no front end. Everything else reads across the checkout: the Rust tests take in docs/samples,
+# SOURCES: svelte-check reads src/ and the root's settings, never Rust files. The front-end tests do read some, to
+# compare both sides, so they run after a Rust fix. The headless build has no Tauri and so no front end.
+# Everything else reads across the checkout: the Rust tests take in docs/samples,
 # scripts and node_modules, and the app holds the front end. scripts/proof_tests/test_retry.py holds these to the files.
 GLOBAL = (r"(?i)(^|/)(\.[^/]*|node_modules|target|dist|gen|build\.rs|cargo\.[^/]*|package[^/]*\.json|rust-toolchain[^/]*|"
           r"[^/]*\.(lock|toml)|[^/]*(config|setup|workspace)[^/]*)(/|$)")
-SOURCES = [(r"src-tauri/(src|tests)/([\w-]+/)*[\w-]+\.rs", {"frontend", "types"}),
+SOURCES = [(r"src-tauri/(src|tests)/([\w-]+/)*[\w-]+\.rs", {"types"}),
            (r"src/([\w-]+/)*[\w-]+(\.[\w-]+)*\.(ts|svelte|css)", {"offline"})]
 # What a retry looks at in the checkout beside the commit's own files. RENEWED: installed anew by every run, or cargo's.
 # MADE: what a check makes in place. CARGOS: where a check lets cargo build. Both have to stay as the last check that

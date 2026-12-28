@@ -205,20 +205,27 @@ class Reuse(Repo):
             self.assertNotIn("Not run again", said)
             self.assertNotIn("reused", self.result())
 
-    def test_after_a_rust_fix_only_the_front_end_checks_stand(self):
+    def test_front_end_tests_that_read_a_rust_file_run_after_a_rust_fix(self):
+        self.prove()
+        self.change("src-tauri/src/lib.rs")
+        self.tell(frontend="fail")  # as when a limit changed on one side only
+        ran, said = self.prove("--retry", code=1)
+        self.assertIn("frontend", ran)
+        self.assertEqual(self.reused(), {"types": self.first})
+
+    def test_after_a_rust_fix_only_the_front_end_types_stand(self):
         self.tell(rust="fail")
         self.assertEqual(self.prove(code=1)[0], ALL)
         self.tell(rust="pass")
         fix = self.change("src-tauri/src/lib.rs")
         ran, said = self.retry()
-        self.assertEqual(ran, sorted(set(ALL) - {"frontend", "types"}))
-        self.assertEqual(self.reused(), {"frontend": self.first, "types": self.first})
+        self.assertEqual(ran, sorted(set(ALL) - {"types"}))
+        self.assertEqual(self.reused(), {"types": self.first})
         # Reused and run are told apart, with the commit each reused check really passed on, in full.
-        self.assertIn("**Council proof: PASS, on a retry that took 2 of 8 checks from earlier passes**", said)
-        self.assertIn(f"| Front-end tests | `{self.first}` | frontend works |", said)
+        self.assertIn("**Council proof: PASS, on a retry that took 1 of 8 checks from earlier passes**", said)
         self.assertIn(f"| Front-end types | `{self.first}` | types works |", said)
-        self.assertEqual([s["name"] for s in self.result()["steps"]], [n for n in proof.STEPS if n not in ("frontend", "types")])
-        self.assertNotIn("| Front-end tests | pass", said)
+        self.assertEqual([s["name"] for s in self.result()["steps"]], [n for n in proof.STEPS if n != "types"])
+        self.assertNotIn("| Front-end types | pass", said)
         self.assertIn("Rust, coordinator and worker, and device tests: it did not pass the last time it ran here", said)
         self.assertIn(f"Whole app build: `src-tauri/src/lib.rs` changed since its pass on `{self.first}`", said)
         self.assertEqual(self.result()["commit"], fix)
@@ -275,11 +282,11 @@ class Reuse(Repo):
         self.assertEqual(self.reused(), {"offline": self.first})
         ends = [json.loads(line) for line in (self.store() / "runs.jsonl").read_text().splitlines() if '"end"' in line]
         self.assertEqual([("offline" in e["passed"], e["commit"]) for e in ends], [(True, self.first), (False, second), (False, third)])
-        # So a later change on the Rust side is held against the first commit, and the front-end checks against the third.
+        # So a later change on the Rust side is held against the first commit, and the front-end types against the third.
         self.change("src-tauri/src/lib.rs")
         ran, said = self.retry()
-        self.assertEqual(ran, sorted(set(ALL) - {"frontend", "types"}))
-        self.assertEqual(self.reused(), {"frontend": third, "types": third})
+        self.assertEqual(ran, sorted(set(ALL) - {"types"}))
+        self.assertEqual(self.reused(), {"types": third})
         self.assertIn(f"Orchestration without the desktop: `src-tauri/src/lib.rs` changed since its pass on `{self.first}`", said)
 
     def test_a_retry_with_nothing_to_go_on_is_the_whole_proof(self):
@@ -347,7 +354,7 @@ class NoReuse(Repo):
             self.assertEqual(self.retry()[0], ALL, path)
         # With all of that behind, a plain source file is still told apart.
         self.change("src-tauri/src/lib.rs")
-        self.assertEqual(self.retry()[0], sorted(set(ALL) - {"frontend", "types"}))
+        self.assertEqual(self.retry()[0], sorted(set(ALL) - {"types"}))
 
     def test_a_link_or_another_repository_among_the_changes_reaches_every_check(self):
         self.passed()
@@ -396,7 +403,7 @@ class NoReuse(Repo):
         self.change("src-tauri/src/lib.rs", "")
         self.assertEqual(self.git("rev-parse", "HEAD^{tree}"), self.git("rev-parse", f"{self.first}^{{tree}}"))
         ran, said = self.retry()
-        self.assertEqual(ran, sorted(set(ALL) - {"frontend", "types"}))
+        self.assertEqual(ran, sorted(set(ALL) - {"types"}))
         self.assertIn("Orchestration without the desktop: it did not pass the last time it ran here", said)
 
     def test_a_run_that_was_cut_off_proves_nothing_and_voids_what_it_set_out_to_run(self):
@@ -1487,7 +1494,7 @@ class Deciding(unittest.TestCase):
 
     def test_which_checks_a_path_reaches(self):
         every = list(proof.STEPS)
-        rust_side, front = [n for n in every if n not in ("frontend", "types")], [n for n in every if n != "offline"]
+        rust_side, front = [n for n in every if n != "types"], [n for n in every if n != "offline"]
         for path in ("src-tauri/src/lib.rs", "src-tauri/src/projects/mod.rs", "src-tauri/src/projects/worker/disconnect/tests.rs",
                      "src-tauri/tests/integration.rs", "src-tauri/src/orchestration/handler_tests.rs"):
             self.assertEqual(proof.reaches(path), rust_side, path)
@@ -1527,19 +1534,22 @@ class Deciding(unittest.TestCase):
         for path in ("src/lib/.a.ts", "src/node_modules/a.ts", "src-tauri/src/target/a.rs", "src-tauri/src/build.rs", "src/cargo.ts",
                      "src/package.json", "src-tauri/src/rust-toolchain.rs", "src/a.lock", "src/a.toml", "src/config.ts", "src/setup.ts", "src/workspace.ts"):
             self.assertTrue(re.search(proof.GLOBAL, path), path)
-        self.assertEqual([sorted(spared) for _, spared in proof.SOURCES], [["frontend", "types"], ["offline"]])
+        self.assertEqual([sorted(spared) for _, spared in proof.SOURCES], [["types"], ["offline"]])
 
     def test_the_built_app_and_front_end_are_never_left_over_from_another_run(self):
         self.assertEqual(proof.NEEDS, {"rust": ["build"], "sandbox": ["build"], "restart": ["build"]})
         self.assertEqual(set(proof.NEEDS) | {"build", "offline", "frontend", "types", "tools"}, set(proof.STEPS))
-        self.assertEqual(sorted(n for _, spared in proof.SOURCES for n in spared), ["frontend", "offline", "types"])
+        self.assertEqual(sorted(n for _, spared in proof.SOURCES for n in spared), ["offline", "types"])
 
     def test_what_the_spared_checks_can_read_is_as_the_table_says(self):
-        # The front-end checks: only src/, by the settings in the root, and nothing there names the Rust side.
+        # The front-end types: only src/, by the settings in the root, and those name nothing on the Rust side. TypeScript
+        # can't open a Rust file: one that is imported counts as text ("?raw"), whatever it says.
         self.assertEqual(json.loads((REPO / "tsconfig.json").read_text())["include"], ["src/**/*.ts", "src/**/*.svelte"])
-        naming = [str(f.relative_to(REPO)) for f in [*(REPO / "src").rglob("*"), *REPO.glob("*.ts"), *REPO.glob("*.js"), REPO / "index.html"]
-                  if f.is_file() and f.suffix in (".ts", ".js", ".svelte", ".html", ".css") and re.search(r"src-tauri/|\.\./\.\./(docs|scripts)", f.read_text())]
-        self.assertEqual(naming, [])
+        self.assertEqual([f.name for f in [*REPO.glob("*.ts"), *REPO.glob("*.js"), *REPO.glob("tsconfig*.json")] if "src-tauri/src" in f.read_text()], [])
+        code = {f: f.read_text() for f in (REPO / "src").rglob("*") if f.is_file() and f.suffix in (".ts", ".svelte")}
+        self.assertEqual([str(f) for f, text in code.items() if re.search(r"""(from|import)\s*\(?\s*["'][^"']*\.rs["']""", text)], [])
+        # The front-end tests can read all of it, and some do. So no kind of change spares them.
+        self.assertFalse(any("frontend" in spared for _, spared in proof.SOURCES))
         # The headless build: no Tauri, and it only leaves the Rust side for the tests' fakes and the recorded samples.
         generator = (REPO / "scripts/orchestration-offline.py").read_text()
         self.assertIn('if not line.startswith(("tauri", "webkit", "whisper", "gtk"))', generator)
