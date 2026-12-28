@@ -1226,7 +1226,7 @@ index 0000000000000000000000000000000000000000..48f2e3c3b2f2232f19af6e4dab0a1627
 +  expect(remembered()).toBe("driftwood");
 +});
 diff --git a/src/App.svelte b/src/App.svelte
-index d4d1bfa0b012c1e7240bd4e76c84ac1d5ac7cb6c..a3980a50b0d049671fbcf468498bcf8ec3798824 100644
+index d4d1bfa0b012c1e7240bd4e76c84ac1d5ac7cb6c..e5cec9f84fd09532e5c6e91cb4364b380091844d 100644
 --- a/src/App.svelte
 +++ b/src/App.svelte
 @@ -1,6 +1,9 @@
@@ -1361,7 +1361,7 @@ index d4d1bfa0b012c1e7240bd4e76c84ac1d5ac7cb6c..a3980a50b0d049671fbcf468498bcf8e
    });
  
    function onKey(e: KeyboardEvent) {
-+    if (popoutId || (isRemote && remoteState.unpaired) || e.defaultPrevented) return;
++    if (popoutId || (isRemote && remoteState.unpaired) || e.defaultPrevented || closeTopLayer(e)) return;
 +    if (e.key === "Escape" && !e.isComposing && !document.querySelector('dialog[open], [role="dialog"], details.sidebar[open]')) {
 +      if (focused) changeFocus(false);
 +      else if (layout.navOpen) {
@@ -1372,15 +1372,6 @@ index d4d1bfa0b012c1e7240bd4e76c84ac1d5ac7cb6c..a3980a50b0d049671fbcf468498bcf8e
      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
        e.preventDefault();
        app.switcherOpen = !app.switcherOpen;
-@@ -68,7 +166,7 @@
-   }
- </script>
- 
--<svelte:window onkeydown={onKey} />
-+<svelte:window onkeydowncapture={closeTopLayer} onkeydown={onKey} />
- 
- {#if popoutId}
-   <div class="popout"><ArtifactPreview id={popoutId} popout /></div>
 @@ -80,59 +178,57 @@
    </div>
  {:else}
@@ -1653,6 +1644,55 @@ index 738e48c214b1a78c373e267f1cfe1f97f859e4d1..06c4d78de2c5232f7b22be28f71fdee7
      <button class="ghost" onclick={onClose} aria-label="Close index" title="Close (Esc)">×</button>
    </div>
    <div class="list">
+diff --git a/src/lib/DecisionCard.svelte b/src/lib/DecisionCard.svelte
+index ee7b4f097a2195c3542d1f6daa599e1ec8c97d98..50459e0086aa3d617b9c86d5c60b08980ee42ec6 100644
+--- a/src/lib/DecisionCard.svelte
++++ b/src/lib/DecisionCard.svelte
+@@ -7,9 +7,11 @@
+   let { d, canAnswer = () => true }: { d: Decision; canAnswer?: () => boolean } = $props();
+   let other = $state("");
+   let busy = $state(false);
++  // After a lost connection it may be answered or withdrawn already.
++  const held = $derived(projects.decisionsStale);
+ 
+   async function answer(a: string) {
+-    if (!canAnswer() || !a.trim()) return;
++    if (held || !canAnswer() || !a.trim()) return;
+     busy = true;
+     await projects.run(() => api.decisionAnswer(d.id, a));
+     busy = false;
+@@ -30,18 +32,19 @@
+   {#if d.answer}
+     <div class="small">You answered: <b>{d.answer}</b></div>
+   {:else}
++    {#if held}<div class="small muted" role="status">Waiting to confirm that this is still open.</div>{/if}
+     {#if d.signoff_for}
+       <div class="opts">
+-        <button class="primary" disabled={busy || (!d.signoff_sha && !d.concept_only)} onclick={() => answer("Approve")}>{d.concept_only ? "Approve concept" : "Approve"}</button>
++        <button class="primary" disabled={busy || held || (!d.signoff_sha && !d.concept_only)} onclick={() => answer("Approve")}>{d.concept_only ? "Approve concept" : "Approve"}</button>
+       </div>
+       <div class="row">
+         <input type="text" class="grow" placeholder="What should change?" bind:value={other} onkeydown={(e) => e.key === "Enter" && answer(other.trim() || "Request changes")} aria-label="Changes" />
+-        <button disabled={busy} onclick={() => answer(other.trim() || "Request changes")}>Request changes</button>
++        <button disabled={busy || held} onclick={() => answer(other.trim() || "Request changes")}>Request changes</button>
+       </div>
+     {:else if d.options.length}
+       <div class="opts">
+         {#each d.options as o, i (i)}
+-          <button class:primary={d.recommended === i} disabled={busy} onclick={() => answer(o)}>
++          <button class:primary={d.recommended === i} disabled={busy || held} onclick={() => answer(o)}>
+             {o}{#if d.recommended === i}<span class="rec"> · recommended</span>{/if}
+           </button>
+         {/each}
+@@ -49,7 +52,7 @@
+     {/if}
+     {#if !d.signoff_for}<div class="row">
+       <input type="text" class="grow" placeholder={d.options.length ? "Or answer in your own words…" : "Your answer…"} bind:value={other} onkeydown={(e) => e.key === "Enter" && answer(other)} aria-label="Answer" />
+-      <button disabled={busy || !other.trim()} onclick={() => answer(other)}>Answer</button>
++      <button disabled={busy || held || !other.trim()} onclick={() => answer(other)}>Answer</button>
+     </div>{/if}
+   {/if}
+ </div>
 diff --git a/src/lib/JumpNav.svelte b/src/lib/JumpNav.svelte
 index 892c57def94bbc876979d46290af1bd281238da2..bc4f4a8b409241b970eda9894e060eefe76c3763 100644
 --- a/src/lib/JumpNav.svelte
@@ -2228,10 +2268,22 @@ index 0000000000000000000000000000000000000000..b6ff6b778ba59ca9e218e550dac9e437
 +  small { color: var(--muted); }
 +</style>
 diff --git a/src/lib/QuickSwitcher.svelte b/src/lib/QuickSwitcher.svelte
-index faa808831a773fc8fdf06d6a08d29d79a27737cb..b34d17c0c17e3150f12abb1c6ac9b9fe379a0cac 100644
+index faa808831a773fc8fdf06d6a08d29d79a27737cb..341241d3ea0d582eab9598dd9b6ba73c445f7b74 100644
 --- a/src/lib/QuickSwitcher.svelte
 +++ b/src/lib/QuickSwitcher.svelte
-@@ -37,7 +37,6 @@
+@@ -28,6 +28,11 @@
+   }
+   function pick(e: Entry | undefined) {
+     if (!e) return;
++    // An artifact opens beside the current view, which stays.
++    if (e.artifactId === undefined && app.mayLeave && !app.mayLeave()) {
++      app.switcherOpen = false;
++      return;
++    }
+     app.view = e.view;
+     if (e.chatId !== undefined) void chat.open(e.chatId);
+     if (e.artifactId) artifacts.show(e.artifactId);
+@@ -37,7 +42,6 @@
      if (e.key === "ArrowDown") { index = Math.min(shown.length - 1, index + 1); e.preventDefault(); }
      else if (e.key === "ArrowUp") { index = Math.max(0, index - 1); e.preventDefault(); }
      else if (e.key === "Enter") pick(shown[index]);
@@ -2426,7 +2478,7 @@ index 82d4c97692502c3f42f5f166b3fc1ee274f4538b..83ad91ad9393810818e4dc23cd130c30
    .thr .num { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
    .thr .t { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; line-height: 1.3; }
 diff --git a/src/lib/VisualThumb.svelte b/src/lib/VisualThumb.svelte
-index 1a472ebe5d83cf8f3bee74183485ff170fe971f9..5cf1e2ee2193dd51cc49018e578b3675f36e9a56 100644
+index 1a472ebe5d83cf8f3bee74183485ff170fe971f9..8b6d38f7b7b1c66e2dfb37c3014d78cb0b23c9c6 100644
 --- a/src/lib/VisualThumb.svelte
 +++ b/src/lib/VisualThumb.svelte
 @@ -2,9 +2,14 @@
@@ -2440,7 +2492,7 @@ index 1a472ebe5d83cf8f3bee74183485ff170fe971f9..5cf1e2ee2193dd51cc49018e578b3675
    let open = $state(false);
 +  let thumb: HTMLButtonElement;
 +  $effect(() => {
-+    if (open) return openLayer({ close: () => (open = false), opener: thumb });
++    if (open) return openLayer({ close: () => (open = false), opener: thumb, covers: true });
 +  });
    let type = $state<string | null>(null);
    $effect(() => {
@@ -3100,10 +3152,10 @@ index 039f5f80f3140766485c47caeef80e7f19096db0..c37711e3ff83042c5c93ab9aa7a2bd73
          const a = args.account as { kind: Account["kind"]; name: string; folder: string };
 diff --git a/src/lib/focusLayers.mounted.test.ts b/src/lib/focusLayers.mounted.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..924ba4ba6390d3a3e039f200eaae1b6268761a55
+index 0000000000000000000000000000000000000000..d689d455af74fb4d88663b902d82401ce58ac33e
 --- /dev/null
 +++ b/src/lib/focusLayers.mounted.test.ts
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,436 @@
 +// @vitest-environment jsdom
 +// The whole app, mounted: preview requests made in Focus, and one Escape per open layer.
 +import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -3387,6 +3439,158 @@ index 0000000000000000000000000000000000000000..924ba4ba6390d3a3e039f200eaae1b62
 +  expect(focused()).toBe(true);
 +  await press("Escape");
 +  expect(focused()).toBe(false);
++});
++
++/** A microphone that answers only when told to. The step is what the start is waiting for. */
++function slowMic(step: "service" | "permission") {
++  let answer!: () => void;
++  const stop = vi.fn();
++  const opened = vi.fn();
++  const answered = new Promise<void>(resolve => { answer = resolve; });
++  if (step === "service") vi.mocked(api.voiceArm).mockReturnValue(answered);
++  const getUserMedia = async () => {
++    opened();
++    if (step === "permission") await answered;
++    return { getTracks: () => [{ stop }] };
++  };
++  Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
++  return {
++    stop, opened,
++    async answer() {
++      answer();
++      await new Promise(resolve => setTimeout(resolve));
++      await settle();
++    },
++  };
++}
++const dictate = () => press(" ", { ctrlKey: true, shiftKey: true, code: "Space" });
++
++it.each([
++  ["service", "button"], ["service", "shortcut"], ["permission", "button"], ["permission", "shortcut"],
++] as const)("cancels dictation still waiting for the %s, started with the %s", async (step, how) => {
++  const slow = slowMic(step);
++  await enterFocus();
++  const opener = how === "button" ? mic() : composer();
++  if (how === "button") await click(opener);
++  else {
++    opener.focus();
++    await dictate();
++  }
++  if (step === "permission") await vi.waitFor(() => expect(slow.opened).toHaveBeenCalled());
++  expect(dictation.state).toBe("idle");
++  byText('nav[aria-label="Workspace"] button', "Focus").focus();
++  await press("Escape");
++  expect(focused()).toBe(true);
++  expect(document.activeElement).toBe(opener);
++  expect(dictation.owner).toBeNull();
++  await slow.answer();
++  expect(dictation.state).toBe("idle");
++  // Never asked for, or let go at once: the microphone must not stay on.
++  expect(slow.opened).toHaveBeenCalledTimes(step === "service" ? 0 : 1);
++  expect(slow.stop).toHaveBeenCalledTimes(step === "service" ? 0 : 1);
++  await press("Escape");
++  expect(focused()).toBe(false);
++});
++
++it("keeps a newer quick switcher on top when the microphone answers late", async () => {
++  const slow = slowMic("permission");
++  await enterFocus();
++  await click(mic());
++  await press("k", { ctrlKey: true });
++  expect(app.switcherOpen).toBe(true);
++  await slow.answer();
++  expect(dictation.state).toBe("recording");
++  await press("Escape");
++  expect(app.switcherOpen).toBe(false);
++  expect(dictation.state).toBe("recording");
++  await press("Escape");
++  expect(dictation.state).toBe("idle");
++  expect(focused()).toBe(true);
++  await press("Escape");
++  expect(focused()).toBe(false);
++});
++
++it.each(["refused", "asked for twice"])("leaves nothing for Escape to close after a microphone was %s", async how => {
++  await enterFocus();
++  composer().focus();
++  if (how === "refused") {
++    vi.mocked(api.voiceArm).mockRejectedValue(new Error("NotAllowed"));
++    await dictate();
++    await vi.waitFor(() => expect(dictation.error).toBe("Microphone access was refused."));
++  } else {
++    slowMic("permission");
++    await dictate();
++    await dictate();
++    await press("Escape");
++    expect(focused()).toBe(true);
++  }
++  await press("Escape");
++  expect(focused()).toBe(false);
++});
++
++it("lets the focused control use Escape before any layer", async () => {
++  await enterFocus();
++  await openIndex();
++  composer().focus();
++  composer().addEventListener("keydown", e => e.preventDefault(), { once: true });
++  await press("Escape");
++  expect($(".cindex")).toBeTruthy();
++  expect(focused()).toBe(true);
++  const later = vi.fn();
++  window.addEventListener("keydown", later);
++  try {
++    await press("Escape");
++    expect($(".cindex")).toBeNull();
++    expect(later).not.toHaveBeenCalled();
++  } finally {
++    window.removeEventListener("keydown", later);
++  }
++});
++
++it("does not open the chat index behind a full-size image", async () => {
++  const projectChat = api.projectChat;
++  vi.spyOn(api, "projectChat").mockImplementation(async (...args) => {
++    const view = await projectChat(...args);
++    return { ...view, unchanged: false, revision: "image", decisions: [{ ...view.decisions[0], images: ["v1"] }] };
++  });
++  app.view = { kind: "ask" };
++  await settle();
++  app.view = { kind: "project", id: "p1", section: "chat" };
++  await vi.waitFor(() => expect($("main .thumb")).toBeTruthy());
++  await enterFocus();
++  const thumb = $("main .thumb")!;
++  await click(thumb);
++  expect($(".lightbox")).toBeTruthy();
++  await press("f", { ctrlKey: true });
++  expect($(".cindex")).toBeNull();
++  await press("Escape");
++  expect($(".lightbox")).toBeNull();
++  expect(document.activeElement).toBe(thumb);
++  expect(focused()).toBe(true);
++  await press("f", { ctrlKey: true });
++  expect($(".cindex")).toBeTruthy();
++});
++
++it.each(["inside the dialog", "on the page"])("does not open the chat index behind a dialog, with the keyboard focus %s", async where => {
++  const dialog = document.body.appendChild(document.createElement("dialog"));
++  try {
++    dialog.setAttribute("open", "");
++    if (where === "on the page") (document.activeElement as HTMLElement).blur();
++    else dialog.appendChild(document.createElement("textarea")).focus();
++    await press("f", { ctrlKey: true });
++    expect($(".cindex")).toBeNull();
++  } finally {
++    dialog.remove();
++  }
++  await press("f", { ctrlKey: true });
++  expect($(".cindex")).toBeTruthy();
++});
++
++it("does not open the chat index behind the quick switcher", async () => {
++  await press("k", { ctrlKey: true });
++  await press("f", { ctrlKey: true });
++  expect($(".cindex")).toBeNull();
++  expect(app.switcherOpen).toBe(true);
 +});
 diff --git a/src/lib/follow.ts b/src/lib/follow.ts
 index 486262ffbee22f7afdf60c5f11ad951bfcf1ea88..718c800f61dc988ae6d6eb22c2265c9ccc9a6cd4 100644
@@ -3696,13 +3900,13 @@ index a8a7a3ebc549a588c66154cd104a54cd0a17d33b..538ea8c0b1da0e9e80425b64a106221f
    for (const cb of observers) cb(removal);
 diff --git a/src/lib/layers.ts b/src/lib/layers.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..fcffa9732483c544e78ac4d39cda3a2bf3a61705
+index 0000000000000000000000000000000000000000..ac671ddc7e63591278b200208807c939721a3f6e
 --- /dev/null
 +++ b/src/lib/layers.ts
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,51 @@
 +// Things Escape closes one at a time, newest first, before App leaves Focus or closes a rail.
-+// App runs closeTopLayer while the key is still on its way down, so no other handler sees an Escape
-+// that a layer used. A component that handles Escape itself calls preventDefault instead.
++// App calls closeTopLayer from its window handler, so a component that handles Escape itself comes
++// first by calling preventDefault. Handlers after App's never see an Escape that a layer used.
 +
 +import { tick } from "svelte";
 +
@@ -3712,6 +3916,8 @@ index 0000000000000000000000000000000000000000..fcffa9732483c544e78ac4d39cda3a2b
 +  opener?: HTMLElement | null;
 +  /** The layer waits its turn while this is inert, such as behind a rail that covers it. */
 +  within?: HTMLElement;
++  /** It hides the whole window, so nothing may open behind it. */
++  covers?: boolean;
 +  /** True leaves this Escape to the control it was pressed in, such as an open select. */
 +  leave?: (e: KeyboardEvent) => boolean;
 +}
@@ -3729,19 +3935,25 @@ index 0000000000000000000000000000000000000000..fcffa9732483c544e78ac4d39cda3a2b
 +  };
 +}
 +
-+export function closeTopLayer(e: KeyboardEvent) {
++/** True while something hides this part of the app, so a shortcut must not open anything in it. */
++export const covered = (el?: HTMLElement) => !!topDialog() || !!el?.closest("[inert]") || stack.some(l => l.covers);
++
++/** Returns true when a layer took this Escape, and App must not act on it. */
++export function closeTopLayer(e: KeyboardEvent): boolean {
 +  // The open project picker is always on top and closes itself.
-+  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || document.querySelector("details.sidebar[open]")) return;
++  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || document.querySelector("details.sidebar[open]")) return false;
 +  // The browser closes a dialog, unless the layer was opened inside it.
 +  const dialog = topDialog();
 +  const top = stack.filter(l => (!dialog || l.dialog === dialog) && !l.within?.closest("[inert]")).at(-1);
-+  if (!top || top.leave?.(e)) return;
++  if (!top) return false;
++  if (top.leave?.(e)) return true;
 +  e.preventDefault();
 +  e.stopImmediatePropagation();
 +  top.close();
 +  void tick().then(() => {
 +    if (top.opener?.isConnected) top.opener.focus({ preventScroll: true });
 +  });
++  return true;
 +}
 diff --git a/src/lib/modelViewer.mounted.test.ts b/src/lib/modelViewer.mounted.test.ts
 new file mode 100644
@@ -4367,7 +4579,7 @@ index 0000000000000000000000000000000000000000..957289bcd3cf57ad4be7d93464688e8a
 +  expect(document.activeElement).toBe(link);
 +});
 diff --git a/src/lib/projects.svelte.ts b/src/lib/projects.svelte.ts
-index ee275e389dc6067b25e79871826f374009a03ebc..204fe3fa18c464e26bb624767f4f4fcd0d258182 100644
+index ee275e389dc6067b25e79871826f374009a03ebc..93069bc99917a7a34ddf60956c2c93f45038fc45 100644
 --- a/src/lib/projects.svelte.ts
 +++ b/src/lib/projects.svelte.ts
 @@ -14,6 +14,9 @@ function turnFinished(status: Thread["status"]) {
@@ -4380,7 +4592,7 @@ index ee275e389dc6067b25e79871826f374009a03ebc..204fe3fa18c464e26bb624767f4f4fcd
  class ProjectStore {
    // These API snapshots are replaced wholesale. Deep proxies for every row
    // and history item add dependencies on each navigation.
-@@ -89,6 +92,10 @@ class ProjectStore {
+@@ -89,6 +92,13 @@ class ProjectStore {
      this.started = true;
      observeThreads((e, prior) => this.onEvent(e, prior));
      await onEvent("remote-reconnected", () => {
@@ -4388,10 +4600,13 @@ index ee275e389dc6067b25e79871826f374009a03ebc..204fe3fa18c464e26bb624767f4f4fcd
 +      this.gapAfter = this.workerRequest;
 +      this.workersStale = true;
 +      this.confirmWorkers().catch(() => {});
++      this.decisionGap = this.decisionRequest;
++      this.decisionsStale = true;
++      void this.confirmDecisions();
        // Bind the gap to the visit and the message visible at reconnect.
        // A later delta may already belong to a different reply.
        const view = this.view;
-@@ -147,6 +154,7 @@ class ProjectStore {
+@@ -147,6 +157,7 @@ class ProjectStore {
      if (request < this.workersApplied) return;
      this.workersApplied = request;
      this.workers = workers;
@@ -4399,7 +4614,7 @@ index ee275e389dc6067b25e79871826f374009a03ebc..204fe3fa18c464e26bb624767f4f4fcd
      const by: Record<string, Thread[]> = {};
      for (const w of this.workers) (by[w.thread.project_id] ??= []).push(w.thread);
      this.threads = by;
-@@ -154,6 +162,32 @@ class ProjectStore {
+@@ -154,12 +165,66 @@ class ProjectStore {
      this.archived = new Set(this.workers.filter((w) => w.archived).map((w) => w.thread.id));
    }
  
@@ -4429,9 +4644,44 @@ index ee275e389dc6067b25e79871826f374009a03ebc..204fe3fa18c464e26bb624767f4f4fcd
 +    return done;
 +  }
 +
++  /** Remote only: the open decisions are from before a gap in the connection. One of them may be closed by now. */
++  decisionsStale = $state(false);
++  /** Decisions no longer open. After a gap an open chat still lists them, and it does not read its history again. */
++  decisionsClosed = $state.raw(new Set<string>());
++  private decisionRequest = 0;
++  private decisionsApplied = 0;
++  /** The last request sent before that gap. Its answer may be just as old. */
++  private decisionGap = 0;
++  private decisionTimer: number | undefined;
++
    async loadDecisions() {
++    const request = ++this.decisionRequest;
      try {
-       this.openDecisions = await api.decisionsOpen();
+-      this.openDecisions = await api.decisionsOpen();
++      const decisions = await api.decisionsOpen();
++      if (request < this.decisionsApplied || request <= this.decisionGap) return;
++      this.decisionsApplied = request;
++      const open = new Set(decisions.map(d => d.id));
++      this.decisionsClosed = new Set([...this.decisionsClosed, ...this.openDecisions.map(d => d.id)].filter(id => !open.has(id)));
++      this.openDecisions = decisions;
++      this.decisionsStale = false;
+     } catch {}
+   }
+ 
++  /** A failure is asked again a few times, never on a schedule. */
++  private async confirmDecisions(attempt = 0) {
++    window.clearTimeout(this.decisionTimer);
++    const gap = this.decisionGap;
++    await this.loadDecisions();
++    if (this.decisionsStale && gap === this.decisionGap && attempt < CONFIRM_RETRY.length)
++      this.decisionTimer = window.setTimeout(() => {
++        if (this.decisionsStale) void this.confirmDecisions(attempt + 1);
++      }, CONFIRM_RETRY[attempt]);
++  }
++
+   // Only navigation invalidates a read. Activity during a slow read queues
+   // one follow-up without preventing the current snapshot from publishing.
+   private chatVisit = 0;
 diff --git a/src/lib/remote.svelte.ts b/src/lib/remote.svelte.ts
 index aaac1c25f3070483fd084476adbdf80a65838898..4d3ac557a19a7f06ac75395c5af1f5e42615861b 100644
 --- a/src/lib/remote.svelte.ts
@@ -4446,7 +4696,7 @@ index aaac1c25f3070483fd084476adbdf80a65838898..4d3ac557a19a7f06ac75395c5af1f5e4
    apply();
    mq.addEventListener("change", apply);
 diff --git a/src/lib/state.svelte.ts b/src/lib/state.svelte.ts
-index 7157a36a809569b95f4759bb10e0f8032a65b1da..2905d86ab8f73cfdd3110d06951e39472f6a3440 100644
+index 7157a36a809569b95f4759bb10e0f8032a65b1da..3f8ab4a4a41449b7875b06da42b4ad9b01c30b83 100644
 --- a/src/lib/state.svelte.ts
 +++ b/src/lib/state.svelte.ts
 @@ -2,17 +2,17 @@
@@ -4470,7 +4720,16 @@ index 7157a36a809569b95f4759bb10e0f8032a65b1da..2905d86ab8f73cfdd3110d06951e3947
    | { kind: "project_new" }
    | { kind: "thread"; id: string; projectId: string };
  
-@@ -46,8 +46,6 @@ class AppState {
+@@ -23,6 +23,8 @@ class AppState {
+   rightTab = $state<RightTab>("workers");
+   rightOpen = $state(true);
+   switcherOpen = $state(false);
++  /** Set by a view with unfinished work: false keeps it open. Asked before the quick switcher leaves the view. */
++  mayLeave: (() => boolean) | null = null;
+   /** A message to scroll to once its conversation is open (from the Index). */
+   focusItem = $state<string | null>(null);
+ 
+@@ -46,8 +48,6 @@ class AppState {
        const [settings, accounts] = await Promise.all([api.settingsGet(), api.accountsList()]);
        this.settings = settings;
        this.accounts = accounts;
@@ -4479,7 +4738,7 @@ index 7157a36a809569b95f4759bb10e0f8032a65b1da..2905d86ab8f73cfdd3110d06951e3947
      } catch (e) {
        this.error = String(e);
      }
-@@ -85,8 +83,6 @@ class AppState {
+@@ -85,8 +85,6 @@ class AppState {
  
    async saveSettings(s: Settings) {
      this.settings = await api.settingsSet(s);
@@ -4488,7 +4747,7 @@ index 7157a36a809569b95f4759bb10e0f8032a65b1da..2905d86ab8f73cfdd3110d06951e3947
    }
  
    /** "limited" wins over "ok" when a test said so; "unknown" until checked. */
-@@ -100,8 +96,59 @@ class AppState {
+@@ -100,8 +98,59 @@ class AppState {
    }
  }
  
@@ -7514,23 +7773,128 @@ index 0000000000000000000000000000000000000000..276e8ac6f69f4679423a5fcffa7c8d66
 +    return !!target;
 +  }
 +}
+diff --git a/src/lib/ui131/decisions.remote.test.ts b/src/lib/ui131/decisions.remote.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9b3ed0c01a263ca5fb5b890546738f6ce511177
+--- /dev/null
++++ b/src/lib/ui131/decisions.remote.test.ts
+@@ -0,0 +1,97 @@
++// @vitest-environment jsdom
++import { beforeAll, beforeEach, expect, it, vi } from "vitest";
++import type { Decision } from "../api.svelte";
++
++// Council Remote as served: the browser's fetch and one event stream, no Tauri.
++const net = vi.hoisted(() => {
++  vi.stubEnv("DEV", false);
++  const net = { source: undefined as unknown as EventSource, asked: 0, decisions: (): unknown => ({ ok: [] }) };
++  vi.stubGlobal("EventSource", class extends EventTarget {
++    static CLOSED = 2;
++    readyState = 1;
++    constructor() {
++      super();
++      net.source = this as unknown as EventSource;
++    }
++  });
++  vi.stubGlobal("fetch", async (url: string) => {
++    const cmd = url.split("/").pop()!;
++    if (cmd === "decisions_open") net.asked++;
++    const answer = cmd === "decisions_open" ? await net.decisions() : { ok: ["projects_list", "workers_list", "chats_list"].includes(cmd) ? [] : null };
++    return { status: 200, json: async () => answer };
++  });
++  return net;
++});
++
++import { projects } from "../projects.svelte";
++
++const signoff = { id: "d1", project_id: "p1", answer: null, signoff_for: "w1", signoff_sha: "a".repeat(40), images: ["v1"] } as unknown as Decision;
++const open = () => projects.openDecisions.map(d => d.id);
++const wait = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
++async function outage() {
++  net.source.onerror!(new Event("error"));
++  await wait(2000);
++  net.source.onopen!(new Event("open"));
++}
++
++beforeAll(async () => {
++  vi.useFakeTimers();
++  await projects.init();
++  net.source.onopen!(new Event("open"));
++});
++beforeEach(async () => {
++  net.decisions = () => ({ ok: [signoff] });
++  await projects.loadDecisions();
++  expect([open(), projects.decisionsStale]).toEqual([["d1"], false]);
++  net.asked = 0;
++});
++
++it("drops a sign-off that was closed while the connection was lost", async () => {
++  net.decisions = () => ({ ok: [] });
++  await outage();
++  expect(projects.decisionsStale).toBe(true);
++  await wait();
++  expect([open(), projects.decisionsStale, net.asked]).toEqual([[], false, 1]);
++  // Open chats still list it, so they are told.
++  expect([...projects.decisionsClosed]).toEqual(["d1"]);
++});
++
++it("stays unconfirmed while the request fails, asks again, and then stops", async () => {
++  net.decisions = () => { throw new Error("gone"); };
++  await outage();
++  await wait();
++  expect([open(), projects.decisionsStale, net.asked]).toEqual([["d1"], true, 1]);
++  net.decisions = () => ({ ok: [] });
++  await wait(1000);
++  expect([open(), projects.decisionsStale, net.asked]).toEqual([[], false, 2]);
++  net.decisions = () => { throw new Error("gone"); };
++  await outage();
++  await wait(600_000);
++  expect([projects.decisionsStale, net.asked]).toEqual([true, 7]);
++});
++
++it("never lets an answer from before the gap confirm or replace a newer one", async () => {
++  let old!: (answer: unknown) => void;
++  net.decisions = () => new Promise(resolve => (old = resolve));
++  void projects.loadDecisions();
++  await wait();
++  let fresh!: (answer: unknown) => void;
++  net.decisions = () => new Promise(resolve => (fresh = resolve));
++  await outage();
++  await wait();
++  old({ ok: [signoff] });
++  await wait();
++  expect(projects.decisionsStale).toBe(true);
++  fresh({ ok: [] });
++  await wait();
++  expect([open(), projects.decisionsStale]).toEqual([[], false]);
++
++  net.decisions = () => new Promise(resolve => (old = resolve));
++  void projects.loadDecisions();
++  await wait();
++  net.decisions = () => ({ ok: [] });
++  await projects.loadDecisions();
++  old({ ok: [signoff] });
++  await wait();
++  expect(open()).toEqual([]);
++});
 diff --git a/src/lib/ui131/integration.mounted.test.ts b/src/lib/ui131/integration.mounted.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..1752f3a1388bfd02154b917ab9e4c1b75b9d35ac
+index 0000000000000000000000000000000000000000..2f2a03cf1a93cb5ac80139773465a2ddabcbcee6
 --- /dev/null
 +++ b/src/lib/ui131/integration.mounted.test.ts
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,319 @@
 +// @vitest-environment jsdom
 +// The redesign's sections in one app: where one section's keys, links or data cross into another's.
 +import { afterEach, beforeEach, expect, it, vi } from "vitest";
 +import { flushSync, mount, tick, unmount } from "svelte";
 +import App from "../../App.svelte";
-+import { api, type Item } from "../api.svelte";
++import { api, type Decision, type Item } from "../api.svelte";
++import { chat } from "../chat.svelte";
 +import { projects } from "../projects.svelte";
 +import { layout } from "../remote.svelte";
 +import { app } from "../state.svelte";
 +import { annotations } from "./studio/annotations";
 +import * as store from "./annotations";
++import { dictation } from "../voice.svelte";
 +
 +let shell: ReturnType<typeof mount>;
 +const $ = <T extends HTMLElement = HTMLElement>(css: string) => document.querySelector<T>(css);
@@ -7557,7 +7921,10 @@ index 0000000000000000000000000000000000000000..1752f3a1388bfd02154b917ab9e4c1b7
 +beforeEach(async () => {
 +  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
 +  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
-+  HTMLElement.prototype.scrollTo = vi.fn();
++  HTMLElement.prototype.scrollTo = HTMLElement.prototype.scrollIntoView = vi.fn();
++  // jsdom has no modal dialogs.
++  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
++  HTMLDialogElement.prototype.close = function () { this.open = false; };
 +  vi.spyOn(app, "load").mockResolvedValue();
 +  app.settings = await api.settingsGet();
 +  projects.list = await api.projectsList();
@@ -7573,8 +7940,25 @@ index 0000000000000000000000000000000000000000..1752f3a1388bfd02154b917ab9e4c1b7
 +  await unmount(shell);
 +  vi.restoreAllMocks();
 +  vi.unstubAllGlobals();
++  projects.openDecisions = [];
++  projects.decisionsStale = false;
++  projects.decisionsClosed = new Set();
 +  app.switcherOpen = layout.narrow = layout.navOpen = false;
 +});
++
++async function chatWithNotice() {
++  const before = await api.projectChat("p1");
++  const notice: Item = {
++    id: "push", thread_id: before.coordinator!.id, kind: "note", label: "Council", data: null, ref: null, status: null, created_at: 5,
++    text: `[Council] Claude web thread 7 pushed claude/tidy-harbour at ${"a".repeat(40)}. Council starts an independent review once the session marks its last commit finished, or when the branch stays unchanged for a while.`,
++  };
++  vi.spyOn(api, "projectChat").mockResolvedValue({ ...before, items: [...before.items, notice], unchanged: false, revision: "notice" });
++  app.view = { kind: "ask" };
++  await settle();
++  app.view = { kind: "project", id: "p1", section: "chat" };
++  await settle();
++  await vi.waitFor(() => expect($(".worker-updates")).toBeTruthy());
++}
 +
 +it.each(["Seats", "More"])("closes the chat's %s panel before Escape leaves Focus", async name => {
 +  await click(tab("Focus"));
@@ -7603,7 +7987,17 @@ index 0000000000000000000000000000000000000000..1752f3a1388bfd02154b917ab9e4c1b7
 +  expect(focused()).toBe(true);
 +});
 +
-+it("finds a worker notice in the chat index, then Escape closes only the index", async () => {
++it.each(["worker notices", "a seat's account list"])("gives Escape to the right one of dictation and %s", async inner => {
++  vi.spyOn(api, "voiceArm").mockResolvedValue(undefined);
++  vi.stubGlobal("AudioContext", class {
++    sampleRate = 16000;
++    createMediaStreamSource() { return { connect() {} }; }
++    createScriptProcessor() { return { connect() {} }; }
++    close() {}
++  });
++  Object.defineProperty(navigator, "mediaDevices", {
++    configurable: true, value: { getUserMedia: async () => ({ getTracks: () => [] }) },
++  });
 +  const before = await api.projectChat("p1");
 +  const notice: Item = {
 +    id: "push", thread_id: before.coordinator!.id, kind: "note", label: "Council", data: null, ref: null, status: null, created_at: 5,
@@ -7613,8 +8007,37 @@ index 0000000000000000000000000000000000000000..1752f3a1388bfd02154b917ab9e4c1b7
 +  app.view = { kind: "ask" };
 +  await settle();
 +  app.view = { kind: "project", id: "p1", section: "chat" };
-+  await settle();
 +  await vi.waitFor(() => expect($(".worker-updates")).toBeTruthy());
++  await click(tab("Focus"));
++  const seats = inner !== "worker notices";
++  if (seats) {
++    if (named("Seats").getAttribute("aria-expanded") === "false") await click(named("Seats"));
++    await vi.waitFor(() => expect(named("Coordinator account").disabled).toBe(false));
++  }
++  await click($("main .composer .mic")!);
++  try {
++    await vi.waitFor(() => expect(dictation.state).toBe("recording"));
++    if (seats) named("Coordinator account").focus();
++    else {
++      await click($(".worker-updates summary")!);
++      $<HTMLDetailsElement>(".worker-updates")!.open = true;
++      $(".worker-updates")!.dispatchEvent(new Event("toggle"));
++      await settle();
++    }
++    await press("Escape");
++    // The notices handle Escape themselves. Seats is a layer, and dictation is the newer one.
++    if (seats) expect(named("Seats").getAttribute("aria-expanded")).toBe("true");
++    else expect($(".worker-updates[open]")).toBeNull();
++    expect(dictation.state).toBe(seats ? "idle" : "recording");
++    expect(focused()).toBe(true);
++  } finally {
++    dictation.cancel();
++    Reflect.deleteProperty(navigator, "mediaDevices");
++  }
++});
++
++it("finds a worker notice in the chat index, then Escape closes only the index", async () => {
++  await chatWithNotice();
 +  await click(tab("Focus"));
 +  await click(named("Index"));
 +  const search = named("Search this chat") as unknown as HTMLInputElement;
@@ -7642,6 +8065,141 @@ index 0000000000000000000000000000000000000000..1752f3a1388bfd02154b917ab9e4c1b7
 +  await click(named("Theme", "header"));
 +  await vi.waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe("Theme mode"));
 +  expect(tab("Appearance").getAttribute("aria-current")).toBe("page");
++});
++
++it("closes focused worker updates before the Seats panel, then Seats, then Focus", async () => {
++  await chatWithNotice();
++  await click(tab("Focus"));
++  if (named("Seats").getAttribute("aria-expanded") === "false") await click(named("Seats"));
++  const updates = $<HTMLDetailsElement>(".worker-updates")!;
++  updates.open = true;
++  updates.dispatchEvent(new Event("toggle"));
++  await settle();
++  updates.querySelector("ol")!.focus();
++  const state = () => [updates.open, named("Seats").getAttribute("aria-expanded") === "true", focused()];
++  expect(state()).toEqual([true, true, true]);
++  await press("Escape");
++  expect(state()).toEqual([false, true, true]);
++  expect(document.activeElement).toBe(updates.querySelector("summary"));
++  await press("Escape");
++  expect(state()).toEqual([false, false, true]);
++  await press("Escape");
++  expect(state()).toEqual([false, false, false]);
++});
++
++const pickInSwitcher = async (name: string) => {
++  await press("k", { ctrlKey: true });
++  expect(app.switcherOpen).toBe(true);
++  await click([...document.querySelectorAll<HTMLButtonElement>('[role="listbox"] button')].find(b => b.textContent!.includes(name))!);
++};
++async function openStudio() {
++  await click(tab("Studio"));
++  await vi.waitFor(() => expect($("main .tile .thumb")).toBeTruthy());
++  await click($("main .tile .thumb")!);
++  await loadPicture();
++}
++async function loadPicture() {
++  await vi.waitFor(() => expect($("dialog .stage img")).toBeTruthy());
++  const img = $("dialog .stage img")!;
++  Object.defineProperties(img, { naturalWidth: { value: 800, configurable: true }, naturalHeight: { value: 450, configurable: true } });
++  img.dispatchEvent(new Event("load"));
++  await settle();
++}
++const note = () => $<HTMLTextAreaElement>('dialog [aria-label="Private note"]');
++async function writeNote(text: string) {
++  await click($("dialog .addNote")!);
++  note()!.focus();
++  note()!.value = text;
++  note()!.dispatchEvent(new Event("input", { bubbles: true }));
++  await settle();
++}
++
++it("asks before the quick switcher leaves an unfinished Studio note", async () => {
++  const confirm = vi.fn(() => false);
++  vi.stubGlobal("confirm", confirm);
++  const chatOpen = vi.spyOn(chat, "open");
++  await openStudio();
++  await writeNote("The railing is too low");
++  const studio = app.view;
++  for (const destination of ["Settings", "Ask"]) {
++    await pickInSwitcher(destination);
++    expect(app.view).toBe(studio);
++    expect(app.switcherOpen).toBe(false);
++    expect($<HTMLDialogElement>("dialog")!.open).toBe(true);
++    expect(note()!.value).toBe("The railing is too low");
++  }
++  expect(confirm).toHaveBeenCalledTimes(2);
++  expect(chatOpen).not.toHaveBeenCalled();
++  confirm.mockReturnValue(true);
++  await pickInSwitcher("Settings");
++  expect(app.view.kind).toBe("settings");
++  expect(app.mayLeave).toBeNull();
++  // Without an unfinished note there is nothing to ask.
++  await openStudio();
++  await pickInSwitcher("Settings");
++  expect(app.view.kind).toBe("settings");
++  expect(confirm).toHaveBeenCalledTimes(3);
++});
++
++it("holds decision cards in the chat after a lost connection, and drops the ones it closed", async () => {
++  const before = await api.projectChat("p1");
++  const decision = (id: string, more = {}) => ({ id, project_id: "p1", thread_id: null, asked_by: "Reviewer", question: id + "?",
++    options: [], recommended: null, answer: null, images: [], concept_only: false, signoff_for: null, signoff_sha: null, ...more }) as unknown as Decision;
++  const both = [decision("d1", { signoff_for: "t2", signoff_sha: "c".repeat(40) }), decision("d2", { options: ["Yes"] })];
++  vi.spyOn(api, "projectChat").mockResolvedValue({ ...before, decisions: both });
++  app.view = { kind: "ask" };
++  await settle();
++  app.view = { kind: "project", id: "p1", section: "chat" };
++  const cards = () => [...document.querySelectorAll(".decision")];
++  await vi.waitFor(() => expect(cards()).toHaveLength(2));
++  const answers = () => cards().flatMap(c => [...c.querySelectorAll<HTMLButtonElement>(".opts button")]).map(b => b.disabled);
++  expect(answers()).toEqual([false, false]);
++  const answered = vi.spyOn(api, "decisionAnswer").mockResolvedValue(undefined as never);
++  const changes = cards()[0].querySelector<HTMLInputElement>("input")!;
++  changes.value = "Lower the arch";
++  changes.dispatchEvent(new Event("input", { bubbles: true }));
++  projects.decisionsStale = true;
++  await settle();
++  expect(answers()).toEqual([true, true]);
++  changes.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
++  await settle();
++  expect(answered).not.toHaveBeenCalled();
++  // The correction being written survives the check.
++  expect(changes.value).toBe("Lower the arch");
++  projects.decisionsStale = false;
++  projects.decisionsClosed = new Set(["d2"]);
++  await settle();
++  expect(cards()).toHaveLength(1);
++  expect(cards()[0].querySelector("input")).toBe(changes);
++  expect(answers()).toEqual([false]);
++});
++
++it("holds notes on a sign-off after a lost connection until it is confirmed", async () => {
++  const [visual] = await api.visualsList("p1");
++  const signoff = { id: "d1", project_id: "p1", answer: null, concept_only: false, signoff_for: "t2", images: [visual.id],
++    signoff_sha: "c".repeat(40), question: "Final?" } as unknown as Decision;
++  projects.openDecisions = [signoff];
++  await openStudio();
++  const revision = [...document.querySelectorAll<HTMLSelectElement>("dialog .notes select")].at(-1)!;
++  revision.value = signoff.signoff_sha!;
++  revision.dispatchEvent(new Event("change", { bubbles: true }));
++  await settle();
++  await loadPicture();
++  await writeNote("Check the arch");
++  const keep = () => [...document.querySelectorAll<HTMLButtonElement>("dialog .notes button")].find(b => b.textContent === "Keep draft")!;
++  expect(keep().disabled).toBe(false);
++  projects.decisionsStale = true;
++  await settle();
++  expect(keep().disabled).toBe(true);
++  expect($("dialog .notes")!.textContent).toContain("Waiting to confirm");
++  projects.decisionsStale = false;
++  await settle();
++  expect(keep().disabled).toBe(false);
++  expect(note()!.value).toBe("Check the arch");
++  projects.openDecisions = [];
++  await settle();
++  expect($("dialog")!.textContent).toContain("Stale revision");
++  expect(keep()?.disabled ?? true).toBe(true);
 +});
 diff --git a/src/lib/ui131/preferences/index.ts b/src/lib/ui131/preferences/index.ts
 new file mode 100644
@@ -9388,10 +9946,10 @@ index 0000000000000000000000000000000000000000..65074faa921ee9e73244c34820fdf385
 +});
 diff --git a/src/lib/ui131/studio/Studio.svelte b/src/lib/ui131/studio/Studio.svelte
 new file mode 100644
-index 0000000000000000000000000000000000000000..f160085e6a187f384f9e05772b9bc4df524dcd84
+index 0000000000000000000000000000000000000000..65b476b3e9f6d1674fde9e05e8ce1eff81d9456a
 --- /dev/null
 +++ b/src/lib/ui131/studio/Studio.svelte
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,184 @@
 +<script lang="ts">
 +  import { untrack } from "svelte";
 +  import { app } from "../../state.svelte";
@@ -9451,6 +10009,11 @@ index 0000000000000000000000000000000000000000..f160085e6a187f384f9e05772b9bc4df
 +  }
 +
 +  function mayLeave() { return !workbench?.hasEditor() || confirm("Discard the unfinished note?"); }
++  // The quick switcher replaces the whole view, so it asks the same question first.
++  $effect(() => {
++    app.mayLeave = mayLeave;
++    return () => { if (app.mayLeave === mayLeave) app.mayLeave = null; };
++  });
 +  function leave() { if (mayLeave()) close(); }
 +  let returnTo: Element | null = null;
 +  function escape(event: Event) {
@@ -9821,10 +10384,10 @@ index 0000000000000000000000000000000000000000..18ca68ba3cb14505978b8406b92678b6
 +</style>
 diff --git a/src/lib/ui131/studio/Workbench.svelte b/src/lib/ui131/studio/Workbench.svelte
 new file mode 100644
-index 0000000000000000000000000000000000000000..b0d80adc46606a70ae24d4afe70c3ab20c435f61
+index 0000000000000000000000000000000000000000..8c305d3a321d7f95901ba17c62397c17dc4a8392
 --- /dev/null
 +++ b/src/lib/ui131/studio/Workbench.svelte
-@@ -0,0 +1,572 @@
+@@ -0,0 +1,575 @@
 +<script lang="ts">
 +  import { onDestroy, tick, untrack } from "svelte";
 +  import type { Project, Visual } from "../../api.svelte";
@@ -10046,7 +10609,9 @@ index 0000000000000000000000000000000000000000..b0d80adc46606a70ae24d4afe70c3ab2
 +  const current = $derived(view?.notes.find(n => n.id === selected));
 +  const outdated = $derived(view && (view.stale || annotations?.mediaState(view.target, list,
 +    { commit: ref.commit, size, loadFailed: !!error }) !== "current"));
-+  const editable = $derived(!!draft && !!view && usable && timed && !outdated && view.problem !== "unreadable");
++  // After a lost connection, notes on a sign-off wait until it is known to be open still.
++  const unconfirmed = $derived(!!ref.commit && projects.decisionsStale);
++  const editable = $derived(!!draft && !!view && usable && timed && !outdated && !unconfirmed && view.problem !== "unreadable");
 +  const displayed = $derived(editing ?? current);
 +  const marker = $derived(displayed && size && !playing && !seeking && editable
 +    ? annotations?.toView(displayed.shape, { x: 0, y: 0, width, height }, size) : null);
@@ -10299,6 +10864,7 @@ index 0000000000000000000000000000000000000000..b0d80adc46606a70ae24d4afe70c3ab2
 +    <p role="alert">{draftError}</p>
 +  {:else if draft && view}
 +    {#if outdated}<p role="status">These notes belong to the original revision. Pins are hidden.</p>{/if}
++    {#if unconfirmed && !outdated}<p role="status">Waiting to confirm that this sign-off is still open.</p>{/if}
 +    {#if ref.mime === "image/gif" || ref.mime === "image/webp"}<p class="small">Notes apply to the whole image, including any animation.</p>{/if}
 +    <Notes {view} {draft} {editable} {selected} bind:editing bind:textField {jump} {save} cancel={() => editing = null} />
 +  {:else if failure}
@@ -10611,7 +11177,7 @@ index 0000000000000000000000000000000000000000..a5203c1d7aff57e32d2fdcc07582d74b
 +  expect((await api.settingsSet(older)).ui_preferences).toEqual({});
 +});
 diff --git a/src/lib/voice.svelte.ts b/src/lib/voice.svelte.ts
-index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b93e93ae82 100644
+index b31c7fa7e35e565b905da31a35c67d482831b061..e293be1d91dc4df76d439dcf510272fd8b33a1c6 100644
 --- a/src/lib/voice.svelte.ts
 +++ b/src/lib/voice.svelte.ts
 @@ -3,6 +3,7 @@
@@ -10622,7 +11188,7 @@ index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b9
  import { projects } from "./projects.svelte";
  
  type Sink = (text: string) => void;
-@@ -32,12 +33,13 @@ class Dictation {
+@@ -32,18 +33,23 @@ class Dictation {
    #committed = "";
    #offset = 0;
    #inFlight = false;
@@ -10637,15 +11203,36 @@ index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b9
      if (this.state !== "idle") return;
      const generation = ++this.#generation;
      this.#inFlight = false;
-@@ -81,6 +83,7 @@ class Dictation {
-     src.connect(proc);
-     proc.connect(ctx.destination);
-     this.state = "recording";
+     this.error = null;
+     this.#sink = sink;
+     this.owner = owner;
++    // From the request on, not from when the microphone answers: Escape cancels a slow start too, and
++    // whatever opens meanwhile stays on top.
++    this.#closeLayer?.();
 +    this.#closeLayer = openLayer({ close: () => this.cancel(), opener });
-     this.#started = Date.now();
-     this.seconds = 0;
-     let tick = 0;
-@@ -132,6 +135,7 @@ class Dictation {
+     try {
+       await api.voiceArm();
+       if (generation !== this.#generation) return;
+@@ -53,15 +59,14 @@ class Dictation {
+         return;
+       }
+       this.#stream = stream;
++      this.#ctx = new AudioContext();
+     } catch (e) {
+       if (generation !== this.#generation) return;
+-      this.#sink = null;
+-      this.owner = null;
++      this.cancel();
+       this.error = /NotAllowed|denied/i.test(String(e)) ? "Microphone access was refused." : `Can't use the microphone: ${e}`;
+       return;
+     }
+-    const ctx = new AudioContext();
+-    this.#ctx = ctx;
++    const ctx = this.#ctx;
+     this.#rate = ctx.sampleRate;
+     const src = ctx.createMediaStreamSource(this.#stream);
+     // ScriptProcessor is old but works everywhere Council runs (WebKitGTK, Safari, Chrome).
+@@ -132,6 +137,7 @@ class Dictation {
    }
  
    #release() {
@@ -10653,7 +11240,7 @@ index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b9
      clearInterval(this.#timer);
      this.#stream?.getTracks().forEach((t) => t.stop());
      this.#stream = null;
-@@ -187,9 +191,9 @@ class Dictation {
+@@ -187,9 +193,9 @@ class Dictation {
      }
    }
  
@@ -10665,7 +11252,7 @@ index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b9
    }
  }
  
-@@ -240,10 +244,6 @@ export function dictationTarget(field: HTMLTextAreaElement, sink: Sink) {
+@@ -240,10 +246,6 @@ export function dictationTarget(field: HTMLTextAreaElement, sink: Sink) {
  /** Ctrl+Shift+Space: dictate into the focused text box (press again to stop, Esc to cancel). */
  export function installShortcut() {
    window.addEventListener("keydown", (e) => {
@@ -10676,7 +11263,7 @@ index b31c7fa7e35e565b905da31a35c67d482831b061..2c58296f9a576a6323cf006eb88929b9
      if (!(e.ctrlKey && e.shiftKey && e.code === "Space")) return;
      e.preventDefault();
      const el = document.activeElement;
-@@ -265,6 +265,6 @@ export function installShortcut() {
+@@ -265,6 +267,6 @@ export function installShortcut() {
        field.setRangeText(add, start, field.selectionEnd ?? start, "end");
        field.dispatchEvent(new Event("input", { bubbles: true }));
        field.focus();
@@ -12067,10 +12654,10 @@ index 0000000000000000000000000000000000000000..706168988c38ae4f1bf4505b7721aa73
 +});
 diff --git a/src/lib/workers/reconnect.remote.test.ts b/src/lib/workers/reconnect.remote.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..14befd143d9601bc341db054a8fddf95e2457a85
+index 0000000000000000000000000000000000000000..fd6cad282fc6f3e5a52fe6d6218c04a782717254
 --- /dev/null
 +++ b/src/lib/workers/reconnect.remote.test.ts
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,304 @@
 +// @vitest-environment jsdom
 +import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 +import { flushSync, mount, unmount } from "svelte";
@@ -12083,6 +12670,7 @@ index 0000000000000000000000000000000000000000..14befd143d9601bc341db054a8fddf95
 +  const net = {
 +    sources: [] as EventSource[],
 +    calls: [] as string[],
++    down: false,
 +    workers: (): unknown => [],
 +  };
 +  vi.stubGlobal("EventSource", class extends EventTarget {
@@ -12097,6 +12685,7 @@ index 0000000000000000000000000000000000000000..14befd143d9601bc341db054a8fddf95
 +  vi.stubGlobal("fetch", async (url: string) => {
 +    const cmd = url.split("/").pop()!;
 +    net.calls.push(cmd);
++    if (net.down) throw new TypeError("Failed to fetch");
 +    const answer = cmd === "workers_list" ? await net.workers() : { ok: empty[cmd] ?? null };
 +    return { status: 200, json: async () => answer };
 +  });
@@ -12167,6 +12756,7 @@ index 0000000000000000000000000000000000000000..14befd143d9601bc341db054a8fddf95
 +  for (const view of views) await unmount(view);
 +  views = [];
 +  // Settle whatever a test left failed or lost.
++  net.down = false;
 +  net.workers = () => list();
 +  await outage(10);
 +  await wait(minutes);
@@ -12205,8 +12795,7 @@ index 0000000000000000000000000000000000000000..14befd143d9601bc341db054a8fddf95
 +
 +it("asks again after the network fails the request, and stops once it is answered", async () => {
 +  show(WorkersPane);
-+  let failures = 2;
-+  net.workers = () => { if (failures-- > 0) throw new TypeError("Failed to fetch"); return list(); };
++  net.down = true;
 +  await outage();
 +  await wait();
 +  expect(requests()).toBe(1);
@@ -12215,6 +12804,7 @@ index 0000000000000000000000000000000000000000..14befd143d9601bc341db054a8fddf95
 +  await wait(1000);
 +  expect(requests()).toBe(2);
 +  unknown();
++  net.down = false;
 +  await wait(3000);
 +  expect(requests()).toBe(3);
 +  expect(remoteState.offline).toBe(false);
@@ -14065,7 +14655,7 @@ index 90611bedb84bca4a23ce4f99105aa70e77739c1c..8ce9e270d0572371594c75121d359f82
 +  <Workspace projectId={project.id} />
 +{/key}
 diff --git a/src/views/ProjectTimeline.svelte b/src/views/ProjectTimeline.svelte
-index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2df98f213 100644
+index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..3713307f7b9968df863ea558ba6c7acf1c872393 100644
 --- a/src/views/ProjectTimeline.svelte
 +++ b/src/views/ProjectTimeline.svelte
 @@ -1,15 +1,17 @@
@@ -14096,7 +14686,7 @@ index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2
 +  import ChatDecisions from "./chat/ChatDecisions.svelte";
    import RoutingDialog from "../lib/RoutingDialog.svelte";
    import ChatIndex from "../lib/ChatIndex.svelte";
-+  import { openLayer } from "../lib/layers";
++  import { covered, openLayer } from "../lib/layers";
    import { questionOptions } from "../lib/questions";
    import { parkMessage, saveMessage } from "../lib/knowledge";
    import { replyTime } from "../lib/replyTime";
@@ -14126,7 +14716,7 @@ index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2
    const items = $derived(timeline.view?.items ?? []);
    // The latest reply, if nothing of yours came after it: its plain-text choices become buttons.
    const lastReply = $derived.by(() => {
-@@ -54,26 +76,84 @@
+@@ -54,26 +76,83 @@
      const ok = await timeline.mutate(() => api.projectChatSend(project.id, opt));
      if (ok !== undefined) await timeline.refresh();
    }
@@ -14195,8 +14785,8 @@ index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2
 +  }
 +
    function onWinKey(e: KeyboardEvent) {
-+    if (e.target instanceof Element && e.target.closest("dialog")) return;
-     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "f") {
+-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "f") {
++    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "f" && !covered(scroller)) {
        e.preventDefault();
 -      showIndex = true;
 +      openIndex();
@@ -14217,7 +14807,7 @@ index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2
    let scroller: HTMLElement | undefined = $state();
    let expanded = $state<Record<string, boolean>>({});
    let picking = $state(false);
-@@ -108,6 +188,43 @@
+@@ -108,6 +187,43 @@
    const reviewerId = $derived(c?.reviewer?.id);
    const seatIds = $derived([coordinatorId, reviewerId].filter((x): x is string => !!x));
    const hasOlder = $derived(c?.has_older);
@@ -14261,10 +14851,12 @@ index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2
    let searchItems = $state.raw<Item[] | null>(null);
    $effect(() => {
      if (!showIndex || !hasOlder) return;
-@@ -119,6 +236,16 @@
+@@ -118,7 +234,17 @@
+     }).catch(e => { if (active) timeline.error = String(e); });
      return () => { active = false; searchItems = null; };
    });
-   const openDecisions = $derived(timeline.canAct ? (c?.decisions ?? []).filter(d => !d.answer && d.project_id === project.id && (!d.thread_id || currentSeat(d.thread_id) || !seatIds.includes(d.thread_id))) : []);
+-  const openDecisions = $derived(timeline.canAct ? (c?.decisions ?? []).filter(d => !d.answer && d.project_id === project.id && (!d.thread_id || currentSeat(d.thread_id) || !seatIds.includes(d.thread_id))) : []);
++  const openDecisions = $derived(timeline.canAct ? (c?.decisions ?? []).filter(d => !d.answer && !projects.decisionsClosed.has(d.id) && d.project_id === project.id && (!d.thread_id || currentSeat(d.thread_id) || !seatIds.includes(d.thread_id))) : []);
 +  let answering = $state<Record<string, boolean>>({});
 +  async function answerPermission(item: Item, allow: boolean) {
 +    if (answering[item.id] || !timeline.canApprove(item) || !currentSeat(item.thread_id)) return;
@@ -14278,7 +14870,7 @@ index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2
    const busy = (s?: string) => !!s && ["starting", "working", "waiting_for_you"].includes(s);
  
    // Built from a fresh copy of the project, so a stale one in memory never undoes other changes.
-@@ -167,11 +294,11 @@
+@@ -167,11 +293,11 @@
      const ok = await timeline.mutate(() => saveMessage(project.id, i.text, "note", "thread", i.thread_id));
      if (ok !== undefined) savedItems[i.id] = true;
    }
@@ -14292,7 +14884,7 @@ index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2
    }
    const SETUP = "Please walk me through setting up Council for this project: check what's configured, explain what's missing or worth changing, and propose the changes one topic at a time.";
    // The setup prompt is offered until it's been used once or dismissed (remembered per project).
-@@ -212,65 +339,97 @@
+@@ -212,65 +338,97 @@
    const scope = $derived(JSON.stringify([project.coordinator_account_id, project.reviewer_account_id, project.both_reply]));
  </script>
  
@@ -14383,9 +14975,8 @@ index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2
 +  <div class="seats card" hidden={!showSeats}>
      <span class="seat row">
 -      <span class="muted">Coordinator</span>
--      <select disabled={!timeline.canAct || changingSeat} value={project.coordinator_account_id ?? ""} onchange={(e) => saveSeat({ coordinator_account_id: e.currentTarget.value || null })} aria-label="Coordinator account">
 +      <b>Coordinator</b>
-+      <select disabled={!timeline.canAct || changingSeat} value={project.coordinator_account_id ?? ""} onchange={(e) => saveSeat({ coordinator_account_id: e.currentTarget.value || null })} aria-label="Coordinator account" onkeydown={(e) => { if (inSelect(e)) e.stopPropagation(); }}>
+       <select disabled={!timeline.canAct || changingSeat} value={project.coordinator_account_id ?? ""} onchange={(e) => saveSeat({ coordinator_account_id: e.currentTarget.value || null })} aria-label="Coordinator account">
          <option value="">pick an account…</option>
 -        {#each app.accounts as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
 +        {#each app.accounts as a (a.id)}<option value={a.id}>{a.name}{#if a.name.toLowerCase() !== a.kind} ({a.kind === "claude" ? "Claude" : "Codex"}){/if}</option>{/each}
@@ -14399,9 +14990,8 @@ index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2
      </span>
      <span class="seat row">
 -      <span class="muted">Second seat</span>
--      <select disabled={!timeline.canAct || changingSeat} value={project.reviewer_account_id ?? ""} onchange={(e) => saveSeat({ reviewer_account_id: e.currentTarget.value || null })} aria-label="Second seat account">
 +      <b>Second seat</b>
-+      <select disabled={!timeline.canAct || changingSeat} value={project.reviewer_account_id ?? ""} onchange={(e) => saveSeat({ reviewer_account_id: e.currentTarget.value || null })} aria-label="Second seat account" onkeydown={(e) => { if (inSelect(e)) e.stopPropagation(); }}>
+       <select disabled={!timeline.canAct || changingSeat} value={project.reviewer_account_id ?? ""} onchange={(e) => saveSeat({ reviewer_account_id: e.currentTarget.value || null })} aria-label="Second seat account">
          <option value="">none</option>
 -        {#each app.accounts.filter((a) => a.id !== project.coordinator_account_id) as a (a.id)}<option value={a.id}>{a.name} ({a.kind === "claude" ? "Claude" : "Codex"})</option>{/each}
 +        {#each app.accounts.filter((a) => a.id !== project.coordinator_account_id) as a (a.id)}<option value={a.id}>{a.name}{#if a.name.toLowerCase() !== a.kind} ({a.kind === "claude" ? "Claude" : "Codex"}){/if}</option>{/each}
@@ -14423,7 +15013,7 @@ index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2
      {#each ["coordinator", "reviewer"] as role}
        {@const kind = role === "coordinator" ? "coordinator" : "reviewer"}
        {@const seat = c?.[kind]}
-@@ -285,50 +444,74 @@
+@@ -285,50 +443,74 @@
        {/if}
      {/each}
    </div>
@@ -14513,7 +15103,7 @@ index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2
        {:else if i.kind === "assistant"}
          <div class="assistant" data-item={i.id} data-seat={i.thread_id}>
            {@render replyHeader(i.thread_id, i)}
-@@ -339,20 +522,21 @@
+@@ -339,20 +521,21 @@
            {/if}
          </div>
        {:else if i.kind === "note"}
@@ -14541,7 +15131,7 @@ index ee743c61e35cc1b8d6402d7f78ae095f4030dbb5..e8357ad800babc239ccaec0d3a0752e2
              </div>
            {:else}<span class="small muted">{i.status}</span>{/if}
          </div>
-@@ -374,70 +558,244 @@
+@@ -374,70 +557,244 @@
        {/if}
      {/each}
      {#if c}<JumpNav {scroller} reveal={() => c?.has_older && timeline.older(true)} key={"project:" + project.id} mine=".user" />{/if}
@@ -15578,6 +16168,19 @@ index 2823600b84c8cc573356521cf1200b0387659b2e..975d49624d57448309998c1196ec5943
    .tile { display: flex; flex-direction: column; gap: 6px; padding: 8px; }
    .tile.approved { border-color: var(--ok, #2a9d55); }
    .tile.changes { border-color: var(--warn); }
+diff --git a/src/views/WorkerTimeline.svelte b/src/views/WorkerTimeline.svelte
+index 565728b2d608c9fc90d62f5825c780eb6e9f936f..433dd65f9880908ca29777781d0910913c574e8b 100644
+--- a/src/views/WorkerTimeline.svelte
++++ b/src/views/WorkerTimeline.svelte
+@@ -467,7 +467,7 @@
+     {/if}
+ 
+     {#if !historyOnly}
+-    {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
++    {#each timeline.canAct ? (v.decisions ?? []).filter(d => !d.answer && d.thread_id === id && !projects.decisionsClosed.has(d.id)) : [] as d (d.id)}<DecisionCard {d} canAnswer={() => timeline.canAct} />{/each}
+     <div class="composer card" use:imageInput={{ draft, enabled: canAttach, scope }}>
+       <Attachments {draft} />
+       <textarea rows="2" use:dictationTarget={onDictation} bind:value={draft.text} onkeydown={onKey} placeholder={t.cloud && t.backend === "codex" ? "Send a follow-up turn to Codex…" : claudeWeb ? "Send a follow-up to Claude on the web…" : busy ? "Message the worker (it reads this mid-task)…" : v.running ? "Message the worker…" : "Send a message to resume the worker…"} aria-label="Message"></textarea>
 diff --git a/src/views/chat/ChatDecisions.svelte b/src/views/chat/ChatDecisions.svelte
 new file mode 100644
 index 0000000000000000000000000000000000000000..df2acfac6d30c9f85163b44ff2919b24e8f6d6d9
