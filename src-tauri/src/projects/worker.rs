@@ -1463,6 +1463,7 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             drain = true;
         }
     }
+    let reminder = super::visual_output::reminder(&thread);
     let mut monitor = thread.cloud_monitor.unwrap_or_default();
     monitor.restore_clock(thread.started_at, now_ms());
     let mut retries = 0;
@@ -1513,6 +1514,10 @@ async fn run_cloud(st: Arc<AppState>, sink: Sink, thread: Thread, launch: CloudL
             Some(it) if it.label == "Coordinator" => format!("[Coordinator]: {}", it.text),
             Some(it) => it.text.clone(),
             None => initial.take().expect("initial cloud prompt"),
+        };
+        let msg = match item.as_ref().and(reminder.as_ref()) {
+            Some(more) => format!("{msg}\n\n{more}"),
+            None => msg,
         };
         // A passive monitor or a completed turn may have released its
         // planner slot. Reserve under the registration lock for each FIFO

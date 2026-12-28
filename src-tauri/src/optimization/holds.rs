@@ -54,7 +54,9 @@ const FIELDS: &str =
 type Row = (Hold, Task, Option<String>, Option<String>, Option<String>);
 
 fn row(r: &rusqlite::Row<'_>) -> Result<Row> {
-    let task: Task = serde_json::from_str(&r.get::<_, String>(3)?)?;
+    let mut task: Task = serde_json::from_str(&r.get::<_, String>(3)?)?;
+    // Every hold is a cloud launch. Its saved definition stays as it is.
+    crate::projects::visual_output::scope_entry(&mut task.facts, &task.id);
     let hold = Hold {
         row: r.get(0)?,
         project: r.get(1)?,

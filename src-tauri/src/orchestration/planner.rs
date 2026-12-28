@@ -48,7 +48,7 @@ fn counts(value: &Value) -> Result<Counts<'_>, String> {
 }
 
 // Lexical repo-relative paths only. The caller resolves symlinks in its checkout.
-fn canonical(path: &str) -> Result<String, String> {
+pub(crate) fn canonical(path: &str) -> Result<String, String> {
     let path = path.replace('\\', "/");
     let invalid = || format!("invalid ownership path {path:?}");
     if path.starts_with('/') || path.contains([':', '\0']) {

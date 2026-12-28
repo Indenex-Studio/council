@@ -11,8 +11,16 @@ pub fn facts(store: &Store, id: &str) -> Result<Value> {
     Ok(serde_json::from_str(body.as_deref().unwrap_or("{}"))?)
 }
 
-use crate::{projects::{cloud_capacity::lost, status::RUNNING, web_turns}, state::AppState, store::{now_ms, Thread}};
+use crate::{projects::{cloud_capacity::lost, status::RUNNING, visual_output, web_turns}, state::AppState, store::{now_ms, Thread}};
 use std::collections::HashMap;
+
+/// [`facts`] with the files this worker really writes (see [`visual_output`]). For reservations
+/// only: whatever identifies the assignment uses the saved facts.
+fn claims(store: &Store, t: &Thread) -> Result<Value> {
+    let mut v = facts(store, &t.id)?;
+    visual_output::scope_facts(&mut v, t);
+    Ok(v)
+}
 
 pub fn validate_task(
     store: &Store,
@@ -150,7 +158,7 @@ fn known_files(store: &Store, peer: &Thread) -> Result<Vec<String>> {
     if let Some(changed) = crate::projects::autopilot::changed_files(store, &peer.id)? {
         return Ok(changed);
     }
-    Ok(facts(store, &peer.id)?["files"].as_array().into_iter().flatten().filter_map(|f| planner::reservable(f.as_str()?)).collect())
+    Ok(claims(store, peer)?["files"].as_array().into_iter().flatten().filter_map(|f| planner::reservable(f.as_str()?)).collect())
 }
 
 /// What a peer without a slot holds. `expired` says that its last sign is `KEEP_FILES_MS` old.
@@ -344,7 +352,7 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
         return Ok(None);
     }
     let store = &st.store;
-    let task = facts(store, &t.id)?;
+    let task = claims(store, t)?;
     let mut config = json!({});
     for p in routing::layers(store, &t.backend, Some(&t.project_id), Some(&t.id), None)? {
         for k in ["profile", "max_parallel", "max_retries", "provider_caps"] {
@@ -439,7 +447,7 @@ fn planner_state(st: &AppState, t: &Thread) -> Result<Option<(Value, Capacity)>>
         if peer.project_id != t.project_id || (!holds && !dependencies.contains(&peer.id)) {
             continue;
         }
-        let mut row = facts(store, &peer.id)?;
+        let mut row = claims(store, peer)?;
         row["id"] = json!(peer.id);
         row["provider"] = json!(peer.backend);
         row["status"] = json!(if active {

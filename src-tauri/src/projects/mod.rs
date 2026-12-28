@@ -38,6 +38,7 @@ pub mod routine;
 pub mod status;
 mod steps;
 pub(crate) mod throughput;
+pub(crate) mod visual_output;
 pub mod worker;
 pub(crate) mod web_turns;
 pub(crate) mod web_watch;
@@ -930,7 +931,7 @@ async fn start_cloud_thread(st: Arc<AppState>, sink: Sink, project: &Project, ac
         return fail(e);
     }
     if thread.visual && account.kind == BackendKind::Claude {
-        return fail(anyhow::anyhow!("Graphical Claude cloud work is unsupported. Codex cloud workers capture screenshots and commit them under .council/visuals/"));
+        return fail(anyhow::anyhow!("Graphical Claude cloud work is unsupported. Codex cloud workers capture screenshots and commit them on their branch"));
     }
     let base = project.base_branch.clone().unwrap_or_else(|| "main".into());
     let claude = account.kind == BackendKind::Claude;

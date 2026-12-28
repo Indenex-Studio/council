@@ -3,6 +3,7 @@
 use super::work_queue as queue;
 use crate::{
     orchestration::{self, dispatch, planner},
+    projects::visual_output,
     state::AppState,
     store::{Store, Thread},
 };
@@ -282,7 +283,7 @@ impl queue::Host for Host {
         })
     }
 
-    fn plan(&self, project: &str, tasks: Vec<Value>) -> Value {
+    fn plan(&self, project: &str, mut tasks: Vec<Value>) -> Value {
         if project != self.worker.project_id {
             return Value::Null;
         }
@@ -296,6 +297,14 @@ impl queue::Host for Host {
                 .collect();
             return planner::plan(&json!({"tasks":rows}));
         };
+        for row in &mut tasks {
+            let Some(id) = row["id"].as_str().map(str::to_owned) else { continue };
+            // A row whose place isn't known keeps what it declared.
+            let cloud = if id == self.worker.id { self.worker.cloud } else { self.unregistered.get(&id) == Some(&true) };
+            if cloud {
+                visual_output::scope_entry(row, &id);
+            }
+        }
         let Some(row) = tasks.iter().find(|v| v["id"] == self.worker.id) else {
             return Value::Null;
         };

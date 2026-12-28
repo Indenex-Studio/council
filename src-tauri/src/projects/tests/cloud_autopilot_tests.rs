@@ -885,6 +885,59 @@ async fn cloud_images_are_read_from_the_branch() {
     assert!(autopilot::push_for_review(&st, &t, &"a".repeat(40)).await.is_err());
 }
 
+/// Images from before each worker had its own folder are shown like new ones, and the user's approval
+/// is for the images they saw, at the commit they were on.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_and_new_image_folders_keep_the_approval_bound_to_its_commit() {
+    let (d, mut st, _sink, t) = delivered_cloud_fixture(BackendKind::Codex).await;
+    // Council's data is under the home folder, as on a real computer.
+    Arc::get_mut(&mut st).unwrap().paths.home = d.path().into();
+    st.settings.write().unwrap().notifications = false;
+    st.store.set_thread_visual(&t.id, true).unwrap();
+    let t = st.store.thread(&t.id).unwrap();
+    let (root, repo, origin, work) = (d.path(), d.path().join("repo"), d.path().join("origin.git"), d.path().join("cloud"));
+    git::git(root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+    git::git(&repo, &["push", "-q", "origin", "main"]).unwrap();
+    git::git(root, &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]).unwrap();
+    let own = crate::projects::visual_output::of(&t).unwrap();
+    let paths = [".council/visuals/login.png".to_string(), format!("{own}/login.png")];
+    for (n, path) in paths.iter().enumerate() {
+        fs::create_dir_all(work.join(path).parent().unwrap()).unwrap();
+        fs::write(work.join(path), [b"\x89PNG\r\n\x1a\n".as_slice(), &[n as u8]].concat()).unwrap();
+    }
+    let head = push(root, &work, "feature");
+
+    let account = t.account_id.as_deref().unwrap();
+    let seat = st.store.create_thread_kind(&t.project_id, "Seat", "Coordinate", "codex", account, None, "read_only", "user", "coordinator").unwrap();
+    let grant = crate::mcp::Grant { owner: crate::mcp::Owner::Coordinator, project_id: t.project_id.clone(), thread_id: seat.id };
+    let mut images = vec![];
+    for (n, path) in paths.iter().enumerate() {
+        let shared = crate::mcp::tools::call(&st, &grant, "share_media", &serde_json::json!({"id": t.id, "path": path, "kind": "final", "caption": path})).await.unwrap();
+        let id = serde_json::from_str::<serde_json::Value>(&shared).unwrap()["visual"].as_str().unwrap().to_string();
+        let v = st.store.visual(&id).unwrap();
+        assert_eq!((v.thread_id.as_deref(), v.kind.as_str()), (Some(t.id.as_str()), "final"));
+        let stored = fs::read(crate::visuals::dir(&st.paths.data, &t.project_id).join(&v.file)).unwrap();
+        assert_eq!(stored.last(), Some(&(n as u8)), "the same name in two folders is two images");
+        images.push(id);
+    }
+    st.store.add_item(&t.id, "review", "Reviewer", "checked",
+        Some(&serde_json::json!({"passed": true, "branch": t.branch, "expected_sha": head, "commit": head})), Some("passed"), None).unwrap();
+    assert!(crate::projects::publication::completion_gate(&st, &t).await.is_err(), "nobody approved it yet");
+    let card = st.store.request_signoff(&t.project_id, &grant.thread_id, "Coordinator", "Approve?", &images, &t.id, &head).unwrap();
+    assert_eq!(card.signoff_sha.as_ref(), Some(&head));
+    assert!(st.store.resolve_signoff(&card.id, "Approve", Some(&head)).unwrap().1.is_some());
+    assert_eq!(crate::projects::publication::completion_gate(&st, &t).await.unwrap(), head);
+
+    // Moving the old image is a new commit, which nobody approved.
+    git::git(&work, &["mv", "-f", &paths[0], &paths[1]]).unwrap();
+    let moved = push(root, &work, "moved");
+    st.store.add_item(&t.id, "review", "Reviewer", "checked",
+        Some(&serde_json::json!({"passed": true, "branch": t.branch, "expected_sha": moved, "commit": moved})), Some("passed"), None).unwrap();
+    let error = crate::projects::publication::completion_gate(&st, &t).await.unwrap_err().to_string();
+    assert!(error.to_lowercase().contains("visual") || error.contains("sign"), "{error}");
+}
+
 /// The old finish is under review when the user sends more work: its pass can't end that work.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_old_finish_under_review_cannot_end_newer_work() {

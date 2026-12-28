@@ -13,6 +13,7 @@ mod prerequisites;
 mod reservation_release;
 mod throughput;
 mod review_delivery;
+mod visual_folders;
 
 fn host(root: &Path) -> (Arc<AppState>, [String; 2], Account) {
     let (mut st, mut config, first, _, account) = fixture();
