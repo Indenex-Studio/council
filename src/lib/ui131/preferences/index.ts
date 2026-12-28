@@ -2,8 +2,11 @@
 // Data only: nothing here touches the page, and nothing in the app uses it yet.
 //
 // Theme, font, text size and zoom stay in the Settings fields they already have. What has no field
-// yet (weight, spacing, project overrides) lives in one versioned record, `ui_preferences`, which the
-// backend still has to learn. Until then those saves are refused before anything is written.
+// yet (weight, spacing, project overrides) lives in one versioned record, `ui_preferences`.
+//
+// Saving never sends whole settings: a copy read a moment ago would undo what was changed since, such as
+// turning approvals off. It needs a backend command that changes only preferences, which doesn't exist
+// yet. Until then every save is refused and nothing is written.
 // The contract is in docs/ui131-preferences.md.
 import type { Settings } from "../../api.svelte";
 import { FONTS } from "../../fonts";
@@ -218,6 +221,7 @@ export function typographyCss(t: Typography) {
 }
 
 // ---- changing (pure: a new Settings, or the same object when nothing changes) ----
+// The results are for showing and comparing. Don't save them with settingsSet: use the store below.
 
 /** The record ready to be changed: a legacy one is stamped and keeps the look it had. */
 function writable(settings: PreferenceSettings): Obj {
@@ -312,10 +316,30 @@ export function resetTypography(settings: PreferenceSettings, scope: Scope, pres
 
 // ---- loading and saving ----
 
-/** Where settings are kept. In the app: api.settingsGet, and app.saveSettings returning app.settings. */
+const STORED_KEYS = [...FIELD_KEYS, RECORD_KEY] as const;
+/** Everything a save may contain. Nothing else in Settings is ever sent. */
+export type StoredPreferences = Partial<Record<(typeof STORED_KEYS)[number], unknown>>;
+
+/** `expected` holds the value last read for exactly the keys in `changes`. */
+export interface PreferencePatch {
+  expected: StoredPreferences;
+  changes: StoredPreferences;
+}
+/** `settings` are the backend's current ones, whether or not the patch was applied. */
+export interface PatchAnswer {
+  applied: boolean;
+  settings: PreferenceSettings;
+}
+
 export interface PreferencePort {
+  /** api.settingsGet */
   read(): Promise<PreferenceSettings>;
-  write(settings: PreferenceSettings): Promise<PreferenceSettings>;
+  /**
+   * The backend command that, in one step nothing else can come between, checks `expected` against the
+   * current values and then changes only `changes`, or changes nothing (docs/ui131-preferences.md).
+   * Leave it out while the backend has none. Never build it from settingsSet.
+   */
+  patch?(patch: PreferencePatch): Promise<PatchAnswer>;
 }
 
 export type LoadResult =
@@ -328,9 +352,13 @@ export type SaveResult =
   | { ok: true; written: boolean; settings: PreferenceSettings }
   /**
    * unavailable: the read or write failed (a failed write may still have arrived; load again to know).
-   * not_kept: the backend answered with other values. Otherwise nothing was written.
+   * not_kept: the backend answered with other values. Otherwise nothing was written:
+   * unsupported: this backend can't change preferences alone.
+   * conflict: they kept being changed elsewhere meanwhile.
    */
-  | { ok: false; reason: PreferenceErrorCode | "unavailable" | "not_kept"; message: string };
+  | { ok: false; reason: PreferenceErrorCode | "unavailable" | "not_kept" | "conflict"; message: string };
+
+const ATTEMPTS = 3;
 
 /** Order doesn't matter: the backend sorts the keys of a table. */
 function same(a: unknown, b: unknown): boolean {
@@ -343,7 +371,8 @@ function same(a: unknown, b: unknown): boolean {
 
 /**
  * Use one store for the whole app. Its calls run one after another, each save on freshly read settings, so
- * quick changes don't undo each other. Loading never writes, and a save changes only the preferences asked for.
+ * quick changes don't undo each other. Loading never writes. A save sends only the preferences it changes, and is
+ * worked out again when they were changed elsewhere since they were read.
  */
 export function createPreferenceStore(port: PreferencePort) {
   let last: Promise<unknown> = Promise.resolve();
@@ -364,13 +393,25 @@ export function createPreferenceStore(port: PreferencePort) {
   const save = (change: (s: PreferenceSettings) => PreferenceSettings) =>
     queued(async (): Promise<SaveResult> => {
       try {
-        const before = await read();
-        const wanted = change(before);
-        if (wanted === before) return { ok: true, written: false, settings: before };
-        const settings = await port.write(wanted);
-        const kept = [...FIELD_KEYS, RECORD_KEY].every((k) => same(own(settings, k), own(wanted, k)));
-        if (!kept) return { ok: false, reason: "not_kept", message: "Council didn't keep these appearance settings." };
-        return { ok: true, written: true, settings };
+        let before = await read();
+        for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+          const wanted = change(before);
+          const keys = STORED_KEYS.filter((k) => !same(own(before, k), own(wanted, k)));
+          if (!keys.length) return { ok: true, written: false, settings: before };
+          // The record is how a backend says it has the command.
+          if (!port.patch || recordState(before) === "unsupported") {
+            throw new PreferenceError("unsupported", "This version of Council can't save appearance settings safely yet.");
+          }
+          const only = (from: PreferenceSettings): StoredPreferences => Object.fromEntries(keys.map((k) => [k, own(from, k)]));
+          const { applied, settings } = await port.patch({ expected: only(before), changes: only(wanted) });
+          if (!isObj(settings)) throw new Error("Council's settings could not be read.");
+          if (applied === true) {
+            if (keys.every((k) => same(own(settings, k), own(wanted, k)))) return { ok: true, written: true, settings };
+            return { ok: false, reason: "not_kept", message: "Council didn't keep these appearance settings." };
+          }
+          before = settings;
+        }
+        return { ok: false, reason: "conflict", message: "Appearance settings were being changed elsewhere. Try again." };
       } catch (e) {
         return { ok: false, reason: e instanceof PreferenceError ? e.code : "unavailable", message: message(e) };
       }

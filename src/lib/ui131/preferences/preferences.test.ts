@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BOUNDS, PRESETS, PreferenceError, createPreferenceStore, migratePreferences, recordState, resetTypography,
-  resolvePreferences, setPreferences, typographyCss, type PreferencePort, type PreferenceSettings,
+  resolvePreferences, setPreferences, typographyCss, type PatchAnswer, type PreferencePatch, type PreferencePort, type PreferenceSettings,
 } from "./index";
 import { resolveTheme } from "../../themes";
 
@@ -11,6 +11,7 @@ const base = {
   auto_approve: "all", max_workers: 7, worker_rules: "Be kind.", devices: [{ name: "desk" }], future_setting: { a: [1, 2] },
 };
 type Extra = Record<string, unknown>;
+type Store = ReturnType<typeof createPreferenceStore>;
 const old = (x: Extra = {}) => ({ ...structuredClone(base), ...x }) as unknown as PreferenceSettings;
 const legacy = (x: Extra = {}) => old({ ui_preferences: {}, ...x });
 const current = (record: Extra = {}, x: Extra = {}) => old({ ui_preferences: { version: 1, preset: "classic", ...record }, ...x });
@@ -25,20 +26,27 @@ const rest = (s: PreferenceSettings) => {
   return others;
 };
 
-/** A backend that keeps settings as JSON; `schema: false` drops the record like today's does. */
-function backend(initial: PreferenceSettings, schema = true) {
+/** A backend that follows docs/ui131-preferences.md. `elsewhere` is another window saving settings. */
+function backend(initial: PreferenceSettings) {
   let disk = JSON.stringify(initial);
+  const get = () => JSON.parse(disk) as PreferenceSettings;
+  const canon = (v: unknown): string => JSON.stringify(v, (_, x) =>
+    x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x);
   const port = {
-    read: vi.fn(async () => JSON.parse(disk) as PreferenceSettings),
-    write: vi.fn(async (s: PreferenceSettings) => {
-      const kept = JSON.parse(JSON.stringify(s));
-      if (!schema) delete kept.ui_preferences;
-      disk = JSON.stringify(kept);
-      return JSON.parse(disk) as PreferenceSettings;
+    read: vi.fn(async () => get()),
+    patch: vi.fn(async (p: PreferencePatch): Promise<PatchAnswer> => {
+      const { expected, changes } = JSON.parse(JSON.stringify(p)) as PreferencePatch;
+      const now = get() as unknown as Extra;
+      expect(Object.keys(expected).sort()).toEqual(Object.keys(changes).sort());
+      for (const k of Object.keys(changes)) expect(PATCHABLE).toContain(k);
+      const applied = Object.entries(expected).every(([k, v]) => canon(now[k]) === canon(v));
+      if (applied) disk = JSON.stringify({ ...now, ...changes });
+      return { applied, settings: get() };
     }),
   } satisfies PreferencePort;
-  return { port, disk: () => JSON.parse(disk) as PreferenceSettings };
+  return { port, disk: get, elsewhere: (x: Extra) => void (disk = JSON.stringify({ ...get(), ...x })) };
 }
+const PATCHABLE = ["theme", "theme_light", "theme_dark", "font", "text_size", "ui_zoom", "ui_preferences"];
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -259,7 +267,7 @@ describe("loading and saving", () => {
         const b = backend(s);
         const store = createPreferenceStore(b.port);
         for (const id of ["p1", "p2", null, "p1"]) expect((await store.load(id)).ok).toBe(true);
-        expect(b.port.write).not.toHaveBeenCalled();
+        expect(b.port.patch).not.toHaveBeenCalled();
         expect(b.disk()).toEqual(s);
       }
       expect(browser).not.toHaveBeenCalled();
@@ -286,14 +294,14 @@ describe("loading and saving", () => {
     const store = createPreferenceStore(b.port);
     expect(await store.set("global", { weight: 500, font: "inter" })).toMatchObject({ ok: true, written: false });
     expect(await store.migrate()).toMatchObject({ ok: true, written: false });
-    expect(b.port.write).not.toHaveBeenCalled();
+    expect(b.port.patch).not.toHaveBeenCalled();
   });
 
   it("doesn't lose quick changes, or a setting saved elsewhere in between", async () => {
     const b = backend(legacy());
     const store = createPreferenceStore(b.port);
     await store.load();
-    await b.port.write({ ...b.disk(), max_workers: 12 });
+    b.elsewhere({ max_workers: 12 });
     await Promise.all([
       store.set("global", { weight: 500 }), store.set("global", { weight: 520 }), store.set("global", { word_spacing: 60 }),
       store.set({ project: "p" }, { font: "lexend" }),
@@ -320,10 +328,10 @@ describe("loading and saving", () => {
     const store = createPreferenceStore(b.port);
     let release!: () => void;
     const held = new Promise<void>((r) => (release = r));
-    const write = b.port.write.getMockImplementation()!;
-    b.port.write.mockImplementationOnce(async (s) => (await held, write(s)));
+    const apply = b.port.patch.getMockImplementation()!;
+    b.port.patch.mockImplementationOnce(async (p) => (await held, apply(p)));
     const first = store.set("global", { word_spacing: 50 });
-    await vi.waitFor(() => expect(b.port.write).toHaveBeenCalled());
+    await vi.waitFor(() => expect(b.port.patch).toHaveBeenCalled());
     const scope = { project: "a" };
     const patch: { weight?: number; line_height?: number; font?: string } = { weight: 450, line_height: 180 };
     const second = store.set(scope, patch);
@@ -341,18 +349,74 @@ describe("loading and saving", () => {
     });
   });
 
-  it("refuses what today's backend would drop, before writing, and still saves the old fields", async () => {
-    const b = backend(old(), false);
-    const store = createPreferenceStore(b.port);
-    expect(await store.set("global", { weight: 500 })).toMatchObject({ ok: false, reason: "unsupported" });
-    expect(await store.set({ project: "p" }, { font: "lexend" })).toMatchObject({ ok: false, reason: "unsupported" });
-    expect(await store.resetTypography("global")).toMatchObject({ ok: false, reason: "unsupported" });
-    // One refused value refuses the whole change.
-    expect(await store.set("global", { font: "lexend", weight: 500 })).toMatchObject({ ok: false, reason: "unsupported" });
-    expect(await store.set("global", { font: "plex", weight: 5 })).toMatchObject({ ok: false, reason: "invalid" });
-    expect(b.port.write).not.toHaveBeenCalled();
-    expect(await store.set("global", { font: "lexend" })).toMatchObject({ ok: true, written: true });
-    expect(b.disk()).toEqual(old({ font: "lexend" }));
+  /** Runs `then` after the store has read the settings and before its patch arrives. */
+  function between(b: ReturnType<typeof backend>, then: () => void) {
+    const read = b.port.read.getMockImplementation()!;
+    b.port.read.mockImplementationOnce(async () => {
+      const s = await read();
+      then();
+      return s;
+    });
+  }
+
+  it("never brings back approvals or limits that were changed while it was saving", async () => {
+    const saves = [
+      (s: Store) => s.set("global", { font: "lexend" }), (s: Store) => s.set("global", { weight: 500 }),
+      (s: Store) => s.set({ project: "p" }, { theme: "navy" }), (s: Store) => s.resetTypography("global"), (s: Store) => s.migrate(),
+    ];
+    for (const save of saves) {
+      const b = backend(legacy({ auto_approve: "all", max_workers: 7 }));
+      between(b, () => b.elsewhere({ auto_approve: "off", max_workers: 2 }));
+      const r = await save(createPreferenceStore(b.port));
+      expect(r).toMatchObject({ ok: true, written: true, settings: { auto_approve: "off", max_workers: 2 } });
+      expect(b.disk()).toMatchObject({ auto_approve: "off", max_workers: 2 });
+      expect(rest(b.disk())).toEqual(rest(legacy({ auto_approve: "off", max_workers: 2 })));
+      expect(b.port.patch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("sends only the values that change", async () => {
+    const b = backend(legacy());
+    await createPreferenceStore(b.port).set("global", { font: "lexend", text_size: 15 });
+    expect(b.port.patch.mock.calls).toEqual([[{ expected: { font: "inter" }, changes: { font: "lexend" } }]]);
+  });
+
+  it("works a save out again when preferences were changed elsewhere, keeping both", async () => {
+    const b = backend(current());
+    between(b, () => b.elsewhere({ ui_preferences: { version: 1, preset: "classic", projects: { other: { weight: 600 } } }, auto_approve: "off" }));
+    expect(await createPreferenceStore(b.port).set({ project: "p" }, { weight: 500 })).toMatchObject({ ok: true, written: true });
+    expect(own(b.disk()).projects).toEqual({ other: { weight: 600 }, p: { weight: 500 } });
+    expect(b.disk().auto_approve).toBe("off");
+    // A newer Council got there first: its record stays.
+    const c = backend(current());
+    between(c, () => c.elsewhere({ ui_preferences: { version: 2 } }));
+    expect(await createPreferenceStore(c.port).set("global", { weight: 500 })).toMatchObject({ ok: false, reason: "newer" });
+    expect(own(c.disk())).toEqual({ version: 2 });
+  });
+
+  it("gives up without writing when the conflict doesn't end", async () => {
+    const b = backend(legacy());
+    b.port.patch.mockImplementation(async () => ({ applied: false, settings: b.disk() }));
+    expect(await createPreferenceStore(b.port).set("global", { font: "lexend" })).toMatchObject({ ok: false, reason: "conflict" });
+    expect(b.port.patch).toHaveBeenCalledTimes(3);
+    expect(b.disk()).toEqual(legacy());
+  });
+
+  it("refuses every save, with nothing sent, unless the backend can change preferences alone", async () => {
+    const noRecord = backend(old()), noCommand = backend(legacy());
+    for (const [b, port] of [[noRecord, noRecord.port], [noCommand, { read: noCommand.port.read }]] as const) {
+      const before = b.disk();
+      const store = createPreferenceStore(port);
+      for (const save of [
+        store.set("global", { font: "lexend" }), store.set("global", { weight: 500 }), store.set({ project: "p" }, { font: "lexend" }),
+        store.set("global", { font: "lexend", weight: 500 }), store.resetTypography("global"),
+      ]) expect(await save).toMatchObject({ ok: false, reason: "unsupported" });
+      expect(await store.set("global", { font: "plex", weight: 5 })).toMatchObject({ ok: false, reason: "invalid" });
+      expect(await store.set("global", { font: "inter" })).toMatchObject({ ok: true, written: false });
+      expect((await store.load()).ok).toBe(true);
+      expect(b.port.patch).not.toHaveBeenCalled();
+      expect(b.disk()).toEqual(before);
+    }
   });
 
   it("reports settings that can't be read or written, then recovers", async () => {
@@ -365,8 +429,8 @@ describe("loading and saving", () => {
     expect((await store.load()).ok).toBe(false);
     b.port.read.mockRejectedValueOnce(new Error("backend gone"));
     expect(await store.set("global", { weight: 500 })).toMatchObject({ ok: false, reason: "unavailable" });
-    expect(b.port.write).not.toHaveBeenCalled();
-    b.port.write.mockRejectedValueOnce(new Error("disk full"));
+    expect(b.port.patch).not.toHaveBeenCalled();
+    b.port.patch.mockRejectedValueOnce(new Error("disk full"));
     expect(await store.set("global", { weight: 500 })).toEqual({ ok: false, reason: "unavailable", message: "disk full" });
     expect(b.disk()).toEqual(legacy({ font: "lexend" }));
     expect(await store.set("global", { weight: 500 })).toMatchObject({ ok: true });
@@ -376,13 +440,14 @@ describe("loading and saving", () => {
   it("notices a backend that kept something else, but not a new key order", async () => {
     const b = backend(legacy());
     const store = createPreferenceStore(b.port);
-    b.port.write.mockImplementationOnce(async (s) => {
-      const r = own(s);
-      return { ...s, ui_preferences: Object.fromEntries(Object.entries(r).reverse()) };
+    const apply = b.port.patch.getMockImplementation()!;
+    b.port.patch.mockImplementationOnce(async (p) => {
+      const { applied, settings } = await apply(p);
+      return { applied, settings: { ...settings, ui_preferences: Object.fromEntries(Object.entries(own(settings)).reverse()) } };
     });
     expect((await store.set("global", { weight: 500 })).ok).toBe(true);
-    b.port.write.mockImplementationOnce(async (s) => ({ ...s, ui_preferences: {} }));
-    expect(await store.set("global", { weight: 500 })).toMatchObject({ ok: false, reason: "not_kept" });
+    b.port.patch.mockImplementationOnce(async () => ({ applied: true, settings: legacy() }));
+    expect(await store.set("global", { weight: 600 })).toMatchObject({ ok: false, reason: "not_kept" });
   });
 });
 
