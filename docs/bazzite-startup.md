@@ -122,22 +122,34 @@ prove little, because Podman's events go through the same journal that may have 
 
 For a container that isn't running, `distrobox-enter` starts it and then reads `podman logs --since … -f` until a line
 begins with `container_setup_done`. It checks whether the container still runs only when `podman logs` ends, and
-that doesn't happen while the container runs. `distrobox-init` prints the line once, just before its keepalive
-loop. Running the real script against a stand-in `podman` ([fixture](bazzite-startup/enter_fixture.py)):
+that normally doesn't happen while the container runs. `distrobox-init` prints the line once, just before its keepalive
+loop. Because it runs with `--verbose`, the shell first logs its own trace of that step as a separate line,
+`+ printf 'container_setup_done\n'` (without the quotes in dash). `distrobox-enter` ignores lines that begin with `+`, so the
+trace doesn't count.
+
+Running the real script against a stand-in `podman`, in bash and in dash ([fixture](bazzite-startup/enter_fixture.py)):
 
 | Case | Result, both versions |
 |---|---|
 | The line arrives | Enters |
-| The line doesn't arrive, the container runs | Still waiting when the test stopped it after 6 s; the source has no limit |
-| `podman logs` ends early, the line is in the log | Reads the log again and enters |
+| The line doesn't arrive, the container runs | Still waiting when the test stopped it after 5 s; the source has no limit |
+| Only the shell's trace of the line arrives | The same |
+| `podman logs` ends early. The next one shows the line and keeps running | Reads the log again and enters |
+| The same, but the one that shows the line ends as well | **A race: enters or exits with 1** (below) |
 | `podman start` fails with 125 | Exits with 125 at once, no second try |
 | The container already runs | Enters without reading the log |
 
-The app-menu entry has `Terminal=false`, so neither fault shows the user anything.
+The app-menu entry has `Terminal=false`, so none of these failures shows the user anything.
+
+The race: after reading the line, the script runs `kill` on its `podman logs` (line 758) under `set -o errexit`. If that process
+has already ended and the shell has noticed, `kill` fails and the script exits with 1 without entering, although the container is
+ready. If it still runs, the script enters. The fixture forces each outcome. With `|| :` after the `kill`, the
+case that exited with 1 entered every time as well. A following `podman logs` normally runs as long as the container, so this needs it to fail or end right
+then. It isn't the reported hang, and opening Council again gets past it.
 
 ### A stored line can still be skipped
 
-The third row works because `distrobox-enter` reads again from the same start time. That finds a line only if Podman hands
+When `podman logs` ends early, `distrobox-enter` reads again from the same start time. That finds a line only if Podman hands
 it on. Being in the journal isn't enough. Podman's log reader (`container_log_linux.go`, 5.8.11) keeps an entry only if all
 of these hold:
 
@@ -224,14 +236,26 @@ would hide a line with a wrong time, just as Podman does.
 
 ```
 podman inspect --type container --format "{{.Id}} {{.State.StartedAt}} {{.HostConfig.LogConfig.Type}}" claude
-journalctl -b -o json --output-fields=MESSAGE,CONTAINER_ID_FULL,_UID -g container_setup_done CONTAINER_NAME=claude
+journalctl -b -o json --output-fields=MESSAGE,CONTAINER_ID_FULL,_UID MESSAGE=container_setup_done CONTAINER_NAME=claude
 ```
+
+`MESSAGE=` matches the whole line. Don't search with `-g container_setup_done`: it also finds the shell's trace, so a lost line would
+look stored ([fixture](bazzite-startup/marker_query_fixture.py), with real traces from bash and dash).
 
 | Result | Meaning |
 |---|---|
-| A line from this start with this id and user, received after the start | Podman should have handed it on. The rate limit isn't the cause |
-| A line from this start with an earlier time, another id or another user | Stored but skipped. The rate limit isn't the cause |
+| A line from this start with this id and user, received after the start | Podman should have handed it on. The line wasn't dropped |
+| A line from this start with an earlier time, another id or another user | Stored but skipped. The line wasn't dropped |
 | Only lines from other starts, or none | Not stored, or removed since. Go on below |
+
+If it wasn't stored, the trace is worth a look by itself:
+
+```
+journalctl -b -o json --output-fields=MESSAGE,CONTAINER_ID_FULL,_UID -g "^\+ printf .?container_setup_done" CONTAINER_NAME=claude
+```
+
+A trace from this start **without** the line means that the container reached that step and the line itself wasn't stored. The trace is written just
+before it, at the same level, so the limit can fall exactly between the two. No trace either says only that the loss began earlier.
 
 Then, was anything suppressed at that moment?
 
@@ -248,7 +272,7 @@ What that can show is limited (`journald-manager.c:1291–1311`):
 | Evidence | Strength |
 |---|---|
 | A suppression notice around that time | Suppression happened. It may have been another pool or other lines |
-| Also: line not stored, and this start's other lines break off within the 30 s before the notice, while the container reached keepalive | Strong circumstantial evidence that the line was dropped |
+| Also: line not stored, and this start's other lines (its trace included) break off within the 30 s before the notice, while the container reached keepalive | Strong circumstantial evidence that the line was dropped |
 | Also: the busy program logged at NOTICE or INFO | Stronger still, and shows who used up the pool |
 | No notice | Doesn't rule it out |
 | **Proof** | Not possible afterwards: journald keeps no record of what it dropped |

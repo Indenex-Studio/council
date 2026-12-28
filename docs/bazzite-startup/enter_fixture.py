@@ -15,7 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 
-WAIT = 6  # Seconds without returning that count as "still waiting".
+WAIT = 5  # Seconds without returning that count as "still waiting".
 
 PODMAN = r'''#!/usr/bin/env python3
 import os, sys, time
@@ -43,11 +43,18 @@ elif a[0] == "inspect":
 elif a[0] == "logs":
     n = (d / "calls").read_text().split().count("logs")
     print("distrobox: Installing basic packages...", flush=True)
-    if mode == "log-ends":  # `logs -f` ends at once and the marker is only there the third time.
-        if n >= 3:
-            print("container_setup_done", flush=True)
-        sys.exit(0)
-    if mode != "marker-lost":
+    if mode.startswith("log-ends"):  # `logs -f` ends at once; the marker is only there the third time.
+        if n < 3:
+            sys.exit(0)
+        if mode == "log-ends-again":
+            # The third one ends too. The script runs a command for each progress line, so by the time it
+            # reads the marker this process is gone and its `kill` has nothing to stop.
+            sys.stdout.write("distrobox: Working...\n" * 200 + "container_setup_done\n")
+            sys.stdout.flush()
+            os._exit(0)
+    if mode == "trace-only":  # What `sh -x` logs just before the marker. The marker itself is lost.
+        print("+ printf 'container_setup_done\\n'", flush=True)
+    elif mode != "marker-lost":
         print("container_setup_done", flush=True)
     time.sleep(60)
 elif a[0] == "exec":
@@ -55,7 +62,7 @@ elif a[0] == "exec":
 '''
 
 
-def run(script: Path, mode: str):
+def run(shell: str, script: Path, mode: str):
     with tempfile.TemporaryDirectory() as t:
         d = Path(t)
         (d / "bin").mkdir()
@@ -70,7 +77,7 @@ def run(script: Path, mode: str):
             who = {"user": 65534, "group": 65534, "extra_groups": []} if os.geteuid() == 0 else {}
             if who:
                 os.chmod(d, 0o777)
-            p = subprocess.Popen(["/bin/sh", str(script), "box", "--", "/x/council"], cwd=t, env=env, stdin=subprocess.DEVNULL,
+            p = subprocess.Popen([shell, str(script), "box", "--", "/x/council"], cwd=t, env=env, stdin=subprocess.DEVNULL,
                                  stdout=out, stderr=out, start_new_session=True, **who)
             try:
                 code = p.wait(WAIT)
@@ -89,7 +96,10 @@ def run(script: Path, mode: str):
 EXPECT = {
     "marker-shown": lambda c, o, n: c == 0 and "ENTERED /x/council" in o,
     "marker-lost": lambda c, o, n: c is None and "ENTERED" not in o,
+    "trace-only": lambda c, o, n: c is None and "ENTERED" not in o,
+    # The same case with both outcomes: the last `podman logs` still runs, or has ended as well.
     "log-ends": lambda c, o, n: c == 0 and "ENTERED /x/council" in o and n.count("logs") == 3,
+    "log-ends-again": lambda c, o, n: c == 1 and "ENTERED" not in o and n.count("logs") == 3,
     "start-125": lambda c, o, n: c not in (0, None) and "ENTERED" not in o and n.count("start") == 1,
     "already-running": lambda c, o, n: c == 0 and "ENTERED /x/council" in o and "logs" not in n,
 }
@@ -105,12 +115,14 @@ def main() -> int:
         script.write_text(Path(sys.argv[1]).read_text())
         script.chmod(0o755)
         bad = 0
-        for mode, want in EXPECT.items():
-            code, took, text, calls = run(script, mode)
+        # Bazzite's /bin/sh is bash; Ubuntu's is dash.
+        shells = [s for s in ("/bin/bash", "/bin/dash") if os.path.exists(s)]
+        for shell, mode, want in ((s, m, w) for s in shells for m, w in EXPECT.items()):
+            code, took, text, calls = run(shell, script, mode)
             ok = want(code, text, calls)
             bad += not ok
             how = f"still waiting after {WAIT} s" if code is None else f"exit {code} after {took} s"
-            print(f"{'ok  ' if ok else 'FAIL'} {mode:<16} {how}; podman start x{calls.count('start')}, logs x{calls.count('logs')}")
+            print(f"{'ok  ' if ok else 'FAIL'} {shell[5:]:<5} {mode:<16} {how}; podman start x{calls.count('start')}, logs x{calls.count('logs')}")
             if not ok:
                 print(text, calls)
     return 1 if bad else 0
